@@ -1070,3 +1070,41 @@ async fn encrypted_upload_retries_leave_no_orphan_parts() {
     fx.vol.process_deletions(100).await.unwrap();
     assert_eq!(fx.storage.part_count(), 4);
 }
+
+// ---------- failure: nothing pending is silently discarded ----------
+
+#[tokio::test]
+async fn failed_uploads_keep_their_data_across_a_restart() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/f", &pattern(1500)).await;
+    fx.storage.fail_always(Op::Put, Fault::Permanent);
+    assert_eq!(
+        fx.vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Failed
+    );
+    fx.reopen();
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Failed
+    );
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 2000).await.unwrap(), pattern(1500));
+    let s = fx.vol.stats().unwrap();
+    assert_eq!((s.cache.dirty_bytes, s.queue.failed_bytes), (1500, 1500));
+    fx.storage.clear_faults();
+    assert_eq!(fx.vol.retry_failed().unwrap(), 1);
+    fx.upload_all().await;
+}
+
+#[tokio::test]
+async fn overwriting_a_file_larger_than_the_cache_fails_clearly_and_keeps_the_published_data() {
+    let mut fx = Fx::new(1000, 2000);
+    fx.put_file("/big", &pattern(1800)).await;
+    fx.upload_all().await;
+    fx.put_file("/other", &pattern(1500)).await; // dirty data fills most of the cache
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/big").unwrap();
+    assert_eq!(kind(fx.vol.write(h, 0, b"x").await), ErrorKind::NoSpace);
+    assert_eq!(fx.vol.read(h, 0, 1800).await.unwrap(), pattern(1800));
+    assert_eq!(fx.vol.stat("/big").unwrap().version, 1);
+}
