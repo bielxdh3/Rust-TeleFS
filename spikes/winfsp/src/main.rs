@@ -205,7 +205,7 @@ fn main() {
     vp.VolumeCreationTime = g().now;
     vp.VolumeSerialNumber = 0x7e1e_f500;
     vp.FileInfoTimeout = 1000;
-    vp.Flags0 = VP_CASE_PRESERVED_NAMES | VP_UNICODE_ON_DISK | VP_PERSISTENT_ACLS | VP_READ_ONLY_VOLUME | VP_FLUSH_AND_PURGE_ON_CLEANUP;
+    vp.Flags0 = VP_CASE_PRESERVED_NAMES | VP_UNICODE_ON_DISK | VP_PERSISTENT_ACLS | VP_READ_ONLY_VOLUME | VP_FLUSH_AND_PURGE_ON_CLEANUP | VP_UM_FILE_CONTEXT_IS_USER_CONTEXT2;
     for (i, c) in "TeleFS".encode_utf16().enumerate() {
         vp.FileSystemName[i] = c;
     }
@@ -255,6 +255,15 @@ fn main() {
         let names: Vec<_> = std::fs::read_dir(&root).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
         println!("std::fs list {root} -> {names:?}");
         println!("std::fs read -> {:?}", std::fs::read_to_string(format!("{root}{FILE_NAME}")));
+        if std::env::var_os("SPIKE_STRESS").is_some() {
+            // Overlapping opens of one name from several threads: the case that corrupted the heap
+            // when each open got its own FileContext without UmFileContextIsUserContext2.
+            let hs: Vec<_> = (0..8).map(|_| { let (r, f) = (root.clone(), format!("{root}{FILE_NAME}")); std::thread::spawn(move || for _ in 0..40 {
+                let a = std::fs::File::open(&f).unwrap(); let b = std::fs::File::open(&f).unwrap();
+                let _ = std::fs::read_dir(&r).unwrap().count(); drop(a); drop(b); }) }).collect();
+            for h in hs { h.join().unwrap(); }
+            println!("stress: overlapping opens done");
+        }
         {
             let o = std::process::Command::new("cmd").args(["/c", &format!("dir {mount}\\ & type {mount}\\{FILE_NAME}")])
                 .stdin(std::process::Stdio::null()).output().expect("cmd");
