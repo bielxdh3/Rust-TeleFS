@@ -318,6 +318,51 @@ impl Cache {
         Ok(())
     }
 
+    /// Atomically turn the node's *complete* clean entry (all `nblocks` blocks of `version`
+    /// cached) into a dirty one of logical length `len`. With `nblocks == 0` (nothing
+    /// published) a fresh empty dirty entry is created. Returns `false`, changing nothing, if
+    /// the entry is partial or was evicted: the caller must hydrate again.
+    pub fn convert_to_dirty(
+        &self,
+        node: NodeId,
+        version: u64,
+        len: u64,
+        nblocks: u64,
+    ) -> Result<bool> {
+        let created = self.db.tx(|c| {
+            match entry(c, node)? {
+                Some(e) if e.dirty => return Ok(Some(false)),
+                _ if nblocks > 0 => {
+                    let ok = entry(c, node)?.is_some_and(|e| e.version == version)
+                        && c.query_row(
+                            "SELECT COUNT(*) FROM cache_blocks WHERE node = ?1",
+                            [node as i64],
+                            |r| r.get::<_, i64>(0),
+                        )? as u64
+                            == nblocks;
+                    if !ok {
+                        return Ok(None);
+                    }
+                    c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
+                    self.account(c, node, version, true, len)?;
+                    return Ok(Some(false));
+                }
+                Some(_) => self.drop_entry(c, node)?,
+                None => {}
+            }
+            self.account(c, node, version, true, 0)?;
+            Ok(Some(true))
+        })?;
+        match created {
+            None => return Ok(false),
+            Some(true) => {
+                self.open_file(node, true)?.set_len(len)?;
+            }
+            Some(false) => {}
+        }
+        Ok(true)
+    }
+
     pub fn write_dirty(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<()> {
         let e = self.dirty_entry(node)?;
         let end = offset + data.len() as u64;

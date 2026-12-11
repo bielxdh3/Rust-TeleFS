@@ -14,6 +14,8 @@ use tokio::io::{AsyncRead, ReadBuf};
 pub(crate) struct NodeState {
     /// Bumped by every content mutation; lets the uploader detect writes during an upload.
     pub epoch: u64,
+    /// An upload job in staged/queued/uploading state exists for the current dirty data.
+    pub staged: bool,
 }
 
 /// Hashes of a fully read range.

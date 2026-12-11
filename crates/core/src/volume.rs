@@ -248,14 +248,10 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<Node> {
         let node = self.resolve(from)?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
-        let replaced = match self.inner.catalog.lookup(parent.id, &name) {
-            Ok(n) if n.id != node.id => Some(n.id),
-            _ => None,
-        };
-        let moved = self
+        let (moved, replaced) = self
             .inner
             .catalog
-            .rename(node.id, parent.id, &name, replace)?;
+            .rename_replacing(node.id, parent.id, &name, replace)?;
         if let Some(old) = replaced {
             self.forget(old)?;
         }
@@ -360,7 +356,7 @@ impl<S: RemoteStorage> Volume<S> {
                 if self.inner.cfg.direct_mode && !self.is_sequential_append(&node, offset)? {
                     return Err(CoreError::NeedsStaging);
                 }
-                if self.prepare_dirty(&node, false)? {
+                if self.prepare_dirty(&node, false, &mut st)? {
                     st.epoch += 1;
                     self.inner.cache.write_dirty(id, offset, data)?;
                     return self
@@ -385,7 +381,7 @@ impl<S: RemoteStorage> Volume<S> {
                 if self.inner.cfg.direct_mode && len != 0 && len != node.size {
                     return Err(CoreError::NeedsStaging);
                 }
-                if self.prepare_dirty(&node, len == 0)? {
+                if self.prepare_dirty(&node, len == 0, &mut st)? {
                     st.epoch += 1;
                     self.inner.cache.set_len_dirty(id, len)?;
                     return self.inner.catalog.set_size(id, len);
@@ -444,30 +440,33 @@ impl<S: RemoteStorage> Volume<S> {
     /// With the node guard held: make the whole content local and dirty, and make sure an
     /// upload job exists. Returns `false` when published parts must be fetched first.
     /// `discard` skips fetching because the old content is about to be dropped.
-    fn prepare_dirty(&self, node: &Node, discard: bool) -> Result<bool> {
+    fn prepare_dirty(&self, node: &Node, discard: bool, st: &mut NodeState) -> Result<bool> {
         let (id, cache) = (node.id, &self.inner.cache);
-        let entry = cache.entry(id)?;
-        if entry.is_some_and(|e| e.dirty) {
-            return Ok(true);
-        }
-        if discard {
-            cache.remove(id)?;
-            cache.make_dirty(id, node.version, 0)?;
-        } else {
-            let parts = self
-                .inner
-                .db
-                .with(|c| parts_in(c, id, node.version, "live", 0, u64::MAX))?;
-            let nblocks: u64 = parts.iter().map(PartRec::nblocks).sum();
-            let complete = parts.is_empty()
-                || (entry.is_some_and(|e| e.version == node.version)
-                    && cache.cached_block_count(id, node.version)? == nblocks);
-            if !complete {
-                return Ok(false);
+        let dirty = cache.entry(id)?.is_some_and(|e| e.dirty);
+        if !dirty {
+            if discard {
+                cache.remove(id)?;
+                cache.make_dirty(id, node.version, 0)?;
+            } else {
+                let nblocks: u64 = self
+                    .inner
+                    .db
+                    .with(|c| parts_in(c, id, node.version, "live", 0, u64::MAX))?
+                    .iter()
+                    .map(PartRec::nblocks)
+                    .sum();
+                // atomic: an eviction between a separate check and the conversion would zero data
+                if !cache.convert_to_dirty(id, node.version, node.size, nblocks)? {
+                    return Ok(false);
+                }
             }
-            cache.make_dirty(id, node.version, node.size)?;
+            st.staged = false;
         }
-        self.inner.db.tx(|c| Queue::stage_tx(c, id))?;
+        if !st.staged {
+            // also revives jobs that already failed or were confirmed for older content
+            self.inner.db.tx(|c| Queue::stage_tx(c, id))?;
+            st.staged = true;
+        }
         Ok(true)
     }
 
@@ -676,7 +675,10 @@ impl<S: RemoteStorage> Volume<S> {
                 };
                 match self.inner.queue.fail_attempt(node, &failure)? {
                     crate::queue::JobState::Queued => UploadOutcome::Retry,
-                    _ => UploadOutcome::Failed,
+                    _ => {
+                        lock(&self.guard(node)).staged = false; // a later write must re-stage it
+                        UploadOutcome::Failed
+                    }
                 }
             }
         };
@@ -817,7 +819,7 @@ impl<S: RemoteStorage> Volume<S> {
             })?;
         }
 
-        let st = lock(&guard);
+        let mut st = lock(&guard);
         if st.epoch != epoch0 {
             drop(st);
             return self.superseded(id);
@@ -830,6 +832,7 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             publish(c, id, node.version, size, nparts as u32)
         })?;
+        st.staged = false;
         if self.inner.cfg.direct_mode {
             self.inner.cache.remove(id)?; // no clean data is kept; the guard blocks writers meanwhile
         }
@@ -838,6 +841,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Nothing (more) to upload for `id`: deleted, or no dirty data. Unpublished parts become garbage.
     fn drop_job(&self, id: NodeId) -> Result<UploadOutcome> {
+        lock(&self.guard(id)).staged = false;
         self.inner.db.tx(|c| {
             c.execute(
                 "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND state = 'staged'",

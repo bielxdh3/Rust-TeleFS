@@ -198,3 +198,25 @@ fn missing_file_of_dirty_entry_is_an_integrity_error() {
         ErrorKind::Integrity
     );
 }
+
+#[test]
+fn convert_to_dirty_refuses_incomplete_or_evicted_entries() {
+    let f = fx(1000);
+    let a = f.node("a");
+    // evicted between the completeness check and the conversion: must not invent zeros
+    assert!(!f.cache.convert_to_dirty(a, 1, 300, 3).unwrap());
+    assert!(f.cache.entry(a).unwrap().is_none());
+    // partially cached
+    assert!(f.clean(a, 0, 100) && f.clean(a, 1, 100));
+    assert!(!f.cache.convert_to_dirty(a, 1, 300, 3).unwrap());
+    assert!(!f.cache.entry(a).unwrap().unwrap().dirty);
+    // complete: converted, bytes kept
+    assert!(f.clean(a, 2, 100));
+    assert!(f.cache.convert_to_dirty(a, 1, 300, 3).unwrap());
+    assert_eq!(f.cache.read(a, 0, 300).unwrap().unwrap(), vec![1u8; 300]);
+    assert!(f.cache.entry(a).unwrap().unwrap().dirty);
+    // nothing published: a fresh empty entry is fine
+    let b = f.node("b");
+    assert!(f.cache.convert_to_dirty(b, 0, 0, 0).unwrap());
+    assert!(f.cache.entry(b).unwrap().unwrap().dirty);
+}
