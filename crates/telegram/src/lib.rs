@@ -10,6 +10,7 @@ pub mod channel;
 pub mod error;
 pub mod ranges;
 pub mod secrets;
+pub mod snapshot;
 pub mod storage;
 pub mod testing;
 pub mod transport;
