@@ -5,6 +5,7 @@
 //! without network. The real MTProto implementation lives in `grammers_impl` (feature
 //! `grammers`).
 
+pub mod auth;
 pub mod error;
 pub mod ranges;
 pub mod secrets;

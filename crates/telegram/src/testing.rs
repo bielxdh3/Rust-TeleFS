@@ -110,6 +110,9 @@ impl FakeTransport {
     pub fn set_authorized(&self, a: bool) {
         self.g().authorized = a;
     }
+    pub fn is_authorized_for_test(&self) -> bool {
+        self.g().authorized
+    }
     pub fn was_logged_out(&self) -> bool {
         self.g().logged_out
     }
