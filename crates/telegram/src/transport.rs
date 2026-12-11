@@ -1,0 +1,154 @@
+//! The MTProto calls TeleFS uses, as a small trait. `grammers_impl` implements it for real;
+//! `testing::FakeTransport` implements it in memory.
+
+use crate::error::TgError;
+use std::future::Future;
+
+pub type TgResult<T> = Result<T, TgError>;
+
+/// Result of `auth.exportLoginToken` / `auth.importLoginToken`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginToken {
+    /// Show `tg://login?token=<base64url(token)>` as a QR code until `expires` (unix seconds).
+    Token { token: Vec<u8>, expires: i64 },
+    /// The account lives on another data center: import the token there.
+    MigrateTo { dc: i32, token: Vec<u8> },
+    /// Logged in; `dc` is the account's home data center when known.
+    Success { dc: Option<i32> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignIn {
+    Done,
+    PasswordRequired { hint: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChannelRef {
+    pub id: i64,
+    pub access_hash: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelInfo {
+    pub channel: ChannelRef,
+    pub title: String,
+    pub about: String,
+}
+
+/// Everything needed to download a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocRef {
+    pub id: i64,
+    pub access_hash: i64,
+    pub file_reference: Vec<u8>,
+    pub dc: i32,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub id: i32,
+    pub text: String,
+    pub doc: Option<DocRef>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DocumentUpload<'a> {
+    pub channel: ChannelRef,
+    pub file_id: i64,
+    pub total_parts: u32,
+    /// `inputFileBig` (file above 10 MiB) instead of `inputFile`.
+    pub big: bool,
+    pub name: &'a str,
+    pub caption: &'a str,
+}
+
+pub trait Transport: Send + Sync + 'static {
+    // ----- authorization -----
+    fn is_authorized(&self) -> impl Future<Output = TgResult<bool>> + Send;
+    fn export_login_token(
+        &self,
+        api_id: i32,
+        api_hash: &str,
+    ) -> impl Future<Output = TgResult<LoginToken>> + Send;
+    fn import_login_token(
+        &self,
+        dc: i32,
+        token: Vec<u8>,
+    ) -> impl Future<Output = TgResult<LoginToken>> + Send;
+    /// Resolves when the server pushed `updateLoginToken` (the QR was scanned).
+    fn login_token_update(&self) -> impl Future<Output = ()> + Send;
+    /// `auth.sendCode`; the transport remembers the pending code.
+    fn request_code(
+        &self,
+        phone: &str,
+        api_hash: &str,
+    ) -> impl Future<Output = TgResult<()>> + Send;
+    fn sign_in(&self, code: &str) -> impl Future<Output = TgResult<SignIn>> + Send;
+    /// SRP check (`auth.checkPassword`).
+    fn check_password(&self, password: &str) -> impl Future<Output = TgResult<()>> + Send;
+    fn log_out(&self) -> impl Future<Output = TgResult<()>> + Send;
+    fn is_premium(&self) -> impl Future<Output = TgResult<bool>> + Send;
+
+    // ----- channels -----
+    fn create_channel(
+        &self,
+        title: &str,
+        about: &str,
+    ) -> impl Future<Output = TgResult<ChannelInfo>> + Send;
+    /// Broadcast channels the user created, with their `about`. Never scans other chats.
+    fn owned_channels(&self) -> impl Future<Output = TgResult<Vec<ChannelInfo>>> + Send;
+    fn set_about(
+        &self,
+        channel: ChannelRef,
+        about: &str,
+    ) -> impl Future<Output = TgResult<()>> + Send;
+
+    // ----- messages and files -----
+    fn save_file_part(
+        &self,
+        file_id: i64,
+        part: u32,
+        total_parts: u32,
+        big: bool,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = TgResult<()>> + Send;
+    fn send_document(
+        &self,
+        upload: DocumentUpload<'_>,
+    ) -> impl Future<Output = TgResult<Message>> + Send;
+    fn send_text(
+        &self,
+        channel: ChannelRef,
+        text: &str,
+    ) -> impl Future<Output = TgResult<Message>> + Send;
+    fn get_message(
+        &self,
+        channel: ChannelRef,
+        id: i32,
+    ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
+    fn delete_messages(
+        &self,
+        channel: ChannelRef,
+        ids: &[i32],
+    ) -> impl Future<Output = TgResult<()>> + Send;
+    fn pin_message(
+        &self,
+        channel: ChannelRef,
+        id: i32,
+    ) -> impl Future<Output = TgResult<()>> + Send;
+    /// The most recently pinned message, if any.
+    fn pinned_message(
+        &self,
+        channel: ChannelRef,
+    ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
+    /// `upload.getFile`, non-precise, on `dc` (or the document's own data center when `None`).
+    fn get_file(
+        &self,
+        doc: &DocRef,
+        dc: Option<i32>,
+        offset: u64,
+        limit: u32,
+    ) -> impl Future<Output = TgResult<Vec<u8>>> + Send;
+}
