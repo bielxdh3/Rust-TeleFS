@@ -18,6 +18,7 @@ use telefs_core::volume::{Handle, Volume};
 use winfsp_sys as w;
 use winfsp_sys::{Api, DirInfoHeader, FileInfo, FsInterface, FspFileSystem, NTSTATUS, PWSTR};
 
+use crate::append::{self, AppendLocks};
 use crate::{status, translate};
 
 /// State shared by all callbacks of one mount (reachable through `FSP_FILE_SYSTEM.UserContext`).
@@ -31,6 +32,8 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub label: Vec<u16>,
     /// Number of live `FileCtx` (opens not yet closed); unmount waits for it to reach zero.
     pub open_count: AtomicUsize,
+    /// Makes write-to-end-of-file atomic per file.
+    pub append_locks: AppendLocks,
 }
 
 pub(crate) struct FileCtx {
@@ -373,21 +376,16 @@ unsafe extern "C" fn write<S: RemoteStorage>(
         let Some(h) = c.handle else {
             return w::STATUS_INVALID_DEVICE_REQUEST;
         };
-        let size = match sh.vol.fstat(h) {
-            Ok(n) => n.size,
-            Err(e) => return st(&e),
-        };
+        let data = std::slice::from_raw_parts(buf.cast::<u8>(), len as usize);
         *done = 0;
-        if let Some((off, n)) =
-            translate::write_window(offset, len as usize, size, to_end != 0, constrained != 0)
-        {
-            if n > 0 {
-                let data = std::slice::from_raw_parts(buf.cast::<u8>(), n);
-                if let Err(e) = sh.rt.block_on(sh.vol.write(h, off, data)) {
-                    return st(&e);
-                }
-            }
-            *done = n as u32;
+        let req = append::WriteReq {
+            offset,
+            to_end: to_end != 0,
+            constrained: constrained != 0,
+        };
+        match append::write(&sh.vol, &sh.rt, &sh.append_locks, h, data, req) {
+            Ok(n) => *done = n as u32,
+            Err(e) => return st(&e),
         }
         match current_info(sh, c) {
             Ok(i) => {

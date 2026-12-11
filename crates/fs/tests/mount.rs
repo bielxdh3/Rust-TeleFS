@@ -4,7 +4,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -406,10 +406,9 @@ fn unmount_waits_for_open_handles() {
 
 #[test]
 fn directory_mount_point() {
-    let base = Path::new(r"E:\Claude\tmp\telefs-winfsp\mnt");
-    fs::create_dir_all(base).unwrap();
-    let dir = base.join(format!("m{}", std::process::id()));
-    let _ = fs::remove_dir(&dir);
+    // The mount point itself must not exist yet; its parent is a per-test temp dir.
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("mnt");
     let Some(fx) = mount_with(1 << 20, dir.to_str().unwrap()) else {
         return;
     };
@@ -553,4 +552,72 @@ fn powershell_usable() -> bool {
         }
         ok
     })
+}
+
+/// Regression (review COR-01): CI runners have no `E:` drive. Tests must put anything they need
+/// (including directory mount points) under a temp dir, never under a fixed drive letter.
+#[test]
+fn tests_do_not_hardcode_drive_letters() {
+    let src = include_str!("mount.rs");
+    for d in 'D'..='Z' {
+        for pre in ["r\"", "\""] {
+            let needle = format!("{pre}{d}:");
+            assert!(!src.contains(&needle), "fixed drive path {needle} in tests");
+        }
+    }
+}
+
+/// Regression (review COR-02): `WriteToEndOfFile` on two handles used to read the size outside
+/// any lock, so concurrent appends overwrote each other and lost data.
+#[test]
+fn concurrent_appends_from_several_handles_lose_nothing() {
+    let fx = fx!(mount(1 << 20));
+    let f = fx.p("log.txt");
+    fs::write(&f, b"").unwrap();
+    const THREADS: usize = 4;
+    const RECORDS: usize = 150;
+    let hs: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let f = f.clone();
+            std::thread::spawn(move || {
+                let mut h = OpenOptions::new().append(true).open(&f).unwrap();
+                let mut rec = vec![b'A' + t as u8; 63];
+                rec.push(b'\n');
+                for _ in 0..RECORDS {
+                    h.write_all(&rec).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    let data = fs::read(&f).unwrap();
+    assert_eq!(data.len(), THREADS * RECORDS * 64, "appends were lost");
+    let mut seen = [0usize; THREADS];
+    for line in data.chunks(64) {
+        assert_eq!(line[63], b'\n');
+        assert!(line[..63].iter().all(|&b| b == line[0]), "torn record");
+        seen[(line[0] - b'A') as usize] += 1;
+    }
+    assert_eq!(seen, [RECORDS; THREADS]);
+}
+
+/// Review COR-06 (documented limitation): changing permissions is refused cleanly, the file and
+/// the volume keep working. The fixed security descriptor is what WinFsp enforces.
+#[test]
+fn changing_permissions_is_refused_without_breaking_the_volume() {
+    let fx = fx!(mount(1 << 20));
+    fs::write(fx.p("acl.txt"), b"x").unwrap();
+    let out = Command::new("icacls")
+        .arg(fx.p("acl.txt"))
+        .args(["/grant", "Everyone:R"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "SetSecurity is not implemented, icacls must fail"
+    );
+    assert_eq!(fs::read(fx.p("acl.txt")).unwrap(), b"x");
 }

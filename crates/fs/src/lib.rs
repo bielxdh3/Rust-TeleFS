@@ -3,6 +3,7 @@
 //! The pure parts (error mapping, name/time/flag translation) build everywhere and are unit
 //! tested; the driver glue is Windows-only.
 
+pub mod append;
 pub mod status;
 pub mod translate;
 

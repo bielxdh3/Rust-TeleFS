@@ -124,6 +124,7 @@ impl<S: RemoteStorage> Mount<S> {
             capacity: opts.capacity,
             label,
             open_count: AtomicUsize::new(0),
+            append_locks: Default::default(),
         });
 
         let mut vp = w::VolumeParams::zeroed();
