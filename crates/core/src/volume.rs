@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -38,6 +39,9 @@ pub struct VolumeConfig {
     pub queue: QueueConfig,
     /// Maximum simultaneous remote calls.
     pub max_remote_concurrency: usize,
+    /// How long the remote content of deleted or replaced files is kept before
+    /// [`Volume::purge_tombstones`] releases it (default 7 days).
+    pub purge_grace: Duration,
 }
 
 impl Default for VolumeConfig {
@@ -48,6 +52,7 @@ impl Default for VolumeConfig {
             block_size: 1 << 20,
             queue: QueueConfig::default(),
             max_remote_concurrency: 4,
+            purge_grace: Duration::from_secs(7 * 24 * 3600),
         }
     }
 }
@@ -842,6 +847,20 @@ impl<S: RemoteStorage> Volume<S> {
         })?;
         let mut deleted = 0;
         for (row, remote) in todo {
+            let shared = self.inner.db.with(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1 AND state <> 'obsolete')",
+                    [&remote.0],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })?;
+            if shared {
+                // still referenced elsewhere: only drop this record
+                self.inner
+                    .db
+                    .with(|c| Ok(c.execute("DELETE FROM parts WHERE id = ?1", [row])?))?;
+                continue;
+            }
             let result = {
                 let _permit = self
                     .inner
@@ -864,6 +883,32 @@ impl<S: RemoteStorage> Volume<S> {
             deleted += usize::from(result.is_ok());
         }
         Ok(deleted)
+    }
+
+    /// Release the remote parts of files deleted or replaced more than `purge_grace` ago by
+    /// marking them obsolete (see [`Volume::process_deletions`]). A part that another live
+    /// or recently deleted file still references is kept. Returns the parts released.
+    pub fn purge_tombstones(&self) -> Result<u64> {
+        let cutoff = now_ms()
+            - self
+                .inner
+                .cfg
+                .purge_grace
+                .as_millis()
+                .min(i64::MAX as u128 / 2) as i64;
+        self.inner.db.tx(|c| {
+            let n = c.execute(
+                "UPDATE parts SET state = 'obsolete'
+                 WHERE state = 'live'
+                   AND node IN (SELECT id FROM nodes WHERE deleted = 1 AND deleted_at <= ?1)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM parts q JOIN nodes n ON n.id = q.node
+                       WHERE q.remote_ref = parts.remote_ref AND q.id <> parts.id AND q.state <> 'obsolete'
+                         AND NOT (n.deleted = 1 AND n.deleted_at <= ?1))",
+                [cutoff],
+            )?;
+            Ok(n as u64)
+        })
     }
 
     pub fn retry_failed(&self) -> Result<u64> {

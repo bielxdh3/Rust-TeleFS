@@ -741,3 +741,76 @@ async fn cancelled_run_uploads_stops_taking_new_jobs() {
         "nothing was claimed or lost"
     );
 }
+
+// ---------- purge policy ----------
+
+#[tokio::test]
+async fn deleted_and_replaced_files_are_purged_remotely_only_after_the_grace_period() {
+    let mut fx = Fx::new(1024, 1 << 20);
+    fx.cfg.purge_grace = Duration::from_secs(3600);
+    fx.reopen();
+    fx.put_file("/gone", &pattern(2000)).await; // 2 parts
+    fx.put_file("/old", &pattern(1000)).await;
+    let new = fx.put_file("/new", &pattern(500)).await;
+    fx.upload_all().await;
+    fx.vol.close(new).unwrap();
+    fx.vol.delete("/gone").unwrap();
+    fx.vol.rename("/new", "/old", true).unwrap();
+    assert_eq!(
+        fx.vol.purge_tombstones().unwrap(),
+        0,
+        "inside the grace period"
+    );
+    assert_eq!(fx.vol.process_deletions(100).await.unwrap(), 0);
+    assert_eq!(fx.storage.part_count(), 4, "nothing was removed remotely");
+
+    fx.cfg.purge_grace = Duration::ZERO;
+    fx.reopen();
+    assert_eq!(
+        fx.vol.purge_tombstones().unwrap(),
+        3,
+        "deleted /gone (2 parts) and replaced /old (1)"
+    );
+    assert_eq!(fx.vol.process_deletions(100).await.unwrap(), 3);
+    assert_eq!(fx.storage.part_count(), 1);
+    assert_eq!(fx.vol.purge_tombstones().unwrap(), 0, "idempotent");
+}
+
+#[tokio::test]
+async fn live_files_are_never_purged() {
+    let fx = Fx::new(1024, 1 << 20);
+    fx.put_file("/keep", &pattern(2000)).await;
+    fx.upload_all().await;
+    assert_eq!(fx.vol.purge_tombstones().unwrap(), 0);
+    assert_eq!(fx.storage.part_count(), 2);
+}
+
+#[tokio::test]
+async fn parts_shared_with_a_live_file_are_not_deleted_remotely() {
+    let fx = Fx::new(1024, 1 << 20);
+    fx.put_file("/a", &pattern(100)).await;
+    fx.put_file("/b", &pattern(100)).await;
+    fx.upload_all().await;
+    let (a, b) = (fx.vol.stat("/a").unwrap().id, fx.vol.stat("/b").unwrap().id);
+    // make b reference a's remote part, as a future copy-on-write copy would
+    let conn = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    conn.execute(
+        "UPDATE parts SET remote_ref = (SELECT remote_ref FROM parts WHERE node = ?1) WHERE node = ?2",
+        (a as i64, b as i64),
+    )
+    .unwrap();
+    fx.vol.delete("/a").unwrap();
+    assert_eq!(
+        fx.vol.purge_tombstones().unwrap(),
+        0,
+        "still referenced by /b"
+    );
+    fx.vol.delete("/b").unwrap();
+    assert_eq!(fx.vol.purge_tombstones().unwrap(), 2);
+    fx.vol.process_deletions(10).await.unwrap();
+    assert_eq!(
+        fx.storage.part_count(),
+        1,
+        "only b's orphaned original remains"
+    );
+}

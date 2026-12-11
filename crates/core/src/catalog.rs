@@ -113,7 +113,10 @@ fn resolve(c: &Connection, path: &VPath) -> Result<Node> {
 }
 
 fn tombstone(c: &Connection, id: NodeId) -> Result<()> {
-    c.execute("UPDATE nodes SET deleted = 1 WHERE id = ?1", [id as i64])?;
+    c.execute(
+        "UPDATE nodes SET deleted = 1, deleted_at = ?2 WHERE id = ?1",
+        (id as i64, now_ms()),
+    )?;
     c.execute("DELETE FROM upload_jobs WHERE node = ?1", [id as i64])?;
     // Unpublished uploads of a dead node become remote garbage; live parts stay until a purge policy exists.
     c.execute(
