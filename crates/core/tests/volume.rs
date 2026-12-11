@@ -667,3 +667,77 @@ async fn open_creates_the_expected_layout_and_is_reentrant() {
     let v2 = Volume::open(&root, storage, config(100, 1000)).unwrap();
     assert_eq!(v2.list("/").unwrap()[0].name, "x");
 }
+
+// ---------- cancellation ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_upload_is_requeued_and_resumes_without_duplicates() {
+    use tokio_util::sync::CancellationToken;
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/f", &pattern(3500)).await; // 4 parts
+    fx.storage.set_latency(Duration::from_millis(40));
+    let token = CancellationToken::new();
+    let (vol, t) = (fx.vol.clone(), token.clone());
+    let task = tokio::spawn(async move { vol.process_next_cancellable(&t).await });
+    while fx.storage.part_count() < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    token.cancel();
+    let r = task.await.unwrap().unwrap().unwrap();
+    assert_eq!(r.outcome, UploadOutcome::Cancelled);
+    let job = fx.vol.upload_state("/f").unwrap().unwrap();
+    assert_eq!(
+        (job.state, job.attempts),
+        (JobState::Queued, 0),
+        "cancelling is not a failure"
+    );
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 0);
+    fx.storage.set_latency(Duration::ZERO);
+    fx.upload_all().await;
+    assert_eq!(
+        fx.storage.part_count(),
+        4,
+        "uploaded parts are reused, nothing is duplicated"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_read_returns_cancelled_and_the_next_read_works() {
+    use tokio_util::sync::CancellationToken;
+    let mut fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/f", &pattern(2000)).await;
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    fx.storage.set_latency(Duration::from_millis(500));
+    let token = CancellationToken::new();
+    let t = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        t.cancel();
+    });
+    assert_eq!(
+        kind(fx.vol.read_cancellable(h, 0, 100, &token).await),
+        ErrorKind::Cancelled
+    );
+    fx.storage.set_latency(Duration::ZERO);
+    assert_eq!(fx.vol.read(h, 0, 100).await.unwrap(), pattern(2000)[..100]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_run_uploads_stops_taking_new_jobs() {
+    use tokio_util::sync::CancellationToken;
+    let fx = Fx::new(1000, 1 << 20);
+    for i in 0..4 {
+        fx.put_file(&format!("/f{i}"), &pattern(500)).await;
+    }
+    let token = CancellationToken::new();
+    token.cancel();
+    let reports = fx.vol.run_uploads_cancellable(2, &token).await.unwrap();
+    assert!(reports.is_empty());
+    assert_eq!(
+        fx.vol.stats().unwrap().queue.queued,
+        4,
+        "nothing was claimed or lost"
+    );
+}

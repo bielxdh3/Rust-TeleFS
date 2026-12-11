@@ -12,6 +12,7 @@ blake3.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

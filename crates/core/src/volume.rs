@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
 pub struct VolumeConfig {
@@ -66,6 +67,8 @@ pub enum UploadOutcome {
     Superseded,
     /// The file was deleted (or had nothing to upload).
     Dropped,
+    /// Cancelled by the caller; the job was re-queued without penalty and uploaded parts are kept.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -320,6 +323,21 @@ impl<S: RemoteStorage> Volume<S> {
             (node, len)
         };
         self.read_published(id, &node.0, offset, node.1).await
+    }
+
+    /// Like [`Volume::read`]; cancelling `token` abandons the download with `Cancelled`.
+    pub async fn read_cancellable(
+        &self,
+        h: Handle,
+        offset: u64,
+        len: usize,
+        token: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => Err(CoreError::Cancelled),
+            r = self.read(h, offset, len) => r,
+        }
     }
 
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
@@ -600,10 +618,30 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Upload the next due job. `None` when nothing is due.
     pub async fn process_next(&self) -> Result<Option<UploadReport>> {
+        self.process_next_cancellable(&CancellationToken::new())
+            .await
+    }
+
+    /// Like [`Volume::process_next`], but cancelling `token` aborts the upload in flight.
+    pub async fn process_next_cancellable(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<Option<UploadReport>> {
+        if token.is_cancelled() {
+            return Ok(None);
+        }
         let Some(node) = self.inner.queue.claim_next()? else {
             return Ok(None);
         };
-        let outcome = match self.upload(node).await {
+        let result = tokio::select! {
+            biased;
+            () = token.cancelled() => {
+                self.inner.queue.requeue(node)?;
+                return Ok(Some(UploadReport { node, outcome: UploadOutcome::Cancelled }));
+            }
+            r = self.upload(node) => r,
+        };
+        let outcome = match result {
             Ok(o) => o,
             Err(e) => {
                 let failure = match e {
@@ -621,12 +659,22 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Drain all due jobs with up to `workers` concurrent uploads.
     pub async fn run_uploads(&self, workers: usize) -> Result<Vec<UploadReport>> {
+        self.run_uploads_cancellable(workers, &CancellationToken::new())
+            .await
+    }
+
+    /// Like [`Volume::run_uploads`]; cancelling `token` aborts running uploads and stops claiming.
+    pub async fn run_uploads_cancellable(
+        &self,
+        workers: usize,
+        token: &CancellationToken,
+    ) -> Result<Vec<UploadReport>> {
         let mut set = JoinSet::new();
         for _ in 0..workers.max(1) {
-            let vol = self.clone();
+            let (vol, token) = (self.clone(), token.clone());
             set.spawn(async move {
                 let mut done = Vec::new();
-                while let Some(r) = vol.process_next().await? {
+                while let Some(r) = vol.process_next_cancellable(&token).await? {
                     done.push(r);
                 }
                 Ok::<_, CoreError>(done)
