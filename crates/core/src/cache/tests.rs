@@ -1,0 +1,199 @@
+use super::*;
+use crate::catalog::{Catalog, ROOT_ID};
+use crate::error::ErrorKind;
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    db: Db,
+    cat: Catalog,
+    cache: Cache,
+}
+
+fn fx(limit: u64) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("c.db")).unwrap();
+    let cache = Cache::open(db.clone(), dir.path().join("cache"), limit).unwrap();
+    Fx {
+        cat: Catalog::new(db.clone()),
+        db,
+        cache,
+        _dir: dir,
+    }
+}
+
+impl Fx {
+    fn node(&self, name: &str) -> u64 {
+        self.cat.create(ROOT_ID, name).unwrap().id
+    }
+    fn dirty(&self, node: u64, len: usize) {
+        self.cache.make_dirty(node, 0, 0).unwrap();
+        self.cache.write_dirty(node, 0, &vec![7u8; len]).unwrap();
+    }
+    fn clean(&self, node: u64, idx: u32, len: usize) -> bool {
+        self.cache
+            .put_clean_part(node, 1, idx, idx as u64 * len as u64, &vec![1u8; len])
+            .unwrap()
+    }
+}
+
+#[test]
+fn sparse_writes_read_back_zero_filled() {
+    let f = fx(1 << 20);
+    let n = f.node("a");
+    f.cache.make_dirty(n, 0, 0).unwrap();
+    f.cache.write_dirty(n, 10, b"abc").unwrap();
+    assert_eq!(
+        f.cache.read(n, 0, 16).unwrap().unwrap(),
+        b"\0\0\0\0\0\0\0\0\0\0abc\0\0\0"
+    );
+    assert_eq!(f.cache.entry(n).unwrap().unwrap().bytes, 13);
+    f.cache.write_dirty(n, 11, b"XY").unwrap();
+    assert_eq!(f.cache.read(n, 10, 3).unwrap().unwrap(), b"aXY");
+}
+
+#[test]
+fn set_len_grows_and_shrinks_accounting() {
+    let f = fx(1000);
+    let n = f.node("a");
+    f.dirty(n, 100);
+    f.cache.set_len_dirty(n, 400).unwrap();
+    assert_eq!(f.cache.stats().unwrap().dirty_bytes, 400);
+    f.cache.set_len_dirty(n, 10).unwrap();
+    assert_eq!(f.cache.stats().unwrap().dirty_bytes, 10);
+    assert_eq!(f.cache.read(n, 0, 20).unwrap().unwrap()[10..], [0u8; 10]);
+}
+
+#[test]
+fn dirty_data_over_the_limit_is_no_space_and_leaves_data_intact() {
+    let f = fx(1000);
+    let (a, b) = (f.node("a"), f.node("b"));
+    f.dirty(a, 600);
+    f.cache.make_dirty(b, 0, 0).unwrap();
+    let e = f.cache.write_dirty(b, 0, &[0u8; 600]).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::NoSpace);
+    assert_eq!(f.cache.read(a, 0, 600).unwrap().unwrap(), vec![7u8; 600]);
+    assert_eq!(f.cache.stats().unwrap().used, 600);
+    f.cache.write_dirty(b, 0, &[0u8; 400]).unwrap();
+}
+
+#[test]
+fn clean_data_is_evicted_lru_to_make_room() {
+    let f = fx(1000);
+    let (a, b, c) = (f.node("a"), f.node("b"), f.node("c"));
+    assert!(f.clean(a, 0, 400));
+    assert!(f.clean(b, 0, 400));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    assert!(f.cache.has_part(a, 1, 0).unwrap()); // touch a: b is now least recently used
+    f.dirty(c, 500); // needs 300 freed: evicts b only
+    assert!(f.cache.has_part(a, 1, 0).unwrap());
+    assert!(!f.cache.has_part(b, 1, 0).unwrap());
+    assert!(f.cache.read(b, 0, 1).unwrap().is_none());
+}
+
+#[test]
+fn dirty_entries_are_never_evicted() {
+    let f = fx(1000);
+    let (a, b, c, d) = (f.node("a"), f.node("b"), f.node("c"), f.node("d"));
+    f.dirty(a, 600);
+    assert!(f.clean(b, 0, 300));
+    f.dirty(c, 200); // evicts clean b
+    assert!(!f.cache.has_part(b, 1, 0).unwrap());
+    f.cache.make_dirty(d, 0, 0).unwrap();
+    assert_eq!(
+        f.cache.write_dirty(d, 0, &[0u8; 300]).unwrap_err().kind(),
+        ErrorKind::NoSpace
+    );
+    assert_eq!(f.cache.read(a, 0, 600).unwrap().unwrap(), vec![7u8; 600]);
+    assert_eq!(f.cache.read(c, 0, 200).unwrap().unwrap(), vec![7u8; 200]);
+    assert!(f.cache.entry(a).unwrap().unwrap().dirty);
+}
+
+#[test]
+fn clean_part_that_does_not_fit_is_skipped_not_an_error() {
+    let f = fx(1000);
+    let (a, b) = (f.node("a"), f.node("b"));
+    f.dirty(a, 900);
+    assert!(!f.clean(b, 0, 200));
+    assert!(!f.cache.has_part(b, 1, 0).unwrap());
+}
+
+#[test]
+fn make_dirty_converts_clean_entry_and_forgets_part_map() {
+    let f = fx(1000);
+    let a = f.node("a");
+    assert!(f.clean(a, 0, 100));
+    f.cache.make_dirty(a, 1, 100).unwrap();
+    let e = f.cache.entry(a).unwrap().unwrap();
+    assert!((e.dirty, e.bytes, e.version) == (true, 100, 1));
+    assert!(!f.cache.has_part(a, 1, 0).unwrap());
+    assert_eq!(f.cache.read(a, 0, 100).unwrap().unwrap(), vec![1u8; 100]);
+}
+
+#[test]
+fn new_version_resets_clean_entry() {
+    let f = fx(1000);
+    let a = f.node("a");
+    assert!(f.clean(a, 0, 100));
+    assert!(f.cache.put_clean_part(a, 2, 0, 0, &[9u8; 50]).unwrap());
+    assert!(!f.cache.has_part(a, 1, 0).unwrap());
+    assert!(f.cache.has_part(a, 2, 0).unwrap());
+    assert_eq!(f.cache.stats().unwrap().used, 50);
+}
+
+#[test]
+fn mark_clean_tx_publishes_dirty_entry_as_clean_parts() {
+    let f = fx(1000);
+    let a = f.node("a");
+    f.dirty(a, 100);
+    f.db.tx(|c| Cache::mark_clean_tx(c, a, 3, 2, 100)).unwrap();
+    let e = f.cache.entry(a).unwrap().unwrap();
+    assert!((e.dirty, e.version, e.bytes) == (false, 3, 100));
+    assert!(f.cache.has_part(a, 3, 0).unwrap() && f.cache.has_part(a, 3, 1).unwrap());
+    assert!(!f.cache.has_part(a, 3, 2).unwrap());
+}
+
+#[test]
+fn state_survives_restart_and_orphan_files_are_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.db");
+    let cache_dir = dir.path().join("cache");
+    let n = {
+        let db = Db::open(&path).unwrap();
+        let cache = Cache::open(db.clone(), cache_dir.clone(), 1000).unwrap();
+        let n = Catalog::new(db).create(ROOT_ID, "a").unwrap().id;
+        cache.make_dirty(n, 0, 0).unwrap();
+        cache.write_dirty(n, 0, b"persist me").unwrap();
+        cache.fsync(n).unwrap();
+        n
+    };
+    std::fs::write(cache_dir.join("stray.dat"), b"junk").unwrap();
+    let cache = Cache::open(Db::open(&path).unwrap(), cache_dir.clone(), 1000).unwrap();
+    assert!(cache.entry(n).unwrap().unwrap().dirty);
+    assert_eq!(cache.read(n, 0, 10).unwrap().unwrap(), b"persist me");
+    assert!(!cache_dir.join("stray.dat").exists());
+}
+
+#[test]
+fn remove_drops_file_entry_and_accounting() {
+    let f = fx(1000);
+    let a = f.node("a");
+    f.dirty(a, 100);
+    f.cache.remove(a).unwrap();
+    assert!(f.cache.entry(a).unwrap().is_none());
+    assert_eq!(f.cache.stats().unwrap().used, 0);
+    assert!(f.cache.read(a, 0, 1).unwrap().is_none());
+}
+
+#[test]
+fn missing_file_of_dirty_entry_is_an_integrity_error() {
+    let f = fx(1000);
+    let a = f.node("a");
+    f.dirty(a, 10);
+    for e in std::fs::read_dir(f._dir.path().join("cache")).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    assert_eq!(
+        f.cache.read(a, 0, 10).unwrap_err().kind(),
+        ErrorKind::Integrity
+    );
+}

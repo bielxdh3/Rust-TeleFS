@@ -1,0 +1,222 @@
+//! Remote storage contract and an in-memory test double with fault injection.
+
+use crate::error::StorageError;
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+
+/// Opaque handle to one uploaded part (for Telegram: a message/file reference).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RemoteRef(pub String);
+
+/// Remote part store. Errors are classified transient (retry) or permanent.
+pub trait RemoteStorage: Send + Sync + 'static {
+    fn put_part(
+        &self,
+        data: Vec<u8>,
+    ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send;
+    fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<Vec<u8>, StorageError>> + Send;
+    /// Deleting an already missing part succeeds.
+    fn delete(&self, r: &RemoteRef) -> impl Future<Output = Result<(), StorageError>> + Send;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Put,
+    Get,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    Transient,
+    Permanent,
+}
+
+enum When {
+    Nth(u64),
+    Next(u32),
+    Always,
+}
+
+struct Rule {
+    op: Op,
+    when: When,
+    fault: Fault,
+}
+
+#[derive(Default)]
+struct Inner {
+    parts: HashMap<String, Vec<u8>>,
+    next_id: u64,
+    calls: [u64; 3],
+    rules: Vec<Rule>,
+    corrupt_gets: u32,
+    latency: Duration,
+}
+
+/// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
+#[derive(Default)]
+pub struct MemoryStorage {
+    inner: Mutex<Inner>,
+}
+
+impl MemoryStorage {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fail the `n`th call (1-based, counted per operation) of `op`.
+    pub fn fail_nth(&self, op: Op, n: u64, fault: Fault) {
+        self.inner().rules.push(Rule {
+            op,
+            when: When::Nth(n),
+            fault,
+        });
+    }
+
+    /// Fail the next `count` calls of `op`.
+    pub fn fail_next(&self, op: Op, count: u32, fault: Fault) {
+        self.inner().rules.push(Rule {
+            op,
+            when: When::Next(count),
+            fault,
+        });
+    }
+
+    pub fn fail_always(&self, op: Op, fault: Fault) {
+        self.inner().rules.push(Rule {
+            op,
+            when: When::Always,
+            fault,
+        });
+    }
+
+    pub fn clear_faults(&self) {
+        let mut i = self.inner();
+        i.rules.clear();
+        i.corrupt_gets = 0;
+    }
+
+    /// Flip a byte in the data returned by the next `n` reads (stored data is untouched).
+    pub fn corrupt_next_gets(&self, n: u32) {
+        self.inner().corrupt_gets = n;
+    }
+
+    /// Corrupt the stored bytes of `r` permanently.
+    pub fn corrupt(&self, r: &RemoteRef) {
+        if let Some(b) = self.inner().parts.get_mut(&r.0).and_then(|d| d.first_mut()) {
+            *b ^= 0xff;
+        }
+    }
+
+    pub fn set_latency(&self, d: Duration) {
+        self.inner().latency = d;
+    }
+
+    pub fn calls(&self, op: Op) -> u64 {
+        self.inner().calls[op as usize]
+    }
+
+    pub fn part_count(&self) -> usize {
+        self.inner().parts.len()
+    }
+
+    pub fn stored_bytes(&self) -> u64 {
+        self.inner().parts.values().map(|d| d.len() as u64).sum()
+    }
+
+    pub fn contains(&self, r: &RemoteRef) -> bool {
+        self.inner().parts.contains_key(&r.0)
+    }
+
+    /// Count the call, sleep the configured latency, and return the injected fault if any.
+    async fn enter(&self, op: Op) -> Result<(), StorageError> {
+        let (latency, fault) = {
+            let mut i = self.inner();
+            i.calls[op as usize] += 1;
+            let n = i.calls[op as usize];
+            let mut hit = None;
+            for r in i.rules.iter_mut().filter(|r| r.op == op) {
+                let fire = match &mut r.when {
+                    When::Nth(k) => *k == n,
+                    When::Next(c) if *c > 0 => {
+                        *c -= 1;
+                        true
+                    }
+                    When::Next(_) => false,
+                    When::Always => true,
+                };
+                if fire {
+                    hit = Some(r.fault);
+                    break;
+                }
+            }
+            (i.latency, hit)
+        };
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
+        match fault {
+            Some(Fault::Transient) => Err(StorageError::transient("injected")),
+            Some(Fault::Permanent) => Err(StorageError::permanent("injected")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl RemoteStorage for MemoryStorage {
+    async fn put_part(&self, data: Vec<u8>) -> Result<RemoteRef, StorageError> {
+        self.enter(Op::Put).await?;
+        let mut i = self.inner();
+        i.next_id += 1;
+        let id = format!("mem-{}", i.next_id);
+        i.parts.insert(id.clone(), data);
+        Ok(RemoteRef(id))
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.enter(Op::Get).await?;
+        let mut i = self.inner();
+        let data = i
+            .parts
+            .get(&r.0)
+            .ok_or_else(|| StorageError::permanent("part not found"))?;
+        let end = offset.checked_add(len).filter(|e| *e <= data.len() as u64);
+        let Some(end) = end else {
+            return Err(StorageError::permanent("range out of bounds"));
+        };
+        let mut out = data[offset as usize..end as usize].to_vec();
+        if i.corrupt_gets > 0 {
+            i.corrupt_gets -= 1;
+            if let Some(b) = out.first_mut() {
+                *b ^= 0xff;
+            }
+        }
+        Ok(out)
+    }
+
+    async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        self.enter(Op::Delete).await?;
+        self.inner().parts.remove(&r.0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
