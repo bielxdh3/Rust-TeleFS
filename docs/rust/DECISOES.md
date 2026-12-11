@@ -85,7 +85,7 @@ Data: 2026-12-11. Escopo: tres provas de conceito em `spikes/` (crates isoladas,
 
 ## 5. Bloqueios e pendencias
 
-1. **Licenca do Rust-TeleFS** (OSI) — necessaria para usar WinFsp sob a excecao FLOSS; decisao do dono.
+1. ~~Licenca do Rust-TeleFS~~ **Decidido (dono, 11/12/2026): MIT.** Ver secao 8.
 2. Processos `spike-winfsp.exe` presos (PIDs 17992, 38592) ficam como zumbis ate reiniciar o Windows; causa raiz do travamento descrita no item 2.4.
 3. Nao validado: login real (QR/2FA), upload/download reais, FLOOD_WAIT real, escala de DPI > 100%, leitor de tela, montagem em diretorio.
 
@@ -106,3 +106,11 @@ Origem: processos presos de testes antigos deixaram letras de unidade mortas na 
 3. **Watchdog de 30 s** em todo processo que monta: desmonta e sai; se o desmonte nao terminar em 10 s, `TerminateProcess` em si mesmo. O pai mata o filho no timeout.
 4. **`IrpTimeout` minimo (60 s)** nos volumes de teste, para o driver desistir de um servidor morto.
 5. O stress de aberturas sobrepostas (`SPIKE_STRESS`) saiu do spike (era I/O no proprio volume); a regressao equivalente esta em `crates/fs/tests/mount.rs`, rodando contra o processo filho.
+
+## 8. Licenca do projeto (decidido)
+
+O dono confirmou em 11/12/2026 que o Rust-TeleFS e licenciado sob **MIT** (`license = "MIT"` no workspace). Isso fecha a pendencia da secao 5 (item 1) e o finding ESC-07 da revisao do PR #4.
+
+- MIT e uma licenca OSI/FSF-livre, entao a primeira condicao da excecao FLOSS do WinFsp (secao 2) esta atendida: podemos carregar `winfsp-x64.dll` e redistribuir o instalador oficial sem alteracao.
+- **Ainda obrigatorio (etapa de distribuicao):** mostrar na interface e na documentacao para o usuario o aviso "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos" com o link do repositorio do WinFsp (<https://github.com/winfsp/winfsp>), e nao distribuir junto de software proprietario.
+- Falta ainda adicionar o arquivo `LICENSE` (texto MIT) na raiz; o `LICENCA.txt` legado nao vale para o codigo novo.
