@@ -1,0 +1,18 @@
+[package]
+name = "spike-telegram"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Spike: grammers MTProto API surface needed by TeleFS (build-only, no login, no network)"
+
+[workspace]
+
+[dependencies]
+grammers-client = "=0.12.0"
+grammers-mtsender = "=0.12.0"
+grammers-tl-types = "=0.12.0"
+grammers-session = { version = "=0.12.0", default-features = false, features = ["serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+serde = "1"
+serde_json = "1"
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
