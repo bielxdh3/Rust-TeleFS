@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use telefs_core::crypto::MasterKey;
 use telefs_core::queue::QueueConfig;
 use telefs_core::storage::MemoryStorage;
 use telefs_core::volume::{Handle, UploadOutcome, Volume, VolumeConfig};
@@ -14,6 +15,7 @@ pub struct Fx {
     pub storage: Arc<MemoryStorage>,
     pub vol: Vol,
     pub cfg: VolumeConfig,
+    pub key: Option<MasterKey>,
 }
 
 pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
@@ -45,6 +47,25 @@ impl Fx {
             storage,
             vol,
             cfg,
+            key: None,
+        }
+    }
+
+    /// A volume that encrypts every uploaded block with `key`.
+    pub fn encrypted(part_size: u64, cache_limit: u64, key: MasterKey) -> Self {
+        let mut fx = Self::new(part_size, cache_limit);
+        fx.key = Some(key);
+        fx.reopen();
+        fx
+    }
+
+    fn open_vol(&self) -> Vol {
+        match &self.key {
+            Some(k) => {
+                Volume::open_encrypted(&self.root(), self.storage.clone(), self.cfg.clone(), k)
+                    .unwrap()
+            }
+            None => Volume::open(&self.root(), self.storage.clone(), self.cfg.clone()).unwrap(),
         }
     }
 
@@ -66,7 +87,7 @@ impl Fx {
     /// Simulate a restart: drop the volume and open the same directory again.
     pub fn reopen(&mut self) {
         self.close();
-        self.vol = Volume::open(&self.root(), self.storage.clone(), self.cfg.clone()).unwrap();
+        self.vol = self.open_vol();
     }
 
     /// Restart with an empty cache directory, so every read must come from the remote.
@@ -75,7 +96,7 @@ impl Fx {
         for e in std::fs::read_dir(self.root().join("cache")).unwrap() {
             std::fs::remove_file(e.unwrap().path()).unwrap();
         }
-        self.vol = Volume::open(&self.root(), self.storage.clone(), self.cfg.clone()).unwrap();
+        self.vol = self.open_vol();
     }
 
     /// Write `data` to a new file and flush it; returns the open handle.

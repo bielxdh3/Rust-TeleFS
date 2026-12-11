@@ -1,6 +1,7 @@
 //! Streaming reader over a range of a cache file. It hashes the data per block (and as a
 //! whole) while it flows to the remote, and aborts if the file changed meanwhile.
 
+use crate::crypto::{BlockCipher, BlockMeta};
 use crate::fsio::read_into_zero_filled;
 use std::fs::File;
 use std::io;
@@ -34,6 +35,14 @@ impl PartHashes {
 
 const CHUNK: usize = 64 * 1024;
 
+/// Encrypt every plaintext block of the part before it leaves the reader.
+pub(crate) struct CryptCtx {
+    pub cipher: Arc<BlockCipher>,
+    pub node: u64,
+    pub version: u64,
+    pub part: u32,
+}
+
 pub(crate) struct PartReader {
     file: File,
     start: u64,
@@ -47,10 +56,18 @@ pub(crate) struct PartReader {
     state: Arc<Mutex<NodeState>>,
     epoch: u64,
     out: Arc<Mutex<PartHashes>>,
+    crypt: Option<CryptCtx>,
+    /// Encrypted block currently being handed out, and how much of it was consumed.
+    sealed: Vec<u8>,
+    sealed_pos: usize,
+    next_block: u64,
+    produced: u64,
 }
 
 impl PartReader {
-    /// Reader over `[start, start + len)` that fails once `state.epoch` differs from `epoch`.
+    /// Reader over the plaintext `[start, start + len)` in blocks of `block_size`, failing once
+    /// `state.epoch` differs from `epoch`. With `crypt`, the stream is the encrypted blocks
+    /// and the hashes cover the stored (encrypted) bytes.
     pub fn new(
         file: File,
         start: u64,
@@ -58,6 +75,7 @@ impl PartReader {
         block_size: u64,
         state: Arc<Mutex<NodeState>>,
         epoch: u64,
+        crypt: Option<CryptCtx>,
     ) -> (Self, Arc<Mutex<PartHashes>>) {
         let out = Arc::new(Mutex::new(PartHashes::default()));
         let r = Self {
@@ -73,6 +91,11 @@ impl PartReader {
             state,
             epoch,
             out: out.clone(),
+            crypt,
+            sealed: Vec::new(),
+            sealed_pos: 0,
+            next_block: 0,
+            produced: 0,
         };
         (r, out)
     }
@@ -86,6 +109,9 @@ impl PartReader {
             != self.epoch
         {
             return Err(io::Error::other("content changed during the upload"));
+        }
+        if self.crypt.is_some() {
+            return self.pump_sealed(buf);
         }
         let n = (buf.len() as u64)
             .min(self.end - self.pos)
@@ -110,6 +136,42 @@ impl PartReader {
             out.read = self.pos - self.start;
         }
         Ok(n)
+    }
+
+    fn pump_sealed(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.sealed_pos == self.sealed.len() {
+            if self.pos == self.end {
+                return Ok(0);
+            }
+            let n = self.block_size.min(self.end - self.pos) as usize;
+            let mut plain = vec![0u8; n];
+            read_into_zero_filled(&self.file, &mut plain, self.pos)?;
+            self.pos += n as u64;
+            let c = self.crypt.as_ref().expect("checked by the caller");
+            let meta = BlockMeta {
+                node: c.node,
+                version: c.version,
+                part: c.part,
+                block: self.next_block,
+            };
+            let sealed = c.cipher.seal(meta, &plain).map_err(io::Error::other)?;
+            self.next_block += 1;
+            self.blocks.push(*blake3::hash(&sealed).as_bytes());
+            self.whole.update(&sealed);
+            self.produced += sealed.len() as u64;
+            self.sealed = sealed;
+            self.sealed_pos = 0;
+            if self.pos == self.end {
+                let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
+                out.blocks = std::mem::take(&mut self.blocks);
+                out.whole = *self.whole.finalize().as_bytes();
+                out.read = self.produced;
+            }
+        }
+        let m = buf.len().min(self.sealed.len() - self.sealed_pos);
+        buf[..m].copy_from_slice(&self.sealed[self.sealed_pos..self.sealed_pos + m]);
+        self.sealed_pos += m;
+        Ok(m)
     }
 
     /// Read everything, only to compute the hashes.
@@ -157,7 +219,7 @@ mod tests {
     async fn streams_the_range_and_hashes_each_block() {
         let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
         let (_d, f) = file_with(&data);
-        let (mut r, out) = PartReader::new(f, 100, 600, 256, state(), 0);
+        let (mut r, out) = PartReader::new(f, 100, 600, 256, state(), 0, None);
         let mut got = Vec::new();
         r.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, data[100..700]);
@@ -172,7 +234,7 @@ mod tests {
     #[test]
     fn drain_matches_streaming_and_zero_fills_sparse_tails() {
         let (_d, f) = file_with(b"abc");
-        let (r, _) = PartReader::new(f, 0, 10, 4, state(), 0);
+        let (r, _) = PartReader::new(f, 0, 10, 4, state(), 0, None);
         let h = r.drain().unwrap();
         assert_eq!(h.whole, *blake3::hash(b"abc\0\0\0\0\0\0\0").as_bytes());
         assert_eq!(h.blocks.len(), 3);
@@ -182,7 +244,7 @@ mod tests {
     async fn aborts_when_the_content_epoch_changes() {
         let (_d, f) = file_with(&[1u8; 600]);
         let st = state();
-        let (mut r, _) = PartReader::new(f, 0, 600, 256, st.clone(), 0);
+        let (mut r, _) = PartReader::new(f, 0, 600, 256, st.clone(), 0, None);
         let mut buf = [0u8; 100];
         r.read_exact(&mut buf).await.unwrap();
         st.lock().unwrap().epoch += 1;
