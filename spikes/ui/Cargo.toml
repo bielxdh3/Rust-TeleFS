@@ -1,0 +1,25 @@
+[package]
+name = "spike-ui"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Spike: eframe/egui native window, tray, single instance, autostart"
+
+[workspace]
+
+[features]
+default = ["glow"]
+glow = ["eframe/glow"]
+wgpu = ["eframe/wgpu"]
+
+[dependencies]
+eframe = { version = "=0.38.0", default-features = false, features = ["accesskit", "default_fonts", "wayland", "x11"] }
+tray-icon = { version = "=0.28.0", default-features = false }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
