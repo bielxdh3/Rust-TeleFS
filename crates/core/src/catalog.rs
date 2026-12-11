@@ -25,6 +25,10 @@ pub struct Node {
     pub ctime_ms: i64,
     /// Published content version (0 = never uploaded).
     pub version: u64,
+    /// Last access time (ms since the Unix epoch); only changes through `set_times`.
+    pub atime_ms: i64,
+    /// Read-only attribute: stored and reported, enforced by the adapter.
+    pub readonly: bool,
 }
 
 #[derive(Clone)]
@@ -32,7 +36,7 @@ pub struct Catalog {
     db: Db,
 }
 
-const COLS: &str = "id, parent, name, kind, size, mtime, ctime, version";
+const COLS: &str = "id, parent, name, kind, size, mtime, ctime, version, atime, readonly";
 
 fn row_node(r: &Row) -> rusqlite::Result<Node> {
     Ok(Node {
@@ -48,6 +52,8 @@ fn row_node(r: &Row) -> rusqlite::Result<Node> {
         mtime_ms: r.get(5)?,
         ctime_ms: r.get(6)?,
         version: r.get::<_, i64>(7)? as u64,
+        atime_ms: r.get(8)?,
+        readonly: r.get::<_, i64>(9)? != 0,
     })
 }
 
@@ -87,7 +93,7 @@ fn insert(c: &Connection, parent: NodeId, name: &str, kind: NodeKind) -> Result<
     }
     let now = now_ms();
     c.execute(
-        "INSERT INTO nodes(parent, name, name_key, kind, mtime, ctime) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+        "INSERT INTO nodes(parent, name, name_key, kind, mtime, ctime, atime) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5)",
         (parent as i64, name, name_key(name), kind as i64, now),
     )?;
     get(c, c.last_insert_rowid() as u64)
@@ -261,6 +267,43 @@ impl Catalog {
     /// Logical delete. Non-empty directories fail with `NotEmpty`.
     pub fn delete(&self, id: NodeId) -> Result<()> {
         self.db.tx(|c| delete(c, id))
+    }
+
+    /// Set any of the creation, modification and access times (ms since the Unix epoch);
+    /// `None` leaves a time alone. Later writes still bump the modification time.
+    pub fn set_times(
+        &self,
+        id: NodeId,
+        created: Option<i64>,
+        modified: Option<i64>,
+        accessed: Option<i64>,
+    ) -> Result<()> {
+        self.db.with(|c| {
+            let n = c.execute(
+                "UPDATE nodes SET ctime = COALESCE(?1, ctime), mtime = COALESCE(?2, mtime),
+                     atime = COALESCE(?3, atime) WHERE id = ?4 AND deleted = 0",
+                (created, modified, accessed, id as i64),
+            )?;
+            if n == 0 {
+                Err(CoreError::NotFound)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    pub fn set_readonly(&self, id: NodeId, readonly: bool) -> Result<()> {
+        self.db.with(|c| {
+            let n = c.execute(
+                "UPDATE nodes SET readonly = ?1 WHERE id = ?2 AND deleted = 0",
+                (readonly, id as i64),
+            )?;
+            if n == 0 {
+                Err(CoreError::NotFound)
+            } else {
+                Ok(())
+            }
+        })
     }
 
     pub fn set_size(&self, id: NodeId, size: u64) -> Result<()> {

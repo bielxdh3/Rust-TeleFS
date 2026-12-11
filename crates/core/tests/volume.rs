@@ -1456,8 +1456,7 @@ async fn a_second_flush_clears_the_doubt_again() {
 #[tokio::test]
 async fn a_partial_write_cannot_resurrect_a_lost_dirty_file_as_zeros() {
     let mut fx = Fx::new(1000, 1 << 20);
-    let h = fx.put_file("/f", &pattern(500)).await;
-    drop(h);
+    fx.put_file("/f", &pattern(500)).await;
     for e in std::fs::read_dir(fx.root().join("cache")).unwrap() {
         let p = e.unwrap().path();
         if p.is_file() {
@@ -1669,4 +1668,132 @@ async fn small_file_latency() {
     }
     let per = t.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
     println!("open+write(1 byte)+flush+close: {per:.1} ms per file");
+}
+
+// ---------- times, attributes and directory handles ----------
+
+#[tokio::test]
+async fn times_can_be_set_and_are_kept_by_flush_close_and_upload() {
+    let fx = Fx::new(1000, 1 << 20);
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, b"data").await.unwrap();
+    fx.vol
+        .set_times(h, Some(1_000), Some(2_000), Some(3_000))
+        .unwrap();
+    let n = fx.vol.fstat(h).unwrap();
+    assert_eq!((n.ctime_ms, n.mtime_ms, n.atime_ms), (1_000, 2_000, 3_000));
+    fx.vol.set_times(h, None, Some(5_000), None).unwrap();
+    let n = fx.vol.fstat(h).unwrap();
+    assert_eq!(
+        (n.ctime_ms, n.mtime_ms, n.atime_ms),
+        (1_000, 5_000, 3_000),
+        "None leaves a time alone"
+    );
+    fx.vol.flush(h).unwrap();
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    let n = fx.vol.stat("/f").unwrap();
+    assert_eq!((n.ctime_ms, n.mtime_ms, n.atime_ms), (1_000, 5_000, 3_000));
+    let h = fx.vol.open_file("/f").unwrap();
+    fx.vol.write(h, 0, b"x").await.unwrap();
+    let n = fx.vol.fstat(h).unwrap();
+    assert!(n.mtime_ms > 5_000, "a new write is a new modification");
+    assert_eq!(n.ctime_ms, 1_000);
+}
+
+#[tokio::test]
+async fn times_and_the_read_only_flag_survive_export_and_restore() {
+    let fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", b"abcd").await;
+    fx.vol.set_times(h, Some(11), Some(22), Some(33)).unwrap();
+    fx.vol.set_readonly(h, true).unwrap();
+    fx.vol.mkdir("/d").unwrap();
+    let d = fx.vol.open_dir("/d").unwrap();
+    fx.vol.set_times(d, Some(44), Some(55), Some(66)).unwrap();
+    fx.upload_all().await;
+    let out = fx.dir.path().join("export.db");
+    fx.vol.export_catalog(&out).unwrap();
+    let restored = restore_from_export(&fx, &out, "restored");
+    let f = restored.stat("/f").unwrap();
+    assert_eq!(
+        (f.ctime_ms, f.mtime_ms, f.atime_ms, f.readonly),
+        (11, 22, 33, true)
+    );
+    let d = restored.stat("/d").unwrap();
+    assert_eq!((d.ctime_ms, d.mtime_ms, d.atime_ms), (44, 55, 66));
+    assert!(!fx.vol.stat("/d").unwrap().readonly);
+}
+
+#[tokio::test]
+async fn set_times_on_a_deleted_node_is_not_found() {
+    let fx = Fx::new(1000, 1 << 20);
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.delete("/f").unwrap();
+    assert_eq!(
+        kind(fx.vol.set_times(h, Some(1), None, None)),
+        ErrorKind::NotFound
+    );
+}
+
+#[tokio::test]
+async fn a_directory_handle_keeps_working_after_the_directory_is_renamed() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.vol.mkdir("/a").unwrap();
+    let h = fx.vol.open_dir("/a").unwrap();
+    fx.vol.create("/a/f").unwrap();
+    fx.vol.mkdir("/dest").unwrap();
+    fx.vol.rename("/a", "/dest/b", false).unwrap(); // another handle moves it
+    assert_eq!(fx.vol.fstat(h).unwrap().name, "b");
+    let names: Vec<_> = fx
+        .vol
+        .list_handle(h)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
+    assert_eq!(names, ["f"]);
+    let id = fx.vol.node_id(h).unwrap();
+    assert_eq!(fx.vol.stat_id(id).unwrap().name, "b");
+    assert_eq!(fx.vol.list_id(id).unwrap().len(), 1);
+    fx.vol.set_times(h, None, Some(7), None).unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.vol.close(h).unwrap();
+    assert_eq!(kind(fx.vol.list_handle(h)), ErrorKind::BadHandle);
+}
+
+#[tokio::test]
+async fn directory_handles_reject_file_operations_and_notice_deletion() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.vol.mkdir("/a").unwrap();
+    fx.vol.create("/file").unwrap();
+    assert_eq!(kind(fx.vol.open_dir("/file")), ErrorKind::NotADirectory);
+    let h = fx.vol.open_dir("/a").unwrap();
+    assert_eq!(kind(fx.vol.read(h, 0, 1).await), ErrorKind::IsADirectory);
+    assert_eq!(
+        kind(fx.vol.write(h, 0, b"x").await),
+        ErrorKind::IsADirectory
+    );
+    let f = fx.vol.open_file("/file").unwrap();
+    assert_eq!(kind(fx.vol.list_handle(f)), ErrorKind::NotADirectory);
+    fx.vol.delete("/a").unwrap();
+    assert_eq!(kind(fx.vol.list_handle(h)), ErrorKind::NotFound);
+    assert_eq!(kind(fx.vol.fstat(h)), ErrorKind::NotFound);
+    fx.vol.close(h).unwrap();
+}
+
+#[tokio::test]
+async fn truncates_after_a_flush_are_unverified_after_a_reboot() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.put_file("/f", b"abcdefgh").await;
+    fx.upload_all().await;
+    fx.vol.truncate(h, 4).await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.vol.truncate(h, 2).await.unwrap(); // after the flush: not fsynced
+    on_boot(&mut fx, "boot-B");
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Unverified
+    );
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 1);
 }
