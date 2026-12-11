@@ -887,3 +887,40 @@ async fn direct_mode_rejects_random_writes_with_a_clear_error() {
     fx.upload_all().await;
     assert_eq!(fx.vol.read(h, 0, 100).await.unwrap(), b"rewritten");
 }
+
+// ---------- review findings ----------
+
+#[tokio::test]
+async fn new_writes_after_a_failed_job_are_staged_again() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", &pattern(500)).await;
+    fx.storage.fail_always(Op::Put, Fault::Permanent);
+    assert_eq!(
+        fx.vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Failed
+    );
+    fx.storage.clear_faults();
+    fx.vol.write(h, 0, b"newer").await.unwrap();
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Staged
+    );
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 5).await.unwrap(), b"newer");
+}
+
+#[tokio::test]
+async fn rename_replace_discards_only_the_replaced_nodes_unconfirmed_data() {
+    let fx = Fx::new(1000, 1 << 20);
+    let moved = fx.vol.create("/moved").unwrap();
+    fx.vol.write(moved, 0, b"mine").await.unwrap();
+    let old = fx.vol.create("/old").unwrap();
+    fx.vol.write(old, 0, b"stale").await.unwrap();
+    fx.vol.rename("/moved", "/old", true).unwrap();
+    assert_eq!(fx.vol.read(moved, 0, 4).await.unwrap(), b"mine");
+    assert_eq!(kind(fx.vol.read(old, 0, 5).await), ErrorKind::NotFound);
+    assert_eq!(fx.vol.stats().unwrap().cache.dirty_bytes, 4);
+}
