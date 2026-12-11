@@ -1026,7 +1026,9 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn process_deletions(&self, limit: usize) -> Result<usize> {
         let todo: Vec<(i64, RemoteRef)> = self.inner.db.with(|c| {
             let mut st = c.prepare(
-                "SELECT id, remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10 ORDER BY id LIMIT ?1",
+                "SELECT id, remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10
+                   AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)
+                 ORDER BY id LIMIT ?1",
             )?;
             let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, RemoteRef(r.get(1)?))))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1084,14 +1086,14 @@ impl<S: RemoteStorage> Volume<S> {
                 .min(i64::MAX as u128 / 2) as i64;
         self.inner.db.tx(|c| {
             let n = c.execute(
-                "UPDATE parts SET state = 'obsolete'
+                "UPDATE parts SET state = 'obsolete', obsolete_at = ?2
                  WHERE state = 'live'
                    AND node IN (SELECT id FROM nodes WHERE deleted = 1 AND deleted_at <= ?1)
                    AND NOT EXISTS (
                        SELECT 1 FROM parts q JOIN nodes n ON n.id = q.node
                        WHERE q.remote_ref = parts.remote_ref AND q.id <> parts.id AND q.state <> 'obsolete'
                          AND NOT (n.deleted = 1 AND n.deleted_at <= ?1))",
-                [cutoff],
+                (cutoff, now_ms()),
             )?;
             Ok(n as u64)
         })
@@ -1146,6 +1148,31 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.catalog.set_size(node.id, published as u64)
     }
 
+    /// Write a consistent copy of the published catalog state (namespace and remote part
+    /// records, without local cache/queue state or pending changes) to `dest`, which must not
+    /// exist. Returns when the copy was taken (ms); see [`Volume::set_snapshot_floor`].
+    pub fn export_catalog(&self, dest: &Path) -> Result<i64> {
+        self.inner.db.export_to(dest)
+    }
+
+    /// Tell the volume when the oldest remote catalog snapshot that is still retained was
+    /// taken (the value `export_catalog` returned for it), or `None` if there is none. A part
+    /// that became obsolete at or after that time may still be referenced by a snapshot, so it
+    /// is not deleted remotely until the floor moves past it.
+    pub fn set_snapshot_floor(&self, floor_ms: Option<i64>) -> Result<()> {
+        self.inner.db.tx(|c| {
+            match floor_ms {
+                Some(v) => c.execute(
+                    "INSERT INTO meta(key, value) VALUES ('snapshot_floor_ms', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = ?1",
+                    [v],
+                )?,
+                None => c.execute("DELETE FROM meta WHERE key = 'snapshot_floor_ms'", [])?,
+            };
+            Ok(())
+        })
+    }
+
     pub fn retry_failed(&self) -> Result<u64> {
         self.inner.queue.retry_failed()
     }
@@ -1167,8 +1194,8 @@ impl<S: RemoteStorage> Volume<S> {
 fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Result<()> {
     let new = base + 1;
     c.execute(
-        "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND state = 'live'",
-        [id as i64],
+        "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
+        (id as i64, now_ms()),
     )?;
     let live = c.execute(
         "UPDATE parts SET state = 'live' WHERE node = ?1 AND version = ?2 AND state = 'staged'",

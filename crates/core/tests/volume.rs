@@ -1480,3 +1480,70 @@ async fn a_partial_write_cannot_resurrect_a_lost_dirty_file_as_zeros() {
     assert_eq!(fx.storage.part_count(), 0);
     assert_eq!(fx.vol.stat("/f").unwrap().version, 0);
 }
+// ---------- review findings (PR #5): snapshots and exports ----------
+
+fn restore_from_export(fx: &Fx, db_copy: &std::path::Path, name: &str) -> Vol {
+    let root = fx.dir.path().join(name);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::copy(db_copy, root.join("catalog.db")).unwrap();
+    Volume::open(&root, fx.storage.clone(), fx.cfg.clone()).unwrap()
+}
+
+#[tokio::test]
+async fn an_export_describes_the_published_state_not_pending_extends() {
+    let fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", b"abcd").await;
+    fx.upload_all().await;
+    fx.vol.write(h, 4, b"efgh").await.unwrap(); // pending, unpublished extension
+    assert_eq!(fx.vol.stat("/f").unwrap().size, 8);
+    let out = fx.dir.path().join("export.db");
+    fx.vol.export_catalog(&out).unwrap();
+    let restored = restore_from_export(&fx, &out, "restored");
+    assert_eq!(restored.stat("/f").unwrap().size, 4);
+    let r = restored.open_file("/f").unwrap();
+    assert_eq!(restored.read(r, 0, 100).await.unwrap(), b"abcd");
+}
+
+#[tokio::test]
+async fn an_export_describes_the_published_state_not_pending_truncates() {
+    let fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", b"abcdefgh").await;
+    fx.upload_all().await;
+    fx.vol.truncate(h, 4).await.unwrap(); // pending, unpublished shrink
+    let out = fx.dir.path().join("export.db");
+    fx.vol.export_catalog(&out).unwrap();
+    let restored = restore_from_export(&fx, &out, "restored");
+    assert_eq!(restored.stat("/f").unwrap().size, 8);
+    let r = restored.open_file("/f").unwrap();
+    assert_eq!(restored.read(r, 0, 100).await.unwrap(), b"abcdefgh");
+}
+
+#[tokio::test]
+async fn parts_kept_by_a_retained_snapshot_are_not_deleted_remotely() {
+    let fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", b"version one").await;
+    fx.upload_all().await;
+    let out = fx.dir.path().join("snapshot.db");
+    let taken = fx.vol.export_catalog(&out).unwrap();
+    fx.vol.set_snapshot_floor(Some(taken)).unwrap(); // this snapshot is retained remotely
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    fx.vol.write(h, 0, b"VERSION TWO").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await; // v1's part is now obsolete, but the snapshot still points at it
+    assert_eq!(
+        fx.vol.process_deletions(10).await.unwrap(),
+        0,
+        "kept for the snapshot"
+    );
+    assert_eq!(fx.vol.stats().unwrap().queue.obsolete_parts, 1);
+    // disaster: the local catalog is lost, the snapshot is restored
+    let restored = restore_from_export(&fx, &out, "restored");
+    let r = restored.open_file("/f").unwrap();
+    assert_eq!(restored.read(r, 0, 100).await.unwrap(), b"version one");
+    // once a newer snapshot replaces it, the old part can go
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let newer = fx.dir.path().join("snapshot2.db");
+    let taken2 = fx.vol.export_catalog(&newer).unwrap();
+    fx.vol.set_snapshot_floor(Some(taken2)).unwrap();
+    assert_eq!(fx.vol.process_deletions(10).await.unwrap(), 1);
+}
