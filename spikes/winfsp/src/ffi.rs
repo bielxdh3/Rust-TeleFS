@@ -162,6 +162,8 @@ extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     pub fn LocalFree(p: *mut c_void) -> *mut c_void;
     pub fn GetStdHandle(n: u32) -> *mut c_void;
+    pub fn GetCurrentProcess() -> *mut c_void;
+    pub fn TerminateProcess(h: *mut c_void, code: u32) -> i32;
 }
 #[link(name = "advapi32")]
 extern "system" {
