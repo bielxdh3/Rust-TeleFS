@@ -6,12 +6,12 @@ const { spawnSync } = require('node:child_process');
 // Use Windows CurrentUser DPAPI without passing secrets in the command line.
 function dpapi(bytes, operation) {
   if (process.platform !== 'win32') throw new Error('DPAPI exige Windows.');
-  const script = `$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; $b=[Convert]::FromBase64String([Console]::In.ReadToEnd()); $r=[Security.Cryptography.ProtectedData]::${operation}($b,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser); [Console]::Out.Write([Convert]::ToBase64String($r))`;
-  const executable = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const r = spawnSync(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+  const executable = path.join(__dirname, '..', 'vendor', 'teledisco-dpapi.exe');
+  if (!fs.existsSync(executable)) throw new Error('Componente DPAPI ausente. Execute npm run build:tray.');
+  const r = spawnSync(executable, [operation.toLowerCase()], {
     input: Buffer.from(bytes).toString('base64'), encoding: 'utf8', windowsHide: true, timeout: 15000,
   });
-  if (r.error || r.status !== 0 || !r.stdout) throw new Error('Falha na proteção DPAPI do Windows.');
+  if (r.error || r.status !== 0 || !r.stdout) throw new Error(`Falha na proteção DPAPI do Windows${r.stderr ? ': ' + r.stderr.trim() : '.'}`);
   return Buffer.from(r.stdout.trim(), 'base64');
 }
 const protect = bytes => dpapi(bytes, 'Protect');

@@ -67,7 +67,9 @@ async function poll() {
     }
   } catch (e) {
     clearInterval(timer);
-    if (win && !win.isDestroyed()) dialog.showErrorBox('TeleDisco', 'O serviço local foi encerrado. Abra o TeleDisco novamente.');
+    const detail = e && e.message ? e.message : String(e);
+    try { fs.appendFileSync(path.join(dataDir, 'ui-error.log'), `[${new Date().toISOString()}] ${detail}\r\n`); } catch {}
+    if (win && !win.isDestroyed()) dialog.showErrorBox('TeleDisco', `O serviço local ficou indisponível. Abra o TeleDisco novamente.\n\nDetalhe: ${detail}`);
     app.quit();
   } finally { polling = false; }
 }

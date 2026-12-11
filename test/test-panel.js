@@ -5,8 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-async function scenario(closeDuringLoad) {
-  let window, resolveLoad, rejectLoad, shown = 0, errors = 0, quits = 0;
+async function scenario(closeDuringLoad, pollFailure = false) {
+  let window, resolveLoad, rejectLoad, timerCallback, shown = 0, errors = 0, quits = 0, errorMessage = '';
   const app = Object.assign(new EventEmitter(), {
     setPath() {}, commandLine: { appendSwitch() {} }, disableHardwareAcceleration() {},
     requestSingleInstanceLock: () => true, whenReady: () => Promise.resolve(), quit() { quits++; },
@@ -22,13 +22,16 @@ async function scenario(closeDuringLoad) {
     loadFile() { return new Promise((resolve, reject) => { resolveLoad = resolve; rejectLoad = reject; }); }
   }
   const electron = { app, BrowserWindow: Window, ipcMain: { handle() {} }, shell: {},
-    dialog: { showErrorBox() { errors++; } },
+    dialog: { showErrorBox(_title, message) { errors++; errorMessage = message; } },
     session: { defaultSession: { webRequest: { onBeforeRequest() {} } } } };
   const file = path.join(__dirname, '..', 'panel.js');
   vm.runInNewContext('(function(){' + fs.readFileSync(file, 'utf8') + '\n})()', {
     require: name => ({ electron, 'node:fs': { mkdirSync() {} },
-      './src/headless-client': { connect: () => async () => ({}) } })[name] || require(name),
-    process: { env: {} }, __dirname: path.dirname(file), setInterval: () => 1, clearInterval() {},
+      './src/headless-client': { connect: () => async method => {
+        if (pollFailure && method === 'snapshot') throw new Error('IPC_UNAVAILABLE');
+        return {};
+      } } })[name] || require(name),
+    process: { env: {} }, __dirname: path.dirname(file), setInterval: fn => { timerCallback = fn; return 1; }, clearInterval() {},
   });
   await new Promise(setImmediate);
   assert.equal(window.options.show, false, 'panel must not become visible before loading');
@@ -46,12 +49,16 @@ async function scenario(closeDuringLoad) {
     resolveLoad();
     await new Promise(setImmediate);
     assert.equal(shown, 1, 'panel shows after successful loading');
-    assert.equal(errors, 0);
+    assert.equal(errors, pollFailure ? 1 : 0);
+    if (pollFailure) {
+      assert.match(errorMessage, /IPC_UNAVAILABLE/, 'service error should expose the actual IPC failure');
+    }
   }
 }
 
 (async () => {
   await scenario(false);
   await scenario(true);
+  await scenario(false, true);
   console.log('OK: panel readiness and close during loading');
 })().catch(e => { console.error(e); process.exitCode = 1; });
