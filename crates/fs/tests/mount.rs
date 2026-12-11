@@ -27,13 +27,23 @@ fn cfg(part_size: u64) -> VolumeConfig {
     VolumeConfig {
         cache_limit: 1 << 30,
         part_size,
-        queue: QueueConfig { retry_base: Duration::ZERO, max_attempts: 4 },
+        queue: QueueConfig {
+            retry_base: Duration::ZERO,
+            max_attempts: 4,
+        },
         max_remote_concurrency: 4,
+        ..Default::default()
     }
 }
 
 fn mount_with(part_size: u64, mount_point: &str) -> Option<Fx> {
-    mount_opts(part_size, MountOptions { mount_point: mount_point.into(), ..Default::default() })
+    mount_opts(
+        part_size,
+        MountOptions {
+            mount_point: mount_point.into(),
+            ..Default::default()
+        },
+    )
 }
 
 fn mount_opts(part_size: u64, mut opts: MountOptions) -> Option<Fx> {
@@ -42,7 +52,12 @@ fn mount_opts(part_size: u64, mut opts: MountOptions) -> Option<Fx> {
         return None;
     }
     let dir = tempfile::tempdir().unwrap();
-    let vol = Volume::open(&dir.path().join("vol"), Arc::new(MemoryStorage::new()), cfg(part_size)).unwrap();
+    let vol = Volume::open(
+        &dir.path().join("vol"),
+        Arc::new(MemoryStorage::new()),
+        cfg(part_size),
+    )
+    .unwrap();
     opts.debug_log = std::env::var_os("TELEFS_DEBUG").is_some();
     let mount = {
         let _g = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -50,7 +65,12 @@ fn mount_opts(part_size: u64, mut opts: MountOptions) -> Option<Fx> {
     };
     let mut root = PathBuf::from(mount.mount_point());
     root.push("");
-    Some(Fx { _dir: dir, vol, mount, root })
+    Some(Fx {
+        _dir: dir,
+        vol,
+        mount,
+        root,
+    })
 }
 
 fn mount(part_size: u64) -> Option<Fx> {
@@ -68,7 +88,9 @@ impl Fx {
 }
 
 fn pattern(n: usize) -> Vec<u8> {
-    (0..n).map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8).collect()
+    (0..n)
+        .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
+        .collect()
 }
 
 macro_rules! fx {
@@ -105,7 +127,14 @@ fn create_write_read_overwrite_append() {
     h.read_to_string(&mut s).unwrap();
     assert_eq!(s, "HI-MORE-end");
 
-    assert!(OpenOptions::new().write(true).create_new(true).open(&f).is_err(), "create_new on existing");
+    assert!(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&f)
+            .is_err(),
+        "create_new on existing"
+    );
     assert!(fs::read(fx.p("missing")).is_err());
 }
 
@@ -119,7 +148,10 @@ fn rename_replace_and_case_only() {
     assert_eq!(fs::read(fx.p("three.txt")).unwrap(), b"1");
 
     fs::rename(fx.p("three.txt"), fx.p("THREE.txt")).unwrap(); // case-only
-    let names: Vec<_> = fs::read_dir(&fx.root).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    let names: Vec<_> = fs::read_dir(&fx.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
     assert!(names.contains(&"THREE.txt".to_string()), "{names:?}");
     assert!(!names.contains(&"three.txt".to_string()), "{names:?}");
 
@@ -142,7 +174,10 @@ fn delete_files_and_directories() {
     let fx = fx!(mount(1 << 20));
     fs::create_dir_all(fx.p("dir").join("sub")).unwrap();
     fs::write(fx.p("dir").join("sub").join("x"), b"x").unwrap();
-    assert!(fs::remove_dir(fx.p("dir")).is_err(), "non-empty dir must not be removed");
+    assert!(
+        fs::remove_dir(fx.p("dir")).is_err(),
+        "non-empty dir must not be removed"
+    );
     assert!(fs::remove_dir(fx.p("dir").join("sub")).is_err());
     fs::remove_file(fx.p("dir").join("sub").join("x")).unwrap();
     fs::remove_dir(fx.p("dir").join("sub")).unwrap();
@@ -184,11 +219,24 @@ fn truncate_and_extend() {
 #[test]
 fn invalid_and_reserved_names_are_rejected() {
     let fx = fx!(mount(1 << 20));
-    for name in ["CON", "nul.txt", "COM1", "LPT9.log", "trailing.", "space ", "q?x", "a*b"] {
+    for name in [
+        "CON",
+        "nul.txt",
+        "COM1",
+        "LPT9.log",
+        "trailing.",
+        "space ",
+        "q?x",
+        "a*b",
+    ] {
         let r = fs::write(fx.raw(name), b"x");
         assert!(r.is_err(), "{name} must be rejected");
     }
-    assert_eq!(fs::read_dir(&fx.root).unwrap().count(), 0, "nothing was created");
+    assert_eq!(
+        fs::read_dir(&fx.root).unwrap().count(),
+        0,
+        "nothing was created"
+    );
     fs::write(fx.p("normal.txt"), b"ok").unwrap();
     // 255 UTF-16 units is the limit
     assert!(fs::write(fx.p(&"x".repeat(255)), b"1").is_ok());
@@ -208,7 +256,10 @@ fn large_file_across_parts() {
     }
     assert_eq!(fs::read(&f).unwrap(), data);
     // upload every part, then the data must still read back identically from the remote side
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let reports = rt.block_on(fx.vol.run_uploads(2)).unwrap();
     assert!(!reports.is_empty());
     let mut h = fs::File::open(&f).unwrap();
@@ -223,7 +274,13 @@ fn large_file_across_parts() {
 fn simultaneous_handles_and_threads() {
     let fx = fx!(mount(1 << 20));
     let f = fx.p("shared.bin");
-    let mut w = OpenOptions::new().read(true).write(true).create(true).open(&f).unwrap();
+    let mut w = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&f)
+        .unwrap();
     let mut r = OpenOptions::new().read(true).open(&f).unwrap();
     w.write_all(b"abcdef").unwrap();
     w.flush().unwrap();
@@ -258,7 +315,10 @@ fn directory_listing_pagination() {
     for i in 0..400 {
         fs::write(fx.p("many").join(format!("file_{i:04}.txt")), b"x").unwrap();
     }
-    let mut names: Vec<_> = fs::read_dir(fx.p("many")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    let mut names: Vec<_> = fs::read_dir(fx.p("many"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
     names.sort();
     assert_eq!(names.len(), 400);
     assert_eq!(names[0], "file_0000.txt");
@@ -269,7 +329,10 @@ fn directory_listing_pagination() {
 fn volume_info_and_attributes() {
     let fx = fx!(mount(1 << 20));
     fs::write(fx.p("f"), vec![1u8; 10_000]).unwrap();
-    let out = Command::new("cmd").args(["/c", &format!("dir {}", fx.mount.mount_point())]).output().unwrap();
+    let out = Command::new("cmd")
+        .args(["/c", &format!("dir {}", fx.mount.mount_point())])
+        .output()
+        .unwrap();
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     assert!(text.contains("TeleFS"), "{text}");
     let m = fs::metadata(fx.p("f")).unwrap();
@@ -283,29 +346,55 @@ fn cmd_and_powershell_clients() {
     let fx = fx!(mount(1 << 20));
     let mp = fx.mount.mount_point().to_string();
     let c = Command::new("cmd")
-        .args(["/c", &format!("echo from-cmd> {mp}\\c.txt && type {mp}\\c.txt && dir /b {mp}\\*")])
+        .args([
+            "/c",
+            &format!("echo from-cmd> {mp}\\c.txt && type {mp}\\c.txt && dir /b {mp}\\*"),
+        ])
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
     let t = String::from_utf8_lossy(&c.stdout).to_string();
-    assert!(t.contains("from-cmd") && t.contains("c.txt"), "stdout={t} stderr={} status={:?}", String::from_utf8_lossy(&c.stderr), c.status);
+    assert!(
+        t.contains("from-cmd") && t.contains("c.txt"),
+        "stdout={t} stderr={} status={:?}",
+        String::from_utf8_lossy(&c.stderr),
+        c.status
+    );
 
     if powershell_usable() {
-        let ps = ps_run(&format!(
-            "Set-Content -LiteralPath '{mp}\\p.txt' -Value 'from-ps'; \
+        let ps = ps_run(
+            &format!(
+                "Set-Content -LiteralPath '{mp}\\p.txt' -Value 'from-ps'; \
              Get-ChildItem -LiteralPath '{mp}\\' | ForEach-Object {{ $_.Name }}; \
              [IO.File]::ReadAllText('{mp}\\p.txt'); \
-             Remove-Item -LiteralPath '{mp}\\p.txt'"), 60).expect("PowerShell finished in time");
+             Remove-Item -LiteralPath '{mp}\\p.txt'"
+            ),
+            60,
+        )
+        .expect("PowerShell finished in time");
         let t = String::from_utf8_lossy(&ps.stdout).to_string();
-        assert!(t.contains("from-ps") && t.contains("p.txt"), "stdout={t} stderr={}", String::from_utf8_lossy(&ps.stderr));
+        assert!(
+            t.contains("from-ps") && t.contains("p.txt"),
+            "stdout={t} stderr={}",
+            String::from_utf8_lossy(&ps.stderr)
+        );
         assert!(!fx.p("p.txt").exists());
     }
-    assert_eq!(fs::read_to_string(fx.p("c.txt")).unwrap().trim(), "from-cmd");
+    assert_eq!(
+        fs::read_to_string(fx.p("c.txt")).unwrap().trim(),
+        "from-cmd"
+    );
 }
 
 #[test]
 fn unmount_waits_for_open_handles() {
-    let mut fx = fx!(mount_opts(1 << 20, MountOptions { drain_timeout: Duration::from_millis(300), ..Default::default() }));
+    let mut fx = fx!(mount_opts(
+        1 << 20,
+        MountOptions {
+            drain_timeout: Duration::from_millis(300),
+            ..Default::default()
+        }
+    ));
     let h = fs::File::create(fx.p("held")).unwrap();
     assert!(fx.mount.open_handles() >= 1);
     // handle still open: unmount waits out the timeout, reports it, and does not crash
@@ -321,9 +410,14 @@ fn directory_mount_point() {
     fs::create_dir_all(base).unwrap();
     let dir = base.join(format!("m{}", std::process::id()));
     let _ = fs::remove_dir(&dir);
-    let Some(fx) = mount_with(1 << 20, dir.to_str().unwrap()) else { return };
+    let Some(fx) = mount_with(1 << 20, dir.to_str().unwrap()) else {
+        return;
+    };
     fs::write(dir.join("hello.txt"), b"in a directory mount").unwrap();
-    assert_eq!(fs::read(dir.join("hello.txt")).unwrap(), b"in a directory mount");
+    assert_eq!(
+        fs::read(dir.join("hello.txt")).unwrap(),
+        b"in a directory mount"
+    );
     drop(fx);
     assert!(!dir.join("hello.txt").exists());
     let _ = fs::remove_dir(&dir);
@@ -335,7 +429,12 @@ fn twenty_mount_unmount_cycles() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let vol = Volume::open(&dir.path().join("vol"), Arc::new(MemoryStorage::new()), cfg(1 << 20)).unwrap();
+    let vol = Volume::open(
+        &dir.path().join("vol"),
+        Arc::new(MemoryStorage::new()),
+        cfg(1 << 20),
+    )
+    .unwrap();
     for i in 0..20 {
         let m = {
             let _g = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -348,7 +447,10 @@ fn twenty_mount_unmount_cycles() {
         let _ = fs::read_dir(&root).unwrap().count();
         if i % 2 == 0 {
             // the same client mix that crashed the spike
-            let _ = Command::new("cmd").args(["/c", &format!("dir {}", m.mount_point())]).stdin(std::process::Stdio::null()).output();
+            let _ = Command::new("cmd")
+                .args(["/c", &format!("dir {}", m.mount_point())])
+                .stdin(std::process::Stdio::null())
+                .output();
         }
         let mut m = m;
         let rep = m.unmount();
@@ -397,13 +499,22 @@ fn overlapping_opens_and_closes_of_the_same_file_and_directory() {
             90,
         )
         .expect("PowerShell finished in time");
-        assert!(ps.status.success(), "ps status={:?} stdout={} stderr={}", ps.status, String::from_utf8_lossy(&ps.stdout), String::from_utf8_lossy(&ps.stderr));
+        assert!(
+            ps.status.success(),
+            "ps status={:?} stdout={} stderr={}",
+            ps.status,
+            String::from_utf8_lossy(&ps.stdout),
+            String::from_utf8_lossy(&ps.stderr)
+        );
     }
     for h in hs {
         h.join().unwrap();
     }
     let rep = fx.mount.unmount();
-    assert!(rep.drained, "every open must have been closed exactly once: {rep:?}");
+    assert!(
+        rep.drained,
+        "every open must have been closed exactly once: {rep:?}"
+    );
 }
 
 const PS_EXE: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
@@ -435,7 +546,8 @@ fn ps_run(script: &str, secs: u64) -> Option<std::process::Output> {
 fn powershell_usable() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OK.get_or_init(|| {
-        let ok = ps_run("'ok'", 30).is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("ok"));
+        let ok =
+            ps_run("'ok'", 30).is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("ok"));
         if !ok {
             eprintln!("PowerShell cannot start here: PowerShell checks skipped");
         }

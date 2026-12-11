@@ -55,7 +55,13 @@ pub fn volume_descriptor() -> Result<Vec<u8>, String> {
     let mut p: *mut c_void = std::ptr::null_mut();
     // SAFETY: valid NUL-terminated SDDL; on success `p` is a LocalAlloc'd self-relative descriptor.
     unsafe {
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(), 1, &mut p, std::ptr::null_mut()) == 0 {
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w.as_ptr(),
+            1,
+            &mut p,
+            std::ptr::null_mut(),
+        ) == 0
+        {
             return Err(format!("invalid SDDL {sddl}"));
         }
         let len = GetSecurityDescriptorLength(p) as usize;

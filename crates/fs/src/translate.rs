@@ -23,7 +23,8 @@ pub fn attributes(kind: NodeKind) -> u32 {
 }
 
 pub fn allocation_size(size: u64) -> u64 {
-    size.div_ceil(ALLOCATION_UNIT).saturating_mul(ALLOCATION_UNIT)
+    size.div_ceil(ALLOCATION_UNIT)
+        .saturating_mul(ALLOCATION_UNIT)
 }
 
 /// `CreateOptions` says what the caller insists on.
@@ -91,7 +92,7 @@ mod tests {
         assert_eq!(allocation_size(1), 4096);
         assert_eq!(allocation_size(4096), 4096);
         assert_eq!(allocation_size(4097), 8192);
-        assert_eq!(allocation_size(u64::MAX), u64::MAX / 4096 * 4096); // saturates, no panic
+        assert_eq!(allocation_size(u64::MAX), u64::MAX); // saturates, no panic
     }
 
     #[test]

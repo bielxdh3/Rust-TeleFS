@@ -22,9 +22,11 @@ pub const NOT_A_DIRECTORY: NtStatus = 0xC000_0103u32 as i32;
 pub const CANCELLED: NtStatus = 0xC000_0120u32 as i32;
 pub const IO_DEVICE_ERROR: NtStatus = 0xC000_0185u32 as i32;
 pub const UNSUCCESSFUL: NtStatus = 0xC000_0001u32 as i32;
+pub const NOT_SUPPORTED: NtStatus = 0xC000_00BBu32 as i32;
+pub const WRONG_PASSWORD: NtStatus = 0xC000_006Au32 as i32;
 
 /// Every `ErrorKind`, so tests can prove the table is total.
-pub const ALL_KINDS: [ErrorKind; 16] = [
+pub const ALL_KINDS: [ErrorKind; 19] = [
     ErrorKind::NotFound,
     ErrorKind::AlreadyExists,
     ErrorKind::InvalidName,
@@ -41,6 +43,9 @@ pub const ALL_KINDS: [ErrorKind; 16] = [
     ErrorKind::InvalidMove,
     ErrorKind::BadHandle,
     ErrorKind::UnsupportedSchema,
+    ErrorKind::NeedsStaging,
+    ErrorKind::BadPassword,
+    ErrorKind::KeyUnavailable,
 ];
 
 pub fn status_of(kind: ErrorKind) -> NtStatus {
@@ -62,6 +67,11 @@ pub fn status_of(kind: ErrorKind) -> NtStatus {
         ErrorKind::InvalidMove => ACCESS_DENIED,
         ErrorKind::BadHandle => INVALID_HANDLE,
         ErrorKind::UnsupportedSchema => UNSUCCESSFUL,
+        // Direct mode refuses random writes: the application sees "not supported".
+        ErrorKind::NeedsStaging => NOT_SUPPORTED,
+        ErrorKind::BadPassword => WRONG_PASSWORD,
+        // Encrypted volume whose key is not unlocked.
+        ErrorKind::KeyUnavailable => ACCESS_DENIED,
     }
 }
 
@@ -95,8 +105,14 @@ mod tests {
         assert_eq!(status_of(ErrorKind::IsADirectory), 0xC000_00BAu32 as i32);
         assert_eq!(status_of(ErrorKind::NotADirectory), 0xC000_0103u32 as i32);
         assert_eq!(status_of(ErrorKind::BadHandle), 0xC000_0008u32 as i32);
-        assert_eq!(status_of_for_create(ErrorKind::NotFound), 0xC000_003Au32 as i32);
-        assert_eq!(status_of_for_create(ErrorKind::NoSpace), status_of(ErrorKind::NoSpace));
+        assert_eq!(
+            status_of_for_create(ErrorKind::NotFound),
+            0xC000_003Au32 as i32
+        );
+        assert_eq!(
+            status_of_for_create(ErrorKind::NoSpace),
+            status_of(ErrorKind::NoSpace)
+        );
     }
 
     #[test]

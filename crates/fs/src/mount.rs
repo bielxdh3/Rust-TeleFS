@@ -80,7 +80,11 @@ pub struct Mount<S: RemoteStorage> {
 unsafe impl<S: RemoteStorage> Send for Mount<S> {}
 
 fn chk(op: &'static str, status: i32) -> Result<(), MountError> {
-    if status < 0 { Err(MountError::Status { op, status }) } else { Ok(()) }
+    if status < 0 {
+        Err(MountError::Status { op, status })
+    } else {
+        Ok(())
+    }
 }
 
 impl<S: RemoteStorage> Mount<S> {
@@ -175,7 +179,8 @@ impl<S: RemoteStorage> Mount<S> {
             return Err(fail("FspFileSystemSetMountPoint", rc));
         }
         // SAFETY: as above; `0` threads would mean WinFsp's default.
-        let rc = unsafe { (shared.api.FspFileSystemStartDispatcher)(fs, opts.threads.clamp(1, 32)) };
+        let rc =
+            unsafe { (shared.api.FspFileSystemStartDispatcher)(fs, opts.threads.clamp(1, 32)) };
         if rc < 0 {
             // SAFETY: mount point was set.
             unsafe { (shared.api.FspFileSystemRemoveMountPoint)(fs) };
@@ -190,7 +195,14 @@ impl<S: RemoteStorage> Mount<S> {
             }
             String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
         };
-        Ok(Self { fs, shared, mount_point, drain_timeout: opts.drain_timeout, rt: own_rt, stopped: false })
+        Ok(Self {
+            fs,
+            shared,
+            mount_point,
+            drain_timeout: opts.drain_timeout,
+            rt: own_rt,
+            stopped: false,
+        })
     }
 
     /// The mount point actually used (`"Y:"`, or the directory).
@@ -206,7 +218,10 @@ impl<S: RemoteStorage> Mount<S> {
     /// Wait for open handles to drain, stop the dispatcher and remove the mount point.
     pub fn unmount(&mut self) -> UnmountReport {
         if self.stopped {
-            return UnmountReport { drained: true, open_handles_left: 0 };
+            return UnmountReport {
+                drained: true,
+                open_handles_left: 0,
+            };
         }
         self.stopped = true;
         let deadline = Instant::now() + self.drain_timeout;
@@ -225,7 +240,10 @@ impl<S: RemoteStorage> Mount<S> {
         if let Some(rt) = self.rt.take() {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
-        UnmountReport { drained: left == 0, open_handles_left: left }
+        UnmountReport {
+            drained: left == 0,
+            open_handles_left: left,
+        }
     }
 }
 
