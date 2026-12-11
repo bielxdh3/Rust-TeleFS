@@ -423,6 +423,10 @@ impl<T: Transport> TelegramStorage<T> {
         Ok(parts.concat())
     }
 
+    pub(crate) fn transport(&self) -> &Arc<T> {
+        &self.inner.t
+    }
+
     fn own_message(&self, r: &RemoteRef) -> Result<i32, StorageError> {
         let (channel, message) =
             decode_ref(r).ok_or_else(|| permanent("malformed remote reference"))?;
