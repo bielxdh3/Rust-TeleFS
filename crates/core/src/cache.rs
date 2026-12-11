@@ -17,6 +17,9 @@ use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
+const QUARANTINE: &str = "quarantine";
+const QUARANTINE_DAYS: u64 = 7;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheEntry {
     pub dirty: bool,
@@ -58,6 +61,7 @@ impl Cache {
     pub fn open(db: Db, dir: PathBuf, limit: u64) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
         let cache = Self { db, dir, limit };
+        cache.purge_quarantine();
         let on_disk: HashSet<String> = std::fs::read_dir(&cache.dir)?
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .collect();
@@ -71,7 +75,9 @@ impl Cache {
                 .map(|(n, _)| cache.file_name(*n as u64))
                 .collect();
             for stray in on_disk.difference(&known) {
-                let _ = std::fs::remove_file(cache.dir.join(stray));
+                if stray != QUARANTINE {
+                    cache.quarantine(stray);
+                }
             }
             for (n, dirty) in nodes {
                 if !dirty && !on_disk.contains(&cache.file_name(n as u64)) {
@@ -81,6 +87,35 @@ impl Cache {
             Ok(())
         })?;
         Ok(cache)
+    }
+
+    /// Keep a file nobody claims instead of deleting it: after a power loss it may hold the
+    /// only copy of data whose bookkeeping was not yet durable.
+    fn quarantine(&self, name: &str) {
+        let dir = self.dir.join(QUARANTINE);
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let _ = std::fs::rename(
+                self.dir.join(name),
+                dir.join(format!("{name}.{}", now_ms())),
+            );
+        }
+    }
+
+    /// Delete quarantined files older than [`QUARANTINE_DAYS`].
+    fn purge_quarantine(&self) {
+        let Ok(items) = std::fs::read_dir(self.dir.join(QUARANTINE)) else {
+            return;
+        };
+        let limit = std::time::Duration::from_secs(QUARANTINE_DAYS * 24 * 3600);
+        for item in items.flatten() {
+            let old = item
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > limit));
+            if old {
+                let _ = std::fs::remove_file(item.path());
+            }
+        }
     }
 
     pub fn limit(&self) -> u64 {
@@ -280,7 +315,21 @@ impl Cache {
         if let Plan::Done(cached) = plan {
             return Ok(cached);
         }
-        write_all_at(&self.open_file(node, true)?, data, offset)?;
+        let written = self
+            .open_file(node, true)
+            .and_then(|f| write_all_at(&f, data, offset));
+        if let Err(e) = written {
+            // give back the space reserved for a block that never made it to disk
+            let len = data.len() as i64;
+            self.db.with(|c| {
+                c.execute(
+                    "UPDATE cache_entries SET bytes = MAX(bytes - ?1, 0) WHERE node = ?2",
+                    (len, node as i64),
+                )?;
+                Ok(())
+            })?;
+            return Err(e.into());
+        }
         // The block becomes visible only after its bytes are in the file.
         self.db.with(|c| {
             let n = c.execute(
@@ -370,7 +419,15 @@ impl Cache {
             self.db
                 .tx(|c| self.account(c, node, e.version, true, end))?;
         }
-        write_all_at(&self.open_file(node, true)?, data, offset)?;
+        let written = self
+            .open_file(node, true)
+            .and_then(|f| write_all_at(&f, data, offset));
+        if let Err(err) = written {
+            // never claim bytes that were not written (clean data evicted for them stays evicted)
+            self.db
+                .tx(|c| self.account(c, node, e.version, true, e.bytes))?;
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -378,7 +435,11 @@ impl Cache {
         let e = self.dirty_entry(node)?;
         self.db
             .tx(|c| self.account(c, node, e.version, true, len))?;
-        self.open_file(node, true)?.set_len(len)?;
+        if let Err(err) = self.open_file(node, true).and_then(|f| f.set_len(len)) {
+            self.db
+                .tx(|c| self.account(c, node, e.version, true, e.bytes))?;
+            return Err(err.into());
+        }
         Ok(())
     }
 
