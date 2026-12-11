@@ -1,4 +1,4 @@
-﻿//! Minimal, hand-written WinFsp FFI (layouts verified against the public WinFsp
+//! Minimal, hand-written WinFsp FFI (layouts verified against the public WinFsp
 //! headers `winfsp/winfsp.h` and `winfsp/fsctl.h`, including their static asserts:
 //! VOLUME_PARAMS = 504, VOLUME_INFO = 88, FILE_INFO = 72, DIR_INFO = 104,
 //! FSP_FILE_SYSTEM_INTERFACE = 64 pointers).

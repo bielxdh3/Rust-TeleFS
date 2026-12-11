@@ -11,10 +11,6 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(Some(0)).collect()
-}
-
 /// String form (`S-1-5-21-...`) of the SID of the current process token.
 fn current_user_sid() -> Option<String> {
     // SAFETY: standard token query; every buffer is sized from the first GetTokenInformation call
@@ -51,7 +47,7 @@ fn current_user_sid() -> Option<String> {
 pub fn volume_descriptor() -> Result<Vec<u8>, String> {
     let sid = current_user_sid().ok_or("cannot read the current user SID")?;
     let sddl = format!("O:{sid}G:{sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})");
-    let w = wide(&sddl);
+    let w = winfsp_sys::wide(&sddl);
     let mut p: *mut c_void = std::ptr::null_mut();
     // SAFETY: valid NUL-terminated SDDL; on success `p` is a LocalAlloc'd self-relative descriptor.
     unsafe {
