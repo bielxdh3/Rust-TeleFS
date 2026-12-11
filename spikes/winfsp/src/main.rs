@@ -1,6 +1,6 @@
-﻿//! Spike: mount a tiny read-only in-memory filesystem through our own WinFsp FFI,
-//! list/read it from PowerShell, unmount. Drive letter is picked by WinFsp ("*" =
-//! first free letter searching from Z downwards), so T: is never touched.
+//! Spike: serve a tiny read-only in-memory filesystem through our own WinFsp FFI at a DIRECTORY
+//! mount point. It never does I/O on its own volume; an external client (cmd, PowerShell,
+//! Explorer) lists and reads it. 30 s watchdog; `quit` on stdin unmounts.
 
 mod ffi;
 
@@ -179,7 +179,34 @@ fn build_sd() -> Vec<u8> {
     }
 }
 
+/// Hard limit on the spike's life: it unmounts and exits by then.
+const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn hard_exit(code: u32) -> ! {
+    // SAFETY: terminates this process; exit() could block behind the same stuck I/O.
+    unsafe { TerminateProcess(GetCurrentProcess(), code) };
+    std::process::abort()
+}
+
+/// Usage: `spike-winfsp --mount <directory>`; type `quit` (or close stdin) to unmount.
+/// Rules (the file system process must never touch its own volume): no drive letters, no I/O on
+/// the mount from this process, a 30 s watchdog, and a minimal IrpTimeout so the driver gives up
+/// on a dead server.
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mount_dir = match args.iter().position(|a| a == "--mount").and_then(|i| args.get(i + 1)) {
+        Some(m) => m.clone(),
+        None => {
+            eprintln!("usage: spike-winfsp --mount <directory>");
+            std::process::exit(2);
+        }
+    };
+    let m = mount_dir.trim_end_matches(['\\', '/']);
+    if m == "*" || (m.len() == 2 && m.ends_with(':')) {
+        eprintln!("refusing to mount on a drive letter: use a directory");
+        std::process::exit(2);
+    }
+    let started = std::time::Instant::now();
     let api = match Api::load() {
         Ok(a) => a,
         Err(e) => {
@@ -187,12 +214,6 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let mut ver = 0u32;
-    if let Some(f) = api.FspVersion {
-        // SAFETY: out-pointer is a valid u32.
-        unsafe { f(&mut ver) };
-        println!("WinFsp version word: {:#010x} ({}.{})", ver, ver >> 16, ver & 0xffff);
-    }
     let _ = G.set(Global { api, sd: build_sd(), now: filetime_now() });
     let api = &g().api;
 
@@ -205,6 +226,7 @@ fn main() {
     vp.VolumeCreationTime = g().now;
     vp.VolumeSerialNumber = 0x7e1e_f500;
     vp.FileInfoTimeout = 1000;
+    vp.IrpTimeout = 60_000; // the minimum the driver accepts
     vp.Flags0 = VP_CASE_PRESERVED_NAMES | VP_UNICODE_ON_DISK | VP_PERSISTENT_ACLS | VP_READ_ONLY_VOLUME | VP_FLUSH_AND_PURGE_ON_CLEANUP | VP_UM_FILE_CONTEXT_IS_USER_CONTEXT2;
     for (i, c) in "TeleFS".encode_utf16().enumerate() {
         vp.FileSystemName[i] = c;
@@ -227,69 +249,60 @@ fn main() {
     // SAFETY: vp/iface outlive the filesystem (iface is leaked on purpose: WinFsp keeps the pointer).
     let iface: &'static FsInterface = Box::leak(Box::new(iface));
     let st = unsafe { (api.FspFileSystemCreate)(dev.as_mut_ptr(), &vp, iface, &mut fs) };
-    println!("FspFileSystemCreate -> {st:#010x}");
     if st < 0 {
+        eprintln!("FspFileSystemCreate -> {st:#010x}");
         std::process::exit(1);
     }
-    if std::env::var_os("SPIKE_DEBUG").is_some() {
-        unsafe {
-            (api.FspDebugLogSetHandle)(GetStdHandle(-12i32 as u32));
-            (api.FspFileSystemSetDebugLogF)(fs, u32::MAX);
-        }
-    }
-    let mut mp = wide("*:");
+    let mut mp = wide(&mount_dir);
     let st = unsafe { (api.FspFileSystemSetMountPoint)(fs, mp.as_mut_ptr()) };
-    println!("SetMountPoint(*:) -> {st:#010x}");
     if st < 0 {
+        eprintln!("SetMountPoint -> {st:#010x}");
         unsafe { (api.FspFileSystemDelete)(fs) };
         std::process::exit(1);
     }
-    let mount = unsafe { pwstr((api.FspFileSystemMountPointF)(fs)) };
-    println!("mounted at {mount}");
-    let st = unsafe { (api.FspFileSystemStartDispatcher)(fs, 0) };
-    println!("StartDispatcher -> {st:#010x}");
-
-    if st >= 0 {
-        // In-process check first (same session, plain std::fs through the driver).
-        let root = format!("{mount}\\");
-        let names: Vec<_> = std::fs::read_dir(&root).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
-        println!("std::fs list {root} -> {names:?}");
-        println!("std::fs read -> {:?}", std::fs::read_to_string(format!("{root}{FILE_NAME}")));
-        if std::env::var_os("SPIKE_STRESS").is_some() {
-            // Overlapping opens of one name from several threads: the case that corrupted the heap
-            // when each open got its own FileContext without UmFileContextIsUserContext2.
-            let hs: Vec<_> = (0..8).map(|_| { let (r, f) = (root.clone(), format!("{root}{FILE_NAME}")); std::thread::spawn(move || for _ in 0..40 {
-                let a = std::fs::File::open(&f).unwrap(); let b = std::fs::File::open(&f).unwrap();
-                let _ = std::fs::read_dir(&r).unwrap().count(); drop(a); drop(b); }) }).collect();
-            for h in hs { h.join().unwrap(); }
-            println!("stress: overlapping opens done");
-        }
-        {
-            let o = std::process::Command::new("cmd").args(["/c", &format!("dir {mount}\\ & type {mount}\\{FILE_NAME}")])
-                .stdin(std::process::Stdio::null()).output().expect("cmd");
-            println!("cmd:\n{}", String::from_utf8_lossy(&o.stdout));
-        }
-        if std::env::var_os("SPIKE_PS").is_some() { // opt-in: see DECISOES.md (PowerShell client made exit flaky)
-        let script = format!(
-            "Get-ChildItem -LiteralPath '{m}\\' | Format-Table Name,Length,Attributes -Auto | Out-String; \
-             'content: ' + [IO.File]::ReadAllText('{m}\\{f}')",
-            m = mount, f = FILE_NAME
-        );
-        let out = std::process::Command::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .expect("powershell");
-        println!("--- powershell stdout ---\n{}", String::from_utf8_lossy(&out.stdout));
-        println!("--- powershell stderr ---\n{}", String::from_utf8_lossy(&out.stderr));
-        }
+    let st = unsafe { (api.FspFileSystemStartDispatcher)(fs, 4) };
+    if st < 0 {
+        eprintln!("StartDispatcher -> {st:#010x}");
+        unsafe { (api.FspFileSystemDelete)(fs) };
+        std::process::exit(1);
     }
+    println!("READY {mount_dir}");
 
-    // SAFETY: stop dispatcher first, then delete (removes the mount point).
-    unsafe {
-        (api.FspFileSystemStopDispatcher)(fs);
-        (api.FspFileSystemDelete)(fs);
+    // Wait for `quit`/EOF on stdin or for the watchdog; an external client does the I/O.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if line.trim() == "quit" => break,
+                Ok(_) => {}
+            }
+        }
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(WATCHDOG.saturating_sub(started.elapsed()));
+
+    // Unmount on a helper thread; if it stalls, terminate instead of hanging.
+    struct SendFs(*mut FspFileSystem);
+    // SAFETY: only used by the unmount thread after the main thread stops touching it.
+    unsafe impl Send for SendFs {}
+    let fsp = SendFs(fs);
+    let (dtx, drx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let fsp = fsp;
+        // SAFETY: stop first (waits for in-flight callbacks), then delete (removes the mount point).
+        unsafe {
+            (g().api.FspFileSystemStopDispatcher)(fsp.0);
+            (g().api.FspFileSystemDelete)(fsp.0);
+        }
+        let _ = dtx.send(());
+    });
+    if drx.recv_timeout(std::time::Duration::from_secs(10)).is_ok() {
+        println!("unmounted");
+        hard_exit(0);
     }
-    println!("unmounted; exists={}", std::path::Path::new(&format!("{mount}\\")).exists());
-    
+    eprintln!("unmount did not finish: terminating");
+    hard_exit(4);
 }
