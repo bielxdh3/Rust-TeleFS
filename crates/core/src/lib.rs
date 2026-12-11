@@ -3,10 +3,12 @@
 
 pub mod cache;
 pub mod catalog;
+pub mod crypto;
 pub mod db;
 pub mod error;
 mod fsio;
 pub mod path;
 pub mod queue;
 pub mod storage;
+mod stream;
 pub mod volume;

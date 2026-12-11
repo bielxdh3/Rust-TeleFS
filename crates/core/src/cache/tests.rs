@@ -31,7 +31,7 @@ impl Fx {
     }
     fn clean(&self, node: u64, idx: u32, len: usize) -> bool {
         self.cache
-            .put_clean_part(node, 1, idx, idx as u64 * len as u64, &vec![1u8; len])
+            .put_clean_block(node, 1, idx as u64 * len as u64, &vec![1u8; len])
             .unwrap()
     }
 }
@@ -83,10 +83,10 @@ fn clean_data_is_evicted_lru_to_make_room() {
     assert!(f.clean(a, 0, 400));
     assert!(f.clean(b, 0, 400));
     std::thread::sleep(std::time::Duration::from_millis(5));
-    assert!(f.cache.has_part(a, 1, 0).unwrap()); // touch a: b is now least recently used
+    assert!(f.cache.has_block(a, 1, 0).unwrap()); // touch a: b is now least recently used
     f.dirty(c, 500); // needs 300 freed: evicts b only
-    assert!(f.cache.has_part(a, 1, 0).unwrap());
-    assert!(!f.cache.has_part(b, 1, 0).unwrap());
+    assert!(f.cache.has_block(a, 1, 0).unwrap());
+    assert!(!f.cache.has_block(b, 1, 0).unwrap());
     assert!(f.cache.read(b, 0, 1).unwrap().is_none());
 }
 
@@ -97,7 +97,7 @@ fn dirty_entries_are_never_evicted() {
     f.dirty(a, 600);
     assert!(f.clean(b, 0, 300));
     f.dirty(c, 200); // evicts clean b
-    assert!(!f.cache.has_part(b, 1, 0).unwrap());
+    assert!(!f.cache.has_block(b, 1, 0).unwrap());
     f.cache.make_dirty(d, 0, 0).unwrap();
     assert_eq!(
         f.cache.write_dirty(d, 0, &[0u8; 300]).unwrap_err().kind(),
@@ -114,7 +114,7 @@ fn clean_part_that_does_not_fit_is_skipped_not_an_error() {
     let (a, b) = (f.node("a"), f.node("b"));
     f.dirty(a, 900);
     assert!(!f.clean(b, 0, 200));
-    assert!(!f.cache.has_part(b, 1, 0).unwrap());
+    assert!(!f.cache.has_block(b, 1, 0).unwrap());
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn make_dirty_converts_clean_entry_and_forgets_part_map() {
     f.cache.make_dirty(a, 1, 100).unwrap();
     let e = f.cache.entry(a).unwrap().unwrap();
     assert!((e.dirty, e.bytes, e.version) == (true, 100, 1));
-    assert!(!f.cache.has_part(a, 1, 0).unwrap());
+    assert!(!f.cache.has_block(a, 1, 0).unwrap());
     assert_eq!(f.cache.read(a, 0, 100).unwrap().unwrap(), vec![1u8; 100]);
 }
 
@@ -134,22 +134,23 @@ fn new_version_resets_clean_entry() {
     let f = fx(1000);
     let a = f.node("a");
     assert!(f.clean(a, 0, 100));
-    assert!(f.cache.put_clean_part(a, 2, 0, 0, &[9u8; 50]).unwrap());
-    assert!(!f.cache.has_part(a, 1, 0).unwrap());
-    assert!(f.cache.has_part(a, 2, 0).unwrap());
+    assert!(f.cache.put_clean_block(a, 2, 0, &[9u8; 50]).unwrap());
+    assert!(!f.cache.has_block(a, 1, 0).unwrap());
+    assert!(f.cache.has_block(a, 2, 0).unwrap());
     assert_eq!(f.cache.stats().unwrap().used, 50);
 }
 
 #[test]
-fn mark_clean_tx_publishes_dirty_entry_as_clean_parts() {
+fn mark_clean_tx_publishes_dirty_entry_as_clean_blocks() {
     let f = fx(1000);
     let a = f.node("a");
     f.dirty(a, 100);
-    f.db.tx(|c| Cache::mark_clean_tx(c, a, 3, 2, 100)).unwrap();
+    f.db.tx(|c| Cache::mark_clean_tx(c, a, 3, 100, [0, 50]))
+        .unwrap();
     let e = f.cache.entry(a).unwrap().unwrap();
     assert!((e.dirty, e.version, e.bytes) == (false, 3, 100));
-    assert!(f.cache.has_part(a, 3, 0).unwrap() && f.cache.has_part(a, 3, 1).unwrap());
-    assert!(!f.cache.has_part(a, 3, 2).unwrap());
+    assert!(f.cache.has_block(a, 3, 0).unwrap() && f.cache.has_block(a, 3, 50).unwrap());
+    assert!(!f.cache.has_block(a, 3, 100).unwrap());
 }
 
 #[test]
@@ -196,4 +197,26 @@ fn missing_file_of_dirty_entry_is_an_integrity_error() {
         f.cache.read(a, 0, 10).unwrap_err().kind(),
         ErrorKind::Integrity
     );
+}
+
+#[test]
+fn convert_to_dirty_refuses_incomplete_or_evicted_entries() {
+    let f = fx(1000);
+    let a = f.node("a");
+    // evicted between the completeness check and the conversion: must not invent zeros
+    assert!(!f.cache.convert_to_dirty(a, 1, 300, 3).unwrap());
+    assert!(f.cache.entry(a).unwrap().is_none());
+    // partially cached
+    assert!(f.clean(a, 0, 100) && f.clean(a, 1, 100));
+    assert!(!f.cache.convert_to_dirty(a, 1, 300, 3).unwrap());
+    assert!(!f.cache.entry(a).unwrap().unwrap().dirty);
+    // complete: converted, bytes kept
+    assert!(f.clean(a, 2, 100));
+    assert!(f.cache.convert_to_dirty(a, 1, 300, 3).unwrap());
+    assert_eq!(f.cache.read(a, 0, 300).unwrap().unwrap(), vec![1u8; 300]);
+    assert!(f.cache.entry(a).unwrap().unwrap().dirty);
+    // nothing published: a fresh empty entry is fine
+    let b = f.node("b");
+    assert!(f.cache.convert_to_dirty(b, 0, 0, 0).unwrap());
+    assert!(f.cache.entry(b).unwrap().unwrap().dirty);
 }
