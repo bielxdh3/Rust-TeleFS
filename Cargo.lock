@@ -623,6 +623,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "windows-sys 0.101.0",
  "zeroize",
 ]
 

@@ -61,6 +61,7 @@ pub enum ErrorKind {
     NeedsStaging,
     BadPassword,
     KeyUnavailable,
+    TooLarge,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -99,6 +100,8 @@ pub enum CoreError {
     BadPassword,
     #[error("the part is encrypted but no key was supplied")]
     KeyUnavailable,
+    #[error("the file would exceed the supported maximum size")]
+    TooLarge,
     #[error("database schema version {0} is newer than this build supports")]
     UnsupportedSchema(u32),
 }
@@ -125,6 +128,7 @@ impl CoreError {
             Self::NeedsStaging => ErrorKind::NeedsStaging,
             Self::BadPassword => ErrorKind::BadPassword,
             Self::KeyUnavailable => ErrorKind::KeyUnavailable,
+            Self::TooLarge => ErrorKind::TooLarge,
         }
     }
 }
