@@ -195,6 +195,18 @@ impl Cache {
         })
     }
 
+    /// Number of parts of the published `version` present in the cache.
+    pub fn cached_part_count(&self, node: NodeId, version: u64) -> Result<u64> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM cache_parts p JOIN cache_entries e ON e.node = p.node
+                 WHERE p.node = ?1 AND e.version = ?2 AND e.dirty = 0",
+                (node as i64, version as i64),
+                |r| r.get::<_, i64>(0),
+            )? as u64)
+        })
+    }
+
     /// Read `len` bytes at `offset` (zero filled past the physical end). `None` when the
     /// node has no cache file. A dirty entry without its file is an integrity error.
     pub fn read(&self, node: NodeId, offset: u64, len: usize) -> Result<Option<Vec<u8>>> {

@@ -1,0 +1,96 @@
+#![allow(dead_code)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use telefs_core::queue::QueueConfig;
+use telefs_core::storage::MemoryStorage;
+use telefs_core::volume::{Handle, UploadOutcome, Volume, VolumeConfig};
+
+pub type Vol = Volume<MemoryStorage>;
+
+pub struct Fx {
+    pub dir: tempfile::TempDir,
+    pub storage: Arc<MemoryStorage>,
+    pub vol: Vol,
+    pub cfg: VolumeConfig,
+}
+
+pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
+    VolumeConfig {
+        cache_limit,
+        part_size,
+        queue: QueueConfig {
+            retry_base: Duration::ZERO,
+            max_attempts: 4,
+        },
+        max_remote_concurrency: 4,
+    }
+}
+
+impl Fx {
+    pub fn new(part_size: u64, cache_limit: u64) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(MemoryStorage::new());
+        let cfg = config(part_size, cache_limit);
+        let vol = Volume::open(&dir.path().join("vol"), storage.clone(), cfg.clone()).unwrap();
+        Self {
+            dir,
+            storage,
+            vol,
+            cfg,
+        }
+    }
+
+    pub fn root(&self) -> PathBuf {
+        self.dir.path().join("vol")
+    }
+
+    /// Drop the open volume (closing its files), as a process exit would.
+    fn close(&mut self) {
+        let parked = Volume::open(
+            &self.dir.path().join("parked"),
+            self.storage.clone(),
+            self.cfg.clone(),
+        )
+        .unwrap();
+        drop(std::mem::replace(&mut self.vol, parked));
+    }
+
+    /// Simulate a restart: drop the volume and open the same directory again.
+    pub fn reopen(&mut self) {
+        self.close();
+        self.vol = Volume::open(&self.root(), self.storage.clone(), self.cfg.clone()).unwrap();
+    }
+
+    /// Restart with an empty cache directory, so every read must come from the remote.
+    pub fn reopen_with_cold_cache(&mut self) {
+        self.close();
+        for e in std::fs::read_dir(self.root().join("cache")).unwrap() {
+            std::fs::remove_file(e.unwrap().path()).unwrap();
+        }
+        self.vol = Volume::open(&self.root(), self.storage.clone(), self.cfg.clone()).unwrap();
+    }
+
+    /// Write `data` to a new file and flush it; returns the open handle.
+    pub async fn put_file(&self, path: &str, data: &[u8]) -> Handle {
+        let h = self.vol.create(path).unwrap();
+        self.vol.write(h, 0, data).await.unwrap();
+        self.vol.flush(h).unwrap();
+        h
+    }
+
+    pub async fn upload_all(&self) {
+        let reports = self.vol.run_uploads(2).await.unwrap();
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.outcome == UploadOutcome::Confirmed),
+            "{reports:?}"
+        );
+    }
+}
+
+pub fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
