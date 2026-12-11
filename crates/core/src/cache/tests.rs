@@ -314,13 +314,27 @@ fn the_unsynced_flag_tracks_writes_since_the_last_fsync() {
     let f = fx(1000);
     let a = f.node("a");
     f.dirty(a, 10);
-    assert!(!f.cache.entry(a).unwrap().unwrap().unsynced);
+    assert!(
+        f.cache.entry(a).unwrap().unwrap().unsynced,
+        "new dirty data starts unsynced"
+    );
+    let commits = f.db.durable_commits();
     f.cache.mark_unsynced(a).unwrap();
-    assert!(f.cache.entry(a).unwrap().unwrap().unsynced);
+    assert_eq!(
+        f.db.durable_commits(),
+        commits,
+        "already flagged: no commit needed"
+    );
     f.cache.fsync(a).unwrap();
     f.cache.mark_synced(a).unwrap();
     assert!(!f.cache.entry(a).unwrap().unwrap().unsynced);
     f.cache.mark_unsynced(a).unwrap();
+    assert!(f.cache.entry(a).unwrap().unwrap().unsynced);
+    assert_eq!(
+        f.db.durable_commits(),
+        commits + 2,
+        "marking synced and unsynced again are durable"
+    );
     f.db.tx(|c| Cache::mark_clean_tx(c, a, 1, 10, [0])).unwrap();
     assert!(
         !f.cache.entry(a).unwrap().unwrap().unsynced,
