@@ -1718,6 +1718,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "telefs-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "telefs-telegram"
 version = "0.1.0"
 dependencies = [
