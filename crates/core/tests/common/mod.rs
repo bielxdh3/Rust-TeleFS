@@ -22,6 +22,7 @@ pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
     VolumeConfig {
         purge_grace: Duration::ZERO,
         direct_mode: false,
+        boot_id: None,
         cache_limit,
         part_size,
         block_size: 256,
