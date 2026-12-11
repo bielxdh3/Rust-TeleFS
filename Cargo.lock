@@ -1688,6 +1688,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "telefs-boot"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "telefs-core"
 version = "0.1.0"
 dependencies = [
@@ -1701,7 +1708,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "windows-sys 0.101.0",
  "zeroize",
 ]
 

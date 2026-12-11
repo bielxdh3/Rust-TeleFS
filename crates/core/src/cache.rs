@@ -22,6 +22,8 @@ const QUARANTINE_DAYS: u64 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheEntry {
+    /// Written since the last fsync (see `Cache::mark_unsynced`).
+    pub unsynced: bool,
     pub dirty: bool,
     /// Logical length when dirty, sum of cached block lengths when clean.
     pub bytes: u64,
@@ -39,17 +41,19 @@ pub struct Cache {
     db: Db,
     dir: PathBuf,
     limit: u64,
+    fsyncs: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
     Ok(c.query_row(
-        "SELECT dirty, bytes, version FROM cache_entries WHERE node = ?1",
+        "SELECT dirty, bytes, version, unsynced FROM cache_entries WHERE node = ?1",
         [node as i64],
         |r| {
             Ok(CacheEntry {
                 dirty: r.get::<_, i64>(0)? != 0,
                 bytes: r.get::<_, i64>(1)? as u64,
                 version: r.get::<_, i64>(2)? as u64,
+                unsynced: r.get::<_, i64>(3)? != 0,
             })
         },
     )
@@ -60,7 +64,12 @@ impl Cache {
     /// Open the cache directory, dropping stray files and clean entries whose file is gone.
     pub fn open(db: Db, dir: PathBuf, limit: u64) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        let cache = Self { db, dir, limit };
+        let cache = Self {
+            db,
+            dir,
+            limit,
+            fsyncs: Default::default(),
+        };
         cache.purge_quarantine();
         let on_disk: HashSet<String> = std::fs::read_dir(&cache.dir)?
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -133,6 +142,11 @@ impl Cache {
             .create(create)
             .truncate(false)
             .open(self.dir.join(self.file_name(node)))
+    }
+
+    /// Number of fsyncs of cache files so far.
+    pub fn fsync_count(&self) -> u64 {
+        self.fsyncs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Open the node's cache file for positional reads.
@@ -215,8 +229,11 @@ impl Cache {
             }
         }
         c.execute(
-            "INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(node) DO UPDATE SET dirty = ?2, bytes = ?3, version = ?4, last_access = ?5",
+            // New dirty data starts out unsynced (its bytes have not been fsynced yet).
+            "INSERT INTO cache_entries(node, dirty, bytes, version, last_access, unsynced)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?2)
+             ON CONFLICT(node) DO UPDATE SET dirty = ?2, bytes = ?3, version = ?4, last_access = ?5,
+                 unsynced = CASE WHEN ?2 = 1 AND cache_entries.dirty = 0 THEN 1 ELSE cache_entries.unsynced END",
             (node as i64, dirty, bytes as i64, version as i64, now_ms()),
         )?;
         Ok(())
@@ -414,15 +431,14 @@ impl Cache {
 
     pub fn write_dirty(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<()> {
         let e = self.dirty_entry(node)?;
+        // A lost file must not be replaced by a sparse one: that would invent zeros.
+        let file = self.open_read(node)?;
         let end = offset + data.len() as u64;
         if end > e.bytes {
             self.db
                 .tx(|c| self.account(c, node, e.version, true, end))?;
         }
-        let written = self
-            .open_file(node, true)
-            .and_then(|f| write_all_at(&f, data, offset));
-        if let Err(err) = written {
+        if let Err(err) = write_all_at(&file, data, offset) {
             // never claim bytes that were not written (clean data evicted for them stays evicted)
             self.db
                 .tx(|c| self.account(c, node, e.version, true, e.bytes))?;
@@ -431,14 +447,50 @@ impl Cache {
         Ok(())
     }
 
+    /// Resize the dirty file. Only `len == 0`, which discards everything anyway, may create
+    /// a missing file; otherwise a lost file is an integrity error.
     pub fn set_len_dirty(&self, node: NodeId, len: u64) -> Result<()> {
         let e = self.dirty_entry(node)?;
+        let file = if len == 0 {
+            self.open_file(node, true)?
+        } else {
+            self.open_read(node)?
+        };
         self.db
             .tx(|c| self.account(c, node, e.version, true, len))?;
-        if let Err(err) = self.open_file(node, true).and_then(|f| f.set_len(len)) {
+        if let Err(err) = file.set_len(len) {
             self.db
                 .tx(|c| self.account(c, node, e.version, true, e.bytes))?;
             return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Dirty bytes were (or are about to be) written without an fsync. Durable on return, so
+    /// that recovery after a power loss knows the file may be damaged. Idempotent.
+    pub fn mark_unsynced(&self, node: NodeId) -> Result<()> {
+        if self.entry(node)?.is_none_or(|e| e.unsynced) {
+            return Ok(()); // new dirty data is created unsynced: no commit needed
+        }
+        self.db.tx_durable(|c| {
+            c.execute(
+                "UPDATE cache_entries SET unsynced = 1 WHERE node = ?1 AND unsynced = 0",
+                [node as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The file was fsynced after the last write.
+    pub fn mark_synced(&self, node: NodeId) -> Result<()> {
+        if self.entry(node)?.is_some_and(|e| e.unsynced) {
+            self.db.tx_durable(|c| {
+                c.execute(
+                    "UPDATE cache_entries SET unsynced = 0 WHERE node = ?1",
+                    [node as i64],
+                )?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -452,7 +504,11 @@ impl Cache {
     /// Flush the node's cache file to stable storage.
     pub fn fsync(&self, node: NodeId) -> Result<()> {
         match self.open_file(node, false) {
-            Ok(f) => Ok(f.sync_all()?),
+            Ok(f) => {
+                self.fsyncs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(f.sync_all()?)
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -472,7 +528,7 @@ impl Cache {
         blocks: impl IntoIterator<Item = u64>,
     ) -> Result<()> {
         c.execute(
-            "UPDATE cache_entries SET dirty = 0, version = ?1, bytes = ?2, last_access = ?3 WHERE node = ?4",
+            "UPDATE cache_entries SET dirty = 0, unsynced = 0, version = ?1, bytes = ?2, last_access = ?3 WHERE node = ?4",
             (version as i64, size as i64, now_ms(), node as i64),
         )?;
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
