@@ -2,3 +2,4 @@
 //! No network and no Windows-only APIs.
 
 pub mod error;
+pub mod path;
