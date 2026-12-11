@@ -52,6 +52,16 @@ pub fn save_drives(path: &Path, drives: &[DriveRecord]) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+/// Config every mounted volume is opened with. `boot_id` lets core notice a reboot and mark
+/// unflushed data `unverified` instead of uploading possibly damaged bytes.
+pub fn volume_config(cache_limit: u64) -> telefs_core::volume::VolumeConfig {
+    telefs_core::volume::VolumeConfig {
+        cache_limit,
+        boot_id: telefs_boot::current_boot_id(),
+        ..Default::default()
+    }
+}
+
 /// New drive id: 16 random bytes in lowercase hex (valid per `valid_drive_id`).
 pub fn new_drive_id() -> String {
     let mut b = [0u8; 8];
@@ -114,6 +124,17 @@ mod tests {
         assert!(load_drives(&p).is_err());
         std::fs::write(&p, br#"{"version":9,"drives":[]}"#).unwrap();
         assert!(load_drives(&p).unwrap_err().contains("unsupported"));
+    }
+
+    /// Regression: core only detects a reboot (and marks unflushed data `unverified`) when the caller
+    /// passes the boot id; without it the check silently never runs.
+    #[test]
+    fn volumes_are_opened_with_the_current_boot_id() {
+        let cfg = volume_config(5);
+        assert_eq!(cfg.cache_limit, 5);
+        assert_eq!(cfg.boot_id, telefs_boot::current_boot_id());
+        #[cfg(windows)]
+        assert!(cfg.boot_id.is_some(), "Windows always has a boot id");
     }
 
     #[test]

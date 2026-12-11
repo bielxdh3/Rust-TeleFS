@@ -6,6 +6,7 @@
 use crate::error::{CoreError, Result};
 use rusqlite::Connection;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,10 +17,16 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v3.sql"),
     include_str!("schema_v4.sql"),
     include_str!("schema_v5.sql"),
+    include_str!("schema_v6.sql"),
+    include_str!("schema_v7.sql"),
+    include_str!("schema_v8.sql"),
 ];
 
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+    durable_commits: Arc<AtomicU64>,
+}
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -35,41 +42,58 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         migrate(&mut conn)?;
-        Ok(Self(Arc::new(Mutex::new(conn))))
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            durable_commits: Arc::default(),
+        })
     }
 
     /// Write a consistent, self-contained copy of the namespace and part tables to `dest`
-    /// (which must not exist). Local-only state (cache index, upload jobs) is left out.
-    pub fn export_to(&self, dest: &Path) -> Result<()> {
+    /// (which must not exist) and return the time (ms) it was taken. The copy describes the
+    /// PUBLISHED state: file sizes are those of the published versions, so pending extends,
+    /// truncates and unpublished uploads are not part of it. Local-only state (cache index,
+    /// upload jobs) is left out.
+    pub fn export_to(&self, dest: &Path) -> Result<i64> {
         let path = dest
             .to_str()
             .ok_or_else(|| CoreError::InvalidName("non-UTF-8 path".into()))?;
+        let taken = now_ms();
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
             "DELETE FROM cache_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs;
-             UPDATE parts SET state = 'obsolete' WHERE state = 'staged'; VACUUM;",
+             UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
+             UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
+                 WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)
+              WHERE kind = 1;
+             VACUUM;",
         )?;
-        Ok(())
+        Ok(taken)
     }
 
     /// Run `f` without a transaction (reads, single statements).
     pub fn with<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
-        f(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&self.conn.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Run `f` in a transaction: commit on `Ok`, roll back on `Err`.
     pub fn tx<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
-        let mut conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = conn.transaction()?;
         let out = f(&tx)?;
         tx.commit()?;
         Ok(out)
     }
 
+    /// Number of fsynced commits so far (each costs a disk flush: keep them off hot paths).
+    pub fn durable_commits(&self) -> u64 {
+        self.durable_commits.load(Ordering::Relaxed)
+    }
+
     /// Like [`Db::tx`] but the commit is fsynced even in WAL/NORMAL mode (used by `flush`).
     pub fn tx_durable<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
-        let mut conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.durable_commits.fetch_add(1, Ordering::Relaxed);
         conn.pragma_update(None, "synchronous", "FULL")?;
         let out = (|| {
             let tx = conn.transaction()?;
@@ -130,31 +154,6 @@ mod tests {
     }
 
     #[test]
-    fn export_copies_namespace_and_parts_but_not_local_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("c.db")).unwrap();
-        db.with(|c| {
-            c.execute("INSERT INTO nodes(parent, name, name_key, kind, mtime, ctime) VALUES (1, 'f', 'F', 1, 0, 0)", [])?;
-            c.execute("INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (2, 1, 5, 0, 0)", [])?;
-            c.execute("INSERT INTO upload_jobs(node, state, updated_at) VALUES (2, 'queued', 0)", [])?;
-            Ok(())
-        })
-        .unwrap();
-        let out = dir.path().join("snap.db");
-        db.export_to(&out).unwrap();
-        let copy = Connection::open(&out).unwrap();
-        let count = |t: &str| -> i64 {
-            copy.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
-                .unwrap()
-        };
-        assert_eq!(
-            (count("nodes"), count("cache_entries"), count("upload_jobs")),
-            (2, 0, 0)
-        );
-        assert!(db.export_to(&out).is_err(), "never overwrites");
-    }
-
-    #[test]
     fn an_old_database_is_upgraded_through_every_remaining_migration() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.db");
@@ -207,6 +206,31 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn export_copies_namespace_and_parts_but_not_local_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("c.db")).unwrap();
+        db.with(|c| {
+            c.execute("INSERT INTO nodes(parent, name, name_key, kind, mtime, ctime) VALUES (1, 'f', 'F', 1, 0, 0)", [])?;
+            c.execute("INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (2, 1, 5, 0, 0)", [])?;
+            c.execute("INSERT INTO upload_jobs(node, state, updated_at) VALUES (2, 'queued', 0)", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let out = dir.path().join("snap.db");
+        db.export_to(&out).unwrap();
+        let copy = Connection::open(&out).unwrap();
+        let count = |t: &str| -> i64 {
+            copy.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            (count("nodes"), count("cache_entries"), count("upload_jobs")),
+            (2, 0, 0)
+        );
+        assert!(db.export_to(&out).is_err(), "never overwrites");
     }
 
     #[test]

@@ -129,9 +129,10 @@ impl Queue {
         Ok(())
     }
 
-    /// Flushed: staged -> queued, durably.
+    /// Closed or flushed: staged -> queued. Not durable on its own; the cache entry's
+    /// `unsynced` flag is what tells recovery whether the data can be trusted.
     pub fn promote(&self, node: NodeId) -> Result<()> {
-        self.db.tx_durable(|c| {
+        self.db.tx(|c| {
             c.execute(
                 "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'staged'",
                 (now_ms(), node as i64),
@@ -140,12 +141,34 @@ impl Queue {
         })
     }
 
-    /// Crash recovery: interrupted uploads go back to the queue (their data was fsynced when
-    /// flushed). Unflushed `staged` data is queued too, unless the machine `rebooted` since
+    /// An explicit flush, right after the cache file was fsynced: ONE durable commit that
+    /// clears the node's `unsynced` flag and queues its job.
+    pub fn promote_synced(&self, node: NodeId) -> Result<()> {
+        self.db.tx_durable(|c| {
+            c.execute("UPDATE cache_entries SET unsynced = 0 WHERE node = ?1", [node as i64])?;
+            c.execute(
+                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'staged'",
+                (now_ms(), node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Crash recovery: interrupted uploads go back to the queue. After a reboot, jobs whose data
+    /// was written after its last fsync become `unverified`. Unflushed `staged` data is queued too, unless the machine `rebooted` since
     /// the last open: then it may be damaged and becomes `unverified` instead.
     pub fn recover(&self, rebooted: bool) -> Result<()> {
         self.db.tx(|c| {
             let staged = if rebooted { "unverified" } else { "queued" };
+            if rebooted {
+                // data written after its last fsync may be damaged, whatever the job's state
+                c.execute(
+                    "UPDATE upload_jobs SET state = 'unverified', updated_at = ?1
+                     WHERE state IN ('staged', 'queued', 'uploading')
+                       AND node IN (SELECT node FROM cache_entries WHERE dirty = 1 AND unsynced = 1)",
+                    [now_ms()],
+                )?;
+            }
             c.execute(
                 "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE state = 'uploading'",
                 [now_ms()],
