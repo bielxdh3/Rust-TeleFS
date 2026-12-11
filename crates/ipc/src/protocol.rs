@@ -1,0 +1,549 @@
+//! Messages. A request carries the protocol `v` and a client-chosen `id`; the response echoes
+//! the id. Events are pushed on connections that sent `Subscribe`.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Longest accepted string field (paths, names, messages).
+pub const MAX_STRING: usize = 4096;
+/// Longest accepted secret (phone, code, password).
+pub const MAX_SECRET: usize = 256;
+/// Most entries in any list.
+pub const MAX_LIST: usize = 512;
+/// Most log lines a client may ask for.
+pub const MAX_LOG_LINES: u32 = 1000;
+
+/// A value that must never be printed: `Debug` hides it. It serialises as a plain string.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(s: impl Into<String>) -> Self {
+        Self(s.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Opaque drive identifier chosen by the agent: 1..=64 of `[a-z0-9-]`.
+pub type DriveId = String;
+
+pub fn valid_drive_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub v: u16,
+    pub id: u64,
+    pub body: RequestBody,
+}
+
+/// Mount options of a drive (a drive = volume + mount point + options).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DriveOptions {
+    /// `"X:"` or an empty directory path.
+    pub mount_point: String,
+    pub label: String,
+    /// Staging cache limit in bytes.
+    pub cache_limit: u64,
+    /// Mount automatically when the agent starts.
+    pub auto_mount: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddDrive {
+    pub name: String,
+    /// Where the remote volume lives: `Some(channel id)` to adopt an existing marked channel, `None` to create one.
+    pub channel: Option<i64>,
+    pub options: DriveOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RequestBody {
+    Status,
+    ListDrives,
+    AddDrive(AddDrive),
+    RemoveDrive {
+        drive: DriveId,
+    },
+    Mount {
+        drive: DriveId,
+    },
+    Unmount {
+        drive: DriveId,
+    },
+    AuthStatus,
+    AuthStartQr,
+    AuthRequestCode {
+        phone: Secret,
+    },
+    AuthSubmitCode {
+        code: Secret,
+    },
+    AuthSubmitPassword {
+        password: Secret,
+    },
+    AuthLogout,
+    Transfers {
+        drive: Option<DriveId>,
+    },
+    ListUnverified {
+        drive: DriveId,
+    },
+    ResolveUnverified {
+        drive: DriveId,
+        path: String,
+        keep: bool,
+    },
+    GetCacheOptions {
+        drive: DriveId,
+    },
+    SetCacheOptions {
+        drive: DriveId,
+        cache_limit: u64,
+    },
+    /// Turn block encryption on (creates the key under `password`) or off for new uploads.
+    SetEncryption {
+        drive: DriveId,
+        enabled: bool,
+        password: Secret,
+    },
+    ChangePassword {
+        drive: DriveId,
+        old: Secret,
+        new: Secret,
+    },
+    /// Unlock an encrypted drive so it can be mounted.
+    UnlockDrive {
+        drive: DriveId,
+        password: Secret,
+    },
+    /// Publish a catalog snapshot to the remote now.
+    SnapshotNow {
+        drive: DriveId,
+    },
+    /// Restore the newest remote catalog snapshot into a stopped drive.
+    RestoreCatalog {
+        drive: DriveId,
+    },
+    Diagnostics {
+        max_lines: u32,
+    },
+    Subscribe,
+    Shutdown,
+}
+
+impl RequestBody {
+    /// Field limits. Called by the server before anything is acted upon.
+    pub fn validate(&self) -> Result<(), String> {
+        use RequestBody::*;
+        let s = |name: &str, v: &str, max: usize| {
+            if v.len() > max {
+                Err(format!("{name} is longer than {max} bytes"))
+            } else {
+                Ok(())
+            }
+        };
+        let d = |v: &str| {
+            if valid_drive_id(v) {
+                Ok(())
+            } else {
+                Err("invalid drive id".to_string())
+            }
+        };
+        match self {
+            AddDrive(a) => {
+                s("name", &a.name, 128)?;
+                s("mount_point", &a.options.mount_point, MAX_STRING)?;
+                s("label", &a.options.label, 32)?;
+                if a.name.trim().is_empty() {
+                    return Err("name is empty".into());
+                }
+                if a.options.mount_point.trim().is_empty() {
+                    return Err("mount_point is empty".into());
+                }
+                Ok(())
+            }
+            RemoveDrive { drive }
+            | Mount { drive }
+            | Unmount { drive }
+            | ListUnverified { drive }
+            | GetCacheOptions { drive }
+            | SnapshotNow { drive }
+            | RestoreCatalog { drive } => d(drive),
+            SetCacheOptions { drive, .. } => d(drive),
+            Transfers { drive } => drive.as_deref().map_or(Ok(()), d),
+            ResolveUnverified { drive, path, .. } => {
+                d(drive)?;
+                s("path", path, MAX_STRING)
+            }
+            AuthRequestCode { phone } => s("phone", phone.expose(), 32),
+            AuthSubmitCode { code } => s("code", code.expose(), 16),
+            AuthSubmitPassword { password } => s("password", password.expose(), MAX_SECRET),
+            SetEncryption {
+                drive, password, ..
+            }
+            | UnlockDrive { drive, password } => {
+                d(drive)?;
+                s("password", password.expose(), MAX_SECRET)
+            }
+            ChangePassword { drive, old, new } => {
+                d(drive)?;
+                s("old", old.expose(), MAX_SECRET)?;
+                s("new", new.expose(), MAX_SECRET)
+            }
+            Diagnostics { max_lines } if *max_lines > MAX_LOG_LINES => {
+                Err(format!("max_lines is above {MAX_LOG_LINES}"))
+            }
+            Status
+            | ListDrives
+            | AuthStatus
+            | AuthStartQr
+            | AuthLogout
+            | Diagnostics { .. }
+            | Subscribe
+            | Shutdown => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    VersionMismatch,
+    NotFound,
+    Conflict,
+    /// Not logged in to Telegram.
+    Unauthenticated,
+    /// Encrypted drive that is not unlocked, or a wrong password.
+    Locked,
+    Unsupported,
+    TooLarge,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl ErrorBody {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        let mut message: String = message.into();
+        if message.len() > MAX_STRING {
+            message.truncate(MAX_STRING);
+        }
+        Self { code, message }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Response {
+    pub v: u16,
+    pub id: u64,
+    pub body: Result<ResponseBody, ErrorBody>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriveState {
+    Stopped,
+    /// Encrypted and waiting for its password.
+    Locked,
+    Mounted,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveInfo {
+    pub id: DriveId,
+    pub name: String,
+    pub state: DriveState,
+    pub options: DriveOptions,
+    pub encrypted: bool,
+    /// Mount point actually in use while mounted (`*:` resolves to a letter).
+    pub mounted_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
+/// Login state. The QR url carries a login token: it is a `Secret`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum AuthInfo {
+    LoggedOut,
+    QrPending { url: Secret, expires: i64 },
+    CodeSent,
+    PasswordRequired { hint: Option<String> },
+    LoggedIn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusInfo {
+    pub protocol: u16,
+    pub agent_version: String,
+    pub uptime_secs: u64,
+    pub auth: AuthInfo,
+    pub drives: u32,
+    pub mounted: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TransferInfo {
+    pub staged: u64,
+    pub queued: u64,
+    pub uploading: u64,
+    pub failed: u64,
+    pub unverified: u64,
+    pub pending_bytes: u64,
+    pub failed_bytes: u64,
+    pub confirmed_bytes: u64,
+    pub retries: u64,
+    pub obsolete_parts: u64,
+    pub cache_used: u64,
+    pub cache_limit: u64,
+    pub cache_dirty_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveTransfers {
+    pub drive: DriveId,
+    pub stats: TransferInfo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheInfo {
+    pub cache_limit: u64,
+    pub cache_used: u64,
+    pub dirty_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotInfo {
+    pub message_id: i32,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ResponseBody {
+    Ack,
+    Status(StatusInfo),
+    Drives(Vec<DriveInfo>),
+    Drive(DriveInfo),
+    Auth(AuthInfo),
+    Transfers(Vec<DriveTransfers>),
+    Unverified(Vec<String>),
+    Cache(CacheInfo),
+    Snapshot(SnapshotInfo),
+    Logs(Vec<String>),
+    Subscribed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    Auth(AuthInfo),
+    Drive(DriveInfo),
+    Transfers(DriveTransfers),
+    /// A drive had a problem worth showing (message carries no secrets).
+    Notice {
+        drive: Option<DriveId>,
+        message: String,
+    },
+}
+
+/// What the server writes: a response to a request, or an unsolicited event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Response(Response),
+    Event(Event),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_shows_secrets() {
+        let r = Request {
+            v: PROTOCOL_VERSION,
+            id: 7,
+            body: RequestBody::ChangePassword {
+                drive: "d1".into(),
+                old: Secret::new("hunter2"),
+                new: Secret::new("correct horse"),
+            },
+        };
+        let s = format!("{r:?}");
+        assert!(
+            !s.contains("hunter2") && !s.contains("correct horse"),
+            "{s}"
+        );
+        let a = format!(
+            "{:?}",
+            AuthInfo::QrPending {
+                url: Secret::new("tg://login?token=SECRET"),
+                expires: 1
+            }
+        );
+        assert!(!a.contains("SECRET"), "{a}");
+        for body in [
+            RequestBody::AuthRequestCode {
+                phone: Secret::new("+5511999990000"),
+            },
+            RequestBody::AuthSubmitCode {
+                code: Secret::new("12345"),
+            },
+            RequestBody::AuthSubmitPassword {
+                password: Secret::new("pw-secret"),
+            },
+            RequestBody::UnlockDrive {
+                drive: "d".into(),
+                password: Secret::new("pw-secret"),
+            },
+            RequestBody::SetEncryption {
+                drive: "d".into(),
+                enabled: true,
+                password: Secret::new("pw-secret"),
+            },
+        ] {
+            let s = format!("{body:?}");
+            assert!(
+                !s.contains("5511") && !s.contains("12345") && !s.contains("pw-secret"),
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn secrets_still_serialize_as_plain_strings() {
+        let j = serde_json::to_string(&RequestBody::AuthSubmitCode {
+            code: Secret::new("123"),
+        })
+        .unwrap();
+        assert_eq!(j, r#"{"type":"auth_submit_code","code":"123"}"#);
+        let back: RequestBody = serde_json::from_str(&j).unwrap();
+        assert_eq!(
+            back,
+            RequestBody::AuthSubmitCode {
+                code: Secret::new("123")
+            }
+        );
+    }
+
+    #[test]
+    fn field_limits() {
+        assert!(RequestBody::Status.validate().is_ok());
+        assert!(
+            RequestBody::Mount {
+                drive: "ok-1".into()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            RequestBody::Mount {
+                drive: "Bad Id".into()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RequestBody::Mount {
+                drive: "x".repeat(65)
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RequestBody::AuthSubmitPassword {
+                password: Secret::new("x".repeat(MAX_SECRET + 1))
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RequestBody::AuthSubmitCode {
+                code: Secret::new("1".repeat(17))
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RequestBody::Diagnostics {
+                max_lines: MAX_LOG_LINES + 1
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            RequestBody::ResolveUnverified {
+                drive: "d".into(),
+                path: "p".repeat(MAX_STRING + 1),
+                keep: true
+            }
+            .validate()
+            .is_err()
+        );
+        let add = |name: &str, mp: &str| {
+            RequestBody::AddDrive(AddDrive {
+                name: name.into(),
+                channel: None,
+                options: DriveOptions {
+                    mount_point: mp.into(),
+                    label: "TeleFS".into(),
+                    cache_limit: 1,
+                    auto_mount: false,
+                },
+            })
+        };
+        assert!(add("n", "X:").validate().is_ok());
+        assert!(add(" ", "X:").validate().is_err());
+        assert!(add("n", "").validate().is_err());
+        assert!(add(&"n".repeat(129), "X:").validate().is_err());
+    }
+
+    #[test]
+    fn unknown_fields_and_types_are_rejected() {
+        assert!(
+            serde_json::from_str::<Request>(r#"{"v":1,"id":1,"body":{"type":"status"},"extra":1}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<Request>(r#"{"v":1,"id":1,"body":{"type":"format_c"}}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<RequestBody>(r#"{"type":"mount","drive":"d","force":true}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn error_messages_are_bounded() {
+        let e = ErrorBody::new(ErrorCode::Internal, "x".repeat(MAX_STRING * 2));
+        assert_eq!(e.message.len(), MAX_STRING);
+    }
+}

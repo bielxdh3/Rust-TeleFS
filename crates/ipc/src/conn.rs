@@ -1,0 +1,332 @@
+//! Server loop and client over any byte stream (a named pipe in production, an in-memory duplex
+//! stream in tests).
+
+use crate::frame::{FrameError, read_json, write_json};
+use crate::protocol::*;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite, split};
+use tokio::sync::broadcast;
+
+/// What the agent implements. `handle` receives only requests that passed version and field checks.
+pub trait Handler: Send + Sync + 'static {
+    fn handle(
+        &self,
+        body: RequestBody,
+    ) -> impl Future<Output = Result<ResponseBody, ErrorBody>> + Send;
+    fn subscribe(&self) -> broadcast::Receiver<Event>;
+}
+
+fn reply(id: u64, body: Result<ResponseBody, ErrorBody>) -> ServerFrame {
+    ServerFrame::Response(Response {
+        v: PROTOCOL_VERSION,
+        id,
+        body,
+    })
+}
+
+/// Serve one connection until the peer leaves or sends something unframeable.
+///
+/// A reader task owns the read half (reading a frame is not cancel-safe) and hands parsed frames
+/// over a channel; this loop only selects on cancel-safe receivers.
+pub async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: S,
+    handler: Arc<H>,
+) {
+    let (mut rd, mut wr) = split(stream);
+    let (tx, mut rx) =
+        tokio::sync::mpsc::channel::<Result<Option<serde_json::Value>, FrameError>>(8);
+    let reader = tokio::spawn(async move {
+        loop {
+            let r = read_json::<serde_json::Value, _>(&mut rd).await;
+            let stop = !matches!(r, Ok(Some(_)) | Err(FrameError::Json(_)));
+            if tx.send(r).await.is_err() || stop {
+                return;
+            }
+        }
+    });
+    let mut events: Option<broadcast::Receiver<Event>> = None;
+    loop {
+        let ev = async {
+            match events.as_mut() {
+                Some(rx) => rx.recv().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            e = ev => match e {
+                Ok(e) => {
+                    if write_json(&mut wr, &ServerFrame::Event(e)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    let notice = Event::Notice {
+                        drive: None,
+                        message: format!("{n} events were dropped because this client was too slow"),
+                    };
+                    if write_json(&mut wr, &ServerFrame::Event(notice)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Closed) => events = None,
+            },
+            incoming = rx.recv() => match incoming {
+                None | Some(Ok(None)) => break,
+                // Framing is lost after an oversized/truncated frame: close.
+                Some(Err(FrameError::TooLarge(_) | FrameError::Truncated | FrameError::Io(_))) => break,
+                Some(Err(FrameError::Json(e))) => {
+                    let f = reply(0, Err(ErrorBody::new(ErrorCode::BadRequest, format!("malformed frame: {e}"))));
+                    if write_json(&mut wr, &f).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(Some(value))) => {
+                    let id = value.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                    let out = match serde_json::from_value::<Request>(value) {
+                        Err(e) => Err(ErrorBody::new(ErrorCode::BadRequest, format!("bad request: {e}"))),
+                        Ok(r) if r.v != PROTOCOL_VERSION => Err(ErrorBody::new(
+                            ErrorCode::VersionMismatch,
+                            format!("server speaks protocol {PROTOCOL_VERSION}, request used {}", r.v),
+                        )),
+                        Ok(r) => match r.body.validate() {
+                            Err(m) => Err(ErrorBody::new(ErrorCode::BadRequest, m)),
+                            Ok(()) if r.body == RequestBody::Subscribe => {
+                                events.get_or_insert_with(|| handler.subscribe());
+                                Ok(ResponseBody::Subscribed)
+                            }
+                            Ok(()) => handler.handle(r.body).await,
+                        },
+                    };
+                    if write_json(&mut wr, &reply(id, out)).await.is_err() {
+                        break;
+                    }
+                }
+            },
+        }
+    }
+    reader.abort();
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error(transparent)]
+    Frame(#[from] FrameError),
+    #[error("the server closed the connection")]
+    Closed,
+    #[error("{0:?}")]
+    Server(ErrorBody),
+}
+
+/// Request/response client. Events that arrive while waiting for a response are queued.
+pub struct Client<S> {
+    rd: tokio::io::ReadHalf<S>,
+    wr: tokio::io::WriteHalf<S>,
+    next_id: u64,
+    events: VecDeque<Event>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
+    pub fn new(stream: S) -> Self {
+        let (rd, wr) = split(stream);
+        Self {
+            rd,
+            wr,
+            next_id: 1,
+            events: VecDeque::new(),
+        }
+    }
+
+    pub async fn call(&mut self, body: RequestBody) -> Result<ResponseBody, ClientError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        write_json(
+            &mut self.wr,
+            &Request {
+                v: PROTOCOL_VERSION,
+                id,
+                body,
+            },
+        )
+        .await?;
+        loop {
+            match read_json::<ServerFrame, _>(&mut self.rd).await? {
+                None => return Err(ClientError::Closed),
+                Some(ServerFrame::Event(e)) => self.events.push_back(e),
+                Some(ServerFrame::Response(r)) if r.id == id || r.id == 0 => {
+                    return r.body.map_err(ClientError::Server);
+                }
+                Some(ServerFrame::Response(_)) => {}
+            }
+        }
+    }
+
+    /// Next event, from the queue or the wire.
+    pub async fn next_event(&mut self) -> Result<Event, ClientError> {
+        if let Some(e) = self.events.pop_front() {
+            return Ok(e);
+        }
+        loop {
+            match read_json::<ServerFrame, _>(&mut self.rd).await? {
+                None => return Err(ClientError::Closed),
+                Some(ServerFrame::Event(e)) => return Ok(e),
+                Some(ServerFrame::Response(_)) => {}
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    struct Echo(broadcast::Sender<Event>);
+
+    impl Handler for Echo {
+        async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+            match body {
+                RequestBody::Status => Ok(ResponseBody::Ack),
+                RequestBody::Shutdown => Err(ErrorBody::new(ErrorCode::Unsupported, "no")),
+                RequestBody::AuthRequestCode { .. } => {
+                    let _ = self.0.send(Event::Notice {
+                        drive: None,
+                        message: "code requested".into(),
+                    });
+                    Ok(ResponseBody::Ack)
+                }
+                _ => Ok(ResponseBody::Logs(vec![])),
+            }
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            self.0.subscribe()
+        }
+    }
+
+    fn pair() -> (
+        Client<tokio::io::DuplexStream>,
+        Arc<Echo>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (c, s) = duplex(1 << 20);
+        let h = Arc::new(Echo(broadcast::channel(16).0));
+        let task = tokio::spawn(serve_connection(s, h.clone()));
+        (Client::new(c), h, task)
+    }
+
+    #[tokio::test]
+    async fn request_response_and_server_errors() {
+        let (mut c, _h, _t) = pair();
+        assert_eq!(
+            c.call(RequestBody::Status).await.unwrap(),
+            ResponseBody::Ack
+        );
+        match c.call(RequestBody::Shutdown).await {
+            Err(ClientError::Server(e)) => assert_eq!(e.code, ErrorCode::Unsupported),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_fields_are_refused_before_the_handler() {
+        let (mut c, _h, _t) = pair();
+        match c
+            .call(RequestBody::Mount {
+                drive: "NOT VALID".into(),
+            })
+            .await
+        {
+            Err(ClientError::Server(e)) => assert_eq!(e.code, ErrorCode::BadRequest),
+            other => panic!("{other:?}"),
+        }
+        match c
+            .call(RequestBody::AuthSubmitPassword {
+                password: Secret::new("x".repeat(MAX_SECRET + 1)),
+            })
+            .await
+        {
+            Err(ClientError::Server(e)) => assert_eq!(e.code, ErrorCode::BadRequest),
+            other => panic!("{other:?}"),
+        }
+        // the connection is still usable
+        assert_eq!(
+            c.call(RequestBody::Status).await.unwrap(),
+            ResponseBody::Ack
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_version_and_garbage_json() {
+        let (c, s) = duplex(1 << 16);
+        let h = Arc::new(Echo(broadcast::channel(4).0));
+        tokio::spawn(serve_connection(s, h));
+        let (mut rd, mut wr) = split(c);
+        crate::frame::write_json(
+            &mut wr,
+            &serde_json::json!({"v": 99, "id": 5, "body": {"type": "status"}}),
+        )
+        .await
+        .unwrap();
+        let ServerFrame::Response(r) = read_json::<ServerFrame, _>(&mut rd).await.unwrap().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(r.id, 5);
+        assert_eq!(r.body.unwrap_err().code, ErrorCode::VersionMismatch);
+        crate::frame::write_frame(&mut wr, b"{garbage")
+            .await
+            .unwrap();
+        let ServerFrame::Response(r) = read_json::<ServerFrame, _>(&mut rd).await.unwrap().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(r.body.unwrap_err().code, ErrorCode::BadRequest);
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_closes_the_connection() {
+        let (c, s) = duplex(64);
+        let h = Arc::new(Echo(broadcast::channel(4).0));
+        let task = tokio::spawn(serve_connection(s, h));
+        let (_rd, mut wr) = split(c);
+        use tokio::io::AsyncWriteExt;
+        wr.write_all(&u32::MAX.to_le_bytes()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn events_reach_subscribers_only() {
+        let (mut sub, h, _t) = pair();
+        assert_eq!(
+            sub.call(RequestBody::Subscribe).await.unwrap(),
+            ResponseBody::Subscribed
+        );
+        let (c2, s2) = duplex(1 << 16);
+        tokio::spawn(serve_connection(s2, h.clone()));
+        let mut other = Client::new(c2);
+        other
+            .call(RequestBody::AuthRequestCode {
+                phone: Secret::new("+1"),
+            })
+            .await
+            .unwrap();
+        let e = tokio::time::timeout(std::time::Duration::from_secs(5), sub.next_event())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            e,
+            Event::Notice {
+                drive: None,
+                message: "code requested".into()
+            }
+        );
+        // the non-subscriber got nothing queued
+        assert!(other.events.is_empty());
+    }
+}
