@@ -17,7 +17,7 @@ use crate::path::VPath;
 use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
 use crate::storage::{RemoteRef, RemoteStorage};
 use crate::stream::{CryptCtx, NodeState, PartReader};
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,6 +47,9 @@ pub struct VolumeConfig {
     /// data is still staged locally until confirmed (it is never dropped). Random writes
     /// fail with [`CoreError::NeedsStaging`].
     pub direct_mode: bool,
+    /// Identity of the current OS boot; `None` asks the OS (see [`crate::boot`]). A change
+    /// since the last open means a reboot, after which unflushed data is `unverified`.
+    pub boot_id: Option<String>,
 }
 
 impl Default for VolumeConfig {
@@ -59,6 +62,7 @@ impl Default for VolumeConfig {
             max_remote_concurrency: 4,
             purge_grace: Duration::from_secs(7 * 24 * 3600),
             direct_mode: false,
+            boot_id: None,
         }
     }
 }
@@ -247,7 +251,25 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        queue.recover()?;
+        let boot = cfg.boot_id.clone().or_else(crate::boot::current_boot_id);
+        let rebooted = db.tx(|c| {
+            let prev: Option<String> = c
+                .query_row(
+                    "SELECT value FROM meta_text WHERE key = 'boot_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(now) = &boot {
+                c.execute(
+                    "INSERT INTO meta_text(key, value) VALUES ('boot_id', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = ?1",
+                    [now],
+                )?;
+            }
+            Ok(matches!((&prev, &boot), (Some(p), Some(n)) if !crate::boot::same_boot(p, n)))
+        })?;
+        queue.recover(rebooted)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::new(db.clone()),
@@ -1018,6 +1040,52 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(n as u64)
         })
+    }
+
+    /// Files whose unflushed data was found after a machine reboot. It was kept on disk but
+    /// may be damaged, so it was not uploaded over the remote version.
+    pub fn unverified(&self) -> Result<Vec<Node>> {
+        let ids = self.inner.queue.unverified_nodes()?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| self.inner.catalog.get(id).ok())
+            .collect())
+    }
+
+    /// Decide about recovered unverified data: `keep` queues it for upload; otherwise it is
+    /// discarded and the file goes back to its published content (empty if never published).
+    pub fn resolve_unverified(&self, path: &str, keep: bool) -> Result<()> {
+        let node = self.resolve(path)?;
+        let guard = self.guard(node.id);
+        let mut st = lock(&guard);
+        if keep {
+            self.inner.cache.fsync(node.id)?;
+            return if self.inner.queue.keep_unverified(node.id)? {
+                Ok(())
+            } else {
+                Err(CoreError::NotFound)
+            };
+        }
+        let published: i64 = self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(SUM(len), 0) FROM parts WHERE node = ?1 AND version = ?2 AND state = 'live'",
+                (node.id as i64, node.version as i64),
+                |r| r.get(0),
+            )?)
+        })?;
+        let removed = self.inner.db.tx(|c| {
+            Ok(c.execute(
+                "DELETE FROM upload_jobs WHERE node = ?1 AND state = 'unverified'",
+                [node.id as i64],
+            )? > 0)
+        })?;
+        if !removed {
+            return Err(CoreError::NotFound);
+        }
+        st.epoch += 1;
+        st.staged = false;
+        self.inner.cache.remove(node.id)?;
+        self.inner.catalog.set_size(node.id, published as u64)
     }
 
     pub fn retry_failed(&self) -> Result<u64> {

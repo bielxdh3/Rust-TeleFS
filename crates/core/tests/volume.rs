@@ -1108,3 +1108,107 @@ async fn overwriting_a_file_larger_than_the_cache_fails_clearly_and_keeps_the_pu
     assert_eq!(fx.vol.read(h, 0, 1800).await.unwrap(), pattern(1800));
     assert_eq!(fx.vol.stat("/big").unwrap().version, 1);
 }
+
+// ---------- reboot safety of unflushed data ----------
+
+fn on_boot(fx: &mut Fx, id: &str) {
+    fx.cfg.boot_id = Some(id.into());
+    fx.reopen();
+}
+
+#[tokio::test]
+async fn unflushed_data_is_not_published_after_a_machine_reboot() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.put_file("/f", b"good remote data").await;
+    fx.upload_all().await;
+    fx.vol.write(h, 0, b"BAD?").await.unwrap(); // never flushed: may be zeros after a power loss
+    let puts = fx.storage.calls(Op::Put);
+    on_boot(&mut fx, "boot-B");
+    assert!(
+        fx.vol.process_next().await.unwrap().is_none(),
+        "nothing may replace the good version"
+    );
+    assert_eq!(fx.storage.calls(Op::Put), puts);
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Unverified
+    );
+    assert_eq!(
+        fx.vol
+            .unverified()
+            .unwrap()
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect::<Vec<_>>(),
+        ["f"]
+    );
+    assert_eq!(fx.vol.stats().unwrap().queue.unverified, 1);
+    // the recovered data is still on disk and readable
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 20).await.unwrap(), b"BAD? remote data");
+}
+
+#[tokio::test]
+async fn unverified_data_can_be_kept_or_discarded_by_the_user() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.put_file("/keep", b"remote one").await;
+    fx.put_file("/drop", b"remote two").await;
+    fx.upload_all().await;
+    fx.vol.write(h, 0, b"LOCAL").await.unwrap();
+    let d = fx.vol.open_file("/drop").unwrap();
+    fx.vol.write(d, 0, b"junk junk junk").await.unwrap();
+    let n = fx.vol.create("/fresh").unwrap();
+    fx.vol.write(n, 0, b"never uploaded").await.unwrap();
+    on_boot(&mut fx, "boot-B");
+    assert_eq!(fx.vol.unverified().unwrap().len(), 3);
+
+    fx.vol.resolve_unverified("/keep", true).unwrap();
+    fx.vol.resolve_unverified("/drop", false).unwrap();
+    fx.vol.resolve_unverified("/fresh", false).unwrap();
+    assert!(fx.vol.unverified().unwrap().is_empty());
+    assert_eq!(
+        kind(fx.vol.resolve_unverified("/keep", true)),
+        ErrorKind::NotFound,
+        "already resolved"
+    );
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let read = |p: &'static str| {
+        let (v, p) = (&fx.vol, p);
+        async move {
+            let h = v.open_file(p).unwrap();
+            v.read(h, 0, 100).await.unwrap()
+        }
+    };
+    assert_eq!(read("/keep").await, b"LOCALe one");
+    assert_eq!(read("/drop").await, b"remote two");
+    assert_eq!(
+        fx.vol.stat("/drop").unwrap().size,
+        10,
+        "size is back to the published one"
+    );
+    assert_eq!(
+        fx.vol.stat("/fresh").unwrap().size,
+        0,
+        "a never published file is empty again"
+    );
+}
+
+#[tokio::test]
+async fn unflushed_data_is_still_published_after_a_plain_process_restart() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol
+        .write(h, 0, b"survives a crash of the app")
+        .await
+        .unwrap();
+    on_boot(&mut fx, "boot-A"); // same boot: the OS still has the data
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Queued
+    );
+    fx.upload_all().await;
+}

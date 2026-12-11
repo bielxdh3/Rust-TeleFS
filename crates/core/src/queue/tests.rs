@@ -75,7 +75,7 @@ fn recover_resets_uploading_and_staged_to_queued() {
     let (a, b) = (f.queued("a", 1), f.node("b", 1));
     f.q.claim_next().unwrap();
     f.db.tx(|c| Queue::stage_tx(c, b)).unwrap();
-    f.q.recover().unwrap();
+    f.q.recover(false).unwrap();
     assert_eq!(
         (f.state(a), f.state(b)),
         (JobState::Queued, JobState::Queued)
@@ -158,4 +158,34 @@ fn stats_separate_pending_failed_and_confirmed_bytes() {
         "new writes after confirmation start a new cycle"
     );
     let _ = c;
+}
+
+#[test]
+fn after_a_reboot_staged_jobs_become_unverified_but_uploading_ones_are_requeued() {
+    let f = fx(Duration::ZERO, 3);
+    let (a, b) = (f.queued("a", 1), f.node("b", 1));
+    f.q.claim_next().unwrap(); // a uploading (its data was fsynced when it was flushed)
+    f.db.tx(|c| Queue::stage_tx(c, b)).unwrap();
+    f.q.recover(true).unwrap();
+    assert_eq!(
+        (f.state(a), f.state(b)),
+        (JobState::Queued, JobState::Unverified)
+    );
+    assert_eq!(f.q.claim_next().unwrap(), Some(a));
+    assert_eq!(
+        f.q.claim_next().unwrap(),
+        None,
+        "unverified jobs are never claimed"
+    );
+    assert_eq!(f.q.unverified_nodes().unwrap(), vec![b]);
+    assert_eq!(f.q.stats().unwrap().unverified, 1);
+    f.q.promote(b).unwrap();
+    assert_eq!(
+        f.state(b),
+        JobState::Unverified,
+        "a flush does not clear the doubt"
+    );
+    assert!(f.q.keep_unverified(b).unwrap());
+    assert!(!f.q.keep_unverified(b).unwrap());
+    assert_eq!(f.state(b), JobState::Queued);
 }
