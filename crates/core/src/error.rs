@@ -58,6 +58,7 @@ pub enum ErrorKind {
     InvalidMove,
     BadHandle,
     UnsupportedSchema,
+    NeedsStaging,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +91,8 @@ pub enum CoreError {
     InvalidMove(&'static str),
     #[error("invalid or closed handle")]
     BadHandle,
+    #[error("random writes need staging: direct mode only supports sequential whole-file writes")]
+    NeedsStaging,
     #[error("database schema version {0} is newer than this build supports")]
     UnsupportedSchema(u32),
 }
@@ -113,6 +116,7 @@ impl CoreError {
             Self::InvalidMove(_) => ErrorKind::InvalidMove,
             Self::BadHandle => ErrorKind::BadHandle,
             Self::UnsupportedSchema(_) => ErrorKind::UnsupportedSchema,
+            Self::NeedsStaging => ErrorKind::NeedsStaging,
         }
     }
 }

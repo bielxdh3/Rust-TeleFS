@@ -42,6 +42,10 @@ pub struct VolumeConfig {
     /// How long the remote content of deleted or replaced files is kept before
     /// [`Volume::purge_tombstones`] releases it (default 7 days).
     pub purge_grace: Duration,
+    /// Direct mode: no persistent clean cache and only sequential whole-file writes. Pending
+    /// data is still staged locally until confirmed (it is never dropped). Random writes
+    /// fail with [`CoreError::NeedsStaging`].
+    pub direct_mode: bool,
 }
 
 impl Default for VolumeConfig {
@@ -53,6 +57,7 @@ impl Default for VolumeConfig {
             queue: QueueConfig::default(),
             max_remote_concurrency: 4,
             purge_grace: Duration::from_secs(7 * 24 * 3600),
+            direct_mode: false,
         }
     }
 }
@@ -352,6 +357,9 @@ impl<S: RemoteStorage> Volume<S> {
                 let guard = self.guard(id);
                 let mut st = lock(&guard);
                 let node = self.file(id)?;
+                if self.inner.cfg.direct_mode && !self.is_sequential_append(&node, offset)? {
+                    return Err(CoreError::NeedsStaging);
+                }
                 if self.prepare_dirty(&node, false)? {
                     st.epoch += 1;
                     self.inner.cache.write_dirty(id, offset, data)?;
@@ -374,6 +382,9 @@ impl<S: RemoteStorage> Volume<S> {
                 let guard = self.guard(id);
                 let mut st = lock(&guard);
                 let node = self.file(id)?;
+                if self.inner.cfg.direct_mode && len != 0 && len != node.size {
+                    return Err(CoreError::NeedsStaging);
+                }
                 if self.prepare_dirty(&node, len == 0)? {
                     st.epoch += 1;
                     self.inner.cache.set_len_dirty(id, len)?;
@@ -422,6 +433,13 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     // ----- internals: making a file locally writable -----
+
+    /// Direct mode accepts a write only when it appends to the staged data of a file that is
+    /// being written from the start (or to an empty file).
+    fn is_sequential_append(&self, node: &Node, offset: u64) -> Result<bool> {
+        let staged = self.inner.cache.entry(node.id)?.is_some_and(|e| e.dirty);
+        Ok(offset == node.size && (staged || node.size == 0))
+    }
 
     /// With the node guard held: make the whole content local and dirty, and make sure an
     /// upload job exists. Returns `false` when published parts must be fetched first.
@@ -556,6 +574,9 @@ impl<S: RemoteStorage> Volume<S> {
         k: u64,
         data: &[u8],
     ) -> Result<bool> {
+        if self.inner.cfg.direct_mode {
+            return Ok(false);
+        }
         let guard = self.guard(id);
         let _st = lock(&guard);
         match self.inner.catalog.get(id) {
@@ -809,6 +830,9 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             publish(c, id, node.version, size, nparts as u32)
         })?;
+        if self.inner.cfg.direct_mode {
+            self.inner.cache.remove(id)?; // no clean data is kept; the guard blocks writers meanwhile
+        }
         Ok(UploadOutcome::Confirmed)
     }
 
