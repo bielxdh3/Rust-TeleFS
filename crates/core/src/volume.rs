@@ -1073,6 +1073,12 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    /// Write a consistent copy of the catalog (namespace and remote part records, without
+    /// local cache/queue state) to `dest`, which must not exist. Used for remote snapshots.
+    pub fn export_catalog(&self, dest: &Path) -> Result<()> {
+        self.inner.db.export_to(dest)
+    }
+
     /// Files whose unflushed data was found after a machine reboot. It was kept on disk but
     /// may be damaged, so it was not uploaded over the remote version.
     pub fn unverified(&self) -> Result<Vec<Node>> {

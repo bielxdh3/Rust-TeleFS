@@ -199,6 +199,17 @@ pub fn change_password(
     store.save(&wrap(&key, new, params)?)
 }
 
+/// Encrypt a standalone blob (e.g. a catalog snapshot) with caller-chosen authenticated data:
+/// `nonce(24) || ciphertext || tag(16)`, random nonce.
+pub fn seal_blob(key: &MasterKey, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+    BlockCipher::new(key).seal_with(aad, plain)
+}
+
+/// Inverse of [`seal_blob`]; fails with `Integrity` on a wrong key, wrong `aad` or tampering.
+pub fn open_blob(key: &MasterKey, aad: &[u8], stored: &[u8]) -> Result<Vec<u8>> {
+    BlockCipher::new(key).open_with(aad, stored)
+}
+
 /// Position of a block; part of the authenticated data.
 #[derive(Clone, Copy)]
 pub(crate) struct BlockMeta {
@@ -227,16 +238,18 @@ impl BlockCipher {
     }
 
     pub fn seal(&self, meta: BlockMeta, plain: &[u8]) -> Result<Vec<u8>> {
+        self.seal_with(&meta.aad(), plain)
+    }
+
+    pub fn open(&self, meta: BlockMeta, stored: &[u8]) -> Result<Vec<u8>> {
+        self.open_with(&meta.aad(), stored)
+    }
+
+    fn seal_with(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         let nonce = random::<NONCE_LEN>()?;
         let sealed = self
             .0
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                Payload {
-                    msg: plain,
-                    aad: &meta.aad(),
-                },
-            )
+            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad })
             .map_err(|_| CoreError::Integrity("block encryption failed".into()))?;
         let mut out = Vec::with_capacity(NONCE_LEN + sealed.len());
         out.extend_from_slice(&nonce);
@@ -244,19 +257,13 @@ impl BlockCipher {
         Ok(out)
     }
 
-    pub fn open(&self, meta: BlockMeta, stored: &[u8]) -> Result<Vec<u8>> {
+    fn open_with(&self, aad: &[u8], stored: &[u8]) -> Result<Vec<u8>> {
         if stored.len() < NONCE_LEN + TAG_LEN {
             return Err(CoreError::Integrity("stored block is too short".into()));
         }
         let (nonce, sealed) = stored.split_at(NONCE_LEN);
         self.0
-            .decrypt(
-                XNonce::from_slice(nonce),
-                Payload {
-                    msg: sealed,
-                    aad: &meta.aad(),
-                },
-            )
+            .decrypt(XNonce::from_slice(nonce), Payload { msg: sealed, aad })
             .map_err(|_| CoreError::Integrity("block failed authentication".into()))
     }
 }
@@ -368,6 +375,21 @@ mod tests {
         assert_ne!(a, b, "random nonce per block");
         assert_eq!(c.open(META, &a).unwrap(), b"hello");
         assert_eq!(c.open(META, &c.seal(META, b"").unwrap()).unwrap(), b"");
+    }
+
+    #[test]
+    fn standalone_blobs_are_bound_to_their_aad_and_key() {
+        let key = MasterKey(Zeroizing::new([7u8; 32]));
+        let sealed = seal_blob(&key, b"header", b"snapshot bytes").unwrap();
+        assert_eq!(
+            open_blob(&key, b"header", &sealed).unwrap(),
+            b"snapshot bytes"
+        );
+        assert!(open_blob(&key, b"other", &sealed).is_err());
+        assert!(open_blob(&MasterKey(Zeroizing::new([8u8; 32])), b"header", &sealed).is_err());
+        let mut bad = sealed.clone();
+        bad[30] ^= 1;
+        assert!(open_blob(&key, b"header", &bad).is_err());
     }
 
     #[test]
