@@ -1,4 +1,4 @@
-﻿//! Minimal, hand-written WinFsp FFI (layouts verified against the public WinFsp
+//! Minimal, hand-written WinFsp FFI (layouts verified against the public WinFsp
 //! headers `winfsp/winfsp.h` and `winfsp/fsctl.h`, including their static asserts:
 //! VOLUME_PARAMS = 504, VOLUME_INFO = 88, FILE_INFO = 72, DIR_INFO = 104,
 //! FSP_FILE_SYSTEM_INTERFACE = 64 pointers).
@@ -162,6 +162,8 @@ extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     pub fn LocalFree(p: *mut c_void) -> *mut c_void;
     pub fn GetStdHandle(n: u32) -> *mut c_void;
+    pub fn GetCurrentProcess() -> *mut c_void;
+    pub fn TerminateProcess(h: *mut c_void, code: u32) -> i32;
 }
 #[link(name = "advapi32")]
 extern "system" {
