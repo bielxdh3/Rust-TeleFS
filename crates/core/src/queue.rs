@@ -17,6 +17,9 @@ pub enum JobState {
     Uploading,
     RemoteConfirmed,
     Failed,
+    /// Unflushed data found after a machine reboot: it may be damaged, so it is not uploaded
+    /// until the user decides (see `Volume::resolve_unverified`).
+    Unverified,
 }
 
 impl JobState {
@@ -27,6 +30,7 @@ impl JobState {
             Self::Uploading => "uploading",
             Self::RemoteConfirmed => "remote_confirmed",
             Self::Failed => "failed",
+            Self::Unverified => "unverified",
         }
     }
 
@@ -36,6 +40,7 @@ impl JobState {
             "queued" => Self::Queued,
             "uploading" => Self::Uploading,
             "remote_confirmed" => Self::RemoteConfirmed,
+            "unverified" => Self::Unverified,
             _ => Self::Failed,
         }
     }
@@ -56,6 +61,7 @@ pub struct QueueStats {
     pub queued: u64,
     pub uploading: u64,
     pub failed: u64,
+    pub unverified: u64,
     /// Bytes of files whose latest data is not yet confirmed remotely.
     pub pending_bytes: u64,
     pub failed_bytes: u64,
@@ -134,14 +140,45 @@ impl Queue {
         })
     }
 
-    /// Crash recovery: interrupted uploads and unflushed staged data go back to the queue.
-    pub fn recover(&self) -> Result<()> {
+    /// Crash recovery: interrupted uploads go back to the queue (their data was fsynced when
+    /// flushed). Unflushed `staged` data is queued too, unless the machine `rebooted` since
+    /// the last open: then it may be damaged and becomes `unverified` instead.
+    pub fn recover(&self, rebooted: bool) -> Result<()> {
         self.db.tx(|c| {
+            let staged = if rebooted { "unverified" } else { "queued" };
             c.execute(
-                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE state IN ('uploading', 'staged')",
+                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE state = 'uploading'",
                 [now_ms()],
             )?;
+            c.execute(
+                "UPDATE upload_jobs SET state = ?2, updated_at = ?1 WHERE state = 'staged'",
+                (now_ms(), staged),
+            )?;
             Ok(())
+        })
+    }
+
+    /// The user accepted the recovered data: queue it.
+    pub fn keep_unverified(&self, node: NodeId) -> Result<bool> {
+        self.db.tx_durable(|c| {
+            let n = c.execute(
+                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'unverified'",
+                (now_ms(), node as i64),
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    pub fn unverified_nodes(&self) -> Result<Vec<NodeId>> {
+        self.db.with(|c| {
+            let mut st =
+                c.prepare("SELECT node FROM upload_jobs WHERE state = 'unverified' ORDER BY node")?;
+            let rows = st.query_map([], |r| r.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|n| n as u64)
+                .collect())
         })
     }
 
@@ -259,6 +296,9 @@ impl Queue {
                         (s.uploading, s.pending_bytes) = (count, s.pending_bytes + bytes)
                     }
                     JobState::Failed => (s.failed, s.failed_bytes) = (count, bytes),
+                    JobState::Unverified => {
+                        (s.unverified, s.pending_bytes) = (count, s.pending_bytes + bytes)
+                    }
                     JobState::RemoteConfirmed => {}
                 }
             }
