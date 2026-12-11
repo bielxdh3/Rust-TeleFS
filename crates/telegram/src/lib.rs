@@ -6,6 +6,7 @@
 //! `grammers`).
 
 pub mod auth;
+pub mod channel;
 pub mod error;
 pub mod ranges;
 pub mod secrets;
