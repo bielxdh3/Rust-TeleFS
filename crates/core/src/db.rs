@@ -6,6 +6,7 @@
 use crate::error::{CoreError, Result};
 use rusqlite::Connection;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,7 +22,10 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+    durable_commits: Arc<AtomicU64>,
+}
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -37,7 +41,10 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         migrate(&mut conn)?;
-        Ok(Self(Arc::new(Mutex::new(conn))))
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            durable_commits: Arc::default(),
+        })
     }
 
     /// Write a consistent, self-contained copy of the namespace and part tables to `dest`
@@ -65,21 +72,27 @@ impl Db {
 
     /// Run `f` without a transaction (reads, single statements).
     pub fn with<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
-        f(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        f(&self.conn.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Run `f` in a transaction: commit on `Ok`, roll back on `Err`.
     pub fn tx<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
-        let mut conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         let tx = conn.transaction()?;
         let out = f(&tx)?;
         tx.commit()?;
         Ok(out)
     }
 
+    /// Number of fsynced commits so far (each costs a disk flush: keep them off hot paths).
+    pub fn durable_commits(&self) -> u64 {
+        self.durable_commits.load(Ordering::Relaxed)
+    }
+
     /// Like [`Db::tx`] but the commit is fsynced even in WAL/NORMAL mode (used by `flush`).
     pub fn tx_durable<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
-        let mut conn = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        self.durable_commits.fetch_add(1, Ordering::Relaxed);
         conn.pragma_update(None, "synchronous", "FULL")?;
         let out = (|| {
             let tx = conn.transaction()?;

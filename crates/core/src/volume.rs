@@ -96,6 +96,13 @@ pub struct UploadReport {
     pub outcome: UploadOutcome,
 }
 
+/// Disk flushes issued so far: durable catalog commits and cache file fsyncs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncCounters {
+    pub durable_commits: u64,
+    pub file_fsyncs: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VolumeStats {
     pub queue: QueueStats,
@@ -358,33 +365,55 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(self.new_handle(node.id))
     }
 
-    /// Flush and release the handle (the handle is released even if the flush fails).
+    /// Release the handle and queue the file's pending data for upload. Like `CloseHandle`
+    /// this does NOT fsync (that is what [`Volume::flush`] is for), so it costs no disk flush:
+    /// the uploader fsyncs the cache file before it reads it, and until then the data is
+    /// marked unsynced, so recovery after a power loss never trusts it blindly.
     pub fn close(&self, h: Handle) -> Result<()> {
-        let flushed = self.flush(h);
+        let id = self.node_of(h)?;
+        let queued = match self.inner.catalog.get(id) {
+            Ok(n)
+                if n.kind == NodeKind::File
+                    && self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) =>
+            {
+                self.inner.queue.promote(id)
+            }
+            Ok(_) | Err(CoreError::NotFound) => Ok(()),
+            Err(e) => Err(e),
+        };
         lock(&self.inner.handles).remove(&h.0);
-        flushed
+        queued
     }
 
-    /// Make the file's staged data durable locally and queue it for upload. Does not wait
-    /// for the remote: see [`Volume::stats`] for what is confirmed.
+    /// Make the file's staged data durable locally (one cache fsync and one durable commit)
+    /// and queue it for upload. Does not wait for the remote: see [`Volume::stats`].
     pub fn flush(&self, h: Handle) -> Result<()> {
         let id = self.node_of(h)?;
-        self.file(id)?;
+        if self.inner.catalog.get(id)?.kind == NodeKind::Dir {
+            return Ok(());
+        }
         if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
             let guard = self.guard(id);
             let epoch = lock(&guard).epoch;
             self.inner.cache.fsync(id)?;
-            {
-                // data written while we were fsyncing is not covered: leave its flag alone
-                let mut st = lock(&guard);
-                if st.epoch == epoch {
-                    self.inner.cache.mark_synced(id)?;
-                    st.unsynced = false;
-                }
+            // data written while we were fsyncing is not covered: leave its flag alone
+            let mut st = lock(&guard);
+            if st.epoch == epoch {
+                self.inner.queue.promote_synced(id)?;
+                st.unsynced = false;
+            } else {
+                self.inner.queue.promote(id)?;
             }
-            self.inner.queue.promote(id)?;
         }
         Ok(())
+    }
+
+    /// How many disk flushes the volume has issued (for latency guards and diagnostics).
+    pub fn sync_counters(&self) -> SyncCounters {
+        SyncCounters {
+            durable_commits: self.inner.db.durable_commits(),
+            file_fsyncs: self.inner.cache.fsync_count(),
+        }
     }
 
     /// Before dirty bytes are written: durably record that the file now has data newer than
@@ -853,6 +882,7 @@ impl<S: RemoteStorage> Volume<S> {
         let Some((node, epoch0)) = snapshot else {
             return self.drop_job(id);
         };
+        self.sync_before_upload(id, epoch0)?;
 
         let (overhead, bs) = match self.inner.cipher {
             Some(_) => (
@@ -995,6 +1025,21 @@ impl<S: RemoteStorage> Volume<S> {
             self.inner.cache.remove(id)?; // no clean data is kept; the guard blocks writers meanwhile
         }
         Ok(UploadOutcome::Confirmed)
+    }
+
+    /// Off the write path: fsync the cache file once before it is read for upload, and clear
+    /// the unsynced flag if nothing was written meanwhile.
+    fn sync_before_upload(&self, id: NodeId, epoch0: u64) -> Result<()> {
+        if self.inner.cache.entry(id)?.is_some_and(|e| e.unsynced) {
+            self.inner.cache.fsync(id)?;
+            let guard = self.guard(id);
+            let mut st = lock(&guard);
+            if st.epoch == epoch0 {
+                self.inner.cache.mark_synced(id)?;
+                st.unsynced = false;
+            }
+        }
+        Ok(())
     }
 
     /// Nothing (more) to upload for `id`: deleted, or no dirty data. Unpublished parts become garbage.

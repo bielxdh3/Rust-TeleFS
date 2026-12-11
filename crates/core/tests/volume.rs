@@ -1547,3 +1547,126 @@ async fn parts_kept_by_a_retained_snapshot_are_not_deleted_remotely() {
     fx.vol.set_snapshot_floor(Some(taken2)).unwrap();
     assert_eq!(fx.vol.process_deletions(10).await.unwrap(), 1);
 }
+
+// ---------- latency of small files ----------
+
+#[tokio::test]
+async fn creating_writing_and_closing_small_files_issues_no_disk_flush() {
+    let fx = Fx::new(1 << 20, 1 << 24);
+    let before = fx.vol.sync_counters();
+    for i in 0..5 {
+        let h = fx.vol.create(&format!("/f{i}")).unwrap();
+        fx.vol.write(h, 0, &pattern(4096)).await.unwrap();
+        fx.vol.close(h).unwrap();
+    }
+    assert_eq!(fx.vol.sync_counters(), before, "close is not an fsync");
+}
+
+#[tokio::test]
+async fn an_explicit_flush_costs_one_fsync_and_one_durable_commit() {
+    let fx = Fx::new(1 << 20, 1 << 24);
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, &pattern(4096)).await.unwrap();
+    let before = fx.vol.sync_counters();
+    fx.vol.flush(h).unwrap();
+    let after = fx.vol.sync_counters();
+    assert_eq!(after.file_fsyncs - before.file_fsyncs, 1);
+    assert_eq!(after.durable_commits - before.durable_commits, 1);
+}
+
+#[tokio::test]
+async fn writes_after_a_flush_cost_one_durable_commit_per_flush_cycle() {
+    let fx = Fx::new(1 << 20, 1 << 24);
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, b"a").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    let before = fx.vol.sync_counters();
+    for i in 0..10u64 {
+        fx.vol.write(h, i, b"b").await.unwrap();
+    }
+    let after = fx.vol.sync_counters();
+    assert_eq!(
+        after.durable_commits - before.durable_commits,
+        1,
+        "only the first write re-flags the data"
+    );
+    assert_eq!(after.file_fsyncs, before.file_fsyncs);
+}
+
+#[tokio::test]
+async fn the_uploader_syncs_each_file_once_off_the_write_path() {
+    let fx = Fx::new(1 << 20, 1 << 24);
+    for i in 0..4 {
+        let h = fx.vol.create(&format!("/f{i}")).unwrap();
+        fx.vol.write(h, 0, &pattern(1000)).await.unwrap();
+        fx.vol.close(h).unwrap();
+    }
+    let before = fx.vol.sync_counters();
+    fx.upload_all().await;
+    let after = fx.vol.sync_counters();
+    assert_eq!(after.file_fsyncs - before.file_fsyncs, 4);
+    assert!(after.durable_commits - before.durable_commits <= 4);
+}
+
+#[tokio::test]
+async fn closed_but_never_synced_data_is_unverified_after_a_reboot() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, b"closed, not synced").await.unwrap();
+    fx.vol.close(h).unwrap();
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Queued
+    );
+    on_boot(&mut fx, "boot-B");
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Unverified
+    );
+}
+
+#[tokio::test]
+async fn data_the_uploader_already_synced_survives_a_reboot_as_queued() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, b"abc").await.unwrap();
+    fx.vol.close(h).unwrap();
+    fx.storage.fail_always(Op::Put, Fault::Transient); // the upload starts (and syncs) but cannot finish
+    assert_eq!(
+        fx.vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    on_boot(&mut fx, "boot-B");
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Queued
+    );
+}
+
+/// Timing probe, not a gate: `cargo test --release -p telefs-core --test volume small_file_latency -- --ignored --nocapture`
+#[tokio::test]
+#[ignore = "timing probe"]
+async fn small_file_latency() {
+    let fx = Fx::new(1 << 20, 1 << 28);
+    let n = 40;
+    let data = pattern(4096);
+    let t = std::time::Instant::now();
+    for i in 0..n {
+        let h = fx.vol.create(&format!("/f{i}")).unwrap();
+        fx.vol.write(h, 0, &data).await.unwrap();
+        fx.vol.close(h).unwrap();
+    }
+    let per = t.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+    println!("create+write(4 KiB)+close: {per:.1} ms per file");
+    let t = std::time::Instant::now();
+    for i in 0..n {
+        let h = fx.vol.open_file(&format!("/f{i}")).unwrap();
+        fx.vol.write(h, 0, b"x").await.unwrap();
+        fx.vol.flush(h).unwrap();
+        fx.vol.close(h).unwrap();
+    }
+    let per = t.elapsed().as_secs_f64() * 1000.0 / f64::from(n);
+    println!("open+write(1 byte)+flush+close: {per:.1} ms per file");
+}

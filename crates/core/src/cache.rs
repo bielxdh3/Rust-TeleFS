@@ -41,6 +41,7 @@ pub struct Cache {
     db: Db,
     dir: PathBuf,
     limit: u64,
+    fsyncs: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
@@ -63,7 +64,12 @@ impl Cache {
     /// Open the cache directory, dropping stray files and clean entries whose file is gone.
     pub fn open(db: Db, dir: PathBuf, limit: u64) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        let cache = Self { db, dir, limit };
+        let cache = Self {
+            db,
+            dir,
+            limit,
+            fsyncs: Default::default(),
+        };
         cache.purge_quarantine();
         let on_disk: HashSet<String> = std::fs::read_dir(&cache.dir)?
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -136,6 +142,11 @@ impl Cache {
             .create(create)
             .truncate(false)
             .open(self.dir.join(self.file_name(node)))
+    }
+
+    /// Number of fsyncs of cache files so far.
+    pub fn fsync_count(&self) -> u64 {
+        self.fsyncs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Open the node's cache file for positional reads.
@@ -218,8 +229,11 @@ impl Cache {
             }
         }
         c.execute(
-            "INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(node) DO UPDATE SET dirty = ?2, bytes = ?3, version = ?4, last_access = ?5",
+            // New dirty data starts out unsynced (its bytes have not been fsynced yet).
+            "INSERT INTO cache_entries(node, dirty, bytes, version, last_access, unsynced)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?2)
+             ON CONFLICT(node) DO UPDATE SET dirty = ?2, bytes = ?3, version = ?4, last_access = ?5,
+                 unsynced = CASE WHEN ?2 = 1 AND cache_entries.dirty = 0 THEN 1 ELSE cache_entries.unsynced END",
             (node as i64, dirty, bytes as i64, version as i64, now_ms()),
         )?;
         Ok(())
@@ -455,6 +469,9 @@ impl Cache {
     /// Dirty bytes were (or are about to be) written without an fsync. Durable on return, so
     /// that recovery after a power loss knows the file may be damaged. Idempotent.
     pub fn mark_unsynced(&self, node: NodeId) -> Result<()> {
+        if self.entry(node)?.is_none_or(|e| e.unsynced) {
+            return Ok(()); // new dirty data is created unsynced: no commit needed
+        }
         self.db.tx_durable(|c| {
             c.execute(
                 "UPDATE cache_entries SET unsynced = 1 WHERE node = ?1 AND unsynced = 0",
@@ -487,7 +504,11 @@ impl Cache {
     /// Flush the node's cache file to stable storage.
     pub fn fsync(&self, node: NodeId) -> Result<()> {
         match self.open_file(node, false) {
-            Ok(f) => Ok(f.sync_all()?),
+            Ok(f) => {
+                self.fsyncs
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(f.sync_all()?)
+            }
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }

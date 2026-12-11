@@ -129,9 +129,23 @@ impl Queue {
         Ok(())
     }
 
-    /// Flushed: staged -> queued, durably.
+    /// Closed or flushed: staged -> queued. Not durable on its own; the cache entry's
+    /// `unsynced` flag is what tells recovery whether the data can be trusted.
     pub fn promote(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'staged'",
+                (now_ms(), node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// An explicit flush, right after the cache file was fsynced: ONE durable commit that
+    /// clears the node's `unsynced` flag and queues its job.
+    pub fn promote_synced(&self, node: NodeId) -> Result<()> {
         self.db.tx_durable(|c| {
+            c.execute("UPDATE cache_entries SET unsynced = 0 WHERE node = ?1", [node as i64])?;
             c.execute(
                 "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'staged'",
                 (now_ms(), node as i64),
