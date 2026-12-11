@@ -313,6 +313,55 @@ impl<S: RemoteStorage> Volume<S> {
         self.resolve(path)
     }
 
+    /// Attributes by node id, for callers that keep ids instead of paths.
+    pub fn stat_id(&self, id: NodeId) -> Result<Node> {
+        self.inner.catalog.get(id)
+    }
+
+    /// Children of a directory by node id.
+    pub fn list_id(&self, id: NodeId) -> Result<Vec<Node>> {
+        self.inner.catalog.list(id)
+    }
+
+    /// The node id behind an open handle (file or directory).
+    pub fn node_id(&self, h: Handle) -> Result<NodeId> {
+        self.node_of(h)
+    }
+
+    /// Open a directory. The handle follows the directory when it is renamed or moved.
+    pub fn open_dir(&self, path: &str) -> Result<Handle> {
+        let node = self.resolve(path)?;
+        if node.kind != NodeKind::Dir {
+            return Err(CoreError::NotADirectory);
+        }
+        Ok(self.new_handle(node.id))
+    }
+
+    /// Children of the directory behind `h`.
+    pub fn list_handle(&self, h: Handle) -> Result<Vec<Node>> {
+        self.inner.catalog.list(self.node_of(h)?)
+    }
+
+    /// Set the creation, modification and access times (ms since the Unix epoch) of the file
+    /// or directory behind `h`; `None` leaves one alone. They are stored in the catalog and
+    /// survive snapshots. Writing to the file later still bumps its modification time.
+    pub fn set_times(
+        &self,
+        h: Handle,
+        created: Option<i64>,
+        modified: Option<i64>,
+        accessed: Option<i64>,
+    ) -> Result<()> {
+        self.inner
+            .catalog
+            .set_times(self.node_of(h)?, created, modified, accessed)
+    }
+
+    /// Store the read-only attribute (enforcement is up to the caller).
+    pub fn set_readonly(&self, h: Handle, readonly: bool) -> Result<()> {
+        self.inner.catalog.set_readonly(self.node_of(h)?, readonly)
+    }
+
     pub fn fstat(&self, h: Handle) -> Result<Node> {
         self.inner.catalog.get(self.node_of(h)?)
     }
