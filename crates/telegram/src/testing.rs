@@ -44,6 +44,8 @@ struct Inner {
     calls: HashMap<&'static str, u64>,
     file_requests: Vec<(u64, u32, Option<i32>)>,
     latency: std::time::Duration,
+    inflight: HashMap<&'static str, u64>,
+    max_inflight: HashMap<&'static str, u64>,
 }
 
 pub struct FakeTransport {
@@ -128,6 +130,11 @@ impl FakeTransport {
         for _ in 0..n {
             q.push_back(err.clone());
         }
+    }
+
+    /// Most simultaneous calls of `op` seen (meaningful with a latency set).
+    pub fn max_in_flight(&self, op: &'static str) -> u64 {
+        self.g().max_inflight.get(op).copied().unwrap_or(0)
     }
 
     pub fn calls(&self, op: &'static str) -> u64 {
@@ -217,11 +224,21 @@ impl FakeTransport {
         let (latency, fault) = {
             let mut g = self.g();
             *g.calls.entry(op).or_default() += 1;
+            let now = {
+                let n = g.inflight.entry(op).or_default();
+                *n += 1;
+                *n
+            };
+            let m = g.max_inflight.entry(op).or_default();
+            *m = (*m).max(now);
             let fault = g.faults.get_mut(op).and_then(VecDeque::pop_front);
             (g.latency, fault)
         };
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
+        }
+        if let Some(n) = self.g().inflight.get_mut(op) {
+            *n -= 1;
         }
         fault.map_or(Ok(()), Err)
     }
