@@ -401,7 +401,7 @@ fn attributes_and_listing() {
     let fx = fx!(mount(1 << 20));
     fs::write(fx.p("f"), vec![1u8; 10_000]).unwrap();
     let out = Command::new("cmd")
-        .args(["/c", &format!("dir /b \"{}\\*\"", fx.root.display())])
+        .args(["/c", &format!("dir /b {}\\*", fx.root.display())])
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -422,9 +422,7 @@ fn cmd_client() {
     let c = Command::new("cmd")
         .args([
             "/c",
-            &format!(
-                "echo from-cmd> \"{mp}\\c.txt\" && type \"{mp}\\c.txt\" && dir /b \"{mp}\\*\""
-            ),
+            &format!("echo from-cmd> {mp}\\c.txt && type {mp}\\c.txt && dir /b {mp}\\*"),
         ])
         .stdin(Stdio::null())
         .output()
@@ -637,7 +635,7 @@ fn ten_host_cycles() {
         let _ = fs::read_dir(&fx.root).unwrap().count();
         if i % 2 == 0 {
             let _ = Command::new("cmd")
-                .args(["/c", &format!("dir \"{}\"", fx.root.display())])
+                .args(["/c", &format!("dir {}", fx.root.display())])
                 .stdin(Stdio::null())
                 .output();
         }
