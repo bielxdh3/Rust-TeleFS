@@ -20,7 +20,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheEntry {
     pub dirty: bool,
-    /// Logical length when dirty, sum of cached part lengths when clean.
+    /// Logical length when dirty, sum of cached block lengths when clean.
     pub bytes: u64,
     pub version: u64,
 }
@@ -100,6 +100,16 @@ impl Cache {
             .open(self.dir.join(self.file_name(node)))
     }
 
+    /// Open the node's cache file for positional reads.
+    pub fn open_read(&self, node: NodeId) -> Result<File> {
+        self.open_file(node, false).map_err(|e| match e.kind() {
+            ErrorKind::NotFound => {
+                CoreError::Integrity(format!("cache file of node {node} is missing"))
+            }
+            _ => e.into(),
+        })
+    }
+
     pub fn entry(&self, node: NodeId) -> Result<Option<CacheEntry>> {
         self.db.with(|c| entry(c, node))
     }
@@ -124,7 +134,7 @@ impl Cache {
     }
 
     fn drop_entry(&self, c: &Connection, node: NodeId) -> Result<()> {
-        c.execute("DELETE FROM cache_parts WHERE node = ?1", [node as i64])?;
+        c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM cache_entries WHERE node = ?1", [node as i64])?;
         match std::fs::remove_file(self.dir.join(self.file_name(node))) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
@@ -177,13 +187,14 @@ impl Cache {
         Ok(())
     }
 
-    pub fn has_part(&self, node: NodeId, version: u64, idx: u32) -> Result<bool> {
+    /// Is the block starting at file offset `off` cached for the published `version`?
+    pub fn has_block(&self, node: NodeId, version: u64, off: u64) -> Result<bool> {
         self.db.with(|c| {
             let hit = c
                 .query_row(
-                    "SELECT 1 FROM cache_parts p JOIN cache_entries e ON e.node = p.node
-                 WHERE p.node = ?1 AND p.idx = ?2 AND e.version = ?3 AND e.dirty = 0",
-                    (node as i64, idx, version as i64),
+                    "SELECT 1 FROM cache_blocks p JOIN cache_entries e ON e.node = p.node
+                 WHERE p.node = ?1 AND p.off = ?2 AND e.version = ?3 AND e.dirty = 0",
+                    (node as i64, off as i64, version as i64),
                     |_| Ok(()),
                 )
                 .optional()?
@@ -195,11 +206,11 @@ impl Cache {
         })
     }
 
-    /// Number of parts of the published `version` present in the cache.
-    pub fn cached_part_count(&self, node: NodeId, version: u64) -> Result<u64> {
+    /// Number of blocks of the published `version` present in the cache.
+    pub fn cached_block_count(&self, node: NodeId, version: u64) -> Result<u64> {
         self.db.with(|c| {
             Ok(c.query_row(
-                "SELECT COUNT(*) FROM cache_parts p JOIN cache_entries e ON e.node = p.node
+                "SELECT COUNT(*) FROM cache_blocks p JOIN cache_entries e ON e.node = p.node
                  WHERE p.node = ?1 AND e.version = ?2 AND e.dirty = 0",
                 (node as i64, version as i64),
                 |r| r.get::<_, i64>(0),
@@ -227,13 +238,12 @@ impl Cache {
         }
     }
 
-    /// Cache a verified part of the published `version`. Returns `false` (without error)
-    /// when it was not cached: the entry is dirty or there is no room left.
-    pub fn put_clean_part(
+    /// Cache a verified block of the published `version` at file offset `offset`. Returns
+    /// `false` (without error) when it was not cached: the entry is dirty or no room is left.
+    pub fn put_clean_block(
         &self,
         node: NodeId,
         version: u64,
-        idx: u32,
         offset: u64,
         data: &[u8],
     ) -> Result<bool> {
@@ -248,8 +258,8 @@ impl Cache {
                 Some(e) if e.version == version => {
                     let known = c
                         .query_row(
-                            "SELECT 1 FROM cache_parts WHERE node = ?1 AND idx = ?2",
-                            (node as i64, idx),
+                            "SELECT 1 FROM cache_blocks WHERE node = ?1 AND off = ?2",
+                            (node as i64, offset as i64),
                             |_| Ok(()),
                         )
                         .optional()?;
@@ -271,12 +281,12 @@ impl Cache {
             return Ok(cached);
         }
         write_all_at(&self.open_file(node, true)?, data, offset)?;
-        // The part becomes visible only after its bytes are in the file.
+        // The block becomes visible only after its bytes are in the file.
         self.db.with(|c| {
             let n = c.execute(
-                "INSERT OR IGNORE INTO cache_parts(node, idx) SELECT ?1, ?2
+                "INSERT OR IGNORE INTO cache_blocks(node, off) SELECT ?1, ?2
                  WHERE EXISTS (SELECT 1 FROM cache_entries WHERE node = ?1 AND version = ?3 AND dirty = 0)",
-                (node as i64, idx, version as i64),
+                (node as i64, offset as i64, version as i64),
             )?;
             Ok(n > 0)
         })
@@ -292,7 +302,7 @@ impl Cache {
                     return Ok(false);
                 }
                 if e.version == version {
-                    c.execute("DELETE FROM cache_parts WHERE node = ?1", [node as i64])?;
+                    c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
                     self.account(c, node, version, true, len)?;
                     return Ok(false);
                 }
@@ -346,24 +356,23 @@ impl Cache {
         self.db.tx(|c| self.drop_entry(c, node))
     }
 
-    /// Inside the publish transaction: the dirty entry now mirrors `nparts` confirmed parts.
+    /// Inside the publish transaction: the dirty entry now mirrors the confirmed parts, whose
+    /// blocks start at the file offsets `blocks`.
     pub(crate) fn mark_clean_tx(
         c: &Connection,
         node: NodeId,
         version: u64,
-        nparts: u32,
         size: u64,
+        blocks: impl IntoIterator<Item = u64>,
     ) -> Result<()> {
         c.execute(
             "UPDATE cache_entries SET dirty = 0, version = ?1, bytes = ?2, last_access = ?3 WHERE node = ?4",
             (version as i64, size as i64, now_ms(), node as i64),
         )?;
-        c.execute("DELETE FROM cache_parts WHERE node = ?1", [node as i64])?;
-        for idx in 0..nparts {
-            c.execute(
-                "INSERT INTO cache_parts(node, idx) VALUES (?1, ?2)",
-                (node as i64, idx),
-            )?;
+        c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
+        let mut st = c.prepare("INSERT INTO cache_blocks(node, off) VALUES (?1, ?2)")?;
+        for off in blocks {
+            st.execute((node as i64, off as i64))?;
         }
         Ok(())
     }

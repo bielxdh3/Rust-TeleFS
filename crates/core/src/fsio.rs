@@ -20,16 +20,22 @@ fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<usize> {
     std::os::windows::fs::FileExt::seek_write(f, buf, off)
 }
 
-/// Read `len` bytes at `off`; bytes past the physical end of a sparse file read as zeros.
-pub fn read_zero_filled(f: &File, off: u64, len: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; len];
+/// Fill `buf` from `off`; bytes past the physical end of a sparse file read as zeros.
+pub fn read_into_zero_filled(f: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
     let mut done = 0;
-    while done < len {
+    while done < buf.len() {
         match read_at(f, &mut buf[done..], off + done as u64)? {
             0 => break,
             n => done += n,
         }
     }
+    buf[done..].fill(0);
+    Ok(())
+}
+
+pub fn read_zero_filled(f: &File, off: u64, len: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    read_into_zero_filled(f, &mut buf, off)?;
     Ok(buf)
 }
 

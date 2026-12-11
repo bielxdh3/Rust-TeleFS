@@ -3,7 +3,7 @@ use crate::error::StorageError;
 use std::time::Duration;
 
 async fn put(s: &MemoryStorage, data: &[u8]) -> RemoteRef {
-    s.put_part(data.to_vec()).await.unwrap()
+    s.put_part(data.len() as u64, data).await.unwrap()
 }
 
 #[tokio::test]
@@ -42,7 +42,7 @@ async fn fail_nth_call_only() {
     let s = MemoryStorage::new();
     s.fail_nth(Op::Put, 2, Fault::Transient);
     put(&s, b"1").await;
-    let e = s.put_part(b"2".to_vec()).await.unwrap_err();
+    let e = s.put_part(1, &b"2"[..]).await.unwrap_err();
     assert_eq!(e, StorageError::transient("injected"));
     put(&s, b"3").await;
     assert_eq!(s.part_count(), 2);
@@ -52,8 +52,8 @@ async fn fail_nth_call_only() {
 async fn fail_next_and_permanent_and_clear() {
     let s = MemoryStorage::new();
     s.fail_next(Op::Put, 2, Fault::Permanent);
-    assert!(!s.put_part(vec![1]).await.unwrap_err().transient);
-    assert!(s.put_part(vec![1]).await.is_err());
+    assert!(!s.put_part(1, &[1u8][..]).await.unwrap_err().transient);
+    assert!(s.put_part(1, &[1u8][..]).await.is_err());
     put(&s, b"ok").await;
     s.fail_always(Op::Get, Fault::Transient);
     let r = put(&s, b"z").await;
@@ -80,4 +80,31 @@ async fn latency_delays_calls() {
     let t = tokio::time::Instant::now();
     put(&s, b"x").await;
     assert!(t.elapsed() >= Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn put_part_streams_exactly_len_bytes() {
+    let s = MemoryStorage::new();
+    let short = s.put_part(10, &b"abc"[..]).await.unwrap_err();
+    assert!(
+        !short.transient,
+        "a reader shorter than announced is a caller bug"
+    );
+    let r = s.put_part(3, &b"abcdef"[..]).await.unwrap();
+    assert_eq!(s.get_range(&r, 0, 3).await.unwrap(), b"abc");
+    assert_eq!(s.part_count(), 1, "the failed upload stored nothing");
+}
+
+#[tokio::test]
+async fn limits_and_counters() {
+    let s = MemoryStorage::new();
+    assert_eq!(s.max_part_size(), u64::MAX);
+    s.set_max_part_size(1000);
+    assert_eq!(s.max_part_size(), 1000);
+    let r = put(&s, &[0u8; 100]).await;
+    s.get_range(&r, 10, 20).await.unwrap();
+    assert_eq!(s.get_bytes(), 20);
+    s.corrupt_at(&r, 50);
+    let d = s.get_range(&r, 0, 100).await.unwrap();
+    assert_eq!(d.iter().position(|b| *b != 0), Some(50));
 }
