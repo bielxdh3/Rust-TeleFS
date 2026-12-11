@@ -242,19 +242,17 @@ fn token_result(t: tl::enums::auth::LoginToken) -> LoginToken {
             dc: m.dc_id,
             token: m.token,
         },
-        tl::enums::auth::LoginToken::Success(s) => {
-            let dc = match s.authorization {
-                tl::enums::auth::Authorization::Authorization(a) => match a.user {
-                    tl::enums::User::User(u) => u.photo.and_then(|p| match p {
-                        tl::enums::UserProfilePhoto::Photo(p) => Some(p.dc_id),
-                        _ => None,
-                    }),
-                    _ => None,
-                },
-                _ => None,
-            };
-            LoginToken::Success { dc }
-        }
+        // The home DC is only known from where the token was imported (see `import_result`).
+        tl::enums::auth::LoginToken::Success(_) => LoginToken::Success { dc: None },
+    }
+}
+
+/// A token imported on `dc`: when that succeeds the account lives there, whatever its profile
+/// (a user without a photo still has a home data center).
+fn import_result(dc: i32, t: tl::enums::auth::LoginToken) -> LoginToken {
+    match token_result(t) {
+        LoginToken::Success { .. } => LoginToken::Success { dc: Some(dc) },
+        other => other,
     }
 }
 
@@ -338,7 +336,7 @@ impl Transport for GrammersTransport {
             .invoke_in_dc(dc, &tl::functions::auth::ImportLoginToken { token })
             .await
             .map_err(map_err)?;
-        let out = token_result(r);
+        let out = import_result(dc, r);
         if let LoginToken::Success { dc: Some(home) } = &out {
             let _ = self.session.set_home_dc_id(*home).await;
         }
@@ -797,6 +795,36 @@ mod tests {
             MemSession::load(&store),
             Err(SecretError::Format(_))
         ));
+    }
+
+    #[test]
+    fn a_qr_import_sets_the_home_dc_even_for_accounts_without_a_photo() {
+        let success = tl::enums::auth::LoginToken::Success(tl::types::auth::LoginTokenSuccess {
+            authorization: tl::enums::auth::Authorization::Authorization(
+                tl::types::auth::Authorization {
+                    setup_password_required: false,
+                    otherwise_relogin_days: None,
+                    tmp_sessions: None,
+                    future_auth_token: None,
+                    user: tl::enums::User::Empty(tl::types::UserEmpty { id: 1 }), // no profile photo at all
+                },
+            ),
+        });
+        assert_eq!(
+            import_result(4, success),
+            LoginToken::Success { dc: Some(4) }
+        );
+        let again = tl::enums::auth::LoginToken::MigrateTo(tl::types::auth::LoginTokenMigrateTo {
+            dc_id: 5,
+            token: vec![1],
+        });
+        assert_eq!(
+            import_result(4, again),
+            LoginToken::MigrateTo {
+                dc: 5,
+                token: vec![1]
+            }
+        );
     }
 
     #[test]
