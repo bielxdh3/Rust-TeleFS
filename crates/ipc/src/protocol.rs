@@ -349,14 +349,14 @@ pub struct SnapshotInfo {
 pub enum ResponseBody {
     Ack,
     Status(StatusInfo),
-    Drives(Vec<DriveInfo>),
+    Drives { drives: Vec<DriveInfo> },
     Drive(DriveInfo),
     Auth(AuthInfo),
-    Transfers(Vec<DriveTransfers>),
-    Unverified(Vec<String>),
+    Transfers { transfers: Vec<DriveTransfers> },
+    Unverified { paths: Vec<String> },
     Cache(CacheInfo),
     Snapshot(SnapshotInfo),
-    Logs(Vec<String>),
+    Logs { lines: Vec<String> },
     Subscribed,
 }
 
@@ -545,5 +545,121 @@ mod tests {
     fn error_messages_are_bounded() {
         let e = ErrorBody::new(ErrorCode::Internal, "x".repeat(MAX_STRING * 2));
         assert_eq!(e.message.len(), MAX_STRING);
+    }
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    fn drive() -> DriveInfo {
+        DriveInfo {
+            id: "d1".into(),
+            name: "n".into(),
+            state: DriveState::Mounted,
+            options: DriveOptions {
+                mount_point: "X:".into(),
+                label: "L".into(),
+                cache_limit: 1,
+                auto_mount: true,
+            },
+            encrypted: true,
+            mounted_at: Some("X:".into()),
+            last_error: None,
+        }
+    }
+
+    /// Regression: serde cannot serialise a sequence inside an internally tagged newtype variant,
+    /// so `Drives(Vec<..>)` and friends failed at runtime and the server dropped the connection.
+    /// Every response and event variant must survive a JSON round trip.
+    #[test]
+    fn every_response_and_event_round_trips() {
+        let t = DriveTransfers {
+            drive: "d1".into(),
+            stats: TransferInfo::default(),
+        };
+        let bodies = vec![
+            ResponseBody::Ack,
+            ResponseBody::Status(StatusInfo {
+                protocol: 1,
+                agent_version: "0".into(),
+                uptime_secs: 3,
+                auth: AuthInfo::QrPending {
+                    url: Secret::new("tg://login?token=x"),
+                    expires: 5,
+                },
+                drives: 1,
+                mounted: 1,
+            }),
+            ResponseBody::Drives {
+                drives: vec![drive()],
+            },
+            ResponseBody::Drives { drives: vec![] },
+            ResponseBody::Drive(drive()),
+            ResponseBody::Auth(AuthInfo::LoggedIn),
+            ResponseBody::Auth(AuthInfo::PasswordRequired {
+                hint: Some("h".into()),
+            }),
+            ResponseBody::Transfers {
+                transfers: vec![t.clone()],
+            },
+            ResponseBody::Unverified {
+                paths: vec!["/a".into()],
+            },
+            ResponseBody::Cache(CacheInfo {
+                cache_limit: 1,
+                cache_used: 2,
+                dirty_bytes: 3,
+            }),
+            ResponseBody::Snapshot(SnapshotInfo {
+                message_id: 4,
+                size: 5,
+            }),
+            ResponseBody::Logs {
+                lines: vec!["l".into()],
+            },
+            ResponseBody::Subscribed,
+        ];
+        for b in bodies {
+            let frame = ServerFrame::Response(Response {
+                v: PROTOCOL_VERSION,
+                id: 1,
+                body: Ok(b.clone()),
+            });
+            let json = serde_json::to_vec(&frame)
+                .unwrap_or_else(|e| panic!("{b:?} does not serialise: {e}"));
+            assert_eq!(
+                serde_json::from_slice::<ServerFrame>(&json).unwrap(),
+                frame,
+                "{b:?}"
+            );
+        }
+        let err = ServerFrame::Response(Response {
+            v: 1,
+            id: 2,
+            body: Err(ErrorBody::new(ErrorCode::Locked, "x")),
+        });
+        assert_eq!(
+            serde_json::from_slice::<ServerFrame>(&serde_json::to_vec(&err).unwrap()).unwrap(),
+            err
+        );
+        for e in [
+            Event::Auth(AuthInfo::CodeSent),
+            Event::Drive(drive()),
+            Event::Transfers(t),
+            Event::Notice {
+                drive: None,
+                message: "m".into(),
+            },
+        ] {
+            let f = ServerFrame::Event(e.clone());
+            let json = serde_json::to_vec(&f)
+                .unwrap_or_else(|er| panic!("{e:?} does not serialise: {er}"));
+            assert_eq!(
+                serde_json::from_slice::<ServerFrame>(&json).unwrap(),
+                f,
+                "{e:?}"
+            );
+        }
     }
 }
