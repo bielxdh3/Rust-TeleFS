@@ -2,7 +2,9 @@
   <img src="assets/icon.png" width="128" alt="Logo do Xerife TeleDisco">
 </p>
 
-<h1 align="center">Xerife TeleDisco</h1>
+<h1 align="center">Rust TeleFS</h1>
+
+Fork modificada do Xerife TeleDisco, criado por Xerife Tech. A reconstrução em Rust está planejada; a implementação atual ainda utiliza JavaScript e Electron. Consulte [LICENCA.txt](LICENCA.txt) para as condições do código legado.
 
 <p align="center">
   <b>Transforme o Telegram em um HD ilimitado no Windows.</b><br>

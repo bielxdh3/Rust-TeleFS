@@ -3,7 +3,7 @@
   "version": "0.10.0",
   "description": "TeleDisco - use o Telegram como uma unidade de disco no Windows",
   "main": "main.js",
-  "author": "TeleDisco",
+  "author": "Xerife Tech",
   "license": "MIT",
   "private": true,
   "scripts": {
@@ -18,7 +18,7 @@
   "build": {
     "appId": "tech.xerife.teledisco",
     "productName": "TeleDisco",
-    "copyright": "TeleDisco",
+    "copyright": "Xerife Tech — fork modificada Rust TeleFS",
     "files": [
       "main.js",
       "preload.js",

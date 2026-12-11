@@ -1,14 +1,14 @@
-# TeleDisco — plano de reconstrução independente em Rust
+# Rust TeleFS — plano de reconstrução independente em Rust
 
 Data: 2026-12-11 | Estado: planejamento, não implementação
-Base de requisitos: checkout local, HEAD 0c70b44 (TeleDisco 0.10.0). Nenhum acesso ou publicação no GitHub.
+Base de requisitos: checkout local, HEAD 0c70b44 (TeleDisco 0.10.0). Destino: fork bielxdh3/Rust-TeleFS, branch main.
 Plataforma inicial: Windows 11 x64; manter Windows 10 como alvo de compatibilidade a verificar.
 
 ## 1. Mandato e limites
 
 Criar um novo aplicativo de armazenamento virtual via Telegram, implementado independentemente, com toda a lógica própria e toda a interface escritas em Rust. Sem Electron, Node.js, JavaScript, HTML/CSS, Tauri, WebView, PowerShell, helper C# ou rclone na arquitetura final. Dependências nativas do sistema e o driver WinFsp são permitidos: não se pretende reescrever Windows, driver, criptografia ou MTProto. Sem servidor próprio, telemetria ou serviços externos além do Telegram.
-Não converter linha a linha, copiar módulos, testes, assets, textos ou histórico de terceiros. Registrar os requisitos de comportamento e implementar a partir de especificações públicas e testes novos. Criar um novo Git local separado, preservar autoria e histórico do checkout legado e nunca reatribuir commits. Não remover nem alterar o legado, dados reais ou unidade T: durante o planejamento.
-O arquivo LICENCA.txt do legado contém copyright e permissões restritas, apesar de package.json declarar MIT. Não presumir licença permissiva. O presente plano não concede direitos sobre o código anterior. Verificar licenças das dependências e autorização para qualquer eventual reutilização antes de distribuir. GitHub fora do escopo; commits locais com coautoria real, push apenas para remoto local explicitamente destinado ao projeto.
+Não converter linha a linha nem copiar módulos, testes, assets ou textos protegidos para a nova implementação. Registrar os requisitos de comportamento e implementar a partir de especificações públicas e testes novos. Manter a fork própria com histórico e autoria originais intactos. Não remover nem alterar o legado, dados reais ou unidade T: durante o planejamento.
+O arquivo LICENCA.txt do legado contém copyright e permissões restritas, apesar de package.json declarar MIT. Não presumir licença permissiva. O presente plano não concede direitos sobre o código anterior. Verificar licenças das dependências e autorização para qualquer eventual reutilização antes de distribuir. Commits com coautoria real; push para a main da fork própria e para o espelho local, nunca para o upstream. Não publicar binários derivados sem esclarecer as permissões.
 
 ## 2. Inventário funcional do checkout
 
@@ -49,7 +49,7 @@ Migração: nova sessão e canal novo por padrão; importar dados antigos soment
 
 ## 5. Entrega em etapas, com dependências e gates
 
-0. Especificação e fundação: congelar baseline local, preparar repo novo, AGENTS, Cargo workspace, decisão de licenças e prova mínima de build. Validar grammers QR/2FA e WinFsp em adaptadores mínimos sem dados reais; resolver bloqueios de licença antes de congelar escolhas.
+0. Especificação e fundação: congelar baseline local, preparar workspace Rust na fork própria, AGENTS, Cargo workspace, decisão de licenças e prova mínima de build. Validar grammers QR/2FA e WinFsp em adaptadores mínimos sem dados reais; resolver bloqueios de licença antes de congelar escolhas.
 1. Core local: contratos storage/filesystem, mock storage, SQLite, caminhos, journal, cache, fila, hashes. Gate: CRUD e invariantes, limites, rollback, crash recovery e concorrência em testes.
 2. Telegram: autenticação, sessão protegida, descoberta explícita do canal, upload/download segmentados, backoff, cancelamento, snapshot remoto. Gate: testes com mock, erros e retry; QR/2FA e autenticação real só quando o usuário optar por conta/canal de teste.
 3. Unidade Windows: integração WinFsp direta, montagem configurável, read/write, rename/copy/delete, truncate/flush, desmontagem e erros Windows. Gate: integração automatizada com backend simulado, sem mexer na T: ativa; eventual teste local em letra livre é opcional e controlado.
@@ -57,7 +57,7 @@ Migração: nova sessão e canal novo por padrão; importar dados antigos soment
 5. Sincronização: catálogo remoto e restauração, importação selecionada, agenda, pastas/canais, conflitos multi-PC. Gate: dois clientes simulados, operações repetidas, renomeação simultânea, exclusão e recuperação. Nenhuma varredura invasiva de conversas.
 6. Agent e desktop: IPC, autostart opt-in, tray, sessão persistente, estado do serviço e eventos. Claude desenha UI original em Rust: tela de unidades (estado/letra/montar/desmontar), transferências, sincronização, opções de cache/criptografia, conta e diagnóstico. QR/telefone/2FA com estados claros; teclado, foco, contraste, DPI, tema claro/escuro, progresso sem congelar; sem copiar visual/ativos antigos. Fechar janela não derruba agent.
 7. Distribuição: binários release x64, instalador e portátil, verificação de WinFsp, atualização/rollback e desinstalação sem excluir dados. Não empacotar segredos; avisos de licenças de terceiros e dependências auditadas. Não prometer portable sem driver instalado.
-8. Paridade e transição: matriz funcional completa, baseline comparativa com legado, review independente e findings tratados; migração opcional depois de evidência suficiente. Manter legado como rollback até aceite; não desligar nem substituir a unidade do usuário por conta própria. Publicação remota permanece fora de escopo.
+8. Paridade e transição: matriz funcional completa, baseline comparativa com legado, review independente e findings tratados; migração opcional depois de evidência suficiente. Manter legado como rollback até aceite; não desligar nem substituir a unidade do usuário por conta própria. Publicação de releases permanece fora de escopo.
 
 ## 6. Qualidade e desempenho
 
