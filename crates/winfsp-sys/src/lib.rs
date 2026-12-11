@@ -172,9 +172,8 @@ pub struct FsInterface {
         Option<unsafe extern "C" fn(Fs, *mut c_void, u32, u8, u64, *mut FileInfo) -> NTSTATUS>,
     pub Cleanup: Option<unsafe extern "C" fn(Fs, *mut c_void, PWSTR, u32)>,
     pub Close: Option<unsafe extern "C" fn(Fs, *mut c_void)>,
-    pub Read: Option<
-        unsafe extern "C" fn(Fs, *mut c_void, *mut c_void, u64, u32, *mut u32) -> NTSTATUS,
-    >,
+    pub Read:
+        Option<unsafe extern "C" fn(Fs, *mut c_void, *mut c_void, u64, u32, *mut u32) -> NTSTATUS>,
     pub Write: Option<
         unsafe extern "C" fn(
             Fs,
@@ -294,7 +293,9 @@ pub fn install_dir() -> Option<String> {
     if rc != 0 {
         return None;
     }
-    Some(String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]))
+    Some(String::from_utf16_lossy(
+        &buf[..(len as usize / 2).saturating_sub(1)],
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

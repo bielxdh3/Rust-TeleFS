@@ -81,7 +81,11 @@ fn info_of(n: &Node) -> FileInfo {
     let dir = n.kind == NodeKind::Dir;
     FileInfo {
         FileAttributes: translate::attributes(n.kind),
-        AllocationSize: if dir { 0 } else { translate::allocation_size(n.size) },
+        AllocationSize: if dir {
+            0
+        } else {
+            translate::allocation_size(n.size)
+        },
         FileSize: if dir { 0 } else { n.size },
         CreationTime: t(n.ctime_ms),
         LastAccessTime: t(n.mtime_ms),
@@ -105,7 +109,9 @@ fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Option<Handle>, path: &str)
 fn current_info<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<FileInfo, CoreError> {
     let node = match c.handle {
         Some(h) => sh.vol.fstat(h)?,
-        None => sh.vol.stat(&c.path.lock().unwrap_or_else(|e| e.into_inner()))?,
+        None => sh
+            .vol
+            .stat(&c.path.lock().unwrap_or_else(|e| e.into_inner()))?,
     };
     Ok(info_of(&node))
 }
@@ -203,7 +209,10 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                 Err(e) => status::status_of_for_create(e.kind()),
             }
         } else {
-            let made = sh.vol.create(&path).and_then(|h| sh.vol.fstat(h).map(|n| (h, n)));
+            let made = sh
+                .vol
+                .create(&path)
+                .and_then(|h| sh.vol.fstat(h).map(|n| (h, n)));
             match made {
                 Ok((h, n)) => {
                     *fi = info_of(&n);
@@ -243,7 +252,11 @@ unsafe extern "C" fn open<S: RemoteStorage>(
         if want == translate::Want::Dir {
             return w::STATUS_NOT_A_DIRECTORY;
         }
-        match sh.vol.open_file(&path).and_then(|h| sh.vol.fstat(h).map(|n| (h, n))) {
+        match sh
+            .vol
+            .open_file(&path)
+            .and_then(|h| sh.vol.fstat(h).map(|n| (h, n)))
+        {
             Ok((h, n)) => {
                 *fi = info_of(&n);
                 *out_ctx = new_ctx(sh, Some(h), &path);
@@ -265,8 +278,13 @@ unsafe extern "C" fn overwrite<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        let Some(h) = c.handle else { return w::STATUS_FILE_IS_A_DIRECTORY };
-        let r = sh.rt.block_on(sh.vol.truncate(h, 0)).and_then(|()| current_info(sh, c));
+        let Some(h) = c.handle else {
+            return w::STATUS_FILE_IS_A_DIRECTORY;
+        };
+        let r = sh
+            .rt
+            .block_on(sh.vol.truncate(h, 0))
+            .and_then(|()| current_info(sh, c));
         match r {
             Ok(i) => {
                 *fi = i;
@@ -322,7 +340,9 @@ unsafe extern "C" fn read<S: RemoteStorage>(
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
-        let Some(h) = ctx(c).handle else { return w::STATUS_INVALID_DEVICE_REQUEST };
+        let Some(h) = ctx(c).handle else {
+            return w::STATUS_INVALID_DEVICE_REQUEST;
+        };
         match sh.rt.block_on(sh.vol.read(h, offset, len as usize)) {
             Ok(data) if data.is_empty() && len > 0 => w::STATUS_END_OF_FILE,
             Ok(data) => {
@@ -350,7 +370,9 @@ unsafe extern "C" fn write<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        let Some(h) = c.handle else { return w::STATUS_INVALID_DEVICE_REQUEST };
+        let Some(h) = c.handle else {
+            return w::STATUS_INVALID_DEVICE_REQUEST;
+        };
         let size = match sh.vol.fstat(h) {
             Ok(n) => n.size,
             Err(e) => return st(&e),
@@ -444,7 +466,9 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        let Some(h) = c.handle else { return w::STATUS_INVALID_DEVICE_REQUEST };
+        let Some(h) = c.handle else {
+            return w::STATUS_INVALID_DEVICE_REQUEST;
+        };
         let target = if set_allocation != 0 {
             match sh.vol.fstat(h) {
                 Ok(n) => translate::allocation_truncates(new_size, n.size),
@@ -532,7 +556,11 @@ unsafe fn fill_entry<S: RemoteStorage>(
         let hdr = rec.as_mut_ptr().cast::<DirInfoHeader>();
         (*hdr).Size = total as u16;
         (*hdr).FileInfo = *info;
-        let dst = rec.as_mut_ptr().cast::<u8>().add(size_of::<DirInfoHeader>()).cast::<u16>();
+        let dst = rec
+            .as_mut_ptr()
+            .cast::<u8>()
+            .add(size_of::<DirInfoHeader>())
+            .cast::<u16>();
         std::ptr::copy_nonoverlapping(name16.as_ptr(), dst, name16.len());
         (sh.api.FspFileSystemFillDirectoryBuffer)(dirbuf, hdr, status) != 0
     }
@@ -556,9 +584,15 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
         let dirbuf = c.dirbuf.as_ptr();
         let mut status = w::STATUS_SUCCESS;
         // `true` = this call must (re)build the listing (first call, or restart with no marker).
-        if (sh.api.FspFileSystemAcquireDirectoryBuffer)(dirbuf, marker.is_null() as u8, &mut status) != 0 {
+        if (sh.api.FspFileSystemAcquireDirectoryBuffer)(dirbuf, marker.is_null() as u8, &mut status)
+            != 0
+        {
             let path = c.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            match sh.vol.stat(&path).and_then(|d| sh.vol.list(&path).map(|l| (d, l))) {
+            match sh
+                .vol
+                .stat(&path)
+                .and_then(|d| sh.vol.list(&path).map(|l| (d, l)))
+            {
                 Ok((dir, children)) => {
                     if dir.parent.is_some() {
                         let i = info_of(&dir);
