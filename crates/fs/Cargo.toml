@@ -8,12 +8,12 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-telefs-core = { path = "../core" }
+telefs-core = { path = "../core", version = "0.1.0" }
 tokio.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-winfsp-sys = { path = "../winfsp-sys" }
+winfsp-sys = { path = "../winfsp-sys", version = "0.1.0" }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
