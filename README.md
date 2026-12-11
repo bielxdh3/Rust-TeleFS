@@ -6,10 +6,10 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/feito%20em-Rust-000000?logo=rust&logoColor=white" height="28" alt="Rust">
-  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D6?logo=windows&logoColor=white" height="28" alt="Windows 10 e 11 x64">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-MIT-22E1FF" height="28" alt="Licença MIT"></a>
-  <img src="https://img.shields.io/badge/status-em%20desenvolvimento-FF4D7D" height="28" alt="Em desenvolvimento">
+  <img src="https://img.shields.io/badge/feito%20em-Rust-000000?logo=rust&logoColor=white" height="36" alt="Rust">
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D6?logo=windows&logoColor=white" height="36" alt="Windows 10 e 11 x64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-MIT-22E1FF" height="36" alt="Licença MIT"></a>
+  <img src="https://img.shields.io/badge/status-em%20desenvolvimento-FF4D7D" height="36" alt="Em desenvolvimento">
 </p>
 
 > [!IMPORTANT]
