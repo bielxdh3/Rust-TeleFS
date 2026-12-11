@@ -327,3 +327,21 @@ async fn delete_only_touches_our_own_messages() {
     assert!(t.message_text(ch.id, msg).is_none());
     s.delete(&r).await.unwrap(); // idempotent
 }
+
+#[tokio::test]
+async fn a_part_lost_by_the_server_is_a_transient_error_so_the_core_resends_it() {
+    let (t, s) = setup();
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(400, "FILE_PART_X_MISSING", None),
+    );
+    let e = s.put_part(100, &data(100)[..]).await.unwrap_err();
+    assert!(e.transient, "{e}");
+    assert_eq!(
+        t.calls("send_document"),
+        1,
+        "no blind retry: the stream is gone"
+    );
+    put(&s, &data(100)).await;
+}

@@ -12,8 +12,13 @@ use tokio_util::sync::CancellationToken;
 
 /// Renew the QR token this many seconds before it expires.
 pub const QR_REFRESH_MARGIN_SECS: i64 = 5;
+/// Give up on QR login after this many token renewals (about 17 minutes).
+pub const QR_MAX_REFRESHES: u32 = 40;
+/// Data center migrations followed for one token before giving up.
+pub const MAX_DC_MIGRATIONS: u32 = 3;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// `Debug` hides the QR URL: it carries a login token.
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthState {
     LoggedOut,
     /// Show `url` as a QR code until `expires` (unix seconds); a new state follows on refresh.
@@ -26,6 +31,20 @@ pub enum AuthState {
         hint: Option<String>,
     },
     LoggedIn,
+}
+
+impl std::fmt::Debug for AuthState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoggedOut => f.write_str("LoggedOut"),
+            Self::QrPending { expires, .. } => {
+                write!(f, "QrPending {{ url: <redacted>, expires: {expires} }}")
+            }
+            Self::CodeSent => f.write_str("CodeSent"),
+            Self::PasswordRequired { hint } => write!(f, "PasswordRequired {{ hint: {hint:?} }}"),
+            Self::LoggedIn => f.write_str("LoggedIn"),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +61,10 @@ pub enum AuthError {
     InvalidCredentials,
     #[error("too many attempts: wait {0} seconds")]
     FloodWait(u32),
+    #[error("Telegram says there were too many requests for this number; try again later")]
+    TooManyRequests,
+    #[error("the QR code was not scanned in time")]
+    QrTimeout,
     #[error("not possible in the current state: {0}")]
     WrongState(&'static str),
     #[error("cancelled")]
@@ -57,9 +80,8 @@ fn map_err(e: TgError) -> AuthError {
         return AuthError::Transport(e);
     };
     match (name.as_str(), value) {
-        ("PHONE_NUMBER_INVALID" | "PHONE_NUMBER_BANNED" | "PHONE_NUMBER_FLOOD", _) => {
-            AuthError::InvalidPhone
-        }
+        ("PHONE_NUMBER_INVALID" | "PHONE_NUMBER_BANNED", _) => AuthError::InvalidPhone,
+        ("PHONE_NUMBER_FLOOD", _) => AuthError::TooManyRequests,
         ("PHONE_CODE_INVALID" | "PHONE_CODE_EMPTY", _) => AuthError::CodeInvalid,
         ("PHONE_CODE_EXPIRED", _) => AuthError::CodeExpired,
         ("PASSWORD_HASH_INVALID", _) => AuthError::PasswordInvalid,
@@ -144,34 +166,57 @@ impl<T: Transport> Auth<T> {
     /// Ask the server whether the stored session is still authorized.
     pub async fn check(&self) -> Result<AuthState, AuthError> {
         let ok = self.transport.is_authorized().await.map_err(map_err)?;
-        self.set(if ok {
-            AuthState::LoggedIn
+        if ok {
+            self.logged_in()?;
         } else {
-            AuthState::LoggedOut
-        });
+            self.set(AuthState::LoggedOut);
+        }
         Ok(self.state())
     }
 
     // ----- QR -----
 
-    /// Drive QR login until it succeeds (state `LoggedIn`), needs the 2FA password (state
-    /// `PasswordRequired`, then call [`Auth::submit_password`]) or `cancel` fires.
-    pub async fn run_qr(&self, cancel: &CancellationToken) -> Result<(), AuthError> {
-        loop {
-            let mut tok = self
-                .transport
-                .export_login_token(self.creds.api_id, &self.creds.api_hash)
-                .await;
-            // Follow data center migrations: the token is imported on the account's DC.
-            while let Ok(LoginToken::MigrateTo { dc, token }) = tok {
-                tok = self.transport.import_login_token(dc, token).await;
+    /// Export a login token, following data center migrations (bounded).
+    async fn fetch_token(&self) -> Result<LoginToken, TgError> {
+        let mut tok = self
+            .transport
+            .export_login_token(self.creds.api_id, &self.creds.api_hash)
+            .await?;
+        let mut migrations = 0;
+        while let LoginToken::MigrateTo { dc, token } = tok {
+            migrations += 1;
+            if migrations > MAX_DC_MIGRATIONS || dc <= 0 {
+                return Err(TgError::Other(format!(
+                    "refusing data center migration to {dc} (attempt {migrations})"
+                )));
             }
-            match tok {
-                Ok(LoginToken::Success { .. }) => {
-                    self.set(AuthState::LoggedIn);
-                    return Ok(());
+            tok = self.transport.import_login_token(dc, token).await?;
+        }
+        Ok(tok)
+    }
+
+    /// Drive QR login until it succeeds (state `LoggedIn`), needs the 2FA password (state
+    /// `PasswordRequired`, then call [`Auth::submit_password`]), `cancel` fires, or the QR
+    /// was not scanned after [`QR_MAX_REFRESHES`] renewals.
+    pub async fn run_qr(&self, cancel: &CancellationToken) -> Result<(), AuthError> {
+        let mut refreshes = 0;
+        loop {
+            let tok = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    self.set(AuthState::LoggedOut);
+                    return Err(AuthError::Cancelled);
                 }
+                r = self.fetch_token() => r,
+            };
+            match tok {
+                Ok(LoginToken::Success { .. }) => return self.logged_in(),
                 Ok(LoginToken::Token { token, expires }) => {
+                    refreshes += 1;
+                    if refreshes > QR_MAX_REFRESHES {
+                        self.set(AuthState::LoggedOut);
+                        return Err(AuthError::QrTimeout);
+                    }
                     self.set(AuthState::QrPending {
                         url: qr_url(&token),
                         expires,
@@ -187,7 +232,7 @@ impl<T: Transport> Auth<T> {
                         () = tokio::time::sleep(Duration::from_secs(wait)) => {}
                     }
                 }
-                Ok(LoginToken::MigrateTo { .. }) => unreachable!("handled above"),
+                Ok(LoginToken::MigrateTo { .. }) => unreachable!("fetch_token follows migrations"),
                 Err(e) if is_password_needed(&e) => {
                     self.set(AuthState::PasswordRequired { hint: None });
                     return Ok(());
@@ -195,6 +240,15 @@ impl<T: Transport> Auth<T> {
                 Err(e) => return Err(map_err(e)),
             }
         }
+    }
+
+    /// Become `LoggedIn` and store the session so the next start does not need a login.
+    fn logged_in(&self) -> Result<(), AuthError> {
+        self.set(AuthState::LoggedIn);
+        if let Some(bytes) = self.transport.session_bytes() {
+            self.secrets.put(KEY_SESSION, &bytes)?;
+        }
+        Ok(())
     }
 
     // ----- phone, code, 2FA -----
@@ -213,7 +267,7 @@ impl<T: Transport> Auth<T> {
             return Err(AuthError::WrongState("no code was requested"));
         }
         match self.transport.sign_in(code.trim()).await {
-            Ok(SignIn::Done) => self.set(AuthState::LoggedIn),
+            Ok(SignIn::Done) => self.logged_in()?,
             Ok(SignIn::PasswordRequired { hint }) => self.set(AuthState::PasswordRequired { hint }),
             Err(e) if is_password_needed(&e) => {
                 self.set(AuthState::PasswordRequired { hint: None })
@@ -237,8 +291,7 @@ impl<T: Transport> Auth<T> {
             .check_password(password)
             .await
             .map_err(map_err)?;
-        self.set(AuthState::LoggedIn);
-        Ok(())
+        self.logged_in()
     }
 
     // ----- logout -----
@@ -247,8 +300,8 @@ impl<T: Transport> Auth<T> {
     /// The local session is wiped even when the server cannot be reached.
     pub async fn logout(&self) -> Result<(), AuthError> {
         let remote = self.transport.log_out().await;
-        self.secrets.remove(KEY_SESSION)?;
         self.set(AuthState::LoggedOut);
+        self.secrets.remove(KEY_SESSION)?;
         remote.map_err(map_err)
     }
 }

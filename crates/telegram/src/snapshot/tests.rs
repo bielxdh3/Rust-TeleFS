@@ -268,3 +268,44 @@ async fn periodic_snapshots_run_until_cancelled() {
     task.await.unwrap();
     assert_eq!(*results.lock().unwrap(), vec![Ok(1), Ok(2), Ok(3)]);
 }
+
+#[tokio::test]
+async fn another_pin_does_not_hide_the_snapshot_head() {
+    let (t, s, ch) = store(None);
+    let plain = catalog(20);
+    s.publish(&plain).await.unwrap();
+    let stranger = t
+        .send_text(ChannelRef_of(ch), "someone pinned this later")
+        .await
+        .unwrap();
+    t.pin_message(ChannelRef_of(ch), stranger.id).await.unwrap();
+    assert_eq!(
+        s.restore().await.unwrap(),
+        plain,
+        "restore still finds the head"
+    );
+    let h = s.publish(&catalog(21)).await.unwrap();
+    assert_eq!(h.seq, 2, "the generation chain continues");
+    assert!(h.prev.is_some());
+}
+
+#[test]
+fn decompression_never_exceeds_the_declared_length() {
+    let bomb = zstd::encode_all(&vec![0u8; 8 * 1024 * 1024][..], 3).unwrap();
+    assert!(matches!(
+        decompress_bounded(&bomb, 10),
+        Err(SnapshotError::Corrupt(_))
+    ));
+    assert!(matches!(
+        decompress_bounded(&bomb, u64::MAX),
+        Err(SnapshotError::Corrupt(_))
+    ));
+    assert_eq!(
+        decompress_bounded(&bomb, 8 * 1024 * 1024).unwrap().len(),
+        8 * 1024 * 1024
+    );
+    // a forged plain document with a lying header is rejected too
+    let mut doc = header(10, blake3::hash(&[0u8; 10]).as_bytes(), false).to_vec();
+    doc.extend_from_slice(&bomb);
+    assert!(matches!(decode(&doc, None), Err(SnapshotError::Corrupt(_))));
+}

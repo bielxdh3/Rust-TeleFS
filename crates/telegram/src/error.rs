@@ -18,7 +18,19 @@ pub enum TgError {
 }
 
 impl TgError {
+    /// Build an RPC error. A trailing numeric suffix is split off into `value`
+    /// (`FLOOD_WAIT_31` becomes name `FLOOD_WAIT`, value 31), as grammers does.
     pub fn rpc(code: i32, name: &str, value: Option<u32>) -> Self {
+        if value.is_none()
+            && let Some((base, digits)) = name.rsplit_once('_')
+            && let Ok(n) = digits.parse::<u32>()
+        {
+            return Self::Rpc {
+                code,
+                name: base.to_owned(),
+                value: Some(n),
+            };
+        }
         Self::Rpc {
             code,
             name: name.to_owned(),
@@ -105,6 +117,26 @@ mod tests {
         assert_eq!(c(400, "FILE_PART_X_MISSING", None), Action::Fatal);
         assert_eq!(classify(&TgError::Io("reset".into())), Action::RetryNow);
         assert_eq!(classify(&TgError::Other("x".into())), Action::Fatal);
+    }
+
+    #[test]
+    fn numeric_suffixes_are_split_off_the_name() {
+        assert_eq!(
+            TgError::rpc(420, "FLOOD_WAIT_31", None),
+            TgError::rpc(420, "FLOOD_WAIT", Some(31))
+        );
+        assert_eq!(
+            classify(&TgError::rpc(420, "FLOOD_WAIT_31", None)),
+            Action::Flood(31)
+        );
+        assert_eq!(
+            classify(&TgError::rpc(303, "FILE_MIGRATE_4", None)),
+            Action::FileMigrate(4)
+        );
+        assert_eq!(
+            TgError::rpc(400, "PHONE_CODE_INVALID", None).name(),
+            Some("PHONE_CODE_INVALID")
+        );
     }
 
     #[test]

@@ -126,6 +126,10 @@ impl<T: Transport> Inner<T> {
         if self.cancel.is_cancelled() {
             return Err(transient("cancelled"));
         }
+        // The server lost a part: the stream is gone here, so the core must re-send the whole part.
+        if e.name() == Some("FILE_PART_X_MISSING") {
+            return Err(transient(format!("a file part went missing: {e}")));
+        }
         match classify(e) {
             Action::Flood(secs) => {
                 let wait = Duration::from_secs(u64::from(secs));
