@@ -70,21 +70,6 @@ impl Db {
         Ok(taken)
     }
 
-    /// Write a consistent, self-contained copy of the namespace and part tables to `dest`
-    /// (which must not exist). Local-only state (cache index, upload jobs) is left out.
-    pub fn export_to(&self, dest: &Path) -> Result<()> {
-        let path = dest
-            .to_str()
-            .ok_or_else(|| CoreError::InvalidName("non-UTF-8 path".into()))?;
-        self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
-        let copy = Connection::open(dest)?;
-        copy.execute_batch(
-            "DELETE FROM cache_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs;
-             UPDATE parts SET state = 'obsolete' WHERE state = 'staged'; VACUUM;",
-        )?;
-        Ok(())
-    }
-
     /// Run `f` without a transaction (reads, single statements).
     pub fn with<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
         f(&self.conn.lock().unwrap_or_else(PoisonError::into_inner))
@@ -165,31 +150,6 @@ mod tests {
             Ok(())
         })
         .unwrap();
-    }
-
-    #[test]
-    fn export_copies_namespace_and_parts_but_not_local_state() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(&dir.path().join("c.db")).unwrap();
-        db.with(|c| {
-            c.execute("INSERT INTO nodes(parent, name, name_key, kind, mtime, ctime) VALUES (1, 'f', 'F', 1, 0, 0)", [])?;
-            c.execute("INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (2, 1, 5, 0, 0)", [])?;
-            c.execute("INSERT INTO upload_jobs(node, state, updated_at) VALUES (2, 'queued', 0)", [])?;
-            Ok(())
-        })
-        .unwrap();
-        let out = dir.path().join("snap.db");
-        db.export_to(&out).unwrap();
-        let copy = Connection::open(&out).unwrap();
-        let count = |t: &str| -> i64 {
-            copy.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get(0))
-                .unwrap()
-        };
-        assert_eq!(
-            (count("nodes"), count("cache_entries"), count("upload_jobs")),
-            (2, 0, 0)
-        );
-        assert!(db.export_to(&out).is_err(), "never overwrites");
     }
 
     #[test]

@@ -131,6 +131,10 @@ pub struct SnapshotRef {
     pub len: u64,
     /// blake3 of the whole snapshot document.
     pub b3: String,
+    /// When the catalog copy inside was taken (ms, from `Volume::export_catalog`). Remote
+    /// parts that became obsolete after this moment may still be referenced by it.
+    #[serde(default)]
+    pub taken_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +146,18 @@ pub struct Head {
     pub encrypted: bool,
     /// The previous head message and snapshot, kept as a fallback.
     pub prev: Option<(i32, SnapshotRef)>,
+}
+
+impl Head {
+    /// Time to give `Volume::set_snapshot_floor`: the oldest snapshot still retained (this one
+    /// and the previous generation). Parts that became obsolete after it must stay on the
+    /// remote, or restoring that snapshot would find them gone. Heads written before this
+    /// field existed report 0, which protects everything.
+    pub fn retention_floor_ms(&self) -> i64 {
+        self.prev.as_ref().map_or(self.snapshot.taken_ms, |(_, p)| {
+            p.taken_ms.min(self.snapshot.taken_ms)
+        })
+    }
 }
 
 pub struct SnapshotStore<T> {
@@ -185,7 +201,8 @@ impl<T: Transport> SnapshotStore<T> {
 
     /// Upload `catalog_db` as the new snapshot and move the head to it. Messages older than
     /// the previous snapshot are deleted afterwards.
-    pub async fn publish(&self, catalog_db: &[u8]) -> Result<Head, SnapshotError> {
+    /// `taken_ms` is when the catalog copy was made (what `catalog_bytes` returns with it).
+    pub async fn publish(&self, catalog_db: &[u8], taken_ms: i64) -> Result<Head, SnapshotError> {
         let doc = encode(catalog_db, self.key.as_ref())?;
         let current = self.latest().await?;
         let (msg, b3) = self
@@ -200,6 +217,7 @@ impl<T: Transport> SnapshotStore<T> {
                 msg: msg.id,
                 len: doc.len() as u64,
                 b3: hex(&b3),
+                taken_ms,
             },
             encrypted: self.key.is_some(),
             prev: current.as_ref().map(|(id, h)| (*id, h.snapshot.clone())),
@@ -267,7 +285,7 @@ impl<T: Transport> SnapshotStore<T> {
         produce: P,
         report: R,
     ) where
-        P: Fn() -> Result<Vec<u8>, String> + Send + Sync + 'static,
+        P: Fn() -> Result<(Vec<u8>, i64), String> + Send + Sync + 'static,
         R: Fn(Result<Head, SnapshotError>),
     {
         let produce = Arc::new(produce);
@@ -280,7 +298,7 @@ impl<T: Transport> SnapshotStore<T> {
             let p = produce.clone();
             let bytes = tokio::task::spawn_blocking(move || p()).await;
             let result = match bytes {
-                Ok(Ok(b)) => self.publish(&b).await,
+                Ok(Ok((b, taken))) => self.publish(&b, taken).await,
                 Ok(Err(e)) => Err(SnapshotError::BadCatalog(e)),
                 Err(_) => Err(SnapshotError::Cancelled),
             };
@@ -307,18 +325,19 @@ pub fn verify_catalog(path: &Path) -> Result<u32, SnapshotError> {
     .map_err(bad)
 }
 
-/// Export the volume's catalog to a temporary file inside `tmp_dir` and read it back.
+/// Export the volume's catalog to a temporary file inside `tmp_dir` and read it back, with the
+/// time (ms) the copy was taken.
 pub fn catalog_bytes<S: telefs_core::storage::RemoteStorage>(
     volume: &telefs_core::volume::Volume<S>,
     tmp_dir: &Path,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, i64), String> {
     let mut id = [0u8; 8];
     getrandom::fill(&mut id).map_err(|e| e.to_string())?;
     let path = tmp_dir.join(format!("snapshot-{}.db", hex(&id)));
-    volume.export_catalog(&path).map_err(|e| e.to_string())?;
+    let taken_ms = volume.export_catalog(&path).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&path);
-    bytes
+    bytes.map(|b| (b, taken_ms))
 }
 
 #[cfg(test)]
