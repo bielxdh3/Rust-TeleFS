@@ -1,0 +1,287 @@
+//! Upload journal: one persistent job per node.
+//!
+//! staged (dirty data in cache) -> queued (flushed) -> uploading -> remote_confirmed | failed.
+//! "Confirmed locally" is never "persisted remotely": only `remote_confirmed` means every
+//! part is on the remote and published in the catalog.
+
+use crate::catalog::NodeId;
+use crate::db::{Db, now_ms};
+use crate::error::{Result, StorageError};
+use rusqlite::{Connection, OptionalExtension};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobState {
+    Staged,
+    Queued,
+    Uploading,
+    RemoteConfirmed,
+    Failed,
+}
+
+impl JobState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Queued => "queued",
+            Self::Uploading => "uploading",
+            Self::RemoteConfirmed => "remote_confirmed",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "staged" => Self::Staged,
+            "queued" => Self::Queued,
+            "uploading" => Self::Uploading,
+            "remote_confirmed" => Self::RemoteConfirmed,
+            _ => Self::Failed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobInfo {
+    pub node: NodeId,
+    pub state: JobState,
+    pub attempts: u32,
+    pub next_attempt_at: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QueueStats {
+    pub staged: u64,
+    pub queued: u64,
+    pub uploading: u64,
+    pub failed: u64,
+    /// Bytes of files whose latest data is not yet confirmed remotely.
+    pub pending_bytes: u64,
+    pub failed_bytes: u64,
+    /// Cumulative bytes confirmed remotely.
+    pub confirmed_bytes: u64,
+    /// Cumulative transient failures that led to a retry or to giving up.
+    pub retries: u64,
+    /// Remote parts waiting to be deleted.
+    pub obsolete_parts: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct QueueConfig {
+    /// First retry delay; doubles per attempt, capped at one hour.
+    pub retry_base: Duration,
+    pub max_attempts: u32,
+}
+
+impl Default for QueueConfig {
+    fn default() -> Self {
+        Self {
+            retry_base: Duration::from_secs(2),
+            max_attempts: 8,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Queue {
+    db: Db,
+    cfg: QueueConfig,
+}
+
+fn add_meta(c: &Connection, key: &str, delta: u64) -> Result<()> {
+    c.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = value + ?2",
+        (key, delta as i64),
+    )?;
+    Ok(())
+}
+
+fn set_state(c: &Connection, node: NodeId, state: JobState) -> Result<()> {
+    c.execute(
+        "UPDATE upload_jobs SET state = ?1, updated_at = ?2 WHERE node = ?3",
+        (state.as_str(), now_ms(), node as i64),
+    )?;
+    Ok(())
+}
+
+impl Queue {
+    pub fn new(db: Db, cfg: QueueConfig) -> Self {
+        Self { db, cfg }
+    }
+
+    /// The node has dirty data: make sure a job exists. Active jobs are left alone; finished
+    /// ones (confirmed/failed) start a new cycle.
+    pub(crate) fn stage_tx(c: &Connection, node: NodeId) -> Result<()> {
+        c.execute(
+            "INSERT INTO upload_jobs(node, state, updated_at) VALUES (?1, 'staged', ?2)
+             ON CONFLICT(node) DO UPDATE SET state = 'staged', attempts = 0, next_attempt_at = 0,
+                 last_error = NULL, updated_at = ?2
+             WHERE state IN ('remote_confirmed', 'failed')",
+            (node as i64, now_ms()),
+        )?;
+        Ok(())
+    }
+
+    /// Flushed: staged -> queued, durably.
+    pub fn promote(&self, node: NodeId) -> Result<()> {
+        self.db.tx_durable(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'staged'",
+                (now_ms(), node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Crash recovery: interrupted uploads and unflushed staged data go back to the queue.
+    pub fn recover(&self) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE state IN ('uploading', 'staged')",
+                [now_ms()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Atomically take the next due queued job (queued -> uploading).
+    pub fn claim_next(&self) -> Result<Option<NodeId>> {
+        let now = now_ms();
+        self.db.tx(|c| {
+            Ok(c.query_row(
+                "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
+                 WHERE node = (SELECT node FROM upload_jobs WHERE state = 'queued' AND next_attempt_at <= ?1
+                               ORDER BY next_attempt_at, node LIMIT 1)
+                 RETURNING node",
+                [now],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(|n| n as u64))
+        })
+    }
+
+    /// Give a claimed job back without penalty (its data changed while uploading).
+    pub fn requeue(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| set_state(c, node, JobState::Queued))
+    }
+
+    /// Record a failed attempt; returns the job's new state.
+    pub fn fail_attempt(&self, node: NodeId, err: &StorageError) -> Result<JobState> {
+        self.db.tx(|c| {
+            let current: Option<i64> = c
+                .query_row("SELECT attempts FROM upload_jobs WHERE node = ?1", [node as i64], |r| r.get(0))
+                .optional()?;
+            let Some(attempts) = current else {
+                return Ok(JobState::Failed); // the node was deleted meanwhile and its job dropped
+            };
+            let attempts = attempts + 1;
+            let (state, next) = if err.transient && attempts < i64::from(self.cfg.max_attempts) {
+                let delay = self.cfg.retry_base.as_millis() as i64 * (1i64 << (attempts - 1).min(20));
+                (JobState::Queued, now_ms() + delay.min(3_600_000))
+            } else {
+                (JobState::Failed, 0)
+            };
+            if err.transient {
+                add_meta(c, "retries", 1)?;
+            }
+            c.execute(
+                "UPDATE upload_jobs SET state = ?1, attempts = ?2, next_attempt_at = ?3, last_error = ?4,
+                     updated_at = ?5 WHERE node = ?6",
+                (state.as_str(), attempts, next, err.to_string(), now_ms(), node as i64),
+            )?;
+            Ok(state)
+        })
+    }
+
+    /// Inside the publish transaction.
+    pub(crate) fn confirm_tx(c: &Connection, node: NodeId, bytes: u64) -> Result<()> {
+        set_state(c, node, JobState::RemoteConfirmed)?;
+        add_meta(c, "confirmed_bytes", bytes)
+    }
+
+    pub fn job(&self, node: NodeId) -> Result<Option<JobInfo>> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT state, attempts, next_attempt_at, last_error FROM upload_jobs WHERE node = ?1",
+                [node as i64],
+                |r| {
+                    Ok(JobInfo {
+                        node,
+                        state: JobState::parse(&r.get::<_, String>(0)?),
+                        attempts: r.get(1)?,
+                        next_attempt_at: r.get(2)?,
+                        last_error: r.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+        })
+    }
+
+    /// Move every failed job back to the queue with a fresh attempt counter.
+    pub fn retry_failed(&self) -> Result<u64> {
+        self.db.tx(|c| {
+            let n = c.execute(
+                "UPDATE upload_jobs SET state = 'queued', attempts = 0, next_attempt_at = 0, updated_at = ?1
+                 WHERE state = 'failed'",
+                [now_ms()],
+            )?;
+            Ok(n as u64)
+        })
+    }
+
+    pub fn stats(&self) -> Result<QueueStats> {
+        self.db.with(|c| {
+            let mut s = QueueStats::default();
+            let mut st = c.prepare(
+                "SELECT j.state, COUNT(*), COALESCE(SUM(n.size), 0)
+                 FROM upload_jobs j JOIN nodes n ON n.id = j.node GROUP BY j.state",
+            )?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            })?;
+            for row in rows {
+                let (state, count, bytes) = row?;
+                match JobState::parse(&state) {
+                    JobState::Staged => {
+                        (s.staged, s.pending_bytes) = (count, s.pending_bytes + bytes)
+                    }
+                    JobState::Queued => {
+                        (s.queued, s.pending_bytes) = (count, s.pending_bytes + bytes)
+                    }
+                    JobState::Uploading => {
+                        (s.uploading, s.pending_bytes) = (count, s.pending_bytes + bytes)
+                    }
+                    JobState::Failed => (s.failed, s.failed_bytes) = (count, bytes),
+                    JobState::RemoteConfirmed => {}
+                }
+            }
+            let meta = |key: &str| -> Result<u64> {
+                Ok(
+                    c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()?
+                    .unwrap_or(0) as u64,
+                )
+            };
+            s.confirmed_bytes = meta("confirmed_bytes")?;
+            s.retries = meta("retries")?;
+            s.obsolete_parts = c.query_row(
+                "SELECT COUNT(*) FROM parts WHERE state = 'obsolete'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as u64;
+            Ok(s)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,740 @@
+//! Volume facade: catalog + staging cache + upload queue + remote storage.
+//!
+//! Locking: one short `std::sync::Mutex` per node serializes cache mutations, uploads'
+//! snapshot reads and publishing for that node. It is never held across an `.await`
+//! (the compiler enforces this: the futures must stay `Send`).
+//!
+//! Content model: a file's published content is a list of parts (version N). Writing makes
+//! the file's whole content local ("hydrated") and dirty; the uploader later publishes
+//! version N+1 atomically after every part is confirmed remotely.
+
+use crate::cache::{Cache, CacheStats};
+use crate::catalog::{Catalog, Node, NodeId, NodeKind};
+use crate::db::{Db, now_ms};
+use crate::error::{CoreError, Result, StorageError};
+use crate::path::VPath;
+use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
+use crate::storage::{RemoteRef, RemoteStorage};
+use rusqlite::{Connection, Row};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+#[derive(Debug, Clone)]
+pub struct VolumeConfig {
+    /// Staging cache size; dirty data beyond it fails with `NoSpace`.
+    pub cache_limit: u64,
+    /// Upload segment size. Memory use per transfer is bounded by this, not by file size.
+    pub part_size: u64,
+    pub queue: QueueConfig,
+    /// Maximum simultaneous remote calls.
+    pub max_remote_concurrency: usize,
+}
+
+impl Default for VolumeConfig {
+    fn default() -> Self {
+        Self {
+            cache_limit: 10 << 30,
+            part_size: 512 << 20,
+            queue: QueueConfig::default(),
+            max_remote_concurrency: 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Handle(u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadOutcome {
+    /// New version published; data is clean.
+    Confirmed,
+    /// Transient failure; the job was re-queued with backoff.
+    Retry,
+    /// Permanent failure or too many attempts; dirty data stays in the cache.
+    Failed,
+    /// The file changed during the upload; it was re-queued.
+    Superseded,
+    /// The file was deleted (or had nothing to upload).
+    Dropped,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UploadReport {
+    pub node: NodeId,
+    pub outcome: UploadOutcome,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VolumeStats {
+    pub queue: QueueStats,
+    pub cache: CacheStats,
+}
+
+#[derive(Default)]
+struct NodeState {
+    /// Bumped by every content mutation; lets the uploader detect writes during an upload.
+    epoch: u64,
+}
+
+struct PartRec {
+    idx: u32,
+    offset: u64,
+    len: u64,
+    hash: [u8; 32],
+    remote: RemoteRef,
+}
+
+fn part_row(r: &Row) -> rusqlite::Result<PartRec> {
+    Ok(PartRec {
+        idx: r.get(0)?,
+        offset: r.get::<_, i64>(1)? as u64,
+        len: r.get::<_, i64>(2)? as u64,
+        hash: r.get(3)?,
+        remote: RemoteRef(r.get(4)?),
+    })
+}
+
+/// Parts of `node`@`version` in `state` that overlap `[from, to)`.
+fn parts_in(
+    c: &Connection,
+    node: NodeId,
+    version: u64,
+    state: &str,
+    from: u64,
+    to: u64,
+) -> Result<Vec<PartRec>> {
+    let mut st = c.prepare(
+        "SELECT idx, offset, len, hash, remote_ref FROM parts
+         WHERE node = ?1 AND version = ?2 AND state = ?3 AND offset < ?5 AND offset + len > ?4 ORDER BY idx",
+    )?;
+    let rows = st.query_map(
+        (
+            node as i64,
+            version as i64,
+            state,
+            from as i64,
+            to.min(i64::MAX as u64) as i64,
+        ),
+        part_row,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+struct Inner<S> {
+    db: Db,
+    catalog: Catalog,
+    cache: Cache,
+    queue: Queue,
+    storage: Arc<S>,
+    cfg: VolumeConfig,
+    handles: Mutex<HashMap<u64, NodeId>>,
+    next_handle: AtomicU64,
+    guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
+    remote: Semaphore,
+}
+
+pub struct Volume<S> {
+    inner: Arc<Inner<S>>,
+}
+
+impl<S> Clone for Volume<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl<S: RemoteStorage> Volume<S> {
+    /// Open (or create) a volume in `root`, recovering interrupted uploads.
+    pub fn open(root: &Path, storage: Arc<S>, mut cfg: VolumeConfig) -> Result<Self> {
+        cfg.part_size = cfg.part_size.max(1);
+        std::fs::create_dir_all(root)?;
+        let db = Db::open(&root.join("catalog.db"))?;
+        let cache = Cache::open(db.clone(), root.join("cache"), cfg.cache_limit)?;
+        let queue = Queue::new(db.clone(), cfg.queue);
+        // Every dirty cache entry must have a job (a crash may have hit between the two steps).
+        db.tx(|c| {
+            let now = now_ms();
+            c.execute(
+                "INSERT OR IGNORE INTO upload_jobs(node, state, updated_at)
+                 SELECT node, 'staged', ?1 FROM cache_entries WHERE dirty = 1",
+                [now],
+            )?;
+            c.execute(
+                "UPDATE upload_jobs SET state = 'staged', attempts = 0, next_attempt_at = 0, updated_at = ?1
+                 WHERE state = 'remote_confirmed' AND node IN (SELECT node FROM cache_entries WHERE dirty = 1)",
+                [now],
+            )?;
+            Ok(())
+        })?;
+        queue.recover()?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                catalog: Catalog::new(db.clone()),
+                db,
+                cache,
+                queue,
+                storage,
+                remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
+                cfg,
+                handles: Mutex::default(),
+                next_handle: AtomicU64::new(1),
+                guards: Mutex::default(),
+            }),
+        })
+    }
+
+    // ----- namespace -----
+
+    pub fn mkdir(&self, path: &str) -> Result<Node> {
+        let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
+        self.inner.catalog.mkdir(parent.id, &name)
+    }
+
+    pub fn list(&self, path: &str) -> Result<Vec<Node>> {
+        self.inner.catalog.list(self.resolve(path)?.id)
+    }
+
+    pub fn stat(&self, path: &str) -> Result<Node> {
+        self.resolve(path)
+    }
+
+    pub fn fstat(&self, h: Handle) -> Result<Node> {
+        self.inner.catalog.get(self.node_of(h)?)
+    }
+
+    /// Move/rename; see [`Catalog::rename`] for the `replace` semantics.
+    pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<Node> {
+        let node = self.resolve(from)?;
+        let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
+        let replaced = match self.inner.catalog.lookup(parent.id, &name) {
+            Ok(n) if n.id != node.id => Some(n.id),
+            _ => None,
+        };
+        let moved = self
+            .inner
+            .catalog
+            .rename(node.id, parent.id, &name, replace)?;
+        if let Some(old) = replaced {
+            self.forget(old)?;
+        }
+        Ok(moved)
+    }
+
+    /// Delete a file or an empty directory (logical tombstone).
+    pub fn delete(&self, path: &str) -> Result<()> {
+        let node = self.resolve(path)?;
+        let guard = self.guard(node.id);
+        let mut st = lock(&guard);
+        self.inner.catalog.delete(node.id)?;
+        st.epoch += 1;
+        self.inner.cache.remove(node.id)
+    }
+
+    fn forget(&self, id: NodeId) -> Result<()> {
+        let guard = self.guard(id);
+        let mut st = lock(&guard);
+        st.epoch += 1;
+        self.inner.cache.remove(id)
+    }
+
+    // ----- handles -----
+
+    /// Create a new empty file and open it.
+    pub fn create(&self, path: &str) -> Result<Handle> {
+        let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
+        let node = self.inner.catalog.create(parent.id, &name)?;
+        Ok(self.new_handle(node.id))
+    }
+
+    pub fn open_file(&self, path: &str) -> Result<Handle> {
+        let node = self.resolve(path)?;
+        if node.kind == NodeKind::Dir {
+            return Err(CoreError::IsADirectory);
+        }
+        Ok(self.new_handle(node.id))
+    }
+
+    /// Flush and release the handle (the handle is released even if the flush fails).
+    pub fn close(&self, h: Handle) -> Result<()> {
+        let flushed = self.flush(h);
+        lock(&self.inner.handles).remove(&h.0);
+        flushed
+    }
+
+    /// Make the file's staged data durable locally and queue it for upload. Does not wait
+    /// for the remote: see [`Volume::stats`] for what is confirmed.
+    pub fn flush(&self, h: Handle) -> Result<()> {
+        let id = self.node_of(h)?;
+        self.file(id)?;
+        if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+            self.inner.cache.fsync(id)?;
+            self.inner.queue.promote(id)?;
+        }
+        Ok(())
+    }
+
+    pub async fn read(&self, h: Handle, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let id = self.node_of(h)?;
+        let node = {
+            let guard = self.guard(id);
+            let _st = lock(&guard);
+            let node = self.file(id)?;
+            if offset >= node.size || len == 0 {
+                return Ok(Vec::new());
+            }
+            let len = len.min((node.size - offset).min(usize::MAX as u64) as usize);
+            if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+                let data = self.inner.cache.read(id, offset, len)?;
+                return data
+                    .ok_or_else(|| CoreError::Integrity("dirty cache data is missing".into()));
+            }
+            (node, len)
+        };
+        self.read_published(id, &node.0, offset, node.1).await
+    }
+
+    pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
+        let id = self.node_of(h)?;
+        for _ in 0..16 {
+            {
+                let guard = self.guard(id);
+                let mut st = lock(&guard);
+                let node = self.file(id)?;
+                if self.prepare_dirty(&node, false)? {
+                    st.epoch += 1;
+                    self.inner.cache.write_dirty(id, offset, data)?;
+                    return self
+                        .inner
+                        .catalog
+                        .set_size(id, node.size.max(offset + data.len() as u64));
+                }
+            }
+            self.hydrate(id).await?;
+        }
+        Err(CoreError::NoSpace)
+    }
+
+    /// Set the file length (extending with zeros or discarding the tail).
+    pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
+        let id = self.node_of(h)?;
+        for _ in 0..16 {
+            {
+                let guard = self.guard(id);
+                let mut st = lock(&guard);
+                let node = self.file(id)?;
+                if self.prepare_dirty(&node, len == 0)? {
+                    st.epoch += 1;
+                    self.inner.cache.set_len_dirty(id, len)?;
+                    return self.inner.catalog.set_size(id, len);
+                }
+            }
+            self.hydrate(id).await?;
+        }
+        Err(CoreError::NoSpace)
+    }
+
+    // ----- internals: lookup helpers -----
+
+    fn resolve(&self, path: &str) -> Result<Node> {
+        self.inner.catalog.resolve(&VPath::parse(path)?)
+    }
+
+    fn new_handle(&self, id: NodeId) -> Handle {
+        let h = self.inner.next_handle.fetch_add(1, Ordering::Relaxed);
+        lock(&self.inner.handles).insert(h, id);
+        Handle(h)
+    }
+
+    fn node_of(&self, h: Handle) -> Result<NodeId> {
+        lock(&self.inner.handles)
+            .get(&h.0)
+            .copied()
+            .ok_or(CoreError::BadHandle)
+    }
+
+    fn file(&self, id: NodeId) -> Result<Node> {
+        let node = self.inner.catalog.get(id)?;
+        if node.kind == NodeKind::Dir {
+            Err(CoreError::IsADirectory)
+        } else {
+            Ok(node)
+        }
+    }
+
+    fn guard(&self, id: NodeId) -> Arc<Mutex<NodeState>> {
+        let mut map = lock(&self.inner.guards);
+        if map.len() > 4096 {
+            map.retain(|_, g| Arc::strong_count(g) > 1);
+        }
+        map.entry(id).or_default().clone()
+    }
+
+    // ----- internals: making a file locally writable -----
+
+    /// With the node guard held: make the whole content local and dirty, and make sure an
+    /// upload job exists. Returns `false` when published parts must be fetched first.
+    /// `discard` skips fetching because the old content is about to be dropped.
+    fn prepare_dirty(&self, node: &Node, discard: bool) -> Result<bool> {
+        let (id, cache) = (node.id, &self.inner.cache);
+        let entry = cache.entry(id)?;
+        if entry.is_some_and(|e| e.dirty) {
+            return Ok(true);
+        }
+        if discard {
+            cache.remove(id)?;
+            cache.make_dirty(id, node.version, 0)?;
+        } else {
+            let nparts = self
+                .inner
+                .db
+                .with(|c| Ok(parts_in(c, id, node.version, "live", 0, u64::MAX)?.len()))?
+                as u64;
+            let complete = nparts == 0
+                || (entry.is_some_and(|e| e.version == node.version)
+                    && cache.cached_part_count(id, node.version)? == nparts);
+            if !complete {
+                return Ok(false);
+            }
+            cache.make_dirty(id, node.version, node.size)?;
+        }
+        self.inner.db.tx(|c| Queue::stage_tx(c, id))?;
+        Ok(true)
+    }
+
+    /// Fetch and cache every published part of the file.
+    async fn hydrate(&self, id: NodeId) -> Result<()> {
+        let node = self.file(id)?;
+        let parts = self
+            .inner
+            .db
+            .with(|c| parts_in(c, id, node.version, "live", 0, u64::MAX))?;
+        for p in parts {
+            if self.inner.cache.has_part(id, node.version, p.idx)? {
+                continue;
+            }
+            let data = self.fetch_part(&p).await?;
+            if !self.cache_part(id, node.version, &p, &data)? {
+                let now = self.inner.catalog.get(id)?;
+                let dirty = self.inner.cache.entry(id)?.is_some_and(|e| e.dirty);
+                return if dirty || now.version != node.version {
+                    Ok(())
+                } else {
+                    Err(CoreError::NoSpace)
+                };
+            }
+        }
+        Ok(())
+    }
+
+    /// Download one part and verify its length and blake3 hash.
+    async fn fetch_part(&self, p: &PartRec) -> Result<Vec<u8>> {
+        let _permit = self
+            .inner
+            .remote
+            .acquire()
+            .await
+            .map_err(|_| CoreError::Cancelled)?;
+        let data = self.inner.storage.get_range(&p.remote, 0, p.len).await?;
+        if data.len() as u64 != p.len || blake3::hash(&data).as_bytes() != &p.hash {
+            return Err(CoreError::Integrity(format!(
+                "part {} of remote {:?} failed verification",
+                p.idx, p.remote
+            )));
+        }
+        Ok(data)
+    }
+
+    /// Cache a verified part unless the file changed meanwhile. `false` = not cached.
+    fn cache_part(&self, id: NodeId, version: u64, p: &PartRec, data: &[u8]) -> Result<bool> {
+        let guard = self.guard(id);
+        let _st = lock(&guard);
+        match self.inner.catalog.get(id) {
+            Ok(n) if n.version == version => self
+                .inner
+                .cache
+                .put_clean_part(id, version, p.idx, p.offset, data),
+            _ => Ok(false),
+        }
+    }
+
+    /// Read from the published version, from cache when possible, else verified from remote.
+    async fn read_published(
+        &self,
+        id: NodeId,
+        node: &Node,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let end = offset + len as u64;
+        let parts = self
+            .inner
+            .db
+            .with(|c| parts_in(c, id, node.version, "live", offset, end))?;
+        let mut out = Vec::with_capacity(len);
+        for p in parts {
+            let (from, to) = (offset.max(p.offset), end.min(p.offset + p.len));
+            let cached = if self.inner.cache.has_part(id, node.version, p.idx)? {
+                self.inner.cache.read(id, from, (to - from) as usize)?
+            } else {
+                None
+            };
+            match cached {
+                Some(d) => out.extend_from_slice(&d),
+                None => {
+                    let data = self.fetch_part(&p).await?;
+                    out.extend_from_slice(
+                        &data[(from - p.offset) as usize..(to - p.offset) as usize],
+                    );
+                    self.cache_part(id, node.version, &p, &data)?;
+                }
+            }
+        }
+        if out.len() != len {
+            return Err(CoreError::Integrity(
+                "published parts do not cover the file".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    // ----- uploader -----
+
+    /// Upload the next due job. `None` when nothing is due.
+    pub async fn process_next(&self) -> Result<Option<UploadReport>> {
+        let Some(node) = self.inner.queue.claim_next()? else {
+            return Ok(None);
+        };
+        let outcome = match self.upload(node).await {
+            Ok(o) => o,
+            Err(e) => {
+                let failure = match e {
+                    CoreError::Storage(s) => s,
+                    other => StorageError::transient(other.to_string()),
+                };
+                match self.inner.queue.fail_attempt(node, &failure)? {
+                    crate::queue::JobState::Queued => UploadOutcome::Retry,
+                    _ => UploadOutcome::Failed,
+                }
+            }
+        };
+        Ok(Some(UploadReport { node, outcome }))
+    }
+
+    /// Drain all due jobs with up to `workers` concurrent uploads.
+    pub async fn run_uploads(&self, workers: usize) -> Result<Vec<UploadReport>> {
+        let mut set = JoinSet::new();
+        for _ in 0..workers.max(1) {
+            let vol = self.clone();
+            set.spawn(async move {
+                let mut done = Vec::new();
+                while let Some(r) = vol.process_next().await? {
+                    done.push(r);
+                }
+                Ok::<_, CoreError>(done)
+            });
+        }
+        let mut all = Vec::new();
+        while let Some(res) = set.join_next().await {
+            all.extend(res.map_err(|_| CoreError::Cancelled)??);
+        }
+        Ok(all)
+    }
+
+    async fn upload(&self, id: NodeId) -> Result<UploadOutcome> {
+        let guard = self.guard(id);
+        let snapshot = {
+            let st = lock(&guard);
+            match self.inner.catalog.get(id) {
+                Ok(n) if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) => {
+                    Some((n, st.epoch))
+                }
+                Ok(_) | Err(CoreError::NotFound) => None,
+                Err(e) => return Err(e),
+            }
+        };
+        let Some((node, epoch0)) = snapshot else {
+            return self.drop_job(id);
+        };
+
+        let ps = self.inner.cfg.part_size;
+        let size = node.size;
+        let nparts = size.div_ceil(ps);
+        let target = node.version + 1;
+        let staged: HashMap<u32, PartRec> = self
+            .inner
+            .db
+            .with(|c| parts_in(c, id, target, "staged", 0, u64::MAX))?
+            .into_iter()
+            .map(|p| (p.idx, p))
+            .collect();
+
+        for idx in 0..nparts {
+            let (offset, len) = (idx * ps, ps.min(size - idx * ps));
+            let data = {
+                let st = lock(&guard);
+                if st.epoch != epoch0 {
+                    return self.superseded(id);
+                }
+                self.inner
+                    .cache
+                    .read(id, offset, len as usize)?
+                    .ok_or_else(|| {
+                        CoreError::Integrity("staged data is missing from the cache".into())
+                    })?
+            };
+            let hash = *blake3::hash(&data).as_bytes();
+            let idx = idx as u32;
+            if staged
+                .get(&idx)
+                .is_some_and(|p| p.offset == offset && p.len == len && p.hash == hash)
+            {
+                continue; // confirmed by an earlier attempt
+            }
+            let remote = {
+                let _permit = self
+                    .inner
+                    .remote
+                    .acquire()
+                    .await
+                    .map_err(|_| CoreError::Cancelled)?;
+                self.inner.storage.put_part(data).await?
+            };
+            self.inner.db.tx(|c| {
+                c.execute(
+                    "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
+                    (id as i64, target as i64, idx),
+                )?;
+                c.execute(
+                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged')",
+                    (id as i64, target as i64, idx, offset as i64, len as i64, hash.as_slice(), remote.0),
+                )?;
+                Ok(())
+            })?;
+        }
+
+        let st = lock(&guard);
+        if st.epoch != epoch0 {
+            drop(st);
+            return self.superseded(id);
+        }
+        self.inner.db.tx(|c| {
+            // shorter than a previous attempt: parts past the end are garbage
+            c.execute(
+                "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND state = 'staged' AND idx >= ?3",
+                (id as i64, target as i64, nparts as i64),
+            )?;
+            publish(c, id, node.version, size, nparts as u32)
+        })?;
+        Ok(UploadOutcome::Confirmed)
+    }
+
+    /// Nothing (more) to upload for `id`: deleted, or no dirty data. Unpublished parts become garbage.
+    fn drop_job(&self, id: NodeId) -> Result<UploadOutcome> {
+        self.inner.db.tx(|c| {
+            c.execute(
+                "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND state = 'staged'",
+                [id as i64],
+            )?;
+            Queue::confirm_tx(c, id, 0)
+        })?;
+        Ok(UploadOutcome::Dropped)
+    }
+
+    fn superseded(&self, id: NodeId) -> Result<UploadOutcome> {
+        match self.inner.catalog.get(id) {
+            Err(CoreError::NotFound) => self.drop_job(id),
+            Err(e) => Err(e),
+            Ok(_) => {
+                self.inner.queue.requeue(id)?;
+                Ok(UploadOutcome::Superseded)
+            }
+        }
+    }
+
+    /// Delete up to `limit` obsolete remote parts. Returns how many were deleted; failures
+    /// stay queued (ten failed attempts park a part).
+    pub async fn process_deletions(&self, limit: usize) -> Result<usize> {
+        let todo: Vec<(i64, RemoteRef)> = self.inner.db.with(|c| {
+            let mut st = c.prepare(
+                "SELECT id, remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10 ORDER BY id LIMIT ?1",
+            )?;
+            let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, RemoteRef(r.get(1)?))))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })?;
+        let mut deleted = 0;
+        for (row, remote) in todo {
+            let result = {
+                let _permit = self
+                    .inner
+                    .remote
+                    .acquire()
+                    .await
+                    .map_err(|_| CoreError::Cancelled)?;
+                self.inner.storage.delete(&remote).await
+            };
+            self.inner.db.with(|c| {
+                match &result {
+                    Ok(()) => c.execute("DELETE FROM parts WHERE id = ?1", [row])?,
+                    Err(_) => c.execute(
+                        "UPDATE parts SET attempts = attempts + 1 WHERE id = ?1",
+                        [row],
+                    )?,
+                };
+                Ok(())
+            })?;
+            deleted += usize::from(result.is_ok());
+        }
+        Ok(deleted)
+    }
+
+    pub fn retry_failed(&self) -> Result<u64> {
+        self.inner.queue.retry_failed()
+    }
+
+    pub fn upload_state(&self, path: &str) -> Result<Option<JobInfo>> {
+        self.inner.queue.job(self.resolve(path)?.id)
+    }
+
+    pub fn stats(&self) -> Result<VolumeStats> {
+        Ok(VolumeStats {
+            queue: self.inner.queue.stats()?,
+            cache: self.inner.cache.stats()?,
+        })
+    }
+}
+
+/// One transaction: staged parts become the live version, old live parts become obsolete
+/// (remote deletion happens later), the cache entry turns clean, the job is confirmed.
+fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Result<()> {
+    let new = base + 1;
+    c.execute(
+        "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND state = 'live'",
+        [id as i64],
+    )?;
+    let live = c.execute(
+        "UPDATE parts SET state = 'live' WHERE node = ?1 AND version = ?2 AND state = 'staged'",
+        (id as i64, new as i64),
+    )?;
+    if live != nparts as usize {
+        return Err(CoreError::Integrity(format!(
+            "expected {nparts} staged parts, found {live}"
+        )));
+    }
+    c.execute(
+        "UPDATE nodes SET version = ?1 WHERE id = ?2",
+        (new as i64, id as i64),
+    )?;
+    Cache::mark_clean_tx(c, id, new, nparts, size)?;
+    Queue::confirm_tx(c, id, size)
+}

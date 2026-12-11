@@ -1,0 +1,161 @@
+use super::*;
+use crate::catalog::{Catalog, ROOT_ID};
+use std::time::Duration;
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    db: Db,
+    cat: Catalog,
+    q: Queue,
+}
+
+fn fx(base: Duration, max_attempts: u32) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("c.db")).unwrap();
+    let q = Queue::new(
+        db.clone(),
+        QueueConfig {
+            retry_base: base,
+            max_attempts,
+        },
+    );
+    Fx {
+        cat: Catalog::new(db.clone()),
+        db,
+        q,
+        _dir: dir,
+    }
+}
+
+impl Fx {
+    fn node(&self, name: &str, size: u64) -> u64 {
+        let n = self.cat.create(ROOT_ID, name).unwrap().id;
+        self.cat.set_size(n, size).unwrap();
+        n
+    }
+    fn queued(&self, name: &str, size: u64) -> u64 {
+        let n = self.node(name, size);
+        self.db.tx(|c| Queue::stage_tx(c, n)).unwrap();
+        self.q.promote(n).unwrap();
+        n
+    }
+    fn state(&self, n: u64) -> JobState {
+        self.q.job(n).unwrap().unwrap().state
+    }
+}
+
+#[test]
+fn staged_job_is_not_claimable_until_promoted() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.node("a", 10);
+    f.db.tx(|c| Queue::stage_tx(c, n)).unwrap();
+    assert_eq!(f.state(n), JobState::Staged);
+    assert_eq!(f.q.claim_next().unwrap(), None);
+    f.q.promote(n).unwrap();
+    assert_eq!(f.state(n), JobState::Queued);
+    assert_eq!(f.q.claim_next().unwrap(), Some(n));
+    assert_eq!(f.state(n), JobState::Uploading);
+    assert_eq!(f.q.claim_next().unwrap(), None);
+}
+
+#[test]
+fn staging_twice_keeps_one_job_and_does_not_disturb_active_ones() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 5);
+    f.db.tx(|c| Queue::stage_tx(c, n)).unwrap();
+    assert_eq!(f.state(n), JobState::Queued);
+    f.q.claim_next().unwrap();
+    f.db.tx(|c| Queue::stage_tx(c, n)).unwrap();
+    assert_eq!(f.state(n), JobState::Uploading);
+}
+
+#[test]
+fn recover_resets_uploading_and_staged_to_queued() {
+    let f = fx(Duration::ZERO, 3);
+    let (a, b) = (f.queued("a", 1), f.node("b", 1));
+    f.q.claim_next().unwrap();
+    f.db.tx(|c| Queue::stage_tx(c, b)).unwrap();
+    f.q.recover().unwrap();
+    assert_eq!(
+        (f.state(a), f.state(b)),
+        (JobState::Queued, JobState::Queued)
+    );
+}
+
+#[test]
+fn transient_failures_back_off_then_fail_after_max_attempts() {
+    let f = fx(Duration::from_secs(3600), 2);
+    let n = f.queued("a", 1);
+    f.q.claim_next().unwrap();
+    assert_eq!(
+        f.q.fail_attempt(n, &StorageError::transient("net"))
+            .unwrap(),
+        JobState::Queued
+    );
+    assert_eq!(f.q.claim_next().unwrap(), None, "backoff not elapsed");
+    let j = f.q.job(n).unwrap().unwrap();
+    assert_eq!(
+        (j.attempts, j.last_error.as_deref()),
+        (1, Some("transient storage error: net"))
+    );
+    f.db.with(|c| Ok(c.execute("UPDATE upload_jobs SET next_attempt_at = 0", [])?))
+        .unwrap();
+    f.q.claim_next().unwrap();
+    assert_eq!(
+        f.q.fail_attempt(n, &StorageError::transient("net"))
+            .unwrap(),
+        JobState::Failed
+    );
+    let s = f.q.stats().unwrap();
+    assert_eq!((s.failed, s.retries, s.queued), (1, 2, 0));
+}
+
+#[test]
+fn permanent_failure_fails_at_once_and_can_be_retried() {
+    let f = fx(Duration::ZERO, 5);
+    let n = f.queued("a", 1);
+    f.q.claim_next().unwrap();
+    assert_eq!(
+        f.q.fail_attempt(n, &StorageError::permanent("bad"))
+            .unwrap(),
+        JobState::Failed
+    );
+    assert_eq!(f.q.claim_next().unwrap(), None);
+    assert_eq!(f.q.retry_failed().unwrap(), 1);
+    assert_eq!(f.q.job(n).unwrap().unwrap().attempts, 0);
+    assert_eq!(f.q.claim_next().unwrap(), Some(n));
+}
+
+#[test]
+fn requeue_gives_the_job_back_without_penalty() {
+    let f = fx(Duration::from_secs(3600), 1);
+    let n = f.queued("a", 1);
+    f.q.claim_next().unwrap();
+    f.q.requeue(n).unwrap();
+    assert_eq!(f.q.job(n).unwrap().unwrap().attempts, 0);
+    assert_eq!(f.q.claim_next().unwrap(), Some(n));
+}
+
+#[test]
+fn stats_separate_pending_failed_and_confirmed_bytes() {
+    let f = fx(Duration::ZERO, 3);
+    let (a, b, c) = (f.queued("a", 100), f.queued("b", 20), f.queued("c", 3));
+    f.q.claim_next().unwrap(); // a uploading
+    f.db.tx(|c| Queue::confirm_tx(c, a, 100)).unwrap();
+    assert_eq!(f.state(a), JobState::RemoteConfirmed);
+    f.q.claim_next().unwrap(); // b
+    f.q.fail_attempt(b, &StorageError::permanent("x")).unwrap();
+    let s = f.q.stats().unwrap();
+    assert_eq!((s.queued, s.failed, s.uploading, s.staged), (1, 1, 0, 0));
+    assert_eq!(
+        (s.pending_bytes, s.failed_bytes, s.confirmed_bytes),
+        (3, 20, 100)
+    );
+    f.db.tx(|c| Queue::stage_tx(c, a)).unwrap();
+    assert_eq!(
+        f.state(a),
+        JobState::Staged,
+        "new writes after confirmation start a new cycle"
+    );
+    let _ = c;
+}

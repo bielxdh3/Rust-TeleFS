@@ -7,4 +7,6 @@ pub mod db;
 pub mod error;
 mod fsio;
 pub mod path;
+pub mod queue;
 pub mod storage;
+pub mod volume;

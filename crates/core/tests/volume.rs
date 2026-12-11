@@ -1,0 +1,617 @@
+mod common;
+
+use common::*;
+use std::sync::Arc;
+use std::time::Duration;
+use telefs_core::error::ErrorKind;
+use telefs_core::queue::JobState;
+use telefs_core::storage::{Fault, MemoryStorage, Op};
+use telefs_core::volume::{UploadOutcome, Volume};
+
+fn kind<T: std::fmt::Debug>(r: telefs_core::error::Result<T>) -> ErrorKind {
+    r.unwrap_err().kind()
+}
+
+// ---------- namespace and handles ----------
+
+#[tokio::test]
+async fn crud_roundtrip_through_handles() {
+    let fx = Fx::new(1024, 1 << 20);
+    let v = &fx.vol;
+    v.mkdir("/docs").unwrap();
+    let h = v.create("/docs/a.txt").unwrap();
+    v.write(h, 0, b"hello").await.unwrap();
+    v.write(h, 5, b" world").await.unwrap();
+    assert_eq!(v.read(h, 0, 100).await.unwrap(), b"hello world");
+    assert_eq!(v.read(h, 6, 5).await.unwrap(), b"world");
+    assert_eq!(v.read(h, 11, 5).await.unwrap(), b"");
+    assert_eq!(v.read(h, 99, 5).await.unwrap(), b"");
+    assert_eq!(v.stat("/DOCS/A.TXT").unwrap().size, 11);
+    assert_eq!(v.list("/docs").unwrap()[0].name, "a.txt");
+    v.close(h).unwrap();
+    assert_eq!(kind(v.read(h, 0, 1).await), ErrorKind::BadHandle);
+    let h2 = v.open_file("/docs/a.txt").unwrap();
+    assert_eq!(v.read(h2, 0, 5).await.unwrap(), b"hello");
+}
+
+#[tokio::test]
+async fn names_collide_by_case_and_reserved_names_are_rejected() {
+    let fx = Fx::new(1024, 1 << 20);
+    let v = &fx.vol;
+    v.create("/Report.txt").unwrap();
+    assert_eq!(kind(v.create("/report.TXT")), ErrorKind::AlreadyExists);
+    assert_eq!(kind(v.mkdir("/REPORT.txt")), ErrorKind::AlreadyExists);
+    assert_eq!(kind(v.create("/nul.txt")), ErrorKind::InvalidName);
+    assert_eq!(kind(v.mkdir("/a/../b")), ErrorKind::InvalidName);
+    assert_eq!(kind(v.create("/missing/x")), ErrorKind::NotFound);
+    assert_eq!(kind(v.open_file("/missing")), ErrorKind::NotFound);
+    v.mkdir("/d").unwrap();
+    assert_eq!(kind(v.open_file("/d")), ErrorKind::IsADirectory);
+    assert_eq!(kind(v.list("/Report.txt")), ErrorKind::NotADirectory);
+}
+
+#[tokio::test]
+async fn rename_delete_and_open_handles() {
+    let fx = Fx::new(1024, 1 << 20);
+    let v = &fx.vol;
+    v.mkdir("/a").unwrap();
+    v.mkdir("/a/b").unwrap();
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, b"data").await.unwrap();
+    v.rename("/f", "/a/b/g", false).unwrap();
+    assert_eq!(
+        v.read(h, 0, 4).await.unwrap(),
+        b"data",
+        "handle follows the node"
+    );
+    assert_eq!(
+        v.rename("/a", "/a/b/a", false).unwrap_err().kind(),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(kind(v.delete("/a")), ErrorKind::NotEmpty);
+    let other = v.create("/other").unwrap();
+    v.write(other, 0, b"zzz").await.unwrap();
+    assert_eq!(
+        kind(v.rename("/other", "/a/b/g", false)),
+        ErrorKind::AlreadyExists
+    );
+    v.rename("/other", "/a/b/G", true).unwrap();
+    assert_eq!(
+        kind(v.read(h, 0, 4).await),
+        ErrorKind::NotFound,
+        "replaced file is gone"
+    );
+    assert_eq!(v.read(other, 0, 3).await.unwrap(), b"zzz");
+    v.delete("/a/b/G").unwrap();
+    assert_eq!(kind(v.read(other, 0, 3).await), ErrorKind::NotFound);
+    v.delete("/a/b").unwrap();
+    v.delete("/a").unwrap();
+    assert!(v.list("/").unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn several_handles_see_each_others_writes_and_truncate_works() {
+    let fx = Fx::new(1024, 1 << 20);
+    let v = &fx.vol;
+    let h1 = v.create("/f").unwrap();
+    let h2 = v.open_file("/f").unwrap();
+    v.write(h1, 0, b"abcdef").await.unwrap();
+    v.write(h2, 2, b"XY").await.unwrap();
+    assert_eq!(v.read(h1, 0, 6).await.unwrap(), b"abXYef");
+    v.truncate(h2, 3).await.unwrap();
+    assert_eq!(v.fstat(h1).unwrap().size, 3);
+    assert_eq!(v.read(h1, 0, 10).await.unwrap(), b"abX");
+    v.truncate(h1, 6).await.unwrap();
+    assert_eq!(v.read(h2, 0, 10).await.unwrap(), b"abX\0\0\0");
+    v.truncate(h1, 0).await.unwrap();
+    v.write(h1, 0, b"new").await.unwrap();
+    assert_eq!(v.read(h2, 0, 10).await.unwrap(), b"new");
+}
+
+// ---------- upload, parts, verification ----------
+
+#[tokio::test]
+async fn upload_publishes_a_version_and_marks_data_clean() {
+    let fx = Fx::new(1024, 1 << 20);
+    let h = fx.put_file("/a.bin", b"payload").await;
+    let s = fx.vol.stats().unwrap();
+    assert_eq!(
+        (
+            s.queue.queued,
+            s.queue.pending_bytes,
+            s.queue.confirmed_bytes
+        ),
+        (1, 7, 0)
+    );
+    assert_eq!(
+        fx.vol.stat("/a.bin").unwrap().version,
+        0,
+        "nothing is published before the upload"
+    );
+    fx.upload_all().await;
+    let s = fx.vol.stats().unwrap();
+    assert_eq!(
+        (
+            s.queue.queued,
+            s.queue.pending_bytes,
+            s.queue.confirmed_bytes
+        ),
+        (0, 0, 7)
+    );
+    assert_eq!((s.cache.dirty_bytes, s.cache.used), (0, 7));
+    assert_eq!(fx.vol.stat("/a.bin").unwrap().version, 1);
+    assert_eq!(fx.storage.part_count(), 1);
+    assert_eq!(
+        fx.vol.upload_state("/a.bin").unwrap().unwrap().state,
+        JobState::RemoteConfirmed
+    );
+    assert_eq!(fx.vol.read(h, 0, 7).await.unwrap(), b"payload");
+}
+
+#[tokio::test]
+async fn large_file_is_streamed_in_parts_and_read_back_by_range_from_remote() {
+    let mut fx = Fx::new(1024, 1 << 20);
+    let data = pattern(10_000);
+    fx.put_file("/big", &data).await;
+    fx.upload_all().await;
+    assert_eq!(fx.storage.part_count(), 10);
+    assert_eq!(fx.storage.stored_bytes(), 10_000);
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/big").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 20_000).await.unwrap(), data);
+    for (off, len) in [
+        (0usize, 1usize),
+        (1023, 2),
+        (1024, 1024),
+        (5000, 3000),
+        (9999, 10),
+    ] {
+        let end = (off + len).min(data.len());
+        assert_eq!(
+            fx.vol.read(h, off as u64, len).await.unwrap(),
+            data[off..end]
+        );
+    }
+    let gets = fx.storage.calls(Op::Get);
+    fx.vol.read(h, 0, 10_000).await.unwrap();
+    assert_eq!(
+        fx.storage.calls(Op::Get),
+        gets,
+        "second pass is served from the cache"
+    );
+}
+
+#[tokio::test]
+async fn corrupted_remote_data_is_detected_and_never_returned() {
+    let mut fx = Fx::new(1024, 1 << 20);
+    fx.put_file("/f", &pattern(3000)).await;
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    fx.storage.corrupt_next_gets(1);
+    assert_eq!(kind(fx.vol.read(h, 0, 10).await), ErrorKind::Integrity);
+    assert_eq!(
+        fx.vol.read(h, 0, 10).await.unwrap(),
+        pattern(3000)[..10],
+        "a clean re-read succeeds"
+    );
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    // flip a byte in the stored third part, read only the other parts first
+    let refs: Vec<_> = (1..=3)
+        .map(|i| telefs_core::storage::RemoteRef(format!("mem-{i}")))
+        .collect();
+    fx.storage.corrupt(&refs[2]);
+    assert!(fx.vol.read(h, 0, 2048).await.is_ok());
+    assert_eq!(kind(fx.vol.read(h, 2048, 100).await), ErrorKind::Integrity);
+}
+
+#[tokio::test]
+async fn partial_overwrite_of_remote_file_hydrates_then_uploads_a_new_version() {
+    let mut fx = Fx::new(1024, 1 << 20);
+    let mut data = pattern(3000);
+    fx.put_file("/f", &data).await;
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    fx.vol.write(h, 1500, b"PATCH").await.unwrap();
+    data[1500..1505].copy_from_slice(b"PATCH");
+    assert_eq!(fx.vol.read(h, 0, 3000).await.unwrap(), data);
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 2);
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 3000).await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn old_version_stays_intact_while_the_new_one_fails() {
+    let fx = Fx::new(1024, 1 << 20);
+    let h = fx.put_file("/f", &pattern(2000)).await; // puts 1-2
+    fx.upload_all().await;
+    fx.vol.truncate(h, 0).await.unwrap();
+    fx.vol.write(h, 0, &[9u8; 2500]).await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.storage.fail_nth(Op::Put, 4, Fault::Permanent);
+    let r = fx.vol.process_next().await.unwrap().unwrap();
+    assert_eq!(r.outcome, UploadOutcome::Failed);
+    assert_eq!(
+        fx.vol.process_deletions(10).await.unwrap(),
+        0,
+        "old parts are not obsolete yet"
+    );
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 1);
+    assert_eq!(
+        fx.storage.part_count(),
+        3,
+        "v1 parts plus the one staged v2 part"
+    );
+    assert_eq!(fx.vol.retry_failed().unwrap(), 1);
+    fx.upload_all().await;
+    assert_eq!(fx.vol.process_deletions(10).await.unwrap(), 2);
+    assert_eq!(fx.storage.part_count(), 3);
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 2);
+}
+
+#[tokio::test]
+async fn successful_rewrite_queues_old_parts_for_deletion_after_publish() {
+    let fx = Fx::new(1024, 1 << 20);
+    let h = fx.put_file("/f", &pattern(2000)).await;
+    fx.upload_all().await;
+    assert_eq!(fx.storage.part_count(), 2);
+    fx.vol.write(h, 0, b"changed").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(
+        fx.storage.part_count(),
+        4,
+        "old parts still exist until deletion runs"
+    );
+    assert_eq!(fx.vol.stats().unwrap().queue.obsolete_parts, 2);
+    assert_eq!(fx.vol.process_deletions(10).await.unwrap(), 2);
+    assert_eq!(fx.storage.part_count(), 2);
+    assert_eq!(fx.vol.stats().unwrap().queue.obsolete_parts, 0);
+}
+
+#[tokio::test]
+async fn failed_deletions_stay_queued_and_are_retried() {
+    let fx = Fx::new(1024, 1 << 20);
+    let h = fx.put_file("/f", b"one").await;
+    fx.upload_all().await;
+    fx.vol.write(h, 0, b"two").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    fx.storage.fail_next(Op::Delete, 1, Fault::Transient);
+    assert_eq!(fx.vol.process_deletions(10).await.unwrap(), 0);
+    assert_eq!(fx.vol.stats().unwrap().queue.obsolete_parts, 1);
+    assert_eq!(fx.vol.process_deletions(10).await.unwrap(), 1);
+    assert_eq!(fx.storage.part_count(), 1);
+}
+
+#[tokio::test]
+async fn empty_and_truncated_files_publish_zero_parts() {
+    let mut fx = Fx::new(1024, 1 << 20);
+    let h = fx.vol.create("/empty").unwrap();
+    fx.vol.close(h).unwrap();
+    assert!(
+        fx.vol.upload_state("/empty").unwrap().is_none(),
+        "untouched files need no upload"
+    );
+    let h = fx.put_file("/f", b"abc").await;
+    fx.upload_all().await;
+    fx.vol.truncate(h, 0).await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let st = fx.vol.stat("/f").unwrap();
+    assert_eq!((st.size, st.version), (0, 2));
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 10).await.unwrap(), b"");
+}
+
+// ---------- faults, retries, failure ----------
+
+#[tokio::test]
+async fn transient_failure_is_retried_without_duplicate_parts() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/f", &pattern(3500)).await; // 4 parts
+    fx.storage.fail_nth(Op::Put, 3, Fault::Transient);
+    let r = fx.vol.process_next().await.unwrap().unwrap();
+    assert_eq!(r.outcome, UploadOutcome::Retry);
+    assert_eq!(fx.storage.part_count(), 2);
+    assert_eq!(
+        fx.vol.stat("/f").unwrap().version,
+        0,
+        "partial uploads are never published"
+    );
+    let r = fx.vol.process_next().await.unwrap().unwrap();
+    assert_eq!(r.outcome, UploadOutcome::Confirmed);
+    assert_eq!(
+        fx.storage.part_count(),
+        4,
+        "confirmed parts of the first attempt are reused"
+    );
+    assert_eq!(fx.storage.calls(Op::Put), 5);
+    assert_eq!(fx.vol.list("/").unwrap().len(), 1);
+    let s = fx.vol.stats().unwrap().queue;
+    assert_eq!((s.retries, s.confirmed_bytes), (1, 3500));
+}
+
+#[tokio::test]
+async fn permanent_failure_marks_job_failed_and_keeps_dirty_data_readable() {
+    let fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", &pattern(2500)).await;
+    fx.storage.fail_always(Op::Put, Fault::Permanent);
+    let r = fx.vol.process_next().await.unwrap().unwrap();
+    assert_eq!(r.outcome, UploadOutcome::Failed);
+    let job = fx.vol.upload_state("/f").unwrap().unwrap();
+    assert_eq!(job.state, JobState::Failed);
+    assert!(job.last_error.unwrap().contains("permanent"));
+    assert!(fx.vol.process_next().await.unwrap().is_none());
+    let s = fx.vol.stats().unwrap();
+    assert_eq!(
+        (s.queue.failed, s.queue.failed_bytes, s.cache.dirty_bytes),
+        (1, 2500, 2500)
+    );
+    assert_eq!(fx.vol.read(h, 0, 2500).await.unwrap(), pattern(2500));
+    fx.storage.clear_faults();
+    assert_eq!(fx.vol.retry_failed().unwrap(), 1);
+    fx.upload_all().await;
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 1);
+}
+
+#[tokio::test]
+async fn transient_failures_give_up_after_max_attempts() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/f", b"x").await;
+    fx.storage.fail_always(Op::Put, Fault::Transient);
+    let mut outcomes = vec![];
+    while let Some(r) = fx.vol.process_next().await.unwrap() {
+        outcomes.push(r.outcome);
+    }
+    use UploadOutcome::*;
+    assert_eq!(outcomes, [Retry, Retry, Retry, Failed]);
+    assert_eq!(fx.vol.stats().unwrap().queue.retries, 4);
+}
+
+#[tokio::test]
+async fn storage_failures_while_reading_surface_as_storage_errors() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/f", &pattern(100)).await;
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    fx.storage.fail_next(Op::Get, 1, Fault::Transient);
+    assert_eq!(
+        kind(fx.vol.read(h, 0, 10).await),
+        ErrorKind::StorageTransient
+    );
+    assert!(fx.vol.read(h, 0, 10).await.is_ok());
+}
+
+// ---------- cache limits ----------
+
+#[tokio::test]
+async fn unconfirmed_data_is_never_evicted_and_overflow_is_no_space() {
+    let fx = Fx::new(1000, 1000);
+    let a = fx.put_file("/a", &pattern(600)).await;
+    let b = fx.vol.create("/b").unwrap();
+    assert_eq!(
+        kind(fx.vol.write(b, 0, &pattern(600)).await),
+        ErrorKind::NoSpace
+    );
+    assert_eq!(
+        fx.vol.read(a, 0, 600).await.unwrap(),
+        pattern(600),
+        "dirty data untouched"
+    );
+    // once /a is confirmed it becomes evictable and /b fits
+    fx.upload_all().await;
+    fx.vol.write(b, 0, &pattern(600)).await.unwrap();
+    assert_eq!(
+        fx.vol.read(a, 0, 600).await.unwrap(),
+        pattern(600),
+        "re-fetched from the remote"
+    );
+    assert_eq!(fx.vol.stats().unwrap().cache.dirty_bytes, 600);
+}
+
+// ---------- crash recovery ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_interrupted_mid_flight_completes_after_reopen() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let data = pattern(4500); // 5 parts
+    fx.put_file("/f", &data).await;
+    fx.storage.set_latency(Duration::from_millis(60));
+    let vol = fx.vol.clone();
+    let task = tokio::spawn(async move { vol.process_next().await });
+    while fx.storage.part_count() < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Uploading
+    );
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 0);
+    fx.storage.set_latency(Duration::ZERO);
+    fx.reopen();
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Queued
+    );
+    fx.upload_all().await;
+    assert_eq!(fx.storage.part_count(), 5, "no orphan parts left behind");
+    assert!(fx.storage.calls(Op::Put) <= 6);
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 5000).await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn unflushed_writes_are_not_lost_across_a_restart() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, b"never flushed").await.unwrap();
+    fx.reopen();
+    assert_eq!(fx.vol.stat("/f").unwrap().size, 13);
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 13).await.unwrap(), b"never flushed");
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 13).await.unwrap(), b"never flushed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_file_during_its_upload_publishes_nothing_and_frees_the_parts() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/f", &pattern(3000)).await;
+    fx.storage.set_latency(Duration::from_millis(40));
+    let vol = fx.vol.clone();
+    let task = tokio::spawn(async move { vol.process_next().await });
+    while fx.storage.part_count() < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    fx.vol.delete("/f").unwrap();
+    let r = task.await.unwrap().unwrap().unwrap();
+    assert_eq!(r.outcome, UploadOutcome::Dropped);
+    fx.storage.set_latency(Duration::ZERO);
+    fx.vol.process_deletions(100).await.unwrap();
+    assert_eq!(fx.storage.part_count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_during_an_upload_supersede_it_and_the_latest_data_wins() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", &vec![1u8; 3000]).await;
+    fx.storage.set_latency(Duration::from_millis(40));
+    let vol = fx.vol.clone();
+    let task = tokio::spawn(async move { vol.process_next().await });
+    while fx.storage.calls(Op::Put) < 1 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    fx.vol.write(h, 0, &[2u8; 3000]).await.unwrap();
+    fx.vol.flush(h).unwrap();
+    let r = task.await.unwrap().unwrap().unwrap();
+    assert_eq!(r.outcome, UploadOutcome::Superseded);
+    fx.storage.set_latency(Duration::ZERO);
+    fx.upload_all().await;
+    fx.vol.process_deletions(100).await.unwrap();
+    assert_eq!(fx.storage.part_count(), 3);
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 3000).await.unwrap(), vec![2u8; 3000]);
+}
+
+// ---------- concurrency ----------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_writers_on_different_and_same_files() {
+    let mut fx = Fx::new(1024, 1 << 22);
+    let vol = Arc::new(fx.vol.clone());
+    let shared = vol.create("/shared").unwrap();
+    let mut tasks = vec![];
+    for i in 0..8u8 {
+        let vol = vol.clone();
+        tasks.push(tokio::spawn(async move {
+            let h = vol.create(&format!("/f{i}")).unwrap();
+            for chunk in 0..10u64 {
+                vol.write(h, chunk * 500, &[i; 500]).await.unwrap();
+            }
+            vol.close(h).unwrap();
+            // disjoint 1000-byte regions of one shared file
+            vol.write(shared, u64::from(i) * 1000, &[i + 100; 1000])
+                .await
+                .unwrap();
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    vol.flush(shared).unwrap();
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    for i in 0..8u8 {
+        let h = fx.vol.open_file(&format!("/f{i}")).unwrap();
+        assert_eq!(fx.vol.read(h, 0, 6000).await.unwrap(), vec![i; 5000]);
+    }
+    let h = fx.vol.open_file("/shared").unwrap();
+    let all = fx.vol.read(h, 0, 9000).await.unwrap();
+    assert_eq!(all.len(), 8000);
+    for i in 0..8usize {
+        assert!(
+            all[i * 1000..(i + 1) * 1000]
+                .iter()
+                .all(|b| *b == i as u8 + 100)
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_readers_never_observe_a_torn_write() {
+    let fx = Fx::new(1024, 1 << 22);
+    let vol = Arc::new(fx.vol.clone());
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &[0u8; 4096]).await.unwrap();
+    let writer = {
+        let vol = vol.clone();
+        tokio::spawn(async move {
+            for v in 1..=50u8 {
+                vol.write(h, 0, &[v; 4096]).await.unwrap();
+            }
+        })
+    };
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let vol = vol.clone();
+            tokio::spawn(async move {
+                for _ in 0..100 {
+                    let d = vol.read(h, 0, 4096).await.unwrap();
+                    assert!(d.iter().all(|b| *b == d[0]), "torn read");
+                }
+            })
+        })
+        .collect();
+    writer.await.unwrap();
+    for r in readers {
+        r.await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_uploads_are_bounded_and_complete() {
+    let mut fx = Fx::new(500, 1 << 22);
+    for i in 0..6 {
+        fx.put_file(&format!("/f{i}"), &pattern(1200 + i)).await;
+    }
+    fx.storage.set_latency(Duration::from_millis(5));
+    let reports = fx.vol.run_uploads(3).await.unwrap();
+    assert_eq!(reports.len(), 6);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed)
+    );
+    fx.storage.set_latency(Duration::ZERO);
+    fx.reopen_with_cold_cache();
+    for i in 0..6 {
+        let h = fx.vol.open_file(&format!("/f{i}")).unwrap();
+        assert_eq!(fx.vol.read(h, 0, 5000).await.unwrap(), pattern(1200 + i));
+    }
+}
+
+#[tokio::test]
+async fn open_creates_the_expected_layout_and_is_reentrant() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    let root = dir.path().join("v");
+    let v1 = Volume::open(&root, storage.clone(), config(100, 1000)).unwrap();
+    v1.mkdir("/x").unwrap();
+    drop(v1);
+    let v2 = Volume::open(&root, storage, config(100, 1000)).unwrap();
+    assert_eq!(v2.list("/").unwrap()[0].name, "x");
+}
