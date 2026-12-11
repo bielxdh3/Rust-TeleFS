@@ -12,6 +12,7 @@ TeleFS-dados/
 # binários de apoio (baixar: veja "Compilar a partir do código" no README)
 vendor/rclone.exe
 vendor/winfsp.msi
+vendor/telefs-dpapi.exe
 vendor/electron/
 build/telefs-tray.exe
 
