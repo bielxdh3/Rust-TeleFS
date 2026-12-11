@@ -59,7 +59,7 @@ class DriveServer {
     const code = map[e.code] || 500;
     if (code === 500) this.log('Erro:', e.stack || e.message);
     if (!res.headersSent) { res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' }); }
-    res.end(String(e.message || e));
+    res.end(code === 500 ? 'Erro interno' : String(e.message || e));
   }
 
   _track(type, name, total) {
