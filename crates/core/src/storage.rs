@@ -71,6 +71,8 @@ struct Inner {
     latency: Duration,
     max_part_size: Option<u64>,
     get_bytes: u64,
+    inflight: [u64; 3],
+    max_inflight: [u64; 3],
 }
 
 /// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
@@ -157,6 +159,11 @@ impl MemoryStorage {
         self.inner().latency = d;
     }
 
+    /// Most simultaneous calls of `op` seen (meaningful with a latency set).
+    pub fn max_in_flight(&self, op: Op) -> u64 {
+        self.inner().max_inflight[op as usize]
+    }
+
     pub fn calls(&self, op: Op) -> u64 {
         self.inner().calls[op as usize]
     }
@@ -183,6 +190,8 @@ impl MemoryStorage {
         let (latency, fault) = {
             let mut i = self.inner();
             i.calls[op as usize] += 1;
+            i.inflight[op as usize] += 1;
+            i.max_inflight[op as usize] = i.max_inflight[op as usize].max(i.inflight[op as usize]);
             let n = i.calls[op as usize];
             let mut hit = None;
             for r in i.rules.iter_mut().filter(|r| r.op == op) {
@@ -205,6 +214,7 @@ impl MemoryStorage {
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
         }
+        self.inner().inflight[op as usize] -= 1;
         match fault {
             Some(Fault::Transient) => Err(StorageError::transient("injected")),
             Some(Fault::Permanent) => Err(StorageError::permanent("injected")),

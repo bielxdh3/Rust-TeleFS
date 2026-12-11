@@ -122,3 +122,15 @@ impl Fx {
 pub fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 31 % 251) as u8).collect()
 }
+
+/// Poll until `cond` holds, failing the test after 20 seconds instead of hanging CI.
+pub async fn wait_until(mut cond: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !cond() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "condition not reached within 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}

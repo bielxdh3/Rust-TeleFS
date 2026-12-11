@@ -27,6 +27,9 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+/// Largest supported file (1 PiB); keeps offsets, sizes and part counts far from overflow.
+pub const MAX_FILE_SIZE: u64 = 1 << 50;
+
 #[derive(Debug, Clone)]
 pub struct VolumeConfig {
     /// Staging cache size; dirty data beyond it fails with `NoSpace`.
@@ -410,6 +413,14 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
         let id = self.node_of(h)?;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|end| *end <= MAX_FILE_SIZE)
+            .ok_or(CoreError::TooLarge)?;
+        if data.is_empty() {
+            self.file(id)?;
+            return Ok(()); // nothing to change: no download, no dirty data
+        }
         for _ in 0..16 {
             {
                 let guard = self.guard(id);
@@ -421,10 +432,7 @@ impl<S: RemoteStorage> Volume<S> {
                 if self.prepare_dirty(&node, false, &mut st)? {
                     st.epoch += 1;
                     self.inner.cache.write_dirty(id, offset, data)?;
-                    return self
-                        .inner
-                        .catalog
-                        .set_size(id, node.size.max(offset + data.len() as u64));
+                    return self.inner.catalog.set_size(id, node.size.max(end));
                 }
             }
             self.hydrate(id).await?;
@@ -435,12 +443,18 @@ impl<S: RemoteStorage> Volume<S> {
     /// Set the file length (extending with zeros or discarding the tail).
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         let id = self.node_of(h)?;
+        if len > MAX_FILE_SIZE {
+            return Err(CoreError::TooLarge);
+        }
         for _ in 0..16 {
             {
                 let guard = self.guard(id);
                 let mut st = lock(&guard);
                 let node = self.file(id)?;
-                if self.inner.cfg.direct_mode && len != 0 && len != node.size {
+                if len == node.size {
+                    return Ok(()); // already that long
+                }
+                if self.inner.cfg.direct_mode && len != 0 {
                     return Err(CoreError::NeedsStaging);
                 }
                 if self.prepare_dirty(&node, len == 0, &mut st)? {
@@ -753,6 +767,10 @@ impl<S: RemoteStorage> Volume<S> {
             Err(e) => {
                 let failure = match e {
                     CoreError::Storage(s) => s,
+                    // damaged or impossible local state does not heal by retrying
+                    e @ (CoreError::Integrity(_) | CoreError::TooLarge) => {
+                        StorageError::permanent(e.to_string())
+                    }
                     other => StorageError::transient(other.to_string()),
                 };
                 match self.inner.queue.fail_attempt(node, &failure)? {
@@ -833,6 +851,9 @@ impl<S: RemoteStorage> Volume<S> {
         let ps = self.inner.cfg.part_size.min(fit).max(1);
         let size = node.size;
         let nparts = size.div_ceil(ps);
+        if nparts > u64::from(u32::MAX) {
+            return Err(CoreError::TooLarge); // part indexes are 32-bit
+        }
         let target = node.version + 1;
         let staged: HashMap<u32, PartRec> = self
             .inner
@@ -868,14 +889,24 @@ impl<S: RemoteStorage> Volume<S> {
                 && (p.offset, p.len, p.block_size, p.overhead) == (offset, len, bs, 0)
             {
                 // confirmed by an earlier attempt: reuse it if the local bytes still match
-                match reader()?.0.drain() {
+                let (r, _) = match reader() {
+                    Ok(r) => r,
+                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                    Err(e) => return Err(e),
+                };
+                match r.drain() {
                     Ok(h) if h.whole == p.hash && h.block_bytes() == p.block_hashes => continue,
                     Ok(_) => {}
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e.into()),
                 }
             }
-            let (reader, hashes) = reader()?;
+            let (reader, hashes) = match reader() {
+                Ok(r) => r,
+                // the file was deleted or changed meanwhile: its cache entry is gone
+                Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                Err(e) => return Err(e),
+            };
             let remote_len = len + len.div_ceil(bs) * overhead;
             let remote = {
                 let _permit = self
