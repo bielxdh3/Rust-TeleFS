@@ -18,6 +18,7 @@ pub struct Fx {
 
 pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
     VolumeConfig {
+        purge_grace: Duration::ZERO,
         cache_limit,
         part_size,
         block_size: 256,
@@ -31,9 +32,12 @@ pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
 
 impl Fx {
     pub fn new(part_size: u64, cache_limit: u64) -> Self {
+        Self::with_config(config(part_size, cache_limit))
+    }
+
+    pub fn with_config(cfg: VolumeConfig) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(MemoryStorage::new());
-        let cfg = config(part_size, cache_limit);
         let vol = Volume::open(&dir.path().join("vol"), storage.clone(), cfg.clone()).unwrap();
         Self {
             dir,
