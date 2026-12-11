@@ -10,12 +10,13 @@
 
 use crate::cache::{Cache, CacheStats};
 use crate::catalog::{Catalog, Node, NodeId, NodeKind};
+use crate::crypto::{BLOCK_OVERHEAD, BlockCipher, BlockMeta, MasterKey};
 use crate::db::{Db, now_ms};
 use crate::error::{CoreError, Result, StorageError};
 use crate::path::VPath;
 use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
 use crate::storage::{RemoteRef, RemoteStorage};
-use crate::stream::{NodeState, PartReader};
+use crate::stream::{CryptCtx, NodeState, PartReader};
 use rusqlite::{Connection, Row};
 use std::collections::HashMap;
 use std::path::Path;
@@ -100,8 +101,12 @@ struct PartRec {
     hash: [u8; 32],
     remote: RemoteRef,
     block_size: u64,
-    /// Concatenated blake3 hashes, 32 bytes per block.
+    /// Concatenated blake3 hashes of the stored blocks, 32 bytes per block.
     block_hashes: Vec<u8>,
+    version: u64,
+    node: NodeId,
+    /// Bytes encryption adds to each stored block (0 = plaintext). `block_size` is plaintext.
+    overhead: u64,
 }
 
 impl PartRec {
@@ -111,6 +116,15 @@ impl PartRec {
 
     fn block_len(&self, k: u64) -> u64 {
         self.block_size.min(self.len - k * self.block_size)
+    }
+
+    /// Size of a full block as stored remotely.
+    fn stored_block_size(&self) -> u64 {
+        self.block_size + self.overhead
+    }
+
+    fn remote_len(&self) -> u64 {
+        self.len + self.nblocks() * self.overhead
     }
 }
 
@@ -123,6 +137,9 @@ fn part_row(r: &Row) -> rusqlite::Result<PartRec> {
         remote: RemoteRef(r.get(4)?),
         block_size: r.get::<_, i64>(5)? as u64,
         block_hashes: r.get(6)?,
+        version: r.get::<_, i64>(7)? as u64,
+        overhead: r.get::<_, i64>(8)? as u64,
+        node: r.get::<_, i64>(9)? as u64,
     })
 }
 
@@ -136,7 +153,7 @@ fn parts_in(
     to: u64,
 ) -> Result<Vec<PartRec>> {
     let mut st = c.prepare(
-        "SELECT idx, offset, len, hash, remote_ref, block_size, block_hashes FROM parts
+        "SELECT idx, offset, len, hash, remote_ref, block_size, block_hashes, version, overhead, node FROM parts
          WHERE node = ?1 AND version = ?2 AND state = ?3 AND offset < ?5 AND offset + len > ?4 ORDER BY idx",
     )?;
     let rows = st.query_map(
@@ -162,6 +179,7 @@ struct Inner<S> {
     queue: Queue,
     storage: Arc<S>,
     cfg: VolumeConfig,
+    cipher: Option<Arc<BlockCipher>>,
     handles: Mutex<HashMap<u64, NodeId>>,
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
@@ -186,7 +204,28 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl<S: RemoteStorage> Volume<S> {
     /// Open (or create) a volume in `root`, recovering interrupted uploads.
-    pub fn open(root: &Path, storage: Arc<S>, mut cfg: VolumeConfig) -> Result<Self> {
+    pub fn open(root: &Path, storage: Arc<S>, cfg: VolumeConfig) -> Result<Self> {
+        Self::open_with(root, storage, cfg, None)
+    }
+
+    /// Like [`Volume::open`], encrypting every uploaded block with `key` (XChaCha20-Poly1305).
+    /// Parts uploaded earlier in plaintext stay readable; encrypted ones need this key.
+    /// Without a key, reading an encrypted part fails with `KeyUnavailable`.
+    pub fn open_encrypted(
+        root: &Path,
+        storage: Arc<S>,
+        cfg: VolumeConfig,
+        key: &MasterKey,
+    ) -> Result<Self> {
+        Self::open_with(root, storage, cfg, Some(Arc::new(BlockCipher::new(key))))
+    }
+
+    fn open_with(
+        root: &Path,
+        storage: Arc<S>,
+        mut cfg: VolumeConfig,
+        cipher: Option<Arc<BlockCipher>>,
+    ) -> Result<Self> {
         cfg.part_size = cfg.part_size.max(1);
         cfg.block_size = cfg.block_size.max(1);
         std::fs::create_dir_all(root)?;
@@ -218,6 +257,7 @@ impl<S: RemoteStorage> Volume<S> {
                 storage,
                 remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
                 cfg,
+                cipher,
                 handles: Mutex::default(),
                 next_handle: AtomicU64::new(1),
                 guards: Mutex::default(),
@@ -532,8 +572,9 @@ impl<S: RemoteStorage> Volume<S> {
                 p.idx
             )));
         }
-        let start = k0 * p.block_size;
-        let end = p.len.min((k1 + 1) * p.block_size);
+        let sbs = p.stored_block_size();
+        let start = k0 * sbs;
+        let end = p.remote_len().min((k1 + 1) * sbs);
         let data = {
             let _permit = self
                 .inner
@@ -552,16 +593,35 @@ impl<S: RemoteStorage> Volume<S> {
                 p.remote
             )));
         }
+        let mut plain = Vec::with_capacity((k1 - k0 + 1) as usize * p.block_size as usize);
         for k in k0..=k1 {
-            let blk = &data[((k - k0) * p.block_size) as usize..][..p.block_len(k) as usize];
+            let off = ((k - k0) * sbs) as usize;
+            let blk = &data[off..][..(p.block_len(k) + p.overhead) as usize];
+            // the hash covers the stored bytes, so tampering is caught before any decryption
             if blake3::hash(blk).as_bytes() != &p.block_hashes[k as usize * 32..][..32] {
                 return Err(CoreError::Integrity(format!(
                     "block {k} of part {} (remote {:?}) failed verification",
                     p.idx, p.remote
                 )));
             }
+            if p.overhead == 0 {
+                plain.extend_from_slice(blk);
+            } else {
+                let cipher = self
+                    .inner
+                    .cipher
+                    .as_ref()
+                    .ok_or(CoreError::KeyUnavailable)?;
+                let meta = BlockMeta {
+                    node: p.node,
+                    version: p.version,
+                    part: p.idx,
+                    block: k,
+                };
+                plain.extend_from_slice(&cipher.open(meta, blk)?);
+            }
         }
-        Ok(data)
+        Ok(plain)
     }
 
     /// Cache a verified block unless the file changed meanwhile. `false` = not cached.
@@ -731,13 +791,24 @@ impl<S: RemoteStorage> Volume<S> {
             return self.drop_job(id);
         };
 
-        let bs = self.inner.cfg.block_size;
-        let ps = self
-            .inner
-            .cfg
-            .part_size
-            .min(self.inner.storage.max_part_size())
-            .max(1);
+        let (overhead, bs) = match self.inner.cipher {
+            Some(_) => (
+                BLOCK_OVERHEAD,
+                self.inner
+                    .cfg
+                    .block_size
+                    .saturating_sub(BLOCK_OVERHEAD)
+                    .max(1),
+            ),
+            None => (0, self.inner.cfg.block_size),
+        };
+        let max_remote = self.inner.storage.max_part_size();
+        let fit = match max_remote / (bs + overhead) {
+            0 => max_remote.saturating_sub(overhead).max(1),
+            blocks if overhead > 0 => blocks * bs,
+            _ => max_remote,
+        };
+        let ps = self.inner.cfg.part_size.min(fit).max(1);
         let size = node.size;
         let nparts = size.div_ceil(ps);
         let target = node.version + 1;
@@ -761,10 +832,18 @@ impl<S: RemoteStorage> Volume<S> {
                     bs,
                     guard.clone(),
                     epoch0,
+                    self.inner.cipher.as_ref().map(|cipher| CryptCtx {
+                        cipher: cipher.clone(),
+                        node: id,
+                        version: target,
+                        part: idx,
+                    }),
                 ))
             };
+            // encrypted parts use random nonces: bytes differ per attempt, so they are re-uploaded
             if let Some(p) = staged.get(&idx)
-                && (p.offset, p.len, p.block_size) == (offset, len, bs)
+                && overhead == 0
+                && (p.offset, p.len, p.block_size, p.overhead) == (offset, len, bs, 0)
             {
                 // confirmed by an earlier attempt: reuse it if the local bytes still match
                 match reader()?.0.drain() {
@@ -775,6 +854,7 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
             let (reader, hashes) = reader()?;
+            let remote_len = len + len.div_ceil(bs) * overhead;
             let remote = {
                 let _permit = self
                     .inner
@@ -782,7 +862,7 @@ impl<S: RemoteStorage> Volume<S> {
                     .acquire()
                     .await
                     .map_err(|_| CoreError::Cancelled)?;
-                match self.inner.storage.put_part(len, reader).await {
+                match self.inner.storage.put_part(remote_len, reader).await {
                     Ok(r) => r,
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e.into()),
@@ -792,7 +872,7 @@ impl<S: RemoteStorage> Volume<S> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            if h.read != len {
+            if h.read != remote_len {
                 return Err(CoreError::Integrity("the part stream ended early".into()));
             }
             self.inner.db.tx(|c| {
@@ -801,8 +881,8 @@ impl<S: RemoteStorage> Volume<S> {
                     (id as i64, target as i64, idx),
                 )?;
                 c.execute(
-                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged', ?8, ?9)",
+                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged', ?8, ?9, ?10)",
                     (
                         id as i64,
                         target as i64,
@@ -813,6 +893,7 @@ impl<S: RemoteStorage> Volume<S> {
                         remote.0,
                         bs as i64,
                         h.block_bytes(),
+                        overhead as i64,
                     ),
                 )?;
                 Ok(())

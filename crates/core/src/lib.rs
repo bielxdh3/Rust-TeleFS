@@ -3,6 +3,7 @@
 
 pub mod cache;
 pub mod catalog;
+pub mod crypto;
 pub mod db;
 pub mod error;
 mod fsio;

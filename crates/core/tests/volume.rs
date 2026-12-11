@@ -924,3 +924,149 @@ async fn rename_replace_discards_only_the_replaced_nodes_unconfirmed_data() {
     assert_eq!(kind(fx.vol.read(old, 0, 5).await), ErrorKind::NotFound);
     assert_eq!(fx.vol.stats().unwrap().cache.dirty_bytes, 4);
 }
+
+// ---------- encryption ----------
+
+use telefs_core::crypto::{KdfParams, MemoryKeyStore, change_password, create_key, unlock_key};
+
+fn cheap_kdf() -> KdfParams {
+    KdfParams {
+        memory_kib: 8,
+        iterations: 1,
+        parallelism: 1,
+    }
+}
+
+fn new_key(password: &str) -> (MemoryKeyStore, telefs_core::crypto::MasterKey) {
+    let store = MemoryKeyStore::new();
+    let key = create_key(&store, password, cheap_kdf()).unwrap();
+    (store, key)
+}
+
+const SECRET: &[u8] = b"TOP-SECRET-PAYLOAD-";
+
+fn secret(len: usize) -> Vec<u8> {
+    SECRET.iter().copied().cycle().take(len).collect()
+}
+
+#[tokio::test]
+async fn encrypted_blocks_hide_plaintext_and_roundtrip() {
+    let (_s, key) = new_key("pw");
+    let mut fx = Fx::encrypted(1024, 1 << 20, key); // stored blocks of 256 = 216 plain + 40
+    fx.put_file("/f", &secret(3000)).await;
+    fx.upload_all().await;
+    for part in fx.storage.all_parts() {
+        assert!(
+            !part.windows(10).any(|w| w == &SECRET[..10]),
+            "plaintext leaked to the remote"
+        );
+    }
+    // 1024+1024+952 plaintext bytes in 5+5+5 blocks of 216, 40 bytes added per block
+    assert_eq!(fx.storage.stored_bytes(), 3000 + 15 * 40);
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 4000).await.unwrap(), secret(3000));
+    assert_eq!(
+        fx.vol.read(h, 1500, 40).await.unwrap(),
+        secret(3000)[1500..1540]
+    );
+}
+
+#[tokio::test]
+async fn encrypted_ranged_reads_fetch_one_stored_block() {
+    let (_s, key) = new_key("pw");
+    let mut fx = Fx::encrypted(1024, 1 << 20, key);
+    fx.put_file("/f", &secret(3000)).await;
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(
+        fx.vol.read(h, 300, 10).await.unwrap(),
+        secret(3000)[300..310]
+    );
+    assert_eq!(
+        fx.storage.get_bytes(),
+        256,
+        "exactly one stored (aligned) block"
+    );
+}
+
+#[tokio::test]
+async fn tampered_encrypted_data_is_rejected() {
+    let (_s, key) = new_key("pw");
+    let mut fx = Fx::encrypted(1024, 1 << 20, key);
+    fx.put_file("/f", &secret(2000)).await;
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    fx.storage
+        .corrupt_at(&telefs_core::storage::RemoteRef("mem-1".into()), 300);
+    let h = fx.vol.open_file("/f").unwrap();
+    assert!(fx.vol.read(h, 0, 10).await.is_ok(), "block 0 is intact");
+    assert_eq!(
+        kind(fx.vol.read(h, 216, 10).await),
+        ErrorKind::Integrity,
+        "block 1 is not"
+    );
+}
+
+#[tokio::test]
+async fn wrong_or_missing_key_cannot_read_encrypted_parts() {
+    let (_s, key) = new_key("pw");
+    let mut fx = Fx::encrypted(1024, 1 << 20, key);
+    fx.put_file("/f", &secret(500)).await;
+    fx.upload_all().await;
+    let (_s2, other) = new_key("pw");
+    fx.key = Some(other);
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(
+        kind(fx.vol.read(h, 0, 10).await),
+        ErrorKind::Integrity,
+        "authentication fails"
+    );
+    fx.key = None;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(kind(fx.vol.read(h, 0, 10).await), ErrorKind::KeyUnavailable);
+}
+
+#[tokio::test]
+async fn changing_the_password_rewraps_the_key_without_touching_data() {
+    let (store, key) = new_key("old password");
+    let mut fx = Fx::encrypted(1024, 1 << 20, key);
+    fx.put_file("/f", &secret(2500)).await;
+    fx.upload_all().await;
+    let (puts, parts) = (fx.storage.calls(Op::Put), fx.storage.part_count());
+    change_password(&store, "old password", "new password", cheap_kdf()).unwrap();
+    assert_eq!(
+        unlock_key(&store, "old password").unwrap_err().kind(),
+        ErrorKind::BadPassword
+    );
+    fx.key = Some(unlock_key(&store, "new password").unwrap());
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 3000).await.unwrap(), secret(2500));
+    assert_eq!(
+        (fx.storage.calls(Op::Put), fx.storage.part_count()),
+        (puts, parts),
+        "no re-encryption"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_upload_retries_leave_no_orphan_parts() {
+    let (_s, key) = new_key("pw");
+    let fx = Fx::encrypted(1000, 1 << 20, key);
+    fx.put_file("/f", &secret(3500)).await;
+    fx.storage.fail_nth(Op::Put, 3, Fault::Transient);
+    assert_eq!(
+        fx.vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    assert_eq!(
+        fx.vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    fx.vol.process_deletions(100).await.unwrap();
+    assert_eq!(fx.storage.part_count(), 4);
+}

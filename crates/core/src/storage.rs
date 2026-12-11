@@ -169,6 +169,11 @@ impl MemoryStorage {
         self.inner().parts.values().map(|d| d.len() as u64).sum()
     }
 
+    /// Raw bytes of every stored part (tests: check what the remote can see).
+    pub fn all_parts(&self) -> Vec<Vec<u8>> {
+        self.inner().parts.values().cloned().collect()
+    }
+
     pub fn contains(&self, r: &RemoteRef) -> bool {
         self.inner().parts.contains_key(&r.0)
     }
