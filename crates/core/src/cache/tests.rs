@@ -288,3 +288,42 @@ fn stray_files_are_quarantined_and_old_quarantine_is_purged() {
     assert!(!old.exists(), "older than 7 days: purged");
     assert!(fresh.exists());
 }
+
+#[test]
+fn a_missing_dirty_file_is_never_recreated_by_a_later_write() {
+    let f = fx(1000);
+    let a = f.node("a");
+    f.dirty(a, 100);
+    let p = f._dir.path().join("cache").join(format!("{a:016x}.dat"));
+    std::fs::remove_file(&p).unwrap(); // lost file, entry still says dirty
+    let e = f.cache.write_dirty(a, 10, &[1u8; 5]).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Integrity);
+    assert!(!p.exists(), "no sparse replacement was created");
+    assert_eq!(
+        f.cache.set_len_dirty(a, 50).unwrap_err().kind(),
+        ErrorKind::Integrity
+    );
+    assert!(!p.exists());
+    // discarding everything is explicit and fine
+    f.cache.set_len_dirty(a, 0).unwrap();
+    assert!(p.exists());
+}
+
+#[test]
+fn the_unsynced_flag_tracks_writes_since_the_last_fsync() {
+    let f = fx(1000);
+    let a = f.node("a");
+    f.dirty(a, 10);
+    assert!(!f.cache.entry(a).unwrap().unwrap().unsynced);
+    f.cache.mark_unsynced(a).unwrap();
+    assert!(f.cache.entry(a).unwrap().unwrap().unsynced);
+    f.cache.fsync(a).unwrap();
+    f.cache.mark_synced(a).unwrap();
+    assert!(!f.cache.entry(a).unwrap().unwrap().unsynced);
+    f.cache.mark_unsynced(a).unwrap();
+    f.db.tx(|c| Cache::mark_clean_tx(c, a, 1, 10, [0])).unwrap();
+    assert!(
+        !f.cache.entry(a).unwrap().unwrap().unsynced,
+        "a published entry is clean and synced"
+    );
+}

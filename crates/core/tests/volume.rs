@@ -1327,7 +1327,7 @@ async fn a_copy_of_the_volume_taken_in_the_middle_of_an_upload_recovers() {
     let fx = Fx::new(1000, 1 << 20);
     let data = pattern(3500);
     fx.put_file("/f", &data).await;
-    fx.storage.set_latency(Duration::from_millis(400));
+    fx.storage.set_latency(Duration::from_millis(5000));
     let vol = fx.vol.clone();
     let task = tokio::spawn(async move { vol.process_next().await });
     wait_until(|| fx.storage.part_count() >= 2).await;
@@ -1392,4 +1392,91 @@ async fn plaintext_parts_stay_readable_when_encryption_is_turned_on() {
     fx.reopen_with_cold_cache();
     let h = fx.vol.open_file("/f").unwrap();
     assert_eq!(&fx.vol.read(h, 0, 6).await.unwrap()[..3], b"new");
+}
+
+#[tokio::test]
+async fn writes_after_a_flush_are_unverified_after_a_reboot_even_though_the_job_is_queued() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.put_file("/f", b"good one").await;
+    fx.upload_all().await; // remote v1
+    fx.vol.write(h, 0, b"aaaa").await.unwrap();
+    fx.vol.flush(h).unwrap(); // synced and queued
+    fx.vol.write(h, 0, b"BBBB").await.unwrap(); // after the flush: not fsynced
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Queued
+    );
+    let puts = fx.storage.calls(Op::Put);
+    on_boot(&mut fx, "boot-B");
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Unverified
+    );
+    assert!(fx.vol.process_next().await.unwrap().is_none());
+    assert_eq!(fx.storage.calls(Op::Put), puts);
+    assert_eq!(
+        fx.vol.stat("/f").unwrap().version,
+        1,
+        "the remote keeps the previous version"
+    );
+}
+
+#[tokio::test]
+async fn flushed_data_is_still_published_after_a_reboot() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, b"flushed").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    on_boot(&mut fx, "boot-B");
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Queued
+    );
+    fx.upload_all().await;
+}
+
+#[tokio::test]
+async fn a_second_flush_clears_the_doubt_again() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, b"one").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.vol.write(h, 0, b"two").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    on_boot(&mut fx, "boot-B");
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Queued
+    );
+}
+
+#[tokio::test]
+async fn a_partial_write_cannot_resurrect_a_lost_dirty_file_as_zeros() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", &pattern(500)).await;
+    drop(h);
+    for e in std::fs::read_dir(fx.root().join("cache")).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_file() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    fx.reopen();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(
+        kind(fx.vol.write(h, 10, b"patch").await),
+        ErrorKind::Integrity
+    );
+    assert_eq!(kind(fx.vol.truncate(h, 200).await), ErrorKind::Integrity);
+    let r = fx.vol.process_next().await.unwrap().unwrap();
+    assert_eq!(
+        r.outcome,
+        UploadOutcome::Failed,
+        "the damaged data is never uploaded"
+    );
+    assert_eq!(fx.storage.part_count(), 0);
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 0);
 }

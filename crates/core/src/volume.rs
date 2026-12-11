@@ -50,8 +50,9 @@ pub struct VolumeConfig {
     /// data is still staged locally until confirmed (it is never dropped). Random writes
     /// fail with [`CoreError::NeedsStaging`].
     pub direct_mode: bool,
-    /// Identity of the current OS boot; `None` asks the OS (see [`crate::boot`]). A change
-    /// since the last open means a reboot, after which unflushed data is `unverified`.
+    /// Identity of the current OS boot, from the platform side (`telefs-boot`). A change since
+    /// the last open means a reboot, after which unflushed data is `unverified`. `None` means
+    /// unknown: no reboot is ever detected.
     pub boot_id: Option<String>,
 }
 
@@ -254,7 +255,7 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        let boot = cfg.boot_id.clone().or_else(crate::boot::current_boot_id);
+        let boot = cfg.boot_id.clone();
         let rebooted = db.tx(|c| {
             let prev: Option<String> = c
                 .query_row(
@@ -370,8 +371,28 @@ impl<S: RemoteStorage> Volume<S> {
         let id = self.node_of(h)?;
         self.file(id)?;
         if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+            let guard = self.guard(id);
+            let epoch = lock(&guard).epoch;
             self.inner.cache.fsync(id)?;
+            {
+                // data written while we were fsyncing is not covered: leave its flag alone
+                let mut st = lock(&guard);
+                if st.epoch == epoch {
+                    self.inner.cache.mark_synced(id)?;
+                    st.unsynced = false;
+                }
+            }
             self.inner.queue.promote(id)?;
+        }
+        Ok(())
+    }
+
+    /// Before dirty bytes are written: durably record that the file now has data newer than
+    /// its last fsync (once per flush cycle, so the cost is one commit per flush).
+    fn note_unsynced(&self, id: NodeId, st: &mut NodeState) -> Result<()> {
+        if !st.unsynced {
+            self.inner.cache.mark_unsynced(id)?;
+            st.unsynced = true;
         }
         Ok(())
     }
@@ -431,6 +452,7 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 if self.prepare_dirty(&node, false, &mut st)? {
                     st.epoch += 1;
+                    self.note_unsynced(id, &mut st)?;
                     self.inner.cache.write_dirty(id, offset, data)?;
                     return self.inner.catalog.set_size(id, node.size.max(end));
                 }
@@ -459,6 +481,7 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 if self.prepare_dirty(&node, len == 0, &mut st)? {
                     st.epoch += 1;
+                    self.note_unsynced(id, &mut st)?;
                     self.inner.cache.set_len_dirty(id, len)?;
                     return self.inner.catalog.set_size(id, len);
                 }
@@ -967,6 +990,7 @@ impl<S: RemoteStorage> Volume<S> {
             publish(c, id, node.version, size, nparts as u32)
         })?;
         st.staged = false;
+        st.unsynced = false;
         if self.inner.cfg.direct_mode {
             self.inner.cache.remove(id)?; // no clean data is kept; the guard blocks writers meanwhile
         }
@@ -1091,6 +1115,8 @@ impl<S: RemoteStorage> Volume<S> {
         let mut st = lock(&guard);
         if keep {
             self.inner.cache.fsync(node.id)?;
+            self.inner.cache.mark_synced(node.id)?;
+            st.unsynced = false;
             return if self.inner.queue.keep_unverified(node.id)? {
                 Ok(())
             } else {
@@ -1115,6 +1141,7 @@ impl<S: RemoteStorage> Volume<S> {
         }
         st.epoch += 1;
         st.staged = false;
+        st.unsynced = false;
         self.inner.cache.remove(node.id)?;
         self.inner.catalog.set_size(node.id, published as u64)
     }

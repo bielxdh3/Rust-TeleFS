@@ -22,6 +22,8 @@ const QUARANTINE_DAYS: u64 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CacheEntry {
+    /// Written since the last fsync (see `Cache::mark_unsynced`).
+    pub unsynced: bool,
     pub dirty: bool,
     /// Logical length when dirty, sum of cached block lengths when clean.
     pub bytes: u64,
@@ -43,13 +45,14 @@ pub struct Cache {
 
 fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
     Ok(c.query_row(
-        "SELECT dirty, bytes, version FROM cache_entries WHERE node = ?1",
+        "SELECT dirty, bytes, version, unsynced FROM cache_entries WHERE node = ?1",
         [node as i64],
         |r| {
             Ok(CacheEntry {
                 dirty: r.get::<_, i64>(0)? != 0,
                 bytes: r.get::<_, i64>(1)? as u64,
                 version: r.get::<_, i64>(2)? as u64,
+                unsynced: r.get::<_, i64>(3)? != 0,
             })
         },
     )
@@ -414,15 +417,14 @@ impl Cache {
 
     pub fn write_dirty(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<()> {
         let e = self.dirty_entry(node)?;
+        // A lost file must not be replaced by a sparse one: that would invent zeros.
+        let file = self.open_read(node)?;
         let end = offset + data.len() as u64;
         if end > e.bytes {
             self.db
                 .tx(|c| self.account(c, node, e.version, true, end))?;
         }
-        let written = self
-            .open_file(node, true)
-            .and_then(|f| write_all_at(&f, data, offset));
-        if let Err(err) = written {
+        if let Err(err) = write_all_at(&file, data, offset) {
             // never claim bytes that were not written (clean data evicted for them stays evicted)
             self.db
                 .tx(|c| self.account(c, node, e.version, true, e.bytes))?;
@@ -431,14 +433,47 @@ impl Cache {
         Ok(())
     }
 
+    /// Resize the dirty file. Only `len == 0`, which discards everything anyway, may create
+    /// a missing file; otherwise a lost file is an integrity error.
     pub fn set_len_dirty(&self, node: NodeId, len: u64) -> Result<()> {
         let e = self.dirty_entry(node)?;
+        let file = if len == 0 {
+            self.open_file(node, true)?
+        } else {
+            self.open_read(node)?
+        };
         self.db
             .tx(|c| self.account(c, node, e.version, true, len))?;
-        if let Err(err) = self.open_file(node, true).and_then(|f| f.set_len(len)) {
+        if let Err(err) = file.set_len(len) {
             self.db
                 .tx(|c| self.account(c, node, e.version, true, e.bytes))?;
             return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// Dirty bytes were (or are about to be) written without an fsync. Durable on return, so
+    /// that recovery after a power loss knows the file may be damaged. Idempotent.
+    pub fn mark_unsynced(&self, node: NodeId) -> Result<()> {
+        self.db.tx_durable(|c| {
+            c.execute(
+                "UPDATE cache_entries SET unsynced = 1 WHERE node = ?1 AND unsynced = 0",
+                [node as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The file was fsynced after the last write.
+    pub fn mark_synced(&self, node: NodeId) -> Result<()> {
+        if self.entry(node)?.is_some_and(|e| e.unsynced) {
+            self.db.tx_durable(|c| {
+                c.execute(
+                    "UPDATE cache_entries SET unsynced = 0 WHERE node = ?1",
+                    [node as i64],
+                )?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -472,7 +507,7 @@ impl Cache {
         blocks: impl IntoIterator<Item = u64>,
     ) -> Result<()> {
         c.execute(
-            "UPDATE cache_entries SET dirty = 0, version = ?1, bytes = ?2, last_access = ?3 WHERE node = ?4",
+            "UPDATE cache_entries SET dirty = 0, unsynced = 0, version = ?1, bytes = ?2, last_access = ?3 WHERE node = ?4",
             (version as i64, size as i64, now_ms(), node as i64),
         )?;
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;

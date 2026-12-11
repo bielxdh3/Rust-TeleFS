@@ -189,3 +189,35 @@ fn after_a_reboot_staged_jobs_become_unverified_but_uploading_ones_are_requeued(
     assert!(!f.q.keep_unverified(b).unwrap());
     assert_eq!(f.state(b), JobState::Queued);
 }
+
+#[test]
+fn after_a_reboot_any_job_with_unsynced_data_is_unverified_whatever_its_state() {
+    let f = fx(Duration::ZERO, 3);
+    let (queued, uploading, synced) = (f.queued("q", 1), f.queued("u", 1), f.queued("s", 1));
+    f.q.claim_next().unwrap(); // claims `q` (lowest node)... then `u`
+    f.q.claim_next().unwrap();
+    f.db.with(|c| {
+        for n in [queued, uploading, synced] {
+            c.execute("INSERT INTO cache_entries(node, dirty, bytes, version, last_access, unsynced) VALUES (?1, 1, 1, 0, 0, ?2)", (n as i64, i64::from(n != synced)))?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    f.q.recover(true).unwrap();
+    assert_eq!(f.state(queued), JobState::Unverified);
+    assert_eq!(f.state(uploading), JobState::Unverified);
+    assert_eq!(
+        f.state(synced),
+        JobState::Queued,
+        "fully fsynced data is trusted"
+    );
+}
+
+#[test]
+fn without_a_reboot_unsynced_data_is_still_queued() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("q", 1);
+    f.db.with(|c| Ok(c.execute("INSERT INTO cache_entries(node, dirty, bytes, version, last_access, unsynced) VALUES (?1, 1, 1, 0, 0, 1)", [n as i64])?)).unwrap();
+    f.q.recover(false).unwrap();
+    assert_eq!(f.state(n), JobState::Queued);
+}
