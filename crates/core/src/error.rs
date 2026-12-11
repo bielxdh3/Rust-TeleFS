@@ -12,17 +12,27 @@ pub struct StorageError {
 
 impl StorageError {
     pub fn transient(message: impl Into<String>) -> Self {
-        Self { transient: true, message: message.into() }
+        Self {
+            transient: true,
+            message: message.into(),
+        }
     }
 
     pub fn permanent(message: impl Into<String>) -> Self {
-        Self { transient: false, message: message.into() }
+        Self {
+            transient: false,
+            message: message.into(),
+        }
     }
 }
 
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let class = if self.transient { "transient" } else { "permanent" };
+        let class = if self.transient {
+            "transient"
+        } else {
+            "permanent"
+        };
         write!(f, "{class} storage error: {}", self.message)
     }
 }

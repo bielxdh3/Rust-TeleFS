@@ -10,21 +10,53 @@ fn invalid(name: &str) {
 
 #[test]
 fn accepts_ordinary_names() {
-    for n in ["a", "report.pdf", "Ünïcode ñame", "dots.in.name", "a b", "日本語", "CONSOLE", "com10", "LPT0", ".hidden"] {
+    for n in [
+        "a",
+        "report.pdf",
+        "Ünïcode ñame",
+        "dots.in.name",
+        "a b",
+        "日本語",
+        "CONSOLE",
+        "com10",
+        "LPT0",
+        ".hidden",
+    ] {
         validate_component(n).unwrap_or_else(|e| panic!("{n:?}: {e}"));
     }
 }
 
 #[test]
 fn rejects_reserved_device_names() {
-    for n in ["CON", "con", "Prn", "AUX", "NUL", "COM1", "com9", "LPT1", "lpt9", "CON.txt", "nul.tar.gz", "COM1.", "COM\u{b9}", "LPT\u{b2}.log", "COM\u{b3}", "CONIN$", "conout$"] {
+    for n in [
+        "CON",
+        "con",
+        "Prn",
+        "AUX",
+        "NUL",
+        "COM1",
+        "com9",
+        "LPT1",
+        "lpt9",
+        "CON.txt",
+        "nul.tar.gz",
+        "COM1.",
+        "COM\u{b9}",
+        "LPT\u{b2}.log",
+        "COM\u{b3}",
+        "CONIN$",
+        "conout$",
+    ] {
         invalid(n);
     }
 }
 
 #[test]
 fn rejects_invalid_characters_and_controls() {
-    for n in ["a<b", "a>b", "a:b", "a\"b", "a/b", "a\\b", "a|b", "a?b", "a*b", "a\u{0}b", "a\tb", "a\u{1f}b"] {
+    for n in [
+        "a<b", "a>b", "a:b", "a\"b", "a/b", "a\\b", "a|b", "a?b", "a*b", "a\u{0}b", "a\tb",
+        "a\u{1f}b",
+    ] {
         invalid(n);
     }
 }

@@ -27,13 +27,19 @@ pub fn validate_component(name: &str) -> Result<()> {
 fn is_reserved(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let up = stem.to_uppercase();
-    if matches!(up.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
+    if matches!(
+        up.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
         return true;
     }
     let mut chars = up.chars();
     let prefix: String = chars.by_ref().take(3).collect();
     matches!(prefix.as_str(), "COM" | "LPT")
-        && matches!(chars.next(), Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'))
+        && matches!(
+            chars.next(),
+            Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+        )
         && chars.next().is_none()
 }
 
@@ -84,7 +90,9 @@ impl VPath {
 
     pub fn parent(&self) -> Option<VPath> {
         let (_, rest) = self.components.split_last()?;
-        Some(VPath { components: rest.to_vec() })
+        Some(VPath {
+            components: rest.to_vec(),
+        })
     }
 
     pub fn join(&self, name: &str) -> Result<VPath> {
@@ -96,7 +104,11 @@ impl VPath {
 
     /// Case-insensitive key of the whole path.
     pub fn key(&self) -> String {
-        self.components.iter().map(|c| name_key(c)).collect::<Vec<_>>().join("/")
+        self.components
+            .iter()
+            .map(|c| name_key(c))
+            .collect::<Vec<_>>()
+            .join("/")
     }
 }
 
