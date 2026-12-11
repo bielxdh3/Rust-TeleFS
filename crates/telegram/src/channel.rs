@@ -33,17 +33,20 @@ impl VolumeMarker {
         )
     }
 
+    /// The first well-formed marker in `about` (earlier malformed mentions are skipped).
     pub fn parse(about: &str) -> Option<Self> {
-        let rest = about.split(MARKER_PREFIX).nth(1)?;
-        let token = rest.split_whitespace().next()?;
-        let (version, id) = token.split_once(':')?;
-        let ok = !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric());
-        if !ok {
-            return None;
-        }
-        Some(Self {
-            version: version.parse().ok()?,
-            volume_id: id.to_owned(),
+        about.split(MARKER_PREFIX).skip(1).find_map(|rest| {
+            let token = rest.split_whitespace().next()?;
+            let (version, id) = token.split_once(':')?;
+            let ok =
+                !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric());
+            if !ok {
+                return None;
+            }
+            Some(Self {
+                version: version.parse().ok()?,
+                volume_id: id.to_owned(),
+            })
         })
     }
 }
@@ -129,6 +132,15 @@ mod tests {
         assert_eq!(
             VolumeMarker::parse(&format!("my notes\n{}", m.render())),
             Some(m)
+        );
+        let m = VolumeMarker::new_random().unwrap();
+        assert_eq!(
+            VolumeMarker::parse(&format!(
+                "telefs-volume:oops telefs-volume:x:y {}",
+                m.render()
+            )),
+            Some(m),
+            "a malformed earlier mention does not hide the real marker"
         );
         for bad in [
             "",

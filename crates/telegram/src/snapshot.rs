@@ -75,6 +75,29 @@ pub fn encode(plain: &[u8], key: Option<&MasterKey>) -> Result<Vec<u8>, Snapshot
     Ok([h.as_slice(), &body].concat())
 }
 
+/// Largest catalog a snapshot may claim to hold.
+const MAX_PLAIN: u64 = 4 << 30;
+
+/// Decompress `compressed`, never producing more than `expected` bytes (the header is not
+/// authenticated in plain snapshots, so its length cannot be trusted to allocate).
+pub(crate) fn decompress_bounded(
+    compressed: &[u8],
+    expected: u64,
+) -> Result<Vec<u8>, SnapshotError> {
+    use std::io::Read;
+    if expected > MAX_PLAIN {
+        return Err(SnapshotError::Corrupt("implausible length"));
+    }
+    let mut out = Vec::new();
+    zstd::Decoder::new(compressed)
+        .and_then(|d| d.take(expected + 1).read_to_end(&mut out))
+        .map_err(|_| SnapshotError::Corrupt("body does not decompress"))?;
+    if out.len() as u64 != expected {
+        return Err(SnapshotError::Corrupt("length mismatch"));
+    }
+    Ok(out)
+}
+
 /// Verify and unpack a snapshot document.
 pub fn decode(doc: &[u8], key: Option<&MasterKey>) -> Result<Vec<u8>, SnapshotError> {
     if doc.len() < HEADER_LEN || &doc[..4] != MAGIC {
@@ -94,11 +117,7 @@ pub fn decode(doc: &[u8], key: Option<&MasterKey>) -> Result<Vec<u8>, SnapshotEr
     } else {
         body.to_vec()
     };
-    let plain = zstd::decode_all(&compressed[..])
-        .map_err(|_| SnapshotError::Corrupt("body does not decompress"))?;
-    if plain.len() as u64 != plain_len {
-        return Err(SnapshotError::Corrupt("length mismatch"));
-    }
+    let plain = decompress_bounded(&compressed, plain_len)?;
     if blake3::hash(&plain).as_bytes() != &head[16..] {
         return Err(SnapshotError::Corrupt("content hash mismatch"));
     }
@@ -152,15 +171,16 @@ impl<T: Transport> SnapshotStore<T> {
     /// The head message the channel currently points at, with its message id.
     pub async fn latest(&self) -> Result<Option<(i32, Head)>, SnapshotError> {
         let t = self.storage.transport();
-        let Some(m) = t.pinned_message(self.storage.channel()).await? else {
-            return Ok(None);
-        };
-        let head = m
-            .text
-            .strip_prefix(HEAD_PREFIX)
-            .and_then(|j| serde_json::from_str::<Head>(j).ok())
-            .filter(|h| h.v == 1);
-        Ok(head.map(|h| (m.id, h)))
+        // Anyone may pin other messages afterwards: take the newest pinned message that is a head.
+        let pinned = t.pinned_messages(self.storage.channel()).await?;
+        Ok(pinned.into_iter().find_map(|m| {
+            let head = m
+                .text
+                .strip_prefix(HEAD_PREFIX)
+                .and_then(|j| serde_json::from_str::<Head>(j).ok())
+                .filter(|h| h.v == 1)?;
+            Some((m.id, head))
+        }))
     }
 
     /// Upload `catalog_db` as the new snapshot and move the head to it. Messages older than

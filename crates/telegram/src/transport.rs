@@ -6,8 +6,8 @@ use std::future::Future;
 
 pub type TgResult<T> = Result<T, TgError>;
 
-/// Result of `auth.exportLoginToken` / `auth.importLoginToken`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Result of `auth.exportLoginToken` / `auth.importLoginToken`. `Debug` hides the tokens.
+#[derive(Clone, PartialEq, Eq)]
 pub enum LoginToken {
     /// Show `tg://login?token=<base64url(token)>` as a QR code until `expires` (unix seconds).
     Token { token: Vec<u8>, expires: i64 },
@@ -15,6 +15,28 @@ pub enum LoginToken {
     MigrateTo { dc: i32, token: Vec<u8> },
     /// Logged in; `dc` is the account's home data center when known.
     Success { dc: Option<i32> },
+}
+
+impl std::fmt::Debug for LoginToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Token { token, expires } => {
+                write!(
+                    f,
+                    "Token {{ token: <{} bytes redacted>, expires: {expires} }}",
+                    token.len()
+                )
+            }
+            Self::MigrateTo { dc, token } => {
+                write!(
+                    f,
+                    "MigrateTo {{ dc: {dc}, token: <{} bytes redacted> }}",
+                    token.len()
+                )
+            }
+            Self::Success { dc } => write!(f, "Success {{ dc: {dc:?} }}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,14 +58,26 @@ pub struct ChannelInfo {
     pub about: String,
 }
 
-/// Everything needed to download a document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Everything needed to download a document. `Debug` hides the access hash and file reference.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DocRef {
     pub id: i64,
     pub access_hash: i64,
     pub file_reference: Vec<u8>,
     pub dc: i32,
     pub size: u64,
+}
+
+impl std::fmt::Debug for DocRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocRef")
+            .field("id", &self.id)
+            .field("access_hash", &"<redacted>")
+            .field("file_reference", &"<redacted>")
+            .field("dc", &self.dc)
+            .field("size", &self.size)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +99,11 @@ pub struct DocumentUpload<'a> {
 }
 
 pub trait Transport: Send + Sync + 'static {
+    /// Serialized session (auth keys) to be stored by the caller, if this transport has one.
+    fn session_bytes(&self) -> Option<Vec<u8>> {
+        None
+    }
+
     // ----- authorization -----
     fn is_authorized(&self) -> impl Future<Output = TgResult<bool>> + Send;
     fn export_login_token(
@@ -138,11 +177,11 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         id: i32,
     ) -> impl Future<Output = TgResult<()>> + Send;
-    /// The most recently pinned message, if any.
-    fn pinned_message(
+    /// The channel's pinned messages, newest first (a bounded page; other pins may exist).
+    fn pinned_messages(
         &self,
         channel: ChannelRef,
-    ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
+    ) -> impl Future<Output = TgResult<Vec<Message>>> + Send;
     /// `upload.getFile`, non-precise, on `dc` (or the document's own data center when `None`).
     fn get_file(
         &self,

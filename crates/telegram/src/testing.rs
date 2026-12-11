@@ -273,6 +273,10 @@ fn rpc(code: i32, name: &str) -> TgError {
 }
 
 impl Transport for FakeTransport {
+    fn session_bytes(&self) -> Option<Vec<u8>> {
+        Some(b"fake-session-bytes".to_vec())
+    }
+
     async fn is_authorized(&self) -> TgResult<bool> {
         self.enter("is_authorized").await?;
         Ok(self.g().authorized)
@@ -486,13 +490,18 @@ impl Transport for FakeTransport {
         Ok(())
     }
 
-    async fn pinned_message(&self, channel: ChannelRef) -> TgResult<Option<Message>> {
-        self.enter("pinned_message").await?;
+    async fn pinned_messages(&self, channel: ChannelRef) -> TgResult<Vec<Message>> {
+        self.enter("pinned_messages").await?;
         let mut g = self.g();
-        let Some(id) = g.pinned.get(&channel.id).and_then(|p| p.last().copied()) else {
-            return Ok(None);
-        };
-        Ok(Self::doc_for(&mut g, channel.id, id))
+        let ids: Vec<i32> = g
+            .pinned
+            .get(&channel.id)
+            .map(|p| p.iter().rev().copied().collect())
+            .unwrap_or_default();
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| Self::doc_for(&mut g, channel.id, id))
+            .collect())
     }
 
     async fn get_file(

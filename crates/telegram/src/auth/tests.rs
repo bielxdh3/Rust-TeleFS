@@ -1,5 +1,6 @@
 use super::*;
 use crate::secrets::MemorySecretStore;
+use crate::secrets::{SecretError, SecretStore};
 use crate::testing::FakeTransport;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -259,5 +260,176 @@ async fn logout_wipes_the_session_even_if_the_server_is_unreachable() {
         f.secrets.get(KEY_SESSION).unwrap(),
         None,
         "local wipe happens regardless"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_session_is_stored_after_every_way_of_logging_in() {
+    // QR
+    let f = fx();
+    f.t.push_export(Ok(LoginToken::Success { dc: None }));
+    f.auth.run_qr(&CancellationToken::new()).await.unwrap();
+    assert_eq!(
+        f.secrets.get(KEY_SESSION).unwrap().unwrap(),
+        b"fake-session-bytes"
+    );
+    // phone + code
+    let f = fx();
+    f.auth.request_code("+1").await.unwrap();
+    assert_eq!(
+        f.secrets.get(KEY_SESSION).unwrap(),
+        None,
+        "nothing is stored before login"
+    );
+    f.auth.submit_code("1").await.unwrap();
+    assert!(f.secrets.get(KEY_SESSION).unwrap().is_some());
+    // 2FA
+    let f = fx();
+    f.auth.request_code("+1").await.unwrap();
+    f.t.push_sign_in(Ok(SignIn::PasswordRequired { hint: None }));
+    f.auth.submit_code("1").await.unwrap();
+    assert_eq!(f.secrets.get(KEY_SESSION).unwrap(), None);
+    f.auth.submit_password("pw").await.unwrap();
+    assert!(f.secrets.get(KEY_SESSION).unwrap().is_some());
+    // an already authorized stored session
+    let f = fx();
+    f.t.set_authorized(true);
+    f.auth.check().await.unwrap();
+    assert!(f.secrets.get(KEY_SESSION).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn data_center_migration_is_bounded() {
+    let f = fx();
+    f.t.push_export(Ok(LoginToken::MigrateTo {
+        dc: 4,
+        token: vec![1],
+    }));
+    for _ in 0..10 {
+        f.t.push_import(Ok(LoginToken::MigrateTo {
+            dc: 5,
+            token: vec![1],
+        }));
+    }
+    let e = f.auth.run_qr(&CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(e, AuthError::Transport(_)), "{e}");
+    assert_eq!(
+        f.t.calls("import_login_token"),
+        u64::from(MAX_DC_MIGRATIONS)
+    );
+
+    let g = fx();
+    g.t.push_export(Ok(LoginToken::MigrateTo {
+        dc: 0,
+        token: vec![1],
+    }));
+    assert!(g.auth.run_qr(&CancellationToken::new()).await.is_err());
+    assert_eq!(
+        g.t.calls("import_login_token"),
+        0,
+        "nonsense data centers are not contacted"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unscanned_qr_gives_up_after_a_bounded_number_of_refreshes() {
+    let f = fx();
+    let e = f.auth.run_qr(&CancellationToken::new()).await.unwrap_err();
+    assert!(matches!(e, AuthError::QrTimeout), "{e}");
+    assert_eq!(
+        f.t.calls("export_login_token"),
+        u64::from(QR_MAX_REFRESHES) + 1
+    );
+    assert_eq!(f.auth.state(), AuthState::LoggedOut);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_also_interrupts_a_slow_export() {
+    let f = fx();
+    f.t.set_latency(Duration::from_secs(600));
+    let cancel = CancellationToken::new();
+    let (a, c) = (f.auth.clone(), cancel.clone());
+    let start = Instant::now();
+    let task = tokio::spawn(async move { a.run_qr(&c).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    cancel.cancel();
+    assert!(matches!(task.await.unwrap(), Err(AuthError::Cancelled)));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn phone_flood_is_a_rate_limit_not_a_bad_number() {
+    let f = fx();
+    f.t.push_code(Err(rpc(400, "PHONE_NUMBER_FLOOD", None)));
+    assert!(matches!(
+        f.auth.request_code("+1").await,
+        Err(AuthError::TooManyRequests)
+    ));
+}
+
+struct NoRemove(MemorySecretStore);
+impl SecretStore for NoRemove {
+    fn get(&self, k: &str) -> Result<Option<Vec<u8>>, SecretError> {
+        self.0.get(k)
+    }
+    fn put(&self, k: &str, v: &[u8]) -> Result<(), SecretError> {
+        self.0.put(k, v)
+    }
+    fn remove(&self, _: &str) -> Result<(), SecretError> {
+        Err(SecretError::Io("disk error".into()))
+    }
+}
+
+#[tokio::test]
+async fn logout_reports_logged_out_even_if_the_wipe_fails() {
+    let t = Arc::new(FakeTransport::new());
+    let creds = ApiCreds {
+        api_id: 1,
+        api_hash: "h".into(),
+    };
+    let auth = Auth::new(
+        t.clone(),
+        creds,
+        Arc::new(NoRemove(MemorySecretStore::new())),
+        system_clock(),
+    );
+    t.set_authorized(true);
+    auth.check().await.unwrap();
+    assert!(auth.logout().await.is_err(), "the failed wipe is reported");
+    assert_eq!(
+        auth.state(),
+        AuthState::LoggedOut,
+        "the account is logged out on the server"
+    );
+}
+
+#[test]
+fn debug_output_never_shows_tokens_or_references() {
+    let st = AuthState::QrPending {
+        url: "tg://login?token=SECRETTOKEN".into(),
+        expires: 5,
+    };
+    assert!(!format!("{st:?}").contains("SECRETTOKEN"));
+    let lt = LoginToken::Token {
+        token: b"SECRETTOKEN".to_vec(),
+        expires: 1,
+    };
+    assert!(!format!("{lt:?}").contains("SECRET") && !format!("{lt:?}").contains("83, 69"));
+    let m = LoginToken::MigrateTo {
+        dc: 2,
+        token: vec![83, 69, 67],
+    };
+    assert!(!format!("{m:?}").contains("83, 69"));
+    let doc = crate::transport::DocRef {
+        id: 1,
+        access_hash: 777_888,
+        file_reference: vec![9, 9, 9, 42],
+        dc: 2,
+        size: 3,
+    };
+    let shown = format!("{doc:?}");
+    assert!(
+        !shown.contains("777888") && !shown.contains("42"),
+        "{shown}"
     );
 }
