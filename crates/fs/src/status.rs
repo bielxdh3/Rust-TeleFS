@@ -1,0 +1,120 @@
+//! The single `ErrorKind` -> NTSTATUS table.
+
+use telefs_core::error::ErrorKind;
+
+pub type NtStatus = i32;
+
+pub const SUCCESS: NtStatus = 0;
+pub const INVALID_HANDLE: NtStatus = 0xC000_0008u32 as i32;
+pub const ACCESS_DENIED: NtStatus = 0xC000_0022u32 as i32;
+pub const OBJECT_NAME_INVALID: NtStatus = 0xC000_0033u32 as i32;
+pub const OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
+pub const OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
+pub const OBJECT_PATH_NOT_FOUND: NtStatus = 0xC000_003Au32 as i32;
+pub const DISK_FULL: NtStatus = 0xC000_007Fu32 as i32;
+pub const DEVICE_NOT_READY: NtStatus = 0xC000_00A3u32 as i32;
+pub const FILE_IS_A_DIRECTORY: NtStatus = 0xC000_00BAu32 as i32;
+pub const INTERNAL_ERROR: NtStatus = 0xC000_00E5u32 as i32;
+pub const UNEXPECTED_IO_ERROR: NtStatus = 0xC000_00E9u32 as i32;
+pub const DIRECTORY_NOT_EMPTY: NtStatus = 0xC000_0101u32 as i32;
+pub const FILE_CORRUPT_ERROR: NtStatus = 0xC000_0102u32 as i32;
+pub const NOT_A_DIRECTORY: NtStatus = 0xC000_0103u32 as i32;
+pub const CANCELLED: NtStatus = 0xC000_0120u32 as i32;
+pub const IO_DEVICE_ERROR: NtStatus = 0xC000_0185u32 as i32;
+pub const UNSUCCESSFUL: NtStatus = 0xC000_0001u32 as i32;
+
+/// Every `ErrorKind`, so tests can prove the table is total.
+pub const ALL_KINDS: [ErrorKind; 16] = [
+    ErrorKind::NotFound,
+    ErrorKind::AlreadyExists,
+    ErrorKind::InvalidName,
+    ErrorKind::NotEmpty,
+    ErrorKind::IsADirectory,
+    ErrorKind::NotADirectory,
+    ErrorKind::NoSpace,
+    ErrorKind::Integrity,
+    ErrorKind::StorageTransient,
+    ErrorKind::StoragePermanent,
+    ErrorKind::Cancelled,
+    ErrorKind::Io,
+    ErrorKind::Db,
+    ErrorKind::InvalidMove,
+    ErrorKind::BadHandle,
+    ErrorKind::UnsupportedSchema,
+];
+
+pub fn status_of(kind: ErrorKind) -> NtStatus {
+    match kind {
+        ErrorKind::NotFound => OBJECT_NAME_NOT_FOUND,
+        ErrorKind::AlreadyExists => OBJECT_NAME_COLLISION,
+        ErrorKind::InvalidName => OBJECT_NAME_INVALID,
+        ErrorKind::NotEmpty => DIRECTORY_NOT_EMPTY,
+        ErrorKind::IsADirectory => FILE_IS_A_DIRECTORY,
+        ErrorKind::NotADirectory => NOT_A_DIRECTORY,
+        ErrorKind::NoSpace => DISK_FULL,
+        ErrorKind::Integrity => FILE_CORRUPT_ERROR,
+        // Network/flood problems: the application sees ERROR_NOT_READY and may retry.
+        ErrorKind::StorageTransient => DEVICE_NOT_READY,
+        ErrorKind::StoragePermanent | ErrorKind::Io => IO_DEVICE_ERROR,
+        ErrorKind::Cancelled => CANCELLED,
+        ErrorKind::Db => UNEXPECTED_IO_ERROR,
+        // Root rename/delete and moving a directory into itself.
+        ErrorKind::InvalidMove => ACCESS_DENIED,
+        ErrorKind::BadHandle => INVALID_HANDLE,
+        ErrorKind::UnsupportedSchema => UNSUCCESSFUL,
+    }
+}
+
+/// Like [`status_of`] for an operation whose *parent* path may be what is missing.
+pub fn status_of_for_create(kind: ErrorKind) -> NtStatus {
+    match kind {
+        ErrorKind::NotFound => OBJECT_PATH_NOT_FOUND,
+        other => status_of(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_is_total_and_never_success() {
+        for k in ALL_KINDS {
+            let s = status_of(k);
+            assert_ne!(s, SUCCESS, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn well_known_mappings() {
+        assert_eq!(status_of(ErrorKind::NotFound), 0xC000_0034u32 as i32);
+        assert_eq!(status_of(ErrorKind::AlreadyExists), 0xC000_0035u32 as i32);
+        assert_eq!(status_of(ErrorKind::InvalidName), 0xC000_0033u32 as i32);
+        assert_eq!(status_of(ErrorKind::NotEmpty), 0xC000_0101u32 as i32);
+        assert_eq!(status_of(ErrorKind::NoSpace), 0xC000_007Fu32 as i32);
+        assert_eq!(status_of(ErrorKind::IsADirectory), 0xC000_00BAu32 as i32);
+        assert_eq!(status_of(ErrorKind::NotADirectory), 0xC000_0103u32 as i32);
+        assert_eq!(status_of(ErrorKind::BadHandle), 0xC000_0008u32 as i32);
+        assert_eq!(status_of_for_create(ErrorKind::NotFound), 0xC000_003Au32 as i32);
+        assert_eq!(status_of_for_create(ErrorKind::NoSpace), status_of(ErrorKind::NoSpace));
+    }
+
+    #[test]
+    fn distinct_user_visible_classes() {
+        // Not-found, collision, not-empty and disk-full must stay distinguishable to applications.
+        let v: Vec<_> = [
+            ErrorKind::NotFound,
+            ErrorKind::AlreadyExists,
+            ErrorKind::NotEmpty,
+            ErrorKind::NoSpace,
+            ErrorKind::InvalidName,
+        ]
+        .into_iter()
+        .map(status_of)
+        .collect();
+        let mut d = v.clone();
+        d.sort_unstable();
+        d.dedup();
+        assert_eq!(d.len(), v.len());
+    }
+}
