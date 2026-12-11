@@ -190,7 +190,10 @@ mod tests {
         let sddl = l.security_sddl().unwrap();
         assert!(sddl.starts_with("D:P"), "protected DACL: {sddl}");
         assert_eq!(sddl.matches("(A;").count(), 1, "exactly one ACE: {sddl}");
-        assert!(sddl.contains(&sid), "{sddl}");
+        // SDDL abbreviates well-known SIDs: the built-in administrator account (RID 500, the CI
+        // runner user) comes back as `LA`.
+        let alias_ok = sid.ends_with("-500") && sddl.contains(";;;LA)");
+        assert!(sddl.contains(&sid) || alias_ok, "{sddl}");
         for other in ["SY", "BA", "WD", "AU", "IU"] {
             assert!(
                 !sddl.contains(&format!(";;;{other})")),
