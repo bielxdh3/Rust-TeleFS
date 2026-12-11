@@ -120,7 +120,7 @@ function createWindow() {
   win = new BrowserWindow({
     width: 1040, height: 700, minWidth: 760, minHeight: 540,
     backgroundColor: '#070b12',
-    title: 'Xerife TeleDisco',
+    title: 'TeleDisco',
     icon: iconPath,
     autoHideMenuBar: true,
     show: true,
@@ -138,7 +138,7 @@ function createWindow() {
   win.on('close', () => {
     if (quitting) return;
     if (!config.trayHintShown && tray) {
-      tray.displayBalloon({ title: 'Xerife TeleDisco', content: 'Continua rodando aqui na bandeja. A unidade segue montada.', iconType: 'info' });
+      tray.displayBalloon({ title: 'TeleDisco', content: 'Continua rodando aqui na bandeja. A unidade segue montada.', iconType: 'info' });
       config.trayHintShown = true; saveConfig(config);
     }
   });
@@ -154,9 +154,9 @@ function showWindow() {
 function updateTray(state) {
   if (!tray) return;
   const m = state && state.mounted;
-  tray.setToolTip(m ? `Xerife TeleDisco — unidade ${m.letter}: montada` : 'Xerife TeleDisco');
+  tray.setToolTip(m ? `TeleDisco — unidade ${m.letter}: montada` : 'TeleDisco');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Abrir Xerife TeleDisco', click: showWindow },
+    { label: 'Abrir TeleDisco', click: showWindow },
     m ? { label: `Abrir unidade ${m.letter}:`, click: () => shell.openPath(`${m.letter}:\\`) } : { label: 'Montar unidade', enabled: state && state.status === 'conectado', click: () => doMount() },
     m ? { label: 'Desmontar', click: () => engine.unmount() } : { type: 'separator' },
     { type: 'separator' },

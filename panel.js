@@ -80,7 +80,7 @@ app.whenReady().then(async () => {
   win = new BrowserWindow({
     width: 1040, height: 700, minWidth: 760, minHeight: 540, backgroundColor: '#070b12',
     show: false,
-    title: 'Xerife TeleDisco', icon: path.join(__dirname, 'assets', 'icon.ico'), autoHideMenuBar: true,
+    title: 'TeleDisco', icon: path.join(__dirname, 'assets', 'icon.ico'), autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
   });
   win.on('closed', () => { closing = true; });

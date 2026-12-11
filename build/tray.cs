@@ -27,7 +27,7 @@ internal sealed class TeleDiscoTray : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Sair", null, async (s, e) => await Run("--stop"));
         icon = new NotifyIcon {
-            Text = "Xerife TeleDisco", Icon = new Icon(Path.Combine(root, "assets", "icon.ico")),
+            Text = "TeleDisco", Icon = new Icon(Path.Combine(root, "assets", "icon.ico")),
             ContextMenuStrip = menu, Visible = true
         };
         icon.DoubleClick += async (s, e) => await Run("--panel");
