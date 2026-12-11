@@ -29,8 +29,13 @@ jobs:
         run: choco install winfsp -y --no-progress
       - run: cargo test --workspace
       - run: cargo build --release
-      # cargo-deny-action is a Docker action and cannot run on Windows runners.
-      - uses: taiki-e/install-action@v2
+
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Docker action: Linux only, so it lives in its own job.
+      - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          tool: cargo-deny
-      - run: cargo deny check licenses bans sources
+          command: check licenses bans sources

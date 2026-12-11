@@ -1,0 +1,347 @@
+use super::*;
+use crate::ranges::MIB;
+use crate::testing::FakeTransport;
+use proptest::prelude::*;
+
+fn data(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 7 % 251) as u8).collect()
+}
+
+fn setup_with(
+    cfg: StorageConfig,
+) -> (
+    Arc<FakeTransport>,
+    TelegramStorage<FakeTransport>,
+    CancellationToken,
+) {
+    let t = Arc::new(FakeTransport::new());
+    let ch = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let cancel = CancellationToken::new();
+    (
+        t.clone(),
+        TelegramStorage::new(t, ch, cfg, cancel.clone()),
+        cancel,
+    )
+}
+
+fn setup() -> (Arc<FakeTransport>, TelegramStorage<FakeTransport>) {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    (t, s)
+}
+
+async fn put(s: &TelegramStorage<FakeTransport>, d: &[u8]) -> RemoteRef {
+    s.put_part(d.len() as u64, d).await.unwrap()
+}
+
+#[test]
+fn remote_refs_roundtrip() {
+    let c = ChannelRef {
+        id: -100123,
+        access_hash: -5,
+    };
+    let r = encode_ref(c, 42);
+    assert_eq!(decode_ref(&r), Some((c, 42)));
+    for bad in ["", "tg1:1:2", "tg1:a:2:3", "tg1:1:2:3:4", "x1:1:2:3"] {
+        assert_eq!(decode_ref(&RemoteRef(bad.into())), None, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn uploads_stream_as_512k_parts_and_tag_the_caption() {
+    for len in [
+        1usize,
+        1000,
+        512 * 1024,
+        512 * 1024 + 1,
+        3 * 512 * 1024,
+        11 * 1024 * 1024 + 5,
+    ] {
+        let (t, s) = setup();
+        let d = data(len);
+        let r = put(&s, &d).await;
+        let (ch, msg) = decode_ref(&r).unwrap();
+        assert_eq!(t.document_bytes(ch.id, msg).unwrap(), d, "len {len}");
+        assert_eq!(t.calls("save_file_part"), len.div_ceil(512 * 1024) as u64);
+        let caption = t.message_text(ch.id, msg).unwrap();
+        assert!(caption.starts_with(CAPTION_TAG) && caption.contains("kind=part"));
+        assert!(
+            caption.contains(&format!("b3={}", hex(blake3::hash(&d).as_bytes()))),
+            "{caption}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn limits_and_bad_streams_are_permanent_errors() {
+    let (t, s) = setup();
+    assert_eq!(s.max_part_size(), 2_097_152_000);
+    assert!(!s.put_part(0, &b""[..]).await.unwrap_err().transient);
+    let too_big = s
+        .put_part(2_097_152_001, tokio::io::empty())
+        .await
+        .unwrap_err();
+    assert!(
+        !too_big.transient && too_big.message.contains("exceeds"),
+        "{too_big}"
+    );
+    assert_eq!(
+        t.calls("save_file_part"),
+        0,
+        "nothing is read or sent for an oversized part"
+    );
+    // announced 2 MiB, stream has 700 KiB: nothing is published
+    let short = s
+        .put_part(2 * MIB, &data(700 * 1024)[..])
+        .await
+        .unwrap_err();
+    assert!(
+        !short.transient && short.message.contains("shorter"),
+        "{short}"
+    );
+    assert_eq!(t.calls("send_document"), 0);
+    s.detect_premium().await.unwrap();
+    assert_eq!(s.max_part_size(), 2_097_152_000);
+    t.set_premium(true);
+    assert!(s.detect_premium().await.unwrap());
+    assert_eq!(s.max_part_size(), 4_194_304_000);
+    let still = s
+        .put_part(2_097_152_001, tokio::io::empty())
+        .await
+        .unwrap_err();
+    assert!(
+        still.message.contains("shorter"),
+        "premium accepts the size: {still}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn upload_parallelism_is_bounded() {
+    let (t, s) = setup();
+    t.set_latency(Duration::from_millis(50));
+    put(&s, &data(10 * 512 * 1024)).await;
+    let peak = t.max_in_flight("save_file_part");
+    assert!((2..=4).contains(&peak), "peak {peak}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn flood_wait_is_slept_then_retried() {
+    let (t, s) = setup();
+    t.fail_next(
+        "save_file_part",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(30)),
+    );
+    let start = tokio::time::Instant::now();
+    put(&s, &data(1000)).await;
+    assert!(
+        start.elapsed() >= Duration::from_secs(30) && start.elapsed() < Duration::from_secs(33)
+    );
+    assert_eq!(t.calls("save_file_part"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_flood_waits_are_surfaced_as_transient_without_sleeping() {
+    let (t, s) = setup();
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(3600)),
+    );
+    let start = tokio::time::Instant::now();
+    let e = s.put_part(10, &data(10)[..]).await.unwrap_err();
+    assert!(e.transient && e.message.contains("3600"), "{e}");
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn connection_errors_back_off_exponentially_then_give_up() {
+    let (t, s) = setup();
+    t.fail_next("save_file_part", 3, TgError::Io("reset".into()));
+    let start = tokio::time::Instant::now();
+    put(&s, &data(100)).await;
+    // 0.5 + 1 + 2 seconds plus jitter
+    assert!(
+        start.elapsed() >= Duration::from_millis(3500) && start.elapsed() < Duration::from_secs(5)
+    );
+
+    let (t, s) = setup();
+    t.fail_next("save_file_part", 100, TgError::Io("down".into()));
+    let e = s.put_part(100, &data(100)[..]).await.unwrap_err();
+    assert!(e.transient, "{e}");
+    assert_eq!(t.calls("save_file_part"), 6, "first try + max_retries");
+}
+
+#[tokio::test]
+async fn other_rpc_errors_are_permanent_and_not_retried() {
+    let (t, s) = setup();
+    t.fail_next(
+        "save_file_part",
+        1,
+        TgError::rpc(400, "FILE_PART_INVALID", None),
+    );
+    let e = s.put_part(100, &data(100)[..]).await.unwrap_err();
+    assert!(!e.transient && e.message.contains("FILE_PART_INVALID"));
+    assert_eq!(t.calls("save_file_part"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_sleeps_and_uploads() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    t.fail_next(
+        "save_file_part",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(100)),
+    );
+    let s2 = s.clone();
+    let task = tokio::spawn(async move { s2.put_part(100, &data(100)[..]).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    cancel.cancel();
+    let e = task.await.unwrap().unwrap_err();
+    assert!(e.transient && e.message.contains("cancelled"), "{e}");
+    let again = s.put_part(100, &data(100)[..]).await.unwrap_err();
+    assert!(
+        again.message.contains("cancelled"),
+        "stays cancelled: {again}"
+    );
+}
+
+#[tokio::test]
+async fn ranged_reads_use_valid_aligned_requests_and_trim() {
+    let (t, s) = setup();
+    let d = data(3 * MIB as usize + 123);
+    let r = put(&s, &d).await;
+    assert_eq!(s.get_range(&r, 0, d.len() as u64).await.unwrap(), d);
+    for (off, len) in [
+        (0u64, 1u64),
+        (511 * 1024, 2),
+        (MIB - 1, 2),
+        (MIB + 5, 700_000),
+        (3 * MIB, 123),
+    ] {
+        assert_eq!(
+            s.get_range(&r, off, len).await.unwrap(),
+            d[off as usize..(off + len) as usize]
+        );
+    }
+    assert!(
+        t.file_requests()
+            .iter()
+            .all(|(o, l, _)| o % (512 * 1024) == 0 && *l == 512 * 1024)
+    );
+    assert_eq!(s.get_range(&r, 10, 0).await.unwrap(), Vec::<u8>::new());
+    let oob = s.get_range(&r, d.len() as u64 - 1, 2).await.unwrap_err();
+    assert!(!oob.transient && oob.message.contains("out of bounds"));
+}
+
+proptest! {
+    #[test]
+    fn any_range_reads_back_exactly(size in 1usize..(2 * MIB as usize + 7), a in 0usize..4_000_000, b in 0usize..1_500_000) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let (t, s) = setup();
+            let d = data(size);
+            let r = put(&s, &d).await;
+            let off = a % size;
+            let len = b.min(size - off);
+            assert_eq!(s.get_range(&r, off as u64, len as u64).await.unwrap(), d[off..off + len]);
+            // every request the fake saw was valid (it rejects invalid ones) and on the grid
+            assert!(t.file_requests().iter().all(|(o, l, _)| o % 4096 == 0 && 1_048_576 % u64::from(*l) == 0));
+        });
+    }
+}
+
+#[tokio::test]
+async fn file_migrate_switches_data_center_and_is_remembered() {
+    let (t, s) = setup();
+    let r = put(&s, &data(2 * MIB as usize)).await;
+    let (ch, msg) = decode_ref(&r).unwrap();
+    let doc_id = s.inner.cached(msg).unwrap().id;
+    t.set_document_dc(doc_id, 5);
+    assert_eq!(s.get_range(&r, 0, 100).await.unwrap(), data(100));
+    let first = t.file_requests();
+    assert_eq!(
+        (first[0].2, first[1].2),
+        (None, Some(5)),
+        "retried on the other DC"
+    );
+    let n = first.len();
+    s.get_range(&r, MIB, 100).await.unwrap();
+    assert_eq!(t.file_requests().len(), n + 1, "no second migration");
+    assert_eq!(s.inner.cached(msg).unwrap().dc, 5);
+    let _ = ch;
+}
+
+#[tokio::test]
+async fn stale_file_references_are_refreshed_once() {
+    let (t, s) = setup();
+    let d = data(MIB as usize);
+    let r = put(&s, &d).await;
+    t.expire_file_references();
+    let before = t.calls("get_message");
+    assert_eq!(s.get_range(&r, 100, 5000).await.unwrap(), d[100..5100]);
+    assert_eq!(t.calls("get_message"), before + 1);
+    s.get_range(&r, 0, 10).await.unwrap();
+    assert_eq!(
+        t.calls("get_message"),
+        before + 1,
+        "the new reference is cached"
+    );
+}
+
+#[tokio::test]
+async fn refresh_failures_are_permanent_when_the_message_is_gone() {
+    let (t, s) = setup();
+    let r = put(&s, &data(1000)).await;
+    let (ch, msg) = decode_ref(&r).unwrap();
+    t.expire_file_references();
+    t.delete_messages(ch, &[msg]).await.unwrap();
+    let e = s.get_range(&r, 0, 10).await.unwrap_err();
+    assert!(!e.transient && e.message.contains("gone"), "{e}");
+}
+
+#[tokio::test]
+async fn references_from_another_channel_or_garbage_are_rejected() {
+    let (t, s) = setup();
+    let other = t.seed_channel("other", "").channel;
+    let foreign = encode_ref(other, 1);
+    assert!(!s.get_range(&foreign, 0, 1).await.unwrap_err().transient);
+    assert!(!s.delete(&foreign).await.unwrap_err().transient);
+    assert!(
+        !s.get_range(&RemoteRef("junk".into()), 0, 1)
+            .await
+            .unwrap_err()
+            .transient
+    );
+}
+
+#[tokio::test]
+async fn delete_only_touches_our_own_messages() {
+    let (t, s) = setup();
+    let r = put(&s, &data(100)).await;
+    let (ch, msg) = decode_ref(&r).unwrap();
+    let stranger = t.send_text(ch, "someone else's note").await.unwrap();
+    let e = s.delete(&encode_ref(ch, stranger.id)).await.unwrap_err();
+    assert!(!e.transient && e.message.contains("did not write"));
+    assert!(t.message_text(ch.id, stranger.id).is_some());
+    s.delete(&r).await.unwrap();
+    assert!(t.message_text(ch.id, msg).is_none());
+    s.delete(&r).await.unwrap(); // idempotent
+}
+
+#[tokio::test]
+async fn a_part_lost_by_the_server_is_a_transient_error_so_the_core_resends_it() {
+    let (t, s) = setup();
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(400, "FILE_PART_X_MISSING", None),
+    );
+    let e = s.put_part(100, &data(100)[..]).await.unwrap_err();
+    assert!(e.transient, "{e}");
+    assert_eq!(
+        t.calls("send_document"),
+        1,
+        "no blind retry: the stream is gone"
+    );
+    put(&s, &data(100)).await;
+}

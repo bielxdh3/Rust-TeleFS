@@ -1,0 +1,65 @@
+//! The core volume running on TelegramStorage over the in-memory fake Telegram.
+
+use std::sync::Arc;
+use telefs_core::volume::{UploadOutcome, Volume, VolumeConfig};
+use telefs_telegram::storage::{StorageConfig, TelegramStorage};
+use telefs_telegram::testing::FakeTransport;
+use tokio_util::sync::CancellationToken;
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+fn cfg() -> VolumeConfig {
+    VolumeConfig {
+        part_size: 1_500_000,
+        ..VolumeConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn files_survive_a_cold_restart_through_the_telegram_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    let ch = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let storage = Arc::new(TelegramStorage::new(
+        t.clone(),
+        ch,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    ));
+    let root = dir.path().join("vol");
+    let data = pattern(4_200_000);
+    {
+        let vol = Volume::open(&root, storage.clone(), cfg()).unwrap();
+        let h = vol.create("/movie.bin").unwrap();
+        vol.write(h, 0, &data).await.unwrap();
+        vol.close(h).unwrap();
+        let reports = vol.run_uploads(2).await.unwrap();
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.outcome == UploadOutcome::Confirmed),
+            "{reports:?}"
+        );
+    }
+    assert_eq!(
+        t.message_ids(ch.id).len(),
+        3,
+        "4.2 MB in parts of at most 1.5 MB"
+    );
+    std::fs::remove_dir_all(root.join("cache")).unwrap();
+    let vol = Volume::open(&root, storage, cfg()).unwrap();
+    let h = vol.open_file("/movie.bin").unwrap();
+    assert_eq!(
+        vol.read(h, 1_000_000, 100).await.unwrap(),
+        data[1_000_000..1_000_100]
+    );
+    assert_eq!(vol.read(h, 0, 5_000_000).await.unwrap(), data);
+    // every request Telegram saw respected the grid
+    assert!(
+        t.file_requests()
+            .iter()
+            .all(|(o, l, _)| o % 524_288 == 0 && *l == 524_288)
+    );
+}
