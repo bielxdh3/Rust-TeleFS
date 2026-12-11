@@ -58,6 +58,9 @@ pub enum ErrorKind {
     InvalidMove,
     BadHandle,
     UnsupportedSchema,
+    NeedsStaging,
+    BadPassword,
+    KeyUnavailable,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +93,12 @@ pub enum CoreError {
     InvalidMove(&'static str),
     #[error("invalid or closed handle")]
     BadHandle,
+    #[error("random writes need staging: direct mode only supports sequential whole-file writes")]
+    NeedsStaging,
+    #[error("wrong password")]
+    BadPassword,
+    #[error("the part is encrypted but no key was supplied")]
+    KeyUnavailable,
     #[error("database schema version {0} is newer than this build supports")]
     UnsupportedSchema(u32),
 }
@@ -113,6 +122,9 @@ impl CoreError {
             Self::InvalidMove(_) => ErrorKind::InvalidMove,
             Self::BadHandle => ErrorKind::BadHandle,
             Self::UnsupportedSchema(_) => ErrorKind::UnsupportedSchema,
+            Self::NeedsStaging => ErrorKind::NeedsStaging,
+            Self::BadPassword => ErrorKind::BadPassword,
+            Self::KeyUnavailable => ErrorKind::KeyUnavailable,
         }
     }
 }

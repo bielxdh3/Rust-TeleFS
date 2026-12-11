@@ -203,3 +203,17 @@ fn catalog_survives_reopen() {
     let cat = Catalog::new(Db::open(&path).unwrap());
     assert_eq!(cat.resolve(&VPath::parse("/d/f").unwrap()).unwrap().id, id);
 }
+
+#[test]
+fn rename_reports_the_node_it_actually_replaced() {
+    let (_d, cat, _) = setup();
+    let a = cat.create(ROOT_ID, "a").unwrap();
+    let b = cat.create(ROOT_ID, "b").unwrap();
+    let (moved, replaced) = cat.rename_replacing(a.id, ROOT_ID, "B", true).unwrap();
+    assert_eq!((moved.id, replaced), (a.id, Some(b.id)));
+    let (_, replaced) = cat.rename_replacing(a.id, ROOT_ID, "b", true).unwrap();
+    assert_eq!(replaced, None, "case-only rename replaces nothing");
+    let c = cat.create(ROOT_ID, "c").unwrap();
+    let (_, replaced) = cat.rename_replacing(c.id, ROOT_ID, "d", false).unwrap();
+    assert_eq!(replaced, None);
+}

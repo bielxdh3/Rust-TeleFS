@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use telefs_core::crypto::MasterKey;
 use telefs_core::queue::QueueConfig;
 use telefs_core::storage::MemoryStorage;
 use telefs_core::volume::{Handle, UploadOutcome, Volume, VolumeConfig};
@@ -14,12 +15,16 @@ pub struct Fx {
     pub storage: Arc<MemoryStorage>,
     pub vol: Vol,
     pub cfg: VolumeConfig,
+    pub key: Option<MasterKey>,
 }
 
 pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
     VolumeConfig {
+        purge_grace: Duration::ZERO,
+        direct_mode: false,
         cache_limit,
         part_size,
+        block_size: 256,
         queue: QueueConfig {
             retry_base: Duration::ZERO,
             max_attempts: 4,
@@ -30,15 +35,37 @@ pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
 
 impl Fx {
     pub fn new(part_size: u64, cache_limit: u64) -> Self {
+        Self::with_config(config(part_size, cache_limit))
+    }
+
+    pub fn with_config(cfg: VolumeConfig) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(MemoryStorage::new());
-        let cfg = config(part_size, cache_limit);
         let vol = Volume::open(&dir.path().join("vol"), storage.clone(), cfg.clone()).unwrap();
         Self {
             dir,
             storage,
             vol,
             cfg,
+            key: None,
+        }
+    }
+
+    /// A volume that encrypts every uploaded block with `key`.
+    pub fn encrypted(part_size: u64, cache_limit: u64, key: MasterKey) -> Self {
+        let mut fx = Self::new(part_size, cache_limit);
+        fx.key = Some(key);
+        fx.reopen();
+        fx
+    }
+
+    fn open_vol(&self) -> Vol {
+        match &self.key {
+            Some(k) => {
+                Volume::open_encrypted(&self.root(), self.storage.clone(), self.cfg.clone(), k)
+                    .unwrap()
+            }
+            None => Volume::open(&self.root(), self.storage.clone(), self.cfg.clone()).unwrap(),
         }
     }
 
@@ -60,7 +87,7 @@ impl Fx {
     /// Simulate a restart: drop the volume and open the same directory again.
     pub fn reopen(&mut self) {
         self.close();
-        self.vol = Volume::open(&self.root(), self.storage.clone(), self.cfg.clone()).unwrap();
+        self.vol = self.open_vol();
     }
 
     /// Restart with an empty cache directory, so every read must come from the remote.
@@ -69,7 +96,7 @@ impl Fx {
         for e in std::fs::read_dir(self.root().join("cache")).unwrap() {
             std::fs::remove_file(e.unwrap().path()).unwrap();
         }
-        self.vol = Volume::open(&self.root(), self.storage.clone(), self.cfg.clone()).unwrap();
+        self.vol = self.open_vol();
     }
 
     /// Write `data` to a new file and flush it; returns the open handle.

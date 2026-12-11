@@ -113,7 +113,10 @@ fn resolve(c: &Connection, path: &VPath) -> Result<Node> {
 }
 
 fn tombstone(c: &Connection, id: NodeId) -> Result<()> {
-    c.execute("UPDATE nodes SET deleted = 1 WHERE id = ?1", [id as i64])?;
+    c.execute(
+        "UPDATE nodes SET deleted = 1, deleted_at = ?2 WHERE id = ?1",
+        (id as i64, now_ms()),
+    )?;
     c.execute("DELETE FROM upload_jobs WHERE node = ?1", [id as i64])?;
     // Unpublished uploads of a dead node become remote garbage; live parts stay until a purge policy exists.
     c.execute(
@@ -129,7 +132,7 @@ fn rename(
     new_parent: NodeId,
     new_name: &str,
     replace: bool,
-) -> Result<Node> {
+) -> Result<(Node, Option<NodeId>)> {
     validate_component(new_name)?;
     let node = get(c, id)?;
     if id == ROOT_ID {
@@ -147,6 +150,7 @@ fn rename(
             cur = get(c, a)?.parent;
         }
     }
+    let mut replaced = None;
     if let Some(existing) = find(c, new_parent, new_name)?
         && existing.id != id
     {
@@ -155,12 +159,13 @@ fn rename(
             return Err(CoreError::AlreadyExists);
         }
         tombstone(c, existing.id)?;
+        replaced = Some(existing.id);
     }
     c.execute(
         "UPDATE nodes SET parent = ?1, name = ?2, name_key = ?3 WHERE id = ?4",
         (new_parent as i64, new_name, name_key(new_name), id as i64),
     )?;
-    get(c, id)
+    Ok((get(c, id)?, replaced))
 }
 
 fn delete(c: &Connection, id: NodeId) -> Result<()> {
@@ -238,6 +243,18 @@ impl Catalog {
         new_name: &str,
         replace: bool,
     ) -> Result<Node> {
+        Ok(self.rename_replacing(id, new_parent, new_name, replace)?.0)
+    }
+
+    /// Like [`Catalog::rename`], also returning the node that was replaced (decided inside
+    /// the transaction, so it is exactly the node that got tombstoned).
+    pub fn rename_replacing(
+        &self,
+        id: NodeId,
+        new_parent: NodeId,
+        new_name: &str,
+        replace: bool,
+    ) -> Result<(Node, Option<NodeId>)> {
         self.db.tx(|c| rename(c, id, new_parent, new_name, replace))
     }
 
