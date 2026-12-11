@@ -17,7 +17,7 @@ use crate::path::VPath;
 use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
 use crate::storage::{RemoteRef, RemoteStorage};
 use crate::stream::{CryptCtx, NodeState, PartReader};
-use rusqlite::{Connection, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,9 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+
+/// Largest supported file (1 PiB); keeps offsets, sizes and part counts far from overflow.
+pub const MAX_FILE_SIZE: u64 = 1 << 50;
 
 #[derive(Debug, Clone)]
 pub struct VolumeConfig {
@@ -47,6 +50,9 @@ pub struct VolumeConfig {
     /// data is still staged locally until confirmed (it is never dropped). Random writes
     /// fail with [`CoreError::NeedsStaging`].
     pub direct_mode: bool,
+    /// Identity of the current OS boot; `None` asks the OS (see [`crate::boot`]). A change
+    /// since the last open means a reboot, after which unflushed data is `unverified`.
+    pub boot_id: Option<String>,
 }
 
 impl Default for VolumeConfig {
@@ -59,6 +65,7 @@ impl Default for VolumeConfig {
             max_remote_concurrency: 4,
             purge_grace: Duration::from_secs(7 * 24 * 3600),
             direct_mode: false,
+            boot_id: None,
         }
     }
 }
@@ -247,7 +254,25 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        queue.recover()?;
+        let boot = cfg.boot_id.clone().or_else(crate::boot::current_boot_id);
+        let rebooted = db.tx(|c| {
+            let prev: Option<String> = c
+                .query_row(
+                    "SELECT value FROM meta_text WHERE key = 'boot_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(now) = &boot {
+                c.execute(
+                    "INSERT INTO meta_text(key, value) VALUES ('boot_id', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = ?1",
+                    [now],
+                )?;
+            }
+            Ok(matches!((&prev, &boot), (Some(p), Some(n)) if !crate::boot::same_boot(p, n)))
+        })?;
+        queue.recover(rebooted)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::new(db.clone()),
@@ -388,6 +413,14 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
         let id = self.node_of(h)?;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|end| *end <= MAX_FILE_SIZE)
+            .ok_or(CoreError::TooLarge)?;
+        if data.is_empty() {
+            self.file(id)?;
+            return Ok(()); // nothing to change: no download, no dirty data
+        }
         for _ in 0..16 {
             {
                 let guard = self.guard(id);
@@ -399,10 +432,7 @@ impl<S: RemoteStorage> Volume<S> {
                 if self.prepare_dirty(&node, false, &mut st)? {
                     st.epoch += 1;
                     self.inner.cache.write_dirty(id, offset, data)?;
-                    return self
-                        .inner
-                        .catalog
-                        .set_size(id, node.size.max(offset + data.len() as u64));
+                    return self.inner.catalog.set_size(id, node.size.max(end));
                 }
             }
             self.hydrate(id).await?;
@@ -413,12 +443,18 @@ impl<S: RemoteStorage> Volume<S> {
     /// Set the file length (extending with zeros or discarding the tail).
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         let id = self.node_of(h)?;
+        if len > MAX_FILE_SIZE {
+            return Err(CoreError::TooLarge);
+        }
         for _ in 0..16 {
             {
                 let guard = self.guard(id);
                 let mut st = lock(&guard);
                 let node = self.file(id)?;
-                if self.inner.cfg.direct_mode && len != 0 && len != node.size {
+                if len == node.size {
+                    return Ok(()); // already that long
+                }
+                if self.inner.cfg.direct_mode && len != 0 {
                     return Err(CoreError::NeedsStaging);
                 }
                 if self.prepare_dirty(&node, len == 0, &mut st)? {
@@ -731,6 +767,10 @@ impl<S: RemoteStorage> Volume<S> {
             Err(e) => {
                 let failure = match e {
                     CoreError::Storage(s) => s,
+                    // damaged or impossible local state does not heal by retrying
+                    e @ (CoreError::Integrity(_) | CoreError::TooLarge) => {
+                        StorageError::permanent(e.to_string())
+                    }
                     other => StorageError::transient(other.to_string()),
                 };
                 match self.inner.queue.fail_attempt(node, &failure)? {
@@ -811,6 +851,9 @@ impl<S: RemoteStorage> Volume<S> {
         let ps = self.inner.cfg.part_size.min(fit).max(1);
         let size = node.size;
         let nparts = size.div_ceil(ps);
+        if nparts > u64::from(u32::MAX) {
+            return Err(CoreError::TooLarge); // part indexes are 32-bit
+        }
         let target = node.version + 1;
         let staged: HashMap<u32, PartRec> = self
             .inner
@@ -846,14 +889,24 @@ impl<S: RemoteStorage> Volume<S> {
                 && (p.offset, p.len, p.block_size, p.overhead) == (offset, len, bs, 0)
             {
                 // confirmed by an earlier attempt: reuse it if the local bytes still match
-                match reader()?.0.drain() {
+                let (r, _) = match reader() {
+                    Ok(r) => r,
+                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                    Err(e) => return Err(e),
+                };
+                match r.drain() {
                     Ok(h) if h.whole == p.hash && h.block_bytes() == p.block_hashes => continue,
                     Ok(_) => {}
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e.into()),
                 }
             }
-            let (reader, hashes) = reader()?;
+            let (reader, hashes) = match reader() {
+                Ok(r) => r,
+                // the file was deleted or changed meanwhile: its cache entry is gone
+                Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                Err(e) => return Err(e),
+            };
             let remote_len = len + len.div_ceil(bs) * overhead;
             let remote = {
                 let _permit = self
@@ -1024,6 +1077,52 @@ impl<S: RemoteStorage> Volume<S> {
     /// local cache/queue state) to `dest`, which must not exist. Used for remote snapshots.
     pub fn export_catalog(&self, dest: &Path) -> Result<()> {
         self.inner.db.export_to(dest)
+    }
+
+    /// Files whose unflushed data was found after a machine reboot. It was kept on disk but
+    /// may be damaged, so it was not uploaded over the remote version.
+    pub fn unverified(&self) -> Result<Vec<Node>> {
+        let ids = self.inner.queue.unverified_nodes()?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| self.inner.catalog.get(id).ok())
+            .collect())
+    }
+
+    /// Decide about recovered unverified data: `keep` queues it for upload; otherwise it is
+    /// discarded and the file goes back to its published content (empty if never published).
+    pub fn resolve_unverified(&self, path: &str, keep: bool) -> Result<()> {
+        let node = self.resolve(path)?;
+        let guard = self.guard(node.id);
+        let mut st = lock(&guard);
+        if keep {
+            self.inner.cache.fsync(node.id)?;
+            return if self.inner.queue.keep_unverified(node.id)? {
+                Ok(())
+            } else {
+                Err(CoreError::NotFound)
+            };
+        }
+        let published: i64 = self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT COALESCE(SUM(len), 0) FROM parts WHERE node = ?1 AND version = ?2 AND state = 'live'",
+                (node.id as i64, node.version as i64),
+                |r| r.get(0),
+            )?)
+        })?;
+        let removed = self.inner.db.tx(|c| {
+            Ok(c.execute(
+                "DELETE FROM upload_jobs WHERE node = ?1 AND state = 'unverified'",
+                [node.id as i64],
+            )? > 0)
+        })?;
+        if !removed {
+            return Err(CoreError::NotFound);
+        }
+        st.epoch += 1;
+        st.staged = false;
+        self.inner.cache.remove(node.id)?;
+        self.inner.catalog.set_size(node.id, published as u64)
     }
 
     pub fn retry_failed(&self) -> Result<u64> {

@@ -220,3 +220,71 @@ fn convert_to_dirty_refuses_incomplete_or_evicted_entries() {
     assert!(f.cache.convert_to_dirty(b, 0, 0, 0).unwrap());
     assert!(f.cache.entry(b).unwrap().unwrap().dirty);
 }
+
+fn break_file(f: &Fx, node: u64) {
+    let p = f._dir.path().join("cache").join(format!("{node:016x}.dat"));
+    let _ = std::fs::remove_file(&p);
+    std::fs::create_dir(&p).unwrap(); // any write to it now fails
+}
+
+#[test]
+fn a_failed_growth_write_does_not_inflate_the_accounting() {
+    let f = fx(1000);
+    let a = f.node("a");
+    f.dirty(a, 100);
+    break_file(&f, a);
+    assert!(f.cache.write_dirty(a, 100, &[1u8; 400]).is_err());
+    assert_eq!(f.cache.entry(a).unwrap().unwrap().bytes, 100);
+    assert!(f.cache.set_len_dirty(a, 900).is_err());
+    assert_eq!(f.cache.stats().unwrap().used, 100);
+}
+
+#[test]
+fn a_failed_clean_block_write_does_not_leave_phantom_bytes() {
+    let f = fx(1000);
+    let a = f.node("a");
+    std::fs::create_dir(f._dir.path().join("cache").join(format!("{a:016x}.dat"))).unwrap();
+    assert!(f.cache.put_clean_block(a, 1, 0, &[1u8; 300]).is_err());
+    assert_eq!(f.cache.stats().unwrap().used, 0);
+    assert!(!f.cache.has_block(a, 1, 0).unwrap());
+}
+
+#[test]
+fn stray_files_are_quarantined_and_old_quarantine_is_purged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("c.db");
+    let cache_dir = dir.path().join("cache");
+    let db = Db::open(&path).unwrap();
+    drop(Cache::open(db.clone(), cache_dir.clone(), 1000).unwrap());
+    std::fs::write(
+        cache_dir.join("0000000000000099.dat"),
+        b"maybe unsynced user data",
+    )
+    .unwrap();
+    let quarantine = cache_dir.join("quarantine");
+    std::fs::create_dir_all(&quarantine).unwrap();
+    let old = quarantine.join("ancient.dat");
+    std::fs::write(&old, b"x").unwrap();
+    let eight_days = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(eight_days)
+        .unwrap();
+    let fresh = quarantine.join("recent.dat");
+    std::fs::write(&fresh, b"y").unwrap();
+
+    drop(Cache::open(db, cache_dir.clone(), 1000).unwrap());
+    assert!(!cache_dir.join("0000000000000099.dat").exists());
+    let moved: Vec<_> = std::fs::read_dir(&quarantine)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        moved.iter().any(|n| n.starts_with("0000000000000099.dat")),
+        "{moved:?}"
+    );
+    assert!(!old.exists(), "older than 7 days: purged");
+    assert!(fresh.exists());
+}
