@@ -169,6 +169,9 @@ fn unwrap_key(blob: &[u8], password: &str) -> Result<MasterKey> {
 
 /// Generate a new master key and store it wrapped under `password`.
 pub fn create_key(store: &dyn KeyStore, password: &str, params: KdfParams) -> Result<MasterKey> {
+    if password.is_empty() {
+        return Err(CoreError::BadPassword);
+    }
     if store.load()?.is_some() {
         return Err(CoreError::AlreadyExists);
     }
@@ -189,6 +192,9 @@ pub fn change_password(
     new: &str,
     params: KdfParams,
 ) -> Result<()> {
+    if new.is_empty() {
+        return Err(CoreError::BadPassword);
+    }
     let key = unlock_key(store, old)?;
     store.save(&wrap(&key, new, params)?)
 }
@@ -296,6 +302,33 @@ mod tests {
         assert!(matches!(
             create_key(&store, "pw", CHEAP),
             Err(CoreError::AlreadyExists)
+        ));
+    }
+
+    #[test]
+    fn empty_passwords_are_refused_when_creating_or_changing() {
+        let store = MemoryKeyStore::new();
+        assert!(matches!(
+            create_key(&store, "", CHEAP),
+            Err(CoreError::BadPassword)
+        ));
+        assert_eq!(store.load().unwrap(), None);
+        create_key(&store, "pw", CHEAP).unwrap();
+        assert!(matches!(
+            change_password(&store, "pw", "", CHEAP),
+            Err(CoreError::BadPassword)
+        ));
+        unlock_key(&store, "pw").unwrap();
+    }
+
+    #[test]
+    fn the_default_kdf_cost_works_end_to_end() {
+        let store = MemoryKeyStore::new();
+        let key = create_key(&store, "correct horse", KdfParams::default()).unwrap();
+        assert_eq!(unlock_key(&store, "correct horse").unwrap(), key);
+        assert!(matches!(
+            unlock_key(&store, "wrong"),
+            Err(CoreError::BadPassword)
         ));
     }
 

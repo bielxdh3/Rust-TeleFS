@@ -153,7 +153,7 @@ fn map_err(e: InvocationError) -> TgError {
         InvocationError::Rpc(r) => TgError::Rpc {
             code: r.code,
             name: r.name,
-            value: r.value.map(|v| v as u32),
+            value: r.value,
         },
         InvocationError::Io(e) => TgError::Io(e.to_string()),
         other => TgError::Io(other.to_string()),
