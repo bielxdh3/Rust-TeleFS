@@ -16,10 +16,11 @@ use telefs_telegram::testing::FakeTransport;
 
 type Vol = Volume<TelegramStorage<FakeTransport>>;
 type Ag = Agent<FakeTransport, FakeMounter>;
+type MountedRec = (String, Vol, Arc<AtomicBool>);
 
 #[derive(Clone, Default)]
 struct FakeMounter {
-    mounted: Arc<Mutex<Vec<(String, Vol, Arc<AtomicBool>)>>>,
+    mounted: Arc<Mutex<Vec<MountedRec>>>,
 }
 
 struct FakeHandle {
