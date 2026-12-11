@@ -36,7 +36,8 @@ async fn a_volume_is_rebuilt_from_the_remote_snapshot() {
     let snaps = SnapshotStore::new(storage.clone(), None);
     let (bytes, taken) = catalog_bytes(&vol, dir.path()).unwrap();
     let head = snaps.publish(&bytes, taken).await.unwrap();
-    vol.set_snapshot_floor(Some(head.retention_floor_ms())).unwrap();
+    vol.set_snapshot_floor(Some(head.retention_floor_ms()))
+        .unwrap();
     drop(vol);
     std::fs::remove_dir_all(&root).unwrap(); // the PC is gone
 
