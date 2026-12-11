@@ -814,3 +814,76 @@ async fn parts_shared_with_a_live_file_are_not_deleted_remotely() {
         "only b's orphaned original remains"
     );
 }
+
+// ---------- direct mode ----------
+
+fn direct() -> Fx {
+    let mut cfg = config(1024, 1 << 20);
+    cfg.direct_mode = true;
+    Fx::with_config(cfg)
+}
+
+#[tokio::test]
+async fn direct_mode_takes_sequential_writes_and_keeps_no_clean_cache() {
+    let fx = direct();
+    let data = pattern(3000);
+    let h = fx.vol.create("/f").unwrap();
+    for chunk in data.chunks(700) {
+        let at = fx.vol.fstat(h).unwrap().size;
+        fx.vol.write(h, at, chunk).await.unwrap();
+    }
+    assert_eq!(
+        fx.vol.read(h, 0, 3000).await.unwrap(),
+        data,
+        "pending data is readable"
+    );
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(
+        fx.vol.stats().unwrap().cache.used,
+        0,
+        "nothing stays cached after the upload"
+    );
+    let gets = fx.storage.calls(Op::Get);
+    assert_eq!(fx.vol.read(h, 0, 3000).await.unwrap(), data);
+    assert_eq!(fx.vol.read(h, 0, 3000).await.unwrap(), data);
+    assert!(
+        fx.storage.calls(Op::Get) >= gets + 2,
+        "every read goes to the remote"
+    );
+    assert_eq!(fx.vol.stats().unwrap().cache.used, 0);
+}
+
+#[tokio::test]
+async fn direct_mode_rejects_random_writes_with_a_clear_error() {
+    let fx = direct();
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, &[1u8; 100]).await.unwrap();
+    for (off, len) in [(50u64, 10usize), (200, 10), (0, 10)] {
+        let e = fx.vol.write(h, off, &vec![2u8; len]).await.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::NeedsStaging);
+        assert!(e.to_string().contains("staging"), "{e}");
+    }
+    assert_eq!(kind(fx.vol.truncate(h, 500).await), ErrorKind::NeedsStaging);
+    assert_eq!(
+        fx.vol.read(h, 0, 200).await.unwrap(),
+        vec![1u8; 100],
+        "rejected writes change nothing"
+    );
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    // a published file cannot be patched or appended to; it can be rewritten from scratch
+    assert_eq!(
+        kind(fx.vol.write(h, 100, b"more").await),
+        ErrorKind::NeedsStaging
+    );
+    assert_eq!(
+        kind(fx.vol.write(h, 0, b"patch").await),
+        ErrorKind::NeedsStaging
+    );
+    fx.vol.truncate(h, 0).await.unwrap();
+    fx.vol.write(h, 0, b"rewritten").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(fx.vol.read(h, 0, 100).await.unwrap(), b"rewritten");
+}
