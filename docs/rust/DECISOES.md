@@ -113,4 +113,4 @@ O dono confirmou em 11/12/2026 que o Rust-TeleFS e licenciado sob **MIT** (`lice
 
 - MIT e uma licenca OSI/FSF-livre, entao a primeira condicao da excecao FLOSS do WinFsp (secao 2) esta atendida: podemos carregar `winfsp-x64.dll` e redistribuir o instalador oficial sem alteracao.
 - **Ainda obrigatorio (etapa de distribuicao):** mostrar na interface e na documentacao para o usuario o aviso "WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos" com o link do repositorio do WinFsp (<https://github.com/winfsp/winfsp>), e nao distribuir junto de software proprietario.
-- Falta ainda adicionar o arquivo `LICENSE` (texto MIT) na raiz; o `LICENCA.txt` legado nao vale para o codigo novo.
+- O `LICENSE` (MIT) da raiz ja existe em `main` (entrou pelo PR #1); este branch e anterior a ele e o recebe quando `rust/reconstrucao` sincronizar com `main`. Nao adicionar um segundo arquivo. O `LICENCA.txt` legado nao vale para o codigo novo.
