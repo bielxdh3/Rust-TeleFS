@@ -45,12 +45,14 @@ O **Rust TeleFS** monta o seu Telegram como uma unidade no Windows. Depois do lo
 
 ## Como funciona
 
-```mermaid
-flowchart LR
-    A[Explorador de Arquivos] --> B[WinFsp]
-    B --> C[Agente em Rust]
-    C --> D[(Cache local)]
-    C --> E[Telegram<br/>canal privado]
+```text
+Explorador de Arquivos
+        |
+      WinFsp
+        |
+  Agente em Rust ---- Cache local
+        |
+Telegram (canal privado)
 ```
 
 - O **WinFsp** é o driver de código aberto que cria a unidade virtual no Windows e encaminha as operações do Explorador.
