@@ -1740,6 +1740,7 @@ dependencies = [
  "getrandom 0.3.4",
  "serde",
  "serde_json",
+ "telefs-boot",
  "telefs-core",
  "telefs-fs",
  "telefs-ipc",
@@ -1751,6 +1752,13 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "telefs-boot"
+version = "0.1.0"
+dependencies = [
  "windows-sys 0.101.0",
 ]
 
@@ -1768,7 +1776,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
- "windows-sys 0.101.0",
  "zeroize",
 ]
 

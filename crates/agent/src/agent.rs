@@ -4,7 +4,9 @@
 //! are serialised on purpose); the drive map is a plain mutex only held for short lookups.
 
 use crate::config::Paths;
-use crate::drive::{DriveRecord, FileKeyStore, load_drives, new_drive_id, save_drives};
+use crate::drive::{
+    DriveRecord, FileKeyStore, load_drives, new_drive_id, save_drives, volume_config,
+};
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
 use std::collections::{BTreeMap, HashSet};
@@ -328,10 +330,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage_cancel.clone(),
         );
         let _ = storage.detect_premium().await; // best effort: only raises the size limit
-        let cfg = VolumeConfig {
-            cache_limit: rec.options.cache_limit,
-            ..Default::default()
-        };
+        let cfg = volume_config(rec.options.cache_limit);
         let root = self.paths.drive_dir(&rec.id).join("vol");
         let key = run.key.clone();
         let st = storage.clone();
