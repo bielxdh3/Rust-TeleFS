@@ -1,10 +1,14 @@
-// Grava a chave do app (my.telegram.org) que vai embutida no .exe.
-// Uso: node build/definir-chave.js 1234567 0123456789abcdef0123456789abcdef
+// Recebe a chave pelo stdin local, sem expor o segredo na linha de comando.
+const fs = require('node:fs');
 const { gravarChaveEmbutida, lerChaveEmbutida } = require('../src/chave-api');
-const [apiId, apiHash] = process.argv.slice(2);
-if (!/^\d{3,12}$/.test(apiId || '') || !/^[a-f0-9]{32}$/i.test(apiHash || '')) {
-  console.error('Uso: node build/definir-chave.js <api_id> <api_hash>');
+try {
+  if (process.argv.length !== 2 || process.stdin.isTTY) throw new Error();
+  const { apiId, apiHash } = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const file = gravarChaveEmbutida(apiId, apiHash);
+  const saved = lerChaveEmbutida(file);
+  if (!saved || saved.apiId !== String(apiId) || saved.apiHash !== apiHash) throw new Error();
+  console.log('Chave protegida pelo Windows e verificada.');
+} catch {
+  console.error('Nao foi possivel configurar a chave. Confira os valores e tente novamente.');
   process.exit(1);
 }
-console.log('Gravado em', gravarChaveEmbutida(apiId, apiHash));
-console.log('Conferência: api_id =', lerChaveEmbutida().apiId);

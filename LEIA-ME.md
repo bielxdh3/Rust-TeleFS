@@ -7,7 +7,7 @@ Visão geral, download, prints e como compilar: veja o [README.md](README.md).
 - Nunca use `fs.*Sync` em letras de unidade no processo principal: ele mesmo serve os arquivos da
   unidade e uma chamada síncrona trava tudo (deadlock). Use `fs.promises`.
 - A chave do app (`src/chave-api.dat`) é de cada build e **não vai para o repositório**. Gravar com
-  `node build/definir-chave.js <api_id> <api_hash>`. Nunca usar chaves de apps oficiais do Telegram.
+  `configurar-api.bat` (DPAPI do usuário atual). Nunca usar chaves de apps oficiais do Telegram.
 - Nenhum dado pessoal no app publicado: exemplos de telefone sempre `+55 00 00000-0000`.
 - `vendor/rclone.exe` e `vendor/winfsp.msi` vão embutidos no .exe, mas não ficam no git.
 - Dados do app: instalado → `%APPDATA%\xerife-teledisco\dados`; portátil → `TeleDisco-dados` ao lado do .exe

@@ -179,7 +179,7 @@ npm install
 
 1. **Chave do app no Telegram:** crie um app em [my.telegram.org](https://my.telegram.org) → *API development tools* e grave o seu `api_id`/`api_hash` (vai cifrado em `src/chave-api.dat`, que não fica no repositório):
    ```powershell
-   node build/definir-chave.js <api_id> <api_hash>
+   .\configurar-api.bat
    ```
    Não use chaves de aplicativos oficiais do Telegram (é contra os termos e pode bloquear contas).
 2. **Programas de apoio** em `vendor/` (não ficam no repositório por serem binários):

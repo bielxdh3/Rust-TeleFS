@@ -12,7 +12,7 @@
     "stop": "node launcher.js --stop",
     "legacy": "electron .",
     "build:tray": "node build/compile-tray.js",
-    "test": "node test/test-background.js && node test/test-panel.js && node test/test-headless.js && node test/test-headless-service.js && node test/test-envio-cifra.js && node test/test-sync.js && node test/test-pastas.js && node test/test-login-cache.js && node test/test-icones.js && node test/test-drive.js",
+    "test": "node test/test-chave-api.js && node test/test-background.js && node test/test-panel.js && node test/test-headless.js && node test/test-headless-service.js && node test/test-envio-cifra.js && node test/test-sync.js && node test/test-pastas.js && node test/test-login-cache.js && node test/test-icones.js && node test/test-drive.js",
     "dist": "node build/limpar-dist.js && electron-builder --win nsis portable && node build/limpar-dist.js"
   },
   "build": {

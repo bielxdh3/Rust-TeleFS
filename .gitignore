@@ -5,6 +5,7 @@ dist/
 
 # chave do app no Telegram (cada um grava a sua: node build/definir-chave.js)
 src/chave-api.dat
+src/chave-api.dat.tmp
 dados/
 TeleDisco-dados/
 
