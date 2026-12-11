@@ -20,6 +20,7 @@ pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
     VolumeConfig {
         cache_limit,
         part_size,
+        block_size: 256,
         queue: QueueConfig {
             retry_base: Duration::ZERO,
             max_attempts: 4,

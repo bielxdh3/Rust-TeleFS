@@ -15,6 +15,7 @@ use crate::error::{CoreError, Result, StorageError};
 use crate::path::VPath;
 use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
 use crate::storage::{RemoteRef, RemoteStorage};
+use crate::stream::{NodeState, PartReader};
 use rusqlite::{Connection, Row};
 use std::collections::HashMap;
 use std::path::Path;
@@ -27,8 +28,12 @@ use tokio::task::JoinSet;
 pub struct VolumeConfig {
     /// Staging cache size; dirty data beyond it fails with `NoSpace`.
     pub cache_limit: u64,
-    /// Upload segment size. Memory use per transfer is bounded by this, not by file size.
+    /// Upload segment size, further capped by [`RemoteStorage::max_part_size`]. Uploads are
+    /// streamed, so memory use does not depend on it.
     pub part_size: u64,
+    /// Integrity block size: every block has its own blake3 hash, reads fetch and verify only
+    /// the blocks they need. Keep it a multiple of the remote's download grid (Telegram: 1 MiB).
+    pub block_size: u64,
     pub queue: QueueConfig,
     /// Maximum simultaneous remote calls.
     pub max_remote_concurrency: usize,
@@ -38,7 +43,8 @@ impl Default for VolumeConfig {
     fn default() -> Self {
         Self {
             cache_limit: 10 << 30,
-            part_size: 512 << 20,
+            part_size: 2000 << 20,
+            block_size: 1 << 20,
             queue: QueueConfig::default(),
             max_remote_concurrency: 4,
         }
@@ -74,18 +80,25 @@ pub struct VolumeStats {
     pub cache: CacheStats,
 }
 
-#[derive(Default)]
-struct NodeState {
-    /// Bumped by every content mutation; lets the uploader detect writes during an upload.
-    epoch: u64,
-}
-
 struct PartRec {
     idx: u32,
     offset: u64,
     len: u64,
     hash: [u8; 32],
     remote: RemoteRef,
+    block_size: u64,
+    /// Concatenated blake3 hashes, 32 bytes per block.
+    block_hashes: Vec<u8>,
+}
+
+impl PartRec {
+    fn nblocks(&self) -> u64 {
+        self.len.div_ceil(self.block_size)
+    }
+
+    fn block_len(&self, k: u64) -> u64 {
+        self.block_size.min(self.len - k * self.block_size)
+    }
 }
 
 fn part_row(r: &Row) -> rusqlite::Result<PartRec> {
@@ -95,6 +108,8 @@ fn part_row(r: &Row) -> rusqlite::Result<PartRec> {
         len: r.get::<_, i64>(2)? as u64,
         hash: r.get(3)?,
         remote: RemoteRef(r.get(4)?),
+        block_size: r.get::<_, i64>(5)? as u64,
+        block_hashes: r.get(6)?,
     })
 }
 
@@ -108,7 +123,7 @@ fn parts_in(
     to: u64,
 ) -> Result<Vec<PartRec>> {
     let mut st = c.prepare(
-        "SELECT idx, offset, len, hash, remote_ref FROM parts
+        "SELECT idx, offset, len, hash, remote_ref, block_size, block_hashes FROM parts
          WHERE node = ?1 AND version = ?2 AND state = ?3 AND offset < ?5 AND offset + len > ?4 ORDER BY idx",
     )?;
     let rows = st.query_map(
@@ -123,6 +138,9 @@ fn parts_in(
     )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
+
+/// Most blocks fetched by one remote request.
+const MAX_RUN_BLOCKS: u64 = 16;
 
 struct Inner<S> {
     db: Db,
@@ -157,6 +175,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Open (or create) a volume in `root`, recovering interrupted uploads.
     pub fn open(root: &Path, storage: Arc<S>, mut cfg: VolumeConfig) -> Result<Self> {
         cfg.part_size = cfg.part_size.max(1);
+        cfg.block_size = cfg.block_size.max(1);
         std::fs::create_dir_all(root)?;
         let db = Db::open(&root.join("catalog.db"))?;
         let cache = Cache::open(db.clone(), root.join("cache"), cfg.cache_limit)?;
@@ -394,14 +413,14 @@ impl<S: RemoteStorage> Volume<S> {
             cache.remove(id)?;
             cache.make_dirty(id, node.version, 0)?;
         } else {
-            let nparts = self
+            let parts = self
                 .inner
                 .db
-                .with(|c| Ok(parts_in(c, id, node.version, "live", 0, u64::MAX)?.len()))?
-                as u64;
-            let complete = nparts == 0
+                .with(|c| parts_in(c, id, node.version, "live", 0, u64::MAX))?;
+            let nblocks: u64 = parts.iter().map(PartRec::nblocks).sum();
+            let complete = parts.is_empty()
                 || (entry.is_some_and(|e| e.version == node.version)
-                    && cache.cached_part_count(id, node.version)? == nparts);
+                    && cache.cached_block_count(id, node.version)? == nblocks);
             if !complete {
                 return Ok(false);
             }
@@ -411,7 +430,7 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(true)
     }
 
-    /// Fetch and cache every published part of the file.
+    /// Fetch and cache every block of the published parts.
     async fn hydrate(&self, id: NodeId) -> Result<()> {
         let node = self.file(id)?;
         let parts = self
@@ -419,50 +438,109 @@ impl<S: RemoteStorage> Volume<S> {
             .db
             .with(|c| parts_in(c, id, node.version, "live", 0, u64::MAX))?;
         for p in parts {
-            if self.inner.cache.has_part(id, node.version, p.idx)? {
-                continue;
-            }
-            let data = self.fetch_part(&p).await?;
-            if !self.cache_part(id, node.version, &p, &data)? {
-                let now = self.inner.catalog.get(id)?;
-                let dirty = self.inner.cache.entry(id)?.is_some_and(|e| e.dirty);
-                return if dirty || now.version != node.version {
-                    Ok(())
-                } else {
-                    Err(CoreError::NoSpace)
-                };
+            let mut k = 0;
+            while k < p.nblocks() {
+                if self
+                    .inner
+                    .cache
+                    .has_block(id, node.version, p.offset + k * p.block_size)?
+                {
+                    k += 1;
+                    continue;
+                }
+                let k1 = self.missing_run(id, node.version, &p, k, p.nblocks() - 1)?;
+                let data = self.fetch_run(&p, k, k1).await?;
+                for j in k..=k1 {
+                    let blk = &data[((j - k) * p.block_size) as usize..][..p.block_len(j) as usize];
+                    if !self.cache_block(id, node.version, &p, j, blk)? {
+                        let now = self.inner.catalog.get(id)?;
+                        let dirty = self.inner.cache.entry(id)?.is_some_and(|e| e.dirty);
+                        return if dirty || now.version != node.version {
+                            Ok(())
+                        } else {
+                            Err(CoreError::NoSpace)
+                        };
+                    }
+                }
+                k = k1 + 1;
             }
         }
         Ok(())
     }
 
-    /// Download one part and verify its length and blake3 hash.
-    async fn fetch_part(&self, p: &PartRec) -> Result<Vec<u8>> {
-        let _permit = self
-            .inner
-            .remote
-            .acquire()
-            .await
-            .map_err(|_| CoreError::Cancelled)?;
-        let data = self.inner.storage.get_range(&p.remote, 0, p.len).await?;
-        if data.len() as u64 != p.len || blake3::hash(&data).as_bytes() != &p.hash {
+    /// Last block of the run of uncached blocks starting at `k` (block `k` itself is uncached),
+    /// bounded by `last` and `MAX_RUN_BLOCKS`.
+    fn missing_run(&self, id: NodeId, version: u64, p: &PartRec, k: u64, last: u64) -> Result<u64> {
+        let mut k1 = k;
+        while k1 < last
+            && k1 - k + 1 < MAX_RUN_BLOCKS
+            && !self
+                .inner
+                .cache
+                .has_block(id, version, p.offset + (k1 + 1) * p.block_size)?
+        {
+            k1 += 1;
+        }
+        Ok(k1)
+    }
+
+    /// Download blocks `k0..=k1` of a part in one request and verify each block's hash.
+    async fn fetch_run(&self, p: &PartRec, k0: u64, k1: u64) -> Result<Vec<u8>> {
+        if p.block_hashes.len() as u64 != p.nblocks() * 32 {
             return Err(CoreError::Integrity(format!(
-                "part {} of remote {:?} failed verification",
-                p.idx, p.remote
+                "part {} has no block hashes",
+                p.idx
             )));
+        }
+        let start = k0 * p.block_size;
+        let end = p.len.min((k1 + 1) * p.block_size);
+        let data = {
+            let _permit = self
+                .inner
+                .remote
+                .acquire()
+                .await
+                .map_err(|_| CoreError::Cancelled)?;
+            self.inner
+                .storage
+                .get_range(&p.remote, start, end - start)
+                .await?
+        };
+        if data.len() as u64 != end - start {
+            return Err(CoreError::Integrity(format!(
+                "short read from remote {:?}",
+                p.remote
+            )));
+        }
+        for k in k0..=k1 {
+            let blk = &data[((k - k0) * p.block_size) as usize..][..p.block_len(k) as usize];
+            if blake3::hash(blk).as_bytes() != &p.block_hashes[k as usize * 32..][..32] {
+                return Err(CoreError::Integrity(format!(
+                    "block {k} of part {} (remote {:?}) failed verification",
+                    p.idx, p.remote
+                )));
+            }
         }
         Ok(data)
     }
 
-    /// Cache a verified part unless the file changed meanwhile. `false` = not cached.
-    fn cache_part(&self, id: NodeId, version: u64, p: &PartRec, data: &[u8]) -> Result<bool> {
+    /// Cache a verified block unless the file changed meanwhile. `false` = not cached.
+    fn cache_block(
+        &self,
+        id: NodeId,
+        version: u64,
+        p: &PartRec,
+        k: u64,
+        data: &[u8],
+    ) -> Result<bool> {
         let guard = self.guard(id);
         let _st = lock(&guard);
         match self.inner.catalog.get(id) {
-            Ok(n) if n.version == version => self
-                .inner
-                .cache
-                .put_clean_part(id, version, p.idx, p.offset, data),
+            Ok(n) if n.version == version => {
+                self.inner
+                    .cache
+                    .put_clean_block(id, version, p.offset + k * p.block_size, data)
+            }
             _ => Ok(false),
         }
     }
@@ -483,20 +561,31 @@ impl<S: RemoteStorage> Volume<S> {
         let mut out = Vec::with_capacity(len);
         for p in parts {
             let (from, to) = (offset.max(p.offset), end.min(p.offset + p.len));
-            let cached = if self.inner.cache.has_part(id, node.version, p.idx)? {
-                self.inner.cache.read(id, from, (to - from) as usize)?
-            } else {
-                None
-            };
-            match cached {
-                Some(d) => out.extend_from_slice(&d),
-                None => {
-                    let data = self.fetch_part(&p).await?;
-                    out.extend_from_slice(
-                        &data[(from - p.offset) as usize..(to - p.offset) as usize],
-                    );
-                    self.cache_part(id, node.version, &p, &data)?;
+            let (b0, b1) = (
+                (from - p.offset) / p.block_size,
+                (to - 1 - p.offset) / p.block_size,
+            );
+            let mut k = b0;
+            while k <= b1 {
+                let bstart = p.offset + k * p.block_size;
+                let (f, t) = (from.max(bstart), to.min(bstart + p.block_len(k)));
+                if self.inner.cache.has_block(id, node.version, bstart)?
+                    && let Some(d) = self.inner.cache.read(id, f, (t - f) as usize)?
+                {
+                    out.extend_from_slice(&d);
+                    k += 1;
+                    continue;
                 }
+                let k1 = self.missing_run(id, node.version, &p, k, b1)?;
+                let data = self.fetch_run(&p, k, k1).await?;
+                for j in k..=k1 {
+                    let blk = &data[((j - k) * p.block_size) as usize..][..p.block_len(j) as usize];
+                    let jstart = p.offset + j * p.block_size;
+                    let (f, t) = (from.max(jstart), to.min(jstart + blk.len() as u64));
+                    out.extend_from_slice(&blk[(f - jstart) as usize..(t - jstart) as usize]);
+                    self.cache_block(id, node.version, &p, j, blk)?;
+                }
+                k = k1 + 1;
             }
         }
         if out.len() != len {
@@ -566,7 +655,13 @@ impl<S: RemoteStorage> Volume<S> {
             return self.drop_job(id);
         };
 
-        let ps = self.inner.cfg.part_size;
+        let bs = self.inner.cfg.block_size;
+        let ps = self
+            .inner
+            .cfg
+            .part_size
+            .min(self.inner.storage.max_part_size())
+            .max(1);
         let size = node.size;
         let nparts = size.div_ceil(ps);
         let target = node.version + 1;
@@ -580,26 +675,30 @@ impl<S: RemoteStorage> Volume<S> {
 
         for idx in 0..nparts {
             let (offset, len) = (idx * ps, ps.min(size - idx * ps));
-            let data = {
-                let st = lock(&guard);
-                if st.epoch != epoch0 {
-                    return self.superseded(id);
-                }
-                self.inner
-                    .cache
-                    .read(id, offset, len as usize)?
-                    .ok_or_else(|| {
-                        CoreError::Integrity("staged data is missing from the cache".into())
-                    })?
-            };
-            let hash = *blake3::hash(&data).as_bytes();
             let idx = idx as u32;
-            if staged
-                .get(&idx)
-                .is_some_and(|p| p.offset == offset && p.len == len && p.hash == hash)
+            let reader = || -> Result<_> {
+                let file = self.inner.cache.open_read(id)?;
+                Ok(PartReader::new(
+                    file,
+                    offset,
+                    len,
+                    bs,
+                    guard.clone(),
+                    epoch0,
+                ))
+            };
+            if let Some(p) = staged.get(&idx)
+                && (p.offset, p.len, p.block_size) == (offset, len, bs)
             {
-                continue; // confirmed by an earlier attempt
+                // confirmed by an earlier attempt: reuse it if the local bytes still match
+                match reader()?.0.drain() {
+                    Ok(h) if h.whole == p.hash && h.block_bytes() == p.block_hashes => continue,
+                    Ok(_) => {}
+                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                    Err(e) => return Err(e.into()),
+                }
             }
+            let (reader, hashes) = reader()?;
             let remote = {
                 let _permit = self
                     .inner
@@ -607,17 +706,38 @@ impl<S: RemoteStorage> Volume<S> {
                     .acquire()
                     .await
                     .map_err(|_| CoreError::Cancelled)?;
-                self.inner.storage.put_part(data).await?
+                match self.inner.storage.put_part(len, reader).await {
+                    Ok(r) => r,
+                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                    Err(e) => return Err(e.into()),
+                }
             };
+            let h = hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if h.read != len {
+                return Err(CoreError::Integrity("the part stream ended early".into()));
+            }
             self.inner.db.tx(|c| {
                 c.execute(
                     "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
                     (id as i64, target as i64, idx),
                 )?;
                 c.execute(
-                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged')",
-                    (id as i64, target as i64, idx, offset as i64, len as i64, hash.as_slice(), remote.0),
+                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged', ?8, ?9)",
+                    (
+                        id as i64,
+                        target as i64,
+                        idx,
+                        offset as i64,
+                        len as i64,
+                        h.whole.as_slice(),
+                        remote.0,
+                        bs as i64,
+                        h.block_bytes(),
+                    ),
                 )?;
                 Ok(())
             })?;
@@ -735,6 +855,10 @@ fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Res
         "UPDATE nodes SET version = ?1 WHERE id = ?2",
         (new as i64, id as i64),
     )?;
-    Cache::mark_clean_tx(c, id, new, nparts, size)?;
+    let blocks: Vec<u64> = parts_in(c, id, new, "live", 0, u64::MAX)?
+        .iter()
+        .flat_map(|p| (0..p.nblocks()).map(move |k| p.offset + k * p.block_size))
+        .collect();
+    Cache::mark_clean_tx(c, id, new, size, blocks)?;
     Queue::confirm_tx(c, id, size)
 }

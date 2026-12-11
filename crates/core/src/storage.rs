@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Opaque handle to one uploaded part (for Telegram: a message/file reference).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -12,10 +13,19 @@ pub struct RemoteRef(pub String);
 
 /// Remote part store. Errors are classified transient (retry) or permanent.
 pub trait RemoteStorage: Send + Sync + 'static {
-    fn put_part(
+    /// Largest part this backend accepts (Telegram: 4000 x 512 KiB = 2,097,152,000 bytes).
+    fn max_part_size(&self) -> u64 {
+        u64::MAX
+    }
+
+    /// Upload one part of exactly `len` bytes streamed from `data`, so no part is ever held
+    /// whole in RAM. Reading fewer than `len` bytes is an error.
+    fn put_part<R: AsyncRead + Send + Unpin>(
         &self,
-        data: Vec<u8>,
+        len: u64,
+        data: R,
     ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send;
+
     fn get_range(
         &self,
         r: &RemoteRef,
@@ -59,6 +69,8 @@ struct Inner {
     rules: Vec<Rule>,
     corrupt_gets: u32,
     latency: Duration,
+    max_part_size: Option<u64>,
+    get_bytes: u64,
 }
 
 /// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
@@ -120,6 +132,27 @@ impl MemoryStorage {
         }
     }
 
+    /// Corrupt one stored byte of `r` at `offset`.
+    pub fn corrupt_at(&self, r: &RemoteRef, offset: usize) {
+        if let Some(b) = self
+            .inner()
+            .parts
+            .get_mut(&r.0)
+            .and_then(|d| d.get_mut(offset))
+        {
+            *b ^= 0xff;
+        }
+    }
+
+    pub fn set_max_part_size(&self, n: u64) {
+        self.inner().max_part_size = Some(n);
+    }
+
+    /// Total bytes returned by `get_range`.
+    pub fn get_bytes(&self) -> u64 {
+        self.inner().get_bytes
+    }
+
     pub fn set_latency(&self, d: Duration) {
         self.inner().latency = d;
     }
@@ -176,12 +209,31 @@ impl MemoryStorage {
 }
 
 impl RemoteStorage for MemoryStorage {
-    async fn put_part(&self, data: Vec<u8>) -> Result<RemoteRef, StorageError> {
+    fn max_part_size(&self) -> u64 {
+        self.inner().max_part_size.unwrap_or(u64::MAX)
+    }
+
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
         self.enter(Op::Put).await?;
+        let mut buf = Vec::new();
+        let n = data
+            .take(len)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        if n as u64 != len {
+            return Err(StorageError::permanent(
+                "stream shorter than announced length",
+            ));
+        }
         let mut i = self.inner();
         i.next_id += 1;
         let id = format!("mem-{}", i.next_id);
-        i.parts.insert(id.clone(), data);
+        i.parts.insert(id.clone(), buf);
         Ok(RemoteRef(id))
     }
 
@@ -202,6 +254,7 @@ impl RemoteStorage for MemoryStorage {
             return Err(StorageError::permanent("range out of bounds"));
         };
         let mut out = data[offset as usize..end as usize].to_vec();
+        i.get_bytes += out.len() as u64;
         if i.corrupt_gets > 0 {
             i.corrupt_gets -= 1;
             if let Some(b) = out.first_mut() {

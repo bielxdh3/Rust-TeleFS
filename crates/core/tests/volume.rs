@@ -207,6 +207,58 @@ async fn corrupted_remote_data_is_detected_and_never_returned() {
 }
 
 #[tokio::test]
+async fn ranged_reads_fetch_and_cache_only_the_needed_blocks() {
+    let mut fx = Fx::new(1024, 1 << 20); // 256-byte blocks
+    let data = pattern(4096);
+    fx.put_file("/f", &data).await;
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 300, 10).await.unwrap(), data[300..310]);
+    assert_eq!(fx.storage.get_bytes(), 256, "one block, not the whole part");
+    assert_eq!(fx.vol.read(h, 300, 10).await.unwrap(), data[300..310]);
+    assert_eq!(fx.storage.get_bytes(), 256, "second read is cached");
+    assert_eq!(fx.vol.read(h, 250, 20).await.unwrap(), data[250..270]);
+    assert_eq!(
+        fx.storage.get_bytes(),
+        512,
+        "only the missing neighbour block is fetched"
+    );
+    assert_eq!(fx.vol.read(h, 1000, 100).await.unwrap(), data[1000..1100]);
+    assert_eq!(
+        fx.storage.get_bytes(),
+        512 + 512,
+        "spans the part boundary: two blocks of two parts"
+    );
+}
+
+#[tokio::test]
+async fn corruption_is_detected_per_block() {
+    let mut fx = Fx::new(1024, 1 << 20);
+    fx.put_file("/f", &pattern(2048)).await;
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    fx.storage
+        .corrupt_at(&telefs_core::storage::RemoteRef("mem-1".into()), 600); // part 0, block 2
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 512).await.unwrap(), pattern(2048)[..512]);
+    assert_eq!(kind(fx.vol.read(h, 512, 100).await), ErrorKind::Integrity);
+    assert_eq!(
+        fx.vol.read(h, 768, 256).await.unwrap(),
+        pattern(2048)[768..1024]
+    );
+}
+
+#[tokio::test]
+async fn part_size_is_capped_by_the_storage_limit() {
+    let fx = Fx::new(4096, 1 << 20);
+    fx.storage.set_max_part_size(1000);
+    fx.put_file("/f", &pattern(3500)).await;
+    fx.upload_all().await;
+    assert_eq!(fx.storage.part_count(), 4);
+}
+
+#[tokio::test]
 async fn partial_overwrite_of_remote_file_hydrates_then_uploads_a_new_version() {
     let mut fx = Fx::new(1024, 1 << 20);
     let mut data = pattern(3000);

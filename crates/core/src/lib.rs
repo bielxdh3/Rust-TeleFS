@@ -9,4 +9,5 @@ mod fsio;
 pub mod path;
 pub mod queue;
 pub mod storage;
+mod stream;
 pub mod volume;
