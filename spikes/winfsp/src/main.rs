@@ -1,4 +1,4 @@
-﻿//! Spike: mount a tiny read-only in-memory filesystem through our own WinFsp FFI,
+//! Spike: mount a tiny read-only in-memory filesystem through our own WinFsp FFI,
 //! list/read it from PowerShell, unmount. Drive letter is picked by WinFsp ("*" =
 //! first free letter searching from Z downwards), so T: is never touched.
 

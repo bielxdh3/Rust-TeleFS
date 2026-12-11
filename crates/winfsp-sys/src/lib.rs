@@ -9,9 +9,11 @@
 //! under an OSI-approved licence and show "WinFsp - Windows File System Proxy, Copyright (C)
 //! Bill Zissimopoulos" with a link to <https://github.com/winfsp/winfsp>.
 //!
+//! Layouts follow the WinFsp 2.x headers (tested against 2.2).
+//!
 //! The crate is empty on non-Windows targets.
 #![cfg(windows)]
-#![allow(non_snake_case, non_camel_case_types, clippy::missing_safety_doc)]
+#![allow(non_snake_case, non_camel_case_types)]
 
 use std::ffi::c_void;
 use std::fmt;
