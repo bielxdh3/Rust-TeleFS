@@ -27,6 +27,10 @@ pub struct MountOptions {
     pub drain_timeout: Duration,
     /// Print WinFsp's operation trace to stderr.
     pub debug_log: bool,
+    /// `VolumeParams.IrpTimeout` in ms: how long the driver waits for a pending request before it
+    /// gives up on a dead file system process. WinFsp enforces 60_000..=600_000; `None` keeps its
+    /// default (5 min). Test hosts use the minimum so a hung server is released quickly.
+    pub irp_timeout_ms: Option<u32>,
 }
 
 impl Default for MountOptions {
@@ -38,6 +42,7 @@ impl Default for MountOptions {
             label: "TeleFS".into(),
             drain_timeout: Duration::from_secs(10),
             debug_log: false,
+            irp_timeout_ms: None,
         }
     }
 }
@@ -135,6 +140,9 @@ impl<S: RemoteStorage> Mount<S> {
         vp.VolumeCreationTime = shared.created_filetime;
         vp.VolumeSerialNumber = (shared.created_filetime >> 8) as u32;
         vp.FileInfoTimeout = 1000;
+        if let Some(t) = opts.irp_timeout_ms {
+            vp.IrpTimeout = t.clamp(60_000, 600_000);
+        }
         // FlushAndPurgeOnCleanup: when the last user handle closes, the kernel drops its cache of
         // the file and sends Close promptly. Without it Close can arrive long after the app is
         // done, which delays drain at unmount. Cost: re-reads go through our cache layer, which

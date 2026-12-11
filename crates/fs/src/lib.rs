@@ -4,6 +4,7 @@
 //! tested; the driver glue is Windows-only.
 
 pub mod append;
+pub mod host;
 pub mod status;
 pub mod translate;
 

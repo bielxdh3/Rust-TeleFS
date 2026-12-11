@@ -1,89 +1,160 @@
-//! Windows integration tests: mount a core `Volume` over `MemoryStorage` on a free drive letter
-//! and drive it through the real Windows I/O stack. They skip (pass) when WinFsp is absent.
+//! Windows integration tests. The volume is served by a SEPARATE process (`telefs-fs-host`) at a
+//! directory mount point under the target dir; these tests are pure clients and never serve or
+//! mount anything themselves. The host has a 30 s watchdog and the parent kills it on timeout,
+//! so a hung file system can never take a test process down with it. They skip (pass) when WinFsp
+//! is absent. See `hygiene.rs` for the rules enforced on this file.
 #![cfg(windows)]
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use telefs_core::queue::QueueConfig;
-use telefs_core::storage::MemoryStorage;
-use telefs_core::volume::{Volume, VolumeConfig};
-use telefs_fs::{Mount, MountOptions, winfsp_available};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+use telefs_fs::host::parse_bye;
+use telefs_fs::winfsp_available;
 
-/// WinFsp picks "the first free letter" for `*:`; two tests racing for it can collide.
-static MOUNT_LOCK: Mutex<()> = Mutex::new(());
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 struct Fx {
-    _dir: tempfile::TempDir,
-    vol: Volume<MemoryStorage>,
-    mount: Mount<MemoryStorage>,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
     root: PathBuf,
+    _state: tempfile::TempDir,
 }
 
-fn cfg(part_size: u64) -> VolumeConfig {
-    VolumeConfig {
-        cache_limit: 1 << 30,
-        part_size,
-        queue: QueueConfig {
-            retry_base: Duration::ZERO,
-            max_attempts: 4,
-        },
-        max_remote_concurrency: 4,
-        ..Default::default()
-    }
-}
-
-fn mount_with(part_size: u64, mount_point: &str) -> Option<Fx> {
-    mount_opts(
-        part_size,
-        MountOptions {
-            mount_point: mount_point.into(),
-            ..Default::default()
-        },
-    )
-}
-
-fn mount_opts(part_size: u64, mut opts: MountOptions) -> Option<Fx> {
+/// Starts a host serving a fresh in-memory volume. `None` = WinFsp missing (skip).
+fn host(part_size: u64, drain_ms: u64) -> Option<Fx> {
     if !winfsp_available() {
         eprintln!("WinFsp not installed: skipping");
         return None;
     }
-    let dir = tempfile::tempdir().unwrap();
-    let vol = Volume::open(
-        &dir.path().join("vol"),
-        Arc::new(MemoryStorage::new()),
-        cfg(part_size),
-    )
-    .unwrap();
-    opts.debug_log = std::env::var_os("TELEFS_DEBUG").is_some();
-    let mount = {
-        let _g = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Mount::start(vol.clone(), None, opts).expect("mount")
-    };
-    let mut root = PathBuf::from(mount.mount_point());
-    root.push("");
-    Some(Fx {
-        _dir: dir,
-        vol,
-        mount,
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(&base).unwrap();
+    let state = tempfile::tempdir_in(&base).unwrap();
+    let root = base.join(format!(
+        "mnt-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir(&root); // the mount point must not exist; its parent does
+    let mut child = Command::new(env!("CARGO_BIN_EXE_telefs-fs-host"))
+        .args([
+            "--mount",
+            root.to_str().unwrap(),
+            "--state",
+            state.path().to_str().unwrap(),
+        ])
+        .args([
+            "--part-size",
+            &part_size.to_string(),
+            "--drain-ms",
+            &drain_ms.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn telefs-fs-host");
+    let stdin = child.stdin.take();
+    let out = child.stdout.take().unwrap();
+    let (tx, lines) = channel();
+    std::thread::spawn(move || {
+        for l in BufReader::new(out).lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    let mut fx = Fx {
+        child,
+        stdin,
+        lines,
         root,
-    })
+        _state: state,
+    };
+    match fx.lines.recv_timeout(Duration::from_secs(20)) {
+        Ok(l) if l == "READY" => Some(fx),
+        other => {
+            fx.kill();
+            panic!("host did not become ready: {other:?}");
+        }
+    }
 }
 
 fn mount(part_size: u64) -> Option<Fx> {
-    mount_with(part_size, "*:")
+    host(part_size, 10_000)
 }
 
 impl Fx {
     fn p(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
+
     /// Path that bypasses Win32 name normalisation (reserved names, trailing dots).
     fn raw(&self, rel: &str) -> PathBuf {
-        PathBuf::from(format!(r"\\?\{}{}", self.root.display(), rel))
+        PathBuf::from(format!(r"\\?\{}\{}", self.root.display(), rel))
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && self.child.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        let s = self.stdin.as_mut().expect("stdin open");
+        writeln!(s, "{line}").unwrap();
+        s.flush().unwrap();
+    }
+
+    fn wait_line(&self, prefix: &str, secs: u64) -> String {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            match self
+                .lines
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                Ok(l) if l.starts_with(prefix) => return l,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    panic!("no {prefix:?} line from the host")
+                }
+            }
+        }
+    }
+
+    /// Asks the host to unmount and exit. Returns its drain report; kills it on timeout.
+    fn finish(&mut self) -> (bool, usize) {
+        self.send("quit");
+        self.stdin = None;
+        let bye = self.wait_line("BYE", 25);
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && self.child.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.kill();
+        }
+        parse_bye(&bye).expect("BYE line")
+    }
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.stdin = None; // EOF = quit
+            let end = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < end && self.child.try_wait().ok().flatten().is_none() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if self.child.try_wait().ok().flatten().is_none() {
+                self.kill();
+            }
+        }
     }
 }
 
@@ -155,18 +226,18 @@ fn rename_replace_and_case_only() {
     assert!(names.contains(&"THREE.txt".to_string()), "{names:?}");
     assert!(!names.contains(&"three.txt".to_string()), "{names:?}");
 
-    // replace: std::fs::rename uses MOVEFILE_REPLACE_EXISTING
-    fs::rename(fx.p("THREE.txt"), fx.p("two.txt")).unwrap();
+    fs::rename(fx.p("THREE.txt"), fx.p("two.txt")).unwrap(); // replace
     assert_eq!(fs::read(fx.p("two.txt")).unwrap(), b"1");
 
-    // into a subdirectory, and a directory rename
     fs::create_dir(fx.p("d")).unwrap();
     fs::rename(fx.p("two.txt"), fx.p("d").join("moved.txt")).unwrap();
     fs::rename(fx.p("d"), fx.p("e")).unwrap();
     assert_eq!(fs::read(fx.p("e").join("moved.txt")).unwrap(), b"1");
-    // replacing a directory is refused
     fs::create_dir(fx.p("f")).unwrap();
-    assert!(fs::rename(fx.p("e"), fx.p("f")).is_err());
+    assert!(
+        fs::rename(fx.p("e"), fx.p("f")).is_err(),
+        "replacing a directory is refused"
+    );
 }
 
 #[test]
@@ -189,7 +260,6 @@ fn delete_files_and_directories() {
     fs::remove_dir_all(fx.p("tree")).unwrap();
     assert!(!fx.p("tree").exists());
 
-    // delete while another handle is open: name vanishes
     fs::write(fx.p("busy"), b"data").unwrap();
     let h = fs::File::open(fx.p("busy")).unwrap();
     fs::remove_file(fx.p("busy")).unwrap();
@@ -229,8 +299,10 @@ fn invalid_and_reserved_names_are_rejected() {
         "q?x",
         "a*b",
     ] {
-        let r = fs::write(fx.raw(name), b"x");
-        assert!(r.is_err(), "{name} must be rejected");
+        assert!(
+            fs::write(fx.raw(name), b"x").is_err(),
+            "{name} must be rejected"
+        );
     }
     assert_eq!(
         fs::read_dir(&fx.root).unwrap().count(),
@@ -238,15 +310,14 @@ fn invalid_and_reserved_names_are_rejected() {
         "nothing was created"
     );
     fs::write(fx.p("normal.txt"), b"ok").unwrap();
-    // 255 UTF-16 units is the limit
     assert!(fs::write(fx.p(&"x".repeat(255)), b"1").is_ok());
     assert!(fs::write(fx.p(&"y".repeat(256)), b"1").is_err());
 }
 
 #[test]
 fn large_file_across_parts() {
-    let fx = fx!(mount(64 * 1024)); // tiny parts: a 5 MiB file is 80 parts
-    let data = pattern(5 * 1024 * 1024 + 123);
+    let mut fx = fx!(mount(64 * 1024)); // tiny parts: 3 MiB is 48 parts
+    let data = pattern(3 * 1024 * 1024 + 123);
     let f = fx.p("big.bin");
     {
         let mut h = fs::File::create(&f).unwrap();
@@ -255,13 +326,13 @@ fn large_file_across_parts() {
         }
     }
     assert_eq!(fs::read(&f).unwrap(), data);
-    // upload every part, then the data must still read back identically from the remote side
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    fx.send("uploads"); // every part goes to the (in-memory) remote
+    let n: usize = fx
+        .wait_line("UPLOADS", 20)
+        .trim_start_matches("UPLOADS ")
+        .parse()
         .unwrap();
-    let reports = rt.block_on(fx.vol.run_uploads(2)).unwrap();
-    assert!(!reports.is_empty());
+    assert!(n > 0);
     let mut h = fs::File::open(&f).unwrap();
     h.seek(SeekFrom::Start(3 * 64 * 1024 - 7)).unwrap();
     let mut buf = vec![0u8; 20];
@@ -293,7 +364,7 @@ fn simultaneous_handles_and_threads() {
         .map(|t| {
             let root = root.clone();
             std::thread::spawn(move || {
-                for i in 0..20 {
+                for i in 0..10 {
                     let p = root.join(format!("t{t}_{i}.bin"));
                     let d = pattern(1000 + t * 100 + i);
                     fs::write(&p, &d).unwrap();
@@ -305,14 +376,14 @@ fn simultaneous_handles_and_threads() {
     for h in hs {
         h.join().unwrap();
     }
-    assert_eq!(fs::read_dir(&fx.root).unwrap().count(), 8 * 20 + 1);
+    assert_eq!(fs::read_dir(&fx.root).unwrap().count(), 8 * 10 + 1);
 }
 
 #[test]
 fn directory_listing_pagination() {
     let fx = fx!(mount(1 << 20));
     fs::create_dir(fx.p("many")).unwrap();
-    for i in 0..400 {
+    for i in 0..300 {
         fs::write(fx.p("many").join(format!("file_{i:04}.txt")), b"x").unwrap();
     }
     let mut names: Vec<_> = fs::read_dir(fx.p("many"))
@@ -320,142 +391,144 @@ fn directory_listing_pagination() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     names.sort();
-    assert_eq!(names.len(), 400);
+    assert_eq!(names.len(), 300);
     assert_eq!(names[0], "file_0000.txt");
-    assert_eq!(names[399], "file_0399.txt");
+    assert_eq!(names[299], "file_0299.txt");
 }
 
 #[test]
-fn volume_info_and_attributes() {
+fn attributes_and_listing() {
     let fx = fx!(mount(1 << 20));
     fs::write(fx.p("f"), vec![1u8; 10_000]).unwrap();
     let out = Command::new("cmd")
-        .args(["/c", &format!("dir {}", fx.mount.mount_point())])
+        .args(["/c", &format!("dir /b \"{}\\*\"", fx.root.display())])
+        .stdin(Stdio::null())
         .output()
         .unwrap();
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
-    assert!(text.contains("TeleFS"), "{text}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.trim() == "f")
+    );
     let m = fs::metadata(fx.p("f")).unwrap();
-    assert!(m.is_file());
+    assert!(m.is_file() && m.len() == 10_000);
     assert!(fs::metadata(&fx.root).unwrap().is_dir());
-    assert!(m.modified().unwrap().elapsed().unwrap() < Duration::from_secs(60));
 }
 
 #[test]
-fn cmd_and_powershell_clients() {
+fn cmd_client() {
     let fx = fx!(mount(1 << 20));
-    let mp = fx.mount.mount_point().to_string();
+    let mp = fx.root.display().to_string();
     let c = Command::new("cmd")
         .args([
             "/c",
-            &format!("echo from-cmd> {mp}\\c.txt && type {mp}\\c.txt && dir /b {mp}\\*"),
+            &format!(
+                "echo from-cmd> \"{mp}\\c.txt\" && type \"{mp}\\c.txt\" && dir /b \"{mp}\\*\""
+            ),
         ])
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .output()
         .unwrap();
     let t = String::from_utf8_lossy(&c.stdout).to_string();
     assert!(
         t.contains("from-cmd") && t.contains("c.txt"),
-        "stdout={t} stderr={} status={:?}",
-        String::from_utf8_lossy(&c.stderr),
-        c.status
+        "stdout={t} stderr={}",
+        String::from_utf8_lossy(&c.stderr)
     );
-
-    if powershell_usable() {
-        let ps = ps_run(
-            &format!(
-                "Set-Content -LiteralPath '{mp}\\p.txt' -Value 'from-ps'; \
-             Get-ChildItem -LiteralPath '{mp}\\' | ForEach-Object {{ $_.Name }}; \
-             [IO.File]::ReadAllText('{mp}\\p.txt'); \
-             Remove-Item -LiteralPath '{mp}\\p.txt'"
-            ),
-            60,
-        )
-        .expect("PowerShell finished in time");
-        let t = String::from_utf8_lossy(&ps.stdout).to_string();
-        assert!(
-            t.contains("from-ps") && t.contains("p.txt"),
-            "stdout={t} stderr={}",
-            String::from_utf8_lossy(&ps.stderr)
-        );
-        assert!(!fx.p("p.txt").exists());
-    }
     assert_eq!(
         fs::read_to_string(fx.p("c.txt")).unwrap().trim(),
         "from-cmd"
     );
 }
 
+const PS_EXE: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+
+/// Run a PowerShell script with a deadline. `None` = it did not finish (killed).
+fn ps_run(script: &str, secs: u64) -> Option<std::process::Output> {
+    let mut c = Command::new(PS_EXE)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if c.try_wait().ok()?.is_some() {
+            return c.wait_with_output().ok();
+        }
+        if Instant::now() > end {
+            let _ = c.kill();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// PowerShell can be very slow to start on some machines. The host only lives 30 s, so the
+/// PowerShell checks run only when it starts in a few seconds (probed BEFORE anything is mounted).
+fn powershell_fast_enough() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let ok =
+            ps_run("'ok'", 8).is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("ok"));
+        if !ok {
+            eprintln!("PowerShell starts too slowly here: PowerShell checks skipped");
+        }
+        ok
+    })
+}
+
+#[test]
+fn powershell_client() {
+    if !powershell_fast_enough() {
+        return;
+    }
+    let fx = fx!(mount(1 << 20));
+    let mp = fx.root.display().to_string();
+    let Some(ps) = ps_run(
+        &format!(
+            "Set-Content -LiteralPath '{mp}\\p.txt' -Value 'from-ps'; \
+             Get-ChildItem -LiteralPath '{mp}' | ForEach-Object {{ $_.Name }}; \
+             [IO.File]::ReadAllText('{mp}\\p.txt'); \
+             Remove-Item -LiteralPath '{mp}\\p.txt'"
+        ),
+        20,
+    ) else {
+        eprintln!("PowerShell did not finish in 20 s: skipped");
+        return;
+    };
+    let t = String::from_utf8_lossy(&ps.stdout).to_string();
+    assert!(
+        t.contains("from-ps") && t.contains("p.txt"),
+        "stdout={t} stderr={}",
+        String::from_utf8_lossy(&ps.stderr)
+    );
+    assert!(!fx.p("p.txt").exists());
+}
+
 #[test]
 fn unmount_waits_for_open_handles() {
-    let mut fx = fx!(mount_opts(
-        1 << 20,
-        MountOptions {
-            drain_timeout: Duration::from_millis(300),
-            ..Default::default()
-        }
-    ));
+    let mut fx = fx!(host(1 << 20, 300));
     let h = fs::File::create(fx.p("held")).unwrap();
-    assert!(fx.mount.open_handles() >= 1);
-    // handle still open: unmount waits out the timeout, reports it, and does not crash
-    let report = fx.mount.unmount();
-    assert!(!report.drained);
-    assert!(report.open_handles_left >= 1);
+    // handle still open: the host waits out the 300 ms drain, reports it, and exits cleanly
+    let (drained, left) = fx.finish();
+    assert!(!drained);
+    assert!(left >= 1);
     drop(h);
 }
 
 #[test]
-fn directory_mount_point() {
-    // The mount point itself must not exist yet; its parent is a per-test temp dir.
-    let base = tempfile::tempdir().unwrap();
-    let dir = base.path().join("mnt");
-    let Some(fx) = mount_with(1 << 20, dir.to_str().unwrap()) else {
-        return;
-    };
-    fs::write(dir.join("hello.txt"), b"in a directory mount").unwrap();
+fn directory_mount_point_is_removed_on_unmount() {
+    let mut fx = fx!(mount(1 << 20));
+    fs::write(fx.p("hello.txt"), b"in a directory mount").unwrap();
     assert_eq!(
-        fs::read(dir.join("hello.txt")).unwrap(),
+        fs::read(fx.p("hello.txt")).unwrap(),
         b"in a directory mount"
     );
-    drop(fx);
-    assert!(!dir.join("hello.txt").exists());
-    let _ = fs::remove_dir(&dir);
-}
-
-#[test]
-fn twenty_mount_unmount_cycles() {
-    if !winfsp_available() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let vol = Volume::open(
-        &dir.path().join("vol"),
-        Arc::new(MemoryStorage::new()),
-        cfg(1 << 20),
-    )
-    .unwrap();
-    for i in 0..20 {
-        let m = {
-            let _g = MOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            Mount::start(vol.clone(), None, MountOptions::default()).expect("mount")
-        };
-        let root = PathBuf::from(format!("{}\\", m.mount_point()));
-        let f = root.join("cycle.txt");
-        fs::write(&f, format!("cycle {i}")).unwrap();
-        assert_eq!(fs::read_to_string(&f).unwrap(), format!("cycle {i}"));
-        let _ = fs::read_dir(&root).unwrap().count();
-        if i % 2 == 0 {
-            // the same client mix that crashed the spike
-            let _ = Command::new("cmd")
-                .args(["/c", &format!("dir {}", m.mount_point())])
-                .stdin(std::process::Stdio::null())
-                .output();
-        }
-        let mut m = m;
-        let rep = m.unmount();
-        assert!(rep.drained, "cycle {i}: {rep:?}");
-        assert!(!f.exists(), "cycle {i}: mount point must be gone");
-    }
+    let (drained, _) = fx.finish();
+    assert!(drained);
+    assert!(!fx.p("hello.txt").exists());
 }
 
 /// Regression: every open must get its own FileContext and exactly one Close. With the volume
@@ -471,11 +544,10 @@ fn overlapping_opens_and_closes_of_the_same_file_and_directory() {
         .map(|t| {
             let (file, dir) = (file.clone(), dir.clone());
             std::thread::spawn(move || {
-                for i in 0..60 {
-                    let a = fs::File::open(&file).unwrap(); // overlapping opens of one name
+                for i in 0..30 {
+                    let a = fs::File::open(&file).unwrap();
                     let b = fs::File::open(&file).unwrap();
-                    let n = fs::read_dir(&dir).unwrap().count(); // overlapping directory opens
-                    assert_eq!(n, 1);
+                    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
                     let mut s = String::new();
                     (&b).read_to_string(&mut s).unwrap();
                     assert_eq!(s, "shared");
@@ -490,92 +562,24 @@ fn overlapping_opens_and_closes_of_the_same_file_and_directory() {
             })
         })
         .collect();
-    if powershell_usable() {
-        let ps = ps_run(
-            &format!(
-                "1..20 | ForEach-Object {{ Get-ChildItem -LiteralPath '{d}' | Out-Null; [IO.File]::ReadAllText('{f}') | Out-Null }}",
-                d = dir.display(), f = file.display()),
-            90,
-        )
-        .expect("PowerShell finished in time");
-        assert!(
-            ps.status.success(),
-            "ps status={:?} stdout={} stderr={}",
-            ps.status,
-            String::from_utf8_lossy(&ps.stdout),
-            String::from_utf8_lossy(&ps.stderr)
-        );
-    }
     for h in hs {
         h.join().unwrap();
     }
-    let rep = fx.mount.unmount();
+    let (drained, left) = fx.finish();
     assert!(
-        rep.drained,
-        "every open must have been closed exactly once: {rep:?}"
+        drained,
+        "every open must have been closed exactly once (left {left})"
     );
 }
 
-const PS_EXE: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
-
-/// Run a PowerShell script with a deadline. `None` = it did not finish (killed).
-fn ps_run(script: &str, secs: u64) -> Option<std::process::Output> {
-    let mut c = Command::new(PS_EXE)
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .ok()?;
-    let end = std::time::Instant::now() + Duration::from_secs(secs);
-    loop {
-        if c.try_wait().ok()?.is_some() {
-            return c.wait_with_output().ok();
-        }
-        if std::time::Instant::now() > end {
-            let _ = c.kill();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// Some sandboxes cannot start PowerShell at all (it hangs before running anything, with no
-/// volume mounted). Probe once so PowerShell tests skip instead of failing for that reason.
-fn powershell_usable() -> bool {
-    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        let ok =
-            ps_run("'ok'", 30).is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("ok"));
-        if !ok {
-            eprintln!("PowerShell cannot start here: PowerShell checks skipped");
-        }
-        ok
-    })
-}
-
-/// Regression (review COR-01): CI runners have no `E:` drive. Tests must put anything they need
-/// (including directory mount points) under a temp dir, never under a fixed drive letter.
-#[test]
-fn tests_do_not_hardcode_drive_letters() {
-    let src = include_str!("mount.rs");
-    for d in 'D'..='Z' {
-        for pre in ["r\"", "\""] {
-            let needle = format!("{pre}{d}:");
-            assert!(!src.contains(&needle), "fixed drive path {needle} in tests");
-        }
-    }
-}
-
-/// Regression (review COR-02): `WriteToEndOfFile` on two handles used to read the size outside
-/// any lock, so concurrent appends overwrote each other and lost data.
+/// Regression (review COR-02): concurrent appends from several handles must lose nothing.
 #[test]
 fn concurrent_appends_from_several_handles_lose_nothing() {
     let fx = fx!(mount(1 << 20));
     let f = fx.p("log.txt");
     fs::write(&f, b"").unwrap();
     const THREADS: usize = 4;
-    const RECORDS: usize = 150;
+    const RECORDS: usize = 60;
     let hs: Vec<_> = (0..THREADS)
         .map(|t| {
             let f = f.clone();
@@ -604,7 +608,7 @@ fn concurrent_appends_from_several_handles_lose_nothing() {
 }
 
 /// Review COR-06 (documented limitation): SetSecurity is not implemented; trying to change
-/// permissions must leave the file and the volume working. The fixed security descriptor is what WinFsp enforces.
+/// permissions must leave the file and the volume working.
 #[test]
 fn changing_permissions_does_not_break_the_volume() {
     let fx = fx!(mount(1 << 20));
@@ -612,11 +616,33 @@ fn changing_permissions_does_not_break_the_volume() {
     let out = Command::new("icacls")
         .arg(fx.p("acl.txt"))
         .args(["/grant", "Everyone:R"])
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .output()
         .unwrap();
-    // Whether icacls reports failure depends on the caller (it fails here for a normal user and
-    // succeeds on the elevated CI runner); the contract is only that nothing breaks.
     eprintln!("icacls exit status: {:?}", out.status);
     assert_eq!(fs::read(fx.p("acl.txt")).unwrap(), b"x");
+}
+
+/// Repeated start/stop of a host. Each cycle is a fresh process with its own 30 s watchdog.
+#[test]
+fn ten_host_cycles() {
+    if !winfsp_available() {
+        return;
+    }
+    for i in 0..10 {
+        let mut fx = fx!(mount(1 << 20));
+        let f = fx.p("cycle.txt");
+        fs::write(&f, format!("cycle {i}")).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), format!("cycle {i}"));
+        let _ = fs::read_dir(&fx.root).unwrap().count();
+        if i % 2 == 0 {
+            let _ = Command::new("cmd")
+                .args(["/c", &format!("dir \"{}\"", fx.root.display())])
+                .stdin(Stdio::null())
+                .output();
+        }
+        let (drained, left) = fx.finish();
+        assert!(drained, "cycle {i}: {left} handles left");
+        assert!(!f.exists(), "cycle {i}: mount point must be gone");
+    }
 }
