@@ -115,6 +115,61 @@ mod tests {
     }
 
     #[test]
+    fn an_old_database_is_upgraded_through_every_remaining_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.execute_batch(
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, 0);
+                 INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime) VALUES (2, 1, 'f', 'F', 1, 0, 0), (3, 1, 'g', 'G', 1, 0, 0);
+                 INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state) VALUES (2, 1, 0, 0, 5, x'00', 'r1', 'live');
+                 INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (2, 0, 5, 1, 0), (3, 1, 7, 0, 0);
+                 INSERT INTO cache_parts VALUES (2, 0);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.with(|c| {
+            let v: u32 = c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })?;
+            assert_eq!(v as usize, MIGRATIONS.len());
+            let (bs, overhead, hashes): (i64, i64, Vec<u8>) = c.query_row(
+                "SELECT block_size, overhead, block_hashes FROM parts",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(
+                (bs, overhead, hashes.len()),
+                (1_048_576, 0, 0),
+                "old parts keep working as plaintext"
+            );
+            let dirty: Vec<i64> = c
+                .prepare("SELECT node FROM cache_entries")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(
+                dirty,
+                [3],
+                "clean cache entries are dropped, dirty data is kept"
+            );
+            c.query_row("SELECT COUNT(*) FROM cache_blocks", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            c.query_row("SELECT COUNT(*) FROM meta_text", [], |r| r.get::<_, i64>(0))?;
+            let at: i64 = c.query_row("SELECT deleted_at FROM nodes WHERE id = 2", [], |r| {
+                r.get(0)
+            })?;
+            assert_eq!(at, 0);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn reopening_does_not_reapply_migrations() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.db");
