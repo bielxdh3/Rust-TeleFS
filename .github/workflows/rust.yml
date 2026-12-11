@@ -24,7 +24,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # The telefs-fs integration tests mount a real drive and skip silently without WinFsp.
+      # The telefs-fs integration tests mount a directory through telefs-fs-host and skip silently without WinFsp.
       - name: Install WinFsp
         run: choco install winfsp -y --no-progress
       - run: cargo test --workspace
