@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Rust-stable-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust">
+  <img src="https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10 e 11 x64">
-  <img src="https://img.shields.io/badge/licen%C3%A7a-a%20definir-lightgrey?style=for-the-badge" alt="Licença do código novo: a definir">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-MIT-22E1FF?style=for-the-badge" alt="Licença MIT"></a>
   <img src="https://img.shields.io/badge/status-em%20desenvolvimento-FF4D7D?style=for-the-badge" alt="Em desenvolvimento">
 </p>
 
@@ -87,5 +87,5 @@ O Rust TeleFS não é afiliado ao Telegram.
 
 ## Licença
 
-- **Código original (Xerife TeleDisco):** licença própria e restrita, descrita em [LICENCA.txt](LICENCA.txt). Não é MIT.
-- **Código novo em Rust:** a definir.
+- **Código original (Xerife TeleDisco):** mantém a licença própria e restrita, descrita em [LICENCA.txt](LICENCA.txt). Não é MIT.
+- **Código novo em Rust:** MIT, ver [LICENSE](LICENSE).
