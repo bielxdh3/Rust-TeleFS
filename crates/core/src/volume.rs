@@ -1020,6 +1020,12 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    /// Write a consistent copy of the catalog (namespace and remote part records, without
+    /// local cache/queue state) to `dest`, which must not exist. Used for remote snapshots.
+    pub fn export_catalog(&self, dest: &Path) -> Result<()> {
+        self.inner.db.export_to(dest)
+    }
+
     pub fn retry_failed(&self) -> Result<u64> {
         self.inner.queue.retry_failed()
     }
