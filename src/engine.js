@@ -101,7 +101,7 @@ class Engine {
       dataDir: this.dataDir,
       sync: this._syncInfo(),
       previas: this.tg && this.tg.previas ? this.tg.previas.info() : null,
-      miniaturas: { ...this.miniaturas.info(), ligado: this.config.miniaturas !== false },
+      miniaturas: { ...this.miniaturas.info(), ligado: this.config.miniaturas === true },
     };
   }
 
@@ -562,7 +562,7 @@ class Engine {
     }
     const r = await this.mounter.mount({ letter: this.config.letter || 'T', port: this.server.port, token: this.token, label: 'TeleDisco', cacheSizeGB: this.config.cacheSizeGB, comCache: this.config.modoEnvio === 'cache' });
     this.status = 'montado';
-    if (r.mode === 'rclone' && this.config.miniaturas !== false) this.miniaturas.iniciar();
+    if (r.mode === 'rclone' && this.config.miniaturas === true) this.miniaturas.iniciar();
     this._limparDisco(r.mode === 'rclone' && this.config.modoEnvio === 'cache');
     this.log(`Unidade ${r.letter}: montada (${r.mode === 'rclone' ? 'modo completo' : 'modo nativo'}).`);
     this._emit();

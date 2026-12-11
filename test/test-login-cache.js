@@ -15,6 +15,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const salvo = { session: 'SESSAO-SALVA', apiId: '1', apiHash: 'a'.repeat(32) };
   let gravado = null;
   const e = new Engine({ dataDir: path.join(tmp, 'd1'), rclonePath: 'x', config: { ...salvo }, saveConfig: (c) => { gravado = { ...c }; } });
+  assert.strictEqual(e.state().miniaturas.ligado, false, 'global thumbnail preload is opt-in');
   assert.strictEqual(e.state().status, 'reconectando', 'abre já reconectando (não mostra QR)');
   let falhas = 2, entrou = false;
   e._newClient = function () { this.tg = { connect: async () => { if (falhas-- > 0) throw new Error('sem internet'); }, sessaoValida: async () => true, disconnect: () => {} }; };

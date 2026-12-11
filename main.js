@@ -1,5 +1,5 @@
 'use strict';
-const { app, BrowserWindow, ipcMain, Tray, Menu, shell, safeStorage, nativeImage, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, shell, safeStorage, nativeImage, dialog, session } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -7,14 +7,18 @@ const { Engine } = require('./src/engine');
 const { spawn } = require('child_process');
 const { winfspInstalled } = require('./src/mount');
 
-const YT_URL = 'https://www.youtube.com/@xerifetech';
-
-if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
+app.commandLine.appendSwitch('disable-background-networking');
+app.disableHardwareAcceleration();
 
 // Versão portátil: guarda tudo ao lado do .exe
 const portableDir = process.env.PORTABLE_EXECUTABLE_DIR;
 const dataDir = portableDir ? path.join(portableDir, 'TeleDisco-dados') : path.join(app.getPath('userData'), 'dados');
 fs.mkdirSync(dataDir, { recursive: true });
+if (portableDir) {
+  app.setPath('userData', dataDir);
+  app.setPath('sessionData', dataDir);
+}
+if (!app.requestSingleInstanceLock()) { app.quit(); process.exit(0); }
 const configFile = path.join(dataDir, 'config.json');
 const rclonePath = app.isPackaged ? path.join(process.resourcesPath, 'vendor', 'rclone.exe') : path.join(__dirname, 'vendor', 'rclone.exe');
 const iconPath = path.join(__dirname, 'assets', 'icon.ico');
@@ -97,6 +101,7 @@ function saveConfig(cfg) {
 }
 
 let win = null;
+let rendererNetworkGuard = false;
 let tray = null;
 let engine = null;
 let quitting = false;
@@ -105,17 +110,24 @@ let config = {};
 function send(ch, data) { if (win && !win.isDestroyed()) win.webContents.send(ch, data); }
 
 function createWindow() {
+  if (!rendererNetworkGuard) {
+    // A interface só carrega recursos locais. O transporte Telegram usa Node, não Chromium.
+    session.defaultSession.webRequest.onBeforeRequest((details, callback) => {
+      callback({ cancel: !/^(file:|data:|blob:|about:)/i.test(details.url) });
+    });
+    rendererNetworkGuard = true;
+  }
   win = new BrowserWindow({
     width: 1040, height: 700, minWidth: 760, minHeight: 540,
     backgroundColor: '#070b12',
     title: 'Xerife TeleDisco',
     icon: iconPath,
     autoHideMenuBar: true,
-    show: !process.argv.includes('--oculto'),
-    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true },
+    show: true,
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https:\/\//.test(url)) shell.openExternal(url); return { action: 'deny' }; });
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
   if (process.env.TELEDISCO_SHOT && !app.isPackaged) { // teste: salva print da janela e fecha
     win.webContents.on('did-finish-load', () => setTimeout(async () => {
@@ -123,16 +135,20 @@ function createWindow() {
       quitting = true; app.exit(0);
     }, 2500));
   }
-  win.on('close', (e) => {
+  win.on('close', () => {
     if (quitting) return;
-    e.preventDefault();
-    win.hide();
     if (!config.trayHintShown && tray) {
       tray.displayBalloon({ title: 'Xerife TeleDisco', content: 'Continua rodando aqui na bandeja. A unidade segue montada.', iconType: 'info' });
       config.trayHintShown = true; saveConfig(config);
     }
-    if (!config.ytOpened) { config.ytOpened = true; saveConfig(config); shell.openExternal(YT_URL); }
   });
+  win.on('closed', () => { win = null; });
+}
+
+function showWindow() {
+  if (!win || win.isDestroyed()) createWindow();
+  win.show();
+  win.focus();
 }
 
 function updateTray(state) {
@@ -140,7 +156,7 @@ function updateTray(state) {
   const m = state && state.mounted;
   tray.setToolTip(m ? `Xerife TeleDisco — unidade ${m.letter}: montada` : 'Xerife TeleDisco');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Abrir Xerife TeleDisco', click: () => { win.show(); win.focus(); } },
+    { label: 'Abrir Xerife TeleDisco', click: showWindow },
     m ? { label: `Abrir unidade ${m.letter}:`, click: () => shell.openPath(`${m.letter}:\\`) } : { label: 'Montar unidade', enabled: state && state.status === 'conectado', click: () => doMount() },
     m ? { label: 'Desmontar', click: () => engine.unmount() } : { type: 'separator' },
     { type: 'separator' },
@@ -183,7 +199,8 @@ async function doMount(letter) {
 async function quitApp() {
   const busy = engine && engine.server && [...engine.server.active.values()].some((a) => a.type === 'enviando' || a.type === 'recebendo');
   if (busy) {
-    const r = await dialog.showMessageBox(win, { type: 'warning', buttons: ['Esperar', 'Sair mesmo assim'], defaultId: 0, cancelId: 0, title: 'Envio em andamento', message: 'Há arquivos sendo enviados ao Telegram agora. Se sair, essas cópias são interrompidas e o Windows avisa que não terminaram: é só copiar de novo depois.' });
+    const options = { type: 'warning', buttons: ['Esperar', 'Sair mesmo assim'], defaultId: 0, cancelId: 0, title: 'Envio em andamento', message: 'Há arquivos sendo enviados ao Telegram agora. Se sair, essas cópias são interrompidas e o Windows avisa que não terminaram: é só copiar de novo depois.' };
+    const r = await (win ? dialog.showMessageBox(win, options) : dialog.showMessageBox(options));
     if (r.response === 0) return;
   }
   quitting = true;
@@ -202,9 +219,9 @@ app.whenReady().then(async () => {
   });
   // depois de qualquer login (QR, telefone ou reconexão) monta a unidade sozinho
   engine.onLoggedIn = () => { if (config.autoMount !== false) doMount().then(() => engine.refreshLetters()).catch(() => {}); };
-  createWindow();
   tray = new Tray(nativeImage.createFromPath(iconPath));
-  tray.on('click', () => { win.show(); win.focus(); });
+  tray.on('click', showWindow);
+  if (!process.argv.includes('--oculto')) showWindow();
   updateTray(engine.state());
   engine.refreshLetters();
 
@@ -215,7 +232,8 @@ app.whenReady().then(async () => {
   engine.refreshLetters();
 });
 
-app.on('second-instance', () => { if (win) { win.show(); win.focus(); } });
+app.on('second-instance', () => { if (engine && tray) showWindow(); });
+app.on('window-all-closed', () => {}); // mantém o disco montado sem janela
 app.on('before-quit', (e) => { if (!quitting) { e.preventDefault(); quitApp(); } });
 
 // ---------- IPC (só invoke; o renderer não tem Node) ----------
@@ -264,13 +282,12 @@ ipcMain.handle('sincronizar', wrap(() => { engine.sincronizar().catch((e) => sen
 ipcMain.handle('buscarMudancas', wrap(() => engine.buscarMudancas()));
 ipcMain.handle('reativarPasta', wrap((k) => engine.reativarPasta(k)));
 ipcMain.handle('sair', wrap(async () => { await engine.logout(); }));
-ipcMain.handle('abrirLink', wrap((which) => shell.openExternal(which === 'tg' ? 'https://t.me/xerifetech' : YT_URL)));
 ipcMain.handle('abrirDados', wrap(() => shell.openPath(dataDir)));
 ipcMain.handle('opcoes', wrap(() => ({
   autoMount: config.autoMount !== false,
   autoStart: app.getLoginItemSettings().openAtLogin,
   cacheSizeGB: config.cacheSizeGB || 10,
-  miniaturas: config.miniaturas !== false,
+  miniaturas: config.miniaturas === true,
   modoEnvio: config.modoEnvio === 'cache' ? 'cache' : 'direto',
   cachePreviasMB: engine._limitePrevias(),
   pastaCache: engine._pastaCache(),

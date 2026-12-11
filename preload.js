@@ -25,7 +25,6 @@ contextBridge.exposeInMainWorld('api', {
   buscarMudancas: call('buscarMudancas'),
   reativarPasta: call('reativarPasta'),
   sair: call('sair'),
-  abrirLink: call('abrirLink'),
   abrirDados: call('abrirDados'),
   opcoes: call('opcoes'),
   salvarOpcoes: call('salvarOpcoes'),
