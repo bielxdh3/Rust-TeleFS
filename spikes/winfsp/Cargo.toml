@@ -1,0 +1,11 @@
+[package]
+name = "spike-winfsp"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Spike: own minimal WinFsp FFI (dynamic load of winfsp-x64.dll), no GPL crate"
+
+[workspace]
+
+# Intentionally zero dependencies: only std + hand-declared Win32 externs.
+[dependencies]
