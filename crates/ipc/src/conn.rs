@@ -196,7 +196,7 @@ mod tests {
                     });
                     Ok(ResponseBody::Ack)
                 }
-                _ => Ok(ResponseBody::Logs(vec![])),
+                _ => Ok(ResponseBody::Logs { lines: vec![] }),
             }
         }
 
