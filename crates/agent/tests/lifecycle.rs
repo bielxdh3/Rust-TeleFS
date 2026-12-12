@@ -684,6 +684,40 @@ async fn folder_channel_mapping_rejects_groups_without_saving_a_route() {
 }
 
 #[tokio::test]
+async fn folder_channel_history_has_a_safe_entry_limit() {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "bounded", "X:").await;
+    owner.agent.shutdown().await;
+
+    let path = owner.paths.drives_file();
+    let mut records = telefs_agent::drive::load_drives(&path).unwrap();
+    records[0].known_channels = (0..telefs_telegram::snapshot::MAX_ROUTING_ENTRIES)
+        .map(|index| telefs_telegram::transport::ChannelRef {
+            id: 50_000 + index as i64,
+            access_hash: 60_000 + index as i64,
+        })
+        .collect();
+    telefs_agent::drive::save_drives(&path, &records).unwrap();
+    let channel = owner
+        .transport
+        .seed_channel("Another archive", "user-owned")
+        .channel;
+
+    let (agent, _) = build(&owner.paths, &owner.transport, fast());
+    agent.start().await;
+    let error = agent
+        .handle(RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(channel.id),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::TooLarge);
+    agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn drives_need_a_login_and_unique_mount_points() {
     let fx = fixture(fast(), false).await;
     let e = fx

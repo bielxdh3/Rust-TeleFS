@@ -22,7 +22,9 @@ use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthState};
 use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
-use telefs_telegram::snapshot::{RemoteRouting, SnapshotError, SnapshotStore, catalog_bytes};
+use telefs_telegram::snapshot::{
+    MAX_ROUTING_ENTRIES, RemoteRouting, SnapshotError, SnapshotStore, catalog_bytes,
+};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute, DialogKind, Transport};
 use tokio::sync::{broadcast, watch};
@@ -531,8 +533,31 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
         let previous = {
             let mut rec = lock(&drive.rec);
-            let previous = (rec.folder_channels.clone(), rec.known_channels.clone());
             let key = telefs_core::path::name_key(name);
+            let folder_exists = rec
+                .folder_channels
+                .keys()
+                .any(|existing| telefs_core::path::name_key(existing) == key);
+            if selected.is_some()
+                && !folder_exists
+                && rec.folder_channels.len() >= MAX_ROUTING_ENTRIES
+            {
+                return Err(err(
+                    ErrorCode::TooLarge,
+                    format!("a drive supports at most {MAX_ROUTING_ENTRIES} folder routes"),
+                ));
+            }
+            if selected.is_some_and(|route| !rec.known_channels.contains(&route.channel))
+                && rec.known_channels.len() >= MAX_ROUTING_ENTRIES
+            {
+                return Err(err(
+                    ErrorCode::TooLarge,
+                    format!(
+                        "a drive can retain at most {MAX_ROUTING_ENTRIES} Telegram channels in its route history"
+                    ),
+                ));
+            }
+            let previous = (rec.folder_channels.clone(), rec.known_channels.clone());
             rec.folder_channels
                 .retain(|existing, _| telefs_core::path::name_key(existing) != key);
             if let Some(route) = selected {

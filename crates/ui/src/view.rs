@@ -14,7 +14,9 @@ use crate::{
 use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, vec2};
 use qrcodegen::{QrCode, QrCodeEcc};
 use std::hash::{Hash, Hasher};
-use telefs_ipc::protocol::{ChatKind, DriveInfo, DriveState};
+use telefs_ipc::protocol::{
+    ChatKind, DriveInfo, DriveState, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
+};
 
 /// Ephemeral presentation data. The QR URL is never retained: only a non-reversible hash and its
 /// rendered texture remain while the token is current. Clearing the login step drops the texture.
@@ -1271,20 +1273,17 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             });
             ui.add_space(theme::space::S);
             ui.horizontal_wrapped(|ui| {
-                widgets::muted(ui, "Automatic snapshot interval");
                 let mut interval = drive.snapshot_interval_secs;
                 ui.add_enabled_ui(!interval_busy, |ui| {
-                    egui::ComboBox::new(("snapshot-interval", id.clone()), "Schedule")
-                        .selected_text(snapshot_interval_label(interval))
-                        .show_ui(ui, |ui| {
-                            for seconds in [300, 900, 3_600, 86_400] {
-                                ui.selectable_value(
-                                    &mut interval,
-                                    seconds,
-                                    snapshot_interval_label(seconds),
-                                );
-                            }
-                        });
+                    ui.add(
+                        egui::Slider::new(
+                            &mut interval,
+                            MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS,
+                        )
+                        .step_by(1.0)
+                        .text("Snapshot interval"),
+                    );
+                    widgets::small_muted(ui, snapshot_interval_label(interval));
                 });
                 if interval != drive.snapshot_interval_secs {
                     actions.push(Action::SetSnapshotInterval {
@@ -1319,7 +1318,8 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     Some(widgets::icon::ADD),
                     "Add route",
                     !model.is_busy(&Busy::FolderChannels(id.clone()))
-                        && !model.is_busy(&Busy::FolderRoute(id.clone())),
+                        && !model.is_busy(&Busy::FolderRoute(id.clone()))
+                        && !model.is_busy(&Busy::AvailableChats),
                 )
                 .clicked()
                 {
@@ -1348,7 +1348,8 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                 widgets::Kind::Ghost,
                                 None,
                                 "Edit",
-                                !model.is_busy(&Busy::FolderRoute(id.clone())),
+                                !model.is_busy(&Busy::FolderRoute(id.clone()))
+                                    && !model.is_busy(&Busy::AvailableChats),
                             )
                             .clicked()
                             {
@@ -2599,7 +2600,7 @@ mod tests {
         harness.run();
 
         harness.get_by_label("Telegram chat");
-        harness.get_by_label("Schedule");
+        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "List remote files");
         harness
             .get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chat")

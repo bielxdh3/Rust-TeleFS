@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use telefs_core::crypto::KeyStore;
 use telefs_core::error::{CoreError, Result as CoreResult};
-use telefs_ipc::protocol::DriveOptions;
+use telefs_ipc::protocol::{
+    DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, MAX_SNAPSHOT_INTERVAL_SECS,
+    MIN_SNAPSHOT_INTERVAL_SECS,
+};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +32,7 @@ pub struct DriveRecord {
 }
 
 fn default_snapshot_interval_secs() -> u64 {
-    telefs_ipc::protocol::DEFAULT_SNAPSHOT_INTERVAL_SECS
+    DEFAULT_SNAPSHOT_INTERVAL_SECS
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -46,7 +49,13 @@ pub fn load_drives(path: &Path) -> Result<Vec<DriveRecord>, String> {
             if f.version != 1 {
                 return Err(format!("drives.json has unsupported version {}", f.version));
             }
-            Ok(f.drives)
+            let mut drives = f.drives;
+            for drive in &mut drives {
+                drive.snapshot_interval_secs = drive
+                    .snapshot_interval_secs
+                    .clamp(MIN_SNAPSHOT_INTERVAL_SECS, MAX_SNAPSHOT_INTERVAL_SECS);
+            }
+            Ok(drives)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.to_string()),
@@ -143,6 +152,23 @@ mod tests {
         assert!(load_drives(&p).is_err());
         std::fs::write(&p, br#"{"version":9,"drives":[]}"#).unwrap();
         assert!(load_drives(&p).unwrap_err().contains("unsupported"));
+    }
+
+    #[test]
+    fn loading_drives_clamps_invalid_snapshot_intervals() {
+        use telefs_ipc::protocol::{MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("drives.json");
+        let mut low = rec("low");
+        low.snapshot_interval_secs = 0;
+        let mut high = rec("high");
+        high.snapshot_interval_secs = MAX_SNAPSHOT_INTERVAL_SECS + 1;
+        save_drives(&path, &[low, high]).unwrap();
+
+        let loaded = load_drives(&path).unwrap();
+        assert_eq!(loaded[0].snapshot_interval_secs, MIN_SNAPSHOT_INTERVAL_SECS);
+        assert_eq!(loaded[1].snapshot_interval_secs, MAX_SNAPSHOT_INTERVAL_SECS);
     }
 
     /// Regression: core only detects a reboot (and marks unflushed data `unverified`) when the caller

@@ -1,6 +1,7 @@
-//! Remote catalog snapshots. A snapshot is the catalog database, zstd-compressed (and sealed
-//! with the volume key when encryption is on), stored as one document in the channel. A small
-//! pinned text message, the *head*, points at the latest snapshot and the one before it.
+//! Remote catalog snapshots. A snapshot payload contains catalog bytes and folder routes,
+//! zstd-compressed (and sealed with the volume key when encryption is on), stored as one document
+//! in the channel. A small pinned text message, the *head*, points at the latest snapshot and the
+//! one before it.
 //!
 //! Snapshot document (all integers little endian):
 //! `"TFSS" | version u8 | flags u8 (bit0 = encrypted) | reserved u16 | plain_len u64 | blake3(plain) [32] | body`
@@ -24,6 +25,7 @@ const VERSION: u8 = 1;
 const HEADER_LEN: usize = 48;
 const FLAG_ENCRYPTED: u8 = 1;
 const HEAD_PREFIX: &str = "telefs:1 head ";
+pub const MAX_ROUTING_ENTRIES: usize = 2_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
@@ -37,6 +39,8 @@ pub enum SnapshotError {
     Decrypt,
     #[error("the snapshot is damaged: {0}")]
     Corrupt(&'static str),
+    #[error("snapshot routing metadata exceeds the supported entry limit")]
+    RoutingTooLarge,
     #[error("the channel holds no snapshot")]
     NoSnapshot,
     #[error("the restored catalog is not usable: {0}")]
@@ -61,7 +65,7 @@ fn header(plain_len: u64, plain_hash: &[u8; 32], encrypted: bool) -> [u8; HEADER
     h
 }
 
-/// Build the snapshot document for `plain` (the catalog database bytes).
+/// Build the snapshot document for `plain` payload bytes.
 pub fn encode(plain: &[u8], key: Option<&MasterKey>) -> Result<Vec<u8>, SnapshotError> {
     let h = header(
         plain.len() as u64,
@@ -144,6 +148,18 @@ pub struct RemoteRouting {
     pub known_channels: Vec<ChannelRef>,
 }
 
+impl RemoteRouting {
+    fn validate(&self) -> Result<(), SnapshotError> {
+        if self.folder_channels.len() > MAX_ROUTING_ENTRIES
+            || self.known_channels.len() > MAX_ROUTING_ENTRIES
+        {
+            Err(SnapshotError::RoutingTooLarge)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
     pub v: u32,
@@ -153,10 +169,33 @@ pub struct Head {
     pub encrypted: bool,
     /// The previous head message and snapshot, kept as a fallback.
     pub prev: Option<(i32, SnapshotRef)>,
+    /// Legacy routing fields, retained only to read heads written before routing moved into the
+    /// encrypted snapshot payload. New heads leave these maps empty.
     #[serde(default)]
     pub routing: RemoteRouting,
     #[serde(default)]
     pub prev_routing: RemoteRouting,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotPayload {
+    version: u32,
+    catalog: Vec<u8>,
+    routing: RemoteRouting,
+}
+
+fn unpack_payload(
+    bytes: Vec<u8>,
+    legacy_routing: RemoteRouting,
+) -> Result<(Vec<u8>, RemoteRouting), SnapshotError> {
+    if let Ok(payload) = serde_json::from_slice::<SnapshotPayload>(&bytes)
+        && payload.version == 1
+    {
+        payload.routing.validate()?;
+        return Ok((payload.catalog, payload.routing));
+    }
+    legacy_routing.validate()?;
+    Ok((bytes, legacy_routing))
 }
 
 pub struct SnapshotStore<T> {
@@ -194,6 +233,8 @@ impl<T: Transport> SnapshotStore<T> {
                 .strip_prefix(HEAD_PREFIX)
                 .and_then(|j| serde_json::from_str::<Head>(j).ok())
                 .filter(|h| h.v == 1)?;
+            head.routing.validate().ok()?;
+            head.prev_routing.validate().ok()?;
             Some((m.id, head))
         }))
     }
@@ -211,7 +252,15 @@ impl<T: Transport> SnapshotStore<T> {
         catalog_db: &[u8],
         routing: RemoteRouting,
     ) -> Result<Head, SnapshotError> {
-        let doc = encode(catalog_db, self.key.as_ref())?;
+        routing.validate()?;
+        let payload = SnapshotPayload {
+            version: 1,
+            catalog: catalog_db.to_vec(),
+            routing,
+        };
+        let payload =
+            serde_json::to_vec(&payload).map_err(|error| TgError::Other(error.to_string()))?;
+        let doc = encode(&payload, self.key.as_ref())?;
         let current = self.latest().await?;
         let (msg, b3) = self
             .storage
@@ -228,10 +277,10 @@ impl<T: Transport> SnapshotStore<T> {
             },
             encrypted: self.key.is_some(),
             prev: current.as_ref().map(|(id, h)| (*id, h.snapshot.clone())),
-            routing,
-            prev_routing: current
-                .as_ref()
-                .map_or_else(RemoteRouting::default, |(_, head)| head.routing.clone()),
+            // New routing metadata lives inside the encoded snapshot payload. Keep this empty
+            // for new heads so encrypted-drive folder names and access hashes stay private.
+            routing: RemoteRouting::default(),
+            prev_routing: RemoteRouting::default(),
         };
         let text = format!(
             "{HEAD_PREFIX}{}",
@@ -258,6 +307,35 @@ impl<T: Transport> SnapshotStore<T> {
         decode(&doc, self.key.as_ref())
     }
 
+    async fn previous_routing(&self, head: &Head) -> Result<RemoteRouting, SnapshotError> {
+        if head.prev_routing != RemoteRouting::default() {
+            return Ok(head.prev_routing.clone());
+        }
+        let Some((previous_head_id, previous_snapshot)) = &head.prev else {
+            return Ok(RemoteRouting::default());
+        };
+        let pinned = self
+            .storage
+            .transport()
+            .pinned_messages(self.storage.channel())
+            .await?;
+        let Some(previous_head) = pinned.into_iter().find_map(|message| {
+            if message.id != *previous_head_id {
+                return None;
+            }
+            let previous = message
+                .text
+                .strip_prefix(HEAD_PREFIX)
+                .and_then(|json| serde_json::from_str::<Head>(json).ok())
+                .filter(|previous| previous.v == 1 && previous.snapshot == *previous_snapshot)?;
+            Some(previous)
+        }) else {
+            return Ok(RemoteRouting::default());
+        };
+        previous_head.routing.validate()?;
+        Ok(previous_head.routing)
+    }
+
     /// The catalog database bytes of the latest intact snapshot; falls back to the previous
     /// one when the latest is damaged.
     pub async fn restore(&self) -> Result<Vec<u8>, SnapshotError> {
@@ -267,19 +345,27 @@ impl<T: Transport> SnapshotStore<T> {
     /// Restore catalog bytes together with the routes belonging to the snapshot that succeeded.
     pub async fn restore_with_routing(&self) -> Result<(Vec<u8>, RemoteRouting), SnapshotError> {
         let (_, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
-        match self.fetch(&head.snapshot).await {
+        let latest = self
+            .fetch(&head.snapshot)
+            .await
+            .and_then(|bytes| unpack_payload(bytes, head.routing.clone()));
+        match latest {
             Err(
-                e @ (SnapshotError::Corrupt(_) | SnapshotError::BadFormat | SnapshotError::Decrypt),
+                e @ (SnapshotError::Corrupt(_)
+                | SnapshotError::BadFormat
+                | SnapshotError::Decrypt
+                | SnapshotError::RoutingTooLarge),
             ) => match &head.prev {
-                Some((_, prev)) => self
-                    .fetch(prev)
-                    .await
-                    .map(|bytes| (bytes, head.prev_routing.clone()))
-                    .map_err(|_| e),
+                Some((_, prev)) => {
+                    let routing = self.previous_routing(&head).await?;
+                    self.fetch(prev)
+                        .await
+                        .and_then(|bytes| unpack_payload(bytes, routing))
+                        .map_err(|_| e)
+                }
                 None => Err(e),
             },
-            Ok(bytes) => Ok((bytes, head.routing)),
-            Err(e) => Err(e),
+            result => result,
         }
     }
 

@@ -233,6 +233,223 @@ async fn route_metadata_tracks_the_restored_snapshot_and_its_fallback() {
     assert_eq!(routing, first_routing);
 }
 
+#[tokio::test]
+async fn a_legacy_fallback_keeps_its_routes_when_a_new_encrypted_snapshot_is_damaged() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let k = key();
+    let (transport, store, primary_id) = store(Some(k.clone()));
+    let archive = transport
+        .seed_channel("Legacy archive", "user-owned")
+        .channel;
+    let legacy_catalog = catalog(20);
+    let legacy_document = encode(&legacy_catalog, Some(&k)).unwrap();
+    let (legacy_snapshot, hash) = store
+        .storage
+        .put_tagged(
+            "snapshot",
+            legacy_document.len() as u64,
+            &legacy_document[..],
+        )
+        .await
+        .unwrap();
+    let mut legacy_routes = BTreeMap::new();
+    legacy_routes.insert(
+        "Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+        },
+    );
+    let legacy_head = Head {
+        v: 1,
+        seq: 1,
+        time: 1,
+        snapshot: SnapshotRef {
+            msg: legacy_snapshot.id,
+            len: legacy_document.len() as u64,
+            b3: hex(&hash),
+        },
+        encrypted: true,
+        prev: None,
+        routing: RemoteRouting {
+            folder_channels: legacy_routes,
+            known_channels: vec![archive],
+        },
+        prev_routing: RemoteRouting::default(),
+    };
+    let legacy_head_message = transport
+        .send_text(
+            ChannelRef_of(primary_id),
+            &format!(
+                "{HEAD_PREFIX}{}",
+                serde_json::to_string(&legacy_head).unwrap()
+            ),
+        )
+        .await
+        .unwrap();
+    transport
+        .pin_message(ChannelRef_of(primary_id), legacy_head_message.id)
+        .await
+        .unwrap();
+
+    let mut current_routes = BTreeMap::new();
+    current_routes.insert(
+        "Current".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+        },
+    );
+    let current_routing = RemoteRouting {
+        folder_channels: current_routes,
+        known_channels: vec![archive],
+    };
+    let current_head = store
+        .publish_with_routing(&catalog(30), current_routing)
+        .await
+        .unwrap();
+    let current_document = transport
+        .get_message(ChannelRef_of(primary_id), current_head.snapshot.msg)
+        .await
+        .unwrap()
+        .unwrap()
+        .doc
+        .unwrap();
+    transport.corrupt_document(current_document.id, 60);
+
+    let (restored, restored_routing) = store.restore_with_routing().await.unwrap();
+    assert_eq!(restored, legacy_catalog);
+    assert_eq!(restored_routing.folder_channels["Archive"].channel, archive);
+}
+
+#[tokio::test]
+async fn encrypted_folder_routes_are_not_exposed_in_the_plaintext_head() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let k = key();
+    let (transport, store, primary_id) = store(Some(k));
+    let archive = transport
+        .seed_channel("Private archive", "user-owned")
+        .channel;
+    let mut folder_channels = BTreeMap::new();
+    folder_channels.insert(
+        "/Private Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+        },
+    );
+    let routing = RemoteRouting {
+        folder_channels,
+        known_channels: vec![archive],
+    };
+
+    store
+        .publish_with_routing(&catalog(20), routing.clone())
+        .await
+        .unwrap();
+    let mut current_folders = BTreeMap::new();
+    current_folders.insert(
+        "/Current Private Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+        },
+    );
+    let current_routing = RemoteRouting {
+        folder_channels: current_folders,
+        known_channels: vec![archive],
+    };
+    store
+        .publish_with_routing(&catalog(30), current_routing.clone())
+        .await
+        .unwrap();
+    let (head_id, head) = store.latest().await.unwrap().unwrap();
+    let plaintext_head = transport.message_text(primary_id, head_id).unwrap();
+    assert_eq!(head.routing, RemoteRouting::default());
+    assert_eq!(head.prev_routing, RemoteRouting::default());
+    assert!(!plaintext_head.contains("Private Archive"));
+    assert!(!plaintext_head.contains("Current Private Archive"));
+    assert!(!plaintext_head.contains(&archive.access_hash.to_string()));
+    let encrypted_document = transport
+        .document_bytes(primary_id, head.snapshot.msg)
+        .unwrap();
+    assert!(
+        !encrypted_document
+            .windows("Private Archive".len())
+            .any(|window| window == b"Private Archive")
+    );
+    let access_hash_field = format!("\"access_hash\":{}", archive.access_hash);
+    assert!(
+        !encrypted_document
+            .windows(access_hash_field.len())
+            .any(|window| window == access_hash_field.as_bytes())
+    );
+
+    let keyless_storage = TelegramStorage::new(
+        transport.clone(),
+        ChannelRef_of(primary_id),
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let keyless = SnapshotStore::new(keyless_storage, None);
+    assert!(matches!(
+        keyless.restore_with_routing().await,
+        Err(SnapshotError::KeyRequired)
+    ));
+    let (restored, restored_routing) = store.restore_with_routing().await.unwrap();
+    assert_eq!(restored, catalog(30));
+    assert_eq!(restored_routing, current_routing);
+}
+
+#[tokio::test]
+async fn snapshot_publication_rejects_oversized_route_history() {
+    use crate::transport::{ChannelRef, ChannelRoute};
+    use std::collections::BTreeMap;
+
+    let (_transport, store, _) = store(None);
+    let routing = RemoteRouting {
+        folder_channels: BTreeMap::new(),
+        known_channels: (0..=MAX_ROUTING_ENTRIES)
+            .map(|index| ChannelRef {
+                id: index as i64,
+                access_hash: index as i64 + 1,
+            })
+            .collect(),
+    };
+
+    assert!(matches!(
+        store.publish_with_routing(&catalog(1), routing).await,
+        Err(SnapshotError::RoutingTooLarge)
+    ));
+
+    let routing = RemoteRouting {
+        folder_channels: (0..=MAX_ROUTING_ENTRIES)
+            .map(|index| {
+                let id = index as i64 + 1;
+                (
+                    format!("Archive-{index}"),
+                    ChannelRoute {
+                        dialog_id: id,
+                        channel: ChannelRef {
+                            id,
+                            access_hash: id * 7,
+                        },
+                    },
+                )
+            })
+            .collect(),
+        known_channels: Vec::new(),
+    };
+    assert!(matches!(
+        store.publish_with_routing(&catalog(1), routing).await,
+        Err(SnapshotError::RoutingTooLarge)
+    ));
+}
+
 #[allow(non_snake_case)]
 fn ChannelRef_of(id: i64) -> crate::transport::ChannelRef {
     crate::transport::ChannelRef {
