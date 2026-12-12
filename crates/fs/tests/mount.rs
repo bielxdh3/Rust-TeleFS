@@ -1,0 +1,646 @@
+//! Windows integration tests. The volume is served by a SEPARATE process (`telefs-fs-host`) at a
+//! directory mount point under the target dir; these tests are pure clients and never serve or
+//! mount anything themselves. The host has a 30 s watchdog and the parent kills it on timeout,
+//! so a hung file system can never take a test process down with it. They skip (pass) when WinFsp
+//! is absent. See `hygiene.rs` for the rules enforced on this file.
+#![cfg(windows)]
+
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+use telefs_fs::host::parse_bye;
+use telefs_fs::winfsp_available;
+
+static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct Fx {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    root: PathBuf,
+    _state: tempfile::TempDir,
+}
+
+/// Starts a host serving a fresh in-memory volume. `None` = WinFsp missing (skip).
+fn host(part_size: u64, drain_ms: u64) -> Option<Fx> {
+    if !winfsp_available() {
+        eprintln!("WinFsp not installed: skipping");
+        return None;
+    }
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(&base).unwrap();
+    let state = tempfile::tempdir_in(&base).unwrap();
+    let root = base.join(format!(
+        "mnt-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir(&root); // the mount point must not exist; its parent does
+    let mut child = Command::new(env!("CARGO_BIN_EXE_telefs-fs-host"))
+        .args([
+            "--mount",
+            root.to_str().unwrap(),
+            "--state",
+            state.path().to_str().unwrap(),
+        ])
+        .args([
+            "--part-size",
+            &part_size.to_string(),
+            "--drain-ms",
+            &drain_ms.to_string(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn telefs-fs-host");
+    let stdin = child.stdin.take();
+    let out = child.stdout.take().unwrap();
+    let (tx, lines) = channel();
+    std::thread::spawn(move || {
+        for l in BufReader::new(out).lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    let mut fx = Fx {
+        child,
+        stdin,
+        lines,
+        root,
+        _state: state,
+    };
+    match fx.lines.recv_timeout(Duration::from_secs(20)) {
+        Ok(l) if l == "READY" => Some(fx),
+        other => {
+            fx.kill();
+            panic!("host did not become ready: {other:?}");
+        }
+    }
+}
+
+fn mount(part_size: u64) -> Option<Fx> {
+    host(part_size, 10_000)
+}
+
+impl Fx {
+    fn p(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    /// Path that bypasses Win32 name normalisation (reserved names, trailing dots).
+    fn raw(&self, rel: &str) -> PathBuf {
+        PathBuf::from(format!(r"\\?\{}\{}", self.root.display(), rel))
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && self.child.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn send(&mut self, line: &str) {
+        let s = self.stdin.as_mut().expect("stdin open");
+        writeln!(s, "{line}").unwrap();
+        s.flush().unwrap();
+    }
+
+    fn wait_line(&self, prefix: &str, secs: u64) -> String {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            match self
+                .lines
+                .recv_timeout(end.saturating_duration_since(Instant::now()))
+            {
+                Ok(l) if l.starts_with(prefix) => return l,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    panic!("no {prefix:?} line from the host")
+                }
+            }
+        }
+    }
+
+    /// Asks the host to unmount and exit. Returns its drain report; kills it on timeout.
+    fn finish(&mut self) -> (bool, usize) {
+        self.send("quit");
+        self.stdin = None;
+        let bye = self.wait_line("BYE", 25);
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end && self.child.try_wait().ok().flatten().is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.kill();
+        }
+        parse_bye(&bye).expect("BYE line")
+    }
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            self.stdin = None; // EOF = quit
+            let end = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < end && self.child.try_wait().ok().flatten().is_none() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if self.child.try_wait().ok().flatten().is_none() {
+                self.kill();
+            }
+        }
+    }
+}
+
+fn pattern(n: usize) -> Vec<u8> {
+    (0..n)
+        .map(|i| (i.wrapping_mul(31) ^ (i >> 7)) as u8)
+        .collect()
+}
+
+macro_rules! fx {
+    ($e:expr) => {
+        match $e {
+            Some(f) => f,
+            None => return,
+        }
+    };
+}
+
+#[test]
+fn create_write_read_overwrite_append() {
+    let fx = fx!(mount(1 << 20));
+    let f = fx.p("a.txt");
+    fs::write(&f, b"hello").unwrap();
+    assert_eq!(fs::read(&f).unwrap(), b"hello");
+    assert_eq!(fs::metadata(&f).unwrap().len(), 5);
+
+    fs::write(&f, b"HI").unwrap(); // overwrite truncates
+    assert_eq!(fs::read(&f).unwrap(), b"HI");
+
+    let mut h = OpenOptions::new().append(true).open(&f).unwrap(); // write-to-EOF
+    h.write_all(b"-more").unwrap();
+    h.write_all(b"-end").unwrap();
+    drop(h);
+    assert_eq!(fs::read(&f).unwrap(), b"HI-more-end");
+
+    let mut h = OpenOptions::new().read(true).write(true).open(&f).unwrap();
+    h.seek(SeekFrom::Start(3)).unwrap();
+    h.write_all(b"MORE").unwrap();
+    let mut s = String::new();
+    h.seek(SeekFrom::Start(0)).unwrap();
+    h.read_to_string(&mut s).unwrap();
+    assert_eq!(s, "HI-MORE-end");
+
+    assert!(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&f)
+            .is_err(),
+        "create_new on existing"
+    );
+    assert!(fs::read(fx.p("missing")).is_err());
+}
+
+#[test]
+fn rename_replace_and_case_only() {
+    let fx = fx!(mount(1 << 20));
+    fs::write(fx.p("one.txt"), b"1").unwrap();
+    fs::write(fx.p("two.txt"), b"2").unwrap();
+    fs::rename(fx.p("one.txt"), fx.p("three.txt")).unwrap();
+    assert!(!fx.p("one.txt").exists());
+    assert_eq!(fs::read(fx.p("three.txt")).unwrap(), b"1");
+
+    fs::rename(fx.p("three.txt"), fx.p("THREE.txt")).unwrap(); // case-only
+    let names: Vec<_> = fs::read_dir(&fx.root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert!(names.contains(&"THREE.txt".to_string()), "{names:?}");
+    assert!(!names.contains(&"three.txt".to_string()), "{names:?}");
+
+    fs::rename(fx.p("THREE.txt"), fx.p("two.txt")).unwrap(); // replace
+    assert_eq!(fs::read(fx.p("two.txt")).unwrap(), b"1");
+
+    fs::create_dir(fx.p("d")).unwrap();
+    fs::rename(fx.p("two.txt"), fx.p("d").join("moved.txt")).unwrap();
+    fs::rename(fx.p("d"), fx.p("e")).unwrap();
+    assert_eq!(fs::read(fx.p("e").join("moved.txt")).unwrap(), b"1");
+    fs::create_dir(fx.p("f")).unwrap();
+    assert!(
+        fs::rename(fx.p("e"), fx.p("f")).is_err(),
+        "replacing a directory is refused"
+    );
+}
+
+#[test]
+fn delete_files_and_directories() {
+    let fx = fx!(mount(1 << 20));
+    fs::create_dir_all(fx.p("dir").join("sub")).unwrap();
+    fs::write(fx.p("dir").join("sub").join("x"), b"x").unwrap();
+    assert!(
+        fs::remove_dir(fx.p("dir")).is_err(),
+        "non-empty dir must not be removed"
+    );
+    assert!(fs::remove_dir(fx.p("dir").join("sub")).is_err());
+    fs::remove_file(fx.p("dir").join("sub").join("x")).unwrap();
+    fs::remove_dir(fx.p("dir").join("sub")).unwrap();
+    fs::remove_dir(fx.p("dir")).unwrap();
+    assert!(!fx.p("dir").exists());
+
+    fs::create_dir_all(fx.p("tree").join("a").join("b")).unwrap();
+    fs::write(fx.p("tree").join("a").join("b").join("f"), b"f").unwrap();
+    fs::remove_dir_all(fx.p("tree")).unwrap();
+    assert!(!fx.p("tree").exists());
+
+    fs::write(fx.p("busy"), b"data").unwrap();
+    let h = fs::File::open(fx.p("busy")).unwrap();
+    fs::remove_file(fx.p("busy")).unwrap();
+    drop(h);
+    assert!(!fx.p("busy").exists());
+    assert!(fs::remove_file(fx.p("busy")).is_err());
+}
+
+#[test]
+fn truncate_and_extend() {
+    let fx = fx!(mount(1 << 20));
+    let f = fx.p("t.bin");
+    fs::write(&f, pattern(10_000)).unwrap();
+    let h = OpenOptions::new().write(true).open(&f).unwrap();
+    h.set_len(100).unwrap();
+    assert_eq!(fs::metadata(&f).unwrap().len(), 100);
+    h.set_len(5000).unwrap();
+    drop(h);
+    let d = fs::read(&f).unwrap();
+    assert_eq!(d.len(), 5000);
+    assert_eq!(&d[..100], &pattern(10_000)[..100]);
+    assert!(d[100..].iter().all(|&b| b == 0), "extension is zero filled");
+    fs::write(&f, b"").unwrap();
+    assert_eq!(fs::metadata(&f).unwrap().len(), 0);
+}
+
+#[test]
+fn invalid_and_reserved_names_are_rejected() {
+    let fx = fx!(mount(1 << 20));
+    for name in [
+        "CON",
+        "nul.txt",
+        "COM1",
+        "LPT9.log",
+        "trailing.",
+        "space ",
+        "q?x",
+        "a*b",
+    ] {
+        assert!(
+            fs::write(fx.raw(name), b"x").is_err(),
+            "{name} must be rejected"
+        );
+    }
+    assert_eq!(
+        fs::read_dir(&fx.root).unwrap().count(),
+        0,
+        "nothing was created"
+    );
+    fs::write(fx.p("normal.txt"), b"ok").unwrap();
+    assert!(fs::write(fx.p(&"x".repeat(255)), b"1").is_ok());
+    assert!(fs::write(fx.p(&"y".repeat(256)), b"1").is_err());
+}
+
+#[test]
+fn large_file_across_parts() {
+    let mut fx = fx!(mount(64 * 1024)); // tiny parts: 3 MiB is 48 parts
+    let data = pattern(3 * 1024 * 1024 + 123);
+    let f = fx.p("big.bin");
+    {
+        let mut h = fs::File::create(&f).unwrap();
+        for c in data.chunks(100_000) {
+            h.write_all(c).unwrap();
+        }
+    }
+    assert_eq!(fs::read(&f).unwrap(), data);
+    fx.send("uploads"); // every part goes to the (in-memory) remote
+    let n: usize = fx
+        .wait_line("UPLOADS", 20)
+        .trim_start_matches("UPLOADS ")
+        .parse()
+        .unwrap();
+    assert!(n > 0);
+    let mut h = fs::File::open(&f).unwrap();
+    h.seek(SeekFrom::Start(3 * 64 * 1024 - 7)).unwrap();
+    let mut buf = vec![0u8; 20];
+    h.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, data[3 * 64 * 1024 - 7..3 * 64 * 1024 + 13]);
+    assert_eq!(fs::read(&f).unwrap(), data);
+}
+
+#[test]
+fn simultaneous_handles_and_threads() {
+    let fx = fx!(mount(1 << 20));
+    let f = fx.p("shared.bin");
+    let mut w = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&f)
+        .unwrap();
+    let mut r = OpenOptions::new().read(true).open(&f).unwrap();
+    w.write_all(b"abcdef").unwrap();
+    w.flush().unwrap();
+    let mut s = String::new();
+    r.read_to_string(&mut s).unwrap();
+    assert_eq!(s, "abcdef");
+
+    let root = fx.root.clone();
+    let hs: Vec<_> = (0..3)
+        .map(|t| {
+            let root = root.clone();
+            std::thread::spawn(move || {
+                for i in 0..4 {
+                    let p = root.join(format!("t{t}_{i}.bin"));
+                    let d = pattern(1000 + t * 100 + i);
+                    fs::write(&p, &d).unwrap();
+                    assert_eq!(fs::read(&p).unwrap(), d);
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    assert_eq!(fs::read_dir(&fx.root).unwrap().count(), 3 * 4 + 1);
+}
+
+#[test]
+fn directory_listing_of_many_entries() {
+    let fx = fx!(mount(1 << 20));
+    fs::create_dir(fx.p("many")).unwrap();
+    for i in 0..60 {
+        fs::File::create(fx.p("many").join(format!("file_{i:04}.txt"))).unwrap();
+    }
+    let mut names: Vec<_> = fs::read_dir(fx.p("many"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 60);
+    assert_eq!(names[0], "file_0000.txt");
+    assert_eq!(names[59], "file_0059.txt");
+}
+
+#[test]
+fn attributes_and_listing() {
+    let fx = fx!(mount(1 << 20));
+    fs::write(fx.p("f"), vec![1u8; 10_000]).unwrap();
+    let out = Command::new("cmd")
+        .args(["/c", &format!("dir /b {}\\*", fx.root.display())])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.trim() == "f")
+    );
+    let m = fs::metadata(fx.p("f")).unwrap();
+    assert!(m.is_file() && m.len() == 10_000);
+    assert!(fs::metadata(&fx.root).unwrap().is_dir());
+}
+
+#[test]
+fn cmd_client() {
+    let fx = fx!(mount(1 << 20));
+    let mp = fx.root.display().to_string();
+    let c = Command::new("cmd")
+        .args([
+            "/c",
+            &format!("echo from-cmd> {mp}\\c.txt && type {mp}\\c.txt && dir /b {mp}\\*"),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let t = String::from_utf8_lossy(&c.stdout).to_string();
+    assert!(
+        t.contains("from-cmd") && t.contains("c.txt"),
+        "stdout={t} stderr={}",
+        String::from_utf8_lossy(&c.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(fx.p("c.txt")).unwrap().trim(),
+        "from-cmd"
+    );
+}
+
+const PS_EXE: &str = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+
+/// Run a PowerShell script with a deadline. `None` = it did not finish (killed).
+fn ps_run(script: &str, secs: u64) -> Option<std::process::Output> {
+    let mut c = Command::new(PS_EXE)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if c.try_wait().ok()?.is_some() {
+            return c.wait_with_output().ok();
+        }
+        if Instant::now() > end {
+            let _ = c.kill();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// PowerShell can be very slow to start on some machines. The host only lives 30 s, so the
+/// PowerShell checks run only when it starts in a few seconds (probed BEFORE anything is mounted).
+fn powershell_fast_enough() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        let ok =
+            ps_run("'ok'", 8).is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("ok"));
+        if !ok {
+            eprintln!("PowerShell starts too slowly here: PowerShell checks skipped");
+        }
+        ok
+    })
+}
+
+#[test]
+fn powershell_client() {
+    if !powershell_fast_enough() {
+        return;
+    }
+    let fx = fx!(mount(1 << 20));
+    let mp = fx.root.display().to_string();
+    let Some(ps) = ps_run(
+        &format!(
+            "Set-Content -LiteralPath '{mp}\\p.txt' -Value 'from-ps'; \
+             Get-ChildItem -LiteralPath '{mp}' | ForEach-Object {{ $_.Name }}; \
+             [IO.File]::ReadAllText('{mp}\\p.txt'); \
+             Remove-Item -LiteralPath '{mp}\\p.txt'"
+        ),
+        20,
+    ) else {
+        eprintln!("PowerShell did not finish in 20 s: skipped");
+        return;
+    };
+    let t = String::from_utf8_lossy(&ps.stdout).to_string();
+    assert!(
+        t.contains("from-ps") && t.contains("p.txt"),
+        "stdout={t} stderr={}",
+        String::from_utf8_lossy(&ps.stderr)
+    );
+    assert!(!fx.p("p.txt").exists());
+}
+
+#[test]
+fn unmount_waits_for_open_handles() {
+    let mut fx = fx!(host(1 << 20, 300));
+    let h = fs::File::create(fx.p("held")).unwrap();
+    // handle still open: the host waits out the 300 ms drain, reports it, and exits cleanly
+    let (drained, left) = fx.finish();
+    assert!(!drained);
+    assert!(left >= 1);
+    drop(h);
+}
+
+#[test]
+fn directory_mount_point_is_removed_on_unmount() {
+    let mut fx = fx!(mount(1 << 20));
+    fs::write(fx.p("hello.txt"), b"in a directory mount").unwrap();
+    assert_eq!(
+        fs::read(fx.p("hello.txt")).unwrap(),
+        b"in a directory mount"
+    );
+    let (drained, _) = fx.finish();
+    assert!(drained);
+    assert!(!fx.p("hello.txt").exists());
+}
+
+/// Regression: every open must get its own FileContext and exactly one Close. With the volume
+/// flag UmFileContextIsUserContext2 unset, WinFsp treats the context as a shared file node, so
+/// overlapping opens of one name crashed or hung (heap corruption at teardown in the spike).
+#[test]
+fn overlapping_opens_and_closes_of_the_same_file_and_directory() {
+    let mut fx = fx!(mount(1 << 20));
+    fs::create_dir(fx.p("d")).unwrap();
+    fs::write(fx.p("d").join("shared.txt"), b"shared").unwrap();
+    let (file, dir) = (fx.p("d").join("shared.txt"), fx.p("d"));
+    let hs: Vec<_> = (0..3)
+        .map(|t| {
+            let (file, dir) = (file.clone(), dir.clone());
+            std::thread::spawn(move || {
+                for i in 0..8 {
+                    let a = fs::File::open(&file).unwrap();
+                    let b = fs::File::open(&file).unwrap();
+                    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+                    let mut s = String::new();
+                    (&b).read_to_string(&mut s).unwrap();
+                    assert_eq!(s, "shared");
+                    if (t + i) % 2 == 0 {
+                        drop(a);
+                        drop(b);
+                    } else {
+                        drop(b);
+                        drop(a);
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    let (drained, left) = fx.finish();
+    assert!(
+        drained,
+        "every open must have been closed exactly once (left {left})"
+    );
+}
+
+/// Regression (review COR-02): concurrent appends from several handles must lose nothing.
+#[test]
+fn concurrent_appends_from_several_handles_lose_nothing() {
+    let fx = fx!(mount(1 << 20));
+    let f = fx.p("log.txt");
+    fs::write(&f, b"").unwrap();
+    const THREADS: usize = 4;
+    const RECORDS: usize = 60;
+    let hs: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let f = f.clone();
+            std::thread::spawn(move || {
+                let mut h = OpenOptions::new().append(true).open(&f).unwrap();
+                let mut rec = vec![b'A' + t as u8; 63];
+                rec.push(b'\n');
+                for _ in 0..RECORDS {
+                    h.write_all(&rec).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap();
+    }
+    let data = fs::read(&f).unwrap();
+    assert_eq!(data.len(), THREADS * RECORDS * 64, "appends were lost");
+    let mut seen = [0usize; THREADS];
+    for line in data.chunks(64) {
+        assert_eq!(line[63], b'\n');
+        assert!(line[..63].iter().all(|&b| b == line[0]), "torn record");
+        seen[(line[0] - b'A') as usize] += 1;
+    }
+    assert_eq!(seen, [RECORDS; THREADS]);
+}
+
+/// Review COR-06 (documented limitation): SetSecurity is not implemented; trying to change
+/// permissions must leave the file and the volume working.
+#[test]
+fn changing_permissions_does_not_break_the_volume() {
+    let fx = fx!(mount(1 << 20));
+    fs::write(fx.p("acl.txt"), b"x").unwrap();
+    let out = Command::new("icacls")
+        .arg(fx.p("acl.txt"))
+        .args(["/grant", "Everyone:R"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    eprintln!("icacls exit status: {:?}", out.status);
+    assert_eq!(fs::read(fx.p("acl.txt")).unwrap(), b"x");
+}
+
+/// Repeated start/stop of a host. Each cycle is a fresh process with its own 30 s watchdog.
+#[test]
+fn ten_host_cycles() {
+    if !winfsp_available() {
+        return;
+    }
+    for i in 0..10 {
+        let mut fx = fx!(mount(1 << 20));
+        let f = fx.p("cycle.txt");
+        fs::write(&f, format!("cycle {i}")).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), format!("cycle {i}"));
+        let _ = fs::read_dir(&fx.root).unwrap().count();
+        if i % 2 == 0 {
+            let _ = Command::new("cmd")
+                .args(["/c", &format!("dir {}", fx.root.display())])
+                .stdin(Stdio::null())
+                .output();
+        }
+        let (drained, left) = fx.finish();
+        assert!(drained, "cycle {i}: {left} handles left");
+        assert!(!f.exists(), "cycle {i}: mount point must be gone");
+    }
+}

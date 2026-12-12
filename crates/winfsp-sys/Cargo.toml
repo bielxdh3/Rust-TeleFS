@@ -1,0 +1,11 @@
+[package]
+name = "winfsp-sys"
+version = "0.1.0"
+description = "Minimal hand-written FFI for WinFsp, loading winfsp-x64.dll at run time (no GPL crate)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Intentionally no dependencies: std plus a few hand-declared Win32 externs.
+[dependencies]

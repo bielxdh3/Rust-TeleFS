@@ -1,0 +1,112 @@
+//! Protocol and policy of `telefs-fs-host`, the separate process that serves a volume for tests.
+//!
+//! Why a separate process: a process that serves a WinFsp volume must never do I/O on that same
+//! volume. If its dispatcher stops, the client thread stays blocked in the kernel on a request
+//! the dead server will never answer, and the whole process becomes unkillable. So tests are
+//! pure clients; the host only mounts, waits and unmounts, and a watchdog bounds its lifetime.
+
+use std::time::{Duration, Instant};
+
+/// Hard limit on a host's lifetime: it unmounts and exits by then.
+pub const WATCHDOG: Duration = Duration::from_secs(30);
+/// How long the host waits for `unmount` before it terminates itself.
+pub const UNMOUNT_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Mount points must be directories. Drive letters (`X:`, `*:`, `*`) are refused for tests/spikes.
+pub fn is_drive_letter_mount(mount_point: &str) -> bool {
+    let m = mount_point.trim_end_matches(['\\', '/']);
+    m == "*"
+        || (m.len() == 2
+            && m.ends_with(':')
+            && m.chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '*'))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Run the volume's upload queue and answer `UPLOADS <n>`.
+    Uploads,
+    /// Unmount and exit; answer `BYE drained=<bool> left=<n>`.
+    Quit,
+    Unknown(String),
+}
+
+pub fn parse_command(line: &str) -> Command {
+    match line.trim() {
+        "uploads" => Command::Uploads,
+        "quit" => Command::Quit,
+        other => Command::Unknown(other.to_owned()),
+    }
+}
+
+pub fn format_bye(drained: bool, left: usize) -> String {
+    format!("BYE drained={drained} left={left}")
+}
+
+pub fn parse_bye(line: &str) -> Option<(bool, usize)> {
+    let rest = line.strip_prefix("BYE drained=")?;
+    let (d, l) = rest.split_once(" left=")?;
+    Some((d.parse().ok()?, l.trim().parse().ok()?))
+}
+
+/// Fixed deadline measured from creation.
+pub struct Watchdog {
+    deadline: Instant,
+}
+
+impl Watchdog {
+    pub fn new(limit: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + limit,
+        }
+    }
+
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    pub fn expired(&self) -> bool {
+        self.remaining().is_zero()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drive_letters_are_refused_directories_are_not() {
+        for m in ["X:", "x:", "*:", "*", "Z:\\", "w:/"] {
+            assert!(is_drive_letter_mount(m), "{m}");
+        }
+        for m in [
+            r"C:\work\target\tmp\mnt",
+            "target/tmp/mnt",
+            r"D:\a\Rust-TeleFS\mnt",
+            "mnt",
+        ] {
+            assert!(!is_drive_letter_mount(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn commands_and_bye_round_trip() {
+        assert_eq!(parse_command("uploads\r\n"), Command::Uploads);
+        assert_eq!(parse_command(" quit "), Command::Quit);
+        assert_eq!(parse_command("rm -rf"), Command::Unknown("rm -rf".into()));
+        assert_eq!(parse_bye(&format_bye(true, 0)), Some((true, 0)));
+        assert_eq!(parse_bye(&format_bye(false, 3)), Some((false, 3)));
+        assert_eq!(parse_bye("READY"), None);
+    }
+
+    #[test]
+    fn watchdog_expires() {
+        let w = Watchdog::new(Duration::from_millis(30));
+        assert!(!w.expired());
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(w.expired());
+        assert_eq!(w.remaining(), Duration::ZERO);
+        assert!(WATCHDOG <= Duration::from_secs(30));
+    }
+}

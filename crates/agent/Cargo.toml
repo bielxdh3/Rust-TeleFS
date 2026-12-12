@@ -1,0 +1,38 @@
+[package]
+name = "telefs-agent"
+version = "0.1.0"
+description = "Per-user TeleFS agent: owns the volumes, mounts them, uploads in the background, serves local IPC"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "telefs_agent"
+
+[[bin]]
+name = "teledisco-agent"
+path = "src/main.rs"
+
+[dependencies]
+telefs-core = { path = "../core", version = "0.1.0" }
+telefs-telegram = { path = "../telegram", version = "0.1.0" }
+telefs-ipc = { path = "../ipc", version = "0.1.0" }
+telefs-boot = { path = "../boot", version = "0.1.0" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt-multi-thread", "signal", "macros"] }
+tokio-util.workspace = true
+getrandom.workspace = true
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+tracing-appender = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+telefs-fs = { path = "../fs", version = "0.1.0" }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

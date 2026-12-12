@@ -1,0 +1,25 @@
+[package]
+name = "telefs-fs"
+version = "0.1.0"
+description = "WinFsp adapter: exposes a telefs-core Volume as a Windows drive"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+telefs-core = { path = "../core", version = "0.1.0" }
+tokio.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+winfsp-sys = { path = "../winfsp-sys", version = "0.1.0" }
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
