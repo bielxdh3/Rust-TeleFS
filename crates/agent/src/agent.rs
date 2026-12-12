@@ -10,7 +10,9 @@ use crate::drive::{
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
+use crate::snapshots::{self, Ledger};
 use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use telefs_core::crypto::{KdfParams, MasterKey, change_password, create_key, unlock_key};
@@ -21,7 +23,7 @@ use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthState};
 use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
-use telefs_telegram::snapshot::{SnapshotStore, catalog_bytes};
+use telefs_telegram::snapshot::{Head, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::transport::{ChannelRef, Transport};
 use tokio::sync::broadcast;
@@ -83,6 +85,76 @@ struct Running<T: Transport> {
 struct Drive<T: Transport> {
     rec: Mutex<DriveRecord>,
     run: tokio::sync::Mutex<Running<T>>,
+    /// One catalog snapshot publication at a time (periodic and on request), so the ledger and the
+    /// snapshot floor are updated in the order the head moved.
+    snap: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<T: Transport> Drive<T> {
+    fn new(rec: DriveRecord) -> Self {
+        Self {
+            rec: Mutex::new(rec),
+            run: tokio::sync::Mutex::new(Running::empty()),
+            snap: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+}
+
+/// Everything one snapshot publication needs.
+struct SnapCtx<T: Transport> {
+    volume: Vol<T>,
+    storage: TelegramStorage<T>,
+    key: Option<MasterKey>,
+    tmp: PathBuf,
+    ledger: PathBuf,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl<T: Transport> SnapCtx<T> {
+    /// Export the catalog and publish it as the new head, keeping the volume's snapshot floor at
+    /// or below the export time of every snapshot that may be retained remotely: lowered before
+    /// the export (the new snapshot references parts that may become obsolete meanwhile), raised
+    /// only once the publication has retired the oldest snapshot.
+    async fn publish(&self) -> Result<Head, String> {
+        let _one = self.lock.lock().await;
+        let ledger = Ledger::load(&self.ledger).exporting(snapshots::now_ms());
+        ledger.save(&self.ledger)?;
+        self.volume
+            .set_snapshot_floor(ledger.floor())
+            .map_err(|e| e.to_string())?;
+        let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
+        let (export_ms, bytes) = tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
+            .await
+            .map_err(|e| e.to_string())??;
+        let head = SnapshotStore::new(self.storage.clone(), self.key.clone())
+            .publish(&bytes)
+            .await
+            .map_err(|e| e.to_string())?;
+        let next = ledger.published(
+            export_ms,
+            head.snapshot.msg,
+            head.prev.as_ref().map(|(_, s)| s.msg),
+        );
+        next.save(&self.ledger)?;
+        self.volume
+            .set_snapshot_floor(next.floor())
+            .map_err(|e| e.to_string())?;
+        Ok(head)
+    }
+}
+
+/// Export the published catalog state to a temporary file in `tmp` and read it back, with the
+/// time the copy was taken.
+fn export_catalog<S: telefs_core::storage::RemoteStorage>(
+    vol: &Volume<S>,
+    tmp: &Path,
+) -> Result<(i64, Vec<u8>), String> {
+    std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
+    let path = tmp.join(format!("snapshot-{}.db", new_drive_id()));
+    let taken = vol.export_catalog(&path).map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&path);
+    Ok((taken, bytes?))
 }
 
 pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
@@ -210,17 +282,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         ));
         let mut map = BTreeMap::new();
         for rec in load_drives(&paths.drives_file())? {
-            let locked_key = None;
-            map.insert(
-                rec.id.clone(),
-                Arc::new(Drive {
-                    rec: Mutex::new(rec),
-                    run: tokio::sync::Mutex::new(Running {
-                        key: locked_key,
-                        ..Running::empty()
-                    }),
-                }),
-            );
+            // encrypted drives start without their key (locked)
+            map.insert(rec.id.clone(), Arc::new(Drive::new(rec)));
         }
         let agent = Arc::new(Self {
             transport,
@@ -293,6 +356,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .map(|d| lock(&d.rec).clone())
             .collect();
         save_drives(&self.paths.drives_file(), &recs).map_err(|e| err(ErrorCode::Internal, e))
+    }
+
+    fn ledger_path(&self, id: &str) -> PathBuf {
+        self.paths.drive_dir(id).join("snapshots.json")
+    }
+
+    fn snap_ctx(&self, d: &Drive<T>, run: &Running<T>) -> Option<SnapCtx<T>> {
+        let id = lock(&d.rec).id.clone();
+        Some(SnapCtx {
+            volume: run.volume.clone()?,
+            storage: run.storage.clone()?,
+            key: run.key.clone(),
+            tmp: self.paths.tmp_dir(),
+            ledger: self.ledger_path(&id),
+            lock: d.snap.clone(),
+        })
     }
 
     fn emit(&self, e: Event) {
@@ -391,19 +470,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         .await
         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
         .map_err(core_err)?;
+        // before anything can process deletions: parts retained snapshots reference must stay
+        volume
+            .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
+            .map_err(core_err)?;
         let mounter = self.mounter.clone();
         let (vol2, opts) = (volume.clone(), rec.options.clone());
         let mount = tokio::task::spawn_blocking(move || mounter.mount(vol2, &opts))
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
             .map_err(|e| err(ErrorCode::Internal, format!("mount failed: {e}")))?;
-        let tasks = self.spawn_background(
-            &rec.id,
-            volume.clone(),
-            storage.clone(),
-            run.key.clone(),
-            cancel.clone(),
-        );
+        let snap = SnapCtx {
+            volume: volume.clone(),
+            storage: storage.clone(),
+            key: run.key.clone(),
+            tmp: self.paths.tmp_dir(),
+            ledger: self.ledger_path(&rec.id),
+            lock: d.snap.clone(),
+        };
+        let tasks = self.spawn_background(&rec.id, volume.clone(), snap, cancel.clone());
         run.volume = Some(volume);
         run.storage = Some(storage);
         run.mount = Some(mount);
@@ -422,8 +507,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         &self,
         id: &str,
         volume: Vol<T>,
-        storage: TelegramStorage<T>,
-        key: Option<MasterKey>,
+        snap: SnapCtx<T>,
         cancel: CancellationToken,
     ) -> Vec<JoinHandle<()>> {
         let (tick, purge_every) = (self.timings.tick, self.timings.purge_every);
@@ -462,28 +546,26 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         });
         let snap = {
-            let (every, tmp) = (self.timings.snapshot_every, self.paths.tmp_dir());
-            let (events, id_s, vol) = (self.events.clone(), id.to_owned(), volume);
+            let every = self.timings.snapshot_every;
+            let (events, id_s) = (self.events.clone(), id.to_owned());
             tokio::spawn(async move {
-                let _ = std::fs::create_dir_all(&tmp);
-                let store = SnapshotStore::new(storage, key);
-                store
-                    .run_periodic(
-                        every,
-                        &cancel,
-                        move || catalog_bytes(&vol, &tmp),
-                        |r| match r {
-                            Ok(h) => tracing::info!("snapshot {} of {id_s} published", h.seq),
-                            Err(e) => {
-                                tracing::warn!("snapshot of {id_s} failed: {e}");
-                                let _ = events.send(Event::Notice {
-                                    drive: Some(id_s.clone()),
-                                    message: format!("snapshot failed: {e}"),
-                                });
-                            }
-                        },
-                    )
-                    .await;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(every) => {}
+                    }
+                    match snap.publish().await {
+                        Ok(h) => tracing::info!("snapshot {} of {id_s} published", h.seq),
+                        Err(e) => {
+                            tracing::warn!("snapshot of {id_s} failed: {e}");
+                            let _ = events.send(Event::Notice {
+                                drive: Some(id_s.clone()),
+                                message: format!("snapshot failed: {e}"),
+                            });
+                        }
+                    }
+                }
             })
         };
         vec![work, snap]
@@ -580,6 +662,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             ));
         }
         let cm = ChannelManager::new(self.transport.clone());
+        let fresh_channel = a.channel.is_none();
         let channel = match a.channel {
             Some(id) => {
                 let found = cm
@@ -620,10 +703,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             encrypted: false,
             encrypted_data: false,
         };
-        let d = Arc::new(Drive {
-            rec: Mutex::new(rec.clone()),
-            run: tokio::sync::Mutex::new(Running::empty()),
-        });
+        if fresh_channel {
+            // a channel made just now holds no snapshot: nothing needs to be kept for one
+            if let Err(e) = Ledger::default().save(&self.ledger_path(&rec.id)) {
+                tracing::warn!("cannot write the snapshot ledger of {}: {e}", rec.id);
+            }
+        }
+        let d = Arc::new(Drive::new(rec.clone()));
         {
             // checked again: another add may have taken the mount point while the channel was made
             let mut drives = lock(&self.drives);
@@ -760,23 +846,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn snapshot_now(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
         let d = self.need_drive(id)?;
-        let (vol, storage, key) = {
+        let ctx = {
             let r = d.run.lock().await;
-            match (&r.volume, &r.storage) {
-                (Some(v), Some(s)) => (v.clone(), s.clone(), r.key.clone()),
-                _ => return Err(err(ErrorCode::Conflict, "the drive is not mounted")),
-            }
+            self.snap_ctx(&d, &r)
+                .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?
         };
-        let tmp = self.paths.tmp_dir();
-        std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        let bytes = tokio::task::spawn_blocking(move || catalog_bytes(&vol, &tmp))
+        let head = ctx
+            .publish()
             .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
             .map_err(|e| err(ErrorCode::Internal, e))?;
-        let head = SnapshotStore::new(storage, key)
-            .publish(&bytes)
-            .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         Ok(ResponseBody::Snapshot(SnapshotInfo {
             message_id: head.snapshot.msg,
             size: head.snapshot.len,
