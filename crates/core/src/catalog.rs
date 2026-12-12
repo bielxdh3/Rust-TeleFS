@@ -164,6 +164,11 @@ fn rename(
         if !(replace && both_files) {
             return Err(CoreError::AlreadyExists);
         }
+        if existing.readonly {
+            return Err(CoreError::InvalidMove(
+                "a read-only file cannot be replaced",
+            ));
+        }
         tombstone(c, existing.id)?;
         replaced = Some(existing.id);
     }
