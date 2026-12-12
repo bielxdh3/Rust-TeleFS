@@ -33,6 +33,7 @@ struct Inner {
     next_id: i64,
     parts: HashMap<i64, BTreeMap<u32, Vec<u8>>>,
     messages: BTreeMap<(i64, i32), Stored>,
+    published_by_random_id: HashMap<(i64, i64), i32>,
     next_msg: i32,
     pinned: HashMap<i64, Vec<i32>>,
     doc_dc: HashMap<i64, i32>,
@@ -44,6 +45,8 @@ struct Inner {
     calls: HashMap<&'static str, u64>,
     file_requests: Vec<(u64, u32, Option<i32>)>,
     latency: std::time::Duration,
+    send_document_response_delay: std::time::Duration,
+    lose_next_send_document_response: bool,
     inflight: HashMap<&'static str, u64>,
     max_inflight: HashMap<&'static str, u64>,
 }
@@ -120,6 +123,14 @@ impl FakeTransport {
     }
     pub fn set_latency(&self, d: std::time::Duration) {
         self.g().latency = d;
+    }
+
+    pub fn set_send_document_response_delay(&self, delay: std::time::Duration) {
+        self.g().send_document_response_delay = delay;
+    }
+
+    pub fn lose_next_send_document_response(&self) {
+        self.g().lose_next_send_document_response = true;
     }
 
     /// The next `n` calls to `op` fail with `err`. Ops: `save_file_part`, `send_document`,
@@ -416,41 +427,67 @@ impl Transport for FakeTransport {
 
     async fn send_document(&self, up: DocumentUpload<'_>) -> TgResult<Message> {
         self.enter("send_document").await?;
-        let mut g = self.g();
-        let parts = g
-            .parts
-            .get(&up.file_id)
-            .ok_or_else(|| rpc(400, "FILE_PART_X_MISSING"))?;
-        if parts.len() as u32 != up.total_parts
-            || (0..up.total_parts).any(|i| !parts.contains_key(&i))
-        {
-            return Err(rpc(400, "FILE_PART_X_MISSING"));
+        let (message, response_delay) = {
+            let mut g = self.g();
+            if let Some(id) = g
+                .published_by_random_id
+                .get(&(up.channel.id, up.random_id))
+                .copied()
+            {
+                let message = Self::doc_for(&mut g, up.channel.id, id).expect("published message");
+                (message, std::time::Duration::ZERO)
+            } else {
+                let parts = g
+                    .parts
+                    .get(&up.file_id)
+                    .ok_or_else(|| rpc(400, "FILE_PART_X_MISSING"))?;
+                if parts.len() as u32 != up.total_parts
+                    || (0..up.total_parts).any(|i| !parts.contains_key(&i))
+                {
+                    return Err(rpc(400, "FILE_PART_X_MISSING"));
+                }
+                let last = up.total_parts - 1;
+                if parts
+                    .iter()
+                    .any(|(i, b)| *i != last && b.len() as u64 != PART_SIZE)
+                {
+                    return Err(rpc(400, "FILE_PART_SIZE_CHANGED"));
+                }
+                if up.big
+                    != (parts.values().map(|b| b.len() as u64).sum::<u64>() > ranges::BIG_FILE)
+                {
+                    // real servers are lenient; the fake insists so tests catch a wrong choice
+                    return Err(rpc(400, "FILE_PARTS_INVALID"));
+                }
+                let bytes: Vec<u8> = parts.values().flatten().copied().collect();
+                g.parts.remove(&up.file_id);
+                g.next_id += 1;
+                let doc_id = g.next_id;
+                let id = g.next_msg;
+                g.next_msg += 1;
+                g.messages.insert(
+                    (up.channel.id, id),
+                    Stored {
+                        text: up.caption.into(),
+                        doc: Some((doc_id, bytes)),
+                    },
+                );
+                g.published_by_random_id
+                    .insert((up.channel.id, up.random_id), id);
+                (
+                    Self::doc_for(&mut g, up.channel.id, id).expect("just inserted"),
+                    g.send_document_response_delay,
+                )
+            }
+        };
+        if !response_delay.is_zero() {
+            tokio::time::sleep(response_delay).await;
         }
-        let last = up.total_parts - 1;
-        if parts
-            .iter()
-            .any(|(i, b)| *i != last && b.len() as u64 != PART_SIZE)
-        {
-            return Err(rpc(400, "FILE_PART_SIZE_CHANGED"));
+        if self.g().lose_next_send_document_response {
+            self.g().lose_next_send_document_response = false;
+            return Err(TgError::Io("the response was lost after publish".into()));
         }
-        if up.big != (parts.values().map(|b| b.len() as u64).sum::<u64>() > ranges::BIG_FILE) {
-            // real servers are lenient; the fake insists so tests catch a wrong choice
-            return Err(rpc(400, "FILE_PARTS_INVALID"));
-        }
-        let bytes: Vec<u8> = parts.values().flatten().copied().collect();
-        g.parts.remove(&up.file_id);
-        g.next_id += 1;
-        let doc_id = g.next_id;
-        let id = g.next_msg;
-        g.next_msg += 1;
-        g.messages.insert(
-            (up.channel.id, id),
-            Stored {
-                text: up.caption.into(),
-                doc: Some((doc_id, bytes)),
-            },
-        );
-        Ok(Self::doc_for(&mut g, up.channel.id, id).expect("just inserted"))
+        Ok(message)
     }
 
     async fn send_text(&self, channel: ChannelRef, text: &str) -> TgResult<Message> {

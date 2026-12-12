@@ -119,17 +119,27 @@ struct Retry {
 }
 
 impl<T: Transport> Inner<T> {
-    async fn sleep(&self, d: Duration) -> Result<(), StorageError> {
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => Err(transient("cancelled")),
-            () = tokio::time::sleep(d) => Ok(()),
+    async fn sleep(&self, d: Duration, cancelable: bool) -> Result<(), StorageError> {
+        if cancelable {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => Err(transient("cancelled")),
+                () = tokio::time::sleep(d) => Ok(()),
+            }
+        } else {
+            tokio::time::sleep(d).await;
+            Ok(())
         }
     }
 
     /// Decide what to do about `e`: sleep and return `Ok` to retry, or an error to give up.
-    async fn recover(&self, e: &TgError, st: &mut Retry) -> Result<(), StorageError> {
-        if self.cancel.is_cancelled() {
+    async fn recover(
+        &self,
+        e: &TgError,
+        st: &mut Retry,
+        cancelable: bool,
+    ) -> Result<(), StorageError> {
+        if cancelable && self.cancel.is_cancelled() {
             return Err(transient("cancelled"));
         }
         // The server lost a part: the stream is gone here, so the core must re-send the whole part.
@@ -143,7 +153,7 @@ impl<T: Transport> Inner<T> {
                 if wait > self.cfg.flood_cap || st.floods > self.cfg.max_floods {
                     return Err(transient(format!("flood wait of {secs} s: {e}")));
                 }
-                self.sleep(wait + jitter(1000)).await
+                self.sleep(wait + jitter(1000), cancelable).await
             }
             Action::RetryNow => {
                 st.attempts += 1;
@@ -151,7 +161,7 @@ impl<T: Transport> Inner<T> {
                     return Err(transient(e.to_string()));
                 }
                 let exp = self.cfg.backoff_base * 2u32.saturating_pow(st.attempts - 1);
-                self.sleep(exp.min(self.cfg.backoff_max) + jitter(250))
+                self.sleep(exp.min(self.cfg.backoff_max) + jitter(250), cancelable)
                     .await
             }
             Action::ReauthDc => Err(permanent(format!(
@@ -178,7 +188,26 @@ impl<T: Transport> Inner<T> {
             };
             match response {
                 Ok(v) => return Ok(v),
-                Err(e) => self.recover(&e, &mut st).await?,
+                Err(e) => self.recover(&e, &mut st, true).await?,
+            }
+        }
+    }
+
+    /// Once a publish request is dispatched, wait for its result and retry with the same
+    /// Telegram random_id so a lost response cannot turn into a second document.
+    async fn publish<R, F, Fut>(&self, mut f: F) -> Result<R, StorageError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<R, TgError>>,
+    {
+        if self.cancel.is_cancelled() {
+            return Err(transient("cancelled"));
+        }
+        let mut st = Retry::default();
+        loop {
+            match f().await {
+                Ok(value) => return Ok(value),
+                Err(error) => self.recover(&error, &mut st, false).await?,
             }
         }
     }
@@ -245,7 +274,7 @@ async fn fetch_cell<T: Transport>(
                     refreshed = true;
                     doc = inner.refresh(id).await?;
                 }
-                _ => inner.recover(&e, &mut st).await?,
+                _ => inner.recover(&e, &mut st, true).await?,
             },
         }
     }
@@ -329,6 +358,8 @@ impl<T: Transport> TelegramStorage<T> {
         let mut id_bytes = [0u8; 8];
         getrandom::fill(&mut id_bytes).map_err(|e| permanent(e.to_string()))?;
         let file_id = i64::from_le_bytes(id_bytes);
+        getrandom::fill(&mut id_bytes).map_err(|e| permanent(e.to_string()))?;
+        let random_id = i64::from_le_bytes(id_bytes);
 
         let slots = Arc::new(Semaphore::new(inner.cfg.upload_parallelism.max(1)));
         let mut tasks = JoinSet::new();
@@ -389,12 +420,13 @@ impl<T: Transport> TelegramStorage<T> {
         let up = DocumentUpload {
             channel: inner.channel,
             file_id,
+            random_id,
             total_parts: total,
             big,
             name: &name,
             caption: &caption,
         };
-        let msg = inner.call(|| inner.t.send_document(up)).await?;
+        let msg = inner.publish(|| inner.t.send_document(up)).await?;
         match &msg.doc {
             Some(doc) if doc.size == len => {
                 inner.remember(msg.id, doc.clone());

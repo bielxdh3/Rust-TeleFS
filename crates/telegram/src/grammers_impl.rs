@@ -600,8 +600,6 @@ impl Transport for GrammersTransport {
             video_timestamp: None,
             ttl_seconds: None,
         };
-        let mut rid = [0u8; 8];
-        getrandom::fill(&mut rid).map_err(|e| TgError::Other(e.to_string()))?;
         let updates = self
             .client
             .invoke(&tl::functions::messages::SendMedia {
@@ -616,7 +614,7 @@ impl Transport for GrammersTransport {
                 reply_to: None,
                 media: media.into(),
                 message: up.caption.to_owned(),
-                random_id: i64::from_le_bytes(rid),
+                random_id: up.random_id,
                 reply_markup: None,
                 entities: None,
                 schedule_date: None,

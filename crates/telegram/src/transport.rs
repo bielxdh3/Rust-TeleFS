@@ -91,6 +91,8 @@ pub struct Message {
 pub struct DocumentUpload<'a> {
     pub channel: ChannelRef,
     pub file_id: i64,
+    /// Stable idempotency key for retries of this publication.
+    pub random_id: i64,
     pub total_parts: u32,
     /// `inputFileBig` (file above 10 MiB) instead of `inputFile`.
     pub big: bool,

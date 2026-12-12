@@ -229,6 +229,33 @@ async fn cancellation_interrupts_a_transport_call_that_never_returns() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn cancellation_after_document_persist_waits_for_the_message_id() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.set_send_document_response_delay(Duration::from_secs(60));
+    t.lose_next_send_document_response();
+    let upload = s.clone();
+    let task = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+    while t.message_ids(channel.id).is_empty() {
+        tokio::task::yield_now().await;
+    }
+
+    cancel.cancel();
+    tokio::task::yield_now().await;
+    assert!(
+        !task.is_finished(),
+        "a dispatched publication must not be reported cancelled before its result is known"
+    );
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let remote = task.await.unwrap().unwrap();
+    let (published_channel, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(published_channel, channel);
+    assert_eq!(t.message_ids(channel.id), vec![message_id]);
+    assert!(t.document_bytes(channel.id, message_id).is_some());
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancellation_interrupts_a_pending_file_download() {
     let (t, s, cancel) = setup_with(StorageConfig::default());
     let remote = put(&s, &data(100)).await;
