@@ -173,6 +173,13 @@ async fn write_file(vol: &Vol, path: &str, data: &[u8]) {
     vol.close(h).unwrap();
 }
 
+async fn overwrite(vol: &Vol, path: &str, data: &[u8]) {
+    let h = vol.open_file(path).unwrap();
+    vol.truncate(h, 0).await.unwrap();
+    vol.write(h, 0, data).await.unwrap();
+    vol.close(h).unwrap();
+}
+
 /// Wait until everything written to the drive is confirmed remotely.
 async fn settled(a: &Ag, id: &str) {
     eventually("uploads to settle", || async {
@@ -883,4 +890,55 @@ async fn encryption_cannot_be_disabled_once_encrypted_data_may_exist() {
     };
     assert!(l[0].encrypted, "the drive stays encrypted");
     fx.agent.shutdown().await;
+}
+
+/// Regression (review 4896771007): parts that a retained remote catalog snapshot still
+/// references are not deleted when their file is overwritten, also across an agent restart;
+/// they go once newer snapshots retire that one.
+#[tokio::test]
+async fn parts_of_retained_snapshots_survive_overwrites_and_restarts() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/f.txt", b"VERSION-ONE-CONTENT").await;
+    settled(&fx.agent, &d.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: d.id.clone(),
+        },
+    )
+    .await;
+    fx.agent.shutdown().await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+
+    let (a2, m2) = build(&fx.paths, &fx.transport, fast());
+    a2.start().await;
+    mount(&a2, &d.id).await;
+    let vol2 = m2.mounted.lock().unwrap()[0].1.clone();
+    overwrite(&vol2, "/f.txt", b"VERSION-TWO-CONTENT").await;
+    settled(&a2, &d.id).await;
+    tokio::time::sleep(Duration::from_millis(400)).await; // many deletion passes
+    assert!(remote_contains(&fx, b"VERSION-TWO"));
+    assert!(
+        remote_contains(&fx, b"VERSION-ONE"),
+        "the retained snapshot still references the old parts"
+    );
+
+    for _ in 0..2 {
+        ok(
+            &a2,
+            RequestBody::SnapshotNow {
+                drive: d.id.clone(),
+            },
+        )
+        .await;
+    }
+    eventually("the retired parts to be deleted", || async {
+        !remote_contains(&fx, b"VERSION-ONE")
+    })
+    .await;
+    a2.shutdown().await;
 }
