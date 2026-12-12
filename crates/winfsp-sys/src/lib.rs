@@ -17,6 +17,7 @@
 
 use std::ffi::c_void;
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
 
 pub type NTSTATUS = i32;
 pub type PWSTR = *mut u16;
@@ -253,6 +254,7 @@ const _: () = assert!(std::mem::offset_of!(FsInterface, DispatcherStopped) == 32
 unsafe extern "system" {
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    fn FreeLibrary(module: *mut c_void) -> i32;
 }
 #[link(name = "advapi32")]
 unsafe extern "system" {
@@ -319,10 +321,39 @@ impl fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+fn load_cached<T: Copy, E>(
+    cache: &Mutex<Option<T>>,
+    load: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut value = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(value) = *value {
+        return Ok(value);
+    }
+    let loaded = load()?;
+    *value = Some(loaded);
+    Ok(loaded)
+}
+
+fn resolve_or_release<H: Copy, T, E>(
+    module: H,
+    resolve: impl FnOnce(H) -> Result<T, E>,
+    release: impl FnOnce(H),
+) -> Result<T, E> {
+    match resolve(module) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            release(module);
+            Err(error)
+        }
+    }
+}
+
 macro_rules! api {
     ($( $name:ident : $ty:ty ),* $(,)?) => {
-        /// Function table resolved from `winfsp-x64.dll`. The DLL is never unloaded, so the
-        /// pointers stay valid for the life of the process.
+        /// Copyable function table resolved once for the process from `winfsp-x64.dll`.
+        #[derive(Clone, Copy)]
         pub struct Api { $( pub $name: $ty, )* }
 
         impl Api {
@@ -355,25 +386,36 @@ api! {
     FspDebugLogSetHandle: unsafe extern "C" fn(*mut c_void),
 }
 
+static API_CACHE: OnceLock<Mutex<Option<Api>>> = OnceLock::new();
+
 impl Api {
     /// Locate `winfsp-x64.dll` through the registry and load it.
     pub fn load() -> Result<Api, LoadError> {
-        let dir = install_dir().ok_or(LoadError::NotInstalled)?;
-        let sep = if dir.ends_with('\\') { "" } else { "\\" };
-        let path = format!("{dir}{sep}bin\\winfsp-x64.dll");
-        let w = wide(&path);
-        // SAFETY: NUL-terminated path. Never freed: the table holds raw function pointers.
-        let h = unsafe { LoadLibraryW(w.as_ptr()) };
-        if h.is_null() {
-            return Err(LoadError::CannotLoad(path));
-        }
-        Self::resolve(h)
+        let cache = API_CACHE.get_or_init(|| Mutex::new(None));
+        load_cached(cache, || {
+            let dir = install_dir().ok_or(LoadError::NotInstalled)?;
+            let sep = if dir.ends_with('\\') { "" } else { "\\" };
+            let path = format!("{dir}{sep}bin\\winfsp-x64.dll");
+            let w = wide(&path);
+            // SAFETY: NUL-terminated path; successful resolution retains this one reference so
+            // every copied function pointer remains valid for the process lifetime.
+            let module = unsafe { LoadLibraryW(w.as_ptr()) };
+            if module.is_null() {
+                return Err(LoadError::CannotLoad(path));
+            }
+            resolve_or_release(module, Self::resolve, |module| {
+                // SAFETY: `module` is the successful LoadLibraryW result above.
+                unsafe { FreeLibrary(module) };
+            })
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn wide_is_nul_terminated() {
@@ -387,5 +429,48 @@ mod tests {
             Err(LoadError::NotInstalled) => {}
             Err(e) => panic!("WinFsp present but unusable: {e}"),
         }
+    }
+
+    #[test]
+    fn successful_module_load_is_reused_and_failures_are_not_cached() {
+        let cache = Mutex::new(None);
+        let loads = AtomicUsize::new(0);
+        let error = load_cached(&cache, || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Err::<u8, _>("module unavailable")
+        })
+        .unwrap_err();
+        assert_eq!(error, "module unavailable");
+
+        let first = load_cached(&cache, || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, &str>(17u8)
+        })
+        .unwrap();
+        let second = load_cached(&cache, || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, &str>(23u8)
+        })
+        .unwrap();
+
+        assert_eq!(first, 17);
+        assert_eq!(second, 17);
+        assert_eq!(loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn failed_export_resolution_releases_the_module_reference() {
+        let releases = AtomicUsize::new(0);
+        let error = resolve_or_release(
+            7u8,
+            |_| Err::<(), _>("missing export"),
+            |_| {
+                releases.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(error, "missing export");
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
     }
 }
