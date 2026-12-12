@@ -836,3 +836,51 @@ async fn a_failed_restore_keeps_the_active_catalog() {
     );
     fx.agent.shutdown().await;
 }
+
+/// Regression (review 4896771016): once encrypted data may exist, disabling encryption would
+/// drop the only key that can read it.
+#[tokio::test]
+async fn encryption_cannot_be_disabled_once_encrypted_data_may_exist() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    let set = |enabled: bool| RequestBody::SetEncryption {
+        drive: d.id.clone(),
+        enabled,
+        password: if enabled {
+            Secret::new("pw")
+        } else {
+            Secret::default()
+        },
+    };
+    // nothing was written yet: switching back and forth is fine
+    ok(&fx.agent, set(true)).await;
+    let ResponseBody::Drive(i) = ok(&fx.agent, set(false)).await else {
+        panic!()
+    };
+    assert!(!i.encrypted);
+    ok(&fx.agent, set(true)).await;
+
+    mount(&fx.agent, &d.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/s.txt", b"encrypted content").await;
+    settled(&fx.agent, &d.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: d.id.clone(),
+        },
+    )
+    .await;
+
+    let e = fx
+        .agent
+        .handle(set(false))
+        .await
+        .expect_err("encrypted parts would become unreadable");
+    assert_eq!(e.code, ErrorCode::Conflict);
+    let ResponseBody::Drives { drives: l } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert!(l[0].encrypted, "the drive stays encrypted");
+    fx.agent.shutdown().await;
+}

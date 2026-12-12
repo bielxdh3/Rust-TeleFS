@@ -366,6 +366,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "unlock the drive with its password first",
             ));
         }
+        if run.key.is_some() && !rec.encrypted_data {
+            // recorded before anything can be uploaded with the key
+            lock(&d.rec).encrypted_data = true;
+            self.save()?;
+        }
         let cancel = CancellationToken::new();
         let storage_cancel = CancellationToken::new();
         let storage = TelegramStorage::new(
@@ -613,6 +618,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             access_hash: channel.access_hash,
             options: a.options,
             encrypted: false,
+            encrypted_data: false,
         };
         let d = Arc::new(Drive {
             rec: Mutex::new(rec.clone()),
@@ -734,6 +740,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             };
             run.key = Some(key);
         } else {
+            if lock(&d.rec).encrypted_data {
+                // Volumes read encrypted parts (and snapshots) only with the key: dropping it would
+                // make the files written so far unreadable.
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "the drive already holds encrypted data that only its key can read; encryption cannot be turned off",
+                ));
+            }
             run.key = None;
         }
         lock(&d.rec).encrypted = enabled;
