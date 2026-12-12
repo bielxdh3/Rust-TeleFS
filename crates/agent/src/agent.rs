@@ -72,6 +72,9 @@ struct Running<T: Transport> {
     storage_cancel: Option<CancellationToken>,
     tasks: Vec<JoinHandle<()>>,
     last_error: Option<String>,
+    /// Set (under this lock) when the drive leaves the registry: a request that looked the drive
+    /// up before that must not bring it back to life.
+    removed: bool,
 }
 
 struct Drive<T: Transport> {
@@ -157,6 +160,7 @@ impl<T: Transport> Running<T> {
             storage_cancel: None,
             tasks: Vec::new(),
             last_error: None,
+            removed: false,
         }
     }
 }
@@ -318,6 +322,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         self.require_login()?;
         let rec = lock(&d.rec).clone();
         let mut run = d.run.lock().await;
+        if run.removed {
+            return Err(err(ErrorCode::NotFound, "no such drive"));
+        }
         if run.mount.is_some() {
             return Ok(());
         }
@@ -583,11 +590,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn remove_drive(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         let d = self.need_drive(id)?;
-        if d.run.lock().await.mount.is_some() {
+        let mut run = d.run.lock().await;
+        if run.removed {
+            return Err(err(ErrorCode::NotFound, "no such drive"));
+        }
+        if run.mount.is_some() {
             return Err(err(ErrorCode::Conflict, "unmount the drive first"));
         }
+        // Marked and unregistered under the lifecycle lock, so a Mount that already holds this
+        // drive sees `removed` instead of mounting a drive nobody can list or shut down.
         // Only the registration goes away. Local files stay: they may hold data that was never confirmed remotely.
+        run.removed = true;
         lock(&self.drives).remove(id);
+        drop(run);
         self.save()?;
         Ok(ResponseBody::Ack)
     }

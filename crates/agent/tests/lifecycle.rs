@@ -669,3 +669,37 @@ async fn unverified_list_is_empty_on_a_fresh_drive_and_cache_options_round_trip(
     assert_eq!(c.cache_limit, 12345);
     fx.agent.shutdown().await;
 }
+
+/// Regression (review 4895549943): a Mount that already holds the drive must not mount it after a
+/// concurrent RemoveDrive took it out of the registry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_drive_is_never_mounted_by_a_racing_mount() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    fx.transport.set_latency(Duration::from_millis(300));
+    // RestoreCatalog holds the drive's lifecycle lock while it waits on the (slow) network, so the
+    // Remove and the Mount below queue up behind it in that order.
+    let (a, id) = (fx.agent.clone(), d.id.clone());
+    let restore =
+        tokio::spawn(async move { a.handle(RequestBody::RestoreCatalog { drive: id }).await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (a, id) = (fx.agent.clone(), d.id.clone());
+    let remove =
+        tokio::spawn(async move { a.handle(RequestBody::RemoveDrive { drive: id }).await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let (a, id) = (fx.agent.clone(), d.id.clone());
+    let mount = tokio::spawn(async move { a.handle(RequestBody::Mount { drive: id }).await });
+
+    let _ = restore.await.unwrap(); // fails: there is no snapshot yet
+    remove.await.unwrap().expect("the drive is removed");
+    let e = mount
+        .await
+        .unwrap()
+        .expect_err("a removed drive must not be mounted");
+    assert_eq!(e.code, ErrorCode::NotFound);
+    assert!(
+        fx.mounter.mounted.lock().unwrap().is_empty(),
+        "nothing was mounted for the removed drive"
+    );
+    fx.agent.shutdown().await;
+}
