@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::storage::MemoryStorage;
+use std::sync::mpsc;
 
 type Vol = Volume<MemoryStorage>;
 
@@ -72,6 +73,27 @@ fn once_at(v: &Vol, point: &'static str, f: impl FnOnce() + Send + 'static) {
         }
     });
 }
+
+/// Run `op` on its own thread and runtime, as another caller of the volume would. The
+/// receiver gets a message when `op` has finished.
+fn spawn_op(
+    op: impl std::future::Future<Output = ()> + Send + 'static,
+) -> (std::thread::JoinHandle<()>, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let t = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(op);
+        let _ = tx.send(());
+    });
+    (t, rx)
+}
+
+/// How long a hook waits for an operation that must stay blocked behind the node guard. In
+/// a correct volume the wait always times out; the assertions never depend on its length.
+const BLOCKED: Duration = Duration::from_millis(500);
 
 // ---------- handles ----------
 
@@ -165,4 +187,60 @@ async fn a_published_file_is_durably_marked_dirty_before_its_cached_bytes_change
         let e = v.inner.cache.entry(id).unwrap().unwrap();
         assert!(e.dirty && e.unsynced);
     }
+}
+
+// ---------- reads from the clean cache ----------
+
+#[tokio::test]
+async fn a_cached_read_racing_a_truncate_never_returns_invented_zeros() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = put(&v, "/f", &pattern(512)).await;
+    upload_all(&v).await; // clean and fully cached
+    let (v2, h2) = (v.clone(), v.open_file("/f").unwrap());
+    let racer = Arc::new(Mutex::new(None));
+    let r = racer.clone();
+    once_at(&v, "read.cache_hit", move || {
+        let (t, done) = spawn_op(async move { v2.truncate(h2, 0).await.unwrap() });
+        let _ = done.recv_timeout(BLOCKED); // returns at once only if nothing serializes it
+        *lock(&r) = Some(t);
+    });
+    assert_eq!(
+        v.read(h, 0, 256).await.unwrap(),
+        pattern(256),
+        "the published bytes: the read is ordered before the truncate"
+    );
+    let t = lock(&racer).take().expect("the read was a cache hit");
+    t.join().unwrap();
+    assert!(v.read(h, 0, 256).await.unwrap().is_empty(), "then EOF");
+}
+
+#[tokio::test]
+async fn a_cached_read_racing_an_eviction_and_a_refill_never_returns_invented_zeros() {
+    let fx = Fx::new(1024);
+    let v = fx.open("A");
+    let h = put(&v, "/a", &pattern(512)).await;
+    upload_all(&v).await; // "/a" is clean and fully cached: 512 of 1024 bytes
+    let (v2, h2) = (v.clone(), v.open_file("/a").unwrap());
+    let racer = Arc::new(Mutex::new(None));
+    let r = racer.clone();
+    once_at(&v, "read.cache_hit", move || {
+        let (evicted_tx, evicted) = mpsc::channel();
+        let (t, done) = spawn_op(async move {
+            // dirty data of another file needs the room: "/a" is evicted
+            let b = v2.create("/b").unwrap();
+            v2.write(b, 0, &[7; 700]).await.unwrap();
+            evicted_tx.send(()).unwrap();
+            // another reader caches a different block of "/a" in a fresh, sparse file
+            assert_eq!(v2.read(h2, 256, 256).await.unwrap(), pattern(512)[256..]);
+        });
+        evicted
+            .recv_timeout(Duration::from_secs(20))
+            .expect("an eviction needs no guard of \"/a\": it always happens");
+        let _ = done.recv_timeout(BLOCKED);
+        *lock(&r) = Some(t);
+    });
+    assert_eq!(v.read(h, 0, 256).await.unwrap(), pattern(256));
+    let t = lock(&racer).take().expect("the read was a cache hit");
+    t.join().unwrap();
 }

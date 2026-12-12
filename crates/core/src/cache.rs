@@ -258,6 +258,46 @@ impl Cache {
         })
     }
 
+    /// Open the cache file to read the block of the published `version` that covers
+    /// `[off, end)`, if that block is cached in full. The check and the open happen under
+    /// the database lock, which evictions also hold, so the file opened is the one that was
+    /// checked; once open, the handle keeps those bytes even if the entry is evicted later.
+    /// Callers hold the node guard, so nothing rewrites the block meanwhile. `None` means
+    /// it is not (or no longer) cached: fetch it from the remote.
+    pub fn open_clean_block(
+        &self,
+        node: NodeId,
+        version: u64,
+        off: u64,
+        end: u64,
+    ) -> Result<Option<File>> {
+        self.db.with(|c| {
+            let hit = c
+                .query_row(
+                    "SELECT 1 FROM cache_blocks p JOIN cache_entries e ON e.node = p.node
+                     WHERE p.node = ?1 AND p.off = ?2 AND e.version = ?3 AND e.dirty = 0",
+                    (node as i64, off as i64, version as i64),
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !hit {
+                return Ok(None);
+            }
+            let file = match self.open_file(node, false) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            // a file shorter than the block would be read as invented zeros
+            if file.metadata()?.len() < end {
+                return Ok(None);
+            }
+            Self::touch(c, node)?;
+            Ok(Some(file))
+        })
+    }
+
     /// Number of blocks of the published `version` present in the cache.
     pub fn cached_block_count(&self, node: NodeId, version: u64) -> Result<u64> {
         self.db.with(|c| {

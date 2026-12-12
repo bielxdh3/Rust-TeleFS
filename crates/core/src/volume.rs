@@ -316,8 +316,12 @@ impl<S: RemoteStorage> Volume<S> {
     /// Compiled to nothing outside tests.
     fn hook(&self, _point: &'static str) {
         #[cfg(test)]
-        if let Some(f) = lock(&self.inner.hook).clone() {
-            f(_point);
+        {
+            // released before the call: other threads may pass hook points meanwhile
+            let f = lock(&self.inner.hook).clone();
+            if let Some(f) = f {
+                f(_point);
+            }
         }
     }
 
@@ -811,6 +815,33 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// Bytes `[from, to)` of the cached block `[block.0, block.1)` of the published `version`,
+    /// or `None` when that block is not (or no longer) cached. Checked and read under the node
+    /// guard, so no write, truncate or refill of this node can replace the block in between;
+    /// an eviction by another node cannot either (see [`Cache::open_clean_block`]).
+    fn read_cached(
+        &self,
+        id: NodeId,
+        version: u64,
+        block: (u64, u64),
+        from: u64,
+        to: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let guard = self.guard(id);
+        let _st = lock(&guard);
+        let Some(file) = self
+            .inner
+            .cache
+            .open_clean_block(id, version, block.0, block.1)?
+        else {
+            return Ok(None);
+        };
+        self.hook("read.cache_hit");
+        let mut buf = vec![0; (to - from) as usize];
+        crate::fsio::read_into_zero_filled(&file, &mut buf, from)?;
+        Ok(Some(buf))
+    }
+
     /// Read from the published version, from cache when possible, else verified from remote.
     async fn read_published(
         &self,
@@ -835,9 +866,8 @@ impl<S: RemoteStorage> Volume<S> {
             while k <= b1 {
                 let bstart = p.offset + k * p.block_size;
                 let (f, t) = (from.max(bstart), to.min(bstart + p.block_len(k)));
-                if self.inner.cache.has_block(id, node.version, bstart)?
-                    && let Some(d) = self.inner.cache.read(id, f, (t - f) as usize)?
-                {
+                let bend = bstart + p.block_len(k);
+                if let Some(d) = self.read_cached(id, node.version, (bstart, bend), f, t)? {
                     out.extend_from_slice(&d);
                     k += 1;
                     continue;
