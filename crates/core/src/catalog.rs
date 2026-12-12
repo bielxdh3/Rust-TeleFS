@@ -1,0 +1,325 @@
+//! Namespace catalog: nodes with stable ids, tombstones and transactional mutations.
+
+use crate::db::{Db, now_ms};
+use crate::error::{CoreError, Result};
+use crate::path::{VPath, name_key, validate_component};
+use rusqlite::{Connection, OptionalExtension, Row};
+
+pub type NodeId = u64;
+pub const ROOT_ID: NodeId = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    Dir,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Node {
+    pub id: NodeId,
+    pub parent: Option<NodeId>,
+    pub name: String,
+    pub kind: NodeKind,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub ctime_ms: i64,
+    /// Published content version (0 = never uploaded).
+    pub version: u64,
+    /// Last access time (ms since the Unix epoch); only changes through `set_times`.
+    pub atime_ms: i64,
+    /// Read-only attribute: stored and reported, enforced by the adapter.
+    pub readonly: bool,
+}
+
+#[derive(Clone)]
+pub struct Catalog {
+    db: Db,
+}
+
+const COLS: &str = "id, parent, name, kind, size, mtime, ctime, version, atime, readonly";
+
+fn row_node(r: &Row) -> rusqlite::Result<Node> {
+    Ok(Node {
+        id: r.get::<_, i64>(0)? as u64,
+        parent: r.get::<_, Option<i64>>(1)?.map(|p| p as u64),
+        name: r.get(2)?,
+        kind: if r.get::<_, i64>(3)? == 0 {
+            NodeKind::Dir
+        } else {
+            NodeKind::File
+        },
+        size: r.get::<_, i64>(4)? as u64,
+        mtime_ms: r.get(5)?,
+        ctime_ms: r.get(6)?,
+        version: r.get::<_, i64>(7)? as u64,
+        atime_ms: r.get(8)?,
+        readonly: r.get::<_, i64>(9)? != 0,
+    })
+}
+
+fn get(c: &Connection, id: NodeId) -> Result<Node> {
+    c.query_row(
+        &format!("SELECT {COLS} FROM nodes WHERE id = ?1 AND deleted = 0"),
+        [id as i64],
+        row_node,
+    )
+    .optional()?
+    .ok_or(CoreError::NotFound)
+}
+
+fn find(c: &Connection, parent: NodeId, name: &str) -> Result<Option<Node>> {
+    Ok(c.query_row(
+        &format!("SELECT {COLS} FROM nodes WHERE parent = ?1 AND name_key = ?2 AND deleted = 0"),
+        (parent as i64, name_key(name)),
+        row_node,
+    )
+    .optional()?)
+}
+
+fn dir(c: &Connection, id: NodeId) -> Result<Node> {
+    let n = get(c, id)?;
+    if n.kind == NodeKind::Dir {
+        Ok(n)
+    } else {
+        Err(CoreError::NotADirectory)
+    }
+}
+
+fn insert(c: &Connection, parent: NodeId, name: &str, kind: NodeKind) -> Result<Node> {
+    validate_component(name)?;
+    dir(c, parent)?;
+    if find(c, parent, name)?.is_some() {
+        return Err(CoreError::AlreadyExists);
+    }
+    let now = now_ms();
+    c.execute(
+        "INSERT INTO nodes(parent, name, name_key, kind, mtime, ctime, atime) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5)",
+        (parent as i64, name, name_key(name), kind as i64, now),
+    )?;
+    get(c, c.last_insert_rowid() as u64)
+}
+
+fn mkdir(c: &Connection, parent: NodeId, name: &str) -> Result<Node> {
+    insert(c, parent, name, NodeKind::Dir)
+}
+
+fn create(c: &Connection, parent: NodeId, name: &str) -> Result<Node> {
+    insert(c, parent, name, NodeKind::File)
+}
+
+fn resolve(c: &Connection, path: &VPath) -> Result<Node> {
+    path.components()
+        .iter()
+        .try_fold(get(c, ROOT_ID)?, |cur, name| {
+            if cur.kind != NodeKind::Dir {
+                return Err(CoreError::NotADirectory);
+            }
+            find(c, cur.id, name)?.ok_or(CoreError::NotFound)
+        })
+}
+
+fn tombstone(c: &Connection, id: NodeId) -> Result<()> {
+    c.execute(
+        "UPDATE nodes SET deleted = 1, deleted_at = ?2 WHERE id = ?1",
+        (id as i64, now_ms()),
+    )?;
+    c.execute("DELETE FROM upload_jobs WHERE node = ?1", [id as i64])?;
+    // Unpublished uploads of a dead node become remote garbage; live parts stay until a purge policy exists.
+    c.execute(
+        "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND state = 'staged'",
+        [id as i64],
+    )?;
+    Ok(())
+}
+
+fn rename(
+    c: &Connection,
+    id: NodeId,
+    new_parent: NodeId,
+    new_name: &str,
+    replace: bool,
+) -> Result<(Node, Option<NodeId>)> {
+    validate_component(new_name)?;
+    let node = get(c, id)?;
+    if id == ROOT_ID {
+        return Err(CoreError::InvalidMove("the root cannot be renamed"));
+    }
+    let target = dir(c, new_parent)?;
+    if node.kind == NodeKind::Dir {
+        let mut cur = Some(target.id);
+        while let Some(a) = cur {
+            if a == id {
+                return Err(CoreError::InvalidMove(
+                    "a directory cannot move into its own subtree",
+                ));
+            }
+            cur = get(c, a)?.parent;
+        }
+    }
+    let mut replaced = None;
+    if let Some(existing) = find(c, new_parent, new_name)?
+        && existing.id != id
+    {
+        let both_files = existing.kind == NodeKind::File && node.kind == NodeKind::File;
+        if !(replace && both_files) {
+            return Err(CoreError::AlreadyExists);
+        }
+        tombstone(c, existing.id)?;
+        replaced = Some(existing.id);
+    }
+    c.execute(
+        "UPDATE nodes SET parent = ?1, name = ?2, name_key = ?3 WHERE id = ?4",
+        (new_parent as i64, new_name, name_key(new_name), id as i64),
+    )?;
+    Ok((get(c, id)?, replaced))
+}
+
+fn delete(c: &Connection, id: NodeId) -> Result<()> {
+    if id == ROOT_ID {
+        return Err(CoreError::InvalidMove("the root cannot be deleted"));
+    }
+    get(c, id)?;
+    let children: i64 = c.query_row(
+        "SELECT COUNT(*) FROM nodes WHERE parent = ?1 AND deleted = 0",
+        [id as i64],
+        |r| r.get(0),
+    )?;
+    if children > 0 {
+        return Err(CoreError::NotEmpty);
+    }
+    tombstone(c, id)
+}
+
+impl Catalog {
+    pub fn new(db: Db) -> Self {
+        Self { db }
+    }
+
+    pub fn get(&self, id: NodeId) -> Result<Node> {
+        self.db.with(|c| get(c, id))
+    }
+
+    pub fn lookup(&self, parent: NodeId, name: &str) -> Result<Node> {
+        self.db
+            .with(|c| find(c, parent, name)?.ok_or(CoreError::NotFound))
+    }
+
+    pub fn resolve(&self, path: &VPath) -> Result<Node> {
+        self.db.with(|c| resolve(c, path))
+    }
+
+    /// Parent directory node and leaf name of a non-root path.
+    pub fn resolve_parent(&self, path: &VPath) -> Result<(Node, String)> {
+        let (Some(parent), Some(name)) = (path.parent(), path.name()) else {
+            return Err(CoreError::InvalidMove("the root has no parent"));
+        };
+        let parent = self
+            .db
+            .with(|c| resolve(c, &parent).and_then(|p| dir(c, p.id)))?;
+        Ok((parent, name.to_owned()))
+    }
+
+    pub fn mkdir(&self, parent: NodeId, name: &str) -> Result<Node> {
+        self.db.tx(|c| mkdir(c, parent, name))
+    }
+
+    pub fn create(&self, parent: NodeId, name: &str) -> Result<Node> {
+        self.db.tx(|c| create(c, parent, name))
+    }
+
+    pub fn list(&self, dir_id: NodeId) -> Result<Vec<Node>> {
+        self.db.with(|c| {
+            dir(c, dir_id)?;
+            let mut st = c.prepare(&format!(
+                "SELECT {COLS} FROM nodes WHERE parent = ?1 AND deleted = 0 ORDER BY name_key"
+            ))?;
+            Ok(st
+                .query_map([dir_id as i64], row_node)?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Move/rename. With `replace`, an existing *file* at the destination is tombstoned and
+    /// replaced by a *file*; any other collision is `AlreadyExists`. Renaming a node onto
+    /// itself with different case is always allowed.
+    pub fn rename(
+        &self,
+        id: NodeId,
+        new_parent: NodeId,
+        new_name: &str,
+        replace: bool,
+    ) -> Result<Node> {
+        Ok(self.rename_replacing(id, new_parent, new_name, replace)?.0)
+    }
+
+    /// Like [`Catalog::rename`], also returning the node that was replaced (decided inside
+    /// the transaction, so it is exactly the node that got tombstoned).
+    pub fn rename_replacing(
+        &self,
+        id: NodeId,
+        new_parent: NodeId,
+        new_name: &str,
+        replace: bool,
+    ) -> Result<(Node, Option<NodeId>)> {
+        self.db.tx(|c| rename(c, id, new_parent, new_name, replace))
+    }
+
+    /// Logical delete. Non-empty directories fail with `NotEmpty`.
+    pub fn delete(&self, id: NodeId) -> Result<()> {
+        self.db.tx(|c| delete(c, id))
+    }
+
+    /// Set any of the creation, modification and access times (ms since the Unix epoch);
+    /// `None` leaves a time alone. Later writes still bump the modification time.
+    pub fn set_times(
+        &self,
+        id: NodeId,
+        created: Option<i64>,
+        modified: Option<i64>,
+        accessed: Option<i64>,
+    ) -> Result<()> {
+        self.db.with(|c| {
+            let n = c.execute(
+                "UPDATE nodes SET ctime = COALESCE(?1, ctime), mtime = COALESCE(?2, mtime),
+                     atime = COALESCE(?3, atime) WHERE id = ?4 AND deleted = 0",
+                (created, modified, accessed, id as i64),
+            )?;
+            if n == 0 {
+                Err(CoreError::NotFound)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    pub fn set_readonly(&self, id: NodeId, readonly: bool) -> Result<()> {
+        self.db.with(|c| {
+            let n = c.execute(
+                "UPDATE nodes SET readonly = ?1 WHERE id = ?2 AND deleted = 0",
+                (readonly, id as i64),
+            )?;
+            if n == 0 {
+                Err(CoreError::NotFound)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    pub fn set_size(&self, id: NodeId, size: u64) -> Result<()> {
+        self.db.with(|c| {
+            let n = c.execute(
+                "UPDATE nodes SET size = ?1, mtime = ?2 WHERE id = ?3 AND deleted = 0",
+                (size as i64, now_ms(), id as i64),
+            )?;
+            if n == 0 {
+                Err(CoreError::NotFound)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,225 @@
+//! `teledisco-agent.exe`: the per-user background process.
+//!
+//! Usage: `teledisco-agent [--data-dir DIR] [--pipe-name NAME]` or `teledisco-agent --set-creds`
+//! (reads api_id and api_hash from two stdin lines and stores them with DPAPI).
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("teledisco-agent runs on Windows only");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
+fn main() {
+    std::process::exit(app::run());
+}
+
+#[cfg(windows)]
+mod app {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use telefs_agent::config::Paths;
+    use telefs_agent::mounter::WinFspMounter;
+    use telefs_agent::{Agent, AgentDeps, Timings, logging};
+    use telefs_ipc::conn::serve_connection;
+    use telefs_ipc::pipe::{PipeListener, default_pipe_name};
+    use telefs_telegram::grammers_impl::{GrammersTransport, MemSession};
+    use telefs_telegram::secrets::{ApiCreds, DpapiFileStore, SecretStore};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+
+    const ENTROPY: &[u8] = b"telefs-agent-v1";
+
+    struct Args {
+        data_dir: Option<PathBuf>,
+        pipe_name: Option<String>,
+        set_creds: bool,
+    }
+
+    fn parse() -> Result<Args, String> {
+        let mut a = Args {
+            data_dir: None,
+            pipe_name: None,
+            set_creds: false,
+        };
+        let mut it = std::env::args().skip(1);
+        while let Some(k) = it.next() {
+            match k.as_str() {
+                "--data-dir" => {
+                    a.data_dir = Some(it.next().ok_or("--data-dir needs a value")?.into())
+                }
+                "--pipe-name" => a.pipe_name = Some(it.next().ok_or("--pipe-name needs a value")?),
+                "--set-creds" => a.set_creds = true,
+                other => return Err(format!("unknown argument {other}")),
+            }
+        }
+        Ok(a)
+    }
+
+    /// Named mutex, one per user session and data directory. Returns the handle to keep alive.
+    fn single_instance(root: &std::path::Path) -> Option<isize> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        root.to_string_lossy().to_lowercase().hash(&mut h);
+        let name: Vec<u16> = format!("Local\\TeleFS-Agent-{:016x}", h.finish())
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        // SAFETY: valid NUL-terminated name, default security attributes.
+        unsafe {
+            let m = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if m.is_null() {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(m);
+                return None;
+            }
+            Some(m as isize)
+        }
+    }
+
+    pub fn run() -> i32 {
+        let args = match parse() {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("{e}");
+                return 2;
+            }
+        };
+        let Some(paths) = Paths::resolve(args.data_dir) else {
+            eprintln!("cannot determine the data directory (set --data-dir or APPDATA)");
+            return 2;
+        };
+        let secrets: Arc<dyn SecretStore> = match DpapiFileStore::new(paths.secrets_dir(), ENTROPY)
+        {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                eprintln!("cannot open the secret store: {e}");
+                return 2;
+            }
+        };
+        if args.set_creds {
+            let mut line = String::new();
+            let stdin = std::io::stdin();
+            let _ = stdin.read_line(&mut line);
+            let Ok(api_id) = line.trim().parse::<i32>() else {
+                eprintln!("first line must be the numeric api_id");
+                return 2;
+            };
+            line.clear();
+            let _ = stdin.read_line(&mut line);
+            let creds = ApiCreds {
+                api_id,
+                api_hash: line.trim().to_owned(),
+            };
+            return match creds.save(&*secrets) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("cannot store the credentials: {e}");
+                    1
+                }
+            };
+        }
+        let Some(_mutex) = single_instance(paths.root()) else {
+            eprintln!("another agent is already running");
+            return 3;
+        };
+        let _log = match logging::init(&paths.logs_dir()) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("cannot start logging: {e}");
+                return 2;
+            }
+        };
+        let creds = match ApiCreds::load(&*secrets) {
+            Ok(Some(c)) => c,
+            _ => {
+                eprintln!("no Telegram api credentials: run `teledisco-agent --set-creds` first");
+                return 2;
+            }
+        };
+        let pipe = match args.pipe_name.map_or_else(default_pipe_name, Ok) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("cannot build the pipe name: {e}");
+                return 2;
+            }
+        };
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("agent")
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("cannot start the runtime: {e}");
+                return 2;
+            }
+        };
+        rt.block_on(async move {
+            let session = match MemSession::load(&*secrets) {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    tracing::error!("cannot load the session: {e}");
+                    return 2;
+                }
+            };
+            let transport = Arc::new(GrammersTransport::start(
+                creds.api_id,
+                session,
+                secrets.clone(),
+            ));
+            let agent = match Agent::new(AgentDeps {
+                transport: transport.clone(),
+                creds,
+                secrets,
+                mounter: WinFspMounter,
+                paths,
+                timings: Timings::default(),
+            }) {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::error!("cannot start the agent: {e}");
+                    return 2;
+                }
+            };
+            let mut listener = match PipeListener::bind(&pipe) {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::error!("cannot create the pipe {pipe}: {e}");
+                    return 3;
+                }
+            };
+            agent.start().await;
+            tracing::info!("agent ready on {pipe}");
+            let stop = agent.shutdown_requested();
+            let serving = {
+                let agent = agent.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match listener.accept().await {
+                            Ok(conn) => {
+                                tokio::spawn(serve_connection(conn, agent.clone()));
+                            }
+                            Err(e) => {
+                                tracing::warn!("accept failed: {e}");
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            }
+                        }
+                    }
+                })
+            };
+            tokio::select! {
+                () = stop.cancelled() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            serving.abort();
+            agent.shutdown().await;
+            if let Err(e) = transport.save_session() {
+                tracing::warn!("cannot save the session: {e}");
+            }
+            0
+        })
+    }
+}

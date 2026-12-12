@@ -1,0 +1,953 @@
+//! The agent proper: drive registry, mounting, background work and the IPC handler.
+//!
+//! No lock is held across an `.await` except a drive's own `run` mutex (operations on ONE drive
+//! are serialised on purpose); the drive map is a plain mutex only held for short lookups.
+
+use crate::config::Paths;
+use crate::drive::{
+    DriveRecord, FileKeyStore, load_drives, new_drive_id, save_drives, volume_config,
+};
+use crate::logging;
+use crate::mounter::{MountHandle, Mounter};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use telefs_core::crypto::{KdfParams, MasterKey, change_password, create_key, unlock_key};
+use telefs_core::error::{CoreError, ErrorKind};
+use telefs_core::volume::{Volume, VolumeConfig, VolumeStats};
+use telefs_ipc::conn::Handler;
+use telefs_ipc::protocol::*;
+use telefs_telegram::auth::{Auth, AuthState};
+use telefs_telegram::channel::ChannelManager;
+use telefs_telegram::secrets::{ApiCreds, SecretStore};
+use telefs_telegram::snapshot::{SnapshotStore, catalog_bytes};
+use telefs_telegram::storage::{StorageConfig, TelegramStorage};
+use telefs_telegram::transport::{ChannelRef, Transport};
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+type Vol<T> = Volume<TelegramStorage<T>>;
+
+#[derive(Debug, Clone)]
+pub struct Timings {
+    /// How often the upload / deletion loop wakes up.
+    pub tick: Duration,
+    pub snapshot_every: Duration,
+    pub purge_every: Duration,
+    /// Total time `shutdown` may spend flushing and unmounting.
+    pub shutdown_timeout: Duration,
+    pub kdf: KdfParams,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_secs(5),
+            snapshot_every: Duration::from_secs(600),
+            purge_every: Duration::from_secs(3600),
+            shutdown_timeout: Duration::from_secs(20),
+            kdf: KdfParams::default(),
+        }
+    }
+}
+
+pub struct AgentDeps<T, M> {
+    pub transport: Arc<T>,
+    pub creds: ApiCreds,
+    pub secrets: Arc<dyn SecretStore>,
+    pub mounter: M,
+    pub paths: Paths,
+    pub timings: Timings,
+}
+
+struct Running<T: Transport> {
+    volume: Option<Vol<T>>,
+    storage: Option<TelegramStorage<T>>,
+    mount: Option<Box<dyn MountHandle>>,
+    key: Option<MasterKey>,
+    cancel: Option<CancellationToken>,
+    /// Given to the storage; fired only after the final flush (cancelling it earlier would refuse the flush).
+    storage_cancel: Option<CancellationToken>,
+    tasks: Vec<JoinHandle<()>>,
+    last_error: Option<String>,
+}
+
+struct Drive<T: Transport> {
+    rec: Mutex<DriveRecord>,
+    run: tokio::sync::Mutex<Running<T>>,
+}
+
+pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
+    transport: Arc<T>,
+    auth: Arc<Auth<T>>,
+    mounter: Arc<M>,
+    paths: Paths,
+    timings: Timings,
+    events: broadcast::Sender<Event>,
+    drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
+    started: Instant,
+    shutting_down: CancellationToken,
+    qr: Mutex<Option<CancellationToken>>,
+}
+
+fn lock<X>(m: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
+    ErrorBody::new(code, m)
+}
+
+fn core_err(e: CoreError) -> ErrorBody {
+    let code = match e.kind() {
+        ErrorKind::NotFound => ErrorCode::NotFound,
+        ErrorKind::AlreadyExists | ErrorKind::NotEmpty => ErrorCode::Conflict,
+        ErrorKind::BadPassword | ErrorKind::KeyUnavailable => ErrorCode::Locked,
+        ErrorKind::InvalidName => ErrorCode::BadRequest,
+        ErrorKind::TooLarge => ErrorCode::TooLarge,
+        _ => ErrorCode::Internal,
+    };
+    err(code, e.to_string())
+}
+
+fn map_auth(s: &AuthState) -> AuthInfo {
+    match s {
+        AuthState::LoggedOut => AuthInfo::LoggedOut,
+        AuthState::QrPending { url, expires } => AuthInfo::QrPending {
+            url: Secret::new(url.clone()),
+            expires: *expires,
+        },
+        AuthState::CodeSent => AuthInfo::CodeSent,
+        AuthState::PasswordRequired { hint } => AuthInfo::PasswordRequired { hint: hint.clone() },
+        AuthState::LoggedIn => AuthInfo::LoggedIn,
+    }
+}
+
+fn transfer_info(s: &VolumeStats) -> TransferInfo {
+    TransferInfo {
+        staged: s.queue.staged,
+        queued: s.queue.queued,
+        uploading: s.queue.uploading,
+        failed: s.queue.failed,
+        unverified: s.queue.unverified,
+        pending_bytes: s.queue.pending_bytes,
+        failed_bytes: s.queue.failed_bytes,
+        confirmed_bytes: s.queue.confirmed_bytes,
+        retries: s.queue.retries,
+        obsolete_parts: s.queue.obsolete_parts,
+        cache_used: s.cache.used,
+        cache_limit: s.cache.limit,
+        cache_dirty_bytes: s.cache.dirty_bytes,
+    }
+}
+
+impl<T: Transport> Running<T> {
+    fn empty() -> Self {
+        Self {
+            volume: None,
+            storage: None,
+            mount: None,
+            key: None,
+            cancel: None,
+            storage_cancel: None,
+            tasks: Vec::new(),
+            last_error: None,
+        }
+    }
+}
+
+impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
+    pub fn new(deps: AgentDeps<T, M>) -> Result<Arc<Self>, String> {
+        let AgentDeps {
+            transport,
+            creds,
+            secrets,
+            mounter,
+            paths,
+            timings,
+        } = deps;
+        let (events, _) = broadcast::channel(256);
+        let auth = Arc::new(Auth::new(
+            transport.clone(),
+            creds,
+            secrets,
+            telefs_telegram::auth::system_clock(),
+        ));
+        let mut map = BTreeMap::new();
+        for rec in load_drives(&paths.drives_file())? {
+            let locked_key = None;
+            map.insert(
+                rec.id.clone(),
+                Arc::new(Drive {
+                    rec: Mutex::new(rec),
+                    run: tokio::sync::Mutex::new(Running {
+                        key: locked_key,
+                        ..Running::empty()
+                    }),
+                }),
+            );
+        }
+        let agent = Arc::new(Self {
+            transport,
+            auth,
+            mounter: Arc::new(mounter),
+            paths,
+            timings,
+            events,
+            drives: Mutex::new(map),
+            started: Instant::now(),
+            shutting_down: CancellationToken::new(),
+            qr: Mutex::new(None),
+        });
+        // Forward login state changes to subscribers.
+        let mut rx = agent.auth.subscribe();
+        let ev = agent.events.clone();
+        let stop = agent.shutting_down.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    r = rx.changed() => if r.is_err() { return },
+                }
+                let _ = ev.send(Event::Auth(map_auth(&rx.borrow())));
+            }
+        });
+        Ok(agent)
+    }
+
+    /// Fired when a `Shutdown` request arrives; the process should then call [`Agent::shutdown`].
+    pub fn shutdown_requested(&self) -> CancellationToken {
+        self.shutting_down.clone()
+    }
+
+    /// Check the stored session and mount every auto-mount drive that needs no password.
+    pub async fn start(self: &Arc<Self>) {
+        if let Err(e) = self.auth.check().await {
+            tracing::warn!("session check failed: {e}");
+        }
+        let ids: Vec<String> = lock(&self.drives).keys().cloned().collect();
+        for id in ids {
+            let Some(d) = self.drive(&id) else { continue };
+            let (auto, enc) = {
+                let r = lock(&d.rec);
+                (r.options.auto_mount, r.encrypted)
+            };
+            if auto && !enc && self.auth.state() == AuthState::LoggedIn {
+                if let Err(e) = self.do_mount(&d).await {
+                    tracing::warn!("auto-mount of {id} failed: {}", e.message);
+                    d.run.lock().await.last_error = Some(e.message);
+                }
+            }
+        }
+    }
+
+    fn drive(&self, id: &str) -> Option<Arc<Drive<T>>> {
+        lock(&self.drives).get(id).cloned()
+    }
+
+    fn need_drive(&self, id: &str) -> Result<Arc<Drive<T>>, ErrorBody> {
+        self.drive(id)
+            .ok_or_else(|| err(ErrorCode::NotFound, "no such drive"))
+    }
+
+    fn save(&self) -> Result<(), ErrorBody> {
+        let recs: Vec<DriveRecord> = lock(&self.drives)
+            .values()
+            .map(|d| lock(&d.rec).clone())
+            .collect();
+        save_drives(&self.paths.drives_file(), &recs).map_err(|e| err(ErrorCode::Internal, e))
+    }
+
+    fn emit(&self, e: Event) {
+        let _ = self.events.send(e);
+    }
+
+    async fn info(&self, d: &Drive<T>) -> DriveInfo {
+        let rec = lock(&d.rec).clone();
+        let run = d.run.lock().await;
+        let state = if run.mount.is_some() {
+            DriveState::Mounted
+        } else if rec.encrypted && run.key.is_none() {
+            DriveState::Locked
+        } else if run.last_error.is_some() {
+            DriveState::Error
+        } else {
+            DriveState::Stopped
+        };
+        DriveInfo {
+            id: rec.id,
+            name: rec.name,
+            state,
+            options: rec.options,
+            encrypted: rec.encrypted,
+            mounted_at: run.mount.as_ref().map(|m| m.mount_point()),
+            last_error: run.last_error.clone(),
+        }
+    }
+
+    async fn emit_drive(&self, d: &Drive<T>) {
+        let i = self.info(d).await;
+        self.emit(Event::Drive(i));
+    }
+
+    fn channel_of(rec: &DriveRecord) -> ChannelRef {
+        ChannelRef {
+            id: rec.channel_id,
+            access_hash: rec.access_hash,
+        }
+    }
+
+    fn require_login(&self) -> Result<(), ErrorBody> {
+        if self.auth.state() == AuthState::LoggedIn {
+            Ok(())
+        } else {
+            Err(err(ErrorCode::Unauthenticated, "log in to Telegram first"))
+        }
+    }
+
+    // ----- mounting -----
+
+    async fn do_mount(&self, d: &Arc<Drive<T>>) -> Result<(), ErrorBody> {
+        self.require_login()?;
+        let rec = lock(&d.rec).clone();
+        let mut run = d.run.lock().await;
+        if run.mount.is_some() {
+            return Ok(());
+        }
+        if rec.encrypted && run.key.is_none() {
+            return Err(err(
+                ErrorCode::Locked,
+                "unlock the drive with its password first",
+            ));
+        }
+        let cancel = CancellationToken::new();
+        let storage_cancel = CancellationToken::new();
+        let storage = TelegramStorage::new(
+            self.transport.clone(),
+            Self::channel_of(&rec),
+            StorageConfig::default(),
+            storage_cancel.clone(),
+        );
+        let _ = storage.detect_premium().await; // best effort: only raises the size limit
+        let cfg = volume_config(rec.options.cache_limit);
+        let root = self.paths.drive_dir(&rec.id).join("vol");
+        let key = run.key.clone();
+        let st = storage.clone();
+        let volume = tokio::task::spawn_blocking(move || match &key {
+            Some(k) => Volume::open_encrypted(&root, Arc::new(st), cfg, k),
+            None => Volume::open(&root, Arc::new(st), cfg),
+        })
+        .await
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        .map_err(core_err)?;
+        let mounter = self.mounter.clone();
+        let (vol2, opts) = (volume.clone(), rec.options.clone());
+        let mount = tokio::task::spawn_blocking(move || mounter.mount(vol2, &opts))
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .map_err(|e| err(ErrorCode::Internal, format!("mount failed: {e}")))?;
+        let tasks = self.spawn_background(
+            &rec.id,
+            volume.clone(),
+            storage.clone(),
+            run.key.clone(),
+            cancel.clone(),
+        );
+        run.volume = Some(volume);
+        run.storage = Some(storage);
+        run.mount = Some(mount);
+        run.cancel = Some(cancel);
+        run.storage_cancel = Some(storage_cancel);
+        run.tasks = tasks;
+        run.last_error = None;
+        drop(run);
+        tracing::info!("drive {} mounted", rec.id);
+        self.emit_drive(d).await;
+        Ok(())
+    }
+
+    /// Uploads, deletions, purge and periodic catalog snapshots for one mounted drive.
+    fn spawn_background(
+        &self,
+        id: &str,
+        volume: Vol<T>,
+        storage: TelegramStorage<T>,
+        key: Option<MasterKey>,
+        cancel: CancellationToken,
+    ) -> Vec<JoinHandle<()>> {
+        let (tick, purge_every) = (self.timings.tick, self.timings.purge_every);
+        let (events, id_s) = (self.events.clone(), id.to_owned());
+        let (vol, c) = (volume.clone(), cancel.clone());
+        let work = tokio::spawn(async move {
+            let mut last: Option<TransferInfo> = None;
+            let mut last_purge = Instant::now();
+            loop {
+                tokio::select! {
+                    () = c.cancelled() => return,
+                    () = tokio::time::sleep(tick) => {}
+                }
+                if let Err(e) = vol.run_uploads_cancellable(2, &c).await {
+                    tracing::warn!("uploads on {id_s}: {e}");
+                }
+                if let Err(e) = vol.process_deletions(16).await {
+                    tracing::warn!("deletions on {id_s}: {e}");
+                }
+                if last_purge.elapsed() >= purge_every {
+                    last_purge = Instant::now();
+                    if let Err(e) = vol.purge_tombstones() {
+                        tracing::warn!("purge on {id_s}: {e}");
+                    }
+                }
+                if let Ok(s) = vol.stats() {
+                    let t = transfer_info(&s);
+                    if last != Some(t) {
+                        last = Some(t);
+                        let _ = events.send(Event::Transfers(DriveTransfers {
+                            drive: id_s.clone(),
+                            stats: t,
+                        }));
+                    }
+                }
+            }
+        });
+        let snap = {
+            let (every, tmp) = (self.timings.snapshot_every, self.paths.tmp_dir());
+            let (events, id_s, vol) = (self.events.clone(), id.to_owned(), volume);
+            tokio::spawn(async move {
+                let _ = std::fs::create_dir_all(&tmp);
+                let store = SnapshotStore::new(storage, key);
+                store
+                    .run_periodic(
+                        every,
+                        &cancel,
+                        move || catalog_bytes(&vol, &tmp),
+                        |r| match r {
+                            Ok(h) => tracing::info!("snapshot {} of {id_s} published", h.seq),
+                            Err(e) => {
+                                tracing::warn!("snapshot of {id_s} failed: {e}");
+                                let _ = events.send(Event::Notice {
+                                    drive: Some(id_s.clone()),
+                                    message: format!("snapshot failed: {e}"),
+                                });
+                            }
+                        },
+                    )
+                    .await;
+            })
+        };
+        vec![work, snap]
+    }
+
+    /// Stop background work, unmount, then try one last upload pass within `budget`.
+    async fn stop_drive(d: &Arc<Drive<T>>, budget: Duration) -> bool {
+        let deadline = Instant::now() + budget;
+        let mut run = d.run.lock().await;
+        if let Some(c) = run.cancel.take() {
+            c.cancel();
+        }
+        for t in run.tasks.drain(..) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if tokio::time::timeout(left, t).await.is_err() {
+                tracing::warn!("a background task did not stop in time");
+            }
+        }
+        let mut drained = true;
+        if let Some(mut m) = run.mount.take() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let r =
+                tokio::time::timeout(left, tokio::task::spawn_blocking(move || m.unmount(left)))
+                    .await;
+            drained = matches!(r, Ok(Ok(true)));
+            if r.is_err() {
+                tracing::warn!("unmount did not finish in time");
+            }
+        }
+        if let Some(vol) = run.volume.take() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(left, async {
+                let _ = vol.run_uploads(2).await;
+                let _ = vol.process_deletions(16).await;
+            })
+            .await;
+        }
+        run.storage = None;
+        if let Some(c) = run.storage_cancel.take() {
+            c.cancel();
+        }
+        drained
+    }
+
+    /// Graceful shutdown: every drive is flushed and unmounted within `timings.shutdown_timeout`.
+    pub async fn shutdown(&self) {
+        self.shutting_down.cancel();
+        if let Some(q) = lock(&self.qr).take() {
+            q.cancel();
+        }
+        let all: Vec<_> = lock(&self.drives).values().cloned().collect();
+        let budget = self.timings.shutdown_timeout;
+        // Drives are independent: stop them in parallel, each within the full budget.
+        let mut set = tokio::task::JoinSet::new();
+        for d in all {
+            set.spawn(async move { Self::stop_drive(&d, budget).await });
+        }
+        while set.join_next().await.is_some() {}
+        tracing::info!("agent stopped");
+    }
+
+    // ----- request handlers -----
+
+    async fn add_drive(&self, a: AddDrive) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        {
+            let drives = lock(&self.drives);
+            if drives.values().any(|d| {
+                lock(&d.rec)
+                    .options
+                    .mount_point
+                    .eq_ignore_ascii_case(&a.options.mount_point)
+            }) {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "another drive already uses that mount point",
+                ));
+            }
+        }
+        let cm = ChannelManager::new(self.transport.clone());
+        let channel = match a.channel {
+            Some(id) => {
+                let found = cm
+                    .discover()
+                    .await
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                let v = found
+                    .into_iter()
+                    .find(|v| v.channel.channel.id == id)
+                    .ok_or_else(|| {
+                        err(
+                            ErrorCode::NotFound,
+                            "that channel is not a TeleFS volume of this account",
+                        )
+                    })?;
+                if v.unsupported {
+                    return Err(err(
+                        ErrorCode::Unsupported,
+                        "that volume was written by a newer version",
+                    ));
+                }
+                v.channel.channel
+            }
+            None => {
+                cm.create(&a.name)
+                    .await
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+                    .0
+                    .channel
+            }
+        };
+        let rec = DriveRecord {
+            id: new_drive_id(),
+            name: a.name,
+            channel_id: channel.id,
+            access_hash: channel.access_hash,
+            options: a.options,
+            encrypted: false,
+        };
+        let d = Arc::new(Drive {
+            rec: Mutex::new(rec.clone()),
+            run: tokio::sync::Mutex::new(Running::empty()),
+        });
+        lock(&self.drives).insert(rec.id.clone(), d.clone());
+        self.save()?;
+        let info = self.info(&d).await;
+        self.emit(Event::Drive(info.clone()));
+        Ok(ResponseBody::Drive(info))
+    }
+
+    async fn remove_drive(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
+        let d = self.need_drive(id)?;
+        if d.run.lock().await.mount.is_some() {
+            return Err(err(ErrorCode::Conflict, "unmount the drive first"));
+        }
+        // Only the registration goes away. Local files stay: they may hold data that was never confirmed remotely.
+        lock(&self.drives).remove(id);
+        self.save()?;
+        Ok(ResponseBody::Ack)
+    }
+
+    async fn transfers(&self, only: Option<String>) -> Result<ResponseBody, ErrorBody> {
+        let all: Vec<_> = lock(&self.drives)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut out = Vec::new();
+        for (id, d) in all {
+            if only.as_ref().is_some_and(|o| *o != id) {
+                continue;
+            }
+            if let Some(vol) = d.run.lock().await.volume.clone() {
+                let s = vol.stats().map_err(core_err)?;
+                out.push(DriveTransfers {
+                    drive: id,
+                    stats: transfer_info(&s),
+                });
+            }
+        }
+        if only.is_some() && out.is_empty() {
+            return Err(err(ErrorCode::Conflict, "the drive is not mounted"));
+        }
+        Ok(ResponseBody::Transfers { transfers: out })
+    }
+
+    async fn volume_of(&self, id: &str) -> Result<(Arc<Drive<T>>, Vol<T>), ErrorBody> {
+        let d = self.need_drive(id)?;
+        let vol = d
+            .run
+            .lock()
+            .await
+            .volume
+            .clone()
+            .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
+        Ok((d, vol))
+    }
+
+    async fn list_unverified(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
+        let (_, vol) = self.volume_of(id).await?;
+        let ids: HashSet<u64> = vol
+            .unverified()
+            .map_err(core_err)?
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        let paths = tokio::task::spawn_blocking(move || paths_of(&vol, &ids))
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        Ok(ResponseBody::Unverified { paths })
+    }
+
+    async fn set_encryption(
+        &self,
+        id: &str,
+        enabled: bool,
+        password: &Secret,
+    ) -> Result<ResponseBody, ErrorBody> {
+        let d = self.need_drive(id)?;
+        let mut run = d.run.lock().await;
+        if run.mount.is_some() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "unmount the drive before changing encryption",
+            ));
+        }
+        let ks = FileKeyStore(self.paths.drive_dir(id).join("key.bin"));
+        if enabled {
+            if password.expose().is_empty() {
+                return Err(err(ErrorCode::BadRequest, "a password is required"));
+            }
+            let kdf = self.timings.kdf;
+            // First time: create the key. Afterwards the same password re-enables it.
+            let key = match create_key(&ks, password.expose(), kdf) {
+                Ok(k) => k,
+                Err(CoreError::AlreadyExists) => {
+                    unlock_key(&ks, password.expose()).map_err(core_err)?
+                }
+                Err(e) => return Err(core_err(e)),
+            };
+            run.key = Some(key);
+        } else {
+            run.key = None;
+        }
+        lock(&d.rec).encrypted = enabled;
+        drop(run);
+        self.save()?;
+        self.emit_drive(&d).await;
+        Ok(ResponseBody::Drive(self.info(&d).await))
+    }
+
+    async fn snapshot_now(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        let d = self.need_drive(id)?;
+        let (vol, storage, key) = {
+            let r = d.run.lock().await;
+            match (&r.volume, &r.storage) {
+                (Some(v), Some(s)) => (v.clone(), s.clone(), r.key.clone()),
+                _ => return Err(err(ErrorCode::Conflict, "the drive is not mounted")),
+            }
+        };
+        let tmp = self.paths.tmp_dir();
+        std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        let bytes = tokio::task::spawn_blocking(move || catalog_bytes(&vol, &tmp))
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .map_err(|e| err(ErrorCode::Internal, e))?;
+        let head = SnapshotStore::new(storage, key)
+            .publish(&bytes)
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        Ok(ResponseBody::Snapshot(SnapshotInfo {
+            message_id: head.snapshot.msg,
+            size: head.snapshot.len,
+        }))
+    }
+
+    async fn restore_catalog(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        let d = self.need_drive(id)?;
+        let rec = lock(&d.rec).clone();
+        let run = d.run.lock().await;
+        if run.mount.is_some() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "unmount the drive before restoring",
+            ));
+        }
+        if rec.encrypted && run.key.is_none() {
+            return Err(err(ErrorCode::Locked, "unlock the drive first"));
+        }
+        let root = self.paths.drive_dir(id).join("vol");
+        // Never replace a catalog that describes data not yet confirmed remotely.
+        if root.join("catalog.db").exists() {
+            let r2 = root.clone();
+            let cfg = VolumeConfig {
+                cache_limit: rec.options.cache_limit,
+                ..Default::default()
+            };
+            let storage = TelegramStorage::new(
+                self.transport.clone(),
+                Self::channel_of(&rec),
+                StorageConfig::default(),
+                CancellationToken::new(),
+            );
+            let q = tokio::task::spawn_blocking(move || {
+                Volume::open(&r2, Arc::new(storage), cfg).and_then(|v| v.stats())
+            })
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .map_err(core_err)?
+            .queue;
+            if q.pending_bytes > 0
+                || q.failed > 0
+                || q.unverified > 0
+                || q.staged > 0
+                || q.queued > 0
+            {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "the drive has changes that were not uploaded yet; let them finish first",
+                ));
+            }
+        }
+        let storage = TelegramStorage::new(
+            self.transport.clone(),
+            Self::channel_of(&rec),
+            StorageConfig::default(),
+            CancellationToken::new(),
+        );
+        let tmp = self.paths.tmp_dir();
+        std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        let staged = tmp.join(format!("restore-{id}.db"));
+        let _ = std::fs::remove_file(&staged);
+        SnapshotStore::new(storage, run.key.clone())
+            .restore_to(&staged)
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        std::fs::create_dir_all(&root).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        let cur = root.join("catalog.db");
+        for ext in ["", "-wal", "-shm"] {
+            let p = root.join(format!("catalog.db{ext}"));
+            if p.exists() {
+                let _ = std::fs::rename(&p, root.join(format!("catalog.db{ext}.before-restore")));
+            }
+        }
+        std::fs::rename(&staged, &cur).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        let _ = std::fs::remove_dir_all(root.join("cache")); // cache files belonged to the old catalog
+        tracing::info!("catalog of drive {id} restored from the remote snapshot");
+        Ok(ResponseBody::Ack)
+    }
+}
+
+/// Paths of the nodes in `ids`, found by walking the tree (rare, user-driven action).
+fn paths_of<S: telefs_core::storage::RemoteStorage>(
+    vol: &Volume<S>,
+    ids: &HashSet<u64>,
+) -> Vec<String> {
+    fn walk<S: telefs_core::storage::RemoteStorage>(
+        vol: &Volume<S>,
+        dir: &str,
+        ids: &HashSet<u64>,
+        out: &mut Vec<String>,
+        depth: u32,
+    ) {
+        if depth > 64 || out.len() >= MAX_LIST {
+            return;
+        }
+        for n in vol.list(dir).unwrap_or_default() {
+            let p = format!("{}/{}", dir.trim_end_matches('/'), n.name);
+            if ids.contains(&n.id) {
+                out.push(p.clone());
+            }
+            if n.kind == telefs_core::catalog::NodeKind::Dir {
+                walk(vol, &p, ids, out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(vol, "/", ids, &mut out, 0);
+    out
+}
+
+impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
+    async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+        use RequestBody::*;
+        match body {
+            Status => {
+                let all: Vec<_> = lock(&self.drives).values().cloned().collect();
+                let mut mounted = 0;
+                for d in &all {
+                    if d.run.lock().await.mount.is_some() {
+                        mounted += 1;
+                    }
+                }
+                Ok(ResponseBody::Status(StatusInfo {
+                    protocol: PROTOCOL_VERSION,
+                    agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    uptime_secs: self.started.elapsed().as_secs(),
+                    auth: map_auth(&self.auth.state()),
+                    drives: all.len() as u32,
+                    mounted,
+                }))
+            }
+            ListDrives => {
+                let all: Vec<_> = lock(&self.drives).values().cloned().collect();
+                let mut out = Vec::new();
+                for d in &all {
+                    out.push(self.info(d).await);
+                }
+                Ok(ResponseBody::Drives { drives: out })
+            }
+            AddDrive(a) => self.add_drive(a).await,
+            RemoveDrive { drive } => self.remove_drive(&drive).await,
+            Mount { drive } => {
+                let d = self.need_drive(&drive)?;
+                self.do_mount(&d).await?;
+                Ok(ResponseBody::Drive(self.info(&d).await))
+            }
+            Unmount { drive } => {
+                let d = self.need_drive(&drive)?;
+                Self::stop_drive(&d, self.timings.shutdown_timeout).await;
+                self.emit_drive(&d).await;
+                Ok(ResponseBody::Drive(self.info(&d).await))
+            }
+            AuthStatus => Ok(ResponseBody::Auth(map_auth(&self.auth.state()))),
+            AuthStartQr => {
+                let token = CancellationToken::new();
+                if let Some(old) = lock(&self.qr).replace(token.clone()) {
+                    old.cancel();
+                }
+                let auth = self.auth.clone();
+                let ev = self.events.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = auth.run_qr(&token).await {
+                        let _ = ev.send(Event::Notice {
+                            drive: None,
+                            message: format!("QR login: {e}"),
+                        });
+                    }
+                });
+                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+            }
+            AuthRequestCode { phone } => {
+                self.auth
+                    .request_code(phone.expose())
+                    .await
+                    .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+            }
+            AuthSubmitCode { code } => {
+                self.auth
+                    .submit_code(code.expose())
+                    .await
+                    .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+            }
+            AuthSubmitPassword { password } => {
+                self.auth
+                    .submit_password(password.expose())
+                    .await
+                    .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+            }
+            AuthLogout => {
+                self.auth
+                    .logout()
+                    .await
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+            }
+            Transfers { drive } => self.transfers(drive).await,
+            ListUnverified { drive } => self.list_unverified(&drive).await,
+            ResolveUnverified { drive, path, keep } => {
+                let (_, vol) = self.volume_of(&drive).await?;
+                vol.resolve_unverified(&path, keep).map_err(core_err)?;
+                Ok(ResponseBody::Ack)
+            }
+            GetCacheOptions { drive } => {
+                let d = self.need_drive(&drive)?;
+                let limit = lock(&d.rec).options.cache_limit;
+                let stats = match d.run.lock().await.volume.clone() {
+                    Some(v) => Some(v.stats().map_err(core_err)?),
+                    None => None,
+                };
+                Ok(ResponseBody::Cache(CacheInfo {
+                    cache_limit: limit,
+                    cache_used: stats.as_ref().map_or(0, |s| s.cache.used),
+                    dirty_bytes: stats.as_ref().map_or(0, |s| s.cache.dirty_bytes),
+                }))
+            }
+            SetCacheOptions { drive, cache_limit } => {
+                let d = self.need_drive(&drive)?;
+                lock(&d.rec).options.cache_limit = cache_limit; // takes effect when the drive is mounted next
+                self.save()?;
+                Ok(ResponseBody::Ack)
+            }
+            SetEncryption {
+                drive,
+                enabled,
+                password,
+            } => self.set_encryption(&drive, enabled, &password).await,
+            ChangePassword { drive, old, new } => {
+                let d = self.need_drive(&drive)?;
+                let _run = d.run.lock().await;
+                let ks = FileKeyStore(self.paths.drive_dir(&drive).join("key.bin"));
+                change_password(&ks, old.expose(), new.expose(), self.timings.kdf)
+                    .map_err(core_err)?;
+                Ok(ResponseBody::Ack)
+            }
+            UnlockDrive { drive, password } => {
+                let d = self.need_drive(&drive)?;
+                if !lock(&d.rec).encrypted {
+                    return Err(err(ErrorCode::Conflict, "the drive is not encrypted"));
+                }
+                let ks = FileKeyStore(self.paths.drive_dir(&drive).join("key.bin"));
+                let key = unlock_key(&ks, password.expose()).map_err(core_err)?;
+                d.run.lock().await.key = Some(key);
+                self.emit_drive(&d).await;
+                Ok(ResponseBody::Drive(self.info(&d).await))
+            }
+            SnapshotNow { drive } => self.snapshot_now(&drive).await,
+            RestoreCatalog { drive } => self.restore_catalog(&drive).await,
+            Diagnostics { max_lines } => Ok(ResponseBody::Logs {
+                lines: logging::tail(&self.paths.logs_dir(), max_lines as usize),
+            }),
+            Subscribe => Ok(ResponseBody::Subscribed), // answered by the server loop itself
+            Shutdown => {
+                self.shutting_down.cancel();
+                Ok(ResponseBody::Ack)
+            }
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+}
