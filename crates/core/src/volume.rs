@@ -50,8 +50,9 @@ pub struct VolumeConfig {
     /// data is still staged locally until confirmed (it is never dropped). Random writes
     /// fail with [`CoreError::NeedsStaging`].
     pub direct_mode: bool,
-    /// Identity of the current OS boot; `None` asks the OS (see [`crate::boot`]). A change
-    /// since the last open means a reboot, after which unflushed data is `unverified`.
+    /// Identity of the current OS boot, from the platform side (`telefs-boot`). A change since
+    /// the last open means a reboot, after which unflushed data is `unverified`. `None` means
+    /// unknown: no reboot is ever detected.
     pub boot_id: Option<String>,
 }
 
@@ -93,6 +94,13 @@ pub enum UploadOutcome {
 pub struct UploadReport {
     pub node: NodeId,
     pub outcome: UploadOutcome,
+}
+
+/// Disk flushes issued so far: durable catalog commits and cache file fsyncs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncCounters {
+    pub durable_commits: u64,
+    pub file_fsyncs: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -254,7 +262,7 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        let boot = cfg.boot_id.clone().or_else(crate::boot::current_boot_id);
+        let boot = cfg.boot_id.clone();
         let rebooted = db.tx(|c| {
             let prev: Option<String> = c
                 .query_row(
@@ -303,6 +311,55 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub fn stat(&self, path: &str) -> Result<Node> {
         self.resolve(path)
+    }
+
+    /// Attributes by node id, for callers that keep ids instead of paths.
+    pub fn stat_id(&self, id: NodeId) -> Result<Node> {
+        self.inner.catalog.get(id)
+    }
+
+    /// Children of a directory by node id.
+    pub fn list_id(&self, id: NodeId) -> Result<Vec<Node>> {
+        self.inner.catalog.list(id)
+    }
+
+    /// The node id behind an open handle (file or directory).
+    pub fn node_id(&self, h: Handle) -> Result<NodeId> {
+        self.node_of(h)
+    }
+
+    /// Open a directory. The handle follows the directory when it is renamed or moved.
+    pub fn open_dir(&self, path: &str) -> Result<Handle> {
+        let node = self.resolve(path)?;
+        if node.kind != NodeKind::Dir {
+            return Err(CoreError::NotADirectory);
+        }
+        Ok(self.new_handle(node.id))
+    }
+
+    /// Children of the directory behind `h`.
+    pub fn list_handle(&self, h: Handle) -> Result<Vec<Node>> {
+        self.inner.catalog.list(self.node_of(h)?)
+    }
+
+    /// Set the creation, modification and access times (ms since the Unix epoch) of the file
+    /// or directory behind `h`; `None` leaves one alone. They are stored in the catalog and
+    /// survive snapshots. Writing to the file later still bumps its modification time.
+    pub fn set_times(
+        &self,
+        h: Handle,
+        created: Option<i64>,
+        modified: Option<i64>,
+        accessed: Option<i64>,
+    ) -> Result<()> {
+        self.inner
+            .catalog
+            .set_times(self.node_of(h)?, created, modified, accessed)
+    }
+
+    /// Store the read-only attribute (enforcement is up to the caller).
+    pub fn set_readonly(&self, h: Handle, readonly: bool) -> Result<()> {
+        self.inner.catalog.set_readonly(self.node_of(h)?, readonly)
     }
 
     pub fn fstat(&self, h: Handle) -> Result<Node> {
@@ -357,21 +414,63 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(self.new_handle(node.id))
     }
 
-    /// Flush and release the handle (the handle is released even if the flush fails).
+    /// Release the handle and queue the file's pending data for upload. Like `CloseHandle`
+    /// this does NOT fsync (that is what [`Volume::flush`] is for), so it costs no disk flush:
+    /// the uploader fsyncs the cache file before it reads it, and until then the data is
+    /// marked unsynced, so recovery after a power loss never trusts it blindly.
     pub fn close(&self, h: Handle) -> Result<()> {
-        let flushed = self.flush(h);
+        let id = self.node_of(h)?;
+        let queued = match self.inner.catalog.get(id) {
+            Ok(n)
+                if n.kind == NodeKind::File
+                    && self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) =>
+            {
+                self.inner.queue.promote(id)
+            }
+            Ok(_) | Err(CoreError::NotFound) => Ok(()),
+            Err(e) => Err(e),
+        };
         lock(&self.inner.handles).remove(&h.0);
-        flushed
+        queued
     }
 
-    /// Make the file's staged data durable locally and queue it for upload. Does not wait
-    /// for the remote: see [`Volume::stats`] for what is confirmed.
+    /// Make the file's staged data durable locally (one cache fsync and one durable commit)
+    /// and queue it for upload. Does not wait for the remote: see [`Volume::stats`].
     pub fn flush(&self, h: Handle) -> Result<()> {
         let id = self.node_of(h)?;
-        self.file(id)?;
+        if self.inner.catalog.get(id)?.kind == NodeKind::Dir {
+            return Ok(());
+        }
         if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+            let guard = self.guard(id);
+            let epoch = lock(&guard).epoch;
             self.inner.cache.fsync(id)?;
-            self.inner.queue.promote(id)?;
+            // data written while we were fsyncing is not covered: leave its flag alone
+            let mut st = lock(&guard);
+            if st.epoch == epoch {
+                self.inner.queue.promote_synced(id)?;
+                st.unsynced = false;
+            } else {
+                self.inner.queue.promote(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many disk flushes the volume has issued (for latency guards and diagnostics).
+    pub fn sync_counters(&self) -> SyncCounters {
+        SyncCounters {
+            durable_commits: self.inner.db.durable_commits(),
+            file_fsyncs: self.inner.cache.fsync_count(),
+        }
+    }
+
+    /// Before dirty bytes are written: durably record that the file now has data newer than
+    /// its last fsync (once per flush cycle, so the cost is one commit per flush).
+    fn note_unsynced(&self, id: NodeId, st: &mut NodeState) -> Result<()> {
+        if !st.unsynced {
+            self.inner.cache.mark_unsynced(id)?;
+            st.unsynced = true;
         }
         Ok(())
     }
@@ -431,6 +530,7 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 if self.prepare_dirty(&node, false, &mut st)? {
                     st.epoch += 1;
+                    self.note_unsynced(id, &mut st)?;
                     self.inner.cache.write_dirty(id, offset, data)?;
                     return self.inner.catalog.set_size(id, node.size.max(end));
                 }
@@ -459,6 +559,7 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 if self.prepare_dirty(&node, len == 0, &mut st)? {
                     st.epoch += 1;
+                    self.note_unsynced(id, &mut st)?;
                     self.inner.cache.set_len_dirty(id, len)?;
                     return self.inner.catalog.set_size(id, len);
                 }
@@ -830,6 +931,7 @@ impl<S: RemoteStorage> Volume<S> {
         let Some((node, epoch0)) = snapshot else {
             return self.drop_job(id);
         };
+        self.sync_before_upload(id, epoch0)?;
 
         let (overhead, bs) = match self.inner.cipher {
             Some(_) => (
@@ -967,10 +1069,26 @@ impl<S: RemoteStorage> Volume<S> {
             publish(c, id, node.version, size, nparts as u32)
         })?;
         st.staged = false;
+        st.unsynced = false;
         if self.inner.cfg.direct_mode {
             self.inner.cache.remove(id)?; // no clean data is kept; the guard blocks writers meanwhile
         }
         Ok(UploadOutcome::Confirmed)
+    }
+
+    /// Off the write path: fsync the cache file once before it is read for upload, and clear
+    /// the unsynced flag if nothing was written meanwhile.
+    fn sync_before_upload(&self, id: NodeId, epoch0: u64) -> Result<()> {
+        if self.inner.cache.entry(id)?.is_some_and(|e| e.unsynced) {
+            self.inner.cache.fsync(id)?;
+            let guard = self.guard(id);
+            let mut st = lock(&guard);
+            if st.epoch == epoch0 {
+                self.inner.cache.mark_synced(id)?;
+                st.unsynced = false;
+            }
+        }
+        Ok(())
     }
 
     /// Nothing (more) to upload for `id`: deleted, or no dirty data. Unpublished parts become garbage.
@@ -1002,7 +1120,9 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn process_deletions(&self, limit: usize) -> Result<usize> {
         let todo: Vec<(i64, RemoteRef)> = self.inner.db.with(|c| {
             let mut st = c.prepare(
-                "SELECT id, remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10 ORDER BY id LIMIT ?1",
+                "SELECT id, remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10
+                   AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)
+                 ORDER BY id LIMIT ?1",
             )?;
             let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, RemoteRef(r.get(1)?))))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1060,14 +1180,14 @@ impl<S: RemoteStorage> Volume<S> {
                 .min(i64::MAX as u128 / 2) as i64;
         self.inner.db.tx(|c| {
             let n = c.execute(
-                "UPDATE parts SET state = 'obsolete'
+                "UPDATE parts SET state = 'obsolete', obsolete_at = ?2
                  WHERE state = 'live'
                    AND node IN (SELECT id FROM nodes WHERE deleted = 1 AND deleted_at <= ?1)
                    AND NOT EXISTS (
                        SELECT 1 FROM parts q JOIN nodes n ON n.id = q.node
                        WHERE q.remote_ref = parts.remote_ref AND q.id <> parts.id AND q.state <> 'obsolete'
                          AND NOT (n.deleted = 1 AND n.deleted_at <= ?1))",
-                [cutoff],
+                (cutoff, now_ms()),
             )?;
             Ok(n as u64)
         })
@@ -1091,6 +1211,8 @@ impl<S: RemoteStorage> Volume<S> {
         let mut st = lock(&guard);
         if keep {
             self.inner.cache.fsync(node.id)?;
+            self.inner.cache.mark_synced(node.id)?;
+            st.unsynced = false;
             return if self.inner.queue.keep_unverified(node.id)? {
                 Ok(())
             } else {
@@ -1115,8 +1237,34 @@ impl<S: RemoteStorage> Volume<S> {
         }
         st.epoch += 1;
         st.staged = false;
+        st.unsynced = false;
         self.inner.cache.remove(node.id)?;
         self.inner.catalog.set_size(node.id, published as u64)
+    }
+
+    /// Write a consistent copy of the published catalog state (namespace and remote part
+    /// records, without local cache/queue state or pending changes) to `dest`, which must not
+    /// exist. Returns when the copy was taken (ms); see [`Volume::set_snapshot_floor`].
+    pub fn export_catalog(&self, dest: &Path) -> Result<i64> {
+        self.inner.db.export_to(dest)
+    }
+
+    /// Tell the volume when the oldest remote catalog snapshot that is still retained was
+    /// taken (the value `export_catalog` returned for it), or `None` if there is none. A part
+    /// that became obsolete at or after that time may still be referenced by a snapshot, so it
+    /// is not deleted remotely until the floor moves past it.
+    pub fn set_snapshot_floor(&self, floor_ms: Option<i64>) -> Result<()> {
+        self.inner.db.tx(|c| {
+            match floor_ms {
+                Some(v) => c.execute(
+                    "INSERT INTO meta(key, value) VALUES ('snapshot_floor_ms', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = ?1",
+                    [v],
+                )?,
+                None => c.execute("DELETE FROM meta WHERE key = 'snapshot_floor_ms'", [])?,
+            };
+            Ok(())
+        })
     }
 
     pub fn retry_failed(&self) -> Result<u64> {
@@ -1140,8 +1288,8 @@ impl<S: RemoteStorage> Volume<S> {
 fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Result<()> {
     let new = base + 1;
     c.execute(
-        "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND state = 'live'",
-        [id as i64],
+        "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
+        (id as i64, now_ms()),
     )?;
     let live = c.execute(
         "UPDATE parts SET state = 'live' WHERE node = ?1 AND version = ?2 AND state = 'staged'",
