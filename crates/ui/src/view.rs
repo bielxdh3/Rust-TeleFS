@@ -2408,7 +2408,7 @@ fn shortcut_page(key: egui::Key, modifiers: egui::Modifiers) -> Option<Page> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui_kittest::{Harness, kittest::Queryable as _};
+    use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
     use telefs_ipc::protocol::{
         AuthInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS,
         DriveOptions, FolderChannelInfo, ImportedChatInfo, Secret,
@@ -2492,6 +2492,50 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn keyboard_tab_and_enter_navigate_main_pages() {
+        let mut harness = Harness::builder()
+            .with_size(vec2(1_080.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                logged_in_ui(),
+            );
+        harness.run();
+
+        let mut focused_page = None;
+        for _ in 0..24 {
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+            for page in Page::ALL {
+                if harness
+                    .get_by_role_and_label(egui::accesskit::Role::Button, page.title())
+                    .accesskit_node()
+                    .is_focused()
+                {
+                    focused_page = Some(page);
+                    break;
+                }
+            }
+            if focused_page == Some(Page::Transfers) {
+                break;
+            }
+        }
+        assert_eq!(focused_page, Some(Page::Transfers));
+
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(harness.state().model.page, Page::Transfers);
     }
 
     #[test]
