@@ -1,0 +1,1581 @@
+//! The view-model: every decision the window makes, without egui and without I/O.
+//!
+//! Inputs: user [`Action`]s, agent [`Incoming`] messages and the passage of time ([`Model::tick`]).
+//! Outputs: IPC requests ([`Model::take_requests`]) and platform [`Effect`]s
+//! ([`Model::take_effects`]). [`Controller`] ties a model to a [`Backend`].
+
+use crate::backend::{Backend, Incoming, ReplyError, Tag};
+use crate::forms::{self, AddDriveForm};
+use crate::settings::{ThemeChoice, UiPrefs};
+use crate::{format, phone};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::time::{Duration, Instant};
+use telefs_ipc::protocol::{
+    AuthInfo, DriveId, DriveInfo, DriveState, ErrorCode, Event, RequestBody, ResponseBody, Secret,
+    SnapshotInfo, StatusInfo, TransferInfo,
+};
+
+/// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
+pub const WINFSP_URL: &str = "https://winfsp.dev/rel/";
+/// WinFsp source repository, linked from the licence notice as its licence requires.
+pub const WINFSP_REPO_URL: &str = "https://github.com/winfsp/winfsp";
+/// How long a toast stays up.
+pub const TOAST_SUCCESS: Duration = Duration::from_millis(3_500);
+pub const TOAST_ERROR: Duration = Duration::from_secs(7);
+/// Log lines fetched for the diagnostics view.
+pub const LOG_LINES: u32 = 200;
+/// Safety-net refresh of drives and transfers (events normally keep them current).
+pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
+/// A QR code that expired this long ago without a replacement offers a manual refresh.
+pub const QR_GRACE_SECS: i64 = 5;
+/// Waiting this long for the first QR code offers a manual retry.
+pub const QR_WAIT: Duration = Duration::from_secs(10);
+/// Toasts on screen at once; the oldest goes first.
+pub const MAX_TOASTS: usize = 4;
+
+/// Text that must never be printed (passwords, codes, phone numbers).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretText(pub String);
+
+impl SecretText {
+    /// Hand the value over and wipe the buffer.
+    pub fn take(&mut self) -> Secret {
+        Secret::new(std::mem::take(&mut self.0))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub enum Page {
+    #[default]
+    Drives,
+    Transfers,
+    Backup,
+    Settings,
+    About,
+}
+
+impl Page {
+    pub const ALL: [Page; 5] = [
+        Page::Drives,
+        Page::Transfers,
+        Page::Backup,
+        Page::Settings,
+        Page::About,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::Drives => "Drives",
+            Page::Transfers => "Transfers",
+            Page::Backup => "Sync & backup",
+            Page::Settings => "Settings",
+            Page::About => "About",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Connection {
+    Connecting,
+    Online,
+    Offline { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LoginMethod {
+    #[default]
+    Qr,
+    Phone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LoginForm {
+    pub method: LoginMethod,
+    pub phone: SecretText,
+    pub code: SecretText,
+    pub password: SecretText,
+    pub error: Option<String>,
+    /// The normalised number the code was requested for (shown on the code step).
+    pub code_sent_to: Option<SecretText>,
+    qr_started: bool,
+    qr_requested_at: Option<Instant>,
+}
+
+/// What the window shows as a whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Screen {
+    /// First connection attempt in progress.
+    Connecting,
+    /// The agent cannot be reached.
+    Offline,
+    /// Connected, login state not known yet.
+    Loading,
+    Login(LoginStep),
+    Main,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginStep {
+    Qr,
+    Phone,
+    Code,
+    Password { hint: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub text: String,
+    pub until: Instant,
+}
+
+/// Something in flight; the matching buttons are disabled until it ends.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Busy {
+    Login,
+    AddDrive,
+    Drive(DriveId),
+    Snapshot(DriveId),
+    Restore(DriveId),
+    Unverified(DriveId),
+    Logs,
+    Logout,
+    Shutdown,
+    Refresh,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum WinFsp {
+    #[default]
+    Unknown,
+    Installed {
+        dir: String,
+    },
+    Missing,
+}
+
+/// Facts about this PC that the platform layer measures.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Environment {
+    pub winfsp: WinFsp,
+    pub free_letters: Vec<char>,
+    pub autostart: bool,
+    /// `teledisco-agent.exe` sits next to the window and may be started by it.
+    pub can_start_agent: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dialog {
+    AddDrive(AddDriveForm),
+    RemoveDrive {
+        drive: DriveId,
+        name: String,
+    },
+    DriveSettings {
+        drive: DriveId,
+        cache_gb: u32,
+        error: Option<String>,
+    },
+    Unlock {
+        drive: DriveId,
+        password: SecretText,
+        error: Option<String>,
+    },
+    EnableEncryption {
+        drive: DriveId,
+        password: SecretText,
+        confirm: SecretText,
+        understood: bool,
+        error: Option<String>,
+    },
+    DisableEncryption {
+        drive: DriveId,
+    },
+    ChangePassword {
+        drive: DriveId,
+        old: SecretText,
+        new: SecretText,
+        confirm: SecretText,
+        error: Option<String>,
+    },
+    Restore {
+        drive: DriveId,
+        name: String,
+    },
+    Logout,
+    StopAgent {
+        pending_files: u64,
+        pending_bytes: u64,
+    },
+    /// First close of the window: TeleFS keeps running in the notification area.
+    CloseHint,
+}
+
+/// Entries of the notification-area menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayCommand {
+    Show,
+    OpenDrive(DriveId),
+    Mount(DriveId),
+    Unmount(DriveId),
+    Unlock(DriveId),
+    Quit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayEntry {
+    pub label: String,
+    pub command: TrayCommand,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    Navigate(Page),
+    Reconnect,
+    StartAgent,
+    // login
+    SetLoginMethod(LoginMethod),
+    SubmitPhone,
+    SubmitCode,
+    SubmitPassword,
+    RestartLogin,
+    RefreshQr,
+    // drives
+    OpenAddDrive,
+    SubmitAddDrive,
+    Mount(DriveId),
+    Unmount(DriveId),
+    OpenDrive(DriveId),
+    AskRemove(DriveId),
+    ConfirmRemove,
+    OpenDriveSettings(DriveId),
+    SubmitDriveSettings,
+    AskUnlock(DriveId),
+    SubmitUnlock,
+    AskEnableEncryption(DriveId),
+    SubmitEnableEncryption,
+    AskDisableEncryption(DriveId),
+    ConfirmDisableEncryption,
+    AskChangePassword(DriveId),
+    SubmitChangePassword,
+    CloseDialog,
+    // transfers
+    LoadUnverified(DriveId),
+    ResolveUnverified {
+        drive: DriveId,
+        path: String,
+        keep: bool,
+    },
+    // backup
+    SnapshotNow(DriveId),
+    AskRestore(DriveId),
+    ConfirmRestore,
+    // settings
+    SetTheme(ThemeChoice),
+    SetZoom(f32),
+    SetCloseToTray(bool),
+    SetStartAgent(bool),
+    SetAutostart(bool),
+    AskLogout,
+    ConfirmLogout,
+    AskStopAgent,
+    ConfirmStopAgent,
+    LoadLogs,
+    CopyLogs,
+    CheckWinFsp,
+    GetWinFsp,
+    OpenUrl(String),
+    DismissToast(u64),
+    // window and tray
+    CloseRequested,
+    ConfirmCloseHint,
+    Tray(TrayCommand),
+    Quit,
+}
+
+/// Work for the platform layer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    OpenPath(String),
+    OpenUrl(String),
+    CopyText(String),
+    SetAutostart(bool),
+    SaveSettings(UiPrefs),
+    StartAgent,
+    /// Try to reach the agent now instead of waiting for the next retry.
+    Reconnect,
+    /// Measure [`Environment`] again (after installing WinFsp, plugging a disk...).
+    CheckEnvironment,
+    HideWindow,
+    ShowWindow,
+    Quit,
+}
+
+/// What a request in flight was for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Pending {
+    Status,
+    ListDrives,
+    Transfers,
+    AuthStatus,
+    Login,
+    StartQr,
+    AddDrive,
+    Mount(DriveId),
+    Unmount(DriveId),
+    Remove(DriveId),
+    SetCache(DriveId, u64),
+    Unlock(DriveId),
+    SetEncryption(DriveId, bool),
+    ChangePassword(DriveId),
+    ListUnverified(DriveId),
+    Resolve(DriveId, String, bool),
+    Snapshot(DriveId),
+    Restore(DriveId),
+    Logs,
+    Logout,
+    Shutdown,
+}
+
+#[derive(Debug)]
+pub struct Model {
+    pub now: Instant,
+    /// Wall clock in unix seconds (QR codes expire in wall time).
+    pub unix_now: i64,
+    pub connection: Connection,
+    pub agent: Option<StatusInfo>,
+    pub auth: Option<AuthInfo>,
+    pub login: LoginForm,
+    pub drives: Vec<DriveInfo>,
+    pub transfers: BTreeMap<DriveId, TransferInfo>,
+    pub page: Page,
+    pub dialog: Option<Dialog>,
+    pub toasts: Vec<Toast>,
+    pub busy: BTreeSet<Busy>,
+    /// Last error of an action on a drive, shown on its card until the next action on it.
+    pub card_errors: BTreeMap<DriveId, String>,
+    pub unverified: BTreeMap<DriveId, Vec<String>>,
+    pub snapshots: BTreeMap<DriveId, SnapshotInfo>,
+    pub logs: Vec<String>,
+    pub prefs: UiPrefs,
+    pub env: Environment,
+    /// The window may close for real (quit), instead of hiding in the tray.
+    pub quitting: bool,
+    pending: HashMap<Tag, Pending>,
+    outbox: Vec<(Tag, RequestBody)>,
+    effects: Vec<Effect>,
+    next_tag: Tag,
+    next_toast: u64,
+    last_refresh: Instant,
+    agent_start_tried: bool,
+}
+
+impl Model {
+    pub fn new(prefs: UiPrefs, env: Environment, now: Instant, unix_now: i64) -> Self {
+        Self {
+            now,
+            unix_now,
+            connection: Connection::Connecting,
+            agent: None,
+            auth: None,
+            login: LoginForm::default(),
+            drives: Vec::new(),
+            transfers: BTreeMap::new(),
+            page: Page::default(),
+            dialog: None,
+            toasts: Vec::new(),
+            busy: BTreeSet::new(),
+            card_errors: BTreeMap::new(),
+            unverified: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+            logs: Vec::new(),
+            prefs,
+            env,
+            quitting: false,
+            pending: HashMap::new(),
+            outbox: Vec::new(),
+            effects: Vec::new(),
+            next_tag: 1,
+            next_toast: 1,
+            last_refresh: now,
+            agent_start_tried: false,
+        }
+    }
+
+    pub fn take_requests(&mut self) -> Vec<(Tag, RequestBody)> {
+        std::mem::take(&mut self.outbox)
+    }
+
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    pub fn screen(&self) -> Screen {
+        match &self.connection {
+            Connection::Connecting => Screen::Connecting,
+            Connection::Offline { .. } => Screen::Offline,
+            Connection::Online => match &self.auth {
+                None => Screen::Loading,
+                Some(AuthInfo::LoggedIn) => Screen::Main,
+                Some(AuthInfo::CodeSent) => Screen::Login(LoginStep::Code),
+                Some(AuthInfo::PasswordRequired { hint }) => {
+                    Screen::Login(LoginStep::Password { hint: hint.clone() })
+                }
+                Some(AuthInfo::LoggedOut | AuthInfo::QrPending { .. }) => match self.login.method {
+                    LoginMethod::Qr => Screen::Login(LoginStep::Qr),
+                    LoginMethod::Phone => Screen::Login(LoginStep::Phone),
+                },
+            },
+        }
+    }
+
+    pub fn is_busy(&self, b: &Busy) -> bool {
+        self.busy.contains(b)
+    }
+
+    pub fn drive(&self, id: &str) -> Option<&DriveInfo> {
+        self.drives.iter().find(|d| d.id == id)
+    }
+
+    pub fn logged_in(&self) -> bool {
+        matches!(self.auth, Some(AuthInfo::LoggedIn))
+    }
+
+    pub fn winfsp_missing(&self) -> bool {
+        self.env.winfsp == WinFsp::Missing
+    }
+
+    /// Totals over every drive.
+    pub fn total_transfers(&self) -> TransferInfo {
+        let mut t = TransferInfo::default();
+        for s in self.transfers.values() {
+            t.staged += s.staged;
+            t.queued += s.queued;
+            t.uploading += s.uploading;
+            t.failed += s.failed;
+            t.unverified += s.unverified;
+            t.pending_bytes += s.pending_bytes;
+            t.failed_bytes += s.failed_bytes;
+            t.confirmed_bytes += s.confirmed_bytes;
+            t.retries += s.retries;
+            t.obsolete_parts += s.obsolete_parts;
+            t.cache_used += s.cache_used;
+            t.cache_limit += s.cache_limit;
+            t.cache_dirty_bytes += s.cache_dirty_bytes;
+        }
+        t
+    }
+
+    /// Files not yet confirmed in Telegram, over every drive.
+    pub fn pending_files(&self) -> u64 {
+        let t = self.total_transfers();
+        t.staged + t.queued + t.uploading
+    }
+
+    /// The QR login link and the seconds left before it expires, while one is shown.
+    pub fn qr(&self) -> Option<(&str, i64)> {
+        match &self.auth {
+            Some(AuthInfo::QrPending { url, expires }) => {
+                Some((url.expose(), (expires - self.unix_now).max(0)))
+            }
+            _ => None,
+        }
+    }
+
+    /// The QR code expired a while ago and no new one came: offer a manual refresh.
+    pub fn qr_stale(&self) -> bool {
+        match &self.auth {
+            Some(AuthInfo::QrPending { expires, .. }) => self.unix_now > expires + QR_GRACE_SECS,
+            Some(AuthInfo::LoggedOut) => {
+                self.login.error.is_some()
+                    || self
+                        .login
+                        .qr_requested_at
+                        .is_some_and(|at| self.now.saturating_duration_since(at) > QR_WAIT)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn tray_menu(&self) -> Vec<TrayEntry> {
+        let entry = |label: String, command| TrayEntry { label, command };
+        let mut out = vec![entry("Open TeleFS".into(), TrayCommand::Show)];
+        if self.connection == Connection::Online && self.logged_in() {
+            for d in &self.drives {
+                match d.state {
+                    DriveState::Mounted => {
+                        if let Some(at) = &d.mounted_at {
+                            out.push(entry(
+                                format!("Open {at} ({})", d.name),
+                                TrayCommand::OpenDrive(d.id.clone()),
+                            ));
+                        }
+                        out.push(entry(
+                            format!("Unmount {}", d.name),
+                            TrayCommand::Unmount(d.id.clone()),
+                        ));
+                    }
+                    DriveState::Stopped | DriveState::Error => out.push(entry(
+                        format!("Mount {}", d.name),
+                        TrayCommand::Mount(d.id.clone()),
+                    )),
+                    DriveState::Locked => out.push(entry(
+                        format!("Unlock {}\u{2026}", d.name),
+                        TrayCommand::Unlock(d.id.clone()),
+                    )),
+                }
+            }
+        }
+        out.push(entry("Quit TeleFS".into(), TrayCommand::Quit));
+        out
+    }
+
+    pub fn tick(&mut self, now: Instant, unix_now: i64) {
+        self.now = now;
+        self.unix_now = unix_now;
+        self.toasts.retain(|t| t.until > now);
+        if self.connection == Connection::Online
+            && self.logged_in()
+            && now.saturating_duration_since(self.last_refresh) >= REFRESH_EVERY
+        {
+            self.last_refresh = now;
+            self.refresh();
+        }
+    }
+
+    pub fn handle(&mut self, msg: Incoming) {
+        match msg {
+            Incoming::Connected => {
+                self.connection = Connection::Online;
+                self.pending.clear();
+                self.busy.clear();
+                self.agent_start_tried = false;
+                self.login.qr_started = false;
+                self.last_refresh = self.now;
+                self.request(RequestBody::Status, Pending::Status);
+                self.request(RequestBody::ListDrives, Pending::ListDrives);
+                self.request(RequestBody::Transfers { drive: None }, Pending::Transfers);
+            }
+            Incoming::Disconnected { reason } => {
+                self.connection = Connection::Offline { reason };
+                self.pending.clear();
+                self.busy.clear();
+                self.login.qr_started = false;
+                self.login.qr_requested_at = None;
+                if !matches!(self.dialog, Some(Dialog::CloseHint)) {
+                    self.dialog = None;
+                }
+                if !self.agent_start_tried && self.prefs.start_agent && self.env.can_start_agent {
+                    self.agent_start_tried = true;
+                    self.effects.push(Effect::StartAgent);
+                }
+            }
+            Incoming::Reply { tag, result } => {
+                // A reply nobody waits for belongs to a connection that is gone.
+                if let Some(p) = self.pending.remove(&tag) {
+                    self.on_reply(p, result);
+                }
+            }
+            Incoming::Event(e) => match e {
+                Event::Auth(a) => self.set_auth(a),
+                Event::Drive(d) => self.upsert(d),
+                Event::Transfers(t) => {
+                    self.transfers.insert(t.drive, t.stats);
+                }
+                Event::Notice { drive, message } => {
+                    let text = match drive.as_deref().and_then(|id| self.drive(id)) {
+                        Some(d) => format!("{}: {message}", d.name),
+                        None => message.clone(),
+                    };
+                    if let Some(id) = drive {
+                        self.card_errors.insert(id, message);
+                    }
+                    self.toast(ToastKind::Info, text);
+                }
+            },
+        }
+    }
+
+    pub fn act(&mut self, action: Action) {
+        match action {
+            Action::Navigate(p) => self.page = p,
+            Action::Reconnect => {
+                if matches!(self.connection, Connection::Offline { .. }) {
+                    self.connection = Connection::Connecting;
+                }
+                self.effects.push(Effect::Reconnect);
+            }
+            Action::StartAgent => {
+                self.agent_start_tried = true;
+                self.effects.push(Effect::StartAgent);
+            }
+            Action::SetLoginMethod(m) => {
+                self.login.method = m;
+                self.login.error = None;
+                match m {
+                    LoginMethod::Phone => {
+                        self.login.qr_started = false;
+                        self.login.qr_requested_at = None;
+                    }
+                    LoginMethod::Qr => self.maybe_start_qr(),
+                }
+            }
+            Action::SubmitPhone => self.submit_phone(),
+            Action::SubmitCode => {
+                if self.is_busy(&Busy::Login) {
+                    return;
+                }
+                let code = forms::clean_code(&self.login.code.0);
+                self.login.code.clear();
+                if code.is_empty() {
+                    self.login.error = Some("Enter the code Telegram sent you.".into());
+                    return;
+                }
+                self.login.error = None;
+                self.busy.insert(Busy::Login);
+                self.request(
+                    RequestBody::AuthSubmitCode {
+                        code: Secret::new(code),
+                    },
+                    Pending::Login,
+                );
+            }
+            Action::SubmitPassword => {
+                if self.is_busy(&Busy::Login) {
+                    return;
+                }
+                if self.login.password.is_empty() {
+                    self.login.error = Some("Enter your two-step verification password.".into());
+                    return;
+                }
+                self.login.error = None;
+                self.busy.insert(Busy::Login);
+                let password = self.login.password.take();
+                self.request(RequestBody::AuthSubmitPassword { password }, Pending::Login);
+            }
+            Action::RestartLogin => {
+                let method = LoginMethod::Qr;
+                self.login = LoginForm {
+                    method,
+                    ..LoginForm::default()
+                };
+                self.busy.remove(&Busy::Login);
+                // The agent keeps its own step until it hears from us; start over locally.
+                self.auth = Some(AuthInfo::LoggedOut);
+                self.maybe_start_qr();
+            }
+            Action::RefreshQr => {
+                self.login.error = None;
+                self.start_qr();
+            }
+            Action::OpenAddDrive => {
+                self.dialog = Some(Dialog::AddDrive(AddDriveForm::new(&self.env.free_letters)));
+            }
+            Action::SubmitAddDrive => self.submit_add_drive(),
+            Action::Mount(id) => self.drive_request(
+                &id,
+                RequestBody::Mount { drive: id.clone() },
+                Pending::Mount(id.clone()),
+            ),
+            Action::Unmount(id) => self.drive_request(
+                &id,
+                RequestBody::Unmount { drive: id.clone() },
+                Pending::Unmount(id.clone()),
+            ),
+            Action::OpenDrive(id) => match self.drive(&id) {
+                Some(DriveInfo {
+                    state: DriveState::Mounted,
+                    mounted_at: Some(at),
+                    ..
+                }) => {
+                    let path = format!("{}\\", at.trim_end_matches(['\\', '/']));
+                    self.effects.push(Effect::OpenPath(path));
+                }
+                Some(d) => {
+                    let text = format!("Mount {} before opening it.", d.name);
+                    self.toast(ToastKind::Error, text);
+                }
+                None => {}
+            },
+            Action::AskRemove(id) => {
+                if let Some(name) = self.stopped_drive_name(&id, "removing it") {
+                    self.dialog = Some(Dialog::RemoveDrive { drive: id, name });
+                }
+            }
+            Action::ConfirmRemove => {
+                if let Some(Dialog::RemoveDrive { drive, .. }) = &self.dialog {
+                    let id = drive.clone();
+                    self.drive_request(
+                        &id,
+                        RequestBody::RemoveDrive { drive: id.clone() },
+                        Pending::Remove(id.clone()),
+                    );
+                }
+            }
+            Action::OpenDriveSettings(id) => {
+                if let Some(d) = self.drive(&id) {
+                    let gb = (d.options.cache_limit / forms::GB).clamp(
+                        u64::from(*forms::CACHE_GB_RANGE.start()),
+                        u64::from(*forms::CACHE_GB_RANGE.end()),
+                    ) as u32;
+                    self.dialog = Some(Dialog::DriveSettings {
+                        drive: id,
+                        cache_gb: gb,
+                        error: None,
+                    });
+                }
+            }
+            Action::SubmitDriveSettings => {
+                if let Some(Dialog::DriveSettings {
+                    drive,
+                    cache_gb,
+                    error,
+                }) = &mut self.dialog
+                {
+                    if !forms::CACHE_GB_RANGE.contains(cache_gb) {
+                        *error = Some(format!(
+                            "The local cache must be between {} and {} GB.",
+                            forms::CACHE_GB_RANGE.start(),
+                            forms::CACHE_GB_RANGE.end()
+                        ));
+                        return;
+                    }
+                    *error = None;
+                    let (id, limit) = (drive.clone(), u64::from(*cache_gb) * forms::GB);
+                    self.drive_request(
+                        &id,
+                        RequestBody::SetCacheOptions {
+                            drive: id.clone(),
+                            cache_limit: limit,
+                        },
+                        Pending::SetCache(id.clone(), limit),
+                    );
+                }
+            }
+            Action::AskUnlock(id) => {
+                if self.drive(&id).is_some() {
+                    self.dialog = Some(Dialog::Unlock {
+                        drive: id,
+                        password: SecretText::default(),
+                        error: None,
+                    });
+                }
+            }
+            Action::SubmitUnlock => {
+                if let Some(Dialog::Unlock {
+                    drive,
+                    password,
+                    error,
+                }) = &mut self.dialog
+                {
+                    if password.is_empty() {
+                        *error = Some("Enter the drive's password.".into());
+                        return;
+                    }
+                    *error = None;
+                    let (id, password) = (drive.clone(), password.take());
+                    self.drive_request(
+                        &id,
+                        RequestBody::UnlockDrive {
+                            drive: id.clone(),
+                            password,
+                        },
+                        Pending::Unlock(id.clone()),
+                    );
+                }
+            }
+            Action::AskEnableEncryption(id) => {
+                if self
+                    .stopped_drive_name(&id, "changing encryption")
+                    .is_some()
+                {
+                    self.dialog = Some(Dialog::EnableEncryption {
+                        drive: id,
+                        password: SecretText::default(),
+                        confirm: SecretText::default(),
+                        understood: false,
+                        error: None,
+                    });
+                }
+            }
+            Action::SubmitEnableEncryption => {
+                if let Some(Dialog::EnableEncryption {
+                    drive,
+                    password,
+                    confirm,
+                    understood,
+                    error,
+                }) = &mut self.dialog
+                {
+                    if let Err(e) = forms::check_new_password(&password.0, &confirm.0) {
+                        *error = Some(e);
+                        return;
+                    }
+                    if !*understood {
+                        *error = Some(
+                            "If you forget this password, encrypted files cannot be recovered. \
+                             Tick the box to confirm."
+                                .into(),
+                        );
+                        return;
+                    }
+                    *error = None;
+                    confirm.clear();
+                    let (id, password) = (drive.clone(), password.take());
+                    self.drive_request(
+                        &id,
+                        RequestBody::SetEncryption {
+                            drive: id.clone(),
+                            enabled: true,
+                            password,
+                        },
+                        Pending::SetEncryption(id.clone(), true),
+                    );
+                }
+            }
+            Action::AskDisableEncryption(id) => {
+                if self
+                    .stopped_drive_name(&id, "changing encryption")
+                    .is_some()
+                {
+                    self.dialog = Some(Dialog::DisableEncryption { drive: id });
+                }
+            }
+            Action::ConfirmDisableEncryption => {
+                if let Some(Dialog::DisableEncryption { drive }) = &self.dialog {
+                    let id = drive.clone();
+                    self.drive_request(
+                        &id,
+                        RequestBody::SetEncryption {
+                            drive: id.clone(),
+                            enabled: false,
+                            password: Secret::new(""),
+                        },
+                        Pending::SetEncryption(id.clone(), false),
+                    );
+                }
+            }
+            Action::AskChangePassword(id) => {
+                if self.drive(&id).is_some() {
+                    self.dialog = Some(Dialog::ChangePassword {
+                        drive: id,
+                        old: SecretText::default(),
+                        new: SecretText::default(),
+                        confirm: SecretText::default(),
+                        error: None,
+                    });
+                }
+            }
+            Action::SubmitChangePassword => {
+                if let Some(Dialog::ChangePassword {
+                    drive,
+                    old,
+                    new,
+                    confirm,
+                    error,
+                }) = &mut self.dialog
+                {
+                    if old.is_empty() {
+                        *error = Some("Enter the current password.".into());
+                        return;
+                    }
+                    if let Err(e) = forms::check_new_password(&new.0, &confirm.0) {
+                        *error = Some(e);
+                        return;
+                    }
+                    *error = None;
+                    confirm.clear();
+                    let (id, old, new) = (drive.clone(), old.take(), new.take());
+                    self.drive_request(
+                        &id,
+                        RequestBody::ChangePassword {
+                            drive: id.clone(),
+                            old,
+                            new,
+                        },
+                        Pending::ChangePassword(id.clone()),
+                    );
+                }
+            }
+            Action::CloseDialog => {
+                // A dialog with a request in flight stays until the answer arrives.
+                if !self.dialog_busy() {
+                    self.dialog = None;
+                }
+            }
+            Action::LoadUnverified(id) => {
+                if self.busy.insert(Busy::Unverified(id.clone())) {
+                    self.request(
+                        RequestBody::ListUnverified { drive: id.clone() },
+                        Pending::ListUnverified(id),
+                    );
+                }
+            }
+            Action::ResolveUnverified { drive, path, keep } => {
+                self.request(
+                    RequestBody::ResolveUnverified {
+                        drive: drive.clone(),
+                        path: path.clone(),
+                        keep,
+                    },
+                    Pending::Resolve(drive, path, keep),
+                );
+            }
+            Action::SnapshotNow(id) => {
+                if self.busy.insert(Busy::Snapshot(id.clone())) {
+                    self.request(
+                        RequestBody::SnapshotNow { drive: id.clone() },
+                        Pending::Snapshot(id),
+                    );
+                }
+            }
+            Action::AskRestore(id) => {
+                if let Some(name) = self.stopped_drive_name(&id, "restoring its catalog") {
+                    self.dialog = Some(Dialog::Restore { drive: id, name });
+                }
+            }
+            Action::ConfirmRestore => {
+                if let Some(Dialog::Restore { drive, .. }) = &self.dialog {
+                    let id = drive.clone();
+                    if self.busy.insert(Busy::Restore(id.clone())) {
+                        self.request(
+                            RequestBody::RestoreCatalog { drive: id.clone() },
+                            Pending::Restore(id),
+                        );
+                    }
+                }
+            }
+            Action::SetTheme(t) => {
+                self.prefs.theme = t;
+                self.save_prefs();
+            }
+            Action::SetZoom(z) => {
+                self.prefs.zoom = z;
+                self.prefs = self.prefs.clone().sanitized();
+                self.save_prefs();
+            }
+            Action::SetCloseToTray(b) => {
+                self.prefs.close_to_tray = b;
+                self.save_prefs();
+            }
+            Action::SetStartAgent(b) => {
+                self.prefs.start_agent = b;
+                self.save_prefs();
+            }
+            Action::SetAutostart(b) => {
+                self.env.autostart = b;
+                self.effects.push(Effect::SetAutostart(b));
+            }
+            Action::AskLogout => self.dialog = Some(Dialog::Logout),
+            Action::ConfirmLogout => {
+                if self.busy.insert(Busy::Logout) {
+                    self.request(RequestBody::AuthLogout, Pending::Logout);
+                }
+            }
+            Action::AskStopAgent => {
+                self.dialog = Some(Dialog::StopAgent {
+                    pending_files: self.pending_files(),
+                    pending_bytes: self.total_transfers().pending_bytes,
+                });
+            }
+            Action::ConfirmStopAgent => {
+                self.dialog = None;
+                // A deliberate stop must not be undone by the automatic start.
+                self.agent_start_tried = true;
+                if self.busy.insert(Busy::Shutdown) {
+                    self.request(RequestBody::Shutdown, Pending::Shutdown);
+                }
+            }
+            Action::LoadLogs => {
+                if self.busy.insert(Busy::Logs) {
+                    self.request(
+                        RequestBody::Diagnostics {
+                            max_lines: LOG_LINES,
+                        },
+                        Pending::Logs,
+                    );
+                }
+            }
+            Action::CopyLogs => self.effects.push(Effect::CopyText(self.logs.join("\n"))),
+            Action::CheckWinFsp => self.effects.push(Effect::CheckEnvironment),
+            Action::GetWinFsp => self.effects.push(Effect::OpenUrl(WINFSP_URL.into())),
+            Action::OpenUrl(u) => self.effects.push(Effect::OpenUrl(u)),
+            Action::DismissToast(id) => self.toasts.retain(|t| t.id != id),
+            Action::CloseRequested => {
+                if !self.prefs.close_to_tray {
+                    self.act(Action::Quit);
+                } else if !self.prefs.tray_hint_shown {
+                    self.dialog = Some(Dialog::CloseHint);
+                } else {
+                    self.effects.push(Effect::HideWindow);
+                }
+            }
+            Action::ConfirmCloseHint => {
+                self.prefs.tray_hint_shown = true;
+                if self.dialog == Some(Dialog::CloseHint) {
+                    self.dialog = None;
+                }
+                self.save_prefs();
+                self.effects.push(Effect::HideWindow);
+            }
+            Action::Tray(cmd) => match cmd {
+                TrayCommand::Show => self.effects.push(Effect::ShowWindow),
+                TrayCommand::OpenDrive(id) => self.act(Action::OpenDrive(id)),
+                TrayCommand::Mount(id) => self.act(Action::Mount(id)),
+                TrayCommand::Unmount(id) => self.act(Action::Unmount(id)),
+                TrayCommand::Unlock(id) => {
+                    self.effects.push(Effect::ShowWindow);
+                    self.act(Action::AskUnlock(id));
+                }
+                TrayCommand::Quit => self.act(Action::Quit),
+            },
+            Action::Quit => {
+                self.quitting = true;
+                self.effects.push(Effect::Quit);
+            }
+        }
+    }
+
+    /// The platform could not carry out an effect.
+    pub fn effect_failed(&mut self, what: &str, why: &str) {
+        self.toast(ToastKind::Error, format!("Could not {what}: {why}"));
+    }
+
+    /// New measurements from the platform.
+    pub fn set_environment(&mut self, env: Environment) {
+        self.env = env;
+    }
+
+    // --- internals ----------------------------------------------------------------------------
+
+    fn request(&mut self, body: RequestBody, p: Pending) -> Tag {
+        let tag = self.next_tag;
+        self.next_tag += 1;
+        self.pending.insert(tag, p);
+        self.outbox.push((tag, body));
+        tag
+    }
+
+    fn toast(&mut self, kind: ToastKind, text: impl Into<String>) {
+        let life = match kind {
+            ToastKind::Success => TOAST_SUCCESS,
+            ToastKind::Info | ToastKind::Error => TOAST_ERROR,
+        };
+        let id = self.next_toast;
+        self.next_toast += 1;
+        self.toasts.push(Toast {
+            id,
+            kind,
+            text: text.into(),
+            until: self.now + life,
+        });
+        if self.toasts.len() > MAX_TOASTS {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn save_prefs(&mut self) {
+        self.effects.push(Effect::SaveSettings(self.prefs.clone()));
+    }
+
+    fn refresh(&mut self) {
+        if self.busy.insert(Busy::Refresh) {
+            self.request(RequestBody::ListDrives, Pending::ListDrives);
+            self.request(RequestBody::Transfers { drive: None }, Pending::Transfers);
+        }
+    }
+
+    fn drive_name(&self, id: &str) -> String {
+        self.drive(id)
+            .map_or_else(|| id.to_owned(), |d| d.name.clone())
+    }
+
+    /// The drive's name if it is not mounted; otherwise explain why `what` has to wait.
+    fn stopped_drive_name(&mut self, id: &str, what: &str) -> Option<String> {
+        let d = self.drive(id)?;
+        if d.state == DriveState::Mounted {
+            let text = format!("Unmount {} before {what}.", d.name);
+            self.toast(ToastKind::Error, text);
+            return None;
+        }
+        Some(d.name.clone())
+    }
+
+    /// One request per drive at a time; the card stays disabled until the answer.
+    fn drive_request(&mut self, id: &str, body: RequestBody, p: Pending) {
+        if !self.busy.insert(Busy::Drive(id.to_owned())) {
+            return;
+        }
+        self.card_errors.remove(id);
+        self.request(body, p);
+    }
+
+    fn dialog_busy(&self) -> bool {
+        match &self.dialog {
+            Some(Dialog::AddDrive(_)) => self.is_busy(&Busy::AddDrive),
+            Some(
+                Dialog::RemoveDrive { drive, .. }
+                | Dialog::DriveSettings { drive, .. }
+                | Dialog::Unlock { drive, .. }
+                | Dialog::EnableEncryption { drive, .. }
+                | Dialog::DisableEncryption { drive }
+                | Dialog::ChangePassword { drive, .. },
+            ) => self.is_busy(&Busy::Drive(drive.clone())),
+            Some(Dialog::Restore { drive, .. }) => self.is_busy(&Busy::Restore(drive.clone())),
+            Some(Dialog::Logout) => self.is_busy(&Busy::Logout),
+            _ => false,
+        }
+    }
+
+    fn upsert(&mut self, d: DriveInfo) {
+        match self.drives.iter_mut().find(|x| x.id == d.id) {
+            Some(x) => *x = d,
+            None => self.drives.push(d),
+        }
+    }
+
+    fn set_auth(&mut self, a: AuthInfo) {
+        let was_logged_in = self.logged_in();
+        self.auth = Some(a.clone());
+        match a {
+            AuthInfo::LoggedIn => {
+                self.login = LoginForm {
+                    method: self.login.method,
+                    ..LoginForm::default()
+                };
+                self.busy.remove(&Busy::Login);
+            }
+            AuthInfo::LoggedOut => {
+                if was_logged_in {
+                    self.login = LoginForm::default();
+                    self.page = Page::Drives;
+                    self.dialog = None;
+                }
+                self.maybe_start_qr();
+            }
+            AuthInfo::QrPending { .. } => self.login.qr_requested_at = None,
+            AuthInfo::CodeSent | AuthInfo::PasswordRequired { .. } => {}
+        }
+    }
+
+    /// The QR method starts by itself once per visit of the login screen.
+    fn maybe_start_qr(&mut self) {
+        if self.connection == Connection::Online
+            && self.login.method == LoginMethod::Qr
+            && matches!(self.auth, Some(AuthInfo::LoggedOut))
+            && !self.login.qr_started
+        {
+            self.start_qr();
+        }
+    }
+
+    fn start_qr(&mut self) {
+        self.login.qr_started = true;
+        self.login.qr_requested_at = Some(self.now);
+        self.request(RequestBody::AuthStartQr, Pending::StartQr);
+    }
+
+    fn submit_phone(&mut self) {
+        if self.is_busy(&Busy::Login) {
+            return;
+        }
+        match phone::normalize(&self.login.phone.0) {
+            Err(e) => self.login.error = Some(e.to_string()),
+            Ok(n) => {
+                self.login.error = None;
+                self.login.code_sent_to = Some(SecretText(n.clone()));
+                self.busy.insert(Busy::Login);
+                self.request(
+                    RequestBody::AuthRequestCode {
+                        phone: Secret::new(n),
+                    },
+                    Pending::Login,
+                );
+            }
+        }
+    }
+
+    fn submit_add_drive(&mut self) {
+        if self.is_busy(&Busy::AddDrive) {
+            return;
+        }
+        let Some(Dialog::AddDrive(form)) = &mut self.dialog else {
+            return;
+        };
+        match form.to_request() {
+            Err(e) => form.error = Some(e),
+            Ok(req) => {
+                form.error = None;
+                self.busy.insert(Busy::AddDrive);
+                self.request(RequestBody::AddDrive(req), Pending::AddDrive);
+            }
+        }
+    }
+
+    fn on_reply(&mut self, p: Pending, result: Result<ResponseBody, ReplyError>) {
+        if let Err(ReplyError::Server(e)) = &result
+            && e.code == ErrorCode::Unauthenticated
+            && p != Pending::AuthStatus
+        {
+            self.request(RequestBody::AuthStatus, Pending::AuthStatus);
+        }
+        match (p, result) {
+            (Pending::Status, Ok(ResponseBody::Status(s))) => {
+                self.set_auth(s.auth.clone());
+                self.agent = Some(s);
+            }
+            (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => self.drives = drives,
+            (Pending::Transfers, r) => {
+                self.busy.remove(&Busy::Refresh);
+                if let Ok(ResponseBody::Transfers { transfers }) = r {
+                    self.transfers = transfers.into_iter().map(|t| (t.drive, t.stats)).collect();
+                }
+            }
+            (Pending::AuthStatus | Pending::StartQr, Ok(ResponseBody::Auth(a))) => self.set_auth(a),
+            (Pending::StartQr, Err(e)) => {
+                self.login.error = Some(login_error(&e));
+                self.login.qr_started = false;
+            }
+            (Pending::Login, r) => {
+                self.busy.remove(&Busy::Login);
+                match r {
+                    Ok(ResponseBody::Auth(a)) => {
+                        self.login.error = None;
+                        self.set_auth(a);
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.login.error = Some(login_error(&e)),
+                }
+            }
+            (Pending::AddDrive, r) => {
+                self.busy.remove(&Busy::AddDrive);
+                match r {
+                    Ok(ResponseBody::Drive(d)) => {
+                        let text = format!("{} is ready. Mount it to use it.", d.name);
+                        self.upsert(d);
+                        if matches!(self.dialog, Some(Dialog::AddDrive(_))) {
+                            self.dialog = None;
+                        }
+                        self.toast(ToastKind::Success, text);
+                    }
+                    Ok(_) => {}
+                    Err(e) => match &mut self.dialog {
+                        Some(Dialog::AddDrive(form)) => form.error = Some(e.message().to_owned()),
+                        _ => self.toast(ToastKind::Error, e.message().to_owned()),
+                    },
+                }
+            }
+            (
+                p @ (Pending::Mount(_)
+                | Pending::Unmount(_)
+                | Pending::Remove(_)
+                | Pending::SetCache(..)
+                | Pending::Unlock(_)
+                | Pending::SetEncryption(..)
+                | Pending::ChangePassword(_)),
+                r,
+            ) => self.on_drive_reply(p, r),
+            (Pending::ListUnverified(id), r) => {
+                self.busy.remove(&Busy::Unverified(id.clone()));
+                match r {
+                    Ok(ResponseBody::Unverified { paths }) => {
+                        self.unverified.insert(id, paths);
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.fail(&id, &e),
+                }
+            }
+            (Pending::Resolve(id, path, keep), r) => match r {
+                Ok(_) => {
+                    if let Some(list) = self.unverified.get_mut(&id) {
+                        list.retain(|p| *p != path);
+                    }
+                    let text = if keep {
+                        format!("{path} will be uploaded.")
+                    } else {
+                        format!("{path} went back to its last uploaded version.")
+                    };
+                    self.toast(ToastKind::Success, text);
+                }
+                Err(e) => self.fail(&id, &e),
+            },
+            (Pending::Snapshot(id), r) => {
+                self.busy.remove(&Busy::Snapshot(id.clone()));
+                match r {
+                    Ok(ResponseBody::Snapshot(s)) => {
+                        let text = format!(
+                            "Catalog of {} saved to Telegram ({}).",
+                            self.drive_name(&id),
+                            format::bytes(s.size)
+                        );
+                        self.snapshots.insert(id, s);
+                        self.toast(ToastKind::Success, text);
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.fail(&id, &e),
+                }
+            }
+            (Pending::Restore(id), r) => {
+                self.busy.remove(&Busy::Restore(id.clone()));
+                if matches!(&self.dialog, Some(Dialog::Restore { drive, .. }) if *drive == id) {
+                    self.dialog = None;
+                }
+                match r {
+                    Ok(_) => {
+                        let text = format!(
+                            "{} was restored from its latest snapshot.",
+                            self.drive_name(&id)
+                        );
+                        self.toast(ToastKind::Success, text);
+                    }
+                    Err(e) => self.fail(&id, &e),
+                }
+            }
+            (Pending::Logs, r) => {
+                self.busy.remove(&Busy::Logs);
+                match r {
+                    Ok(ResponseBody::Logs { lines }) => self.logs = lines,
+                    Ok(_) => {}
+                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                }
+            }
+            (Pending::Logout, r) => {
+                self.busy.remove(&Busy::Logout);
+                if self.dialog == Some(Dialog::Logout) {
+                    self.dialog = None;
+                }
+                match r {
+                    Ok(ResponseBody::Auth(a)) => self.set_auth(a),
+                    Ok(_) => {}
+                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                }
+            }
+            (Pending::Shutdown, r) => {
+                self.busy.remove(&Busy::Shutdown);
+                match r {
+                    Ok(_) => self.toast(ToastKind::Info, "The agent is stopping."),
+                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                }
+            }
+            (_, Err(ReplyError::Transport(m))) => {
+                self.toast(ToastKind::Error, format!("The agent did not answer: {m}"))
+            }
+            // Other errors of background refreshes are not worth a popup.
+            (_, _) => {}
+        }
+    }
+
+    fn on_drive_reply(&mut self, p: Pending, r: Result<ResponseBody, ReplyError>) {
+        let id = match &p {
+            Pending::Mount(id)
+            | Pending::Unmount(id)
+            | Pending::Remove(id)
+            | Pending::SetCache(id, _)
+            | Pending::Unlock(id)
+            | Pending::SetEncryption(id, _)
+            | Pending::ChangePassword(id) => id.clone(),
+            _ => return,
+        };
+        self.busy.remove(&Busy::Drive(id.clone()));
+        let name = self.drive_name(&id);
+        let err = match r {
+            Ok(body) => {
+                if let ResponseBody::Drive(d) = body {
+                    self.upsert(d);
+                }
+                self.card_errors.remove(&id);
+                let text = match p {
+                    Pending::Mount(_) => match self.drive(&id).and_then(|d| d.mounted_at.clone()) {
+                        Some(at) => format!("{name} is mounted at {at}."),
+                        None => format!("{name} is mounted."),
+                    },
+                    Pending::Unmount(_) => format!("{name} was unmounted."),
+                    Pending::Remove(_) => {
+                        self.drives.retain(|d| d.id != id);
+                        self.transfers.remove(&id);
+                        self.unverified.remove(&id);
+                        format!("{name} was removed from this PC.")
+                    }
+                    Pending::SetCache(_, limit) => {
+                        if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
+                            d.options.cache_limit = limit;
+                        }
+                        "Cache limit saved. It applies the next time the drive is mounted.".into()
+                    }
+                    Pending::Unlock(_) => format!("{name} is unlocked."),
+                    Pending::SetEncryption(_, true) => {
+                        format!("New files on {name} will be encrypted.")
+                    }
+                    Pending::SetEncryption(_, false) => format!(
+                        "New files on {name} will not be encrypted. Encrypted files stay readable."
+                    ),
+                    Pending::ChangePassword(_) => format!("The password of {name} was changed."),
+                    _ => String::new(),
+                };
+                self.close_drive_dialog(&id);
+                self.toast(ToastKind::Success, text);
+                return;
+            }
+            Err(e) => e,
+        };
+        // Errors of a dialog's request stay in the dialog; others go to the card and a toast.
+        let in_dialog = match (&p, &mut self.dialog) {
+            (Pending::Unlock(_), Some(Dialog::Unlock { error, .. })) => {
+                *error = Some(locked_or(&err, "Wrong password. Try again."));
+                true
+            }
+            (Pending::SetEncryption(..), Some(Dialog::EnableEncryption { error, .. })) => {
+                *error = Some(locked_or(
+                    &err,
+                    "That password does not open this drive's key.",
+                ));
+                true
+            }
+            (Pending::ChangePassword(_), Some(Dialog::ChangePassword { error, .. })) => {
+                *error = Some(locked_or(&err, "The current password is not right."));
+                true
+            }
+            (Pending::SetCache(..), Some(Dialog::DriveSettings { error, .. })) => {
+                *error = Some(err.message().to_owned());
+                true
+            }
+            _ => false,
+        };
+        if !in_dialog {
+            self.close_drive_dialog(&id);
+            self.fail(&id, &err);
+            if err.message().to_ascii_lowercase().contains("winfsp") {
+                self.effects.push(Effect::CheckEnvironment);
+            }
+        }
+    }
+
+    fn close_drive_dialog(&mut self, id: &str) {
+        let matches = match &self.dialog {
+            Some(
+                Dialog::RemoveDrive { drive, .. }
+                | Dialog::DriveSettings { drive, .. }
+                | Dialog::Unlock { drive, .. }
+                | Dialog::EnableEncryption { drive, .. }
+                | Dialog::DisableEncryption { drive }
+                | Dialog::ChangePassword { drive, .. },
+            ) => drive == id,
+            _ => false,
+        };
+        if matches {
+            self.dialog = None;
+        }
+    }
+
+    /// An action on a drive failed: keep the reason on its card and show it.
+    fn fail(&mut self, id: &str, e: &ReplyError) {
+        let msg = match e {
+            ReplyError::Server(b) => b.message.clone(),
+            ReplyError::Transport(m) => format!("The agent did not answer: {m}"),
+        };
+        let text = format!("{}: {msg}", self.drive_name(id));
+        self.card_errors.insert(id.to_owned(), msg);
+        self.toast(ToastKind::Error, text);
+    }
+}
+
+/// `Locked` means a wrong password: say it plainly. Other errors keep the agent's words.
+fn locked_or(e: &ReplyError, wrong_password: &str) -> String {
+    match e {
+        ReplyError::Server(b) if b.code == ErrorCode::Locked => wrong_password.to_owned(),
+        _ => e.message().to_owned(),
+    }
+}
+
+/// Telegram's error names, in words people understand.
+fn login_error(e: &ReplyError) -> String {
+    let raw = e.message();
+    let known = [
+        (
+            "PHONE_CODE_INVALID",
+            "That code is not right. Use the latest code Telegram sent.",
+        ),
+        (
+            "PHONE_CODE_EXPIRED",
+            "That code expired. Start over to get a new one.",
+        ),
+        ("PASSWORD_HASH_INVALID", "Wrong password. Try again."),
+        (
+            "PHONE_NUMBER_INVALID",
+            "Telegram does not accept that phone number.",
+        ),
+        (
+            "PHONE_NUMBER_BANNED",
+            "Telegram has banned this phone number.",
+        ),
+        (
+            "PHONE_NUMBER_UNOCCUPIED",
+            "No Telegram account uses this number. Create one in the Telegram app first.",
+        ),
+        (
+            "FLOOD",
+            "Too many attempts. Wait a while before trying again.",
+        ),
+        (
+            "API_ID",
+            "This copy of TeleFS has no valid Telegram API key.",
+        ),
+    ];
+    known
+        .iter()
+        .find(|(k, _)| raw.contains(k))
+        .map_or_else(|| raw.to_owned(), |(_, v)| (*v).to_owned())
+}
+
+/// A model wired to a backend: what the window runs every frame, and what tests drive.
+pub struct Controller<B: Backend> {
+    pub model: Model,
+    pub backend: B,
+}
+
+impl<B: Backend> Controller<B> {
+    pub fn new(model: Model, backend: B) -> Self {
+        Self { model, backend }
+    }
+
+    /// Deliver what the agent sent and send what the model queued.
+    pub fn pump(&mut self) {
+        for msg in self.backend.drain() {
+            self.model.handle(msg);
+        }
+        for (tag, body) in self.model.take_requests() {
+            self.backend.send(tag, body);
+        }
+    }
+
+    pub fn act(&mut self, a: Action) {
+        self.model.act(a);
+        self.pump();
+    }
+}
+
+#[cfg(test)]
+mod tests;
