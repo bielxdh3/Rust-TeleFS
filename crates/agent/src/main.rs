@@ -17,6 +17,7 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
+    use std::io::Write;
     use std::path::PathBuf;
     use std::sync::Arc;
     use telefs_agent::config::Paths;
@@ -135,6 +136,15 @@ mod app {
             if !confirm_copy {
                 println!("Preview only. Add --confirm-copy to write the backup.");
                 return 0;
+            }
+            print!("Type COPY to confirm this exact preview: ");
+            let _ = std::io::stdout().flush();
+            let mut confirmation = String::new();
+            if std::io::stdin().read_line(&mut confirmation).is_err()
+                || confirmation.trim() != "COPY"
+            {
+                eprintln!("legacy backup cancelled; no files were copied");
+                return 2;
             }
             return match telefs_agent::distribution::copy_legacy_backup(&plan, &destination, true) {
                 Ok(report) => {

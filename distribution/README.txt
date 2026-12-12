@@ -19,5 +19,6 @@ Legacy backup is an explicit, copy-only operation. Preview sanitized settings:
   telefs-agent.exe --backup-legacy-from <legacy-data-dir> --backup-legacy-to <new-backup-dir>
 Copy only after reviewing the preview:
   telefs-agent.exe --backup-legacy-from <legacy-data-dir> --backup-legacy-to <new-backup-dir> --confirm-copy
+The confirmed run prints its current plan again and waits for `COPY` before writing.
 The backup filters credentials, sessions, channels, indexes, caches, and remote
 state. It never imports the backup or changes the legacy source.

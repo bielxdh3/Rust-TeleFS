@@ -1,5 +1,9 @@
 use std::fs;
+#[cfg(windows)]
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::{Command, Stdio};
 use telefs_agent::distribution::{
     UpdateCheck, check_for_updates, copy_legacy_backup, preview_legacy_backup, user_install_paths,
 };
@@ -88,4 +92,74 @@ fn legacy_backup_copies_only_sanitized_settings_after_opt_in() {
         fs::read(source.join("cache/preview.bin")).unwrap(),
         b"cache bytes"
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn confirmed_legacy_backup_requires_confirmation_of_the_current_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("legacy");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("config.json"), br#"{"theme":"dark"}"#).unwrap();
+    let backup = dir.path().join("legacy-backup");
+    let agent = env!("CARGO_BIN_EXE_telefs-agent");
+
+    let preview = Command::new(agent)
+        .args([
+            "--backup-legacy-from",
+            source.to_str().unwrap(),
+            "--backup-legacy-to",
+            backup.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(preview.status.success());
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("config.json"));
+    assert!(!backup.exists());
+
+    // A new safe file appears after the preview. The confirmed run must show this updated plan
+    // and wait for a fresh confirmation before copying it.
+    fs::write(source.join("preferences.json"), br#"{"accent":"blue"}"#).unwrap();
+    let declined = Command::new(agent)
+        .args([
+            "--backup-legacy-from",
+            source.to_str().unwrap(),
+            "--backup-legacy-to",
+            backup.to_str().unwrap(),
+            "--confirm-copy",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!declined.status.success());
+    assert!(String::from_utf8_lossy(&declined.stdout).contains("preferences.json"));
+    assert!(!backup.exists(), "the displayed plan was not confirmed");
+
+    let mut confirmed = Command::new(agent)
+        .args([
+            "--backup-legacy-from",
+            source.to_str().unwrap(),
+            "--backup-legacy-to",
+            backup.to_str().unwrap(),
+            "--confirm-copy",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    confirmed
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"COPY\n")
+        .unwrap();
+    let confirmed = confirmed.wait_with_output().unwrap();
+    assert!(confirmed.status.success());
+    assert!(String::from_utf8_lossy(&confirmed.stdout).contains("preferences.json"));
+    assert_eq!(
+        fs::read(backup.join("preferences.json")).unwrap(),
+        br#"{"accent":"blue"}"#
+    );
+    assert!(source.join("preferences.json").exists());
 }
