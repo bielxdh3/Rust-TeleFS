@@ -21,11 +21,14 @@ type MountedRec = (String, Vol, Arc<AtomicBool>);
 #[derive(Clone, Default)]
 struct FakeMounter {
     mounted: Arc<Mutex<Vec<MountedRec>>>,
+    /// How long each unmount blocks (a real unmount waits for open handles).
+    unmount_delay: Arc<Mutex<Duration>>,
 }
 
 struct FakeHandle {
     point: String,
     unmounted: Arc<AtomicBool>,
+    delay: Arc<Mutex<Duration>>,
 }
 
 impl MountHandle for FakeHandle {
@@ -34,6 +37,8 @@ impl MountHandle for FakeHandle {
     }
 
     fn unmount(&mut self, _t: Duration) -> bool {
+        let delay = *self.delay.lock().unwrap();
+        std::thread::sleep(delay);
         self.unmounted.store(true, Ordering::SeqCst);
         true
     }
@@ -49,6 +54,7 @@ impl Mounter<TelegramStorage<FakeTransport>> for FakeMounter {
         Ok(Box::new(FakeHandle {
             point: o.mount_point.clone(),
             unmounted: flag,
+            delay: self.unmount_delay.clone(),
         }))
     }
 }
@@ -701,5 +707,63 @@ async fn a_removed_drive_is_never_mounted_by_a_racing_mount() {
         fx.mounter.mounted.lock().unwrap().is_empty(),
         "nothing was mounted for the removed drive"
     );
+    fx.agent.shutdown().await;
+}
+
+/// Regression (review 4895549939): an unmount that outlives its deadline keeps running, so the
+/// drive must not be reported stopped until it has really finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmount_past_its_deadline_is_reported_in_progress() {
+    let mut t = fast();
+    t.shutdown_timeout = Duration::from_millis(300);
+    let fx = fixture(t, true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    *fx.mounter.unmount_delay.lock().unwrap() = Duration::from_millis(1500);
+
+    let e = fx
+        .agent
+        .handle(RequestBody::Unmount {
+            drive: d.id.clone(),
+        })
+        .await
+        .expect_err("the unmount has not finished");
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(e.message.contains("in progress"), "{}", e.message);
+
+    let ResponseBody::Drives { drives: l } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(l[0].state, DriveState::Mounted, "the mount is still live");
+    for req in [
+        RequestBody::RemoveDrive {
+            drive: d.id.clone(),
+        },
+        RequestBody::Mount {
+            drive: d.id.clone(),
+        },
+    ] {
+        assert_eq!(
+            fx.agent.handle(req).await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+    }
+
+    let flag = fx.mounter.mounted.lock().unwrap()[0].2.clone();
+    eventually("the blocking unmount to finish", || async {
+        flag.load(Ordering::SeqCst)
+    })
+    .await;
+    let ResponseBody::Drive(i) = ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: d.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(i.state, DriveState::Stopped);
     fx.agent.shutdown().await;
 }
