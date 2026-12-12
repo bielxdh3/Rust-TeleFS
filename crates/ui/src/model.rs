@@ -84,7 +84,7 @@ impl Page {
             Page::Transfers => "Transfers",
             Page::Backup => "Sync & backup",
             Page::Settings => "Settings",
-            Page::About => "About",
+            Page::About => "Diagnostics",
         }
     }
 }

@@ -1,0 +1,2239 @@
+//! Native eframe presentation for the TeleFS desktop app.
+//!
+//! Rendering translates the model into egui controls and returns user actions. Agent work stays
+//! behind `Controller` and `Backend`; this module never talks to Telegram, WinFsp, or the pipe.
+
+use crate::model::{
+    Action, Busy, Connection, Controller, Dialog, LoginMethod, LoginStep, Model, Page, Screen,
+    ToastKind, TrayEntry, WinFsp,
+};
+use crate::{
+    format, forms, platform::PlatformRuntime, settings::ThemeChoice, theme, widgets,
+    worker::WorkerBackend,
+};
+use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, vec2};
+use qrcodegen::{QrCode, QrCodeEcc};
+use std::hash::{Hash, Hasher};
+use telefs_ipc::protocol::{DriveInfo, DriveState};
+
+/// Ephemeral presentation data. The QR URL is never retained: only a non-reversible hash and its
+/// rendered texture remain while the token is current. Clearing the login step drops the texture.
+#[derive(Default)]
+pub struct ViewCache {
+    qr_hash: Option<u64>,
+    qr_texture: Option<egui::TextureHandle>,
+    theme: Option<ThemeChoice>,
+    zoom: Option<f32>,
+}
+
+impl ViewCache {
+    fn update_qr(&mut self, ctx: &egui::Context, url: Option<&str>) {
+        let Some(url) = url else {
+            self.qr_hash = None;
+            self.qr_texture = None;
+            return;
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        url.hash(&mut hasher);
+        let hash = hasher.finish();
+        if self.qr_hash == Some(hash) {
+            return;
+        }
+        self.qr_hash = Some(hash);
+        self.qr_texture = QrCode::encode_text(url, QrCodeEcc::Medium).ok().map(|qr| {
+            let quiet = 4_usize;
+            let side = qr.size() as usize + quiet * 2;
+            let mut pixels = Vec::with_capacity(side * side);
+            for y in 0..side {
+                for x in 0..side {
+                    let dark = x >= quiet
+                        && y >= quiet
+                        && x < side - quiet
+                        && y < side - quiet
+                        && qr.get_module((x - quiet) as i32, (y - quiet) as i32);
+                    pixels.push(if dark { Color32::BLACK } else { Color32::WHITE });
+                }
+            }
+            let image = egui::ColorImage::new([side, side], pixels);
+            ctx.load_texture("telefs-login-qr", image, egui::TextureOptions::NEAREST)
+        });
+    }
+}
+
+/// Render one frame and return the actions the controller should dispatch after rendering.
+pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Vec<Action> {
+    let ctx = ui.ctx().clone();
+    if cache.theme != Some(model.prefs.theme) || cache.zoom != Some(model.prefs.zoom) {
+        theme::apply(&ctx, model.prefs.theme, model.prefs.zoom);
+        cache.theme = Some(model.prefs.theme);
+        cache.zoom = Some(model.prefs.zoom);
+    }
+    cache.update_qr(&ctx, model.qr().map(|(url, _)| url));
+    let mut actions = Vec::new();
+
+    match model.screen() {
+        Screen::Connecting => render_connection(ui, model, &mut actions, false),
+        Screen::Offline => render_connection(ui, model, &mut actions, true),
+        Screen::Loading => render_loading(ui),
+        Screen::Login(step) => render_login(ui, model, cache, step, &mut actions),
+        Screen::Main => render_main(ui, model, &mut actions),
+    }
+
+    render_dialog(&ctx, model, &mut actions);
+    render_toasts(&ctx, model, &mut actions);
+    actions
+}
+
+fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>, offline: bool) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.20).max(32.0));
+        widgets::brand_mark(ui, 72.0);
+        ui.add_space(theme::space::L);
+        widgets::title(ui, "TeleFS", 30.0);
+        ui.add_space(theme::space::S);
+        if offline {
+            widgets::badge(ui, "Agent unavailable", widgets::Tone::Warning);
+            ui.add_space(theme::space::L);
+            widgets::card(ui, |ui| {
+                ui.set_max_width(500.0);
+                widgets::title(ui, "Your drives stay with the agent", 18.0);
+                ui.add_space(theme::space::XS);
+                let reason = match &model.connection {
+                    Connection::Offline { reason } => short_error(reason),
+                    _ => "The local agent is not responding.".to_owned(),
+                };
+                widgets::muted(ui, reason);
+                ui.add_space(theme::space::M);
+                ui.horizontal(|ui| {
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Primary,
+                        Some(widgets::icon::REFRESH),
+                        "Try again",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::Reconnect);
+                    }
+                    if model.env.can_start_agent
+                        && widgets::button(
+                            ui,
+                            widgets::Kind::Secondary,
+                            Some(widgets::icon::PLAY),
+                            "Start agent",
+                            true,
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::StartAgent);
+                    }
+                });
+            });
+        } else {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                widgets::muted(ui, "Connecting to your local agent…");
+            });
+        }
+        ui.add_space(theme::space::L);
+        widgets::small_muted(
+            ui,
+            "The desktop window can close while the agent keeps running.",
+        );
+    });
+}
+
+fn render_loading(ui: &mut egui::Ui) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.32).max(32.0));
+        ui.add(egui::Spinner::new());
+        ui.add_space(theme::space::M);
+        widgets::title(ui, "Checking account and drives", 20.0);
+        widgets::muted(ui, "The agent is sending the latest status.");
+    });
+}
+
+fn render_login(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    cache: &ViewCache,
+    step: LoginStep,
+    actions: &mut Vec<Action>,
+) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.08).max(20.0));
+        widgets::brand_mark(ui, 56.0);
+        ui.add_space(theme::space::M);
+        widgets::title(ui, "Connect your Telegram account", 26.0);
+        widgets::muted(
+            ui,
+            "Your sign-in stays on this computer and is handled by the agent.",
+        );
+        ui.add_space(theme::space::XL);
+
+        widgets::card(ui, |ui| {
+            ui.set_max_width(640.0);
+            ui.horizontal(|ui| {
+                let qr_selected = model.login.method == LoginMethod::Qr;
+                if login_method_button(ui, "Scan a QR code", qr_selected) {
+                    actions.push(Action::SetLoginMethod(LoginMethod::Qr));
+                }
+                let phone_selected = model.login.method == LoginMethod::Phone;
+                if login_method_button(ui, "Use phone number", phone_selected) {
+                    actions.push(Action::SetLoginMethod(LoginMethod::Phone));
+                }
+            });
+            ui.add_space(theme::space::M);
+            match step {
+                LoginStep::Qr => render_qr_step(ui, model, cache, actions),
+                LoginStep::Phone => render_phone_step(ui, model, actions),
+                LoginStep::Code => render_code_step(ui, model, actions),
+                LoginStep::Password { hint } => render_password_step(ui, model, hint, actions),
+            }
+        });
+        ui.add_space(theme::space::L);
+        widgets::small_muted(
+            ui,
+            "TeleFS will never ask you to share your Telegram code or password.",
+        );
+    });
+}
+
+fn login_method_button(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let response = ui.selectable_label(selected, label);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::accesskit::Role::Tab, true, selected, label)
+    });
+    response.clicked()
+}
+
+fn render_qr_step(ui: &mut egui::Ui, model: &Model, cache: &ViewCache, actions: &mut Vec<Action>) {
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            widgets::title(ui, "Scan with Telegram", 18.0);
+            ui.add_space(theme::space::XS);
+            widgets::muted(
+                ui,
+                "Open Telegram on your phone, then scan this one-time code.",
+            );
+            ui.add_space(theme::space::M);
+            if let Some((_, seconds)) = model.qr() {
+                widgets::badge(
+                    ui,
+                    &format!("Expires in {}", format::duration_secs(seconds as u64)),
+                    widgets::Tone::Warning,
+                );
+                if seconds == 0 || model.qr_stale() {
+                    ui.add_space(theme::space::M);
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Secondary,
+                        Some(widgets::icon::REFRESH),
+                        "Refresh code",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::RefreshQr);
+                    }
+                }
+            } else if model.is_busy(&Busy::Login) {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new());
+                    widgets::muted(ui, "Preparing a secure QR code…");
+                });
+            } else {
+                widgets::muted(ui, "Requesting a one-time code from Telegram…");
+            }
+        });
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            if let Some(texture) = &cache.qr_texture {
+                ui.add(
+                    egui::Image::new((texture.id(), vec2(192.0, 192.0)))
+                        .alt_text("One-time Telegram sign-in QR code")
+                        .sense(Sense::hover()),
+                );
+            } else {
+                ui.allocate_ui(vec2(192.0, 192.0), |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.add(egui::Spinner::new());
+                    });
+                });
+            }
+        });
+    });
+    if let Some(error) = &model.login.error {
+        ui.add_space(theme::space::M);
+        error_message(ui, error);
+    }
+}
+
+fn render_phone_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
+    widgets::title(ui, "Sign in with your phone", 18.0);
+    widgets::muted(
+        ui,
+        "Include your country code. Brazilian local numbers may omit +55.",
+    );
+    ui.add_space(theme::space::M);
+    widgets::field(
+        ui,
+        "Phone number",
+        &mut model.login.phone.0,
+        "+1 415 555 0100",
+        false,
+        32,
+    );
+    if let Some(error) = &model.login.error {
+        ui.add_space(theme::space::XS);
+        error_message(ui, error);
+    }
+    ui.add_space(theme::space::M);
+    let busy = model.is_busy(&Busy::Login);
+    if widgets::button(
+        ui,
+        widgets::Kind::Primary,
+        Some(widgets::icon::PHONE),
+        if busy {
+            "Sending…"
+        } else {
+            "Send sign-in code"
+        },
+        !busy,
+    )
+    .clicked()
+    {
+        actions.push(Action::SubmitPhone);
+    }
+}
+
+fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
+    widgets::title(ui, "Enter the Telegram code", 18.0);
+    if let Some(phone) = model.login.code_sent_to.as_ref() {
+        widgets::muted(ui, format!("We sent a code to {}.", mask_phone(&phone.0)));
+    } else {
+        widgets::muted(ui, "Enter the latest code Telegram sent to your account.");
+    }
+    ui.add_space(theme::space::M);
+    widgets::field(
+        ui,
+        "Sign-in code",
+        &mut model.login.code.0,
+        "Digits from Telegram",
+        true,
+        forms::MAX_CODE,
+    );
+    if let Some(error) = &model.login.error {
+        ui.add_space(theme::space::XS);
+        error_message(ui, error);
+    }
+    ui.add_space(theme::space::M);
+    let busy = model.is_busy(&Busy::Login);
+    ui.horizontal(|ui| {
+        if widgets::button(
+            ui,
+            widgets::Kind::Primary,
+            Some(widgets::icon::DONE),
+            if busy { "Checking…" } else { "Continue" },
+            !busy,
+        )
+        .clicked()
+        {
+            actions.push(Action::SubmitCode);
+        }
+        if widgets::button(ui, widgets::Kind::Ghost, None, "Start over", !busy).clicked() {
+            actions.push(Action::RestartLogin);
+        }
+    });
+}
+
+fn render_password_step(
+    ui: &mut egui::Ui,
+    model: &mut Model,
+    hint: Option<String>,
+    actions: &mut Vec<Action>,
+) {
+    widgets::title(ui, "Two-step verification", 18.0);
+    widgets::muted(
+        ui,
+        "Telegram requires your account password to finish signing in.",
+    );
+    if let Some(hint) = hint.filter(|h| !h.trim().is_empty()) {
+        ui.add_space(theme::space::XS);
+        widgets::small_muted(
+            ui,
+            format!("Telegram password hint: {}", short_error(&hint)),
+        );
+    }
+    ui.add_space(theme::space::M);
+    widgets::field(
+        ui,
+        "Telegram password",
+        &mut model.login.password.0,
+        "Password",
+        true,
+        256,
+    );
+    if let Some(error) = &model.login.error {
+        ui.add_space(theme::space::XS);
+        error_message(ui, error);
+    }
+    ui.add_space(theme::space::M);
+    let busy = model.is_busy(&Busy::Login);
+    ui.horizontal(|ui| {
+        if widgets::button(
+            ui,
+            widgets::Kind::Primary,
+            Some(widgets::icon::LOCK),
+            if busy { "Verifying…" } else { "Sign in" },
+            !busy,
+        )
+        .clicked()
+        {
+            actions.push(Action::SubmitPassword);
+        }
+        if widgets::button(ui, widgets::Kind::Ghost, None, "Start over", !busy).clicked() {
+            actions.push(Action::RestartLogin);
+        }
+    });
+}
+
+fn mask_phone(phone: &str) -> String {
+    let digits: String = phone.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() < 5 {
+        return "your phone".into();
+    }
+    format!("phone ending in {}", &digits[digits.len() - 4..])
+}
+
+fn short_error(message: &str) -> String {
+    message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(240)
+        .collect()
+}
+
+fn error_message(ui: &mut egui::Ui, message: &str) {
+    widgets::banner(
+        ui,
+        widgets::Tone::Danger,
+        widgets::icon::ERROR,
+        "There was a problem",
+        &short_error(message),
+        |_| {},
+    );
+}
+
+fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    let palette = *theme::Palette::current(ui.ctx());
+    let available = ui.available_size();
+    let gaps = theme::space::M + ui.spacing().item_spacing.x * 2.0;
+    let content_width = (available.x - 220.0 - gaps).max(200.0);
+    egui::Frame::new().fill(palette.bg).show(ui, |ui| {
+        ui.set_min_size(available);
+        ui.vertical(|ui| {
+            render_topbar(ui, model, actions);
+            ui.add_space(theme::space::S);
+            let content_height = ui.available_height();
+            ui.horizontal(|ui| {
+                render_sidebar(ui, model, actions);
+                ui.add_space(theme::space::M);
+                ui.allocate_ui_with_layout(
+                    vec2(content_width, content_height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("main-content")
+                            .max_width(content_width)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.add_space(theme::space::L);
+                                match model.page {
+                                    Page::Drives => drives_page(ui, model, actions),
+                                    Page::Transfers => transfers_page(ui, model, actions),
+                                    Page::Backup => backup_page(ui, model, actions),
+                                    Page::Settings => settings_page(ui, model, actions),
+                                    Page::About => about_page(ui, model, actions),
+                                }
+                                ui.add_space(theme::space::XXL);
+                            });
+                    },
+                );
+            });
+        });
+    });
+}
+
+fn render_topbar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    egui::Frame::new()
+        .fill(theme::Palette::current(ui.ctx()).surface)
+        .inner_margin(egui::Margin::symmetric(20, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                widgets::brand_mark(ui, 34.0);
+                ui.vertical(|ui| {
+                    widgets::title(ui, "TeleFS", 17.0);
+                    widgets::small_muted(ui, "Your Telegram-backed drives");
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Ghost,
+                        Some(widgets::icon::POWER),
+                        "Quit",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::Quit);
+                    }
+                    ui.add_space(theme::space::M);
+                    widgets::badge(ui, "Telegram connected", widgets::Tone::Success);
+                    if model.env.winfsp == WinFsp::Missing {
+                        ui.add_space(theme::space::S);
+                        widgets::badge(ui, "WinFsp needed", widgets::Tone::Warning);
+                    }
+                });
+            });
+        });
+}
+
+fn render_sidebar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    let size = vec2(220.0, ui.available_height());
+    ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
+        egui::Frame::new()
+            .fill(theme::Palette::current(ui.ctx()).surface)
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_min_height(ui.available_height());
+                ui.add_space(theme::space::S);
+                widgets::small_muted(ui, "WORKSPACE");
+                ui.add_space(theme::space::S);
+                for page in Page::ALL {
+                    let selected = model.page == page;
+                    if widgets::button(
+                        ui,
+                        if selected {
+                            widgets::Kind::Secondary
+                        } else {
+                            widgets::Kind::Ghost
+                        },
+                        Some(page_icon(page)),
+                        page.title(),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::Navigate(page));
+                    }
+                    ui.add_space(2.0);
+                }
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    ui.add_space(theme::space::S);
+                    widgets::small_muted(
+                        ui,
+                        format!(
+                            "Agent {}",
+                            model
+                                .agent
+                                .as_ref()
+                                .map_or("starting".to_owned(), |a| a.agent_version.clone())
+                        ),
+                    );
+                    ui.horizontal(|ui| {
+                        widgets::badge(ui, "Online", widgets::Tone::Success);
+                        widgets::small_muted(
+                            ui,
+                            format!(
+                                "{} drive{}",
+                                model.drives.len(),
+                                if model.drives.len() == 1 { "" } else { "s" }
+                            ),
+                        );
+                    });
+                    ui.separator();
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Ghost,
+                        Some(widgets::icon::ACCOUNT),
+                        "Sign out…",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::AskLogout);
+                    }
+                });
+            });
+    });
+}
+
+fn page_icon(page: Page) -> &'static str {
+    match page {
+        Page::Drives => widgets::icon::DRIVE,
+        Page::Transfers => widgets::icon::UPLOAD,
+        Page::Backup => widgets::icon::HISTORY,
+        Page::Settings => widgets::icon::SETTINGS,
+        Page::About => widgets::icon::INFO,
+    }
+}
+
+fn page_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
+    widgets::title(ui, title, 28.0);
+    ui.add_space(theme::space::XS);
+    widgets::muted(ui, subtitle);
+    ui.add_space(theme::space::L);
+}
+
+fn summary_card(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: impl Into<String>,
+    detail: impl Into<String>,
+    tone: widgets::Tone,
+) {
+    let detail = detail.into();
+    widgets::card(ui, |ui| {
+        ui.set_min_width(170.0);
+        widgets::small_muted(ui, label);
+        ui.add_space(theme::space::XS);
+        widgets::title(ui, &value.into(), 22.0);
+        ui.add_space(theme::space::XS);
+        widgets::badge(ui, &detail, tone);
+    });
+}
+
+fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            page_heading(
+                ui,
+                "Drives",
+                "Mount, unlock, and manage your private cloud volumes.",
+            )
+        });
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            if widgets::button(
+                ui,
+                widgets::Kind::Primary,
+                Some(widgets::icon::ADD),
+                "Add drive",
+                true,
+            )
+            .clicked()
+            {
+                actions.push(Action::OpenAddDrive);
+            }
+        });
+    });
+
+    if model.env.winfsp == WinFsp::Missing {
+        widgets::banner(
+            ui,
+            widgets::Tone::Warning,
+            widgets::icon::WARNING,
+            "Install WinFsp to mount drives in Explorer",
+            "The agent and your account are connected. Drive mounting becomes available after the Windows file-system driver is installed.",
+            |ui| {
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Primary,
+                    Some(widgets::icon::LINK),
+                    "Get WinFsp",
+                    true,
+                )
+                .clicked()
+                {
+                    actions.push(Action::GetWinFsp);
+                }
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::REFRESH),
+                    "Check again",
+                    true,
+                )
+                .clicked()
+                {
+                    actions.push(Action::CheckWinFsp);
+                }
+            },
+        );
+        ui.add_space(theme::space::L);
+    }
+
+    let total = model.total_transfers();
+    ui.horizontal_wrapped(|ui| {
+        summary_card(
+            ui,
+            "DRIVES",
+            model.drives.len().to_string(),
+            "Configured",
+            widgets::Tone::Accent,
+        );
+        summary_card(
+            ui,
+            "MOUNTED",
+            model
+                .drives
+                .iter()
+                .filter(|d| d.state == DriveState::Mounted)
+                .count()
+                .to_string(),
+            "In Explorer",
+            widgets::Tone::Success,
+        );
+        summary_card(
+            ui,
+            "PENDING UPLOAD",
+            format::bytes(total.pending_bytes),
+            "Bytes to confirm",
+            if total.pending_bytes > 0 {
+                widgets::Tone::Warning
+            } else {
+                widgets::Tone::Neutral
+            },
+        );
+    });
+    ui.add_space(theme::space::L);
+
+    if model.drives.is_empty() {
+        widgets::card(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                widgets::brand_mark(ui, 48.0);
+                ui.add_space(theme::space::S);
+                widgets::title(ui, "Create your first drive", 20.0);
+                widgets::muted(
+                    ui,
+                    "A private Telegram channel will hold the remote data for this drive.",
+                );
+                ui.add_space(theme::space::M);
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Primary,
+                    Some(widgets::icon::ADD),
+                    "Add a drive",
+                    true,
+                )
+                .clicked()
+                {
+                    actions.push(Action::OpenAddDrive);
+                }
+            });
+        });
+    } else {
+        for drive in &model.drives {
+            drive_card(ui, drive, model, actions);
+            ui.add_space(theme::space::M);
+        }
+    }
+}
+
+fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut Vec<Action>) {
+    let id = drive.id.clone();
+    let busy = model.is_busy(&Busy::Drive(id.clone()));
+    let transfer = model.transfers.get(&id).copied().unwrap_or_default();
+    let cache_limit = if transfer.cache_limit > 0 {
+        transfer.cache_limit
+    } else {
+        drive.options.cache_limit
+    };
+    let (state, tone) = match drive.state {
+        DriveState::Stopped => ("Stopped", widgets::Tone::Neutral),
+        DriveState::Locked => ("Locked", widgets::Tone::Warning),
+        DriveState::Mounted => ("Mounted", widgets::Tone::Success),
+        DriveState::Error => ("Needs attention", widgets::Tone::Danger),
+    };
+
+    widgets::card(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    widgets::title(ui, &drive.name, 19.0);
+                    widgets::badge(ui, state, tone);
+                    if drive.encrypted {
+                        widgets::badge(ui, "Encrypted", widgets::Tone::Accent);
+                    }
+                });
+                let mount = drive
+                    .mounted_at
+                    .as_deref()
+                    .unwrap_or(&drive.options.mount_point);
+                widgets::small_muted(ui, format!("{}  ·  {}", mount, drive.options.label));
+                if let Some(error) = drive
+                    .last_error
+                    .as_deref()
+                    .or_else(|| model.card_errors.get(&id).map(String::as_str))
+                {
+                    ui.add_space(theme::space::XS);
+                    error_message(ui, error);
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Ghost,
+                    Some(widgets::icon::SETTINGS),
+                    "Drive settings",
+                    !busy,
+                )
+                .clicked()
+                {
+                    actions.push(Action::OpenDriveSettings(id.clone()));
+                }
+            });
+        });
+        ui.add_space(theme::space::M);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                widgets::small_muted(ui, "LOCAL STAGING CACHE");
+                widgets::meter(
+                    ui,
+                    format::ratio(transfer.cache_used, cache_limit),
+                    widgets::Tone::Accent,
+                    240.0,
+                    "Local cache usage",
+                );
+            });
+            ui.vertical(|ui| {
+                widgets::muted(
+                    ui,
+                    format!(
+                        "{} of {} used",
+                        format::bytes(transfer.cache_used),
+                        format::bytes(cache_limit)
+                    ),
+                );
+                if transfer.cache_dirty_bytes > 0 {
+                    widgets::small_muted(
+                        ui,
+                        format!(
+                            "{} awaiting remote confirmation",
+                            format::bytes(transfer.cache_dirty_bytes)
+                        ),
+                    );
+                }
+            });
+        });
+        ui.add_space(theme::space::M);
+        ui.horizontal_wrapped(|ui| {
+            match drive.state {
+                DriveState::Mounted => {
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Primary,
+                        Some(widgets::icon::FOLDER_OPEN),
+                        "Open in Explorer",
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::OpenDrive(id.clone()));
+                    }
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Secondary,
+                        Some(widgets::icon::STOP),
+                        "Unmount",
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::Unmount(id.clone()));
+                    }
+                }
+                DriveState::Locked => {
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Primary,
+                        Some(widgets::icon::UNLOCK),
+                        "Unlock",
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::AskUnlock(id.clone()));
+                    }
+                }
+                DriveState::Stopped | DriveState::Error => {
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Primary,
+                        Some(widgets::icon::PLAY),
+                        "Mount",
+                        !busy && model.env.winfsp != WinFsp::Missing,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::Mount(id.clone()));
+                    }
+                }
+            }
+            if drive.encrypted {
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::KEY),
+                    "Change password",
+                    !busy,
+                )
+                .clicked()
+                {
+                    actions.push(Action::AskChangePassword(id.clone()));
+                }
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Ghost,
+                    Some(widgets::icon::LOCK),
+                    "Turn encryption off",
+                    !busy,
+                )
+                .clicked()
+                {
+                    actions.push(Action::AskDisableEncryption(id.clone()));
+                }
+            } else if widgets::button(
+                ui,
+                widgets::Kind::Secondary,
+                Some(widgets::icon::SHIELD),
+                "Turn encryption on",
+                !busy,
+            )
+            .clicked()
+            {
+                actions.push(Action::AskEnableEncryption(id.clone()));
+            }
+            if widgets::button(
+                ui,
+                widgets::Kind::Danger,
+                Some(widgets::icon::DELETE),
+                "Remove",
+                !busy,
+            )
+            .clicked()
+            {
+                actions.push(Action::AskRemove(id.clone()));
+            }
+        });
+        if drive.state != DriveState::Mounted && model.env.winfsp == WinFsp::Missing {
+            widgets::small_muted(ui, "Mounting is unavailable until WinFsp is installed.");
+        }
+    });
+}
+
+fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    page_heading(
+        ui,
+        "Transfers",
+        "See staged changes, remote confirmations, retries, and recovered files.",
+    );
+    let total = model.total_transfers();
+    ui.horizontal_wrapped(|ui| {
+        summary_card(
+            ui,
+            "ACTIVE",
+            (total.staged + total.queued + total.uploading).to_string(),
+            "Files in queue",
+            if total.uploading > 0 {
+                widgets::Tone::Accent
+            } else {
+                widgets::Tone::Neutral
+            },
+        );
+        summary_card(
+            ui,
+            "TO CONFIRM",
+            format::bytes(total.pending_bytes),
+            "Local staging is not remote backup",
+            if total.pending_bytes > 0 {
+                widgets::Tone::Warning
+            } else {
+                widgets::Tone::Success
+            },
+        );
+        summary_card(
+            ui,
+            "FAILED",
+            total.failed.to_string(),
+            format!("{} bytes", format::bytes(total.failed_bytes)),
+            if total.failed > 0 {
+                widgets::Tone::Danger
+            } else {
+                widgets::Tone::Neutral
+            },
+        );
+    });
+    ui.add_space(theme::space::L);
+    widgets::banner(
+        ui,
+        widgets::Tone::Warning,
+        widgets::icon::INFO,
+        "A local save is not yet a remote copy",
+        "Keep TeleFS online until pending files finish uploading. Failed and unverified items remain visible for a deliberate recovery choice.",
+        |_| {},
+    );
+    ui.add_space(theme::space::L);
+    for drive in &model.drives {
+        let id = drive.id.clone();
+        let stats = model.transfers.get(&id).copied().unwrap_or_default();
+        widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::title(ui, &drive.name, 18.0);
+                widgets::badge(
+                    ui,
+                    format!("{} pending", stats.staged + stats.queued + stats.uploading).as_str(),
+                    if stats.uploading > 0 {
+                        widgets::Tone::Accent
+                    } else {
+                        widgets::Tone::Neutral
+                    },
+                );
+            });
+            ui.add_space(theme::space::S);
+            ui.horizontal_wrapped(|ui| {
+                metric_inline(ui, "Staged", stats.staged.to_string());
+                metric_inline(ui, "Queued", stats.queued.to_string());
+                metric_inline(ui, "Uploading", stats.uploading.to_string());
+                metric_inline(ui, "Retry count", stats.retries.to_string());
+                metric_inline(ui, "Confirmed", format::bytes(stats.confirmed_bytes));
+                metric_inline(
+                    ui,
+                    "Failed",
+                    format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes)),
+                );
+            });
+            if stats.uploading > 0 || stats.pending_bytes > 0 {
+                ui.add_space(theme::space::S);
+                ui.horizontal(|ui| {
+                    if stats.uploading > 0 {
+                        ui.add(egui::Spinner::new());
+                        widgets::muted(
+                            ui,
+                            format!(
+                                "Uploading {} file{}",
+                                stats.uploading,
+                                if stats.uploading == 1 { "" } else { "s" }
+                            ),
+                        );
+                    } else {
+                        widgets::muted(ui, "Waiting for an upload slot");
+                    }
+                    widgets::small_muted(
+                        ui,
+                        format!(
+                            "{} pending · {} dirty cache data",
+                            format::bytes(stats.pending_bytes),
+                            format::bytes(stats.cache_dirty_bytes)
+                        ),
+                    );
+                });
+            }
+            ui.add_space(theme::space::M);
+            let paths = model.unverified.get(&id);
+            if let Some(paths) = paths {
+                if paths.is_empty() {
+                    widgets::small_muted(ui, "No recovered unverified files.");
+                } else {
+                    widgets::title(ui, "Recovered files", 15.0);
+                    for path in paths {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(path).monospace());
+                            if widgets::button(
+                                ui,
+                                widgets::Kind::Primary,
+                                Some(widgets::icon::UPLOAD),
+                                "Queue upload",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::ResolveUnverified {
+                                    drive: id.clone(),
+                                    path: path.clone(),
+                                    keep: true,
+                                });
+                            }
+                            if widgets::button(
+                                ui,
+                                widgets::Kind::Danger,
+                                Some(widgets::icon::DELETE),
+                                "Discard recovered changes",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::ResolveUnverified {
+                                    drive: id.clone(),
+                                    path: path.clone(),
+                                    keep: false,
+                                });
+                            }
+                        });
+                    }
+                }
+            } else if widgets::button(
+                ui,
+                widgets::Kind::Secondary,
+                Some(widgets::icon::REFRESH),
+                if model.is_busy(&Busy::Unverified(id.clone())) {
+                    "Checking…"
+                } else {
+                    "Check recovered files"
+                },
+                !model.is_busy(&Busy::Unverified(id.clone())),
+            )
+            .clicked()
+            {
+                actions.push(Action::LoadUnverified(id.clone()));
+            }
+        });
+        ui.add_space(theme::space::M);
+    }
+    if model.drives.is_empty() {
+        widgets::card(ui, |ui| {
+            widgets::muted(ui, "Create a drive to see its transfer activity here.")
+        });
+    }
+}
+
+fn metric_inline(ui: &mut egui::Ui, label: &str, value: String) {
+    ui.vertical(|ui| {
+        widgets::small_muted(ui, label);
+        widgets::title(ui, &value, 15.0);
+    });
+    ui.add_space(theme::space::M);
+}
+
+fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    page_heading(
+        ui,
+        "Sync & backup",
+        "Publish and restore verified catalog snapshots for each drive.",
+    );
+    widgets::banner(
+        ui,
+        widgets::Tone::Accent,
+        widgets::icon::INFO,
+        "Catalog snapshots are explicit",
+        "Create a snapshot after important changes. Restoring replaces the local catalog of a stopped drive with the newest remote snapshot.",
+        |_| {},
+    );
+    ui.add_space(theme::space::L);
+    widgets::banner(
+        ui,
+        widgets::Tone::Neutral,
+        widgets::icon::SYNC,
+        "Conversation import and scheduled sync",
+        "This agent currently provides catalog snapshot and restore operations. Selected-chat import, schedules, and folder mapping are not available in the current agent protocol.",
+        |_| {},
+    );
+    ui.add_space(theme::space::L);
+
+    if model.drives.is_empty() {
+        widgets::card(ui, |ui| {
+            widgets::muted(
+                ui,
+                "Add a drive before creating or restoring a catalog snapshot.",
+            )
+        });
+    }
+    for drive in &model.drives {
+        let id = drive.id.clone();
+        let snapshot = model.snapshots.get(&id);
+        let snapshot_busy = model.is_busy(&Busy::Snapshot(id.clone()));
+        let restore_busy = model.is_busy(&Busy::Restore(id.clone()));
+        widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::title(ui, &drive.name, 18.0);
+                widgets::badge(ui, drive_state_label(drive.state), drive_tone(drive.state));
+            });
+            ui.add_space(theme::space::S);
+            if let Some(snapshot) = snapshot {
+                widgets::muted(
+                    ui,
+                    format!(
+                        "Latest snapshot: {} · remote catalog",
+                        format::bytes(snapshot.size)
+                    ),
+                );
+            } else {
+                widgets::muted(
+                    ui,
+                    "No snapshot has been published in this window session yet.",
+                );
+            }
+            ui.add_space(theme::space::M);
+            ui.horizontal_wrapped(|ui| {
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Primary,
+                    Some(widgets::icon::SYNC),
+                    if snapshot_busy {
+                        "Creating snapshot…"
+                    } else {
+                        "Create snapshot now"
+                    },
+                    !snapshot_busy,
+                )
+                .clicked()
+                {
+                    actions.push(Action::SnapshotNow(id.clone()));
+                }
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::HISTORY),
+                    if restore_busy {
+                        "Restoring…"
+                    } else {
+                        "Restore latest snapshot"
+                    },
+                    drive.state != DriveState::Mounted && !restore_busy,
+                )
+                .clicked()
+                {
+                    actions.push(Action::AskRestore(id.clone()));
+                }
+            });
+            if drive.state == DriveState::Mounted {
+                widgets::small_muted(ui, "Unmount this drive before restoring its catalog.");
+            }
+        });
+        ui.add_space(theme::space::M);
+    }
+}
+
+fn drive_state_label(state: DriveState) -> &'static str {
+    match state {
+        DriveState::Stopped => "Stopped",
+        DriveState::Locked => "Locked",
+        DriveState::Mounted => "Mounted",
+        DriveState::Error => "Needs attention",
+    }
+}
+
+fn drive_tone(state: DriveState) -> widgets::Tone {
+    match state {
+        DriveState::Stopped => widgets::Tone::Neutral,
+        DriveState::Locked => widgets::Tone::Warning,
+        DriveState::Mounted => widgets::Tone::Success,
+        DriveState::Error => widgets::Tone::Danger,
+    }
+}
+
+fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    page_heading(
+        ui,
+        "Settings",
+        "Choose how TeleFS starts and how the window looks and behaves.",
+    );
+
+    widgets::card(ui, |ui| {
+        widgets::title(ui, "Appearance", 18.0);
+        ui.add_space(theme::space::M);
+        ui.horizontal(|ui| {
+            let mut selected = model.prefs.theme;
+            egui::ComboBox::from_label("Theme")
+                .selected_text(theme_label(selected))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, ThemeChoice::System, "System");
+                    ui.selectable_value(&mut selected, ThemeChoice::Light, "Light");
+                    ui.selectable_value(&mut selected, ThemeChoice::Dark, "Dark");
+                });
+            if selected != model.prefs.theme {
+                actions.push(Action::SetTheme(selected));
+            }
+        });
+        let mut zoom = model.prefs.zoom;
+        ui.horizontal(|ui| {
+            ui.label("Interface size");
+            let response = ui.add(
+                egui::Slider::new(
+                    &mut zoom,
+                    *crate::settings::ZOOM_RANGE.start()..=*crate::settings::ZOOM_RANGE.end(),
+                )
+                .text("Interface size")
+                .suffix("×"),
+            );
+            if response.changed() {
+                actions.push(Action::SetZoom(zoom));
+            }
+        });
+        widgets::small_muted(
+            ui,
+            "Windows display scaling is applied automatically; this slider adjusts the interface on top of it.",
+        );
+    });
+    ui.add_space(theme::space::M);
+
+    widgets::card(ui, |ui| {
+        widgets::title(ui, "Startup and window", 18.0);
+        ui.add_space(theme::space::M);
+        let mut close_to_tray = model.prefs.close_to_tray;
+        if widgets::toggle(
+            ui,
+            &mut close_to_tray,
+            "Keep TeleFS in the notification area",
+            Some("Closing the window hides it while transfers and mounts continue."),
+        )
+        .changed()
+        {
+            actions.push(Action::SetCloseToTray(close_to_tray));
+        }
+        ui.add_space(theme::space::S);
+        let mut auto_start_agent = model.prefs.start_agent;
+        if widgets::toggle(
+            ui,
+            &mut auto_start_agent,
+            "Start the agent when it is unavailable",
+            Some("The agent runs in the background and is not stopped when this window closes."),
+        )
+        .changed()
+        {
+            actions.push(Action::SetStartAgent(auto_start_agent));
+        }
+        ui.add_space(theme::space::S);
+        let mut autostart = model.env.autostart;
+        if widgets::toggle(
+            ui,
+            &mut autostart,
+            "Start TeleFS when I sign in to Windows",
+            Some("Opt in to a per-user Windows startup entry. Off by default."),
+        )
+        .changed()
+        {
+            actions.push(Action::SetAutostart(autostart));
+        }
+    });
+    ui.add_space(theme::space::M);
+
+    widgets::card(ui, |ui| {
+        widgets::title(ui, "Drive cache and encryption", 18.0);
+        widgets::muted(
+            ui,
+            "Set a staging-cache limit and encryption separately for each drive from the Drives page.",
+        );
+        ui.add_space(theme::space::S);
+        if model.drives.is_empty() {
+            widgets::small_muted(
+                ui,
+                "Add a drive to configure its cache limit and encryption key.",
+            );
+        } else {
+            for drive in &model.drives {
+                ui.horizontal(|ui| {
+                    ui.label(&drive.name);
+                    widgets::badge(
+                        ui,
+                        if drive.encrypted {
+                            "Encrypted"
+                        } else {
+                            "Not encrypted"
+                        },
+                        if drive.encrypted {
+                            widgets::Tone::Accent
+                        } else {
+                            widgets::Tone::Neutral
+                        },
+                    );
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Ghost,
+                        Some(widgets::icon::SETTINGS),
+                        "Configure cache",
+                        !model.is_busy(&Busy::Drive(drive.id.clone())),
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::OpenDriveSettings(drive.id.clone()));
+                    }
+                });
+            }
+        }
+        ui.add_space(theme::space::S);
+        widgets::small_muted(
+            ui,
+            "The current agent controls cache size and usage. Cache location, direct upload mode, and preview generation are not exposed in this protocol version.",
+        );
+    });
+    ui.add_space(theme::space::M);
+
+    widgets::card(ui, |ui| {
+        widgets::title(ui, "Windows file-system driver", 18.0);
+        match &model.env.winfsp {
+            WinFsp::Installed { dir } => {
+                widgets::badge(ui, "WinFsp ready", widgets::Tone::Success);
+                widgets::small_muted(ui, dir);
+            }
+            WinFsp::Missing => {
+                widgets::badge(ui, "WinFsp not found", widgets::Tone::Warning);
+                widgets::muted(ui, "Install the required driver before mounting a drive.");
+                ui.horizontal(|ui| {
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Primary,
+                        Some(widgets::icon::LINK),
+                        "Download WinFsp",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::GetWinFsp);
+                    }
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Secondary,
+                        Some(widgets::icon::REFRESH),
+                        "Check again",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::CheckWinFsp);
+                    }
+                });
+            }
+            WinFsp::Unknown => {
+                widgets::muted(ui, "Checking whether the required driver is installed…");
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::REFRESH),
+                    "Check now",
+                    true,
+                )
+                .clicked()
+                {
+                    actions.push(Action::CheckWinFsp);
+                }
+            }
+        }
+    });
+    ui.add_space(theme::space::M);
+    widgets::card(ui, |ui| {
+        widgets::title(ui, "Account", 18.0);
+        widgets::muted(
+            ui,
+            "Sign out removes this agent's authenticated Telegram session. It does not remove drive contents or remote messages.",
+        );
+        ui.add_space(theme::space::S);
+        if widgets::button(
+            ui,
+            widgets::Kind::Danger,
+            Some(widgets::icon::ACCOUNT),
+            "Sign out…",
+            !model.is_busy(&Busy::Logout),
+        )
+        .clicked()
+        {
+            actions.push(Action::AskLogout);
+        }
+        if widgets::button(
+            ui,
+            widgets::Kind::Ghost,
+            Some(widgets::icon::POWER),
+            "Stop agent…",
+            !model.is_busy(&Busy::Shutdown),
+        )
+        .clicked()
+        {
+            actions.push(Action::AskStopAgent);
+        }
+    });
+}
+
+fn theme_label(theme: ThemeChoice) -> &'static str {
+    match theme {
+        ThemeChoice::System => "System",
+        ThemeChoice::Light => "Light",
+        ThemeChoice::Dark => "Dark",
+    }
+}
+
+fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    page_heading(
+        ui,
+        "Diagnostics",
+        "Check local components and copy a redacted agent log when you need support.",
+    );
+    widgets::card(ui, |ui| {
+        widgets::title(ui, "System status", 18.0);
+        ui.add_space(theme::space::S);
+        let version = model
+            .agent
+            .as_ref()
+            .map_or("Waiting for agent".to_owned(), |a| {
+                format!("{} · protocol {}", a.agent_version, a.protocol)
+            });
+        metric_inline(ui, "Agent", version);
+        if let Some(agent) = &model.agent {
+            metric_inline(ui, "Uptime", format::duration_secs(agent.uptime_secs));
+            metric_inline(
+                ui,
+                "Mounts",
+                format!("{} of {} drives", agent.mounted, agent.drives),
+            );
+        }
+        ui.horizontal(|ui| {
+            widgets::small_muted(ui, "WinFsp");
+            match &model.env.winfsp {
+                WinFsp::Installed { dir } => {
+                    widgets::badge(ui, "Installed", widgets::Tone::Success);
+                    widgets::small_muted(ui, dir);
+                }
+                WinFsp::Missing => {
+                    widgets::badge(ui, "Missing", widgets::Tone::Warning);
+                }
+                WinFsp::Unknown => {
+                    widgets::badge(ui, "Not checked", widgets::Tone::Neutral);
+                }
+            }
+            if widgets::button(
+                ui,
+                widgets::Kind::Ghost,
+                Some(widgets::icon::REFRESH),
+                "Refresh system checks",
+                true,
+            )
+            .clicked()
+            {
+                actions.push(Action::CheckWinFsp);
+            }
+        });
+        ui.add_space(theme::space::S);
+        if model.env.winfsp == WinFsp::Missing
+            && widgets::button(
+                ui,
+                widgets::Kind::Secondary,
+                Some(widgets::icon::LINK),
+                "Open WinFsp download page",
+                true,
+            )
+            .clicked()
+        {
+            actions.push(Action::GetWinFsp);
+        }
+    });
+    ui.add_space(theme::space::M);
+
+    widgets::card(ui, |ui| {
+        ui.horizontal(|ui| {
+            widgets::title(ui, "Recent agent log", 18.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::REFRESH),
+                    if model.is_busy(&Busy::Logs) {
+                        "Loading…"
+                    } else {
+                        "Refresh"
+                    },
+                    !model.is_busy(&Busy::Logs),
+                )
+                .clicked()
+                {
+                    actions.push(Action::LoadLogs);
+                }
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Ghost,
+                    Some(widgets::icon::COPY),
+                    "Copy log",
+                    !model.logs.is_empty(),
+                )
+                .clicked()
+                {
+                    actions.push(Action::CopyLogs);
+                }
+            });
+        });
+        ui.add_space(theme::space::S);
+        widgets::small_muted(
+            ui,
+            "The agent returns at most 200 recent lines. Secrets are redacted by the agent before they reach this window.",
+        );
+        ui.add_space(theme::space::S);
+        egui::ScrollArea::vertical().max_height(340.0).stick_to_bottom(true).show(ui, |ui| {
+            if model.logs.is_empty() {
+                widgets::muted(ui, "No log lines loaded. Select Refresh to request diagnostics from the agent.");
+            } else {
+                for line in &model.logs {
+                    ui.label(RichText::new(short_error(line)).font(FontId::monospace(12.5)));
+                }
+            }
+        });
+    });
+}
+
+fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Action>) {
+    let free_letters = model.env.free_letters.clone();
+    let Some(dialog) = model.dialog.as_mut() else {
+        return;
+    };
+    let busy = dialog_is_busy(dialog, &model.busy);
+    let title = dialog_title(dialog);
+    egui::Modal::new(Id::unique("telefs-dialog"))
+        .frame(
+            egui::Frame::popup(&ctx.style_of(ctx.theme()))
+                .fill(theme::Palette::current(ctx).surface)
+                .stroke(Stroke::new(1.0, theme::Palette::current(ctx).border))
+                .corner_radius(egui::CornerRadius::same(theme::CARD_RADIUS))
+                .inner_margin(egui::Margin::same(24)),
+        )
+        .show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            ui.set_max_width(560.0);
+            ui.horizontal(|ui| {
+                widgets::title(ui, title, 20.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_button(ui, widgets::icon::CLOSE, "Close dialog", !busy).clicked() {
+                        actions.push(Action::CloseDialog);
+                    }
+                });
+            });
+            ui.add_space(theme::space::M);
+            egui::ScrollArea::vertical().max_height(620.0).show(ui, |ui| {
+                match dialog {
+                    Dialog::AddDrive(form) => add_drive_dialog(ui, form, &free_letters, busy, actions),
+                    Dialog::RemoveDrive { name, .. } => {
+                        widgets::muted(ui, format!("Remove {name} from this computer?"));
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "Only the local drive registration is removed. Cached or unconfirmed files are preserved, and remote Telegram messages are not deleted.");
+                        dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
+                    }
+                    Dialog::DriveSettings { cache_gb, error, .. } => {
+                        widgets::muted(ui, "Choose the maximum local staging cache for this drive.");
+                        ui.add_space(theme::space::M);
+                        ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text("Staging cache limit").suffix(" GB"));
+                        widgets::small_muted(ui, "Dirty data waiting for remote confirmation is never evicted silently.");
+                        if let Some(error) = error { error_message(ui, error); }
+                        dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save cache limit", busy, false);
+                    }
+                    Dialog::Unlock { password, error, .. } => {
+                        widgets::muted(ui, "Enter the password for this drive's encryption key.");
+                        ui.add_space(theme::space::M);
+                        widgets::field(ui, "Drive password", &mut password.0, "Password", true, 256);
+                        if let Some(error) = error { error_message(ui, error); }
+                        dialog_buttons(ui, actions, Action::SubmitUnlock, "Unlock drive", busy, false);
+                    }
+                    Dialog::EnableEncryption { password, confirm, understood, error, .. } => {
+                        widgets::muted(ui, "Protect new uploaded blocks with an encryption key derived from your password.");
+                        ui.add_space(theme::space::S);
+                        widgets::banner(ui, widgets::Tone::Warning, widgets::icon::WARNING, "Keep this password safe", "The agent cannot recover an encryption password. Existing uploaded blocks will not be converted by this setting.", |_| {});
+                        ui.add_space(theme::space::M);
+                        widgets::field(ui, "New encryption password", &mut password.0, "At least 8 characters", true, 256);
+                        widgets::field(ui, "Confirm password", &mut confirm.0, "Enter it again", true, 256);
+                        ui.checkbox(understood, "I understand that losing this password can make encrypted files unreadable.");
+                        if let Some(error) = error { error_message(ui, error); }
+                        dialog_buttons(ui, actions, Action::SubmitEnableEncryption, "Enable encryption", busy, false);
+                    }
+                    Dialog::DisableEncryption { .. } => {
+                        widgets::muted(ui, "New uploads will no longer be encrypted. Existing encrypted blocks remain encrypted and are not rewritten.");
+                        ui.add_space(theme::space::M);
+                        dialog_buttons(ui, actions, Action::ConfirmDisableEncryption, "Turn encryption off", busy, true);
+                    }
+                    Dialog::ChangePassword { old, new, confirm, error, .. } => {
+                        widgets::muted(ui, "Change the password that unlocks this drive's encryption key.");
+                        ui.add_space(theme::space::M);
+                        widgets::field(ui, "Current password", &mut old.0, "Current password", true, 256);
+                        widgets::field(ui, "New password", &mut new.0, "At least 8 characters", true, 256);
+                        widgets::field(ui, "Confirm new password", &mut confirm.0, "Enter it again", true, 256);
+                        if let Some(error) = error { error_message(ui, error); }
+                        dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
+                    }
+                    Dialog::Restore { name, .. } => {
+                        widgets::muted(ui, format!("Restore the newest remote catalog snapshot into {name}?"));
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "The drive must be stopped. This replaces the local catalog state; unconfirmed local files are preserved for recovery.");
+                        dialog_buttons(ui, actions, Action::ConfirmRestore, "Restore catalog", busy, true);
+                    }
+                    Dialog::Logout => {
+                        widgets::muted(ui, "Sign out of Telegram on this agent? You will need to authenticate again before mounting drives.");
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "This does not delete drive contents or remote messages.");
+                        dialog_buttons(ui, actions, Action::ConfirmLogout, "Sign out", busy, true);
+                    }
+                    Dialog::StopAgent { pending_files, pending_bytes } => {
+                        widgets::muted(ui, "Stop the background agent? The desktop window will close after the request completes.");
+                        if *pending_files > 0 {
+                            ui.add_space(theme::space::S);
+                            widgets::banner(ui, widgets::Tone::Danger, widgets::icon::WARNING, "Uploads are still pending", &format!("{} files · {} not yet confirmed remotely", pending_files, format::bytes(*pending_bytes)), |_| {});
+                        }
+                        dialog_buttons(ui, actions, Action::ConfirmStopAgent, "Stop agent", busy, true);
+                    }
+                    Dialog::CloseHint => {
+                        widgets::muted(ui, "Closing this window keeps TeleFS in the notification area. Your agent and transfers will continue.");
+                        ui.add_space(theme::space::M);
+                        dialog_buttons(ui, actions, Action::ConfirmCloseHint, "Hide window", false, false);
+                    }
+                }
+            });
+        });
+}
+
+fn add_drive_dialog(
+    ui: &mut egui::Ui,
+    form: &mut forms::AddDriveForm,
+    free_letters: &[char],
+    busy: bool,
+    actions: &mut Vec<Action>,
+) {
+    widgets::muted(
+        ui,
+        "Create a new volume with its own private Telegram storage channel.",
+    );
+    ui.add_space(theme::space::M);
+    widgets::field(
+        ui,
+        "Drive name",
+        &mut form.name,
+        "e.g. Archive",
+        false,
+        forms::MAX_NAME,
+    );
+    widgets::field(
+        ui,
+        "Explorer label",
+        &mut form.label,
+        "TeleFS",
+        false,
+        forms::MAX_LABEL,
+    );
+    ui.add_space(theme::space::S);
+    widgets::small_muted(ui, "Mount location");
+    ui.horizontal(|ui| {
+        let letter_selected = matches!(form.target, forms::MountTarget::Letter(_));
+        if ui
+            .selectable_label(letter_selected, "Drive letter")
+            .clicked()
+            && let Some(letter) =
+                forms::suggest_letter(free_letters).or_else(|| form_letter(&form.target))
+        {
+            form.target = forms::MountTarget::Letter(letter);
+        }
+        let folder_selected = matches!(form.target, forms::MountTarget::Folder(_));
+        if ui
+            .selectable_label(folder_selected, "Empty folder")
+            .clicked()
+        {
+            form.target = forms::MountTarget::Folder(String::new());
+        }
+    });
+    match &mut form.target {
+        forms::MountTarget::Letter(letter) => {
+            ui.horizontal(|ui| {
+                egui::ComboBox::new("drive-letter", "Available drive letter")
+                    .selected_text(format!("{letter}:", letter = *letter))
+                    .show_ui(ui, |ui| {
+                        let current = *letter;
+                        ui.selectable_value(letter, current, format!("{current}:"));
+                        for available in free_letters
+                            .iter()
+                            .copied()
+                            .filter(|candidate| *candidate != current)
+                        {
+                            ui.selectable_value(letter, available, format!("{available}:"));
+                        }
+                    });
+            });
+            if free_letters.is_empty() {
+                widgets::small_muted(
+                    ui,
+                    "No unused drive letters were found. Choose an empty folder instead.",
+                );
+            } else {
+                widgets::small_muted(ui, "Letters currently in use are excluded from this list.");
+            }
+        }
+        forms::MountTarget::Folder(path) => {
+            widgets::field(
+                ui,
+                "Empty folder path",
+                path,
+                "D:\\TeleFS\\Archive",
+                false,
+                4096,
+            );
+        }
+    }
+    ui.add_space(theme::space::S);
+    ui.horizontal(|ui| {
+        ui.label("Staging cache");
+        ui.add(
+            egui::Slider::new(
+                &mut form.cache_gb,
+                *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
+            )
+            .text("Staging cache limit")
+            .suffix(" GB"),
+        );
+    });
+    ui.checkbox(
+        &mut form.auto_mount,
+        "Mount automatically when the agent starts",
+    );
+    ui.checkbox(
+        &mut form.use_existing_channel,
+        "Advanced: use an existing marked channel",
+    );
+    if form.use_existing_channel {
+        widgets::field(ui, "Channel ID", &mut form.channel_id, "-100…", false, 32);
+    }
+    if let Some(error) = &form.error {
+        ui.add_space(theme::space::S);
+        error_message(ui, error);
+    }
+    dialog_buttons(
+        ui,
+        actions,
+        Action::SubmitAddDrive,
+        "Create drive",
+        busy,
+        false,
+    );
+}
+
+fn form_letter(target: &forms::MountTarget) -> Option<char> {
+    match target {
+        forms::MountTarget::Letter(letter) => Some(*letter),
+        forms::MountTarget::Folder(_) => None,
+    }
+}
+
+fn dialog_title(dialog: &Dialog) -> &'static str {
+    match dialog {
+        Dialog::AddDrive(_) => "Add a drive",
+        Dialog::RemoveDrive { .. } => "Remove drive",
+        Dialog::DriveSettings { .. } => "Drive settings",
+        Dialog::Unlock { .. } => "Unlock drive",
+        Dialog::EnableEncryption { .. } => "Enable encryption",
+        Dialog::DisableEncryption { .. } => "Turn encryption off?",
+        Dialog::ChangePassword { .. } => "Change encryption password",
+        Dialog::Restore { .. } => "Restore catalog?",
+        Dialog::Logout => "Sign out?",
+        Dialog::StopAgent { .. } => "Stop the agent?",
+        Dialog::CloseHint => "Keep running in the notification area",
+    }
+}
+
+fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> bool {
+    let key = match dialog {
+        Dialog::AddDrive(_) => Busy::AddDrive,
+        Dialog::RemoveDrive { drive, .. }
+        | Dialog::DriveSettings { drive, .. }
+        | Dialog::Unlock { drive, .. }
+        | Dialog::EnableEncryption { drive, .. }
+        | Dialog::DisableEncryption { drive }
+        | Dialog::ChangePassword { drive, .. } => Busy::Drive(drive.clone()),
+        Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),
+        Dialog::Logout => Busy::Logout,
+        Dialog::StopAgent { .. } => Busy::Shutdown,
+        Dialog::CloseHint => return false,
+    };
+    busy.contains(&key)
+}
+
+fn dialog_buttons(
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Action>,
+    confirm: Action,
+    confirm_label: &str,
+    busy: bool,
+    danger: bool,
+) {
+    ui.add_space(theme::space::L);
+    ui.horizontal(|ui| {
+        if widgets::button(ui, widgets::Kind::Ghost, None, "Cancel", !busy).clicked() {
+            actions.push(Action::CloseDialog);
+        }
+        if widgets::button(
+            ui,
+            if danger {
+                widgets::Kind::Danger
+            } else {
+                widgets::Kind::Primary
+            },
+            None,
+            if busy { "Working…" } else { confirm_label },
+            !busy,
+        )
+        .clicked()
+        {
+            actions.push(confirm);
+        }
+    });
+}
+
+fn render_toasts(ctx: &egui::Context, model: &Model, actions: &mut Vec<Action>) {
+    if model.toasts.is_empty() {
+        return;
+    }
+    egui::Area::new(Id::unique("telefs-toasts"))
+        .anchor(Align2::RIGHT_TOP, vec2(-20.0, 20.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            ui.vertical(|ui| {
+                for toast in &model.toasts {
+                    let (tone, glyph) = match toast.kind {
+                        ToastKind::Info => (widgets::Tone::Accent, widgets::icon::INFO),
+                        ToastKind::Success => (widgets::Tone::Success, widgets::icon::DONE),
+                        ToastKind::Error => (widgets::Tone::Danger, widgets::icon::ERROR),
+                    };
+                    widgets::card(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            ui.label(
+                                RichText::new(glyph)
+                                    .font(widgets::icon_font(17.0))
+                                    .color(tone.colors(theme::Palette::current(ctx)).0),
+                            );
+                            ui.label(short_error(&toast.text));
+                            if widgets::icon_button(
+                                ui,
+                                widgets::icon::CLOSE,
+                                "Dismiss notification",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::DismissToast(toast.id));
+                            }
+                        });
+                    });
+                    ui.add_space(theme::space::S);
+                }
+            });
+        });
+}
+
+/// The production eframe application. It owns the model/controller and platform shell; the
+/// `WorkerBackend` is the only component that can send requests to the agent.
+pub struct DesktopApp {
+    pub controller: Controller<WorkerBackend>,
+    platform: PlatformRuntime,
+    cache: ViewCache,
+    tray_entries: Vec<TrayEntry>,
+}
+
+impl DesktopApp {
+    pub fn new(model: Model, backend: WorkerBackend, platform: PlatformRuntime) -> Self {
+        Self {
+            controller: Controller::new(model, backend),
+            platform,
+            cache: ViewCache::default(),
+            tray_entries: Vec::new(),
+        }
+    }
+}
+
+impl eframe::App for DesktopApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|input| input.viewport().close_requested()) && !self.controller.model.quitting
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.controller.act(Action::CloseRequested);
+        }
+
+        let now = std::time::Instant::now();
+        let unix_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_secs() as i64);
+        self.controller.model.tick(now, unix_now);
+        self.controller.pump();
+
+        for command in self.platform.tray_commands() {
+            self.controller.act(Action::Tray(command));
+        }
+        if self.controller.model.screen() == Screen::Main
+            && let Some(page) = requested_page(&ctx)
+        {
+            self.controller.act(Action::Navigate(page));
+        }
+
+        let actions = render(ui, &mut self.controller.model, &mut self.cache);
+        for action in actions {
+            self.controller.act(action);
+        }
+
+        let entries = self.controller.model.tray_menu();
+        if self.tray_entries != entries {
+            if let Err(error) = self.platform.sync_tray(&entries) {
+                self.controller
+                    .model
+                    .effect_failed("update the notification-area menu", &error);
+            }
+            self.tray_entries = entries;
+        }
+
+        let effects = self.controller.model.take_effects();
+        for effect in effects {
+            if effect == crate::model::Effect::Reconnect {
+                self.controller.backend.retry_now();
+                continue;
+            }
+            let what = effect_name(&effect);
+            let autostart_changed = matches!(effect, crate::model::Effect::SetAutostart(_));
+            match self.platform.perform(effect) {
+                Ok(Some(env)) => self.controller.model.set_environment(env),
+                Ok(None) => {}
+                Err(error) => {
+                    if autostart_changed {
+                        self.controller
+                            .model
+                            .set_environment(self.platform.environment());
+                    }
+                    self.controller.model.effect_failed(what, &error);
+                }
+            }
+        }
+
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+    }
+}
+
+fn effect_name(effect: &crate::model::Effect) -> &'static str {
+    match effect {
+        crate::model::Effect::OpenPath(_) => "open the selected path",
+        crate::model::Effect::OpenUrl(_) => "open the link",
+        crate::model::Effect::CopyText(_) => "copy the diagnostics",
+        crate::model::Effect::SetAutostart(_) => "change Windows sign-in startup",
+        crate::model::Effect::SaveSettings(_) => "save window settings",
+        crate::model::Effect::StartAgent => "start the background agent",
+        crate::model::Effect::Reconnect => "reconnect to the agent",
+        crate::model::Effect::CheckEnvironment => "check Windows components",
+        crate::model::Effect::HideWindow => "hide the window",
+        crate::model::Effect::ShowWindow => "show the window",
+        crate::model::Effect::Quit => "close TeleFS",
+    }
+}
+
+fn requested_page(ctx: &egui::Context) -> Option<Page> {
+    ctx.input(|input| {
+        input.events.iter().find_map(|event| match event {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => shortcut_page(*key, *modifiers),
+            _ => None,
+        })
+    })
+}
+
+fn shortcut_page(key: egui::Key, modifiers: egui::Modifiers) -> Option<Page> {
+    if !(modifiers.ctrl || modifiers.command) || modifiers.shift || modifiers.alt {
+        return None;
+    }
+    match key {
+        egui::Key::Num1 => Some(Page::Drives),
+        egui::Key::Num2 => Some(Page::Transfers),
+        egui::Key::Num3 => Some(Page::Backup),
+        egui::Key::Num4 => Some(Page::Settings),
+        egui::Key::Num5 => Some(Page::About),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable as _};
+    use telefs_ipc::protocol::{AuthInfo, Secret};
+
+    struct TestUi {
+        model: Model,
+        cache: ViewCache,
+        actions: Vec<Action>,
+    }
+
+    fn logged_in_ui() -> TestUi {
+        let now = std::time::Instant::now();
+        let mut model = Model::new(
+            crate::settings::UiPrefs::default(),
+            Default::default(),
+            now,
+            1_800_000_000,
+        );
+        model.connection = Connection::Online;
+        model.auth = Some(AuthInfo::LoggedIn);
+        TestUi {
+            model,
+            cache: ViewCache::default(),
+            actions: Vec::new(),
+        }
+    }
+
+    fn qr_login_ui() -> TestUi {
+        let now = std::time::Instant::now();
+        let mut model = Model::new(
+            crate::settings::UiPrefs::default(),
+            Default::default(),
+            now,
+            1_800_000_000,
+        );
+        model.connection = Connection::Online;
+        model.auth = Some(AuthInfo::QrPending {
+            url: Secret::new("tg://login?token=synthetic-test-token"),
+            expires: model.unix_now + 120,
+        });
+        TestUi {
+            model,
+            cache: ViewCache::default(),
+            actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn keyboard_shortcuts_cover_each_main_page_and_require_a_command_modifier() {
+        let control = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let expected = [
+            Page::Drives,
+            Page::Transfers,
+            Page::Backup,
+            Page::Settings,
+            Page::About,
+        ];
+        let keys = [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+        ];
+        for (key, page) in keys.into_iter().zip(expected) {
+            assert_eq!(shortcut_page(key, control), Some(page));
+        }
+        assert_eq!(shortcut_page(egui::Key::Num1, Default::default()), None);
+        assert_eq!(
+            shortcut_page(
+                egui::Key::Num1,
+                egui::Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn phone_mask_keeps_only_the_country_and_last_four_digits_visible() {
+        assert_eq!(mask_phone("+5511987654321"), "phone ending in 4321");
+        assert_eq!(mask_phone("+12"), "your phone");
+    }
+
+    #[test]
+    fn navigation_and_opt_in_autostart_are_available_as_accessible_controls() {
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                logged_in_ui(),
+            );
+        harness.run();
+
+        harness.get_by_label("Settings").click();
+        harness.run();
+        assert_eq!(harness.state().model.page, Page::Settings);
+
+        let autostart = harness.get_by_role_and_label(
+            egui::accesskit::Role::Switch,
+            "Start TeleFS when I sign in to Windows",
+        );
+        let autostart_rect = autostart.rect();
+        let content_rect = harness.ctx.content_rect();
+        assert!(
+            autostart_rect.right() <= content_rect.right(),
+            "autostart control {autostart_rect:?} is outside content {content_rect:?}"
+        );
+        autostart.click();
+        harness.run();
+        assert!(
+            harness.state().model.env.autostart,
+            "actions seen: {:?}",
+            harness.state().actions
+        );
+
+        for page in Page::ALL {
+            let nav = harness.get_by_role_and_label(egui::accesskit::Role::Button, page.title());
+            nav.click();
+            harness.run();
+            assert_eq!(
+                harness.state().model.page,
+                page,
+                "actions seen: {:?}",
+                harness.state().actions
+            );
+        }
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, Page::Drives.title())
+            .click();
+        harness.run();
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Add drive")
+            .click();
+        harness.run();
+        assert!(matches!(
+            harness.state().model.dialog,
+            Some(Dialog::AddDrive(_))
+        ));
+    }
+
+    #[test]
+    fn login_states_render_qr_phone_code_and_two_factor_controls() {
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                qr_login_ui(),
+            );
+        harness.run();
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Image,
+            "One-time Telegram sign-in QR code",
+        );
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Tab, "Use phone number")
+            .click();
+        harness.run();
+        harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Phone number");
+
+        harness.state_mut().model.auth = Some(AuthInfo::CodeSent);
+        harness.run();
+        harness.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Sign-in code");
+
+        harness.state_mut().model.auth = Some(AuthInfo::PasswordRequired { hint: None });
+        harness.run();
+        harness.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Telegram password");
+    }
+}

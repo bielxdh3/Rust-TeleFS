@@ -114,27 +114,29 @@ pub fn apply(ctx: &egui::Context, choice: ThemeChoice, zoom: f32) {
 }
 
 fn style(p: &Palette, dark: bool) -> Style {
-    let mut s = Style::default();
-    s.text_styles = [
-        (
-            TextStyle::Small,
-            FontId::new(12.5, FontFamily::Proportional),
-        ),
-        (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
-        (
-            TextStyle::Button,
-            FontId::new(14.0, FontFamily::Proportional),
-        ),
-        (
-            TextStyle::Heading,
-            FontId::new(22.0, FontFamily::Name(SEMIBOLD.into())),
-        ),
-        (
-            TextStyle::Monospace,
-            FontId::new(13.0, FontFamily::Monospace),
-        ),
-    ]
-    .into();
+    let mut s = Style {
+        text_styles: [
+            (
+                TextStyle::Small,
+                FontId::new(12.5, FontFamily::Proportional),
+            ),
+            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (
+                TextStyle::Button,
+                FontId::new(14.0, FontFamily::Proportional),
+            ),
+            (
+                TextStyle::Heading,
+                FontId::new(22.0, FontFamily::Name(SEMIBOLD.into())),
+            ),
+            (
+                TextStyle::Monospace,
+                FontId::new(13.0, FontFamily::Monospace),
+            ),
+        ]
+        .into(),
+        ..Style::default()
+    };
 
     let sp = &mut s.spacing;
     sp.item_spacing = egui::vec2(space::S, space::S);

@@ -10,6 +10,8 @@
 //!   implementation (a background thread with its own runtime and pipe connections).
 //! - [`theme`], [`widgets`] and [`fonts`]: original desktop design tokens and native fonts.
 //! - [`worker`]: the background IPC implementation, separate from the rendering thread.
+//! - [`view`]: thin egui rendering of the model. No logic beyond layout.
+//! - [`platform`]: Windows integration for autostart, WinFsp detection, Explorer, and the tray.
 
 pub mod backend;
 #[doc(hidden)]
@@ -19,7 +21,9 @@ pub mod format;
 pub mod forms;
 pub mod model;
 pub mod phone;
+pub mod platform;
 pub mod settings;
 pub mod theme;
+pub mod view;
 pub mod widgets;
 pub mod worker;
