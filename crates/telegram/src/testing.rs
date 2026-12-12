@@ -172,6 +172,17 @@ impl FakeTransport {
         }
     }
 
+    /// Cut the document down to its first `len` bytes (a damaged or partial upload).
+    pub fn truncate_document(&self, doc_id: i64, len: usize) {
+        for m in self.g().messages.values_mut() {
+            if let Some((id, bytes)) = &mut m.doc
+                && *id == doc_id
+            {
+                bytes.truncate(len);
+            }
+        }
+    }
+
     pub fn message_ids(&self, channel: i64) -> Vec<i32> {
         self.g()
             .messages

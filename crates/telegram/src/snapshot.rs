@@ -248,17 +248,27 @@ impl<T: Transport> SnapshotStore<T> {
     }
 
     /// The catalog database bytes of the latest intact snapshot; falls back to the previous
-    /// one when the latest is damaged.
+    /// one when the latest is damaged or permanently unavailable (document deleted or cut
+    /// short). Transient failures are reported instead: restoring an older generation while the
+    /// newest one is merely unreachable would silently drop recent changes.
     pub async fn restore(&self) -> Result<Vec<u8>, SnapshotError> {
         let (_, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
         match self.fetch(&head.snapshot).await {
-            Err(
-                e @ (SnapshotError::Corrupt(_) | SnapshotError::BadFormat | SnapshotError::Decrypt),
-            ) => match &head.prev {
+            Err(e) if Self::try_previous(&e) => match &head.prev {
                 Some((_, prev)) => self.fetch(prev).await.map_err(|_| e),
                 None => Err(e),
             },
             other => other,
+        }
+    }
+
+    /// Whether a failure to read the latest snapshot means that copy is unusable for good, so
+    /// the previous generation should be tried. The previous copy is still verified by hash.
+    fn try_previous(e: &SnapshotError) -> bool {
+        match e {
+            SnapshotError::Corrupt(_) | SnapshotError::BadFormat | SnapshotError::Decrypt => true,
+            SnapshotError::Storage(s) => !s.transient,
+            _ => false,
         }
     }
 

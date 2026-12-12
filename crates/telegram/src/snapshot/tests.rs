@@ -176,6 +176,65 @@ async fn a_damaged_latest_snapshot_falls_back_to_the_previous_one() {
     assert!(matches!(s.restore().await, Err(SnapshotError::Corrupt(_))));
 }
 
+async fn doc_id_of(t: &FakeTransport, ch: i64, msg: i32) -> i64 {
+    t.get_message(ChannelRef_of(ch), msg)
+        .await
+        .unwrap()
+        .unwrap()
+        .doc
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn a_deleted_latest_document_falls_back_to_the_previous_one() {
+    let (t, s, ch) = store(None);
+    let first = catalog(20);
+    s.publish(&first, 1).await.unwrap();
+    let h2 = s.publish(&catalog(30), 1).await.unwrap();
+    // only the newest document is gone; its pinned head and the previous generation remain
+    t.delete_messages(ChannelRef_of(ch), &[h2.snapshot.msg])
+        .await
+        .unwrap();
+    assert!(
+        s.latest().await.unwrap().is_some(),
+        "the head is still pinned"
+    );
+    assert_eq!(s.restore().await.unwrap(), first, "previous generation");
+    // with both documents gone the original error is reported
+    t.delete_messages(ChannelRef_of(ch), &[h2.prev.as_ref().unwrap().1.msg])
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.restore().await,
+        Err(SnapshotError::Storage(e)) if !e.transient
+    ));
+}
+
+#[tokio::test]
+async fn a_truncated_latest_document_falls_back_to_the_previous_one() {
+    let (t, s, ch) = store(None);
+    let first = catalog(20);
+    s.publish(&first, 1).await.unwrap();
+    let h2 = s.publish(&catalog(30), 1).await.unwrap();
+    let doc = doc_id_of(&t, ch, h2.snapshot.msg).await;
+    t.truncate_document(doc, 40);
+    assert_eq!(s.restore().await.unwrap(), first, "previous generation");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_failure_on_the_latest_document_does_not_fall_back() {
+    let (t, s, _) = store(None);
+    s.publish(&catalog(20), 1).await.unwrap();
+    s.publish(&catalog(30), 1).await.unwrap();
+    // the network is down: restoring an older generation would silently lose recent changes
+    t.fail_next("get_file", 1_000, TgError::Io("down".into()));
+    assert!(matches!(
+        s.restore().await,
+        Err(SnapshotError::Storage(e)) if e.transient
+    ));
+}
+
 #[allow(non_snake_case)]
 fn ChannelRef_of(id: i64) -> crate::transport::ChannelRef {
     crate::transport::ChannelRef {
