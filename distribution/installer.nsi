@@ -1,6 +1,7 @@
 Unicode true
 !include "LogicLib.nsh"
 !include "MUI2.nsh"
+!include "Sections.nsh"
 !include "nsDialogs.nsh"
 
 !ifndef VERSION
@@ -31,18 +32,6 @@ UninstPage instfiles
 Var DeleteUserData
 Var DeleteDataCheckbox
 
-Function .onInit
-  SetShellVarContext current
-  SetRegView 32
-  ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
-  SetRegView 64
-  StrCmp $0 "" winfsp_missing
-  IfFileExists "$0\bin\winfsp-x64.dll" winfsp_done winfsp_missing
-winfsp_missing:
-  MessageBox MB_ICONINFORMATION|MB_OK "WinFsp is required to mount a filesystem. Install the official MSI from https://winfsp.dev/rel/. TeleFS does not bundle or install WinFsp."
-winfsp_done:
-FunctionEnd
-
 Section "TeleFS agent and filesystem host (required)" SecCore
   SectionIn RO
   SetShellVarContext current
@@ -62,6 +51,34 @@ Section /o "Start the TeleFS agent when I sign in (optional)" SecAutostart
   SetRegView 64
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS" '"$INSTDIR\telefs-agent.exe"'
 SectionEnd
+
+Section -ClearAutostartIfUnchecked
+  SetShellVarContext current
+  SetRegView 64
+  SectionGetFlags ${SecAutostart} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  ${If} $0 == 0
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
+  ${EndIf}
+SectionEnd
+
+Function .onInit
+  SetShellVarContext current
+  SetRegView 32
+  ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
+  SetRegView 64
+  StrCmp $0 "" winfsp_missing
+  IfFileExists "$0\bin\winfsp-x64.dll" winfsp_done winfsp_missing
+winfsp_missing:
+  MessageBox MB_ICONINFORMATION|MB_OK "WinFsp is required to mount a filesystem. Install the official MSI from https://winfsp.dev/rel/. TeleFS does not bundle or install WinFsp."
+winfsp_done:
+  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
+  ${If} $1 != ""
+    SectionGetFlags ${SecAutostart} $2
+    IntOp $2 $2 | ${SF_SELECTED}
+    SectionSetFlags ${SecAutostart} $2
+  ${EndIf}
+FunctionEnd
 
 Function un.DeleteDataPageCreate
   nsDialogs::Create 1018

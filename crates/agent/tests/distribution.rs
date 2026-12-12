@@ -163,3 +163,47 @@ fn confirmed_legacy_backup_requires_confirmation_of_the_current_preview() {
     );
     assert!(source.join("preferences.json").exists());
 }
+
+#[test]
+fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let on_init = installer
+        .split_once("Function .onInit")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    assert!(on_init.contains(
+        "ReadRegStr $1 HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Run\" \"TeleFS\""
+    ));
+    assert!(on_init.contains("${If} $1 != \"\""));
+    assert!(on_init.contains("SectionSetFlags ${SecAutostart} $2"));
+
+    let autostart = installer
+        .split_once("Section /o \"Start the TeleFS agent when I sign in (optional)\" SecAutostart")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    assert!(autostart.contains("WriteRegStr HKCU"));
+
+    let clear_unchecked = installer
+        .split_once("Section -ClearAutostartIfUnchecked")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    assert!(clear_unchecked.contains("SectionGetFlags ${SecAutostart} $0"));
+    assert!(clear_unchecked.contains("IntOp $0 $0 & ${SF_SELECTED}"));
+    assert!(clear_unchecked.contains("${If} $0 == 0"));
+    assert!(clear_unchecked.contains("DeleteRegValue HKCU"));
+    assert!(
+        installer.find("Section /o").unwrap()
+            < installer
+                .find("Section -ClearAutostartIfUnchecked")
+                .unwrap()
+    );
+}
