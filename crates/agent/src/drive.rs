@@ -177,7 +177,14 @@ mod tests {
     fn volumes_are_opened_with_the_current_boot_id() {
         let cfg = volume_config(5);
         assert_eq!(cfg.cache_limit, 5);
-        assert_eq!(cfg.boot_id, telefs_boot::current_boot_id());
+        let current = telefs_boot::current_boot_id();
+        assert_eq!(cfg.boot_id.is_some(), current.is_some());
+        if let (Some(configured), Some(current)) = (cfg.boot_id.as_deref(), current.as_deref()) {
+            assert!(
+                telefs_core::boot::same_boot(configured, current),
+                "volume config must use the current boot identity"
+            );
+        }
         #[cfg(windows)]
         assert!(cfg.boot_id.is_some(), "Windows always has a boot id");
     }
