@@ -1,6 +1,7 @@
 //! The core volume running on TelegramStorage over the in-memory fake Telegram.
 
 use std::sync::Arc;
+use std::time::Duration;
 use telefs_core::volume::{UploadOutcome, Volume, VolumeConfig};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
@@ -62,4 +63,51 @@ async fn files_survive_a_cold_restart_through_the_telegram_storage() {
             .iter()
             .all(|(o, l, _)| o % 524_288 == 0 && *l == 524_288)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queue_cancellation_during_publish_reuses_the_accepted_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    let ch = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let storage = Arc::new(TelegramStorage::new(
+        t.clone(),
+        ch,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    ));
+    let vol = Volume::open(&dir.path().join("vol"), storage, cfg()).unwrap();
+    let h = vol.create("/file.bin").unwrap();
+    let data = pattern(128);
+    vol.write(h, 0, &data).await.unwrap();
+    vol.flush(h).unwrap();
+    vol.close(h).unwrap();
+
+    t.set_send_document_response_delay(Duration::from_millis(500));
+    let token = CancellationToken::new();
+    let (worker_vol, worker_token) = (vol.clone(), token.clone());
+    let worker =
+        tokio::spawn(async move { worker_vol.process_next_cancellable(&worker_token).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while t.message_ids(ch.id).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("fake Telegram accepted the document");
+
+    token.cancel();
+    let report = worker.await.unwrap().unwrap().unwrap();
+    assert_eq!(report.outcome, UploadOutcome::Cancelled);
+    assert_eq!(t.message_ids(ch.id).len(), 1);
+
+    t.set_send_document_response_delay(Duration::ZERO);
+    let resumed = vol.process_next().await.unwrap().unwrap();
+    assert_eq!(resumed.outcome, UploadOutcome::Confirmed);
+    assert_eq!(
+        t.message_ids(ch.id).len(),
+        1,
+        "retry must reuse the remote reference accepted before cancellation"
+    );
+    assert_eq!(vol.stat("/file.bin").unwrap().version, 1);
 }

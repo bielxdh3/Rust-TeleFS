@@ -900,7 +900,9 @@ impl<S: RemoteStorage> Volume<S> {
             .await
     }
 
-    /// Like [`Volume::process_next`], but cancelling `token` aborts the upload in flight.
+    /// Like [`Volume::process_next`], but stops between remote parts when `token` is cancelled.
+    /// A started `put_part` is allowed to finish so its remote reference can be recorded before
+    /// the job is requeued.
     pub async fn process_next_cancellable(
         &self,
         token: &CancellationToken,
@@ -911,14 +913,7 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(node) = self.inner.queue.claim_next()? else {
             return Ok(None);
         };
-        let result = tokio::select! {
-            biased;
-            () = token.cancelled() => {
-                self.inner.queue.requeue(node)?;
-                return Ok(Some(UploadReport { node, outcome: UploadOutcome::Cancelled }));
-            }
-            r = self.upload(node) => r,
-        };
+        let result = self.upload(node, token).await;
         let outcome = match result {
             Ok(o) => o,
             Err(e) => {
@@ -948,7 +943,8 @@ impl<S: RemoteStorage> Volume<S> {
             .await
     }
 
-    /// Like [`Volume::run_uploads`]; cancelling `token` aborts running uploads and stops claiming.
+    /// Like [`Volume::run_uploads`]; cancelling `token` stops claiming and requeues active jobs
+    /// between remote parts after recording any part already in flight.
     pub async fn run_uploads_cancellable(
         &self,
         workers: usize,
@@ -972,7 +968,11 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(all)
     }
 
-    async fn upload(&self, id: NodeId) -> Result<UploadOutcome> {
+    async fn upload(&self, id: NodeId, token: &CancellationToken) -> Result<UploadOutcome> {
+        if token.is_cancelled() {
+            self.inner.queue.requeue(id)?;
+            return Ok(UploadOutcome::Cancelled);
+        }
         let guard = self.guard(id);
         let snapshot = {
             let st = lock(&guard);
@@ -1022,6 +1022,10 @@ impl<S: RemoteStorage> Volume<S> {
             .collect();
 
         for idx in 0..nparts {
+            if token.is_cancelled() {
+                self.inner.queue.requeue(id)?;
+                return Ok(UploadOutcome::Cancelled);
+            }
             let (offset, len) = (idx * ps, ps.min(size - idx * ps));
             let idx = idx as u32;
             let reader = || -> Result<_> {
@@ -1067,12 +1071,19 @@ impl<S: RemoteStorage> Volume<S> {
             };
             let remote_len = len + len.div_ceil(bs) * overhead;
             let remote = {
-                let _permit = self
+                let permit = self
                     .inner
                     .remote
                     .acquire()
                     .await
                     .map_err(|_| CoreError::Cancelled)?;
+                if token.is_cancelled() {
+                    drop(permit);
+                    self.inner.queue.requeue(id)?;
+                    return Ok(UploadOutcome::Cancelled);
+                }
+                // Do not cancel this future once started: the remote may have committed a part
+                // or document before returning its reference. Persist that reference first.
                 match self.inner.storage.put_part(remote_len, reader).await {
                     Ok(r) => r,
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
@@ -1109,6 +1120,11 @@ impl<S: RemoteStorage> Volume<S> {
                 )?;
                 Ok(())
             })?;
+        }
+
+        if token.is_cancelled() {
+            self.inner.queue.requeue(id)?;
+            return Ok(UploadOutcome::Cancelled);
         }
 
         let mut st = lock(&guard);
