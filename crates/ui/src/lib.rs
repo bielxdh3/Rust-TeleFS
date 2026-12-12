@@ -8,12 +8,18 @@
 //!   [`backend::Incoming`] messages; it emits IPC requests and platform [`model::Effect`]s.
 //! - [`backend`]: the boundary to the agent ([`backend::Backend`]); [`worker`] is the real
 //!   implementation (a background thread with its own runtime and pipe connections).
-//! - [`view`]: thin egui rendering of the model. No logic beyond layout.
-//! - [`platform`]: Windows integration (single instance, autostart, WinFsp detection, Explorer).
+//! - [`theme`], [`widgets`] and [`fonts`]: original desktop design tokens and native fonts.
+//! - [`worker`]: the background IPC implementation, separate from the rendering thread.
 
 pub mod backend;
+#[doc(hidden)]
+pub mod fake;
+pub mod fonts;
 pub mod format;
 pub mod forms;
 pub mod model;
 pub mod phone;
 pub mod settings;
+pub mod theme;
+pub mod widgets;
+pub mod worker;

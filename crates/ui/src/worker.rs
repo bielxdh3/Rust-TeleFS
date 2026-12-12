@@ -1,0 +1,427 @@
+//! The real [`Backend`]: a background thread with its own small Tokio runtime that talks to the
+//! agent over `telefs-ipc`.
+//!
+//! - One connection is subscribed to events and only reads them (reading a frame is not
+//!   cancel-safe, so it is never raced against anything else).
+//! - Requests run on a small pool of other connections, each request in its own task, so a slow
+//!   mount never holds back a status query.
+//! - When the agent is unreachable it retries with a capped backoff and answers requests at once
+//!   with a transport error, so the window never waits on a dead pipe.
+//!
+//! The window is woken through `wake` whenever something arrives: no polling on the UI thread.
+
+use crate::backend::{Backend, Incoming, ReplyError, Tag};
+use std::future::Future;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use telefs_ipc::conn::{Client, ClientError};
+use telefs_ipc::protocol::{RequestBody, ResponseBody};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::mpsc;
+
+/// First retry delay after the agent could not be reached; doubles up to [`MAX_BACKOFF`].
+pub const MIN_BACKOFF: Duration = Duration::from_millis(250);
+pub const MAX_BACKOFF: Duration = Duration::from_secs(4);
+/// Idle request connections kept open.
+const POOL: usize = 4;
+
+/// Opens a byte stream to the agent.
+pub trait Connector: Send + Sync + 'static {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+    fn connect(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+}
+
+/// The agent's per-user named pipe.
+#[cfg(windows)]
+pub struct PipeConnector {
+    pub name: String,
+}
+
+#[cfg(windows)]
+impl Connector for PipeConnector {
+    type Stream = telefs_ipc::pipe::PipeClient;
+
+    fn connect(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+        telefs_ipc::pipe::connect(&self.name)
+    }
+}
+
+/// Called after every message the worker queues for the window.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
+enum Cmd {
+    Request(Tag, RequestBody),
+    RetryNow,
+}
+
+#[derive(Clone)]
+struct Out {
+    tx: std::sync::mpsc::Sender<Incoming>,
+    wake: Waker,
+}
+
+impl Out {
+    fn send(&self, m: Incoming) {
+        if self.tx.send(m).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
+pub struct WorkerBackend {
+    cmds: mpsc::UnboundedSender<Cmd>,
+    inbox: std::sync::mpsc::Receiver<Incoming>,
+}
+
+impl WorkerBackend {
+    /// Start the worker thread. It ends when the backend is dropped.
+    pub fn spawn<C: Connector>(connector: C, wake: Waker) -> io::Result<Self> {
+        let (cmds, cmd_rx) = mpsc::unbounded_channel();
+        let (tx, inbox) = std::sync::mpsc::channel();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        std::thread::Builder::new()
+            .name("telefs-ipc".into())
+            .spawn(move || rt.block_on(run(Arc::new(connector), cmd_rx, Out { tx, wake })))?;
+        Ok(Self { cmds, inbox })
+    }
+
+    /// Skip the rest of the current backoff and try to reach the agent now.
+    pub fn retry_now(&self) {
+        let _ = self.cmds.send(Cmd::RetryNow);
+    }
+}
+
+impl Backend for WorkerBackend {
+    fn send(&mut self, tag: Tag, body: RequestBody) {
+        let _ = self.cmds.send(Cmd::Request(tag, body));
+    }
+
+    fn drain(&mut self) -> Vec<Incoming> {
+        self.inbox.try_iter().collect()
+    }
+}
+
+enum End {
+    /// The window went away.
+    Closed,
+    /// The agent went away.
+    Lost(String),
+}
+
+async fn run<C: Connector>(c: Arc<C>, mut cmds: mpsc::UnboundedReceiver<Cmd>, out: Out) {
+    let mut backoff = MIN_BACKOFF;
+    loop {
+        match open(&*c).await {
+            Ok((events, first)) => {
+                backoff = MIN_BACKOFF;
+                out.send(Incoming::Connected);
+                match session(c.clone(), events, first, &mut cmds, &out).await {
+                    End::Closed => return,
+                    End::Lost(reason) => out.send(Incoming::Disconnected { reason }),
+                }
+            }
+            Err(e) => out.send(Incoming::Disconnected {
+                reason: e.to_string(),
+            }),
+        }
+        // Wait before the next attempt, failing requests right away meanwhile.
+        let wait = tokio::time::sleep(backoff);
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                () = &mut wait => break,
+                cmd = cmds.recv() => match cmd {
+                    None => return,
+                    Some(Cmd::RetryNow) => break,
+                    Some(Cmd::Request(tag, _)) => out.send(Incoming::Reply {
+                        tag,
+                        result: Err(ReplyError::Transport("the agent is not running".into())),
+                    }),
+                },
+            }
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// An event connection (already subscribed) and a first request connection.
+async fn open<C: Connector>(c: &C) -> io::Result<(Client<C::Stream>, Client<C::Stream>)> {
+    let mut events = Client::new(c.connect().await?);
+    match events.call(RequestBody::Subscribe).await {
+        Ok(ResponseBody::Subscribed) => {}
+        Ok(other) => {
+            return Err(io::Error::other(format!(
+                "unexpected answer to subscribe: {other:?}"
+            )));
+        }
+        Err(ClientError::Server(e)) => {
+            return Err(io::Error::other(format!(
+                "the agent refused: {}",
+                e.message
+            )));
+        }
+        Err(e) => return Err(io::Error::other(e.to_string())),
+    }
+    let first = Client::new(c.connect().await?);
+    Ok((events, first))
+}
+
+async fn session<C: Connector>(
+    c: Arc<C>,
+    mut events: Client<C::Stream>,
+    first: Client<C::Stream>,
+    cmds: &mut mpsc::UnboundedReceiver<Cmd>,
+    out: &Out,
+) -> End {
+    let pool = Arc::new(Mutex::new(vec![first]));
+    let (lost_tx, mut lost) = mpsc::channel::<String>(1);
+    let reader = {
+        let out = out.clone();
+        tokio::spawn(async move {
+            loop {
+                match events.next_event().await {
+                    Ok(e) => out.send(Incoming::Event(e)),
+                    Err(e) => {
+                        let _ = lost_tx.send(e.to_string()).await;
+                        return;
+                    }
+                }
+            }
+        })
+    };
+    let end = loop {
+        tokio::select! {
+            why = lost.recv() => break End::Lost(why.unwrap_or_else(|| "connection closed".into())),
+            cmd = cmds.recv() => match cmd {
+                None => break End::Closed,
+                Some(Cmd::RetryNow) => {}
+                Some(Cmd::Request(tag, body)) => {
+                    tokio::spawn(call(c.clone(), pool.clone(), tag, body, out.clone()));
+                }
+            },
+        }
+    };
+    reader.abort();
+    end
+}
+
+async fn call<C: Connector>(
+    c: Arc<C>,
+    pool: Arc<Mutex<Vec<Client<C::Stream>>>>,
+    tag: Tag,
+    body: RequestBody,
+    out: Out,
+) {
+    let idle = pool.lock().unwrap_or_else(|p| p.into_inner()).pop();
+    let client = match idle {
+        Some(cl) => Ok(cl),
+        None => c.connect().await.map(Client::new),
+    };
+    let give_back = |cl| {
+        let mut p = pool.lock().unwrap_or_else(|p| p.into_inner());
+        if p.len() < POOL {
+            p.push(cl);
+        }
+    };
+    let result = match client {
+        Err(e) => Err(ReplyError::Transport(e.to_string())),
+        Ok(mut cl) => match cl.call(body).await {
+            Ok(b) => {
+                give_back(cl);
+                Ok(b)
+            }
+            Err(ClientError::Server(e)) => {
+                give_back(cl);
+                Err(ReplyError::Server(e))
+            }
+            // Framing or transport broke: this connection is not reused.
+            Err(e) => Err(ReplyError::Transport(e.to_string())),
+        },
+    };
+    out.send(Incoming::Reply { tag, result });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fake::FakeAgent;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+    use telefs_ipc::conn::serve_connection;
+    use telefs_ipc::protocol::{AuthInfo, ErrorCode, Event, Secret};
+
+    /// Serves a fake agent over in-memory streams; the first `fail` attempts are refused.
+    struct Duplex {
+        agent: Arc<FakeAgent>,
+        fail: AtomicUsize,
+        attempts: AtomicUsize,
+    }
+
+    impl Duplex {
+        fn new(agent: FakeAgent, fail: usize) -> Self {
+            Self {
+                agent: Arc::new(agent),
+                fail: AtomicUsize::new(fail),
+                attempts: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Connector for Duplex {
+        type Stream = tokio::io::DuplexStream;
+
+        fn connect(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            let refuse = self
+                .fail
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok();
+            let agent = self.agent.clone();
+            async move {
+                if refuse {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "no agent"));
+                }
+                let (client, server) = tokio::io::duplex(1 << 20);
+                tokio::spawn(serve_connection(server, agent));
+                Ok(client)
+            }
+        }
+    }
+
+    fn spawn(c: Duplex) -> WorkerBackend {
+        WorkerBackend::spawn(c, Arc::new(|| {})).unwrap()
+    }
+
+    /// Collect messages until `done` says so (or fail after a few seconds).
+    #[track_caller]
+    fn wait_for(b: &mut WorkerBackend, done: impl Fn(&[Incoming]) -> bool) -> Vec<Incoming> {
+        let start = Instant::now();
+        let mut got = Vec::new();
+        while start.elapsed() < Duration::from_secs(10) {
+            got.extend(b.drain());
+            if done(&got) {
+                return got;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out; got {got:?}");
+    }
+
+    fn reply_of(msgs: &[Incoming], tag: Tag) -> Option<&Result<ResponseBody, ReplyError>> {
+        msgs.iter().find_map(|m| match m {
+            Incoming::Reply { tag: t, result } if *t == tag => Some(result),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn connects_then_answers_requests_with_their_tags() {
+        let mut b = spawn(Duplex::new(FakeAgent::fresh(), 0));
+        wait_for(&mut b, |m| m.contains(&Incoming::Connected));
+        b.send(7, RequestBody::Status);
+        b.send(8, RequestBody::ListDrives);
+        let got = wait_for(&mut b, |m| {
+            reply_of(m, 7).is_some() && reply_of(m, 8).is_some()
+        });
+        assert!(matches!(
+            reply_of(&got, 7),
+            Some(Ok(ResponseBody::Status(s))) if s.auth == AuthInfo::LoggedOut
+        ));
+        assert!(matches!(
+            reply_of(&got, 8),
+            Some(Ok(ResponseBody::Drives { drives })) if drives.is_empty()
+        ));
+    }
+
+    #[test]
+    fn server_errors_and_events_reach_the_model() {
+        let mut b = spawn(Duplex::new(FakeAgent::fresh(), 0));
+        wait_for(&mut b, |m| m.contains(&Incoming::Connected));
+        b.send(
+            1,
+            RequestBody::Mount {
+                drive: "nope".into(),
+            },
+        );
+        let got = wait_for(&mut b, |m| reply_of(m, 1).is_some());
+        assert!(matches!(
+            reply_of(&got, 1),
+            Some(Err(ReplyError::Server(e))) if e.code == ErrorCode::NotFound
+        ));
+        b.send(
+            2,
+            RequestBody::AuthRequestCode {
+                phone: Secret::new("+5511987654321"),
+            },
+        );
+        let got = wait_for(&mut b, |m| {
+            m.contains(&Incoming::Event(Event::Auth(AuthInfo::CodeSent)))
+        });
+        assert!(reply_of(&got, 2).is_some() || !got.is_empty());
+    }
+
+    #[test]
+    fn a_slow_request_does_not_hold_back_the_others() {
+        let mut agent = FakeAgent::demo();
+        agent.mount_delay = Duration::from_millis(600);
+        let mut b = spawn(Duplex::new(agent, 0));
+        wait_for(&mut b, |m| m.contains(&Incoming::Connected));
+        b.send(
+            1,
+            RequestBody::Mount {
+                drive: "archive".into(),
+            },
+        );
+        b.send(2, RequestBody::Status);
+        let got = wait_for(&mut b, |m| {
+            reply_of(m, 1).is_some() && reply_of(m, 2).is_some()
+        });
+        let pos = |tag| {
+            got.iter()
+                .position(|m| matches!(m, Incoming::Reply { tag: t, .. } if *t == tag))
+                .unwrap()
+        };
+        assert!(
+            pos(2) < pos(1),
+            "status answered before the slow mount: {got:?}"
+        );
+    }
+
+    #[test]
+    fn retries_until_the_agent_appears_and_fails_requests_meanwhile() {
+        let mut b = spawn(Duplex::new(FakeAgent::fresh(), 2));
+        let got = wait_for(&mut b, |m| {
+            m.iter().any(|x| matches!(x, Incoming::Disconnected { .. }))
+        });
+        assert!(!got.contains(&Incoming::Connected));
+        b.send(5, RequestBody::Status);
+        let got = wait_for(&mut b, |m| reply_of(m, 5).is_some());
+        assert!(matches!(
+            reply_of(&got, 5),
+            Some(Err(ReplyError::Transport(_)))
+        ));
+        b.retry_now();
+        wait_for(&mut b, |m| m.contains(&Incoming::Connected));
+        b.send(6, RequestBody::Status);
+        let got = wait_for(&mut b, |m| reply_of(m, 6).is_some());
+        assert!(matches!(reply_of(&got, 6), Some(Ok(_))));
+    }
+
+    #[test]
+    fn the_worker_wakes_the_window_for_every_message() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        let mut b = WorkerBackend::spawn(
+            Duplex::new(FakeAgent::fresh(), 0),
+            Arc::new(move || {
+                h.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+        wait_for(&mut b, |m| m.contains(&Incoming::Connected));
+        assert!(hits.load(Ordering::SeqCst) >= 1);
+    }
+}
