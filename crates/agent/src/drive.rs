@@ -15,6 +15,10 @@ pub struct DriveRecord {
     pub access_hash: i64,
     pub options: DriveOptions,
     pub encrypted: bool,
+    /// Set once the drive was mounted with its key: from then on remote parts and snapshots may
+    /// be encrypted, and only that key can read them, so encryption can no longer be turned off.
+    #[serde(default)]
+    pub encrypted_data: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -110,6 +114,7 @@ mod tests {
                 auto_mount: true,
             },
             encrypted: false,
+            encrypted_data: false,
         }
     }
 
