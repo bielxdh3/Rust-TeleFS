@@ -2611,6 +2611,9 @@ mod tests {
             harness.state().model.dialog,
             Some(Dialog::AddDrive(_))
         ));
+        harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Drive name");
+        harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Explorer label");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Create drive");
     }
 
     #[test]
@@ -2649,6 +2652,45 @@ mod tests {
         harness.state_mut().model.auth = Some(AuthInfo::PasswordRequired { hint: None });
         harness.run();
         harness.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Telegram password");
+    }
+
+    #[test]
+    fn encryption_dialog_controls_have_screen_reader_labels() {
+        let mut state = logged_in_ui();
+        state.model.dialog = Some(Dialog::EnableEncryption {
+            drive: "drive-1".into(),
+            password: crate::model::SecretText::default(),
+            confirm: crate::model::SecretText::default(),
+            understood: false,
+            error: None,
+        });
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::PasswordInput,
+            "New encryption password",
+        );
+        harness.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Confirm password");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::CheckBox,
+            "I understand that losing this password can make encrypted files unreadable.",
+        );
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Enable encryption");
     }
 
     #[test]
