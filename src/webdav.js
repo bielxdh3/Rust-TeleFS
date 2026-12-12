@@ -55,11 +55,19 @@ class DriveServer {
   close() { return new Promise((r) => (this.server ? this.server.close(() => r()) : r())); }
 
   _fail(res, e) {
-    const map = { ENOENT: 404, EEXIST: 412, EISDIR: 405, ENOTDIR: 409, EPERM: 403, EACCES: 403, EINVAL: 400 };
-    const code = map[e.code] || 500;
+    const map = {
+      ENOENT: [404, 'Arquivo não encontrado'],
+      EEXIST: [412, 'Destino já existe'],
+      EISDIR: [405, 'Operação não permitida para diretórios'],
+      ENOTDIR: [409, 'Conflito no caminho'],
+      EPERM: [403, 'Permissão negada'],
+      EACCES: [403, 'Acesso negado'],
+      EINVAL: [400, 'Requisição inválida'],
+    };
+    const [code, message] = map[e.code] || [500, 'Erro interno'];
     if (code === 500) this.log('Erro:', e.stack || e.message);
     if (!res.headersSent) { res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' }); }
-    res.end(String(e.message || e));
+    res.end(message);
   }
 
   _track(type, name, total) {
