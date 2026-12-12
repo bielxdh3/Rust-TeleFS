@@ -17,10 +17,11 @@ assert.strictEqual(failedResponse.status, 500);
 assert.strictEqual(failedResponse.body, 'Erro interno');
 assert.ok(logs.some((line) => line.includes(internal.message)), 'the internal detail stays in the local log');
 
-const missing = Object.assign(new Error('Arquivo não encontrado'), { code: 'ENOENT' });
+const missing = Object.assign(new Error('private missing path detail'), { code: 'ENOENT' });
 const clientResponse = response();
 server._fail(clientResponse, missing);
 assert.strictEqual(clientResponse.status, 404);
-assert.strictEqual(clientResponse.body, missing.message);
+assert.strictEqual(clientResponse.body, 'Arquivo não encontrado');
+assert.ok(!clientResponse.body.includes(missing.message), 'mapped client errors must not expose internal details');
 
 console.log('WebDAV error response regression test passed');
