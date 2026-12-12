@@ -1,0 +1,97 @@
+Unicode true
+!include "LogicLib.nsh"
+!include "MUI2.nsh"
+!include "nsDialogs.nsh"
+
+!ifndef VERSION
+  !define VERSION "0.1.0"
+!endif
+!ifndef OUTPUT_DIR
+  !define OUTPUT_DIR "."
+!endif
+!ifndef PAYLOAD_DIR
+  !define PAYLOAD_DIR "payload"
+!endif
+
+Name "TeleFS"
+OutFile "${OUTPUT_DIR}\TeleFS-Setup-x64-${VERSION}-unsigned.exe"
+InstallDir "$LOCALAPPDATA\Programs\TeleFS"
+RequestExecutionLevel user
+
+!define MUI_ABORTWARNING
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_COMPONENTS
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+UninstPage custom un.DeleteDataPageCreate un.DeleteDataPageLeave
+UninstPage uninstConfirm
+UninstPage instfiles
+
+Var DeleteUserData
+Var DeleteDataCheckbox
+
+Function .onInit
+  SetShellVarContext current
+  SetRegView 32
+  ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
+  SetRegView 64
+  StrCmp $0 "" winfsp_missing
+  IfFileExists "$0\bin\winfsp-x64.dll" winfsp_done winfsp_missing
+winfsp_missing:
+  MessageBox MB_ICONINFORMATION|MB_OK "WinFsp is required to mount a filesystem. Install the official MSI from https://winfsp.dev/rel/. TeleFS does not bundle or install WinFsp."
+winfsp_done:
+FunctionEnd
+
+Section "TeleFS agent and filesystem host (required)" SecCore
+  SectionIn RO
+  SetShellVarContext current
+  SetRegView 64
+  SetOutPath "$INSTDIR"
+  File "${PAYLOAD_DIR}\telefs-agent.exe"
+  File "${PAYLOAD_DIR}\telefs-fs-host.exe"
+  File "${PAYLOAD_DIR}\README.txt"
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "DisplayName" "TeleFS"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+SectionEnd
+
+Section /o "Start the TeleFS agent when I sign in (optional)" SecAutostart
+  SetRegView 64
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS" '"$INSTDIR\telefs-agent.exe"'
+SectionEnd
+
+Function un.DeleteDataPageCreate
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+  ${NSD_CreateLabel} 0 0 100% 28u "User data is kept by default. Select the checkbox only if you want to delete the default data directory."
+  Pop $0
+  ${NSD_CreateCheckbox} 0 36u 100% 18u "Also delete %APPDATA%\TeleFS user data (cannot be undone)"
+  Pop $DeleteDataCheckbox
+  ${NSD_SetState} $DeleteDataCheckbox 0
+  nsDialogs::Show
+FunctionEnd
+
+Function un.DeleteDataPageLeave
+  ${NSD_GetState} $DeleteDataCheckbox $DeleteUserData
+FunctionEnd
+
+Section "Uninstall"
+  SetShellVarContext current
+  SetRegView 64
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS"
+  Delete "$INSTDIR\telefs-agent.exe"
+  Delete "$INSTDIR\telefs-fs-host.exe"
+  Delete "$INSTDIR\README.txt"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir "$INSTDIR"
+  ${If} $DeleteUserData == 1
+    RMDir /r "$APPDATA\TeleFS"
+  ${EndIf}
+SectionEnd

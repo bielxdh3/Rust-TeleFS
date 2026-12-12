@@ -1,0 +1,91 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use telefs_agent::distribution::{
+    UpdateCheck, check_for_updates, copy_legacy_backup, preview_legacy_backup, user_install_paths,
+};
+
+#[test]
+fn install_and_data_paths_stay_in_the_current_users_profile() {
+    let paths = user_install_paths(
+        Path::new(r"D:\Profiles\alice\AppData\Local"),
+        Path::new(r"D:\Profiles\alice\AppData\Roaming"),
+    );
+
+    assert_eq!(
+        paths.install_dir,
+        Path::new(r"D:\Profiles\alice\AppData\Local\Programs\TeleFS")
+    );
+    assert_eq!(
+        paths.data_dir,
+        Path::new(r"D:\Profiles\alice\AppData\Roaming\TeleFS")
+    );
+}
+
+#[test]
+fn update_check_reports_the_stub_without_contacting_a_service() {
+    assert_eq!(
+        check_for_updates(),
+        UpdateCheck::NotConfigured {
+            current_version: env!("CARGO_PKG_VERSION")
+        }
+    );
+}
+
+#[test]
+fn legacy_backup_copies_only_sanitized_settings_after_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("legacy");
+    fs::create_dir_all(source.join("cache")).unwrap();
+    fs::create_dir_all(source.join("secrets")).unwrap();
+    let config = source.join("config.json");
+    let original_config = br#"{"theme":"dark","autoMount":true,"apiId":22,"apiHash":"private-hash","session":"private-session","channel":{"id":9},"indice":{"nodes":4},"cachePath":"private-cache","lastBackupMsgId":77}"#;
+    fs::write(&config, original_config).unwrap();
+    fs::write(source.join("preferences.json"), br#"{"accent":"blue"}"#).unwrap();
+    fs::write(source.join("indice.json"), br#"{"nodes":4}"#).unwrap();
+    fs::write(source.join("cache").join("preview.bin"), b"cache bytes").unwrap();
+    fs::write(source.join("secrets").join("credentials.json"), b"secret").unwrap();
+
+    let plan = preview_legacy_backup(&source).unwrap();
+    assert_eq!(
+        plan.files
+            .iter()
+            .map(|file| file.relative_path.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            PathBuf::from("config.json"),
+            PathBuf::from("preferences.json")
+        ]
+    );
+
+    let backup = dir.path().join("legacy-backup");
+    assert!(copy_legacy_backup(&plan, &backup, false).is_err());
+    assert!(!backup.exists(), "declining the opt-in creates no backup");
+
+    let report = copy_legacy_backup(&plan, &backup, true).unwrap();
+    assert_eq!(report.files, plan.files);
+    let copied_config = fs::read(backup.join("config.json")).unwrap();
+    let copied: serde_json::Value = serde_json::from_slice(&copied_config).unwrap();
+    assert_eq!(copied["theme"], "dark");
+    for key in [
+        "apiId",
+        "apiHash",
+        "session",
+        "channel",
+        "indice",
+        "cachePath",
+        "lastBackupMsgId",
+    ] {
+        assert!(copied.get(key).is_none(), "{key} must not be backed up");
+    }
+    assert_eq!(
+        report.files[0].blake3,
+        blake3::hash(&copied_config).to_hex().to_string()
+    );
+    assert!(!backup.join("indice.json").exists());
+    assert!(!backup.join("cache").exists());
+    assert_eq!(fs::read(config).unwrap(), original_config);
+    assert_eq!(
+        fs::read(source.join("cache/preview.bin")).unwrap(),
+        b"cache bytes"
+    );
+}

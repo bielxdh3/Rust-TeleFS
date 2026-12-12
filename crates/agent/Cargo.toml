@@ -15,6 +15,7 @@ name = "telefs-agent"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
 telefs-core = { path = "../core", version = "0.1.0" }
 telefs-telegram = { path = "../telegram", version = "0.1.0" }
 telefs-ipc = { path = "../ipc", version = "0.1.0" }

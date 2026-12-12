@@ -8,6 +8,8 @@ pub mod host;
 pub mod status;
 pub mod translate;
 
+pub const WINFSP_INSTALL_NOTICE: &str = "WinFsp is not installed. Install the official MSI from https://winfsp.dev/rel/. TeleFS will not bundle or install WinFsp.";
+
 #[cfg(windows)]
 mod adapter;
 #[cfg(windows)]
