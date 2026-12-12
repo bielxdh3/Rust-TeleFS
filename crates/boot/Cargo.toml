@@ -1,0 +1,11 @@
+[package]
+name = "telefs-boot"
+version = "0.1.0"
+description = "Identity of the current OS boot, passed to telefs-core through VolumeConfig::boot_id"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_System_SystemInformation"] }
