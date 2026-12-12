@@ -5,7 +5,7 @@ use crate::model::{Effect, Environment, TrayCommand, TrayEntry, WinFsp};
 use crate::settings::{PrefsFile, UiPrefs};
 use egui::Context;
 #[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 pub struct DesktopInstance {
@@ -219,6 +219,19 @@ fn detect_environment() -> Environment {
 mod instance_tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn winfsp_detection_follows_a_custom_registered_install_dir() {
+        let install = tempfile::tempdir().unwrap();
+        let binary = install.path().join("bin").join("winfsp-x64.dll");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"test dll marker").unwrap();
+
+        assert_eq!(
+            winfsp_location_at(install.path()),
+            Some(install.path().to_path_buf())
+        );
+    }
 
     #[test]
     fn desktop_mutex_allows_one_owner_until_the_window_closes() {
@@ -451,17 +464,17 @@ fn unused_drive_letters() -> Vec<char> {
 
 #[cfg(windows)]
 fn winfsp_location() -> Option<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(program_files) = std::env::var_os("ProgramFiles(x86)") {
-        roots.push(PathBuf::from(program_files));
-    }
-    if let Some(program_files) = std::env::var_os("ProgramFiles") {
-        roots.push(PathBuf::from(program_files));
-    }
-    roots
-        .into_iter()
-        .map(|root| root.join("WinFsp"))
-        .find(|dir| dir.join("bin").join("winfsp-x64.dll").is_file())
+    let install_dir = PathBuf::from(winfsp_sys::install_dir()?);
+    winfsp_location_at(&install_dir)
+}
+
+#[cfg(windows)]
+fn winfsp_location_at(install_dir: &Path) -> Option<PathBuf> {
+    install_dir
+        .join("bin")
+        .join("winfsp-x64.dll")
+        .is_file()
+        .then(|| install_dir.to_path_buf())
 }
 
 #[cfg(not(windows))]
