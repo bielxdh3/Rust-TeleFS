@@ -1,0 +1,263 @@
+//! Form buffers and their validation. The agent re-checks everything (`RequestBody::validate`);
+//! the UI checks first so that mistakes are explained next to the field instead of as an error
+//! after a round trip.
+
+use telefs_ipc::protocol::{AddDrive, DriveOptions};
+
+pub const GB: u64 = 1_000_000_000;
+/// Default staging cache of a new drive.
+pub const DEFAULT_CACHE_GB: u32 = 10;
+/// Allowed staging cache range, in GB.
+pub const CACHE_GB_RANGE: std::ops::RangeInclusive<u32> = 1..=500;
+/// Shortest password accepted for a new encryption key.
+pub const MIN_PASSWORD: usize = 8;
+/// Longest accepted drive name and volume label (bytes), as the agent enforces.
+pub const MAX_NAME: usize = 128;
+pub const MAX_LABEL: usize = 32;
+/// Longest login code the field takes.
+pub const MAX_CODE: usize = 8;
+
+/// Where a new drive appears.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountTarget {
+    Letter(char),
+    /// An empty folder on an NTFS volume.
+    Folder(String),
+}
+
+/// The "New drive" dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddDriveForm {
+    pub name: String,
+    pub label: String,
+    pub target: MountTarget,
+    pub cache_gb: u32,
+    pub auto_mount: bool,
+    /// Adopt an existing TeleFS channel instead of creating a new one (advanced).
+    pub use_existing_channel: bool,
+    pub channel_id: String,
+    pub error: Option<String>,
+}
+
+impl AddDriveForm {
+    /// A form with sensible defaults; `free` are the drive letters not in use right now.
+    pub fn new(free: &[char]) -> Self {
+        Self {
+            name: String::new(),
+            label: "TeleFS".into(),
+            target: suggest_letter(free)
+                .map_or_else(|| MountTarget::Folder(String::new()), MountTarget::Letter),
+            cache_gb: DEFAULT_CACHE_GB,
+            auto_mount: true,
+            use_existing_channel: false,
+            channel_id: String::new(),
+            error: None,
+        }
+    }
+
+    /// The request to send, or the first problem to show.
+    pub fn to_request(&self) -> Result<AddDrive, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("Give the drive a name.".into());
+        }
+        if name.len() > MAX_NAME {
+            return Err(format!("The name can have at most {MAX_NAME} characters."));
+        }
+        let label = self.label.trim();
+        if label.len() > MAX_LABEL {
+            return Err(format!(
+                "The volume label can have at most {MAX_LABEL} characters."
+            ));
+        }
+        let mount_point = match &self.target {
+            MountTarget::Letter(c) if c.is_ascii_alphabetic() => {
+                format!("{}:", c.to_ascii_uppercase())
+            }
+            MountTarget::Letter(_) => return Err("Pick a drive letter.".into()),
+            MountTarget::Folder(p) => {
+                let p = p.trim();
+                if p.is_empty() {
+                    return Err("Pick an empty folder to show the drive in.".into());
+                }
+                if !std::path::Path::new(p).is_absolute() && !is_windows_absolute(p) {
+                    return Err("Use the folder's full path, like D:\\TeleFS.".into());
+                }
+                p.to_owned()
+            }
+        };
+        if !CACHE_GB_RANGE.contains(&self.cache_gb) {
+            return Err(format!(
+                "The local cache must be between {} and {} GB.",
+                CACHE_GB_RANGE.start(),
+                CACHE_GB_RANGE.end()
+            ));
+        }
+        let channel = if self.use_existing_channel {
+            Some(
+                self.channel_id
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| "The channel id is a number, like -1001234567890.".to_string())?,
+            )
+        } else {
+            None
+        };
+        Ok(AddDrive {
+            name: name.to_owned(),
+            channel,
+            options: DriveOptions {
+                mount_point,
+                label: label.to_owned(),
+                cache_limit: u64::from(self.cache_gb) * GB,
+                auto_mount: self.auto_mount,
+            },
+        })
+    }
+}
+
+/// `C:\x` or `\\server\share` regardless of the OS the tests run on.
+fn is_windows_absolute(p: &str) -> bool {
+    let b = p.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || p.starts_with("\\\\")
+}
+
+/// The drive letter offered by default: `T` when free (the letter people know from the old app),
+/// otherwise the last free one, so the common low letters stay free for USB sticks.
+pub fn suggest_letter(free: &[char]) -> Option<char> {
+    if free.contains(&'T') {
+        Some('T')
+    } else {
+        free.iter().copied().max()
+    }
+}
+
+/// A new password and its confirmation.
+pub fn check_new_password(password: &str, confirm: &str) -> Result<(), String> {
+    if password.chars().count() < MIN_PASSWORD {
+        return Err(format!(
+            "Use at least {MIN_PASSWORD} characters for the password."
+        ));
+    }
+    if password.len() > telefs_ipc::protocol::MAX_SECRET {
+        return Err("That password is too long.".into());
+    }
+    if password != confirm {
+        return Err("The two passwords do not match.".into());
+    }
+    Ok(())
+}
+
+/// Keep only what a login code can contain.
+pub fn clean_code(input: &str) -> String {
+    input
+        .chars()
+        .filter(char::is_ascii_digit)
+        .take(MAX_CODE)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid() -> AddDriveForm {
+        let mut f = AddDriveForm::new(&['E', 'T', 'X']);
+        f.name = "Photos".into();
+        f
+    }
+
+    #[test]
+    fn defaults_prefer_t_then_the_last_free_letter() {
+        assert_eq!(suggest_letter(&['D', 'T', 'Z']), Some('T'));
+        assert_eq!(suggest_letter(&['D', 'E', 'Y']), Some('Y'));
+        assert_eq!(suggest_letter(&[]), None);
+        let f = AddDriveForm::new(&['D', 'T']);
+        assert_eq!(f.target, MountTarget::Letter('T'));
+        assert_eq!(f.cache_gb, DEFAULT_CACHE_GB);
+        assert!(
+            f.auto_mount,
+            "new drives mount at start-up unless turned off"
+        );
+        assert_eq!(f.label, "TeleFS");
+        // no free letter at all: fall back to a folder the person has to pick
+        assert_eq!(
+            AddDriveForm::new(&[]).target,
+            MountTarget::Folder(String::new())
+        );
+    }
+
+    #[test]
+    fn a_valid_form_becomes_the_request() {
+        let r = valid().to_request().unwrap();
+        assert_eq!(r.name, "Photos");
+        assert_eq!(r.channel, None);
+        assert_eq!(
+            r.options,
+            DriveOptions {
+                mount_point: "T:".into(),
+                label: "TeleFS".into(),
+                cache_limit: 10 * GB,
+                auto_mount: true,
+            }
+        );
+        let mut f = valid();
+        f.target = MountTarget::Folder(r"  D:\Mounts\photos ".into());
+        f.name = "  Photos  ".into();
+        f.use_existing_channel = true;
+        f.channel_id = " -1001234567890 ".into();
+        let r = f.to_request().unwrap();
+        assert_eq!(r.options.mount_point, r"D:\Mounts\photos");
+        assert_eq!(r.name, "Photos");
+        assert_eq!(r.channel, Some(-1001234567890));
+    }
+
+    #[test]
+    fn each_field_is_checked_before_sending() {
+        let err = |f: AddDriveForm| f.to_request().unwrap_err();
+        let mut f = valid();
+        f.name = "   ".into();
+        assert!(err(f).contains("name"));
+        let mut f = valid();
+        f.name = "n".repeat(MAX_NAME + 1);
+        assert!(err(f).contains("name"));
+        let mut f = valid();
+        f.label = "l".repeat(MAX_LABEL + 1);
+        assert!(err(f).contains("label"));
+        let mut f = valid();
+        f.target = MountTarget::Folder("  ".into());
+        assert!(err(f).contains("folder"));
+        let mut f = valid();
+        f.target = MountTarget::Folder("relative\\dir".into());
+        assert!(err(f).contains("full path"));
+        let mut f = valid();
+        f.target = MountTarget::Letter('1');
+        assert!(err(f).contains("letter"));
+        let mut f = valid();
+        f.cache_gb = 0;
+        assert!(err(f).contains("cache"));
+        let mut f = valid();
+        f.cache_gb = 501;
+        assert!(err(f).contains("cache"));
+        let mut f = valid();
+        f.use_existing_channel = true;
+        f.channel_id = "abc".into();
+        assert!(err(f).contains("channel"));
+    }
+
+    #[test]
+    fn new_passwords_need_length_and_a_matching_confirmation() {
+        assert!(check_new_password("short", "short").is_err());
+        assert!(check_new_password("long enough", "long enougH").is_err());
+        assert!(check_new_password("long enough", "long enough").is_ok());
+        assert!(check_new_password(&"x".repeat(257), &"x".repeat(257)).is_err());
+    }
+
+    #[test]
+    fn login_codes_keep_digits_only_up_to_the_limit() {
+        assert_eq!(clean_code(" 12-34 5"), "12345");
+        assert_eq!(clean_code("123456789012"), "12345678");
+        assert_eq!(clean_code("abc"), "");
+    }
+}

@@ -1,0 +1,1138 @@
+use super::*;
+use crate::backend::FakeBackend;
+use crate::forms::{GB, MountTarget};
+use telefs_ipc::protocol::{CacheInfo, DriveOptions, DriveTransfers, ErrorBody};
+
+const UNIX0: i64 = 1_800_000_000;
+
+struct Rig {
+    c: Controller<FakeBackend>,
+    t0: Instant,
+    /// Requests before this index were already looked at (`take_sent`/`mark`); replies may
+    /// still target them.
+    seen: usize,
+}
+
+fn env() -> Environment {
+    Environment {
+        winfsp: WinFsp::Installed {
+            dir: r"C:\Program Files (x86)\WinFsp".into(),
+        },
+        free_letters: vec!['E', 'T', 'X'],
+        autostart: false,
+        can_start_agent: true,
+    }
+}
+
+fn drive(id: &str, state: DriveState) -> DriveInfo {
+    DriveInfo {
+        id: id.into(),
+        name: format!("Drive {id}"),
+        state,
+        options: DriveOptions {
+            mount_point: "X:".into(),
+            label: "TeleFS".into(),
+            cache_limit: 10 * GB,
+            auto_mount: true,
+        },
+        encrypted: false,
+        mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
+        last_error: None,
+    }
+}
+
+fn status(auth: AuthInfo) -> StatusInfo {
+    StatusInfo {
+        protocol: 1,
+        agent_version: "0.1.0".into(),
+        uptime_secs: 42,
+        auth,
+        drives: 0,
+        mounted: 0,
+    }
+}
+
+fn server(code: ErrorCode, msg: &str) -> Result<ResponseBody, ReplyError> {
+    Err(ReplyError::Server(ErrorBody::new(code, msg)))
+}
+
+impl Rig {
+    fn new() -> Self {
+        let t0 = Instant::now();
+        let m = Model::new(UiPrefs::default(), env(), t0, UNIX0);
+        Self {
+            c: Controller::new(m, FakeBackend::default()),
+            t0,
+            seen: 0,
+        }
+    }
+
+    /// Connected, status answered, with these drives.
+    fn online(auth: AuthInfo, drives: Vec<DriveInfo>) -> Self {
+        let mut r = Self::new();
+        r.incoming(Incoming::Connected);
+        r.reply(
+            |b| *b == RequestBody::Status,
+            Ok(ResponseBody::Status(status(auth))),
+        );
+        r.reply(
+            |b| *b == RequestBody::ListDrives,
+            Ok(ResponseBody::Drives { drives }),
+        );
+        r.reply(
+            |b| matches!(b, RequestBody::Transfers { .. }),
+            Ok(ResponseBody::Transfers { transfers: vec![] }),
+        );
+        r.mark();
+        r
+    }
+
+    fn logged_in(drives: Vec<DriveInfo>) -> Self {
+        Self::online(AuthInfo::LoggedIn, drives)
+    }
+
+    fn m(&self) -> &Model {
+        &self.c.model
+    }
+
+    fn sent(&self) -> Vec<RequestBody> {
+        self.c.backend.bodies()[self.seen..].to_vec()
+    }
+
+    fn take_sent(&mut self) -> Vec<RequestBody> {
+        let s = self.sent();
+        self.mark();
+        s
+    }
+
+    /// Forget what was sent so far (replies to it still work).
+    fn mark(&mut self) {
+        self.seen = self.c.backend.sent.len();
+    }
+
+    fn incoming(&mut self, msg: Incoming) {
+        self.c.backend.inbox.push(msg);
+        self.c.pump();
+    }
+
+    fn event(&mut self, e: Event) {
+        self.incoming(Incoming::Event(e));
+    }
+
+    #[track_caller]
+    fn reply(
+        &mut self,
+        pred: impl Fn(&RequestBody) -> bool,
+        result: Result<ResponseBody, ReplyError>,
+    ) {
+        let tag = self
+            .c
+            .backend
+            .tag_of(pred)
+            .unwrap_or_else(|| panic!("no such request in {:?}", self.sent()));
+        self.incoming(Incoming::Reply { tag, result });
+    }
+
+    fn act(&mut self, a: Action) {
+        self.c.act(a);
+    }
+
+    fn advance(&mut self, secs: f64) {
+        let d = Duration::from_secs_f64(secs);
+        let now = self.m().now + d;
+        let unix = UNIX0 + (now - self.t0).as_secs() as i64;
+        self.c.model.tick(now, unix);
+        self.c.pump();
+    }
+
+    fn effects(&mut self) -> Vec<Effect> {
+        self.c.model.take_effects()
+    }
+
+    fn toast_texts(&self) -> Vec<(ToastKind, String)> {
+        self.m()
+            .toasts
+            .iter()
+            .map(|t| (t.kind, t.text.clone()))
+            .collect()
+    }
+}
+
+// --- connection -------------------------------------------------------------------------------
+
+#[test]
+fn connecting_then_online_loads_status_drives_and_transfers() {
+    let mut r = Rig::new();
+    assert_eq!(r.m().screen(), Screen::Connecting);
+    r.incoming(Incoming::Connected);
+    assert_eq!(r.m().connection, Connection::Online);
+    assert_eq!(r.m().screen(), Screen::Loading);
+    assert_eq!(
+        r.sent(),
+        vec![
+            RequestBody::Status,
+            RequestBody::ListDrives,
+            RequestBody::Transfers { drive: None }
+        ]
+    );
+    r.reply(
+        |b| *b == RequestBody::Status,
+        Ok(ResponseBody::Status(status(AuthInfo::LoggedIn))),
+    );
+    assert_eq!(r.m().screen(), Screen::Main);
+    assert_eq!(r.m().agent.as_ref().unwrap().agent_version, "0.1.0");
+    r.reply(
+        |b| *b == RequestBody::ListDrives,
+        Ok(ResponseBody::Drives {
+            drives: vec![drive("d1", DriveState::Stopped)],
+        }),
+    );
+    assert_eq!(r.m().drives.len(), 1);
+    r.reply(
+        |b| matches!(b, RequestBody::Transfers { .. }),
+        Ok(ResponseBody::Transfers {
+            transfers: vec![DriveTransfers {
+                drive: "d1".into(),
+                stats: TransferInfo {
+                    queued: 3,
+                    ..TransferInfo::default()
+                },
+            }],
+        }),
+    );
+    assert_eq!(r.m().transfers["d1"].queued, 3);
+}
+
+#[test]
+fn losing_the_agent_shows_offline_frees_buttons_and_starts_the_agent_once() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::Mount("d1".into()));
+    assert!(r.m().is_busy(&Busy::Drive("d1".into())));
+    r.incoming(Incoming::Disconnected {
+        reason: "pipe closed".into(),
+    });
+    assert_eq!(r.m().screen(), Screen::Offline);
+    assert!(r.m().busy.is_empty(), "nothing can be in flight any more");
+    assert_eq!(r.effects(), vec![Effect::StartAgent]);
+    // the backend keeps retrying and reporting; the agent is not started again and again
+    r.incoming(Incoming::Disconnected {
+        reason: "not found".into(),
+    });
+    assert!(r.effects().is_empty());
+    // a late reply to the old connection is ignored
+    r.reply(
+        |b| matches!(b, RequestBody::Mount { .. }),
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Mounted))),
+    );
+    assert_eq!(r.m().drives[0].state, DriveState::Stopped);
+    // once back online, a later loss may start it again
+    r.incoming(Incoming::Connected);
+    r.incoming(Incoming::Disconnected { reason: "x".into() });
+    assert_eq!(r.effects(), vec![Effect::StartAgent]);
+}
+
+#[test]
+fn the_agent_is_not_started_when_the_preference_is_off_or_it_is_missing() {
+    let mut r = Rig::new();
+    r.c.model.prefs.start_agent = false;
+    r.incoming(Incoming::Disconnected { reason: "x".into() });
+    assert!(r.effects().is_empty());
+    let mut r = Rig::new();
+    r.c.model.env.can_start_agent = false;
+    r.incoming(Incoming::Disconnected { reason: "x".into() });
+    assert!(r.effects().is_empty());
+    // the button on the offline screen still asks for it explicitly
+    r.act(Action::StartAgent);
+    assert_eq!(r.effects(), vec![Effect::StartAgent]);
+}
+
+#[test]
+fn periodic_refresh_is_slow_and_never_stacks() {
+    let mut r = Rig::logged_in(vec![]);
+    r.advance(5.0);
+    assert!(r.sent().is_empty());
+    r.advance(REFRESH_EVERY.as_secs_f64());
+    assert_eq!(
+        r.take_sent(),
+        vec![
+            RequestBody::ListDrives,
+            RequestBody::Transfers { drive: None }
+        ]
+    );
+    // the previous refresh never came back: do not pile up another one
+    r.advance(REFRESH_EVERY.as_secs_f64());
+    assert!(r.sent().is_empty());
+}
+
+// --- login ------------------------------------------------------------------------------------
+
+#[test]
+fn logged_out_shows_the_qr_step_and_starts_qr_once() {
+    let mut r = Rig::online(AuthInfo::LoggedOut, vec![]);
+    assert_eq!(r.m().screen(), Screen::Login(LoginStep::Qr));
+    // `online` cleared the sent list after the status reply: the QR request came with it
+    let mut r2 = Rig::new();
+    r2.incoming(Incoming::Connected);
+    r2.reply(
+        |b| *b == RequestBody::Status,
+        Ok(ResponseBody::Status(status(AuthInfo::LoggedOut))),
+    );
+    assert_eq!(
+        r2.c.backend
+            .bodies()
+            .iter()
+            .filter(|b| **b == RequestBody::AuthStartQr)
+            .count(),
+        1
+    );
+    r2.event(Event::Auth(AuthInfo::LoggedOut));
+    r2.reply(
+        |b| *b == RequestBody::Status,
+        Ok(ResponseBody::Status(status(AuthInfo::LoggedOut))),
+    );
+    assert_eq!(
+        r2.c.backend
+            .bodies()
+            .iter()
+            .filter(|b| **b == RequestBody::AuthStartQr)
+            .count(),
+        1,
+        "no duplicate QR attempt"
+    );
+    let _ = r.take_sent();
+}
+
+#[test]
+fn qr_code_counts_down_and_offers_a_refresh_when_stale() {
+    let mut r = Rig::online(AuthInfo::LoggedOut, vec![]);
+    r.event(Event::Auth(AuthInfo::QrPending {
+        url: Secret::new("tg://login?token=abc"),
+        expires: UNIX0 + 25,
+    }));
+    assert_eq!(r.m().qr(), Some(("tg://login?token=abc", 25)));
+    assert!(!r.m().qr_stale());
+    r.advance(10.0);
+    assert_eq!(r.m().qr().unwrap().1, 15);
+    r.advance(15.0 + QR_GRACE_SECS as f64 + 1.0);
+    assert_eq!(r.m().qr().unwrap().1, 0);
+    assert!(r.m().qr_stale());
+    r.mark();
+    r.act(Action::RefreshQr);
+    assert_eq!(r.sent(), vec![RequestBody::AuthStartQr]);
+    // a renewed token from the agent replaces the old one
+    r.event(Event::Auth(AuthInfo::QrPending {
+        url: Secret::new("tg://login?token=new"),
+        expires: r.m().unix_now + 30,
+    }));
+    assert_eq!(r.m().qr(), Some(("tg://login?token=new", 30)));
+    assert!(!r.m().qr_stale());
+}
+
+#[test]
+fn switching_methods_restarts_qr_when_coming_back() {
+    let mut r = Rig::online(AuthInfo::LoggedOut, vec![]);
+    r.act(Action::SetLoginMethod(LoginMethod::Phone));
+    assert_eq!(r.m().screen(), Screen::Login(LoginStep::Phone));
+    assert!(r.sent().is_empty());
+    r.act(Action::SetLoginMethod(LoginMethod::Qr));
+    assert_eq!(r.m().screen(), Screen::Login(LoginStep::Qr));
+    assert_eq!(r.sent(), vec![RequestBody::AuthStartQr]);
+}
+
+#[test]
+fn phone_login_walks_code_and_password_and_wipes_secrets() {
+    let mut r = Rig::online(AuthInfo::LoggedOut, vec![]);
+    r.act(Action::SetLoginMethod(LoginMethod::Phone));
+    r.c.model.login.phone = SecretText("(11) 98765-4321".into());
+    r.act(Action::SubmitPhone);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::AuthRequestCode {
+            phone: Secret::new("+5511987654321")
+        }]
+    );
+    assert!(r.m().is_busy(&Busy::Login));
+    r.act(Action::SubmitPhone);
+    assert_eq!(r.sent().len(), 1, "a second click while busy sends nothing");
+    r.reply(
+        |b| matches!(b, RequestBody::AuthRequestCode { .. }),
+        Ok(ResponseBody::Auth(AuthInfo::CodeSent)),
+    );
+    assert!(!r.m().is_busy(&Busy::Login));
+    assert_eq!(r.m().screen(), Screen::Login(LoginStep::Code));
+    assert_eq!(
+        r.m().login.code_sent_to.as_ref().map(|s| s.0.as_str()),
+        Some("+5511987654321")
+    );
+
+    r.c.model.login.code = SecretText(" 12 345".into());
+    r.act(Action::SubmitCode);
+    assert_eq!(
+        r.sent().last(),
+        Some(&RequestBody::AuthSubmitCode {
+            code: Secret::new("12345")
+        })
+    );
+    assert!(r.m().login.code.is_empty(), "the code is wiped once sent");
+    r.reply(
+        |b| matches!(b, RequestBody::AuthSubmitCode { .. }),
+        Ok(ResponseBody::Auth(AuthInfo::PasswordRequired {
+            hint: Some("pet".into()),
+        })),
+    );
+    assert_eq!(
+        r.m().screen(),
+        Screen::Login(LoginStep::Password {
+            hint: Some("pet".into())
+        })
+    );
+    r.c.model.login.password = SecretText("hunter2".into());
+    r.act(Action::SubmitPassword);
+    assert_eq!(
+        r.sent().last(),
+        Some(&RequestBody::AuthSubmitPassword {
+            password: Secret::new("hunter2")
+        })
+    );
+    assert!(r.m().login.password.is_empty());
+    r.reply(
+        |b| matches!(b, RequestBody::AuthSubmitPassword { .. }),
+        Ok(ResponseBody::Auth(AuthInfo::LoggedIn)),
+    );
+    assert_eq!(r.m().screen(), Screen::Main);
+    assert!(
+        r.m().login.phone.is_empty(),
+        "nothing of the login stays around"
+    );
+}
+
+#[test]
+fn a_bad_phone_number_is_explained_without_a_request() {
+    let mut r = Rig::online(AuthInfo::LoggedOut, vec![]);
+    r.act(Action::SetLoginMethod(LoginMethod::Phone));
+    r.c.model.login.phone = SecretText("98765".into());
+    r.act(Action::SubmitPhone);
+    assert!(r.sent().is_empty());
+    assert!(r.m().login.error.as_deref().unwrap().contains("short"));
+    r.c.model.login.code = SecretText(String::new());
+    r.act(Action::SubmitCode);
+    assert!(r.sent().is_empty(), "no empty code is sent either");
+}
+
+#[test]
+fn login_errors_show_inline_and_keep_the_step() {
+    let mut r = Rig::online(AuthInfo::CodeSent, vec![]);
+    assert_eq!(r.m().screen(), Screen::Login(LoginStep::Code));
+    r.c.model.login.code = SecretText("11111".into());
+    r.act(Action::SubmitCode);
+    r.reply(
+        |b| matches!(b, RequestBody::AuthSubmitCode { .. }),
+        server(ErrorCode::BadRequest, "PHONE_CODE_INVALID"),
+    );
+    assert_eq!(r.m().screen(), Screen::Login(LoginStep::Code));
+    assert!(r.m().login.error.is_some());
+    assert!(!r.m().is_busy(&Busy::Login));
+    // starting over goes back to the method choice
+    r.act(Action::RestartLogin);
+    assert_eq!(r.m().login.error, None);
+    assert_eq!(r.m().screen(), Screen::Login(LoginStep::Qr));
+}
+
+// --- drives -----------------------------------------------------------------------------------
+
+#[test]
+fn drive_events_insert_update_and_lists_replace() {
+    let mut r = Rig::logged_in(vec![]);
+    r.event(Event::Drive(drive("d1", DriveState::Stopped)));
+    r.event(Event::Drive(drive("d2", DriveState::Stopped)));
+    r.event(Event::Drive(drive("d1", DriveState::Mounted)));
+    assert_eq!(r.m().drives.len(), 2);
+    assert_eq!(r.m().drive("d1").unwrap().state, DriveState::Mounted);
+    r.event(Event::Transfers(DriveTransfers {
+        drive: "d2".into(),
+        stats: TransferInfo {
+            uploading: 2,
+            pending_bytes: 5,
+            ..TransferInfo::default()
+        },
+    }));
+    r.event(Event::Transfers(DriveTransfers {
+        drive: "d1".into(),
+        stats: TransferInfo {
+            uploading: 1,
+            pending_bytes: 7,
+            ..TransferInfo::default()
+        },
+    }));
+    let t = r.m().total_transfers();
+    assert_eq!((t.uploading, t.pending_bytes), (3, 12));
+}
+
+#[test]
+fn mount_disables_the_card_and_reports_errors_on_it() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::Mount("d1".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::Mount { drive: "d1".into() }]
+    );
+    r.act(Action::Mount("d1".into()));
+    assert!(r.sent().is_empty(), "busy: ignored");
+    r.reply(
+        |b| matches!(b, RequestBody::Mount { .. }),
+        server(ErrorCode::Internal, "mount failed: WinFsp is not installed"),
+    );
+    assert!(!r.m().is_busy(&Busy::Drive("d1".into())));
+    assert_eq!(
+        r.m().card_errors.get("d1").map(String::as_str),
+        Some("mount failed: WinFsp is not installed")
+    );
+    let toasts = r.toast_texts();
+    assert_eq!(toasts.len(), 1);
+    assert_eq!(toasts[0].0, ToastKind::Error);
+    // success clears the card error and updates the drive
+    r.act(Action::Mount("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::Mount { .. }),
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Mounted))),
+    );
+    assert!(r.m().card_errors.is_empty());
+    assert_eq!(r.m().drives[0].state, DriveState::Mounted);
+    // unmount
+    r.act(Action::Unmount("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::Unmount { .. }),
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Stopped))),
+    );
+    assert_eq!(r.m().drives[0].state, DriveState::Stopped);
+}
+
+#[test]
+fn toasts_last_three_and_a_half_or_seven_seconds() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::Mount("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::Mount { .. }),
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Mounted))),
+    );
+    r.act(Action::Unmount("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::Unmount { .. }),
+        server(ErrorCode::Internal, "busy"),
+    );
+    let kinds: Vec<_> = r.toast_texts().into_iter().map(|t| t.0).collect();
+    assert_eq!(kinds, vec![ToastKind::Success, ToastKind::Error]);
+    r.advance(3.6);
+    let kinds: Vec<_> = r.toast_texts().into_iter().map(|t| t.0).collect();
+    assert_eq!(kinds, vec![ToastKind::Error]);
+    r.advance(3.5);
+    assert!(r.m().toasts.is_empty());
+    // dismissing by hand
+    r.act(Action::Mount("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::Mount { .. }),
+        server(ErrorCode::Internal, "x"),
+    );
+    let id = r.m().toasts[0].id;
+    r.act(Action::DismissToast(id));
+    assert!(r.m().toasts.is_empty());
+}
+
+#[test]
+fn removing_needs_a_stopped_drive_and_a_confirmation() {
+    let mut r = Rig::logged_in(vec![
+        drive("d1", DriveState::Mounted),
+        drive("d2", DriveState::Stopped),
+    ]);
+    r.act(Action::AskRemove("d1".into()));
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(r.toast_texts()[0].0, ToastKind::Error);
+    r.act(Action::AskRemove("d2".into()));
+    assert_eq!(
+        r.m().dialog,
+        Some(Dialog::RemoveDrive {
+            drive: "d2".into(),
+            name: "Drive d2".into()
+        })
+    );
+    assert!(
+        r.sent().is_empty(),
+        "nothing happens before the confirmation"
+    );
+    r.act(Action::ConfirmRemove);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::RemoveDrive { drive: "d2".into() }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::RemoveDrive { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert!(r.m().drive("d2").is_none());
+}
+
+#[test]
+fn the_new_drive_dialog_validates_then_sends() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::OpenAddDrive);
+    let Some(Dialog::AddDrive(form)) = &r.m().dialog else {
+        panic!("{:?}", r.m().dialog)
+    };
+    assert_eq!(form.target, MountTarget::Letter('T'));
+    r.act(Action::SubmitAddDrive);
+    assert!(r.sent().is_empty());
+    let Some(Dialog::AddDrive(form)) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    assert!(form.error.as_deref().unwrap().contains("name"));
+    form.name = "Photos".into();
+    r.act(Action::SubmitAddDrive);
+    let sent = r.take_sent();
+    assert!(
+        matches!(&sent[..], [RequestBody::AddDrive(a)] if a.name == "Photos" && a.options.mount_point == "T:"),
+        "{sent:?}"
+    );
+    assert!(r.m().is_busy(&Busy::AddDrive));
+    r.reply(
+        |b| matches!(b, RequestBody::AddDrive(_)),
+        Ok(ResponseBody::Drive(drive("photos", DriveState::Stopped))),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(r.m().drives.len(), 1);
+    assert_eq!(r.toast_texts()[0].0, ToastKind::Success);
+}
+
+#[test]
+fn a_failed_new_drive_keeps_the_dialog_with_the_reason() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::OpenAddDrive);
+    let Some(Dialog::AddDrive(form)) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    form.name = "Photos".into();
+    r.act(Action::SubmitAddDrive);
+    r.reply(
+        |b| matches!(b, RequestBody::AddDrive(_)),
+        server(ErrorCode::Conflict, "T: is already used by another drive"),
+    );
+    let Some(Dialog::AddDrive(form)) = &r.m().dialog else {
+        panic!()
+    };
+    assert_eq!(
+        form.error.as_deref(),
+        Some("T: is already used by another drive")
+    );
+}
+
+#[test]
+fn drive_settings_change_the_cache_limit() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings { cache_gb, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    assert_eq!(*cache_gb, 10);
+    *cache_gb = 25;
+    r.act(Action::SubmitDriveSettings);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::SetCacheOptions {
+            drive: "d1".into(),
+            cache_limit: 25 * GB
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::SetCacheOptions { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(r.m().drives[0].options.cache_limit, 25 * GB);
+    // out of range is refused locally
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings { cache_gb, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    *cache_gb = 0;
+    r.mark();
+    r.act(Action::SubmitDriveSettings);
+    assert!(r.sent().is_empty());
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::DriveSettings { error: Some(_), .. })
+    ));
+    let _ = CacheInfo {
+        cache_limit: 0,
+        cache_used: 0,
+        dirty_bytes: 0,
+    };
+}
+
+#[test]
+fn turning_encryption_on_needs_matching_passwords_and_an_acknowledgement() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::AskEnableEncryption("d1".into()));
+    let set = |r: &mut Rig, p: &str, c: &str, u: bool| {
+        let Some(Dialog::EnableEncryption {
+            password,
+            confirm,
+            understood,
+            ..
+        }) = &mut r.c.model.dialog
+        else {
+            panic!()
+        };
+        *password = SecretText(p.into());
+        *confirm = SecretText(c.into());
+        *understood = u;
+    };
+    set(&mut r, "correct horse", "correct horsE", true);
+    r.act(Action::SubmitEnableEncryption);
+    assert!(r.sent().is_empty());
+    set(&mut r, "correct horse", "correct horse", false);
+    r.act(Action::SubmitEnableEncryption);
+    assert!(r.sent().is_empty(), "the 'I understand' box is required");
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::EnableEncryption { error: Some(e), .. }) if e.contains("forget")
+    ));
+    set(&mut r, "correct horse", "correct horse", true);
+    r.act(Action::SubmitEnableEncryption);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::SetEncryption {
+            drive: "d1".into(),
+            enabled: true,
+            password: Secret::new("correct horse")
+        }]
+    );
+    let mut enc = drive("d1", DriveState::Stopped);
+    enc.encrypted = true;
+    r.reply(
+        |b| matches!(b, RequestBody::SetEncryption { .. }),
+        Ok(ResponseBody::Drive(enc)),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert!(r.m().drives[0].encrypted);
+}
+
+#[test]
+fn encryption_changes_need_the_drive_unmounted() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::AskEnableEncryption("d1".into()));
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(r.toast_texts()[0].0, ToastKind::Error);
+}
+
+#[test]
+fn turning_encryption_off_only_affects_new_uploads_and_asks_first() {
+    let mut d = drive("d1", DriveState::Stopped);
+    d.encrypted = true;
+    let mut r = Rig::logged_in(vec![d]);
+    r.act(Action::AskDisableEncryption("d1".into()));
+    assert_eq!(
+        r.m().dialog,
+        Some(Dialog::DisableEncryption { drive: "d1".into() })
+    );
+    r.act(Action::ConfirmDisableEncryption);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::SetEncryption {
+            drive: "d1".into(),
+            enabled: false,
+            password: Secret::new("")
+        }]
+    );
+}
+
+#[test]
+fn changing_the_password_checks_both_new_fields_and_the_old_one() {
+    let mut d = drive("d1", DriveState::Stopped);
+    d.encrypted = true;
+    let mut r = Rig::logged_in(vec![d]);
+    r.act(Action::AskChangePassword("d1".into()));
+    let set = |r: &mut Rig, o: &str, n: &str, c: &str| {
+        let Some(Dialog::ChangePassword {
+            old, new, confirm, ..
+        }) = &mut r.c.model.dialog
+        else {
+            panic!()
+        };
+        *old = SecretText(o.into());
+        *new = SecretText(n.into());
+        *confirm = SecretText(c.into());
+    };
+    set(&mut r, "", "new password", "new password");
+    r.act(Action::SubmitChangePassword);
+    assert!(r.sent().is_empty());
+    set(&mut r, "old password", "new password", "other");
+    r.act(Action::SubmitChangePassword);
+    assert!(r.sent().is_empty());
+    set(&mut r, "old password", "new password", "new password");
+    r.act(Action::SubmitChangePassword);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::ChangePassword {
+            drive: "d1".into(),
+            old: Secret::new("old password"),
+            new: Secret::new("new password")
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::ChangePassword { .. }),
+        server(ErrorCode::Locked, "wrong password"),
+    );
+    match &r.m().dialog {
+        Some(Dialog::ChangePassword {
+            old,
+            error: Some(e),
+            ..
+        }) => {
+            assert!(e.contains("current password"), "{e}");
+            assert!(old.is_empty(), "a refused password is wiped");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn unlocking_a_locked_drive() {
+    let mut d = drive("d1", DriveState::Locked);
+    d.encrypted = true;
+    let mut r = Rig::logged_in(vec![d]);
+    r.act(Action::AskUnlock("d1".into()));
+    let Some(Dialog::Unlock { password, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    *password = SecretText("wrong".into());
+    r.act(Action::SubmitUnlock);
+    r.reply(
+        |b| matches!(b, RequestBody::UnlockDrive { .. }),
+        server(ErrorCode::Locked, "bad password"),
+    );
+    let Some(Dialog::Unlock {
+        password, error, ..
+    }) = &mut r.c.model.dialog
+    else {
+        panic!()
+    };
+    assert!(error.is_some());
+    assert!(password.is_empty());
+    *password = SecretText("right".into());
+    r.act(Action::SubmitUnlock);
+    let mut unlocked = drive("d1", DriveState::Stopped);
+    unlocked.encrypted = true;
+    r.reply(
+        |b| matches!(b, RequestBody::UnlockDrive { .. }),
+        Ok(ResponseBody::Drive(unlocked)),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(r.m().drives[0].state, DriveState::Stopped);
+}
+
+#[test]
+fn opening_a_drive_needs_it_mounted() {
+    let mut r = Rig::logged_in(vec![
+        drive("d1", DriveState::Mounted),
+        drive("d2", DriveState::Stopped),
+    ]);
+    r.act(Action::OpenDrive("d1".into()));
+    assert_eq!(r.effects(), vec![Effect::OpenPath(r"X:\".into())]);
+    r.act(Action::OpenDrive("d2".into()));
+    assert!(r.effects().is_empty());
+    assert_eq!(r.toast_texts()[0].0, ToastKind::Error);
+}
+
+#[test]
+fn unauthenticated_errors_refresh_the_login_state() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::Mount("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::Mount { .. }),
+        server(ErrorCode::Unauthenticated, "log in to Telegram first"),
+    );
+    assert!(r.sent().contains(&RequestBody::AuthStatus));
+    r.reply(
+        |b| *b == RequestBody::AuthStatus,
+        Ok(ResponseBody::Auth(AuthInfo::LoggedOut)),
+    );
+    assert_eq!(r.m().screen(), Screen::Login(LoginStep::Qr));
+}
+
+#[test]
+fn notices_are_shown_and_stick_to_their_drive() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.event(Event::Notice {
+        drive: Some("d1".into()),
+        message: "upload of a.txt failed, retrying".into(),
+    });
+    assert_eq!(
+        r.m().card_errors.get("d1").map(String::as_str),
+        Some("upload of a.txt failed, retrying")
+    );
+    r.event(Event::Notice {
+        drive: None,
+        message: "QR login: timed out".into(),
+    });
+    assert_eq!(r.toast_texts().len(), 2);
+}
+
+// --- transfers and backup ---------------------------------------------------------------------
+
+#[test]
+fn unverified_files_are_listed_and_resolved_one_by_one() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::LoadUnverified("d1".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListUnverified { drive: "d1".into() }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::ListUnverified { .. }),
+        Ok(ResponseBody::Unverified {
+            paths: vec!["/a.txt".into(), "/b.txt".into()],
+        }),
+    );
+    assert_eq!(r.m().unverified["d1"].len(), 2);
+    r.act(Action::ResolveUnverified {
+        drive: "d1".into(),
+        path: "/a.txt".into(),
+        keep: true,
+    });
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::ResolveUnverified {
+            drive: "d1".into(),
+            path: "/a.txt".into(),
+            keep: true
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::ResolveUnverified { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().unverified["d1"], vec!["/b.txt".to_string()]);
+}
+
+#[test]
+fn snapshot_now_and_restore_with_confirmation() {
+    let mut r = Rig::logged_in(vec![
+        drive("d1", DriveState::Mounted),
+        drive("d2", DriveState::Stopped),
+    ]);
+    r.act(Action::SnapshotNow("d1".into()));
+    assert!(r.m().is_busy(&Busy::Snapshot("d1".into())));
+    r.reply(
+        |b| matches!(b, RequestBody::SnapshotNow { .. }),
+        Ok(ResponseBody::Snapshot(SnapshotInfo {
+            message_id: 77,
+            size: 2048,
+        })),
+    );
+    assert_eq!(r.m().snapshots["d1"].message_id, 77);
+    assert!(!r.m().is_busy(&Busy::Snapshot("d1".into())));
+    // restoring replaces the local catalog: only on a stopped drive, only after a confirmation
+    r.act(Action::AskRestore("d1".into()));
+    assert_eq!(r.m().dialog, None);
+    r.act(Action::AskRestore("d2".into()));
+    assert!(matches!(r.m().dialog, Some(Dialog::Restore { .. })));
+    r.mark();
+    r.act(Action::ConfirmRestore);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::RestoreCatalog { drive: "d2".into() }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::RestoreCatalog { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(r.toast_texts().last().unwrap().0, ToastKind::Success);
+}
+
+// --- settings, account, agent -----------------------------------------------------------------
+
+#[test]
+fn preferences_are_saved_and_autostart_goes_to_the_platform() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::SetTheme(ThemeChoice::Dark));
+    assert_eq!(r.m().prefs.theme, ThemeChoice::Dark);
+    assert!(matches!(&r.effects()[..], [Effect::SaveSettings(p)] if p.theme == ThemeChoice::Dark));
+    r.act(Action::SetZoom(7.0));
+    assert_eq!(r.m().prefs.zoom, 2.0, "zoom is clamped");
+    let _ = r.effects();
+    r.act(Action::SetAutostart(true));
+    assert_eq!(r.effects(), vec![Effect::SetAutostart(true)]);
+    r.act(Action::GetWinFsp);
+    assert_eq!(r.effects(), vec![Effect::OpenUrl(WINFSP_URL.into())]);
+    r.act(Action::CheckWinFsp);
+    assert_eq!(r.effects(), vec![Effect::CheckEnvironment]);
+}
+
+#[test]
+fn platform_failures_become_error_toasts() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model
+        .effect_failed("start with Windows", "access denied");
+    let t = r.toast_texts();
+    assert_eq!(t[0].0, ToastKind::Error);
+    assert!(t[0].1.contains("access denied"));
+}
+
+#[test]
+fn logging_out_asks_first() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::AskLogout);
+    assert_eq!(r.m().dialog, Some(Dialog::Logout));
+    assert!(r.sent().is_empty());
+    r.act(Action::ConfirmLogout);
+    assert_eq!(r.sent(), vec![RequestBody::AuthLogout]);
+    r.reply(
+        |b| *b == RequestBody::AuthLogout,
+        Ok(ResponseBody::Auth(AuthInfo::LoggedOut)),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert!(matches!(r.m().screen(), Screen::Login(_)));
+}
+
+#[test]
+fn stopping_the_agent_warns_about_unfinished_uploads() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.event(Event::Transfers(DriveTransfers {
+        drive: "d1".into(),
+        stats: TransferInfo {
+            queued: 2,
+            uploading: 1,
+            staged: 1,
+            pending_bytes: 9_000,
+            ..TransferInfo::default()
+        },
+    }));
+    r.act(Action::AskStopAgent);
+    assert_eq!(
+        r.m().dialog,
+        Some(Dialog::StopAgent {
+            pending_files: 4,
+            pending_bytes: 9_000
+        })
+    );
+    r.act(Action::ConfirmStopAgent);
+    assert_eq!(r.sent(), vec![RequestBody::Shutdown]);
+}
+
+#[test]
+fn diagnostics_fetch_and_copy_the_log() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::LoadLogs);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::Diagnostics {
+            max_lines: LOG_LINES
+        }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::Diagnostics { .. }),
+        Ok(ResponseBody::Logs {
+            lines: vec!["one".into(), "two".into()],
+        }),
+    );
+    assert_eq!(r.m().logs, vec!["one".to_string(), "two".to_string()]);
+    r.act(Action::CopyLogs);
+    assert_eq!(r.effects(), vec![Effect::CopyText("one\ntwo".into())]);
+}
+
+#[test]
+fn closing_the_window_hides_it_and_explains_that_once() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::CloseRequested);
+    assert_eq!(r.m().dialog, Some(Dialog::CloseHint));
+    assert!(r.effects().is_empty());
+    r.act(Action::ConfirmCloseHint);
+    assert!(r.m().prefs.tray_hint_shown);
+    let fx = r.effects();
+    assert!(fx.contains(&Effect::HideWindow), "{fx:?}");
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::SaveSettings(p) if p.tray_hint_shown))
+    );
+    r.act(Action::CloseRequested);
+    assert_eq!(r.effects(), vec![Effect::HideWindow]);
+    // without the tray preference, closing quits
+    r.c.model.prefs.close_to_tray = false;
+    r.act(Action::CloseRequested);
+    assert_eq!(r.effects(), vec![Effect::Quit]);
+    assert!(r.m().quitting);
+}
+
+#[test]
+fn tray_menu_follows_the_drive_states() {
+    let mut locked = drive("d3", DriveState::Locked);
+    locked.encrypted = true;
+    let mut r = Rig::logged_in(vec![
+        drive("d1", DriveState::Mounted),
+        drive("d2", DriveState::Stopped),
+        locked,
+    ]);
+    let menu: Vec<_> = r.m().tray_menu().into_iter().map(|e| e.command).collect();
+    assert_eq!(
+        menu,
+        vec![
+            TrayCommand::Show,
+            TrayCommand::OpenDrive("d1".into()),
+            TrayCommand::Unmount("d1".into()),
+            TrayCommand::Mount("d2".into()),
+            TrayCommand::Unlock("d3".into()),
+            TrayCommand::Quit,
+        ]
+    );
+    assert_eq!(r.m().tray_menu()[1].label, "Open X: (Drive d1)");
+    r.act(Action::Tray(TrayCommand::Mount("d2".into())));
+    assert_eq!(r.sent(), vec![RequestBody::Mount { drive: "d2".into() }]);
+    r.act(Action::Tray(TrayCommand::Unlock("d3".into())));
+    assert_eq!(r.effects(), vec![Effect::ShowWindow]);
+    assert!(matches!(r.m().dialog, Some(Dialog::Unlock { .. })));
+    r.act(Action::Tray(TrayCommand::Quit));
+    assert_eq!(r.effects(), vec![Effect::Quit]);
+    // offline: only open and quit
+    r.incoming(Incoming::Disconnected { reason: "x".into() });
+    let menu: Vec<_> = r.m().tray_menu().into_iter().map(|e| e.command).collect();
+    assert_eq!(menu, vec![TrayCommand::Show, TrayCommand::Quit]);
+}
+
+#[test]
+fn winfsp_missing_is_reported() {
+    let mut r = Rig::logged_in(vec![]);
+    assert!(!r.m().winfsp_missing());
+    r.c.model.set_environment(Environment {
+        winfsp: WinFsp::Missing,
+        ..env()
+    });
+    assert!(r.m().winfsp_missing());
+}
+
+#[test]
+fn secrets_never_show_in_debug_output() {
+    let mut r = Rig::online(AuthInfo::LoggedOut, vec![drive("d1", DriveState::Stopped)]);
+    r.c.model.login.phone = SecretText("+5511987654321".into());
+    r.c.model.login.password = SecretText("hunter2".into());
+    r.c.model.dialog = Some(Dialog::Unlock {
+        drive: "d1".into(),
+        password: SecretText("pw-secret".into()),
+        error: None,
+    });
+    r.event(Event::Auth(AuthInfo::QrPending {
+        url: Secret::new("tg://login?token=SECRET"),
+        expires: UNIX0 + 30,
+    }));
+    let s = format!("{:?}", r.m());
+    for secret in ["5511987654321", "hunter2", "pw-secret", "SECRET"] {
+        assert!(!s.contains(secret), "{secret} leaked");
+    }
+}
+
+#[test]
+fn navigation_changes_the_page() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::Navigate(Page::Transfers));
+    assert_eq!(r.m().page, Page::Transfers);
+}
