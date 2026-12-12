@@ -49,6 +49,33 @@ pub fn valid_drive_id(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn valid_folder_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.encode_utf16().count() > 255
+        || name.chars().any(|c| c < ' ' || "<>:\"/\\|?*".contains(c))
+        || name.ends_with('.')
+        || name.ends_with(' ')
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let upper = stem.to_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    let mut chars = upper.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    !(matches!(prefix.as_str(), "COM" | "LPT")
+        && matches!(
+            chars.next(),
+            Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+        )
+        && chars.next().is_none())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -110,6 +137,14 @@ pub struct ChatDocumentInfo {
     pub message_id: i32,
     pub name: String,
     pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderChannelInfo {
+    pub folder: String,
+    pub chat_id: i64,
+    pub channel_id: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,6 +221,16 @@ pub enum RequestBody {
         drive: DriveId,
         interval_secs: u64,
     },
+    /// Bind a first-level folder to an existing selected Telegram channel; `null` removes the binding.
+    SetFolderChannel {
+        drive: DriveId,
+        folder: String,
+        chat_id: Option<i64>,
+    },
+    /// Current folder-to-channel bindings for one drive.
+    ListFolderChannels {
+        drive: DriveId,
+    },
     /// Explicitly list dialogs the user may choose to import as read-only drives.
     ListAvailableChats,
     /// Explicitly import one selected dialog as a local read-only drive listing.
@@ -261,6 +306,24 @@ impl RequestBody {
                     Err(format!(
                         "snapshot interval must be between {MIN_SNAPSHOT_INTERVAL_SECS} and {MAX_SNAPSHOT_INTERVAL_SECS} seconds"
                     ))
+                } else {
+                    Ok(())
+                }
+            }
+            ListFolderChannels { drive } => d(drive),
+            SetFolderChannel { drive, folder, .. } => {
+                d(drive)?;
+                s("folder", folder, MAX_STRING)?;
+                let first = folder.strip_prefix('/').unwrap_or_default();
+                if !folder.starts_with('/')
+                    || first.is_empty()
+                    || first.contains('/')
+                    || first == "."
+                    || first == ".."
+                    || first.eq_ignore_ascii_case("Telegram")
+                    || !valid_folder_component(first)
+                {
+                    Err("folder must be one top-level directory outside /Telegram".into())
                 } else {
                     Ok(())
                 }
@@ -427,18 +490,36 @@ pub struct SnapshotInfo {
 pub enum ResponseBody {
     Ack,
     Status(StatusInfo),
-    Drives { drives: Vec<DriveInfo> },
+    Drives {
+        drives: Vec<DriveInfo>,
+    },
     Drive(DriveInfo),
     Auth(AuthInfo),
-    Transfers { transfers: Vec<DriveTransfers> },
-    Unverified { paths: Vec<String> },
+    Transfers {
+        transfers: Vec<DriveTransfers>,
+    },
+    Unverified {
+        paths: Vec<String>,
+    },
     Cache(CacheInfo),
     Snapshot(SnapshotInfo),
-    AvailableChats { chats: Vec<ChatInfo> },
-    ImportedChats { drives: Vec<ImportedChatInfo> },
+    AvailableChats {
+        chats: Vec<ChatInfo>,
+    },
+    ImportedChats {
+        drives: Vec<ImportedChatInfo>,
+    },
     ImportedChat(ImportedChatInfo),
-    ChatDocuments { documents: Vec<ChatDocumentInfo> },
-    Logs { lines: Vec<String> },
+    ChatDocuments {
+        documents: Vec<ChatDocumentInfo>,
+    },
+    FolderChannels {
+        drive: DriveId,
+        mappings: Vec<FolderChannelInfo>,
+    },
+    Logs {
+        lines: Vec<String>,
+    },
     Subscribed,
 }
 
@@ -643,6 +724,34 @@ mod tests {
     }
 
     #[test]
+    fn folder_channel_mapping_requests_accept_only_single_top_level_roots() {
+        for body in [
+            r#"{"type":"list_folder_channels","drive":"d1"}"#,
+            r#"{"type":"set_folder_channel","drive":"d1","folder":"/Archive","chat_id":-42}"#,
+            r#"{"type":"set_folder_channel","drive":"d1","folder":"/Archive","chat_id":null}"#,
+        ] {
+            let request =
+                serde_json::from_str::<RequestBody>(body).unwrap_or_else(|e| panic!("{body}: {e}"));
+            assert!(request.validate().is_ok(), "{body}");
+        }
+        for folder in [
+            "Archive",
+            "/Archive/Sub",
+            "/Archive/",
+            "//Archive",
+            "/Telegram",
+            "/../escape",
+            "/CON",
+        ] {
+            let request: RequestBody = serde_json::from_str(&format!(
+                r#"{{"type":"set_folder_channel","drive":"d1","folder":"{folder}","chat_id":-42}}"#
+            ))
+            .unwrap();
+            assert!(request.validate().is_err(), "{folder}");
+        }
+    }
+
+    #[test]
     fn unknown_fields_and_types_are_rejected() {
         assert!(
             serde_json::from_str::<Request>(r#"{"v":1,"id":1,"body":{"type":"status"},"extra":1}"#)
@@ -757,6 +866,14 @@ mod wire_tests {
                     message_id: 8,
                     name: "notes.txt".into(),
                     size: 12,
+                }],
+            },
+            ResponseBody::FolderChannels {
+                drive: "d1".into(),
+                mappings: vec![FolderChannelInfo {
+                    folder: "/Archive".into(),
+                    chat_id: -7,
+                    channel_id: 9,
                 }],
             },
             ResponseBody::Logs {

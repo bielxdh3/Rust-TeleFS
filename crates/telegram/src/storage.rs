@@ -9,8 +9,8 @@
 
 use crate::error::{Action, TgError, classify};
 use crate::ranges::{self, BIG_FILE, PART_SIZE, plan_fetches};
-use crate::transport::{ChannelRef, DocRef, DocumentUpload, Message, Transport};
-use std::collections::HashMap;
+use crate::transport::{ChannelRef, ChannelRoute, DocRef, DocumentUpload, Message, Transport};
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -58,8 +58,15 @@ struct Inner<T> {
     channel: ChannelRef,
     cfg: StorageConfig,
     premium: AtomicBool,
-    docs: Mutex<HashMap<i32, DocRef>>,
+    docs: Mutex<HashMap<(ChannelRef, i32), DocRef>>,
+    routes: Mutex<Routing>,
     cancel: CancellationToken,
+}
+
+#[derive(Default)]
+struct Routing {
+    folders: HashMap<String, ChannelRef>,
+    allowed: HashSet<ChannelRef>,
 }
 
 pub struct TelegramStorage<T> {
@@ -172,48 +179,49 @@ impl<T: Transport> Inner<T> {
         }
     }
 
-    fn cached(&self, id: i32) -> Option<DocRef> {
+    fn cached(&self, channel: ChannelRef, id: i32) -> Option<DocRef> {
         self.docs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&id)
+            .get(&(channel, id))
             .cloned()
     }
 
-    fn remember(&self, id: i32, doc: DocRef) {
+    fn remember(&self, channel: ChannelRef, id: i32, doc: DocRef) {
         let mut docs = self.docs.lock().unwrap_or_else(PoisonError::into_inner);
         if docs.len() > 50_000 {
             docs.clear();
         }
-        docs.insert(id, doc);
+        docs.insert((channel, id), doc);
     }
 
     /// Re-read the message to get its document and a fresh file reference.
-    async fn refresh(&self, id: i32) -> Result<DocRef, StorageError> {
-        let msg = self.call(|| self.t.get_message(self.channel, id)).await?;
+    async fn refresh(&self, channel: ChannelRef, id: i32) -> Result<DocRef, StorageError> {
+        let msg = self.call(|| self.t.get_message(channel, id)).await?;
         let doc = msg
             .and_then(|m| m.doc)
             .ok_or_else(|| permanent(format!("message {id} is gone or has no document")))?;
-        self.remember(id, doc.clone());
+        self.remember(channel, id, doc.clone());
         Ok(doc)
     }
 
-    async fn doc(&self, id: i32) -> Result<DocRef, StorageError> {
-        match self.cached(id) {
+    async fn doc(&self, channel: ChannelRef, id: i32) -> Result<DocRef, StorageError> {
+        match self.cached(channel, id) {
             Some(d) => Ok(d),
-            None => self.refresh(id).await,
+            None => self.refresh(channel, id).await,
         }
     }
 }
 
 async fn fetch_cell<T: Transport>(
     inner: Arc<Inner<T>>,
+    channel: ChannelRef,
     id: i32,
     offset: u64,
     limit: u64,
 ) -> Result<Vec<u8>, StorageError> {
     let (mut st, mut refreshed, mut migrations) = (Retry::default(), false, 0);
-    let mut doc = inner.doc(id).await?;
+    let mut doc = inner.doc(channel, id).await?;
     let mut dc = None;
     loop {
         match inner.t.get_file(&doc, dc, offset, limit as u32).await {
@@ -223,11 +231,11 @@ async fn fetch_cell<T: Transport>(
                     migrations += 1;
                     dc = Some(d);
                     doc.dc = d;
-                    inner.remember(id, doc.clone());
+                    inner.remember(channel, id, doc.clone());
                 }
                 Action::RefreshFileReference if !refreshed => {
                     refreshed = true;
-                    doc = inner.refresh(id).await?;
+                    doc = inner.refresh(channel, id).await?;
                 }
                 _ => inner.recover(&e, &mut st).await?,
             },
@@ -270,6 +278,10 @@ impl<T: Transport> TelegramStorage<T> {
                 cfg,
                 premium: AtomicBool::new(false),
                 docs: Mutex::default(),
+                routes: Mutex::new(Routing {
+                    folders: HashMap::new(),
+                    allowed: HashSet::from([channel]),
+                }),
                 cancel,
             }),
         }
@@ -277,6 +289,50 @@ impl<T: Transport> TelegramStorage<T> {
 
     pub fn channel(&self) -> ChannelRef {
         self.inner.channel
+    }
+
+    /// Replace the per-folder upload routes and the set of channels whose existing references
+    /// are permitted. The primary drive channel is always retained.
+    pub fn configure_routes(
+        &self,
+        folder_channels: &std::collections::BTreeMap<String, ChannelRoute>,
+        known_channels: &[ChannelRef],
+    ) {
+        let mut folders = HashMap::new();
+        let mut allowed = HashSet::from([self.inner.channel]);
+        for (folder, channel) in folder_channels {
+            folders.insert(telefs_core::path::name_key(folder), channel.channel);
+            allowed.insert(channel.channel);
+        }
+        allowed.extend(known_channels.iter().copied());
+        let mut routes = self
+            .inner
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        routes.folders = folders;
+        routes.allowed = allowed;
+    }
+
+    fn route_for(&self, folder: Option<&str>) -> ChannelRef {
+        let routes = self
+            .inner
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        folder
+            .and_then(|name| routes.folders.get(&telefs_core::path::name_key(name)))
+            .copied()
+            .unwrap_or(self.inner.channel)
+    }
+
+    fn allows(&self, channel: ChannelRef) -> bool {
+        self.inner
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allowed
+            .contains(&channel)
     }
 
     /// Ask Telegram whether the account is premium (8000 parts instead of 4000).
@@ -290,6 +346,17 @@ impl<T: Transport> TelegramStorage<T> {
     /// Returns the message and the blake3 of the content.
     pub async fn put_tagged<R: AsyncRead + Send + Unpin>(
         &self,
+        kind: &str,
+        len: u64,
+        data: R,
+    ) -> Result<(Message, [u8; 32]), StorageError> {
+        self.put_tagged_to(self.inner.channel, kind, len, data)
+            .await
+    }
+
+    async fn put_tagged_to<R: AsyncRead + Send + Unpin>(
+        &self,
+        channel: ChannelRef,
         kind: &str,
         len: u64,
         mut data: R,
@@ -367,7 +434,7 @@ impl<T: Transport> TelegramStorage<T> {
         );
         let name = format!("{}.bin", hex(&file_id.to_le_bytes()));
         let up = DocumentUpload {
-            channel: inner.channel,
+            channel,
             file_id,
             total_parts: total,
             big,
@@ -377,14 +444,12 @@ impl<T: Transport> TelegramStorage<T> {
         let msg = inner.call(|| inner.t.send_document(up)).await?;
         match &msg.doc {
             Some(doc) if doc.size == len => {
-                inner.remember(msg.id, doc.clone());
+                inner.remember(channel, msg.id, doc.clone());
                 Ok((msg, b3))
             }
             _ => {
                 let ids = [msg.id];
-                let _ = inner
-                    .call(|| inner.t.delete_messages(inner.channel, &ids))
-                    .await;
+                let _ = inner.call(|| inner.t.delete_messages(channel, &ids)).await;
                 Err(permanent("Telegram stored a document of a different size"))
             }
         }
@@ -397,8 +462,19 @@ impl<T: Transport> TelegramStorage<T> {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
+        self.read_range_from(self.inner.channel, message, offset, len)
+            .await
+    }
+
+    async fn read_range_from(
+        &self,
+        channel: ChannelRef,
+        message: i32,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
         let inner = &self.inner;
-        let doc = inner.doc(message).await?;
+        let doc = inner.doc(channel, message).await?;
         if offset.checked_add(len).is_none_or(|end| end > doc.size) {
             return Err(permanent("range out of bounds"));
         }
@@ -412,7 +488,7 @@ impl<T: Transport> TelegramStorage<T> {
                     .acquire_owned()
                     .await
                     .map_err(|_| transient("cancelled"))?;
-                let cell = fetch_cell(inner, message, f.offset, f.limit).await?;
+                let cell = fetch_cell(inner, channel, message, f.offset, f.limit).await?;
                 if cell.len() < f.skip + f.take {
                     return Err(permanent("Telegram returned a short block"));
                 }
@@ -431,21 +507,27 @@ impl<T: Transport> TelegramStorage<T> {
         &self.inner.t
     }
 
-    fn own_message(&self, r: &RemoteRef) -> Result<i32, StorageError> {
+    fn own_message(&self, r: &RemoteRef) -> Result<(ChannelRef, i32), StorageError> {
         let (channel, message) =
             decode_ref(r).ok_or_else(|| permanent("malformed remote reference"))?;
-        if channel != self.inner.channel {
-            return Err(permanent("the reference points to a different channel"));
+        if !self.allows(channel) {
+            return Err(permanent("the reference points to an unconfigured channel"));
         }
-        Ok(message)
+        Ok((channel, message))
     }
 
     /// Delete a message we wrote (checked by its caption tag). Missing messages are fine.
     pub async fn delete_message(&self, message: i32) -> Result<(), StorageError> {
+        self.delete_message_from(self.inner.channel, message).await
+    }
+
+    async fn delete_message_from(
+        &self,
+        channel: ChannelRef,
+        message: i32,
+    ) -> Result<(), StorageError> {
         let inner = &self.inner;
-        let msg = inner
-            .call(|| inner.t.get_message(inner.channel, message))
-            .await?;
+        let msg = inner.call(|| inner.t.get_message(channel, message)).await?;
         let Some(msg) = msg else { return Ok(()) };
         let ids = [message];
         if !msg.text.starts_with(CAPTION_TAG) {
@@ -454,13 +536,13 @@ impl<T: Transport> TelegramStorage<T> {
             ));
         }
         inner
-            .call(|| inner.t.delete_messages(inner.channel, &ids))
+            .call(|| inner.t.delete_messages(channel, &ids))
             .await?;
         inner
             .docs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&message);
+            .remove(&(channel, message));
         Ok(())
     }
 }
@@ -475,8 +557,18 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         len: u64,
         data: R,
     ) -> Result<RemoteRef, StorageError> {
-        let (msg, _) = self.put_tagged("part", len, data).await?;
-        Ok(encode_ref(self.inner.channel, msg.id))
+        self.put_part_to(None, len, data).await
+    }
+
+    async fn put_part_to<R: AsyncRead + Send + Unpin>(
+        &self,
+        namespace: Option<String>,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let channel = self.route_for(namespace.as_deref());
+        let (msg, _) = self.put_tagged_to(channel, "part", len, data).await?;
+        Ok(encode_ref(channel, msg.id))
     }
 
     async fn get_range(
@@ -485,11 +577,13 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
-        self.read_range(self.own_message(r)?, offset, len).await
+        let (channel, message) = self.own_message(r)?;
+        self.read_range_from(channel, message, offset, len).await
     }
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
-        self.delete_message(self.own_message(r)?).await
+        let (channel, message) = self.own_message(r)?;
+        self.delete_message_from(channel, message).await
     }
 }
 

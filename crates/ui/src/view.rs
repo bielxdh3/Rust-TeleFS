@@ -14,7 +14,7 @@ use crate::{
 use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, vec2};
 use qrcodegen::{QrCode, QrCodeEcc};
 use std::hash::{Hash, Hasher};
-use telefs_ipc::protocol::{DriveInfo, DriveState};
+use telefs_ipc::protocol::{ChatKind, DriveInfo, DriveState};
 
 /// Ephemeral presentation data. The QR URL is never retained: only a non-reversible hash and its
 /// rendered texture remain while the token is current. Clearing the login step drops the texture.
@@ -1110,33 +1110,152 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     page_heading(
         ui,
         "Sync & backup",
-        "Publish and restore verified catalog snapshots for each drive.",
+        "Keep a restorable catalog, import selected conversations, and route folders to channels.",
     );
     widgets::banner(
         ui,
         widgets::Tone::Accent,
         widgets::icon::INFO,
-        "Catalog snapshots are explicit",
-        "Create a snapshot after important changes. Restoring replaces the local catalog of a stopped drive with the newest remote snapshot.",
-        |_| {},
-    );
-    ui.add_space(theme::space::L);
-    widgets::banner(
-        ui,
-        widgets::Tone::Neutral,
-        widgets::icon::SYNC,
-        "Conversation import and scheduled sync",
-        "This agent currently provides catalog snapshot and restore operations. Selected-chat import, schedules, and folder mapping are not available in the current agent protocol.",
+        "Automatic catalog history",
+        "Catalog snapshots include the folder routing map so another PC can reopen the same remote data. File transfers continue independently of the snapshot schedule.",
         |_| {},
     );
     ui.add_space(theme::space::L);
 
+    ui.horizontal_wrapped(|ui| {
+        widgets::title(ui, "Conversation imports", 19.0);
+        if widgets::button(
+            ui,
+            widgets::Kind::Secondary,
+            Some(widgets::icon::SYNC),
+            "Refresh chats and routes",
+            !model.is_busy(&Busy::AvailableChats) && !model.is_busy(&Busy::ImportedChats),
+        )
+        .clicked()
+        {
+            actions.push(Action::RefreshSyncData);
+        }
+    });
+    ui.add_space(theme::space::S);
+    widgets::card(ui, |ui| {
+        widgets::title(ui, "Import one selected chat", 16.0);
+        ui.add_space(theme::space::XS);
+        widgets::muted(
+            ui,
+            "Imported chats are read-only listings. Choose the source explicitly; TeleFS does not scan your other conversations.",
+        );
+        ui.add_space(theme::space::M);
+        if model.is_busy(&Busy::AvailableChats) {
+            widgets::small_muted(ui, "Loading Telegram chats…");
+        } else if model.available_chats.is_empty() {
+            widgets::small_muted(ui, "No chat choices are loaded. Refresh to try again.");
+        } else {
+            let selected_name = model
+                .selected_import_chat
+                .and_then(|id| model.available_chats.iter().find(|chat| chat.id == id))
+                .map(|chat| format!("{} · {}", chat.title, chat_kind_label(chat.kind)))
+                .unwrap_or_else(|| "Choose a Telegram chat".into());
+            let mut selected = model.selected_import_chat;
+            egui::ComboBox::new("sync-import-chat", "Telegram chat")
+                .selected_text(selected_name)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, None, "Choose a chat");
+                    for chat in &model.available_chats {
+                        ui.selectable_value(
+                            &mut selected,
+                            Some(chat.id),
+                            format!("{} · {}", chat.title, chat_kind_label(chat.kind)),
+                        );
+                    }
+                });
+            if selected != model.selected_import_chat {
+                actions.push(Action::SelectImportChat(selected));
+            }
+            ui.add_space(theme::space::S);
+            let already_imported =
+                selected.is_some_and(|id| model.imported_chats.iter().any(|chat| chat.id == id));
+            if widgets::button(
+                ui,
+                widgets::Kind::Primary,
+                Some(widgets::icon::ADD),
+                if selected.is_some_and(|id| model.is_busy(&Busy::ChatImport(id))) {
+                    "Importing…"
+                } else if already_imported {
+                    "Already imported"
+                } else {
+                    "Import selected chat"
+                },
+                selected.is_some_and(|id| !model.is_busy(&Busy::ChatImport(id)))
+                    && !already_imported,
+            )
+            .clicked()
+                && let Some(id) = selected
+            {
+                actions.push(Action::ImportChat(id));
+            }
+        }
+    });
+    ui.add_space(theme::space::M);
+
+    if model.imported_chats.is_empty() {
+        if model.is_busy(&Busy::ImportedChats) {
+            widgets::small_muted(ui, "Loading imported chat listings…");
+        } else {
+            widgets::small_muted(
+                ui,
+                "Imported chats will appear here with their remote documents.",
+            );
+        }
+    }
+    for chat in &model.imported_chats {
+        let id = chat.id;
+        widgets::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                widgets::title(ui, &chat.title, 16.0);
+                widgets::badge(ui, "READ ONLY", widgets::Tone::Neutral);
+                widgets::small_muted(ui, chat_kind_label(chat.kind));
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::DOCUMENT),
+                    if model.is_busy(&Busy::ChatDocuments(id)) {
+                        "Loading files…"
+                    } else {
+                        "List remote files"
+                    },
+                    !model.is_busy(&Busy::ChatDocuments(id)),
+                )
+                .clicked()
+                {
+                    actions.push(Action::LoadChatDocuments(id));
+                }
+            });
+            if let Some(documents) = model.chat_documents.get(&id) {
+                ui.add_space(theme::space::S);
+                if documents.is_empty() {
+                    widgets::small_muted(ui, "No remote documents were returned for this chat.");
+                } else {
+                    for document in documents {
+                        ui.horizontal(|ui| {
+                            widgets::muted(ui, &document.name);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                widgets::small_muted(ui, format::bytes(document.size));
+                            });
+                        });
+                    }
+                }
+            }
+        });
+        ui.add_space(theme::space::S);
+    }
+
+    ui.add_space(theme::space::M);
+    widgets::title(ui, "Drive snapshots and folder routes", 19.0);
+    ui.add_space(theme::space::S);
+
     if model.drives.is_empty() {
         widgets::card(ui, |ui| {
-            widgets::muted(
-                ui,
-                "Add a drive before creating or restoring a catalog snapshot.",
-            )
+            widgets::muted(ui, "Add a drive to configure snapshots and folder routes.")
         });
     }
     for drive in &model.drives {
@@ -1144,12 +1263,38 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         let snapshot = model.snapshots.get(&id);
         let snapshot_busy = model.is_busy(&Busy::Snapshot(id.clone()));
         let restore_busy = model.is_busy(&Busy::Restore(id.clone()));
+        let interval_busy = model.is_busy(&Busy::SnapshotInterval(id.clone()));
         widgets::card(ui, |ui| {
             ui.horizontal(|ui| {
                 widgets::title(ui, &drive.name, 18.0);
                 widgets::badge(ui, drive_state_label(drive.state), drive_tone(drive.state));
             });
             ui.add_space(theme::space::S);
+            ui.horizontal_wrapped(|ui| {
+                widgets::muted(ui, "Automatic snapshot interval");
+                let mut interval = drive.snapshot_interval_secs;
+                ui.add_enabled_ui(!interval_busy, |ui| {
+                    egui::ComboBox::new(("snapshot-interval", id.clone()), "Schedule")
+                        .selected_text(snapshot_interval_label(interval))
+                        .show_ui(ui, |ui| {
+                            for seconds in [300, 900, 3_600, 86_400] {
+                                ui.selectable_value(
+                                    &mut interval,
+                                    seconds,
+                                    snapshot_interval_label(seconds),
+                                );
+                            }
+                        });
+                });
+                if interval != drive.snapshot_interval_secs {
+                    actions.push(Action::SetSnapshotInterval {
+                        drive: id.clone(),
+                        interval_secs: interval,
+                    });
+                }
+            });
+            widgets::small_muted(ui, "Allowed cadence: 5 minutes to 24 hours.");
+            ui.add_space(theme::space::M);
             if let Some(snapshot) = snapshot {
                 widgets::muted(
                     ui,
@@ -1165,6 +1310,67 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 );
             }
             ui.add_space(theme::space::M);
+
+            ui.horizontal_wrapped(|ui| {
+                widgets::title(ui, "Folder upload routes", 15.0);
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::ADD),
+                    "Add route",
+                    !model.is_busy(&Busy::FolderChannels(id.clone()))
+                        && !model.is_busy(&Busy::FolderRoute(id.clone())),
+                )
+                .clicked()
+                {
+                    actions.push(Action::OpenFolderMapping {
+                        drive: id.clone(),
+                        folder: None,
+                    });
+                }
+            });
+            match model.folder_channels.get(&id) {
+                Some(routes) if routes.is_empty() => {
+                    widgets::small_muted(ui, "New files use the drive's primary Telegram channel.");
+                }
+                Some(routes) => {
+                    for route in routes {
+                        ui.horizontal_wrapped(|ui| {
+                            let channel_name = model
+                                .available_chats
+                                .iter()
+                                .find(|chat| chat.id == route.chat_id)
+                                .map(|chat| chat.title.clone())
+                                .unwrap_or_else(|| format!("Channel {}", route.channel_id));
+                            widgets::muted(ui, format!("{} → {}", route.folder, channel_name));
+                            if widgets::button(
+                                ui,
+                                widgets::Kind::Ghost,
+                                None,
+                                "Edit",
+                                !model.is_busy(&Busy::FolderRoute(id.clone())),
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::OpenFolderMapping {
+                                    drive: id.clone(),
+                                    folder: Some(route.folder.clone()),
+                                });
+                            }
+                        });
+                    }
+                }
+                None if model.is_busy(&Busy::FolderChannels(id.clone())) => {
+                    widgets::small_muted(ui, "Loading saved folder routes…");
+                }
+                None => {
+                    widgets::small_muted(ui, "Folder routes have not been loaded yet.");
+                }
+            }
+            if let Some(error) = model.card_errors.get(&id) {
+                error_message(ui, error);
+            }
+            ui.add_space(theme::space::M);
             ui.horizontal_wrapped(|ui| {
                 if widgets::button(
                     ui,
@@ -1175,7 +1381,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     } else {
                         "Create snapshot now"
                     },
-                    !snapshot_busy,
+                    drive.state == DriveState::Mounted && !snapshot_busy,
                 )
                 .clicked()
                 {
@@ -1190,7 +1396,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     } else {
                         "Restore latest snapshot"
                     },
-                    drive.state != DriveState::Mounted && !restore_busy,
+                    drive.state == DriveState::Stopped && !restore_busy,
                 )
                 .clicked()
                 {
@@ -1199,9 +1405,31 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             });
             if drive.state == DriveState::Mounted {
                 widgets::small_muted(ui, "Unmount this drive before restoring its catalog.");
+            } else if drive.state != DriveState::Stopped {
+                widgets::small_muted(ui, "Unlock this drive before restoring its catalog.");
+            } else if drive.state != DriveState::Mounted && !snapshot_busy {
+                widgets::small_muted(ui, "Mount the drive before creating a snapshot.");
             }
         });
         ui.add_space(theme::space::M);
+    }
+}
+
+fn chat_kind_label(kind: ChatKind) -> &'static str {
+    match kind {
+        ChatKind::SavedMessages => "Saved messages",
+        ChatKind::Group => "Group",
+        ChatKind::Channel => "Channel",
+    }
+}
+
+fn snapshot_interval_label(seconds: u64) -> String {
+    match seconds {
+        300 => "Every 5 minutes".into(),
+        900 => "Every 15 minutes".into(),
+        3_600 => "Every hour".into(),
+        86_400 => "Every 24 hours".into(),
+        _ => format!("Every {}", format::duration_secs(seconds)),
     }
 }
 
@@ -1570,6 +1798,12 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
 
 fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Action>) {
     let free_letters = model.env.free_letters.clone();
+    let available_channels: Vec<_> = model
+        .available_chats
+        .iter()
+        .filter(|chat| chat.kind == ChatKind::Channel)
+        .cloned()
+        .collect();
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -1649,6 +1883,64 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "The drive must be stopped. This replaces the local catalog state; unconfirmed local files are preserved for recovery.");
                         dialog_buttons(ui, actions, Action::ConfirmRestore, "Restore catalog", busy, true);
+                    }
+                    Dialog::FolderMapping {
+                        drive,
+                        folder,
+                        chat_id,
+                        error,
+                    } => {
+                        widgets::muted(
+                            ui,
+                            "Route files inside one top-level folder to a Telegram channel you can access.",
+                        );
+                        ui.add_space(theme::space::M);
+                        widgets::field(
+                            ui,
+                            "Top-level folder path",
+                            folder,
+                            "/Archive",
+                            false,
+                            80,
+                        );
+                        ui.add_space(theme::space::S);
+                        let selected_channel = chat_id
+                            .map(|id| {
+                                available_channels
+                                    .iter()
+                                    .find(|chat| chat.id == id)
+                                    .map(|chat| chat.title.clone())
+                                    .unwrap_or_else(|| format!("Unavailable channel {id}"))
+                            })
+                            .unwrap_or_else(|| "Drive primary channel".into());
+                        egui::ComboBox::new(("folder-route-channel", drive.clone()), "Upload channel")
+                            .selected_text(selected_channel)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(chat_id, None, "Drive primary channel");
+                                for chat in &available_channels {
+                                    ui.selectable_value(chat_id, Some(chat.id), &chat.title);
+                                }
+                            });
+                        widgets::small_muted(
+                            ui,
+                            "Only broadcast channels are accepted. Choosing the primary channel removes this extra route.",
+                        );
+                        if let Some(error) = error {
+                            error_message(ui, error);
+                        }
+                        let folder = folder.trim().to_owned();
+                        dialog_buttons(
+                            ui,
+                            actions,
+                            Action::SetFolderChannel {
+                                drive: drive.clone(),
+                                folder,
+                                chat_id: *chat_id,
+                            },
+                            "Save route",
+                            busy,
+                            false,
+                        );
                     }
                     Dialog::Logout => {
                         widgets::muted(ui, "Sign out of Telegram on this agent? You will need to authenticate again before mounting drives.");
@@ -1813,6 +2105,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::DisableEncryption { .. } => "Turn encryption off?",
         Dialog::ChangePassword { .. } => "Change encryption password",
         Dialog::Restore { .. } => "Restore catalog?",
+        Dialog::FolderMapping { .. } => "Route a folder to a channel",
         Dialog::Logout => "Sign out?",
         Dialog::StopAgent { .. } => "Stop the agent?",
         Dialog::CloseHint => "Keep running in the notification area",
@@ -1829,6 +2122,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::DisableEncryption { drive }
         | Dialog::ChangePassword { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),
+        Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,
         Dialog::StopAgent { .. } => Busy::Shutdown,
         Dialog::CloseHint => return false,
@@ -2043,7 +2337,10 @@ fn shortcut_page(key: egui::Key, modifiers: egui::Modifiers) -> Option<Page> {
 mod tests {
     use super::*;
     use egui_kittest::{Harness, kittest::Queryable as _};
-    use telefs_ipc::protocol::{AuthInfo, Secret};
+    use telefs_ipc::protocol::{
+        AuthInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS,
+        DriveOptions, FolderChannelInfo, ImportedChatInfo, Secret,
+    };
 
     struct TestUi {
         model: Model,
@@ -2235,5 +2532,93 @@ mod tests {
         harness.state_mut().model.auth = Some(AuthInfo::PasswordRequired { hint: None });
         harness.run();
         harness.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Telegram password");
+    }
+
+    #[test]
+    fn sync_screen_exposes_accessible_import_schedule_and_folder_route_actions() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.drives.push(DriveInfo {
+            id: "d1".into(),
+            name: "Archive".into(),
+            state: DriveState::Stopped,
+            options: DriveOptions {
+                mount_point: "X:".into(),
+                label: "TeleFS".into(),
+                cache_limit: 1_000_000_000,
+                auto_mount: false,
+            },
+            encrypted: false,
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            mounted_at: None,
+            last_error: None,
+        });
+        state.model.available_chats = vec![ChatInfo {
+            id: -1001,
+            title: "Archive channel".into(),
+            kind: ChatKind::Channel,
+        }];
+        state.model.selected_import_chat = Some(-1001);
+        state.model.imported_chats = vec![ImportedChatInfo {
+            id: -1002,
+            title: "Imported notes".into(),
+            kind: ChatKind::Group,
+        }];
+        state.model.chat_documents.insert(
+            -1002,
+            vec![ChatDocumentInfo {
+                message_id: 9,
+                name: "notes.txt".into(),
+                size: 12,
+            }],
+        );
+        state.model.folder_channels.insert(
+            "d1".into(),
+            vec![FolderChannelInfo {
+                folder: "/Archive".into(),
+                chat_id: -1001,
+                channel_id: 42,
+            }],
+        );
+
+        let mut harness = Harness::builder()
+            .with_size(vec2(1_080.0, 1_100.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+
+        harness.get_by_label("Telegram chat");
+        harness.get_by_label("Schedule");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "List remote files");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chat")
+            .click();
+        harness.run();
+        assert!(harness.state().actions.contains(&Action::ImportChat(-1001)));
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Add route")
+            .click();
+        harness.run();
+        assert!(matches!(
+            &harness.state().model.dialog,
+            Some(Dialog::FolderMapping {
+                drive,
+                folder,
+                chat_id: None,
+                ..
+            }) if drive == "d1" && folder == "/Archive-2"
+        ));
     }
 }

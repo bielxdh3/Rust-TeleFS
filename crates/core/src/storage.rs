@@ -26,6 +26,17 @@ pub trait RemoteStorage: Send + Sync + 'static {
         data: R,
     ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send;
 
+    /// Upload to the backend namespace selected for a file's first-level folder. Backends that
+    /// use one namespace can ignore it.
+    fn put_part_to<R: AsyncRead + Send + Unpin>(
+        &self,
+        _namespace: Option<String>,
+        len: u64,
+        data: R,
+    ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
+        self.put_part(len, data)
+    }
+
     fn get_range(
         &self,
         r: &RemoteRef,

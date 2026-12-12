@@ -527,10 +527,20 @@ impl Transport for GrammersTransport {
             let Some(id) = dialog.peer_id().bot_api_dialog_id() else {
                 continue;
             };
+            let channel = match dialog.peer() {
+                grammers_client::peer::Peer::Channel(channel) => {
+                    channel.raw.access_hash.map(|access_hash| ChannelRef {
+                        id: channel.raw.id,
+                        access_hash,
+                    })
+                }
+                _ => None,
+            };
             out.push(DialogInfo {
                 id,
                 title: dialog.peer().name().unwrap_or_default().to_owned(),
                 kind,
+                channel,
             });
         }
         Ok(out)

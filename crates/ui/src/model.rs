@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{Duration, Instant};
 use telefs_ipc::protocol::{
-    AuthInfo, DriveId, DriveInfo, DriveState, ErrorCode, Event, RequestBody, ResponseBody, Secret,
-    SnapshotInfo, StatusInfo, TransferInfo,
+    AuthInfo, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState, ErrorCode, Event,
+    FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
+    RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo,
 };
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
@@ -159,6 +160,13 @@ pub enum Busy {
     AddDrive,
     Drive(DriveId),
     Snapshot(DriveId),
+    AvailableChats,
+    ImportedChats,
+    FolderChannels(DriveId),
+    SnapshotInterval(DriveId),
+    ChatImport(i64),
+    ChatDocuments(i64),
+    FolderRoute(DriveId),
     Restore(DriveId),
     Unverified(DriveId),
     Logs,
@@ -225,6 +233,12 @@ pub enum Dialog {
         drive: DriveId,
         name: String,
     },
+    FolderMapping {
+        drive: DriveId,
+        folder: String,
+        chat_id: Option<i64>,
+        error: Option<String>,
+    },
     Logout,
     StopAgent {
         pending_files: u64,
@@ -290,6 +304,23 @@ pub enum Action {
         keep: bool,
     },
     // backup
+    RefreshSyncData,
+    SelectImportChat(Option<i64>),
+    ImportChat(i64),
+    LoadChatDocuments(i64),
+    SetSnapshotInterval {
+        drive: DriveId,
+        interval_secs: u64,
+    },
+    SetFolderChannel {
+        drive: DriveId,
+        folder: String,
+        chat_id: Option<i64>,
+    },
+    OpenFolderMapping {
+        drive: DriveId,
+        folder: Option<String>,
+    },
     SnapshotNow(DriveId),
     AskRestore(DriveId),
     ConfirmRestore,
@@ -354,6 +385,13 @@ enum Pending {
     ListUnverified(DriveId),
     Resolve(DriveId, String, bool),
     Snapshot(DriveId),
+    AvailableChats,
+    ImportedChats,
+    FolderChannels(DriveId),
+    ImportChat(i64),
+    ChatDocuments(i64),
+    SetSnapshotInterval(DriveId, u64),
+    SetFolderChannel(DriveId),
     Restore(DriveId),
     Logs,
     Logout,
@@ -379,6 +417,11 @@ pub struct Model {
     pub card_errors: BTreeMap<DriveId, String>,
     pub unverified: BTreeMap<DriveId, Vec<String>>,
     pub snapshots: BTreeMap<DriveId, SnapshotInfo>,
+    pub available_chats: Vec<ChatInfo>,
+    pub imported_chats: Vec<ImportedChatInfo>,
+    pub chat_documents: BTreeMap<i64, Vec<ChatDocumentInfo>>,
+    pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
+    pub selected_import_chat: Option<i64>,
     pub logs: Vec<String>,
     pub prefs: UiPrefs,
     pub env: Environment,
@@ -391,6 +434,8 @@ pub struct Model {
     next_toast: u64,
     last_refresh: Instant,
     agent_start_tried: bool,
+    available_chats_loaded: bool,
+    imported_chats_loaded: bool,
 }
 
 impl Model {
@@ -411,6 +456,11 @@ impl Model {
             card_errors: BTreeMap::new(),
             unverified: BTreeMap::new(),
             snapshots: BTreeMap::new(),
+            available_chats: Vec::new(),
+            imported_chats: Vec::new(),
+            chat_documents: BTreeMap::new(),
+            folder_channels: BTreeMap::new(),
+            selected_import_chat: None,
             logs: Vec::new(),
             prefs,
             env,
@@ -422,6 +472,8 @@ impl Model {
             next_toast: 1,
             last_refresh: now,
             agent_start_tried: false,
+            available_chats_loaded: false,
+            imported_chats_loaded: false,
         }
     }
 
@@ -621,7 +673,12 @@ impl Model {
 
     pub fn act(&mut self, action: Action) {
         match action {
-            Action::Navigate(p) => self.page = p,
+            Action::Navigate(p) => {
+                self.page = p;
+                if p == Page::Backup {
+                    self.load_sync_data(false);
+                }
+            }
             Action::Reconnect => {
                 if matches!(self.connection, Connection::Offline { .. }) {
                     self.connection = Connection::Connecting;
@@ -944,6 +1001,123 @@ impl Model {
                     Pending::Resolve(drive, path, keep),
                 );
             }
+            Action::RefreshSyncData => self.load_sync_data(true),
+            Action::SelectImportChat(chat_id) => self.selected_import_chat = chat_id,
+            Action::ImportChat(chat_id) => {
+                if !self.logged_in() {
+                    self.toast(
+                        ToastKind::Error,
+                        "Log into Telegram before importing a chat.",
+                    );
+                } else if self.busy.insert(Busy::ChatImport(chat_id)) {
+                    self.request(
+                        RequestBody::ImportChat { chat_id },
+                        Pending::ImportChat(chat_id),
+                    );
+                }
+            }
+            Action::LoadChatDocuments(chat_id) => {
+                if self.busy.insert(Busy::ChatDocuments(chat_id)) {
+                    self.request(
+                        RequestBody::ListImportedChatDocuments { chat_id },
+                        Pending::ChatDocuments(chat_id),
+                    );
+                }
+            }
+            Action::SetSnapshotInterval {
+                drive,
+                interval_secs,
+            } => {
+                if !(MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS)
+                    .contains(&interval_secs)
+                {
+                    self.toast(
+                        ToastKind::Error,
+                        "Snapshot intervals must be between 5 minutes and 24 hours.",
+                    );
+                } else if self.drive(&drive).is_some()
+                    && self.busy.insert(Busy::SnapshotInterval(drive.clone()))
+                {
+                    self.card_errors.remove(&drive);
+                    self.request(
+                        RequestBody::SetSnapshotInterval {
+                            drive: drive.clone(),
+                            interval_secs,
+                        },
+                        Pending::SetSnapshotInterval(drive, interval_secs),
+                    );
+                }
+            }
+            Action::SetFolderChannel {
+                drive,
+                folder,
+                chat_id,
+            } => {
+                let request = RequestBody::SetFolderChannel {
+                    drive: drive.clone(),
+                    folder,
+                    chat_id,
+                };
+                if let Err(message) = request.validate() {
+                    if let Some(Dialog::FolderMapping {
+                        drive: dialog_drive,
+                        error,
+                        ..
+                    }) = &mut self.dialog
+                    {
+                        if *dialog_drive == drive {
+                            *error = Some(message);
+                        } else {
+                            self.toast(ToastKind::Error, message);
+                        }
+                    } else {
+                        self.toast(ToastKind::Error, message);
+                    }
+                } else if !self.logged_in() {
+                    self.toast(
+                        ToastKind::Error,
+                        "Log into Telegram before changing folder routes.",
+                    );
+                } else if self.drive(&drive).is_some()
+                    && self.busy.insert(Busy::FolderRoute(drive.clone()))
+                {
+                    self.card_errors.remove(&drive);
+                    self.request(request, Pending::SetFolderChannel(drive));
+                }
+            }
+            Action::OpenFolderMapping { drive, folder } => {
+                if self.drive(&drive).is_some() {
+                    let folder = folder.unwrap_or_else(|| {
+                        let routes = self.folder_channels.get(&drive);
+                        let mut candidate = "/Archive".to_owned();
+                        let mut suffix = 2;
+                        while routes.is_some_and(|routes| {
+                            routes
+                                .iter()
+                                .any(|route| route.folder.eq_ignore_ascii_case(&candidate))
+                        }) {
+                            candidate = format!("/Archive-{suffix}");
+                            suffix += 1;
+                        }
+                        candidate
+                    });
+                    let chat_id = self
+                        .folder_channels
+                        .get(&drive)
+                        .and_then(|routes| {
+                            routes
+                                .iter()
+                                .find(|route| route.folder.eq_ignore_ascii_case(&folder))
+                        })
+                        .map(|route| route.chat_id);
+                    self.dialog = Some(Dialog::FolderMapping {
+                        drive,
+                        folder,
+                        chat_id,
+                        error: None,
+                    });
+                }
+            }
             Action::SnapshotNow(id) => {
                 if self.busy.insert(Busy::Snapshot(id.clone())) {
                     self.request(
@@ -1101,6 +1275,33 @@ impl Model {
         self.effects.push(Effect::SaveSettings(self.prefs.clone()));
     }
 
+    fn load_sync_data(&mut self, refresh: bool) {
+        if !self.logged_in() {
+            return;
+        }
+        if refresh {
+            self.available_chats_loaded = false;
+            self.imported_chats_loaded = false;
+        }
+        if !self.available_chats_loaded && self.busy.insert(Busy::AvailableChats) {
+            self.request(RequestBody::ListAvailableChats, Pending::AvailableChats);
+        }
+        if !self.imported_chats_loaded && self.busy.insert(Busy::ImportedChats) {
+            self.request(RequestBody::ListImportedChats, Pending::ImportedChats);
+        }
+        let drives: Vec<_> = self.drives.iter().map(|drive| drive.id.clone()).collect();
+        for id in drives {
+            if (refresh || !self.folder_channels.contains_key(&id))
+                && self.busy.insert(Busy::FolderChannels(id.clone()))
+            {
+                self.request(
+                    RequestBody::ListFolderChannels { drive: id.clone() },
+                    Pending::FolderChannels(id),
+                );
+            }
+        }
+    }
+
     fn refresh(&mut self) {
         if self.busy.insert(Busy::Refresh) {
             self.request(RequestBody::ListDrives, Pending::ListDrives);
@@ -1145,6 +1346,9 @@ impl Model {
                 | Dialog::ChangePassword { drive, .. },
             ) => self.is_busy(&Busy::Drive(drive.clone())),
             Some(Dialog::Restore { drive, .. }) => self.is_busy(&Busy::Restore(drive.clone())),
+            Some(Dialog::FolderMapping { drive, .. }) => {
+                self.is_busy(&Busy::FolderRoute(drive.clone()))
+            }
             Some(Dialog::Logout) => self.is_busy(&Busy::Logout),
             _ => false,
         }
@@ -1169,6 +1373,13 @@ impl Model {
                 self.busy.remove(&Busy::Login);
             }
             AuthInfo::LoggedOut => {
+                self.available_chats.clear();
+                self.imported_chats.clear();
+                self.chat_documents.clear();
+                self.folder_channels.clear();
+                self.selected_import_chat = None;
+                self.available_chats_loaded = false;
+                self.imported_chats_loaded = false;
                 if was_logged_in {
                     self.login = LoginForm::default();
                     self.page = Page::Drives;
@@ -1322,6 +1533,107 @@ impl Model {
                 }
                 Err(e) => self.fail(&id, &e),
             },
+            (Pending::AvailableChats, r) => {
+                self.busy.remove(&Busy::AvailableChats);
+                match r {
+                    Ok(ResponseBody::AvailableChats { chats }) => {
+                        self.available_chats = chats;
+                        self.available_chats_loaded = true;
+                    }
+                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                    Ok(_) => {}
+                }
+            }
+            (Pending::ImportedChats, r) => {
+                self.busy.remove(&Busy::ImportedChats);
+                match r {
+                    Ok(ResponseBody::ImportedChats { drives }) => {
+                        self.imported_chats = drives;
+                        self.imported_chats_loaded = true;
+                    }
+                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                    Ok(_) => {}
+                }
+            }
+            (Pending::FolderChannels(id), r) => {
+                self.busy.remove(&Busy::FolderChannels(id.clone()));
+                match r {
+                    Ok(ResponseBody::FolderChannels { mappings, .. }) => {
+                        self.folder_channels.insert(id.clone(), mappings);
+                    }
+                    Err(e) => self.fail(&id, &e),
+                    Ok(_) => {}
+                }
+            }
+            (Pending::ImportChat(id), r) => {
+                self.busy.remove(&Busy::ChatImport(id));
+                match r {
+                    Ok(ResponseBody::ImportedChat(chat)) => {
+                        if let Some(existing) =
+                            self.imported_chats.iter_mut().find(|c| c.id == chat.id)
+                        {
+                            *existing = chat;
+                        } else {
+                            self.imported_chats.push(chat);
+                            self.imported_chats.sort_by(|a, b| a.title.cmp(&b.title));
+                        }
+                    }
+                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                    Ok(_) => {}
+                }
+            }
+            (Pending::ChatDocuments(id), r) => {
+                self.busy.remove(&Busy::ChatDocuments(id));
+                match r {
+                    Ok(ResponseBody::ChatDocuments { documents }) => {
+                        self.chat_documents.insert(id, documents);
+                    }
+                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                    Ok(_) => {}
+                }
+            }
+            (Pending::SetSnapshotInterval(id, interval_secs), r) => {
+                self.busy.remove(&Busy::SnapshotInterval(id.clone()));
+                match r {
+                    Ok(ResponseBody::Drive(drive)) => {
+                        self.upsert(drive);
+                        self.toast(
+                            ToastKind::Success,
+                            format!(
+                                "Snapshot schedule set to {}.",
+                                format::duration_secs(interval_secs)
+                            ),
+                        );
+                    }
+                    Err(e) => self.fail(&id, &e),
+                    Ok(_) => {}
+                }
+            }
+            (Pending::SetFolderChannel(id), r) => {
+                self.busy.remove(&Busy::FolderRoute(id.clone()));
+                match r {
+                    Ok(ResponseBody::FolderChannels { mappings, .. }) => {
+                        self.folder_channels.insert(id.clone(), mappings);
+                        if matches!(&self.dialog, Some(Dialog::FolderMapping { drive, .. }) if *drive == id)
+                        {
+                            self.dialog = None;
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(Dialog::FolderMapping {
+                            drive: dialog_drive,
+                            error,
+                            ..
+                        }) = &mut self.dialog
+                            && *dialog_drive == id
+                        {
+                            *error = Some(e.message().to_owned());
+                        }
+                        self.fail(&id, &e);
+                    }
+                    Ok(_) => {}
+                }
+            }
             (Pending::Snapshot(id), r) => {
                 self.busy.remove(&Busy::Snapshot(id.clone()));
                 match r {

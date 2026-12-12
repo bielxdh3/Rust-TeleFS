@@ -214,6 +214,7 @@ impl FakeTransport {
             id: info.channel.id,
             title: info.title.clone(),
             kind: DialogKind::Channel,
+            channel: Some(info.channel),
         });
         info
     }
@@ -225,6 +226,7 @@ impl FakeTransport {
             id: g.next_id,
             title: title.into(),
             kind: DialogKind::Group,
+            channel: None,
         };
         g.dialogs.push(info.clone());
         info

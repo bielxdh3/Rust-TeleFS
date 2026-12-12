@@ -25,6 +25,9 @@ struct State {
     auth: AuthInfo,
     require_2fa: bool,
     drives: Vec<DriveInfo>,
+    available_chats: Vec<ChatInfo>,
+    imported_chats: BTreeMap<i64, ImportedChatInfo>,
+    folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
     passwords: BTreeMap<DriveId, String>,
     transfers: BTreeMap<DriveId, TransferInfo>,
     unverified: BTreeMap<DriveId, Vec<String>>,
@@ -56,6 +59,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
             auto_mount: true,
         },
         encrypted,
+        snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
         mounted_at: (state == DriveState::Mounted).then(|| mount_point.into()),
         last_error: None,
     }
@@ -76,6 +80,20 @@ impl FakeAgent {
             auth: AuthInfo::LoggedOut,
             require_2fa: false,
             drives: Vec::new(),
+            available_chats: vec![
+                ChatInfo {
+                    id: -1001,
+                    title: "Studio archive".into(),
+                    kind: ChatKind::Channel,
+                },
+                ChatInfo {
+                    id: -1002,
+                    title: "Project group".into(),
+                    kind: ChatKind::Group,
+                },
+            ],
+            imported_chats: BTreeMap::new(),
+            folder_channels: BTreeMap::new(),
             passwords: BTreeMap::new(),
             transfers: BTreeMap::new(),
             unverified: BTreeMap::new(),
@@ -236,6 +254,7 @@ impl FakeAgent {
                     state: DriveState::Stopped,
                     options: a.options,
                     encrypted: false,
+                    snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
                     mounted_at: None,
                     last_error: None,
                 };
@@ -326,6 +345,8 @@ impl FakeAgent {
                         d.mounted_at = None;
                     }
                 }
+                s.imported_chats.clear();
+                s.folder_channels.clear();
                 Ok(self.set_auth(&mut s, AuthInfo::LoggedOut))
             }
             Transfers { drive } => Ok(ResponseBody::Transfers {
@@ -445,6 +466,117 @@ impl FakeAgent {
                     ));
                 }
                 Ok(ResponseBody::Ack)
+            }
+            SetSnapshotInterval {
+                drive,
+                interval_secs,
+            } => {
+                if !(MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS)
+                    .contains(&interval_secs)
+                {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        "snapshot interval is out of range",
+                    ));
+                }
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].snapshot_interval_secs = interval_secs;
+                let d = s.drives[i].clone();
+                Ok(self.changed(&d))
+            }
+            ListAvailableChats => {
+                if !logged_in {
+                    return Err(err(ErrorCode::Unauthenticated, "log in to Telegram first"));
+                }
+                Ok(ResponseBody::AvailableChats {
+                    chats: s.available_chats.clone(),
+                })
+            }
+            ImportChat { chat_id } => {
+                if !logged_in {
+                    return Err(err(ErrorCode::Unauthenticated, "log in to Telegram first"));
+                }
+                if let Some(chat) = s.imported_chats.get(&chat_id) {
+                    return Ok(ResponseBody::ImportedChat(chat.clone()));
+                }
+                let chat = s
+                    .available_chats
+                    .iter()
+                    .find(|chat| chat.id == chat_id)
+                    .ok_or_else(|| err(ErrorCode::NotFound, "selected chat is not accessible"))?;
+                let imported = ImportedChatInfo {
+                    id: chat.id,
+                    title: chat.title.clone(),
+                    kind: chat.kind,
+                };
+                s.imported_chats.insert(chat_id, imported.clone());
+                Ok(ResponseBody::ImportedChat(imported))
+            }
+            ListImportedChats => {
+                if !logged_in {
+                    return Err(err(ErrorCode::Unauthenticated, "log in to Telegram first"));
+                }
+                Ok(ResponseBody::ImportedChats {
+                    drives: s.imported_chats.values().cloned().collect(),
+                })
+            }
+            ListImportedChatDocuments { chat_id } => {
+                if !logged_in {
+                    return Err(err(ErrorCode::Unauthenticated, "log in to Telegram first"));
+                }
+                if !s.imported_chats.contains_key(&chat_id) {
+                    return Err(err(ErrorCode::NotFound, "import the chat first"));
+                }
+                Ok(ResponseBody::ChatDocuments {
+                    documents: vec![ChatDocumentInfo {
+                        message_id: 1,
+                        name: "project-notes.txt".into(),
+                        size: 4_096,
+                    }],
+                })
+            }
+            SetFolderChannel {
+                drive,
+                folder,
+                chat_id,
+            } => {
+                Self::find(&mut s, &drive)?;
+                if !logged_in {
+                    return Err(err(ErrorCode::Unauthenticated, "log in to Telegram first"));
+                }
+                if let Some(chat_id) = chat_id {
+                    let chat = s
+                        .available_chats
+                        .iter()
+                        .find(|chat| chat.id == chat_id)
+                        .ok_or_else(|| {
+                            err(ErrorCode::NotFound, "selected channel is not accessible")
+                        })?;
+                    if chat.kind != ChatKind::Channel {
+                        return Err(err(
+                            ErrorCode::BadRequest,
+                            "folder mappings require a Telegram channel",
+                        ));
+                    }
+                    let mappings = s.folder_channels.entry(drive.clone()).or_default();
+                    mappings.retain(|mapping| !mapping.folder.eq_ignore_ascii_case(&folder));
+                    mappings.push(FolderChannelInfo {
+                        folder,
+                        chat_id,
+                        channel_id: chat_id,
+                    });
+                } else if let Some(mappings) = s.folder_channels.get_mut(&drive) {
+                    mappings.retain(|mapping| !mapping.folder.eq_ignore_ascii_case(&folder));
+                }
+                let mappings = s.folder_channels.get(&drive).cloned().unwrap_or_default();
+                Ok(ResponseBody::FolderChannels { drive, mappings })
+            }
+            ListFolderChannels { drive } => {
+                let _ = Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::FolderChannels {
+                    mappings: s.folder_channels.get(&drive).cloned().unwrap_or_default(),
+                    drive,
+                })
             }
             Diagnostics { max_lines } => {
                 let n = s.logs.len().saturating_sub(max_lines as usize);

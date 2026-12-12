@@ -1,7 +1,10 @@
 use super::*;
 use crate::backend::FakeBackend;
 use crate::forms::{GB, MountTarget};
-use telefs_ipc::protocol::{CacheInfo, DriveOptions, DriveTransfers, ErrorBody};
+use telefs_ipc::protocol::{
+    CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions,
+    DriveTransfers, ErrorBody, FolderChannelInfo, ImportedChatInfo,
+};
 
 const UNIX0: i64 = 1_800_000_000;
 
@@ -36,6 +39,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
             auto_mount: true,
         },
         encrypted: false,
+        snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
     }
@@ -950,6 +954,194 @@ fn snapshot_now_and_restore_with_confirmation() {
     assert_eq!(r.toast_texts().last().unwrap().0, ToastKind::Success);
 }
 
+#[test]
+fn opening_sync_page_loads_chat_choices_and_folder_routes() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.mark();
+
+    r.act(Action::Navigate(Page::Backup));
+
+    assert_eq!(
+        r.take_sent(),
+        vec![
+            RequestBody::ListAvailableChats,
+            RequestBody::ListImportedChats,
+            RequestBody::ListFolderChannels { drive: "d1".into() },
+        ]
+    );
+    r.reply(
+        |body| *body == RequestBody::ListAvailableChats,
+        Ok(ResponseBody::AvailableChats {
+            chats: vec![ChatInfo {
+                id: -1001,
+                title: "Archive channel".into(),
+                kind: ChatKind::Channel,
+            }],
+        }),
+    );
+    assert_eq!(r.m().available_chats[0].title, "Archive channel");
+    r.reply(
+        |body| *body == RequestBody::ListImportedChats,
+        Ok(ResponseBody::ImportedChats {
+            drives: vec![ImportedChatInfo {
+                id: -1002,
+                title: "Reference group".into(),
+                kind: ChatKind::Group,
+            }],
+        }),
+    );
+    assert_eq!(r.m().imported_chats[0].title, "Reference group");
+    r.reply(
+        |body| matches!(body, RequestBody::ListFolderChannels { drive } if drive == "d1"),
+        Ok(ResponseBody::FolderChannels {
+            drive: "d1".into(),
+            mappings: vec![FolderChannelInfo {
+                folder: "/Archive".into(),
+                chat_id: -1001,
+                channel_id: 42,
+            }],
+        }),
+    );
+    assert_eq!(r.m().folder_channels["d1"][0].channel_id, 42);
+}
+
+#[test]
+fn snapshot_interval_change_updates_the_drive_after_the_agent_acknowledges_it() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.mark();
+
+    r.act(Action::SetSnapshotInterval {
+        drive: "d1".into(),
+        interval_secs: 3_600,
+    });
+
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::SetSnapshotInterval {
+            drive: "d1".into(),
+            interval_secs: 3_600,
+        }]
+    );
+    assert!(r.m().is_busy(&Busy::SnapshotInterval("d1".into())));
+    let mut updated = drive("d1", DriveState::Stopped);
+    updated.snapshot_interval_secs = 3_600;
+    r.reply(
+        |body| matches!(body, RequestBody::SetSnapshotInterval { .. }),
+        Ok(ResponseBody::Drive(updated)),
+    );
+    assert_eq!(r.m().drive("d1").unwrap().snapshot_interval_secs, 3_600);
+    assert!(!r.m().is_busy(&Busy::SnapshotInterval("d1".into())));
+}
+
+#[test]
+fn selected_chat_import_and_document_listing_use_agent_replies() {
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+
+    r.act(Action::ImportChat(-1001));
+
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ImportChat { chat_id: -1001 }]
+    );
+    assert!(r.m().is_busy(&Busy::ChatImport(-1001)));
+    r.reply(
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001 }),
+        Ok(ResponseBody::ImportedChat(ImportedChatInfo {
+            id: -1001,
+            title: "Archive channel".into(),
+            kind: ChatKind::Channel,
+        })),
+    );
+    assert_eq!(r.m().imported_chats[0].id, -1001);
+    assert!(!r.m().is_busy(&Busy::ChatImport(-1001)));
+
+    r.act(Action::LoadChatDocuments(-1001));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::ListImportedChatDocuments { chat_id: -1001 }]
+    );
+    r.reply(
+        |body| {
+            matches!(
+                body,
+                RequestBody::ListImportedChatDocuments { chat_id: -1001 }
+            )
+        },
+        Ok(ResponseBody::ChatDocuments {
+            documents: vec![ChatDocumentInfo {
+                message_id: 9,
+                name: "notes.txt".into(),
+                size: 12,
+            }],
+        }),
+    );
+    assert_eq!(r.m().chat_documents[&-1001][0].name, "notes.txt");
+}
+
+#[test]
+fn folder_channel_selection_sends_the_mapping_and_shows_the_saved_reply() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.mark();
+
+    r.act(Action::SetFolderChannel {
+        drive: "d1".into(),
+        folder: "/Archive".into(),
+        chat_id: Some(-1001),
+    });
+
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::SetFolderChannel {
+            drive: "d1".into(),
+            folder: "/Archive".into(),
+            chat_id: Some(-1001),
+        }]
+    );
+    assert!(r.m().is_busy(&Busy::FolderRoute("d1".into())));
+    r.reply(
+        |body| matches!(body, RequestBody::SetFolderChannel { .. }),
+        Ok(ResponseBody::FolderChannels {
+            drive: "d1".into(),
+            mappings: vec![FolderChannelInfo {
+                folder: "/Archive".into(),
+                chat_id: -1001,
+                channel_id: 42,
+            }],
+        }),
+    );
+    assert_eq!(r.m().folder_channels["d1"][0].chat_id, -1001);
+    assert!(!r.m().is_busy(&Busy::FolderRoute("d1".into())));
+}
+
+#[test]
+fn editing_a_folder_route_preselects_its_saved_channel() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.c.model.folder_channels.insert(
+        "d1".into(),
+        vec![FolderChannelInfo {
+            folder: "/Archive".into(),
+            chat_id: -1001,
+            channel_id: 42,
+        }],
+    );
+
+    r.act(Action::OpenFolderMapping {
+        drive: "d1".into(),
+        folder: Some("/Archive".into()),
+    });
+
+    assert_eq!(
+        r.m().dialog,
+        Some(Dialog::FolderMapping {
+            drive: "d1".into(),
+            folder: "/Archive".into(),
+            chat_id: Some(-1001),
+            error: None,
+        })
+    );
+}
+
 // --- settings, account, agent -----------------------------------------------------------------
 
 #[test]
@@ -993,6 +1185,44 @@ fn logging_out_asks_first() {
     );
     assert_eq!(r.m().dialog, None);
     assert!(matches!(r.m().screen(), Screen::Login(_)));
+}
+
+#[test]
+fn logging_out_clears_account_scoped_chat_and_route_state() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.c.model.available_chats = vec![ChatInfo {
+        id: -1001,
+        title: "Old account source".into(),
+        kind: ChatKind::Channel,
+    }];
+    r.c.model.imported_chats = vec![ImportedChatInfo {
+        id: -1001,
+        title: "Old account source".into(),
+        kind: ChatKind::Channel,
+    }];
+    r.c.model.chat_documents.insert(-1001, vec![]);
+    r.c.model.folder_channels.insert(
+        "d1".into(),
+        vec![FolderChannelInfo {
+            folder: "/Archive".into(),
+            chat_id: -1001,
+            channel_id: 42,
+        }],
+    );
+    r.c.model.selected_import_chat = Some(-1001);
+
+    r.act(Action::AskLogout);
+    r.act(Action::ConfirmLogout);
+    r.reply(
+        |body| *body == RequestBody::AuthLogout,
+        Ok(ResponseBody::Auth(AuthInfo::LoggedOut)),
+    );
+
+    assert!(r.m().available_chats.is_empty());
+    assert!(r.m().imported_chats.is_empty());
+    assert!(r.m().chat_documents.is_empty());
+    assert!(r.m().folder_channels.is_empty());
+    assert_eq!(r.m().selected_import_chat, None);
 }
 
 #[test]

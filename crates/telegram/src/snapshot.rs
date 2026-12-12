@@ -9,8 +9,9 @@
 
 use crate::error::TgError;
 use crate::storage::{CAPTION_TAG, TelegramStorage};
-use crate::transport::Transport;
+use crate::transport::{ChannelRef, ChannelRoute, Transport};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -133,6 +134,16 @@ pub struct SnapshotRef {
     pub b3: String,
 }
 
+/// Remote storage routes needed to open a catalog on another PC. Known channels include former
+/// mappings so old catalog parts remain readable after a folder is unmapped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRouting {
+    #[serde(default)]
+    pub folder_channels: BTreeMap<String, ChannelRoute>,
+    #[serde(default)]
+    pub known_channels: Vec<ChannelRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
     pub v: u32,
@@ -142,6 +153,10 @@ pub struct Head {
     pub encrypted: bool,
     /// The previous head message and snapshot, kept as a fallback.
     pub prev: Option<(i32, SnapshotRef)>,
+    #[serde(default)]
+    pub routing: RemoteRouting,
+    #[serde(default)]
+    pub prev_routing: RemoteRouting,
 }
 
 pub struct SnapshotStore<T> {
@@ -186,6 +201,16 @@ impl<T: Transport> SnapshotStore<T> {
     /// Upload `catalog_db` as the new snapshot and move the head to it. Messages older than
     /// the previous snapshot are deleted afterwards.
     pub async fn publish(&self, catalog_db: &[u8]) -> Result<Head, SnapshotError> {
+        self.publish_with_routing(catalog_db, RemoteRouting::default())
+            .await
+    }
+
+    /// Publish a catalog and its remote folder routes as one versioned head.
+    pub async fn publish_with_routing(
+        &self,
+        catalog_db: &[u8],
+        routing: RemoteRouting,
+    ) -> Result<Head, SnapshotError> {
         let doc = encode(catalog_db, self.key.as_ref())?;
         let current = self.latest().await?;
         let (msg, b3) = self
@@ -203,6 +228,10 @@ impl<T: Transport> SnapshotStore<T> {
             },
             encrypted: self.key.is_some(),
             prev: current.as_ref().map(|(id, h)| (*id, h.snapshot.clone())),
+            routing,
+            prev_routing: current
+                .as_ref()
+                .map_or_else(RemoteRouting::default, |(_, head)| head.routing.clone()),
         };
         let text = format!(
             "{HEAD_PREFIX}{}",
@@ -232,15 +261,25 @@ impl<T: Transport> SnapshotStore<T> {
     /// The catalog database bytes of the latest intact snapshot; falls back to the previous
     /// one when the latest is damaged.
     pub async fn restore(&self) -> Result<Vec<u8>, SnapshotError> {
+        self.restore_with_routing().await.map(|(bytes, _)| bytes)
+    }
+
+    /// Restore catalog bytes together with the routes belonging to the snapshot that succeeded.
+    pub async fn restore_with_routing(&self) -> Result<(Vec<u8>, RemoteRouting), SnapshotError> {
         let (_, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
         match self.fetch(&head.snapshot).await {
             Err(
                 e @ (SnapshotError::Corrupt(_) | SnapshotError::BadFormat | SnapshotError::Decrypt),
             ) => match &head.prev {
-                Some((_, prev)) => self.fetch(prev).await.map_err(|_| e),
+                Some((_, prev)) => self
+                    .fetch(prev)
+                    .await
+                    .map(|bytes| (bytes, head.prev_routing.clone()))
+                    .map_err(|_| e),
                 None => Err(e),
             },
-            other => other,
+            Ok(bytes) => Ok((bytes, head.routing)),
+            Err(e) => Err(e),
         }
     }
 
@@ -248,7 +287,21 @@ impl<T: Transport> SnapshotStore<T> {
     /// `dest` is removed. Returns the catalog schema version.
     pub async fn restore_to(&self, dest: &Path) -> Result<u32, SnapshotError> {
         let bytes = self.restore().await?;
-        std::fs::write(dest, &bytes)?;
+        Self::write_and_verify(dest, &bytes)
+    }
+
+    /// Restore and return routing metadata from the same intact snapshot.
+    pub async fn restore_to_with_routing(
+        &self,
+        dest: &Path,
+    ) -> Result<(u32, RemoteRouting), SnapshotError> {
+        let (bytes, routing) = self.restore_with_routing().await?;
+        let schema = Self::write_and_verify(dest, &bytes)?;
+        Ok((schema, routing))
+    }
+
+    fn write_and_verify(dest: &Path, bytes: &[u8]) -> Result<u32, SnapshotError> {
+        std::fs::write(dest, bytes)?;
         match verify_catalog(dest) {
             Ok(v) => Ok(v),
             Err(e) => {

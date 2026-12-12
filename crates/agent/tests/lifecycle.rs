@@ -516,6 +516,174 @@ async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_resta
 }
 
 #[tokio::test]
+async fn imported_chat_metadata_is_removed_when_the_telegram_account_logs_out() {
+    let owner = fixture(fast(), true).await;
+    let chat = owner
+        .transport
+        .seed_channel("Private references", "read-only source");
+    assert!(matches!(
+        ok(
+            &owner.agent,
+            RequestBody::ImportChat {
+                chat_id: chat.channel.id,
+            },
+        )
+        .await,
+        ResponseBody::ImportedChat(_)
+    ));
+    let imported_file = owner.paths.imported_chats_file();
+    assert!(imported_file.exists());
+
+    assert!(matches!(
+        ok(&owner.agent, RequestBody::AuthLogout).await,
+        ResponseBody::Auth(AuthInfo::LoggedOut)
+    ));
+    assert!(!imported_file.exists());
+    assert!(matches!(
+        owner
+            .agent
+            .handle(RequestBody::ListImportedChats)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Unauthenticated
+    ));
+    owner.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn imported_chat_names_are_not_listed_without_a_telegram_session() {
+    let fx = fixture(fast(), false).await;
+    let error = fx
+        .agent
+        .handle(RequestBody::ListImportedChats)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Unauthenticated);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn folder_channel_routes_uploads_and_restore_on_a_new_pc() {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "shared", "X:").await;
+    mount(&owner.agent, &drive.id).await;
+    let volume = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    volume.mkdir("/Archive/Sub").unwrap();
+    let archive = owner
+        .transport
+        .seed_channel("Archive", "existing user channel");
+    let primary =
+        telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap()[0].channel_id;
+
+    let available = match ok(&owner.agent, RequestBody::ListAvailableChats).await {
+        ResponseBody::AvailableChats { chats } => chats,
+        other => panic!("{other:?}"),
+    };
+    let selected = available
+        .into_iter()
+        .find(|chat| chat.title == "Archive")
+        .unwrap();
+    let mapped = ok(
+        &owner.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(selected.id),
+        },
+    )
+    .await;
+    assert!(matches!(mapped, ResponseBody::FolderChannels { .. }));
+    let h = volume.create("/Archive/Sub/file.txt").unwrap();
+    volume.write(h, 0, b"routed folder bytes").await.unwrap();
+    volume.close(h).unwrap();
+    settled(&owner.agent, &drive.id).await;
+    assert!(
+        owner
+            .transport
+            .message_ids(archive.channel.id)
+            .iter()
+            .any(|id| owner
+                .transport
+                .document_bytes(archive.channel.id, *id)
+                .is_some_and(|bytes| bytes == b"routed folder bytes"))
+    );
+    assert!(!owner.transport.message_ids(primary).iter().any(|id| {
+        owner
+            .transport
+            .document_bytes(primary, *id)
+            .is_some_and(|bytes| bytes == b"routed folder bytes")
+    }));
+    ok(
+        &owner.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    owner.agent.shutdown().await;
+
+    let new_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(new_pc.path().join("agent"));
+    let (agent, mounter) = build(&paths, &owner.transport, fast());
+    agent.start().await;
+    let adopted = match ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(primary),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&agent, &adopted.id).await;
+    let restored = mounter.mounted.lock().unwrap()[0].1.clone();
+    let h = restored.open_file("/Archive/Sub/file.txt").unwrap();
+    assert_eq!(
+        restored.read(h, 0, 100).await.unwrap(),
+        b"routed folder bytes"
+    );
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn folder_channel_mapping_rejects_groups_without_saving_a_route() {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "shared", "X:").await;
+    let group = owner.transport.seed_group("not a channel");
+
+    let error = owner
+        .agent
+        .handle(RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(group.id),
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::BadRequest);
+    let mappings = match ok(
+        &owner.agent,
+        RequestBody::ListFolderChannels {
+            drive: drive.id.clone(),
+        },
+    )
+    .await
+    {
+        ResponseBody::FolderChannels { mappings, .. } => mappings,
+        other => panic!("{other:?}"),
+    };
+    assert!(mappings.is_empty());
+    owner.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn drives_need_a_login_and_unique_mount_points() {
     let fx = fixture(fast(), false).await;
     let e = fx
