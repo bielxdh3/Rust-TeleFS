@@ -66,6 +66,9 @@ struct Running<T: Transport> {
     volume: Option<Vol<T>>,
     storage: Option<TelegramStorage<T>>,
     mount: Option<Box<dyn MountHandle>>,
+    /// An unmount that outlived its deadline: the mount point and the blocking task, which still
+    /// owns the mount. The drive counts as mounted until the task has finished.
+    unmounting: Option<(String, JoinHandle<bool>)>,
     key: Option<MasterKey>,
     cancel: Option<CancellationToken>,
     /// Given to the storage; fired only after the final flush (cancelling it earlier would refuse the flush).
@@ -155,6 +158,7 @@ impl<T: Transport> Running<T> {
             volume: None,
             storage: None,
             mount: None,
+            unmounting: None,
             key: None,
             cancel: None,
             storage_cancel: None,
@@ -163,6 +167,28 @@ impl<T: Transport> Running<T> {
             removed: false,
         }
     }
+
+    /// Mounted, or still unmounting.
+    fn active(&self) -> bool {
+        self.mount.is_some() || self.unmounting.is_some()
+    }
+
+    fn mount_point(&self) -> Option<String> {
+        match (&self.mount, &self.unmounting) {
+            (Some(m), _) => Some(m.mount_point()),
+            (None, Some((p, _))) => Some(p.clone()),
+            (None, None) => None,
+        }
+    }
+}
+
+/// How [`Agent::stop_drive`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Unmounted (if it was mounted) and flushed; `drained` is false if open handles were cut.
+    Done { drained: bool },
+    /// The unmount did not finish before the deadline and is still running.
+    InProgress,
 }
 
 impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
@@ -276,7 +302,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn info(&self, d: &Drive<T>) -> DriveInfo {
         let rec = lock(&d.rec).clone();
         let run = d.run.lock().await;
-        let state = if run.mount.is_some() {
+        let state = if run.active() {
             DriveState::Mounted
         } else if rec.encrypted && run.key.is_none() {
             DriveState::Locked
@@ -291,7 +317,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             state,
             options: rec.options,
             encrypted: rec.encrypted,
-            mounted_at: run.mount.as_ref().map(|m| m.mount_point()),
+            mounted_at: run.mount_point(),
             last_error: run.last_error.clone(),
         }
     }
@@ -324,6 +350,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let mut run = d.run.lock().await;
         if run.removed {
             return Err(err(ErrorCode::NotFound, "no such drive"));
+        }
+        if run.unmounting.is_some() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "the previous unmount is still in progress; unmount again to wait for it",
+            ));
         }
         if run.mount.is_some() {
             return Ok(());
@@ -452,8 +484,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         vec![work, snap]
     }
 
-    /// Stop background work, unmount, then try one last upload pass within `budget`.
-    async fn stop_drive(d: &Arc<Drive<T>>, budget: Duration) -> bool {
+    /// Stop background work, unmount, then try one last upload pass within `budget`. If the
+    /// unmount does not finish in time it keeps running and is waited for by the next call; the
+    /// volume stays in place meanwhile (the mount still serves it).
+    async fn stop_drive(d: &Arc<Drive<T>>, budget: Duration) -> Stop {
         let deadline = Instant::now() + budget;
         let mut run = d.run.lock().await;
         if let Some(c) = run.cancel.take() {
@@ -466,14 +500,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         }
         let mut drained = true;
-        if let Some(mut m) = run.mount.take() {
+        let pending = match run.mount.take() {
+            Some(mut m) => {
+                let point = m.mount_point();
+                let left = deadline.saturating_duration_since(Instant::now());
+                Some((point, tokio::task::spawn_blocking(move || m.unmount(left))))
+            }
+            None => run.unmounting.take(),
+        };
+        if let Some((point, mut task)) = pending {
             let left = deadline.saturating_duration_since(Instant::now());
-            let r =
-                tokio::time::timeout(left, tokio::task::spawn_blocking(move || m.unmount(left)))
-                    .await;
-            drained = matches!(r, Ok(Ok(true)));
-            if r.is_err() {
-                tracing::warn!("unmount did not finish in time");
+            match tokio::time::timeout(left, &mut task).await {
+                Ok(r) => drained = matches!(r, Ok(true)),
+                Err(_) => {
+                    tracing::warn!("unmount of {point} did not finish in time; still in progress");
+                    run.unmounting = Some((point, task));
+                    return Stop::InProgress;
+                }
             }
         }
         if let Some(vol) = run.volume.take() {
@@ -488,7 +531,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Some(c) = run.storage_cancel.take() {
             c.cancel();
         }
-        drained
+        Stop::Done { drained }
     }
 
     /// Graceful shutdown: every drive is flushed and unmounted within `timings.shutdown_timeout`.
@@ -502,7 +545,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // Drives are independent: stop them in parallel, each within the full budget.
         let mut set = tokio::task::JoinSet::new();
         for d in all {
-            set.spawn(async move { Self::stop_drive(&d, budget).await });
+            set.spawn(async move {
+                if Self::stop_drive(&d, budget).await == Stop::InProgress {
+                    tracing::warn!("exiting while an unmount is still in progress");
+                }
+            });
         }
         while set.join_next().await.is_some() {}
         tracing::info!("agent stopped");
@@ -594,7 +641,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if run.removed {
             return Err(err(ErrorCode::NotFound, "no such drive"));
         }
-        if run.mount.is_some() {
+        if run.active() {
             return Err(err(ErrorCode::Conflict, "unmount the drive first"));
         }
         // Marked and unregistered under the lifecycle lock, so a Mount that already holds this
@@ -665,7 +712,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     ) -> Result<ResponseBody, ErrorBody> {
         let d = self.need_drive(id)?;
         let mut run = d.run.lock().await;
-        if run.mount.is_some() {
+        if run.active() {
             return Err(err(
                 ErrorCode::Conflict,
                 "unmount the drive before changing encryption",
@@ -727,7 +774,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let d = self.need_drive(id)?;
         let rec = lock(&d.rec).clone();
         let run = d.run.lock().await;
-        if run.mount.is_some() {
+        if run.active() {
             return Err(err(
                 ErrorCode::Conflict,
                 "unmount the drive before restoring",
@@ -836,7 +883,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let all: Vec<_> = lock(&self.drives).values().cloned().collect();
                 let mut mounted = 0;
                 for d in &all {
-                    if d.run.lock().await.mount.is_some() {
+                    if d.run.lock().await.active() {
                         mounted += 1;
                     }
                 }
@@ -866,8 +913,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             Unmount { drive } => {
                 let d = self.need_drive(&drive)?;
-                Self::stop_drive(&d, self.timings.shutdown_timeout).await;
+                let stop = Self::stop_drive(&d, self.timings.shutdown_timeout).await;
                 self.emit_drive(&d).await;
+                if stop == Stop::InProgress {
+                    return Err(err(
+                        ErrorCode::Conflict,
+                        "the unmount is still in progress (files may be open); unmount again to wait for it",
+                    ));
+                }
                 Ok(ResponseBody::Drive(self.info(&d).await))
             }
             AuthStatus => Ok(ResponseBody::Auth(map_auth(&self.auth.state()))),
