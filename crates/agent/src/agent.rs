@@ -2,6 +2,7 @@
 //!
 //! No lock is held across an `.await` except a drive's own `run` mutex (operations on ONE drive
 //! are serialised on purpose); the drive map is a plain mutex only held for short lookups.
+//! `persist` serialises writing the registry file (no `.await` while it is held).
 
 use crate::config::Paths;
 use crate::drive::{
@@ -86,6 +87,9 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     timings: Timings,
     events: broadcast::Sender<Event>,
     drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
+    /// Held from reading the registry to renaming the file into place, so a slower writer can
+    /// never replace a newer drives.json with an older view (all writers share one temp file).
+    persist: Mutex<()>,
     started: Instant,
     shutting_down: CancellationToken,
     qr: Mutex<Option<CancellationToken>>,
@@ -196,6 +200,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             timings,
             events,
             drives: Mutex::new(map),
+            persist: Mutex::new(()),
             started: Instant::now(),
             shutting_down: CancellationToken::new(),
             qr: Mutex::new(None),
@@ -252,6 +257,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 
     fn save(&self) -> Result<(), ErrorBody> {
+        let _persist = lock(&self.persist);
         let recs: Vec<DriveRecord> = lock(&self.drives)
             .values()
             .map(|d| lock(&d.rec).clone())
@@ -497,21 +503,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     // ----- request handlers -----
 
+    fn mount_point_taken(drives: &BTreeMap<String, Arc<Drive<T>>>, mount_point: &str) -> bool {
+        drives.values().any(|d| {
+            lock(&d.rec)
+                .options
+                .mount_point
+                .eq_ignore_ascii_case(mount_point)
+        })
+    }
+
     async fn add_drive(&self, a: AddDrive) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
-        {
-            let drives = lock(&self.drives);
-            if drives.values().any(|d| {
-                lock(&d.rec)
-                    .options
-                    .mount_point
-                    .eq_ignore_ascii_case(&a.options.mount_point)
-            }) {
-                return Err(err(
-                    ErrorCode::Conflict,
-                    "another drive already uses that mount point",
-                ));
-            }
+        if Self::mount_point_taken(&lock(&self.drives), &a.options.mount_point) {
+            return Err(err(
+                ErrorCode::Conflict,
+                "another drive already uses that mount point",
+            ));
         }
         let cm = ChannelManager::new(self.transport.clone());
         let channel = match a.channel {
@@ -557,7 +564,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             rec: Mutex::new(rec.clone()),
             run: tokio::sync::Mutex::new(Running::empty()),
         });
-        lock(&self.drives).insert(rec.id.clone(), d.clone());
+        {
+            // checked again: another add may have taken the mount point while the channel was made
+            let mut drives = lock(&self.drives);
+            if Self::mount_point_taken(&drives, &rec.options.mount_point) {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "another drive already uses that mount point",
+                ));
+            }
+            drives.insert(rec.id.clone(), d.clone());
+        }
         self.save()?;
         let info = self.info(&d).await;
         self.emit(Event::Drive(info.clone()));
