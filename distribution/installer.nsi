@@ -101,14 +101,54 @@ FunctionEnd
 Section "Uninstall"
   SetShellVarContext current
   SetRegView 64
+
+  IfFileExists "$INSTDIR\telefs-agent.exe" 0 un_agent_stopped
+  ClearErrors
+  ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown --data-dir "$APPDATA\TeleFS"' $0
+  IfErrors un_stop_failed
+  StrCmp $0 0 un_agent_stopped un_stop_failed
+
+un_agent_stopped:
+  ClearErrors
+  Delete "$INSTDIR\telefs-fs-host.exe"
+  IfErrors un_files_locked
+  IfFileExists "$INSTDIR\telefs-fs-host.exe" un_files_locked
+
+  ClearErrors
+  Delete "$INSTDIR\telefs-agent.exe"
+  IfErrors un_files_locked
+  IfFileExists "$INSTDIR\telefs-agent.exe" un_files_locked
+
+  ClearErrors
+  Delete "$INSTDIR\README.txt"
+  IfErrors un_files_locked
+  IfFileExists "$INSTDIR\README.txt" un_files_locked
+
+  ${If} $DeleteUserData == 1
+    IfFileExists "$APPDATA\TeleFS" 0 un_data_removed
+    ClearErrors
+    RMDir /r "$APPDATA\TeleFS"
+    IfErrors un_files_locked
+    IfFileExists "$APPDATA\TeleFS" un_files_locked
+un_data_removed:
+  ${EndIf}
+
+  ClearErrors
+  Delete "$INSTDIR\Uninstall.exe"
+  IfErrors un_files_locked
+  IfFileExists "$INSTDIR\Uninstall.exe" un_files_locked
+  Goto un_files_removed
+
+un_stop_failed:
+  MessageBox MB_ICONSTOP|MB_OK "TeleFS could not stop its agent. No files or registry entries were removed; close TeleFS and retry the uninstall."
+  Abort
+
+un_files_locked:
+  MessageBox MB_ICONSTOP|MB_OK "TeleFS could not remove one or more files. The uninstall entry and uninstaller are still available; close TeleFS and retry."
+  Abort
+
+un_files_removed:
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS"
-  Delete "$INSTDIR\telefs-agent.exe"
-  Delete "$INSTDIR\telefs-fs-host.exe"
-  Delete "$INSTDIR\README.txt"
-  Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
-  ${If} $DeleteUserData == 1
-    RMDir /r "$APPDATA\TeleFS"
-  ${EndIf}
 SectionEnd

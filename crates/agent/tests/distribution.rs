@@ -4,9 +4,29 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::time::Duration;
+#[cfg(windows)]
+use std::{hash::Hash, hash::Hasher};
 use telefs_agent::distribution::{
     UpdateCheck, check_for_updates, copy_legacy_backup, preview_legacy_backup, user_install_paths,
 };
+#[cfg(windows)]
+use telefs_ipc::conn::{Handler, serve_connection};
+#[cfg(windows)]
+use telefs_ipc::pipe::PipeListener;
+#[cfg(windows)]
+use telefs_ipc::protocol::{ErrorBody, ErrorCode, Event, RequestBody, ResponseBody};
+#[cfg(windows)]
+use tokio::sync::broadcast;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CreateMutexW;
 
 #[test]
 fn install_and_data_paths_stay_in_the_current_users_profile() {
@@ -246,4 +266,184 @@ fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
                 .find("Section -ClearAutostartIfUnchecked")
                 .unwrap()
     );
+}
+
+#[test]
+fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let stop_agent = uninstall.find("--shutdown --data-dir").unwrap();
+    let host = uninstall
+        .find("Delete \"$INSTDIR\\telefs-fs-host.exe\"")
+        .unwrap();
+    let agent = uninstall
+        .find("Delete \"$INSTDIR\\telefs-agent.exe\"")
+        .unwrap();
+    let readme = uninstall.find("Delete \"$INSTDIR\\README.txt\"").unwrap();
+    let uninstaller = uninstall
+        .find("Delete \"$INSTDIR\\Uninstall.exe\"")
+        .unwrap();
+    let files_removed = uninstall.find("un_files_removed:").unwrap();
+    let run_entry = uninstall
+        .find(
+            "DeleteRegValue HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Run\" \"TeleFS\"",
+        )
+        .unwrap();
+    let uninstall_entry = uninstall
+        .find(
+            "DeleteRegKey HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TeleFS\"",
+        )
+        .unwrap();
+
+    assert!(stop_agent < host && host < agent && agent < readme && readme < uninstaller);
+    assert!(
+        uninstaller < files_removed && files_removed < run_entry && run_entry < uninstall_entry
+    );
+    assert!(uninstall.contains("IfErrors un_stop_failed"));
+    assert!(uninstall.matches("IfErrors un_files_locked").count() >= 4);
+    let stop_failure = uninstall
+        .split_once("un_stop_failed:")
+        .unwrap()
+        .1
+        .split_once("un_files_locked:")
+        .unwrap()
+        .0;
+    let file_failure = uninstall
+        .split_once("un_files_locked:")
+        .unwrap()
+        .1
+        .split_once("un_files_removed:")
+        .unwrap()
+        .0;
+    assert!(stop_failure.contains("Abort"));
+    assert!(file_failure.contains("Abort"));
+}
+
+#[cfg(windows)]
+struct ShutdownOnly {
+    requested: Arc<AtomicBool>,
+    events: broadcast::Sender<Event>,
+}
+
+#[cfg(windows)]
+impl Handler for ShutdownOnly {
+    async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+        match body {
+            RequestBody::Shutdown => {
+                self.requested.store(true, Ordering::SeqCst);
+                Ok(ResponseBody::Ack)
+            }
+            _ => Err(ErrorBody::new(
+                ErrorCode::Unsupported,
+                "only shutdown is supported",
+            )),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+}
+
+#[cfg(windows)]
+struct AgentMutexGuard(isize);
+
+#[cfg(windows)]
+impl Drop for AgentMutexGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0 as _);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn hold_agent_mutex(root: &Path) -> AgentMutexGuard {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    root.to_string_lossy().to_lowercase().hash(&mut hasher);
+    let name: Vec<u16> = format!("Local\\TeleFS-Agent-{:016x}", hasher.finish())
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    assert!(!mutex.is_null(), "test agent mutex should be created");
+    assert_ne!(
+        unsafe { GetLastError() },
+        ERROR_ALREADY_EXISTS,
+        "the test data directory must not already be locked"
+    );
+    AgentMutexGuard(mutex as isize)
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uninstall_shutdown_requests_graceful_stop_and_waits_for_agent_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("agent-data");
+    std::fs::create_dir(&data_dir).unwrap();
+    let agent_mutex = hold_agent_mutex(&data_dir);
+    let pipe_name = format!(r"\\.\pipe\telefs-uninstall-test-{}", std::process::id());
+    let mut listener = PipeListener::bind(&pipe_name).unwrap();
+    let requested = Arc::new(AtomicBool::new(false));
+    let handler = Arc::new(ShutdownOnly {
+        requested: requested.clone(),
+        events: broadcast::channel(4).0,
+    });
+    let server = tokio::spawn(async move {
+        let connection = listener.accept().await.unwrap();
+        serve_connection(connection, handler).await;
+    });
+
+    let agent = env!("CARGO_BIN_EXE_telefs-agent");
+    let mut child = Command::new(agent)
+        .args([
+            "--shutdown",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--pipe-name",
+            &pipe_name,
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if requested.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("shutdown command exited before requesting shutdown: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("shutdown command should request graceful agent shutdown");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the shutdown command must wait for the agent to exit"
+    );
+
+    drop(agent_mutex);
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("shutdown command should finish after the agent exits");
+    assert!(status.success(), "shutdown command failed with {status}");
+    server.await.unwrap();
 }
