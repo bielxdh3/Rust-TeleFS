@@ -574,19 +574,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         vec![work, snap]
     }
 
-    /// Stop background work, unmount, then try one last upload pass within `budget`. If the
-    /// unmount does not finish in time it keeps running and is waited for by the next call; the
-    /// volume stays in place meanwhile (the mount still serves it).
+    /// Stop background work, unmount, then try one last upload pass within `budget`. If background
+    /// work or the unmount does not finish in time, it keeps running and is waited for by the next
+    /// call; the volume stays in place meanwhile (the mount still serves it).
     async fn stop_drive(d: &Arc<Drive<T>>, budget: Duration) -> Stop {
         let deadline = Instant::now() + budget;
         let mut run = d.run.lock().await;
         if let Some(c) = run.cancel.take() {
             c.cancel();
         }
-        for t in run.tasks.drain(..) {
+        let mut tasks = std::mem::take(&mut run.tasks).into_iter();
+        while let Some(mut t) = tasks.next() {
             let left = deadline.saturating_duration_since(Instant::now());
-            if tokio::time::timeout(left, t).await.is_err() {
-                tracing::warn!("a background task did not stop in time");
+            if tokio::time::timeout(left, &mut t).await.is_err() {
+                tracing::warn!("a background task did not stop in time; still in progress");
+                run.tasks.push(t);
+                run.tasks.extend(tasks);
+                return Stop::InProgress;
             }
         }
         let mut drained = true;

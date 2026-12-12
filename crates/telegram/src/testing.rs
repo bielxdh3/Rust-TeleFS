@@ -141,6 +141,10 @@ impl FakeTransport {
         self.g().calls.get(op).copied().unwrap_or(0)
     }
 
+    pub fn in_flight(&self, op: &'static str) -> u64 {
+        self.g().inflight.get(op).copied().unwrap_or(0)
+    }
+
     /// `(offset, limit, dc)` of every `get_file`.
     pub fn file_requests(&self) -> Vec<(u64, u32, Option<i32>)> {
         self.g().file_requests.clone()

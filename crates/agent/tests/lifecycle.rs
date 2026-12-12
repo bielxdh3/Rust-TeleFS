@@ -794,6 +794,48 @@ async fn an_unmount_past_its_deadline_is_reported_in_progress() {
     fx.agent.shutdown().await;
 }
 
+/// Regression (review 4899252932): a snapshot already publishing when unmount starts must keep
+/// the drive mounted until that publication finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unmount_stays_in_progress_while_a_snapshot_is_publishing() {
+    let mut t = fast();
+    t.snapshot_every = Duration::from_millis(200);
+    t.shutdown_timeout = Duration::from_millis(150);
+    let fx = fixture(t, true).await;
+    let mount_point = fx._dir.path().join("mount");
+    std::fs::create_dir(&mount_point).unwrap();
+    let d = add(&fx.agent, "v", mount_point.to_str().unwrap()).await;
+    mount(&fx.agent, &d.id).await;
+    fx.transport.set_latency(Duration::from_secs(5));
+    *fx.mounter.unmount_delay.lock().unwrap() = Duration::from_millis(10);
+
+    eventually("the snapshot upload to start", || async {
+        fx.transport.calls("send_document") > 0
+    })
+    .await;
+
+    for _ in 0..2 {
+        let result = fx
+            .agent
+            .handle(RequestBody::Unmount {
+                drive: d.id.clone(),
+            })
+            .await;
+        assert!(
+            fx.transport.in_flight("send_document") > 0,
+            "snapshot upload must still be in flight when unmount responds"
+        );
+        let e = result.expect_err("a snapshot publication is still running");
+        assert_eq!(e.code, ErrorCode::Conflict);
+
+        let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+            panic!()
+        };
+        assert_eq!(drives[0].state, DriveState::Mounted);
+    }
+    fx.agent.shutdown().await;
+}
+
 /// Regression (review 4895549932): if the active catalog cannot be set aside, the restore must
 /// fail and leave it in place instead of overwriting it.
 #[tokio::test]
