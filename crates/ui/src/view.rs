@@ -2694,6 +2694,101 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_and_drive_dialog_actions_have_accessible_names() {
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                logged_in_ui(),
+            );
+
+        let cases = [
+            (
+                Dialog::RemoveDrive {
+                    drive: "drive-1".into(),
+                    name: "Archive".into(),
+                },
+                egui::accesskit::Role::Button,
+                "Remove drive",
+            ),
+            (
+                Dialog::Unlock {
+                    drive: "drive-1".into(),
+                    password: crate::model::SecretText::default(),
+                    error: None,
+                },
+                egui::accesskit::Role::PasswordInput,
+                "Drive password",
+            ),
+            (
+                Dialog::DisableEncryption {
+                    drive: "drive-1".into(),
+                },
+                egui::accesskit::Role::Button,
+                "Turn encryption off",
+            ),
+            (
+                Dialog::ChangePassword {
+                    drive: "drive-1".into(),
+                    old: crate::model::SecretText::default(),
+                    new: crate::model::SecretText::default(),
+                    confirm: crate::model::SecretText::default(),
+                    error: None,
+                },
+                egui::accesskit::Role::PasswordInput,
+                "Current password",
+            ),
+            (
+                Dialog::Restore {
+                    drive: "drive-1".into(),
+                    name: "Archive".into(),
+                },
+                egui::accesskit::Role::Button,
+                "Restore catalog",
+            ),
+            (
+                Dialog::FolderMapping {
+                    drive: "drive-1".into(),
+                    folder: "/Archive".into(),
+                    chat_id: None,
+                    error: None,
+                },
+                egui::accesskit::Role::TextInput,
+                "Top-level folder path",
+            ),
+            (Dialog::Logout, egui::accesskit::Role::Button, "Sign out"),
+            (
+                Dialog::StopAgent {
+                    pending_files: 2,
+                    pending_bytes: 512,
+                },
+                egui::accesskit::Role::Button,
+                "Stop agent",
+            ),
+            (
+                Dialog::CloseHint,
+                egui::accesskit::Role::Button,
+                "Hide window",
+            ),
+        ];
+
+        for (dialog, role, name) in cases {
+            harness.state_mut().model.dialog = Some(dialog);
+            harness.run();
+            harness.get_by_role_and_label(role, name);
+        }
+    }
+
+    #[test]
     fn sync_screen_exposes_accessible_import_schedule_and_folder_route_actions() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
