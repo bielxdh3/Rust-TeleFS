@@ -1,4 +1,4 @@
-﻿//! Minimal, hand-written WinFsp FFI (layouts verified against the public WinFsp
+//! Minimal, hand-written WinFsp FFI (layouts verified against the public WinFsp
 //! headers `winfsp/winfsp.h` and `winfsp/fsctl.h`, including their static asserts:
 //! VOLUME_PARAMS = 504, VOLUME_INFO = 88, FILE_INFO = 72, DIR_INFO = 104,
 //! FSP_FILE_SYSTEM_INTERFACE = 64 pointers).
@@ -93,6 +93,8 @@ pub const VP_UNICODE_ON_DISK: u32 = 1 << 2;
 pub const VP_PERSISTENT_ACLS: u32 = 1 << 3;
 pub const VP_READ_ONLY_VOLUME: u32 = 1 << 9;
 pub const VP_FLUSH_AND_PURGE_ON_CLEANUP: u32 = 1 << 14;
+/// Per-open FileContext (each Open returns a distinct pointer and gets exactly one Close).
+pub const VP_UM_FILE_CONTEXT_IS_USER_CONTEXT2: u32 = 1 << 16;
 
 /// Opaque FSP_FILE_SYSTEM. We only need the pointer (792 bytes on x64; allocated by WinFsp).
 #[repr(C)]
@@ -160,6 +162,8 @@ extern "system" {
     fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     pub fn LocalFree(p: *mut c_void) -> *mut c_void;
     pub fn GetStdHandle(n: u32) -> *mut c_void;
+    pub fn GetCurrentProcess() -> *mut c_void;
+    pub fn TerminateProcess(h: *mut c_void, code: u32) -> i32;
 }
 #[link(name = "advapi32")]
 extern "system" {
