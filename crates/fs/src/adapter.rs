@@ -7,8 +7,10 @@
 //! Every callback body runs under `catch_unwind`: a panic becomes `STATUS_INTERNAL_ERROR`
 //! instead of unwinding into the driver.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use telefs_core::catalog::{Node, NodeKind};
 use telefs_core::error::CoreError;
@@ -31,6 +33,8 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub label: Vec<u16>,
     /// Number of live `FileCtx` (opens not yet closed); unmount waits for it to reach zero.
     pub open_count: AtomicUsize,
+    /// Owns callback contexts until Close or dispatcher shutdown.
+    pub contexts: ContextRegistry,
     /// Makes write-to-end-of-file atomic per file.
     pub append_locks: AppendLocks,
 }
@@ -39,6 +43,55 @@ pub(crate) struct FileCtx {
     handle: Handle,
     is_dir: bool,
     dirbuf: AtomicPtr<c_void>,
+}
+
+#[derive(Default)]
+pub(crate) struct ContextRegistry(Mutex<HashMap<usize, Box<FileCtx>>>);
+
+impl ContextRegistry {
+    pub(crate) fn insert(&self, context: FileCtx) -> *mut c_void {
+        let mut context = Box::new(context);
+        let ptr = (&mut *context as *mut FileCtx).cast();
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(ptr as usize, context);
+        ptr
+    }
+
+    pub(crate) fn take(&self, ptr: *mut c_void) -> Option<Box<FileCtx>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(ptr as usize))
+    }
+
+    pub(crate) fn drain_with(&self, mut release: impl FnMut(Box<FileCtx>)) -> usize {
+        let contexts = std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()));
+        let count = contexts.len();
+        for context in contexts.into_values() {
+            release(context);
+        }
+        count
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
+pub(crate) fn release_ctx<S: RemoteStorage>(
+    vol: &Volume<S>,
+    open_count: &AtomicUsize,
+    context: Box<FileCtx>,
+    delete_directory_buffer: impl FnOnce(&mut *mut c_void),
+) {
+    let _ = vol.close(context.handle);
+    let mut dirbuf = context.dirbuf.load(Ordering::Acquire);
+    delete_directory_buffer(&mut dirbuf);
+    drop(context);
+    open_count.fetch_sub(1, Ordering::AcqRel);
 }
 
 // ---- helpers -----------------------------------------------------------------------------------
@@ -93,12 +146,11 @@ fn info_of(n: &Node) -> FileInfo {
 
 fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Handle, is_dir: bool) -> *mut c_void {
     sh.open_count.fetch_add(1, Ordering::AcqRel);
-    Box::into_raw(Box::new(FileCtx {
+    sh.contexts.insert(FileCtx {
         handle,
         is_dir,
         dirbuf: AtomicPtr::new(std::ptr::null_mut()),
-    }))
-    .cast()
+    })
 }
 
 fn current_info<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<FileInfo, CoreError> {
@@ -358,13 +410,11 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
 unsafe extern "C" fn close<S: RemoteStorage>(fs: *mut FspFileSystem, c: *mut c_void) {
     let _ = run(|| unsafe {
         let sh = shared::<S>(fs);
-        // SAFETY: `c` came from `new_ctx` and WinFsp sends exactly one Close per open.
-        let c = Box::from_raw(c.cast::<FileCtx>());
-        let _ = sh.vol.close(c.handle);
-        let mut db = c.dirbuf.load(Ordering::Acquire);
-        (sh.api.FspFileSystemDeleteDirectoryBuffer)(&mut db);
-        drop(c);
-        sh.open_count.fetch_sub(1, Ordering::AcqRel);
+        if let Some(context) = sh.contexts.take(c) {
+            release_ctx(&sh.vol, &sh.open_count, context, |db| {
+                (sh.api.FspFileSystemDeleteDirectoryBuffer)(db)
+            });
+        }
         w::STATUS_SUCCESS
     });
 }
@@ -708,4 +758,50 @@ pub(crate) fn interface<S: RemoteStorage>() -> FsInterface {
     i.GetSecurity = Some(get_security::<S>);
     i.ReadDirectory = Some(read_directory::<S>);
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use telefs_core::storage::MemoryStorage;
+    use telefs_core::volume::VolumeConfig;
+
+    #[test]
+    fn draining_contexts_closes_volume_handles_and_directory_buffers() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = Volume::open(
+            &root.path().join("vol"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        volume.mkdir("/open-dir").unwrap();
+        let handle = volume.open_dir("/open-dir").unwrap();
+        let open_count = AtomicUsize::new(1);
+        let contexts = ContextRegistry::default();
+        let directory_buffer = Box::into_raw(Box::new(7_u8)).cast::<c_void>();
+        contexts.insert(FileCtx {
+            handle,
+            is_dir: true,
+            dirbuf: AtomicPtr::new(directory_buffer),
+        });
+        let deleted_buffers = AtomicUsize::new(0);
+
+        let drained = contexts.drain_with(|context| {
+            release_ctx(&volume, &open_count, context, |buffer| unsafe {
+                assert_eq!(*buffer, directory_buffer);
+                drop(Box::from_raw((*buffer).cast::<u8>()));
+                *buffer = std::ptr::null_mut();
+                deleted_buffers.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+
+        assert_eq!(drained, 1);
+        assert_eq!(contexts.len(), 0);
+        assert!(volume.fstat(handle).is_err());
+        assert_eq!(open_count.load(Ordering::SeqCst), 0);
+        assert_eq!(deleted_buffers.load(Ordering::SeqCst), 1);
+    }
 }

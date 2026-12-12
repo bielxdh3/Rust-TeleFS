@@ -87,7 +87,7 @@ pub enum MountError {
 pub struct UnmountReport {
     /// All opens were closed before the dispatcher was stopped.
     pub drained: bool,
-    /// Opens still alive when the drain timeout expired (their contexts are leaked).
+    /// Opens still alive when the drain timeout expired and then forcibly released.
     pub open_handles_left: usize,
 }
 
@@ -154,6 +154,7 @@ impl<S: RemoteStorage> Mount<S> {
             capacity: opts.capacity,
             label,
             open_count: AtomicUsize::new(0),
+            contexts: adapter::ContextRegistry::default(),
             append_locks: Default::default(),
         });
 
@@ -268,11 +269,21 @@ impl<S: RemoteStorage> Mount<S> {
         }
         let left = self.open_handles();
         let interface = self.interface.take();
-        // SAFETY: stop first (waits for in-flight callbacks), then delete (removes the mount point).
-        // After `Delete` WinFsp makes no more callbacks, so releasing the UserContext Arc is safe.
+        // SAFETY: StopDispatcher waits for in-flight callbacks and bars new ones.
+        let user = unsafe { (*self.fs).UserContext as *const Shared<S> };
         unsafe {
-            let user = (*self.fs).UserContext as *const Shared<S>;
             (self.shared.api.FspFileSystemStopDispatcher)(self.fs);
+        }
+        self.shared.contexts.drain_with(|context| {
+            adapter::release_ctx(
+                &self.shared.vol,
+                &self.shared.open_count,
+                context,
+                |buffer| unsafe { (self.shared.api.FspFileSystemDeleteDirectoryBuffer)(buffer) },
+            );
+        });
+        // SAFETY: no callbacks can access the contexts or UserContext after the dispatcher stops.
+        unsafe {
             (self.shared.api.FspFileSystemDelete)(self.fs);
             drop(Arc::from_raw(user));
         }
