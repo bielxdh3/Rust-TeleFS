@@ -1006,6 +1006,85 @@ fn opening_sync_page_loads_chat_choices_and_folder_routes() {
 }
 
 #[test]
+fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.available_chats = vec![
+        ChatInfo {
+            id: -1001,
+            title: "Archive channel".into(),
+            kind: ChatKind::Channel,
+        },
+        ChatInfo {
+            id: -1003,
+            title: "Project group".into(),
+            kind: ChatKind::Group,
+        },
+        ChatInfo {
+            id: -1005,
+            title: "Saved messages".into(),
+            kind: ChatKind::SavedMessages,
+        },
+    ];
+    r.c.model.imported_chats = vec![ImportedChatInfo {
+        id: -1005,
+        title: "Saved messages".into(),
+        kind: ChatKind::SavedMessages,
+    }];
+    r.mark();
+
+    r.act(Action::SetConversationFilter("project".into()));
+    assert_eq!(
+        r.m()
+            .filtered_available_chats()
+            .iter()
+            .map(|chat| chat.id)
+            .collect::<Vec<_>>(),
+        vec![-1003]
+    );
+    r.act(Action::SelectAllFilteredChats);
+    assert_eq!(r.m().selected_import_chats, BTreeSet::from([-1003]));
+
+    r.act(Action::SetConversationFilter(String::new()));
+    r.act(Action::SelectAllFilteredChats);
+    assert_eq!(r.m().selected_import_chats, BTreeSet::from([-1003, -1001]));
+
+    r.act(Action::ImportSelectedChats);
+    assert_eq!(
+        r.take_sent(),
+        vec![
+            RequestBody::ImportChat { chat_id: -1003 },
+            RequestBody::ImportChat { chat_id: -1001 },
+        ]
+    );
+    assert!(r.m().is_busy(&Busy::ChatImport(-1003)));
+    assert!(r.m().is_busy(&Busy::ChatImport(-1001)));
+
+    r.act(Action::ImportSelectedChats);
+    assert!(r.sent().is_empty(), "in-flight imports are not duplicated");
+
+    r.reply(
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1003 }),
+        Ok(ResponseBody::ImportedChat(ImportedChatInfo {
+            id: -1003,
+            title: "Project group".into(),
+            kind: ChatKind::Group,
+        })),
+    );
+    assert!(!r.m().selected_import_chats.contains(&-1003));
+    assert!(r.m().selected_import_chats.contains(&-1001));
+    r.reply(
+        |body| matches!(body, RequestBody::ImportChat { chat_id: -1001 }),
+        Ok(ResponseBody::ImportedChat(ImportedChatInfo {
+            id: -1001,
+            title: "Archive channel".into(),
+            kind: ChatKind::Channel,
+        })),
+    );
+    assert!(r.m().selected_import_chats.is_empty());
+    assert_eq!(r.m().imported_chats.len(), 3);
+}
+
+#[test]
 fn snapshot_interval_change_updates_the_drive_after_the_agent_acknowledges_it() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     r.mark();
@@ -1209,7 +1288,8 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
             channel_id: 42,
         }],
     );
-    r.c.model.selected_import_chat = Some(-1001);
+    r.c.model.conversation_filter = "old account".into();
+    r.c.model.selected_import_chats.insert(-1001);
 
     r.act(Action::AskLogout);
     r.act(Action::ConfirmLogout);
@@ -1222,7 +1302,8 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
     assert!(r.m().imported_chats.is_empty());
     assert!(r.m().chat_documents.is_empty());
     assert!(r.m().folder_channels.is_empty());
-    assert_eq!(r.m().selected_import_chat, None);
+    assert!(r.m().conversation_filter.is_empty());
+    assert!(r.m().selected_import_chats.is_empty());
 }
 
 #[test]
@@ -1248,6 +1329,44 @@ fn stopping_the_agent_warns_about_unfinished_uploads() {
     );
     r.act(Action::ConfirmStopAgent);
     assert_eq!(r.sent(), vec![RequestBody::Shutdown]);
+    assert!(!r.m().quitting);
+    r.reply(|body| *body == RequestBody::Shutdown, Ok(ResponseBody::Ack));
+    assert!(r.m().quitting);
+    assert_eq!(r.effects(), vec![Effect::Quit]);
+}
+
+#[test]
+fn quitting_from_the_tray_confirms_pending_work_and_waits_for_agent_shutdown() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.event(Event::Transfers(DriveTransfers {
+        drive: "d1".into(),
+        stats: TransferInfo {
+            uploading: 1,
+            queued: 2,
+            pending_bytes: 9_000,
+            ..TransferInfo::default()
+        },
+    }));
+    r.mark();
+
+    r.act(Action::Tray(TrayCommand::Quit));
+
+    assert_eq!(
+        r.m().dialog,
+        Some(Dialog::StopAgent {
+            pending_files: 3,
+            pending_bytes: 9_000,
+        })
+    );
+    assert!(r.sent().is_empty(), "shutdown waits for user confirmation");
+
+    r.act(Action::ConfirmStopAgent);
+    assert_eq!(r.sent(), vec![RequestBody::Shutdown]);
+    assert!(!r.m().quitting, "keep the UI open until the agent replies");
+
+    r.reply(|body| *body == RequestBody::Shutdown, Ok(ResponseBody::Ack));
+    assert!(r.m().quitting);
+    assert_eq!(r.effects(), vec![Effect::Quit]);
 }
 
 #[test]
@@ -1287,11 +1406,17 @@ fn closing_the_window_hides_it_and_explains_that_once() {
     );
     r.act(Action::CloseRequested);
     assert_eq!(r.effects(), vec![Effect::HideWindow]);
-    // without the tray preference, closing quits
+    // without the tray preference, closing asks for a graceful agent shutdown
     r.c.model.prefs.close_to_tray = false;
     r.act(Action::CloseRequested);
-    assert_eq!(r.effects(), vec![Effect::Quit]);
-    assert!(r.m().quitting);
+    assert!(r.effects().is_empty());
+    assert_eq!(
+        r.m().dialog,
+        Some(Dialog::StopAgent {
+            pending_files: 0,
+            pending_bytes: 0,
+        })
+    );
 }
 
 #[test]
@@ -1322,7 +1447,8 @@ fn tray_menu_follows_the_drive_states() {
     assert_eq!(r.effects(), vec![Effect::ShowWindow]);
     assert!(matches!(r.m().dialog, Some(Dialog::Unlock { .. })));
     r.act(Action::Tray(TrayCommand::Quit));
-    assert_eq!(r.effects(), vec![Effect::Quit]);
+    assert!(r.effects().is_empty());
+    assert!(matches!(r.m().dialog, Some(Dialog::StopAgent { .. })));
     // offline: only open and quit
     r.incoming(Incoming::Disconnected { reason: "x".into() });
     let menu: Vec<_> = r.m().tray_menu().into_iter().map(|e| e.command).collect();

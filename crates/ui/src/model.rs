@@ -305,7 +305,14 @@ pub enum Action {
     },
     // backup
     RefreshSyncData,
-    SelectImportChat(Option<i64>),
+    SetConversationFilter(String),
+    SetImportChatSelected {
+        chat_id: i64,
+        selected: bool,
+    },
+    SelectAllFilteredChats,
+    ClearSelectedChats,
+    ImportSelectedChats,
     ImportChat(i64),
     LoadChatDocuments(i64),
     SetSnapshotInterval {
@@ -421,7 +428,8 @@ pub struct Model {
     pub imported_chats: Vec<ImportedChatInfo>,
     pub chat_documents: BTreeMap<i64, Vec<ChatDocumentInfo>>,
     pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
-    pub selected_import_chat: Option<i64>,
+    pub conversation_filter: String,
+    pub selected_import_chats: BTreeSet<i64>,
     pub logs: Vec<String>,
     pub prefs: UiPrefs,
     pub env: Environment,
@@ -460,7 +468,8 @@ impl Model {
             imported_chats: Vec::new(),
             chat_documents: BTreeMap::new(),
             folder_channels: BTreeMap::new(),
-            selected_import_chat: None,
+            conversation_filter: String::new(),
+            selected_import_chats: BTreeSet::new(),
             logs: Vec::new(),
             prefs,
             env,
@@ -506,6 +515,18 @@ impl Model {
 
     pub fn is_busy(&self, b: &Busy) -> bool {
         self.busy.contains(b)
+    }
+
+    pub fn filtered_available_chats(&self) -> Vec<&ChatInfo> {
+        let query = self.conversation_filter.trim().to_lowercase();
+        self.available_chats
+            .iter()
+            .filter(|chat| {
+                query.is_empty()
+                    || chat.title.to_lowercase().contains(&query)
+                    || chat_kind_name(chat.kind).contains(&query)
+            })
+            .collect()
     }
 
     pub fn drive(&self, id: &str) -> Option<&DriveInfo> {
@@ -1002,7 +1023,49 @@ impl Model {
                 );
             }
             Action::RefreshSyncData => self.load_sync_data(true),
-            Action::SelectImportChat(chat_id) => self.selected_import_chat = chat_id,
+            Action::SetConversationFilter(query) => self.conversation_filter = query,
+            Action::SetImportChatSelected { chat_id, selected } => {
+                if self.available_chats.iter().any(|chat| chat.id == chat_id)
+                    && !self.imported_chats.iter().any(|chat| chat.id == chat_id)
+                {
+                    if selected {
+                        self.selected_import_chats.insert(chat_id);
+                    } else {
+                        self.selected_import_chats.remove(&chat_id);
+                    }
+                }
+            }
+            Action::SelectAllFilteredChats => {
+                let ids: Vec<_> = self
+                    .filtered_available_chats()
+                    .into_iter()
+                    .filter(|chat| !self.imported_chats.iter().any(|saved| saved.id == chat.id))
+                    .map(|chat| chat.id)
+                    .collect();
+                self.selected_import_chats.extend(ids);
+            }
+            Action::ClearSelectedChats => self.selected_import_chats.clear(),
+            Action::ImportSelectedChats => {
+                if !self.logged_in() {
+                    self.toast(
+                        ToastKind::Error,
+                        "Log into Telegram before importing chats.",
+                    );
+                } else {
+                    let ids: Vec<_> = self.selected_import_chats.iter().copied().collect();
+                    for chat_id in ids {
+                        if self.imported_chats.iter().any(|chat| chat.id == chat_id)
+                            || !self.busy.insert(Busy::ChatImport(chat_id))
+                        {
+                            continue;
+                        }
+                        self.request(
+                            RequestBody::ImportChat { chat_id },
+                            Pending::ImportChat(chat_id),
+                        );
+                    }
+                }
+            }
             Action::ImportChat(chat_id) => {
                 if !self.logged_in() {
                     self.toast(
@@ -1224,12 +1287,9 @@ impl Model {
                     self.effects.push(Effect::ShowWindow);
                     self.act(Action::AskUnlock(id));
                 }
-                TrayCommand::Quit => self.act(Action::Quit),
+                TrayCommand::Quit => self.act(Action::AskStopAgent),
             },
-            Action::Quit => {
-                self.quitting = true;
-                self.effects.push(Effect::Quit);
-            }
+            Action::Quit => self.act(Action::AskStopAgent),
         }
     }
 
@@ -1377,7 +1437,8 @@ impl Model {
                 self.imported_chats.clear();
                 self.chat_documents.clear();
                 self.folder_channels.clear();
-                self.selected_import_chat = None;
+                self.conversation_filter.clear();
+                self.selected_import_chats.clear();
                 self.available_chats_loaded = false;
                 self.imported_chats_loaded = false;
                 if was_logged_in {
@@ -1569,6 +1630,7 @@ impl Model {
                 self.busy.remove(&Busy::ChatImport(id));
                 match r {
                     Ok(ResponseBody::ImportedChat(chat)) => {
+                        self.selected_import_chats.remove(&chat.id);
                         if let Some(existing) =
                             self.imported_chats.iter_mut().find(|c| c.id == chat.id)
                         {
@@ -1688,7 +1750,10 @@ impl Model {
             (Pending::Shutdown, r) => {
                 self.busy.remove(&Busy::Shutdown);
                 match r {
-                    Ok(_) => self.toast(ToastKind::Info, "The agent is stopping."),
+                    Ok(_) => {
+                        self.quitting = true;
+                        self.effects.push(Effect::Quit);
+                    }
                     Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
                 }
             }
@@ -1860,6 +1925,14 @@ fn login_error(e: &ReplyError) -> String {
         .iter()
         .find(|(k, _)| raw.contains(k))
         .map_or_else(|| raw.to_owned(), |(_, v)| (*v).to_owned())
+}
+
+fn chat_kind_name(kind: telefs_ipc::protocol::ChatKind) -> &'static str {
+    match kind {
+        telefs_ipc::protocol::ChatKind::SavedMessages => "saved messages",
+        telefs_ipc::protocol::ChatKind::Group => "group",
+        telefs_ipc::protocol::ChatKind::Channel => "channel",
+    }
 }
 
 /// A model wired to a backend: what the window runs every frame, and what tests drive.

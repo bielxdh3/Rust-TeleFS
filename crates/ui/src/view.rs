@@ -1140,11 +1140,11 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     });
     ui.add_space(theme::space::S);
     widgets::card(ui, |ui| {
-        widgets::title(ui, "Import one selected chat", 16.0);
+        widgets::title(ui, "Import selected conversations", 16.0);
         ui.add_space(theme::space::XS);
         widgets::muted(
             ui,
-            "Imported chats are read-only listings. Choose the source explicitly; TeleFS does not scan your other conversations.",
+            "Imported chats are read-only listings. Filter and choose the sources explicitly; TeleFS does not scan your other conversations.",
         );
         ui.add_space(theme::space::M);
         if model.is_busy(&Busy::AvailableChats) {
@@ -1152,48 +1152,103 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         } else if model.available_chats.is_empty() {
             widgets::small_muted(ui, "No chat choices are loaded. Refresh to try again.");
         } else {
-            let selected_name = model
-                .selected_import_chat
-                .and_then(|id| model.available_chats.iter().find(|chat| chat.id == id))
-                .map(|chat| format!("{} · {}", chat.title, chat_kind_label(chat.kind)))
-                .unwrap_or_else(|| "Choose a Telegram chat".into());
-            let mut selected = model.selected_import_chat;
-            egui::ComboBox::new("sync-import-chat", "Telegram chat")
-                .selected_text(selected_name)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut selected, None, "Choose a chat");
-                    for chat in &model.available_chats {
-                        ui.selectable_value(
-                            &mut selected,
-                            Some(chat.id),
-                            format!("{} · {}", chat.title, chat_kind_label(chat.kind)),
-                        );
+            let mut filter = model.conversation_filter.clone();
+            if widgets::field(
+                ui,
+                "Filter conversations",
+                &mut filter,
+                "Search titles or chat type",
+                false,
+                120,
+            )
+            .changed()
+            {
+                actions.push(Action::SetConversationFilter(filter));
+            }
+            let filtered: Vec<_> = model
+                .filtered_available_chats()
+                .into_iter()
+                .cloned()
+                .collect();
+            ui.horizontal_wrapped(|ui| {
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Ghost,
+                    None,
+                    "Select visible",
+                    !filtered.is_empty(),
+                )
+                .clicked()
+                {
+                    actions.push(Action::SelectAllFilteredChats);
+                }
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Ghost,
+                    None,
+                    "Clear selection",
+                    !model.selected_import_chats.is_empty(),
+                )
+                .clicked()
+                {
+                    actions.push(Action::ClearSelectedChats);
+                }
+                widgets::small_muted(
+                    ui,
+                    format!("{} selected", model.selected_import_chats.len()),
+                );
+            });
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .show(ui, |ui| {
+                    for chat in &filtered {
+                        let already_imported =
+                            model.imported_chats.iter().any(|saved| saved.id == chat.id);
+                        let busy = model.is_busy(&Busy::ChatImport(chat.id));
+                        let mut selected = model.selected_import_chats.contains(&chat.id);
+                        let label = format!("{} ({})", chat.title, chat_kind_label(chat.kind));
+                        ui.add_enabled_ui(!already_imported && !busy, |ui| {
+                            if ui.checkbox(&mut selected, label).changed() {
+                                actions.push(Action::SetImportChatSelected {
+                                    chat_id: chat.id,
+                                    selected,
+                                });
+                            }
+                        });
+                        if already_imported {
+                            widgets::small_muted(ui, "Already imported as a read-only listing.");
+                        } else if busy {
+                            widgets::small_muted(ui, "Importing this chat…");
+                        }
+                    }
+                    if filtered.is_empty() {
+                        widgets::small_muted(ui, "No conversations match this filter.");
                     }
                 });
-            if selected != model.selected_import_chat {
-                actions.push(Action::SelectImportChat(selected));
-            }
             ui.add_space(theme::space::S);
-            let already_imported =
-                selected.is_some_and(|id| model.imported_chats.iter().any(|chat| chat.id == id));
+            let importable: Vec<_> = model
+                .selected_import_chats
+                .iter()
+                .filter(|id| !model.imported_chats.iter().any(|chat| chat.id == **id))
+                .copied()
+                .collect();
+            let import_busy = importable
+                .iter()
+                .any(|id| model.is_busy(&Busy::ChatImport(*id)));
             if widgets::button(
                 ui,
                 widgets::Kind::Primary,
                 Some(widgets::icon::ADD),
-                if selected.is_some_and(|id| model.is_busy(&Busy::ChatImport(id))) {
-                    "Importing…"
-                } else if already_imported {
-                    "Already imported"
+                if import_busy {
+                    "Importing selected chats…"
                 } else {
-                    "Import selected chat"
+                    "Import selected chats"
                 },
-                selected.is_some_and(|id| !model.is_busy(&Busy::ChatImport(id)))
-                    && !already_imported,
+                !importable.is_empty() && !import_busy,
             )
             .clicked()
-                && let Some(id) = selected
             {
-                actions.push(Action::ImportChat(id));
+                actions.push(Action::ImportSelectedChats);
             }
         }
     });
@@ -2451,6 +2506,7 @@ mod tests {
         harness.get_by_label("Settings").click();
         harness.run();
         assert_eq!(harness.state().model.page, Page::Settings);
+        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Interface size");
 
         let autostart = harness.get_by_role_and_label(
             egui::accesskit::Role::Switch,
@@ -2554,12 +2610,19 @@ mod tests {
             mounted_at: None,
             last_error: None,
         });
-        state.model.available_chats = vec![ChatInfo {
-            id: -1001,
-            title: "Archive channel".into(),
-            kind: ChatKind::Channel,
-        }];
-        state.model.selected_import_chat = Some(-1001);
+        state.model.available_chats = vec![
+            ChatInfo {
+                id: -1001,
+                title: "Archive channel".into(),
+                kind: ChatKind::Channel,
+            },
+            ChatInfo {
+                id: -1003,
+                title: "Project group".into(),
+                kind: ChatKind::Group,
+            },
+        ];
+        state.model.selected_import_chats.insert(-1001);
         state.model.imported_chats = vec![ImportedChatInfo {
             id: -1002,
             title: "Imported notes".into(),
@@ -2583,6 +2646,64 @@ mod tests {
         );
 
         let mut harness = Harness::builder()
+            .with_size(vec2(1_080.0, 1_600.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+
+        harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Filter conversations");
+        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval");
+        harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Project group (Group)");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "List remote files");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chats");
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Add route")
+            .click();
+        harness.run();
+        assert!(
+            matches!(
+                &harness.state().model.dialog,
+                Some(Dialog::FolderMapping {
+                    drive,
+                    folder,
+                    chat_id: None,
+                    ..
+                }) if drive == "d1" && folder == "/Archive-2"
+            ),
+            "folder route dialog: {:?}",
+            harness.state().model.dialog
+        );
+    }
+
+    #[test]
+    fn conversation_picker_search_and_bulk_import_are_accessible() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.available_chats = vec![
+            ChatInfo {
+                id: -1001,
+                title: "Archive channel".into(),
+                kind: ChatKind::Channel,
+            },
+            ChatInfo {
+                id: -1003,
+                title: "Project group".into(),
+                kind: ChatKind::Group,
+            },
+        ];
+        let mut harness = Harness::builder()
             .with_size(vec2(1_080.0, 1_100.0))
             .with_context_setup(|ctx| {
                 crate::fonts::install(ctx);
@@ -2599,27 +2720,23 @@ mod tests {
             );
         harness.run();
 
-        harness.get_by_label("Telegram chat");
-        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval");
-        harness.get_by_role_and_label(egui::accesskit::Role::Button, "List remote files");
+        harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Filter conversations");
+        harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Project group (Group)");
         harness
-            .get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chat")
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Select visible")
             .click();
         harness.run();
-        assert!(harness.state().actions.contains(&Action::ImportChat(-1001)));
+        assert!(harness.state().model.selected_import_chats.contains(&-1003));
 
         harness
-            .get_by_role_and_label(egui::accesskit::Role::Button, "Add route")
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chats")
             .click();
         harness.run();
-        assert!(matches!(
-            &harness.state().model.dialog,
-            Some(Dialog::FolderMapping {
-                drive,
-                folder,
-                chat_id: None,
-                ..
-            }) if drive == "d1" && folder == "/Archive-2"
-        ));
+        assert!(
+            harness
+                .state()
+                .actions
+                .contains(&Action::ImportSelectedChats)
+        );
     }
 }
