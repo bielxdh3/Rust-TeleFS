@@ -269,6 +269,110 @@ async fn start_add_mount_write_upload_snapshot_shutdown() {
 }
 
 #[tokio::test]
+async fn a_new_pc_adopting_a_drive_restores_its_pinned_snapshot_before_mount() {
+    let owner = fixture(fast(), true).await;
+    let original = add(&owner.agent, "shared", "X:").await;
+    mount(&owner.agent, &original.id).await;
+    let local = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&local, "/remote.txt", b"from the other PC").await;
+    settled(&owner.agent, &original.id).await;
+    assert!(matches!(
+        ok(
+            &owner.agent,
+            RequestBody::SnapshotNow {
+                drive: original.id.clone()
+            }
+        )
+        .await,
+        ResponseBody::Snapshot(_)
+    ));
+    let saved = telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap();
+    let channel = saved[0].channel_id;
+    owner.agent.shutdown().await;
+
+    let new_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(new_pc.path().join("agent"));
+    let (agent, mounter) = build(&paths, &owner.transport, fast());
+    agent.start().await;
+    let adopted = match ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&agent, &adopted.id).await;
+
+    let restored = mounter.mounted.lock().unwrap()[0].1.clone();
+    let h = restored.open_file("/remote.txt").unwrap();
+    assert_eq!(
+        restored.read(h, 0, 100).await.unwrap(),
+        b"from the other PC"
+    );
+    agent.shutdown().await;
+}
+
+async fn remote_drive_with_snapshot() -> (Arc<FakeTransport>, i64) {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "shared", "X:").await;
+    mount(&owner.agent, &drive.id).await;
+    let local = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&local, "/remote.txt", b"from the other PC").await;
+    settled(&owner.agent, &drive.id).await;
+    ok(
+        &owner.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap()[0].channel_id;
+    owner.agent.shutdown().await;
+    (owner.transport, channel)
+}
+
+#[tokio::test]
+async fn snapshot_restore_does_not_replace_or_discard_incomplete_local_state() {
+    let (transport, channel) = remote_drive_with_snapshot().await;
+    let local = tempfile::tempdir().unwrap();
+    let paths = Paths::new(local.path().join("agent"));
+    let (agent, _) = build(&paths, &transport, fast());
+    agent.start().await;
+    let adopted = match ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    let root = paths.drive_dir(&adopted.id).join("vol");
+    let dirty = root.join("cache").join("unverified.bin");
+    std::fs::create_dir_all(dirty.parent().unwrap()).unwrap();
+    std::fs::write(&dirty, b"unverified local bytes").unwrap();
+
+    let error = agent
+        .handle(RequestBody::Mount { drive: adopted.id })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(std::fs::read(dirty).unwrap(), b"unverified local bytes");
+    agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn drives_need_a_login_and_unique_mount_points() {
     let fx = fixture(fast(), false).await;
     let e = fx

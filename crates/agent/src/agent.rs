@@ -23,7 +23,7 @@ use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthState};
 use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
-use telefs_telegram::snapshot::{Head, SnapshotStore};
+use telefs_telegram::snapshot::{Head, SnapshotError, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::transport::{ChannelRef, Transport};
 use tokio::sync::broadcast;
@@ -464,6 +464,41 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let _ = storage.detect_premium().await; // best effort: only raises the size limit
         let cfg = volume_config(rec.options.cache_limit);
         let root = self.paths.drive_dir(&rec.id).join("vol");
+        if !root.join("catalog.db").exists() {
+            let has_local_state = root.exists()
+                && std::fs::read_dir(&root)
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+                    .next()
+                    .is_some();
+            if has_local_state {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "the local volume has incomplete state; it was kept untouched",
+                ));
+            }
+            let tmp = self.paths.tmp_dir();
+            std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+            let staged = tmp.join(format!("restore-{}.db", rec.id));
+            let _ = std::fs::remove_file(&staged);
+            match SnapshotStore::new(storage.clone(), run.key.clone())
+                .restore_to(&staged)
+                .await
+            {
+                Ok(_) => {
+                    std::fs::create_dir_all(&root)
+                        .and_then(|()| install_catalog(&root, &staged))
+                        .map_err(|e| {
+                            err(
+                                ErrorCode::Internal,
+                                format!("could not install the remote catalog: {e}"),
+                            )
+                        })?;
+                }
+                Err(SnapshotError::NoSnapshot) => {}
+                Err(e) => return Err(err(ErrorCode::Internal, e.to_string())),
+            }
+            let _ = std::fs::remove_file(staged);
+        }
         let key = run.key.clone();
         let st = storage.clone();
         let volume = tokio::task::spawn_blocking(move || match &key {
