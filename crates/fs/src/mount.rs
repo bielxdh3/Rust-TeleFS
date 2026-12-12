@@ -14,6 +14,30 @@ use winfsp_sys::{Api, FspFileSystem};
 use crate::adapter::{self, Shared};
 use crate::{security, translate};
 
+struct OwnedInterface(Box<w::FsInterface>);
+
+impl OwnedInterface {
+    fn new<S: RemoteStorage>() -> Self {
+        #[cfg(test)]
+        LIVE_INTERFACES.fetch_add(1, Ordering::SeqCst);
+        Self(Box::new(adapter::interface::<S>()))
+    }
+
+    fn as_ptr(&self) -> *const w::FsInterface {
+        &*self.0
+    }
+}
+
+impl Drop for OwnedInterface {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        LIVE_INTERFACES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+static LIVE_INTERFACES: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Debug, Clone)]
 pub struct MountOptions {
     /// `"X:"`, `"*:"` (first free letter, searched from Z down) or an empty directory path.
@@ -75,6 +99,7 @@ pub fn winfsp_available() -> bool {
 pub struct Mount<S: RemoteStorage> {
     fs: *mut FspFileSystem,
     shared: Arc<Shared<S>>,
+    interface: Option<OwnedInterface>,
     mount_point: String,
     drain_timeout: Duration,
     rt: Option<tokio::runtime::Runtime>,
@@ -156,12 +181,15 @@ impl<S: RemoteStorage> Mount<S> {
             vp.FileSystemName[i] = c;
         }
 
-        // WinFsp keeps this pointer for the life of the file system.
-        let iface: &'static w::FsInterface = Box::leak(Box::new(adapter::interface::<S>()));
+        // WinFsp keeps this pointer for the life of the file system; the owner is moved into the
+        // returned Mount, or dropped on every error path after any created filesystem is deleted.
+        let interface = OwnedInterface::new::<S>();
         let mut dev = w::wide("WinFsp.Disk");
         let mut fs: *mut FspFileSystem = null_mut();
         // SAFETY: valid params/interface; WinFsp copies `vp` and `dev`.
-        let rc = unsafe { (shared.api.FspFileSystemCreate)(dev.as_mut_ptr(), &vp, iface, &mut fs) };
+        let rc = unsafe {
+            (shared.api.FspFileSystemCreate)(dev.as_mut_ptr(), &vp, interface.as_ptr(), &mut fs)
+        };
         chk("FspFileSystemCreate", rc)?;
         // SAFETY: `fs` is the live object just created; the Arc is released again in `unmount`.
         unsafe { (*fs).UserContext = Arc::into_raw(shared.clone()) as *mut c_void };
@@ -207,6 +235,7 @@ impl<S: RemoteStorage> Mount<S> {
         Ok(Self {
             fs,
             shared,
+            interface: Some(interface),
             mount_point,
             drain_timeout: opts.drain_timeout,
             rt: own_rt,
@@ -238,6 +267,7 @@ impl<S: RemoteStorage> Mount<S> {
             std::thread::sleep(Duration::from_millis(10));
         }
         let left = self.open_handles();
+        let interface = self.interface.take();
         // SAFETY: stop first (waits for in-flight callbacks), then delete (removes the mount point).
         // After `Delete` WinFsp makes no more callbacks, so releasing the UserContext Arc is safe.
         unsafe {
@@ -246,6 +276,7 @@ impl<S: RemoteStorage> Mount<S> {
             (self.shared.api.FspFileSystemDelete)(self.fs);
             drop(Arc::from_raw(user));
         }
+        drop(interface);
         if let Some(rt) = self.rt.take() {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
@@ -259,5 +290,21 @@ impl<S: RemoteStorage> Mount<S> {
 impl<S: RemoteStorage> Drop for Mount<S> {
     fn drop(&mut self) {
         self.unmount();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use telefs_core::storage::MemoryStorage;
+
+    #[test]
+    fn callback_interface_owner_releases_its_table() {
+        let before = LIVE_INTERFACES.load(Ordering::SeqCst);
+        {
+            let _interface = OwnedInterface::new::<MemoryStorage>();
+            assert_eq!(LIVE_INTERFACES.load(Ordering::SeqCst), before + 1);
+        }
+        assert_eq!(LIVE_INTERFACES.load(Ordering::SeqCst), before);
     }
 }
