@@ -94,6 +94,46 @@ fn legacy_backup_copies_only_sanitized_settings_after_opt_in() {
     );
 }
 
+#[test]
+fn failed_legacy_backup_leaves_destination_available_for_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("legacy");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a.json"), br#"{"theme":"dark"}"#).unwrap();
+    let second = source.join("b.json");
+    let original_second = br#"{"accent":"blue"}"#;
+    fs::write(&second, original_second).unwrap();
+
+    let plan = preview_legacy_backup(&source).unwrap();
+    assert_eq!(
+        plan.files
+            .iter()
+            .map(|file| file.relative_path.as_path())
+            .collect::<Vec<_>>(),
+        vec![Path::new("a.json"), Path::new("b.json")]
+    );
+
+    fs::write(&second, br#"{"accent":"red"}"#).unwrap();
+    let backup = dir.path().join("legacy-backup");
+    assert!(copy_legacy_backup(&plan, &backup, true).is_err());
+    assert!(
+        !backup.exists(),
+        "a rejected copy must not publish its earlier files at the final path"
+    );
+
+    fs::write(&second, original_second).unwrap();
+    let retry = copy_legacy_backup(&plan, &backup, true);
+    assert!(
+        retry.is_ok(),
+        "the same destination must be reusable after the failed copy"
+    );
+    assert_eq!(
+        fs::read(backup.join("a.json")).unwrap(),
+        br#"{"theme":"dark"}"#
+    );
+    assert_eq!(fs::read(backup.join("b.json")).unwrap(), original_second);
+}
+
 #[cfg(windows)]
 #[test]
 fn confirmed_legacy_backup_requires_confirmation_of_the_current_preview() {

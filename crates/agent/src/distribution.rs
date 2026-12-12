@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const PRODUCT_NAME: &str = "TeleFS";
 pub const INSTALL_DIR_COMPONENTS: [&str; 2] = ["Programs", PRODUCT_NAME];
@@ -105,57 +106,87 @@ pub fn copy_legacy_backup(
             "legacy backup destination must be outside the source tree",
         ));
     }
-    fs::create_dir(&destination)?;
+    let ensure_destination_absent = || match fs::symlink_metadata(&destination) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "legacy backup destination already exists",
+        )),
+    };
+    ensure_destination_absent()?;
 
-    let mut files = Vec::with_capacity(plan.files.len());
-    for entry in &plan.files {
-        if !safe_relative_json_path(&entry.relative_path) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "legacy backup plan contains an unsafe path",
-            ));
+    static NEXT_STAGING_DIR: AtomicU64 = AtomicU64::new(0);
+    let staging = loop {
+        let sequence = NEXT_STAGING_DIR.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".telefs-backup-staging-{}-{sequence}",
+            std::process::id()
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => break candidate,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
-        let source = plan.source.join(&entry.relative_path);
-        if !fs::symlink_metadata(&source)?.file_type().is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "legacy settings changed after preview",
-            ));
+    };
+
+    let result = (|| {
+        let mut files = Vec::with_capacity(plan.files.len());
+        for entry in &plan.files {
+            if !safe_relative_json_path(&entry.relative_path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "legacy backup plan contains an unsafe path",
+                ));
+            }
+            let source = plan.source.join(&entry.relative_path);
+            if !fs::symlink_metadata(&source)?.file_type().is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy settings changed after preview",
+                ));
+            }
+            let raw = fs::read(&source)?;
+            let Some(safe) = sanitized_settings(&raw) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy settings changed after preview",
+                ));
+            };
+            let digest = blake3::hash(&safe).to_hex().to_string();
+            if digest != entry.blake3 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy settings changed after preview",
+                ));
+            }
+            let target = staging.join(&entry.relative_path);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            output.write_all(&safe)?;
+            output.sync_all()?;
+            let copied = fs::read(&target)?;
+            if blake3::hash(&copied).to_hex().as_str() != entry.blake3 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "legacy backup verification failed",
+                ));
+            }
+            files.push(entry.clone());
         }
-        let raw = fs::read(&source)?;
-        let Some(safe) = sanitized_settings(&raw) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "legacy settings changed after preview",
-            ));
-        };
-        let digest = blake3::hash(&safe).to_hex().to_string();
-        if digest != entry.blake3 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "legacy settings changed after preview",
-            ));
-        }
-        let target = destination.join(&entry.relative_path);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)?;
-        output.write_all(&safe)?;
-        output.sync_all()?;
-        let copied = fs::read(&target)?;
-        if blake3::hash(&copied).to_hex().as_str() != entry.blake3 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "legacy backup verification failed",
-            ));
-        }
-        files.push(entry.clone());
+        ensure_destination_absent()?;
+        fs::rename(&staging, &destination)?;
+        Ok(LegacyBackupReport { files })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
     }
-    Ok(LegacyBackupReport { files })
+    result
 }
 
 fn collect_legacy_settings(
