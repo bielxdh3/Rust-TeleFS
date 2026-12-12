@@ -100,6 +100,26 @@ impl KeyStore for MemoryKeyStore {
     }
 }
 
+/// Highest Argon2id cost a key blob may ask for. Both sides apply it: a damaged or hostile
+/// blob cannot make unlocking allocate or spin without bound, and a blob is never saved
+/// with parameters its own reader would refuse.
+const MAX_MEMORY_KIB: u32 = 1 << 20;
+const MAX_ITERATIONS: u32 = 32;
+const MAX_PARALLELISM: u32 = 16;
+
+fn check_cost(p: KdfParams) -> Result<()> {
+    if p.memory_kib > MAX_MEMORY_KIB
+        || p.iterations > MAX_ITERATIONS
+        || p.parallelism > MAX_PARALLELISM
+    {
+        return Err(CoreError::Integrity(format!(
+            "key derivation cost above the supported limits \
+             ({MAX_MEMORY_KIB} KiB, {MAX_ITERATIONS} iterations, {MAX_PARALLELISM} lanes)"
+        )));
+    }
+    Ok(())
+}
+
 fn derive(password: &str, salt: &[u8], p: KdfParams) -> Result<Zeroizing<[u8; 32]>> {
     let params = Params::new(p.memory_kib, p.iterations, p.parallelism, Some(32))
         .map_err(|e| CoreError::Integrity(format!("invalid key derivation parameters: {e}")))?;
@@ -112,6 +132,7 @@ fn derive(password: &str, salt: &[u8], p: KdfParams) -> Result<Zeroizing<[u8; 32
 
 /// Wrap `key` under `password` into a versioned blob.
 fn wrap(key: &MasterKey, password: &str, p: KdfParams) -> Result<Vec<u8>> {
+    check_cost(p)?;
     let salt = random::<SALT_LEN>()?;
     let mut blob = vec![BLOB_VERSION, KDF_ARGON2ID];
     for v in [p.memory_kib, p.iterations, p.parallelism] {
@@ -145,9 +166,7 @@ fn unwrap_key(blob: &[u8], password: &str) -> Result<MasterKey> {
         iterations: word(1),
         parallelism: word(2),
     };
-    if p.memory_kib > 1 << 20 || p.iterations > 32 || p.parallelism > 16 {
-        return Err(bad("implausible key derivation cost"));
-    }
+    check_cost(p).map_err(|_| bad("implausible key derivation cost"))?;
     let wrap_key = derive(password, &blob[14..HEADER_LEN], p)?;
     let (header, rest) = blob.split_at(HEADER_LEN);
     let (nonce, sealed) = rest.split_at(NONCE_LEN);
@@ -319,6 +338,37 @@ mod tests {
             Err(CoreError::BadPassword)
         ));
         unlock_key(&store, "pw").unwrap();
+    }
+
+    #[test]
+    fn a_key_is_never_saved_with_a_cost_the_reader_refuses() {
+        // valid Argon2 parameters, but above the limits unwrap_key enforces
+        let too_parallel = KdfParams {
+            memory_kib: 8 * 17,
+            iterations: 1,
+            parallelism: 17,
+        };
+        let too_slow = KdfParams {
+            iterations: 33,
+            ..CHEAP
+        };
+        let store = MemoryKeyStore::new();
+        assert!(matches!(
+            create_key(&store, "pw", too_parallel),
+            Err(CoreError::Integrity(_))
+        ));
+        assert_eq!(store.load().unwrap(), None, "nothing was saved");
+
+        let key = create_key(&store, "pw", CHEAP).unwrap();
+        let before = store.load().unwrap();
+        for bad in [too_parallel, too_slow] {
+            assert!(matches!(
+                change_password(&store, "pw", "new", bad),
+                Err(CoreError::Integrity(_))
+            ));
+        }
+        assert_eq!(store.load().unwrap(), before, "the working blob was kept");
+        assert_eq!(unlock_key(&store, "pw").unwrap(), key);
     }
 
     #[test]
