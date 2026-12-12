@@ -1006,6 +1006,38 @@ fn opening_sync_page_loads_chat_choices_and_folder_routes() {
 }
 
 #[test]
+fn failed_conversation_list_stays_visible_until_retry_succeeds() {
+    let mut r = Rig::logged_in(vec![]);
+    r.mark();
+
+    r.act(Action::Navigate(Page::Backup));
+    r.reply(
+        |body| *body == RequestBody::ListAvailableChats,
+        Err(ReplyError::Transport("connection timed out".into())),
+    );
+    assert_eq!(
+        r.m().available_chats_error.as_deref(),
+        Some("connection timed out")
+    );
+    assert!(r.m().available_chats.is_empty());
+
+    r.act(Action::RefreshSyncData);
+    assert!(r.sent().contains(&RequestBody::ListAvailableChats));
+    r.reply(
+        |body| *body == RequestBody::ListAvailableChats,
+        Ok(ResponseBody::AvailableChats {
+            chats: vec![ChatInfo {
+                id: -1001,
+                title: "Archive channel".into(),
+                kind: ChatKind::Channel,
+            }],
+        }),
+    );
+    assert_eq!(r.m().available_chats.len(), 1);
+    assert_eq!(r.m().available_chats_error, None);
+}
+
+#[test]
 fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
     let mut r = Rig::logged_in(vec![]);
     r.c.model.available_chats = vec![

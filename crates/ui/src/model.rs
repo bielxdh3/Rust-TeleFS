@@ -425,6 +425,7 @@ pub struct Model {
     pub unverified: BTreeMap<DriveId, Vec<String>>,
     pub snapshots: BTreeMap<DriveId, SnapshotInfo>,
     pub available_chats: Vec<ChatInfo>,
+    pub available_chats_error: Option<String>,
     pub imported_chats: Vec<ImportedChatInfo>,
     pub chat_documents: BTreeMap<i64, Vec<ChatDocumentInfo>>,
     pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
@@ -465,6 +466,7 @@ impl Model {
             unverified: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             available_chats: Vec::new(),
+            available_chats_error: None,
             imported_chats: Vec::new(),
             chat_documents: BTreeMap::new(),
             folder_channels: BTreeMap::new(),
@@ -1342,6 +1344,7 @@ impl Model {
         if refresh {
             self.available_chats_loaded = false;
             self.imported_chats_loaded = false;
+            self.available_chats_error = None;
         }
         if !self.available_chats_loaded && self.busy.insert(Busy::AvailableChats) {
             self.request(RequestBody::ListAvailableChats, Pending::AvailableChats);
@@ -1434,6 +1437,7 @@ impl Model {
             }
             AuthInfo::LoggedOut => {
                 self.available_chats.clear();
+                self.available_chats_error = None;
                 self.imported_chats.clear();
                 self.chat_documents.clear();
                 self.folder_channels.clear();
@@ -1599,9 +1603,14 @@ impl Model {
                 match r {
                     Ok(ResponseBody::AvailableChats { chats }) => {
                         self.available_chats = chats;
+                        self.available_chats_error = None;
                         self.available_chats_loaded = true;
                     }
-                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                    Err(e) => {
+                        let message = e.message().to_owned();
+                        self.available_chats_error = Some(message.clone());
+                        self.toast(ToastKind::Error, message);
+                    }
                     Ok(_) => {}
                 }
             }

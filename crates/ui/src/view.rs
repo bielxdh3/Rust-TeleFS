@@ -1147,6 +1147,22 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             "Imported chats are read-only listings. Filter and choose the sources explicitly; TeleFS does not scan your other conversations.",
         );
         ui.add_space(theme::space::M);
+        if let Some(error) = &model.available_chats_error {
+            error_message(ui, error);
+            ui.add_space(theme::space::S);
+            if widgets::button(
+                ui,
+                widgets::Kind::Secondary,
+                Some(widgets::icon::REFRESH),
+                "Retry conversation list",
+                !model.is_busy(&Busy::AvailableChats),
+            )
+            .clicked()
+            {
+                actions.push(Action::RefreshSyncData);
+            }
+            ui.add_space(theme::space::S);
+        }
         if model.is_busy(&Busy::AvailableChats) {
             widgets::small_muted(ui, "Loading Telegram chats…");
         } else if model.available_chats.is_empty() {
@@ -2750,5 +2766,36 @@ mod tests {
                 .actions
                 .contains(&Action::ImportSelectedChats)
         );
+    }
+
+    #[test]
+    fn conversation_list_error_has_an_accessible_retry_action() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.available_chats_error = Some("Connection timed out.".into());
+        let mut harness = Harness::builder()
+            .with_size(vec2(1_080.0, 1_100.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+
+        harness.get_by_label("Connection timed out.");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Retry conversation list")
+            .click();
+        harness.run();
+        assert!(harness.state().actions.contains(&Action::RefreshSyncData));
+        assert!(harness.state().model.is_busy(&Busy::AvailableChats));
     }
 }
