@@ -71,6 +71,7 @@ fn fast() -> Timings {
     Timings {
         tick: Duration::from_millis(20),
         snapshot_every: Duration::from_secs(3600),
+        remote_check_every: Duration::from_secs(3600),
         purge_every: Duration::from_secs(3600),
         shutdown_timeout: Duration::from_secs(10),
         kdf: KdfParams {
@@ -610,6 +611,139 @@ async fn folder_channel_routes_uploads_and_restore_on_a_new_pc() {
         b"routed folder bytes"
     );
     agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_newer_remote_snapshot_keeps_the_local_edit_as_a_conflict_copy() {
+    let base = fixture(fast(), true).await;
+    let original = add(&base.agent, "shared", "X:").await;
+    mount(&base.agent, &original.id).await;
+    let original_volume = base.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&original_volume, "/base.txt", b"common base").await;
+    settled(&base.agent, &original.id).await;
+    ok(
+        &base.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let primary =
+        telefs_agent::drive::load_drives(&base.paths.drives_file()).unwrap()[0].channel_id;
+
+    let first_dir = tempfile::tempdir().unwrap();
+    let first_paths = Paths::new(first_dir.path().join("agent"));
+    let mut first_timings = fast();
+    first_timings.remote_check_every = Duration::from_millis(20);
+    let (first, first_mounter) = build(&first_paths, &base.transport, first_timings);
+    first.start().await;
+    let first_drive = match ok(
+        &first,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared-first".into(),
+            channel: Some(primary),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(drive) => drive,
+        other => panic!("{other:?}"),
+    };
+    mount(&first, &first_drive.id).await;
+    let second_dir = tempfile::tempdir().unwrap();
+    let second_paths = Paths::new(second_dir.path().join("agent"));
+    let (second, second_mounter) = build(&second_paths, &base.transport, fast());
+    second.start().await;
+    let second_drive = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared-second".into(),
+            channel: Some(primary),
+            options: opts("Z:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(drive) => drive,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &second_drive.id).await;
+
+    // Both clients loaded the same base. The second publishes first.
+    let first_volume = first_mounter.mounted.lock().unwrap()[0].1.clone();
+    let second_volume = second_mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&first_volume, "/local-edit.txt", b"local edit to preserve").await;
+    write_file(&second_volume, "/remote-edit.txt", b"newer remote edit").await;
+    settled(&first, &first_drive.id).await;
+    settled(&second, &second_drive.id).await;
+    ok(
+        &second,
+        RequestBody::SnapshotNow {
+            drive: second_drive.id.clone(),
+        },
+    )
+    .await;
+
+    let conflict_root = first_paths.drive_dir(&first_drive.id).join("conflicts");
+    eventually(
+        "the remote snapshot watcher to preserve the local catalog",
+        || async { conflict_root.exists() },
+    )
+    .await;
+
+    let head_posts_before_conflict = base.transport.calls("send_text");
+    let result = first
+        .handle(RequestBody::SnapshotNow {
+            drive: first_drive.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(result.code, ErrorCode::Conflict);
+    assert_eq!(
+        base.transport.calls("send_text"),
+        head_posts_before_conflict,
+        "the stale client does not publish a replacement head"
+    );
+
+    let conflict_dirs: Vec<_> = std::fs::read_dir(&conflict_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(conflict_dirs.len(), 1);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(conflict_dirs[0].join("manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(manifest["complete"], true);
+    assert_ne!(
+        manifest["base_head_message_id"],
+        manifest["remote_head_message_id"]
+    );
+    let conflict_volume = Volume::open(
+        &conflict_dirs[0],
+        Arc::new(TelegramStorage::new(
+            base.transport.clone(),
+            telefs_telegram::transport::ChannelRef {
+                id: primary,
+                access_hash: primary * 7,
+            },
+            telefs_telegram::storage::StorageConfig::default(),
+            tokio_util::sync::CancellationToken::new(),
+        )),
+        telefs_agent::drive::volume_config(1 << 20),
+    )
+    .unwrap();
+    let h = conflict_volume.open_file("/local-edit.txt").unwrap();
+    assert_eq!(
+        conflict_volume.read(h, 0, 100).await.unwrap(),
+        b"local edit to preserve"
+    );
+    conflict_volume.close(h).unwrap();
+    assert!(conflict_volume.open_file("/remote-edit.txt").is_err());
+
+    base.agent.shutdown().await;
+    first.shutdown().await;
+    second.shutdown().await;
 }
 
 #[tokio::test]

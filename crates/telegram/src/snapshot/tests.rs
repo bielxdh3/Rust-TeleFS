@@ -90,6 +90,16 @@ fn encrypted_snapshots_hide_content_and_need_the_right_key() {
 }
 
 #[test]
+fn heads_from_before_folder_routing_default_to_primary_channel_routes() {
+    let head: Head = serde_json::from_str(
+        r#"{"v":1,"seq":4,"time":100,"snapshot":{"msg":9,"len":128,"b3":"abc"},"encrypted":false,"prev":null}"#,
+    )
+    .unwrap();
+    assert_eq!(head.routing, RemoteRouting::default());
+    assert_eq!(head.prev_routing, RemoteRouting::default());
+}
+
+#[test]
 fn any_damage_is_detected() {
     let plain = catalog(300);
     let doc = encode(&plain, None).unwrap();
@@ -231,6 +241,28 @@ async fn route_metadata_tracks_the_restored_snapshot_and_its_fallback() {
     let (restored, routing) = s.restore_with_routing().await.unwrap();
     assert_eq!(restored, first);
     assert_eq!(routing, first_routing);
+}
+
+#[tokio::test]
+async fn concurrent_publishers_detect_a_fork_from_the_same_head() {
+    let (transport, original, _) = store(None);
+    original.publish(&catalog(10)).await.unwrap();
+    let (base_id, _) = original.latest().await.unwrap().unwrap();
+    transport.set_latency(std::time::Duration::from_millis(1));
+    let first = SnapshotStore::new(original.storage.clone(), None);
+    let second = SnapshotStore::new(original.storage.clone(), None);
+    let first_catalog = catalog(20);
+    let second_catalog = catalog(30);
+
+    let (a, b) = tokio::join!(
+        first.publish_if_head(&first_catalog, RemoteRouting::default(), Some(base_id)),
+        second.publish_if_head(&second_catalog, RemoteRouting::default(), Some(base_id)),
+    );
+    assert!(
+        matches!(a, Err(SnapshotError::HeadChanged))
+            || matches!(b, Err(SnapshotError::HeadChanged)),
+        "one concurrent publisher must observe the competing head: {a:?}, {b:?}"
+    );
 }
 
 #[allow(non_snake_case)]

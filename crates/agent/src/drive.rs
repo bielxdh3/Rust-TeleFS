@@ -145,6 +145,24 @@ mod tests {
         assert!(load_drives(&p).unwrap_err().contains("unsupported"));
     }
 
+    #[test]
+    fn older_drive_records_default_to_no_folder_routes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("drives.json");
+        let mut file = serde_json::to_value(DrivesFile {
+            version: 1,
+            drives: vec![rec("legacy")],
+        })
+        .unwrap();
+        let drive = file["drives"][0].as_object_mut().unwrap();
+        drive.remove("folder_channels");
+        drive.remove("known_channels");
+        std::fs::write(&p, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let loaded = load_drives(&p).unwrap();
+        assert_eq!(loaded, vec![rec("legacy")]);
+    }
+
     /// Regression: core only detects a reboot (and marks unflushed data `unverified`) when the caller
     /// passes the boot id; without it the check silently never runs.
     #[test]

@@ -75,6 +75,8 @@ pub struct Timings {
     /// How often the upload / deletion loop wakes up.
     pub tick: Duration,
     pub snapshot_every: Duration,
+    /// How often to check for a snapshot published by another PC.
+    pub remote_check_every: Duration,
     pub purge_every: Duration,
     /// Total time `shutdown` may spend flushing and unmounting.
     pub shutdown_timeout: Duration,
@@ -86,6 +88,7 @@ impl Default for Timings {
         Self {
             tick: Duration::from_secs(5),
             snapshot_every: Duration::from_secs(DEFAULT_SNAPSHOT_INTERVAL_SECS),
+            remote_check_every: Duration::from_secs(60),
             purge_every: Duration::from_secs(3600),
             shutdown_timeout: Duration::from_secs(20),
             kdf: KdfParams::default(),
@@ -155,17 +158,190 @@ struct SnapCtx<T: Transport> {
     key: Option<MasterKey>,
     tmp: PathBuf,
     ledger: PathBuf,
+    cursor_file: PathBuf,
+    conflicts: PathBuf,
     lock: Arc<tokio::sync::Mutex<()>>,
     routing: Arc<Mutex<RemoteRouting>>,
 }
 
+impl<T: Transport> Clone for SnapCtx<T> {
+    fn clone(&self) -> Self {
+        Self {
+            volume: self.volume.clone(),
+            storage: self.storage.clone(),
+            key: self.key.clone(),
+            tmp: self.tmp.clone(),
+            ledger: self.ledger.clone(),
+            cursor_file: self.cursor_file.clone(),
+            conflicts: self.conflicts.clone(),
+            lock: self.lock.clone(),
+            routing: self.routing.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SnapshotCursor {
+    head_message_id: Option<i32>,
+    catalog_hash: Option<String>,
+    observed_remote_head_id: Option<i32>,
+    conflict_catalog_hash: Option<String>,
+    conflict_confirmed_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ConflictManifest {
+    base_head_message_id: Option<i32>,
+    remote_head_message_id: Option<i32>,
+    catalog_hash: String,
+    complete: bool,
+    pending_bytes: u64,
+    unverified_files: u64,
+    routing: RemoteRouting,
+}
+
+#[derive(Debug, Clone)]
+struct ConflictNotice {
+    remote_head_message_id: Option<i32>,
+    path: PathBuf,
+}
+
+impl ConflictNotice {
+    fn message(&self) -> String {
+        let head = self
+            .remote_head_message_id
+            .map_or_else(|| "missing".to_owned(), |id| id.to_string());
+        format!(
+            "remote snapshot head {head} changed; the local catalog was kept as a conflict copy at {}",
+            self.path.display()
+        )
+    }
+}
+
+enum SnapshotPublish {
+    Published(Head),
+    Conflict(ConflictNotice),
+}
+
+fn load_snapshot_cursor(path: &Path) -> Result<SnapshotCursor, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SnapshotCursor::default()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn save_snapshot_cursor(path: &Path, cursor: &SnapshotCursor) -> Result<(), String> {
+    let parent = path.parent().ok_or("snapshot cursor has no parent")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(cursor).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn hash_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes)
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 impl<T: Transport> SnapCtx<T> {
+    async fn check_remote(&self) -> Result<Option<ConflictNotice>, String> {
+        let _one = self.lock.lock().await;
+        let store = SnapshotStore::new(self.storage.clone(), self.key.clone());
+        let latest = store.latest().await.map_err(|e| e.to_string())?;
+        self.preserve_if_stale(latest).await
+    }
+
+    async fn preserve_if_stale(
+        &self,
+        latest: Option<(i32, Head)>,
+    ) -> Result<Option<ConflictNotice>, String> {
+        let mut cursor = load_snapshot_cursor(&self.cursor_file)?;
+        let remote_id = latest.as_ref().map(|(id, _)| *id);
+        if remote_id == cursor.head_message_id {
+            return Ok(None);
+        }
+
+        let before_upload = self.volume.stats().map_err(|e| e.to_string())?;
+        if cursor.observed_remote_head_id == remote_id
+            && before_upload.queue.pending_bytes == 0
+            && before_upload.queue.failed_bytes == 0
+            && before_upload.queue.unverified == 0
+            && cursor.conflict_confirmed_bytes == Some(before_upload.queue.confirmed_bytes)
+            && let Some(catalog_hash) = &cursor.conflict_catalog_hash
+        {
+            let remote = remote_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
+            return Ok(Some(ConflictNotice {
+                remote_head_message_id: remote_id,
+                path: self
+                    .conflicts
+                    .join(format!("remote-{remote}-{catalog_hash}")),
+            }));
+        }
+
+        // Finish what can be confirmed before taking the conflict copy. Unverified or failed
+        // writes remain in the active local volume and are recorded in the copy's manifest.
+        self.volume
+            .run_uploads(2)
+            .await
+            .map_err(|e| e.to_string())?;
+        let stats = self.volume.stats().map_err(|e| e.to_string())?;
+        let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
+        let (_, bytes) = tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
+            .await
+            .map_err(|e| e.to_string())??;
+        let catalog_hash = hash_hex(&bytes);
+        // The local conflict catalog can reference parts the other PC will later retire. Keep
+        // all local parts until a user resolves this conflict and publishes a reconciled catalog.
+        self.volume
+            .set_snapshot_floor(Some(0))
+            .map_err(|e| e.to_string())?;
+        let routing = lock(&self.routing).clone();
+        let path = self.conflicts.join(format!(
+            "remote-{}-{catalog_hash}",
+            remote_id.map_or_else(|| "none".to_owned(), |id| id.to_string())
+        ));
+        if cursor.observed_remote_head_id != remote_id
+            || cursor.conflict_catalog_hash.as_deref() != Some(&catalog_hash)
+        {
+            save_conflict_copy(
+                &self.conflicts,
+                cursor.head_message_id,
+                remote_id,
+                &catalog_hash,
+                &bytes,
+                stats.queue.pending_bytes,
+                stats.queue.unverified,
+                stats.queue.failed_bytes,
+                routing,
+            )?;
+            cursor.observed_remote_head_id = remote_id;
+            cursor.conflict_catalog_hash = Some(catalog_hash);
+            cursor.conflict_confirmed_bytes = Some(stats.queue.confirmed_bytes);
+            save_snapshot_cursor(&self.cursor_file, &cursor)?;
+        }
+        Ok(Some(ConflictNotice {
+            remote_head_message_id: remote_id,
+            path,
+        }))
+    }
+
     /// Export the catalog and publish it as the new head, keeping the volume's snapshot floor at
     /// or below the export time of every snapshot that may be retained remotely: lowered before
     /// the export (the new snapshot references parts that may become obsolete meanwhile), raised
     /// only once the publication has retired the oldest snapshot.
-    async fn publish(&self) -> Result<Head, String> {
+    async fn publish(&self) -> Result<SnapshotPublish, String> {
         let _one = self.lock.lock().await;
+        let store = SnapshotStore::new(self.storage.clone(), self.key.clone());
+        let latest = store.latest().await.map_err(|e| e.to_string())?;
+        if let Some(conflict) = self.preserve_if_stale(latest.clone()).await? {
+            return Ok(SnapshotPublish::Conflict(conflict));
+        }
         let ledger = Ledger::load(&self.ledger).exporting(snapshots::now_ms());
         ledger.save(&self.ledger)?;
         self.volume
@@ -176,10 +352,31 @@ impl<T: Transport> SnapCtx<T> {
             .await
             .map_err(|e| e.to_string())??;
         let routing = lock(&self.routing).clone();
-        let head = SnapshotStore::new(self.storage.clone(), self.key.clone())
-            .publish_with_routing(&bytes, routing)
+        let expected_head = latest.as_ref().map(|(id, _)| *id);
+        let head = match store.publish_if_head(&bytes, routing, expected_head).await {
+            Ok(head) => head,
+            Err(SnapshotError::HeadChanged) => {
+                let latest = store.latest().await.map_err(|e| e.to_string())?;
+                let conflict = self
+                    .preserve_if_stale(latest)
+                    .await?
+                    .ok_or_else(|| "remote snapshot changed during publication".to_owned())?;
+                return Ok(SnapshotPublish::Conflict(conflict));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let (head_id, published) = store
+            .latest()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "published snapshot head is missing".to_owned())?;
+        if published.snapshot.msg != head.snapshot.msg {
+            let conflict = self
+                .preserve_if_stale(Some((head_id, published)))
+                .await?
+                .ok_or_else(|| "remote snapshot changed during publication".to_owned())?;
+            return Ok(SnapshotPublish::Conflict(conflict));
+        }
         let next = ledger.published(
             export_ms,
             head.snapshot.msg,
@@ -189,8 +386,55 @@ impl<T: Transport> SnapCtx<T> {
         self.volume
             .set_snapshot_floor(next.floor())
             .map_err(|e| e.to_string())?;
-        Ok(head)
+        save_snapshot_cursor(
+            &self.cursor_file,
+            &SnapshotCursor {
+                head_message_id: Some(head_id),
+                catalog_hash: Some(hash_hex(&bytes)),
+                observed_remote_head_id: None,
+                conflict_catalog_hash: None,
+                conflict_confirmed_bytes: None,
+            },
+        )?;
+        Ok(SnapshotPublish::Published(head))
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_conflict_copy(
+    root: &Path,
+    base_head_message_id: Option<i32>,
+    remote_head_message_id: Option<i32>,
+    catalog_hash: &str,
+    bytes: &[u8],
+    pending_bytes: u64,
+    unverified_files: u64,
+    failed_bytes: u64,
+    routing: RemoteRouting,
+) -> Result<PathBuf, String> {
+    let remote = remote_head_message_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
+    let path = root.join(format!("remote-{remote}-{catalog_hash}"));
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    let catalog = path.join("catalog.db");
+    if !catalog.exists() {
+        let tmp = path.join("catalog.db.tmp");
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &catalog).map_err(|e| e.to_string())?;
+    }
+    let manifest = ConflictManifest {
+        base_head_message_id,
+        remote_head_message_id,
+        catalog_hash: catalog_hash.to_owned(),
+        complete: pending_bytes == 0 && unverified_files == 0 && failed_bytes == 0,
+        pending_bytes,
+        unverified_files,
+        routing,
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    let tmp = path.join("manifest.json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(tmp, path.join("manifest.json")).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 /// Export the published catalog state to a temporary file in `tmp` and read it back, with the
@@ -541,6 +785,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             key: run.key.clone(),
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&id),
+            cursor_file: self.paths.drive_dir(&id).join("snapshot-state.json"),
+            conflicts: self.paths.drive_dir(&id).join("conflicts"),
             lock: d.snap.clone(),
             routing: d.routing.clone(),
         })
@@ -749,16 +995,31 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
             let staged = tmp.join(format!("restore-{}.db", rec.id));
             let _ = std::fs::remove_file(&staged);
-            match SnapshotStore::new(storage.clone(), run.key.clone())
-                .restore_to_with_routing(&staged)
-                .await
-            {
+            let store = SnapshotStore::new(storage.clone(), run.key.clone());
+            let remote_head = store.latest().await.map_err(|e| {
+                err(
+                    ErrorCode::Internal,
+                    format!("could not inspect remote snapshot: {e}"),
+                )
+            })?;
+            match store.restore_to_with_routing(&staged).await {
                 Ok((_, routing)) => {
+                    let bytes = std::fs::read(&staged)
+                        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
                     rec.folder_channels = routing.folder_channels.clone();
                     rec.known_channels = routing.known_channels.clone();
                     storage.configure_routes(&rec.folder_channels, &rec.known_channels);
                     *lock(&d.rec) = rec.clone();
                     *lock(&d.routing) = routing;
+                    save_snapshot_cursor(
+                        &self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
+                        &SnapshotCursor {
+                            head_message_id: remote_head.as_ref().map(|(id, _)| *id),
+                            catalog_hash: Some(hash_hex(&bytes)),
+                            ..SnapshotCursor::default()
+                        },
+                    )
+                    .map_err(|e| err(ErrorCode::Internal, e))?;
                     self.save()?;
                     std::fs::create_dir_all(&root)
                         .and_then(|()| install_catalog(&root, &staged))
@@ -799,6 +1060,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             key: run.key.clone(),
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&rec.id),
+            cursor_file: self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
+            conflicts: self.paths.drive_dir(&rec.id).join("conflicts"),
             lock: d.snap.clone(),
             routing: d.routing.clone(),
         };
@@ -831,7 +1094,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         cancel: CancellationToken,
         mut snapshot_interval: watch::Receiver<Duration>,
     ) -> Vec<JoinHandle<()>> {
-        let (tick, purge_every) = (self.timings.tick, self.timings.purge_every);
+        let (tick, purge_every, remote_check_every) = (
+            self.timings.tick,
+            self.timings.purge_every,
+            self.timings
+                .remote_check_every
+                .max(Duration::from_millis(1)),
+        );
         let (events, id_s) = (self.events.clone(), id.to_owned());
         let (vol, c) = (volume.clone(), cancel.clone());
         let work = tokio::spawn(async move {
@@ -866,8 +1135,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
         });
-        let snap = {
+        let snap_publish = snap.clone();
+        let snapshot_task = {
             let (events, id_s) = (self.events.clone(), id.to_owned());
+            let cancel = cancel.clone();
             tokio::spawn(async move {
                 let mut every = *snapshot_interval.borrow_and_update();
                 loop {
@@ -881,8 +1152,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         }
                         () = tokio::time::sleep(every) => {}
                     }
-                    match snap.publish().await {
-                        Ok(h) => tracing::info!("snapshot {} of {id_s} published", h.seq),
+                    match snap_publish.publish().await {
+                        Ok(SnapshotPublish::Published(h)) => {
+                            tracing::info!("snapshot {} of {id_s} published", h.seq)
+                        }
+                        Ok(SnapshotPublish::Conflict(conflict)) => {
+                            let message = conflict.message();
+                            tracing::warn!("{message}");
+                            let _ = events.send(Event::Notice {
+                                drive: Some(id_s.clone()),
+                                message,
+                            });
+                        }
                         Err(e) => {
                             tracing::warn!("snapshot of {id_s} failed: {e}");
                             let _ = events.send(Event::Notice {
@@ -894,7 +1175,34 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             })
         };
-        vec![work, snap]
+        let remote_watch = {
+            let (events, id_s, cancel) = (self.events.clone(), id.to_owned(), cancel.clone());
+            let snap = snap.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(remote_check_every) => {}
+                    }
+                    match snap.check_remote().await {
+                        Ok(Some(conflict)) => {
+                            let message = conflict.message();
+                            tracing::warn!("{message}");
+                            let _ = events.send(Event::Notice {
+                                drive: Some(id_s.clone()),
+                                message,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!("remote snapshot check on {id_s} failed: {error}")
+                        }
+                    }
+                }
+            })
+        };
+        vec![work, snapshot_task, remote_watch]
     }
 
     /// Stop background work, unmount, then try one last upload pass within `budget`. If the
@@ -1184,10 +1492,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.snap_ctx(&d, &r)
                 .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?
         };
-        let head = ctx
+        let head = match ctx
             .publish()
             .await
-            .map_err(|e| err(ErrorCode::Internal, e))?;
+            .map_err(|e| err(ErrorCode::Internal, e))?
+        {
+            SnapshotPublish::Published(head) => head,
+            SnapshotPublish::Conflict(conflict) => {
+                return Err(err(ErrorCode::Conflict, conflict.message()));
+            }
+        };
         Ok(ResponseBody::Snapshot(SnapshotInfo {
             message_id: head.snapshot.msg,
             size: head.snapshot.len,

@@ -49,6 +49,8 @@ pub enum SnapshotError {
     Io(#[from] std::io::Error),
     #[error("cancelled")]
     Cancelled,
+    #[error("the remote snapshot head changed during publication")]
+    HeadChanged,
 }
 
 fn header(plain_len: u64, plain_hash: &[u8; 32], encrypted: bool) -> [u8; HEADER_LEN] {
@@ -185,17 +187,24 @@ impl<T: Transport> SnapshotStore<T> {
 
     /// The head message the channel currently points at, with its message id.
     pub async fn latest(&self) -> Result<Option<(i32, Head)>, SnapshotError> {
+        Ok(self.heads().await?.into_iter().next())
+    }
+
+    async fn heads(&self) -> Result<Vec<(i32, Head)>, SnapshotError> {
         let t = self.storage.transport();
         // Anyone may pin other messages afterwards: take the newest pinned message that is a head.
         let pinned = t.pinned_messages(self.storage.channel()).await?;
-        Ok(pinned.into_iter().find_map(|m| {
-            let head = m
-                .text
-                .strip_prefix(HEAD_PREFIX)
-                .and_then(|j| serde_json::from_str::<Head>(j).ok())
-                .filter(|h| h.v == 1)?;
-            Some((m.id, head))
-        }))
+        Ok(pinned
+            .into_iter()
+            .filter_map(|m| {
+                let head = m
+                    .text
+                    .strip_prefix(HEAD_PREFIX)
+                    .and_then(|j| serde_json::from_str::<Head>(j).ok())
+                    .filter(|h| h.v == 1)?;
+                Some((m.id, head))
+            })
+            .collect())
     }
 
     /// Upload `catalog_db` as the new snapshot and move the head to it. Messages older than
@@ -211,12 +220,43 @@ impl<T: Transport> SnapshotStore<T> {
         catalog_db: &[u8],
         routing: RemoteRouting,
     ) -> Result<Head, SnapshotError> {
-        let doc = encode(catalog_db, self.key.as_ref())?;
         let current = self.latest().await?;
+        self.publish_from_current(catalog_db, routing, current)
+            .await
+    }
+
+    /// Publish only if the head still has the identity this client last observed. The check is
+    /// repeated after the document upload and after pinning to catch concurrent writers.
+    pub async fn publish_if_head(
+        &self,
+        catalog_db: &[u8],
+        routing: RemoteRouting,
+        expected_head_id: Option<i32>,
+    ) -> Result<Head, SnapshotError> {
+        let current = self.latest().await?;
+        if current.as_ref().map(|(id, _)| *id) != expected_head_id {
+            return Err(SnapshotError::HeadChanged);
+        }
+        self.publish_from_current(catalog_db, routing, current)
+            .await
+    }
+
+    async fn publish_from_current(
+        &self,
+        catalog_db: &[u8],
+        routing: RemoteRouting,
+        current: Option<(i32, Head)>,
+    ) -> Result<Head, SnapshotError> {
+        let doc = encode(catalog_db, self.key.as_ref())?;
         let (msg, b3) = self
             .storage
             .put_tagged("snapshot", doc.len() as u64, &doc[..])
             .await?;
+        let after_upload = self.latest().await?;
+        if after_upload.as_ref().map(|(id, _)| *id) != current.as_ref().map(|(id, _)| *id) {
+            let _ = self.storage.delete_message(msg.id).await;
+            return Err(SnapshotError::HeadChanged);
+        }
         let head = Head {
             v: 1,
             seq: current.as_ref().map_or(1, |(_, h)| h.seq + 1),
@@ -242,6 +282,22 @@ impl<T: Transport> SnapshotStore<T> {
         let ch = self.storage.channel();
         let head_msg = t.send_text(ch, &text).await?;
         t.pin_message(ch, head_msg.id).await?;
+        let pinned_heads = self.heads().await?;
+        let branches_from_current = pinned_heads
+            .iter()
+            .filter(|(_, candidate)| match current.as_ref().map(|(id, _)| *id) {
+                Some(previous) => candidate
+                    .prev
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == previous),
+                None => candidate.prev.is_none(),
+            })
+            .count();
+        if pinned_heads.first().map(|(id, _)| *id) != Some(head_msg.id)
+            || branches_from_current != 1
+        {
+            return Err(SnapshotError::HeadChanged);
+        }
         // retire what is now two generations old; failures only leave extra messages behind
         if let Some((old_head, old_snapshot)) = current.and_then(|(_, h)| h.prev) {
             let _ = self.storage.delete_message(old_head).await;
