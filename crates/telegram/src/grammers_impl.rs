@@ -256,6 +256,27 @@ fn import_result(dc: i32, t: tl::enums::auth::LoginToken) -> LoginToken {
     }
 }
 
+/// Record what an `importLoginToken` on `dc` means for the session's home data center: the
+/// account lives on `dc` when the import succeeds, and also when it stops at the 2FA password
+/// (`SESSION_PASSWORD_NEEDED`), since `account.getPassword` and `auth.checkPassword` must reach
+/// the data center that holds the pending login.
+async fn settle_import(
+    session: &MemSession,
+    dc: i32,
+    r: TgResult<tl::enums::auth::LoginToken>,
+) -> TgResult<LoginToken> {
+    let out = r.map(|t| import_result(dc, t));
+    let home = match &out {
+        Ok(LoginToken::Success { dc: Some(home) }) => Some(*home),
+        Err(e) if e.name() == Some("SESSION_PASSWORD_NEEDED") => Some(dc),
+        _ => None,
+    };
+    if let Some(home) = home {
+        let _ = session.set_home_dc_id(home).await;
+    }
+    out
+}
+
 pub struct GrammersTransport {
     client: Client,
     api_id: i32,
@@ -335,12 +356,8 @@ impl Transport for GrammersTransport {
             .client
             .invoke_in_dc(dc, &tl::functions::auth::ImportLoginToken { token })
             .await
-            .map_err(map_err)?;
-        let out = import_result(dc, r);
-        if let LoginToken::Success { dc: Some(home) } = &out {
-            let _ = self.session.set_home_dc_id(*home).await;
-        }
-        Ok(out)
+            .map_err(map_err);
+        settle_import(&self.session, dc, r).await
     }
 
     async fn login_token_update(&self) {
@@ -825,6 +842,28 @@ mod tests {
                 token: vec![1]
             }
         );
+    }
+
+    #[tokio::test]
+    async fn a_qr_password_challenge_after_migration_stays_on_the_migrated_dc() {
+        // importLoginToken on DC 4 answers SESSION_PASSWORD_NEEDED: the pending login lives
+        // there, so account.getPassword / checkPassword (default-DC calls) must go to DC 4
+        let s = MemSession::default();
+        let before = s.home_dc_id().unwrap();
+        assert_ne!(before, 4);
+        let r = settle_import(
+            &s,
+            4,
+            Err(TgError::rpc(401, "SESSION_PASSWORD_NEEDED", None)),
+        )
+        .await;
+        assert_eq!(r, Err(TgError::rpc(401, "SESSION_PASSWORD_NEEDED", None)));
+        assert_eq!(s.home_dc_id().unwrap(), 4);
+        // any other failure leaves the home DC alone
+        let s = MemSession::default();
+        let r = settle_import(&s, 4, Err(TgError::rpc(400, "AUTH_TOKEN_EXPIRED", None))).await;
+        assert!(r.is_err());
+        assert_eq!(s.home_dc_id().unwrap(), before);
     }
 
     #[test]
