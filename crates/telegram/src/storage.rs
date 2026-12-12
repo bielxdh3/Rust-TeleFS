@@ -66,6 +66,12 @@ pub struct TelegramStorage<T> {
     inner: Arc<Inner<T>>,
 }
 
+pub(crate) enum SnapshotReadError {
+    MissingDocument,
+    ShortDocument,
+    Storage(StorageError),
+}
+
 impl<T> Clone for TelegramStorage<T> {
     fn clone(&self) -> Self {
         Self {
@@ -425,6 +431,34 @@ impl<T: Transport> TelegramStorage<T> {
             parts[i] = bytes;
         }
         Ok(parts.concat())
+    }
+
+    /// Read a snapshot after refreshing its message metadata so callers can distinguish a
+    /// genuinely missing or truncated document from authorization and transport failures.
+    pub(crate) async fn read_snapshot_range(
+        &self,
+        message: i32,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, SnapshotReadError> {
+        let inner = &self.inner;
+        let msg = inner
+            .call(|| inner.t.get_message(inner.channel, message))
+            .await
+            .map_err(SnapshotReadError::Storage)?;
+        let doc = msg
+            .and_then(|m| m.doc)
+            .ok_or(SnapshotReadError::MissingDocument)?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| SnapshotReadError::Storage(permanent("range end overflows")))?;
+        if doc.size < end {
+            return Err(SnapshotReadError::ShortDocument);
+        }
+        inner.remember(message, doc);
+        self.read_range(message, offset, len)
+            .await
+            .map_err(SnapshotReadError::Storage)
     }
 
     pub(crate) fn transport(&self) -> &Arc<T> {

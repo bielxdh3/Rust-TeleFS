@@ -207,7 +207,7 @@ async fn a_deleted_latest_document_falls_back_to_the_previous_one() {
         .unwrap();
     assert!(matches!(
         s.restore().await,
-        Err(SnapshotError::Storage(e)) if !e.transient
+        Err(SnapshotError::MissingDocument)
     ));
 }
 
@@ -232,6 +232,25 @@ async fn a_transient_failure_on_the_latest_document_does_not_fall_back() {
     assert!(matches!(
         s.restore().await,
         Err(SnapshotError::Storage(e)) if e.transient
+    ));
+}
+
+#[tokio::test]
+async fn an_authorization_failure_on_the_latest_document_does_not_fall_back() {
+    let (t, s, _) = store(None);
+    let previous = catalog(20);
+    s.publish(&previous, 1).await.unwrap();
+    s.publish(&catalog(30), 1).await.unwrap();
+    t.fail_next(
+        "get_file",
+        1,
+        TgError::rpc(401, "AUTH_KEY_UNREGISTERED", None),
+    );
+
+    assert!(matches!(
+        s.restore().await,
+        Err(SnapshotError::Storage(error))
+            if !error.transient && error.message.contains("authorization lost")
     ));
 }
 

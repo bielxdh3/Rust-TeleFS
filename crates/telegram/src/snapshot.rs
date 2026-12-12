@@ -8,7 +8,7 @@
 //! format is independent of any legacy index.
 
 use crate::error::TgError;
-use crate::storage::{CAPTION_TAG, TelegramStorage};
+use crate::storage::{CAPTION_TAG, SnapshotReadError, TelegramStorage};
 use crate::transport::Transport;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -36,6 +36,8 @@ pub enum SnapshotError {
     Decrypt,
     #[error("the snapshot is damaged: {0}")]
     Corrupt(&'static str),
+    #[error("the snapshot document is missing")]
+    MissingDocument,
     #[error("the channel holds no snapshot")]
     NoSnapshot,
     #[error("the restored catalog is not usable: {0}")]
@@ -240,7 +242,17 @@ impl<T: Transport> SnapshotStore<T> {
     }
 
     async fn fetch(&self, s: &SnapshotRef) -> Result<Vec<u8>, SnapshotError> {
-        let doc = self.storage.read_range(s.msg, 0, s.len).await?;
+        let doc = self
+            .storage
+            .read_snapshot_range(s.msg, 0, s.len)
+            .await
+            .map_err(|e| match e {
+                SnapshotReadError::MissingDocument => SnapshotError::MissingDocument,
+                SnapshotReadError::ShortDocument => {
+                    SnapshotError::Corrupt("document shorter than snapshot reference")
+                }
+                SnapshotReadError::Storage(e) => SnapshotError::Storage(e),
+            })?;
         if hex(blake3::hash(&doc).as_bytes()) != s.b3 {
             return Err(SnapshotError::Corrupt("document hash mismatch"));
         }
@@ -265,11 +277,13 @@ impl<T: Transport> SnapshotStore<T> {
     /// Whether a failure to read the latest snapshot means that copy is unusable for good, so
     /// the previous generation should be tried. The previous copy is still verified by hash.
     fn try_previous(e: &SnapshotError) -> bool {
-        match e {
-            SnapshotError::Corrupt(_) | SnapshotError::BadFormat | SnapshotError::Decrypt => true,
-            SnapshotError::Storage(s) => !s.transient,
-            _ => false,
-        }
+        matches!(
+            e,
+            SnapshotError::Corrupt(_)
+                | SnapshotError::BadFormat
+                | SnapshotError::Decrypt
+                | SnapshotError::MissingDocument
+        )
     }
 
     /// Restore into `dest` and check it opens read-only as a TeleFS catalog. On any failure
