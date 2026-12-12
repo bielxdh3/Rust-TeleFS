@@ -5,7 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use telefs_core::crypto::KeyStore;
 use telefs_core::error::{CoreError, Result as CoreResult};
-use telefs_ipc::protocol::DriveOptions;
+use telefs_ipc::protocol::{DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions};
+
+fn default_snapshot_interval_secs() -> u64 {
+    DEFAULT_SNAPSHOT_INTERVAL_SECS
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveRecord {
@@ -15,6 +19,8 @@ pub struct DriveRecord {
     pub access_hash: i64,
     pub options: DriveOptions,
     pub encrypted: bool,
+    #[serde(default = "default_snapshot_interval_secs")]
+    pub snapshot_interval_secs: u64,
     /// Set once the drive was mounted with its key: from then on remote parts and snapshots may
     /// be encrypted, and only that key can read them, so encryption can no longer be turned off.
     #[serde(default)]
@@ -114,6 +120,7 @@ mod tests {
                 auto_mount: true,
             },
             encrypted: false,
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
             encrypted_data: false,
         }
     }

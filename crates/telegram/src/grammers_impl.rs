@@ -508,6 +508,65 @@ impl Transport for GrammersTransport {
         Ok(out)
     }
 
+    async fn list_dialogs(&self) -> TgResult<Vec<DialogInfo>> {
+        let mut out = Vec::new();
+        let mut dialogs = self.client.iter_dialogs();
+        for _ in 0..2000 {
+            let Some(dialog) = dialogs.next().await.map_err(map_err)? else {
+                break;
+            };
+            let kind = match dialog.peer() {
+                grammers_client::peer::Peer::User(user) if user.is_self() => {
+                    DialogKind::SavedMessages
+                }
+                grammers_client::peer::Peer::User(_) => continue,
+                grammers_client::peer::Peer::Group(_) => DialogKind::Group,
+                grammers_client::peer::Peer::Channel(_) => DialogKind::Channel,
+                grammers_client::peer::Peer::Community(_) => continue,
+            };
+            let Some(id) = dialog.peer_id().bot_api_dialog_id() else {
+                continue;
+            };
+            out.push(DialogInfo {
+                id,
+                title: dialog.peer().name().unwrap_or_default().to_owned(),
+                kind,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn list_documents(&self, dialog: i64, limit: usize) -> TgResult<Vec<ChatDocument>> {
+        let id = PeerId::from_bot_api_dialog_id(dialog)
+            .ok_or_else(|| other("invalid selected dialog"))?;
+        let mut dialogs = self.client.iter_dialogs();
+        let peer = loop {
+            let Some(entry) = dialogs.next().await.map_err(map_err)? else {
+                return Err(other("selected dialog is no longer accessible"));
+            };
+            if entry.peer_id() == id {
+                break entry.peer_ref();
+            }
+        };
+        let mut messages = self.client.iter_messages(peer).limit(limit.min(2000));
+        let mut out = Vec::new();
+        while let Some(message) = messages.next().await.map_err(map_err)? {
+            if let Some(grammers_client::media::Media::Document(document)) = message.media() {
+                let name = document
+                    .name()
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("document-{}", message.id()));
+                out.push(ChatDocument {
+                    message_id: message.id(),
+                    name,
+                    size: document.size().unwrap_or_default() as u64,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     async fn set_about(&self, channel: ChannelRef, about: &str) -> TgResult<()> {
         self.client
             .invoke(&tl::functions::messages::EditChatAbout {

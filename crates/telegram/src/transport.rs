@@ -58,6 +58,28 @@ pub struct ChannelInfo {
     pub about: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    SavedMessages,
+    Group,
+    Channel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogInfo {
+    /// Opaque account-local ID accepted by `list_documents`.
+    pub id: i64,
+    pub title: String,
+    pub kind: DialogKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatDocument {
+    pub message_id: i32,
+    pub name: String,
+    pub size: u64,
+}
+
 /// Everything needed to download a document. `Debug` hides the access hash and file reference.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DocRef {
@@ -138,6 +160,14 @@ pub trait Transport: Send + Sync + 'static {
     ) -> impl Future<Output = TgResult<ChannelInfo>> + Send;
     /// Broadcast channels the user created, with their `about`. Never scans other chats.
     fn owned_channels(&self) -> impl Future<Output = TgResult<Vec<ChannelInfo>>> + Send;
+    /// Dialogs the user explicitly asks to inspect, bounded by the implementation.
+    fn list_dialogs(&self) -> impl Future<Output = TgResult<Vec<DialogInfo>>> + Send;
+    /// Documents in one explicitly selected dialog. This call is read-only.
+    fn list_documents(
+        &self,
+        dialog: i64,
+        limit: usize,
+    ) -> impl Future<Output = TgResult<Vec<ChatDocument>>> + Send;
     fn set_about(
         &self,
         channel: ChannelRef,

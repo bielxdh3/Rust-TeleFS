@@ -373,6 +373,158 @@ async fn snapshot_restore_does_not_replace_or_discard_incomplete_local_state() {
 }
 
 #[tokio::test]
+async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
+    let fx = fixture(fast(), true).await;
+    let chat = fx
+        .transport
+        .seed_channel("Archive", "ordinary user channel");
+    let (message_id, size) =
+        fx.transport
+            .seed_document(chat.channel.id, "notes.txt", b"read only".to_vec());
+    let mutations_before = [
+        "create_channel",
+        "send_text",
+        "send_document",
+        "delete_messages",
+    ]
+    .map(|op| fx.transport.calls(op));
+    let unimported = fx
+        .agent
+        .handle(RequestBody::ListImportedChatDocuments {
+            chat_id: chat.channel.id,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unimported.code, ErrorCode::NotFound);
+
+    let available = match ok(&fx.agent, RequestBody::ListAvailableChats).await {
+        ResponseBody::AvailableChats { chats } => chats,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        available,
+        vec![ChatInfo {
+            id: chat.channel.id,
+            title: "Archive".into(),
+            kind: ChatKind::Channel,
+        }]
+    );
+    assert_eq!(
+        ok(
+            &fx.agent,
+            RequestBody::ImportChat {
+                chat_id: chat.channel.id,
+            }
+        )
+        .await,
+        ResponseBody::ImportedChat(ImportedChatInfo {
+            id: chat.channel.id,
+            title: "Archive".into(),
+            kind: ChatKind::Channel,
+        })
+    );
+    assert_eq!(
+        ok(
+            &fx.agent,
+            RequestBody::ListImportedChatDocuments {
+                chat_id: chat.channel.id,
+            }
+        )
+        .await,
+        ResponseBody::ChatDocuments {
+            documents: vec![ChatDocumentInfo {
+                message_id,
+                name: "notes.txt".into(),
+                size,
+            }],
+        }
+    );
+    assert_eq!(
+        ok(&fx.agent, RequestBody::ListImportedChats).await,
+        ResponseBody::ImportedChats {
+            drives: vec![ImportedChatInfo {
+                id: chat.channel.id,
+                title: "Archive".into(),
+                kind: ChatKind::Channel,
+            }],
+        }
+    );
+    assert_eq!(
+        [
+            "create_channel",
+            "send_text",
+            "send_document",
+            "delete_messages"
+        ]
+        .map(|op| fx.transport.calls(op)),
+        mutations_before,
+        "listing and importing never create, send, or delete Telegram messages"
+    );
+
+    let dialog_reads = fx.transport.calls("list_dialogs");
+    let (restarted, _) = build(&fx.paths, &fx.transport, fast());
+    restarted.start().await;
+    assert_eq!(
+        fx.transport.calls("list_dialogs"),
+        dialog_reads,
+        "restarting never scans conversations automatically"
+    );
+    assert_eq!(
+        ok(&restarted, RequestBody::ListImportedChats).await,
+        ResponseBody::ImportedChats {
+            drives: vec![ImportedChatInfo {
+                id: chat.channel.id,
+                title: "Archive".into(),
+                kind: ChatKind::Channel,
+            }],
+        }
+    );
+    fx.agent.shutdown().await;
+    restarted.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_restart() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "scheduled", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let baseline = fx.transport.calls("send_text");
+
+    let updated = ok(
+        &fx.agent,
+        RequestBody::SetSnapshotInterval {
+            drive: drive.id.clone(),
+            interval_secs: 300,
+        },
+    )
+    .await;
+    assert!(matches!(
+        updated,
+        ResponseBody::Drive(DriveInfo {
+            snapshot_interval_secs: 300,
+            ..
+        })
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(299)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(fx.transport.calls("send_text"), baseline);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    eventually("the configured snapshot interval", || async {
+        fx.transport.calls("send_text") > baseline
+    })
+    .await;
+    fx.agent.shutdown().await;
+
+    let (restarted, _) = build(&fx.paths, &fx.transport, fast());
+    let ResponseBody::Drives { drives } = ok(&restarted, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives[0].snapshot_interval_secs, 300);
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
 async fn drives_need_a_login_and_unique_mount_points() {
     let fx = fixture(fast(), false).await;
     let e = fx

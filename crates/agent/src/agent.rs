@@ -11,6 +11,7 @@ use crate::drive::{
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
 use crate::snapshots::{self, Ledger};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -26,11 +27,48 @@ use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::snapshot::{Head, SnapshotError, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::transport::{ChannelRef, Transport};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 type Vol<T> = Volume<TelegramStorage<T>>;
+
+#[derive(Serialize, Deserialize)]
+struct ImportedChatsFile {
+    version: u32,
+    chats: Vec<ImportedChatInfo>,
+}
+
+fn load_imported_chats(path: &Path) -> Result<BTreeMap<i64, ImportedChatInfo>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let file: ImportedChatsFile =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if file.version != 1 {
+                return Err(format!(
+                    "imported chats have unsupported version {}",
+                    file.version
+                ));
+            }
+            Ok(file.chats.into_iter().map(|chat| (chat.id, chat)).collect())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn save_imported_chats(path: &Path, chats: &[ImportedChatInfo]) -> Result<(), String> {
+    let dir = path.parent().ok_or("no parent directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(&ImportedChatsFile {
+        version: 1,
+        chats: chats.to_vec(),
+    })
+    .map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
 
 #[derive(Debug, Clone)]
 pub struct Timings {
@@ -47,7 +85,7 @@ impl Default for Timings {
     fn default() -> Self {
         Self {
             tick: Duration::from_secs(5),
-            snapshot_every: Duration::from_secs(600),
+            snapshot_every: Duration::from_secs(DEFAULT_SNAPSHOT_INTERVAL_SECS),
             purge_every: Duration::from_secs(3600),
             shutdown_timeout: Duration::from_secs(20),
             kdf: KdfParams::default(),
@@ -88,14 +126,18 @@ struct Drive<T: Transport> {
     /// One catalog snapshot publication at a time (periodic and on request), so the ledger and the
     /// snapshot floor are updated in the order the head moved.
     snap: Arc<tokio::sync::Mutex<()>>,
+    snapshot_interval: watch::Sender<Duration>,
 }
 
 impl<T: Transport> Drive<T> {
     fn new(rec: DriveRecord) -> Self {
+        let (snapshot_interval, _) =
+            watch::channel(Duration::from_secs(rec.snapshot_interval_secs));
         Self {
             rec: Mutex::new(rec),
             run: tokio::sync::Mutex::new(Running::empty()),
             snap: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_interval,
         }
     }
 }
@@ -165,6 +207,7 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     timings: Timings,
     events: broadcast::Sender<Event>,
     drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
+    imported_chats: Mutex<BTreeMap<i64, ImportedChatInfo>>,
     /// Held from reading the registry to renaming the file into place, so a slower writer can
     /// never replace a newer drives.json with an older view (all writers share one temp file).
     persist: Mutex<()>,
@@ -285,6 +328,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             // encrypted drives start without their key (locked)
             map.insert(rec.id.clone(), Arc::new(Drive::new(rec)));
         }
+        let imported_chats = load_imported_chats(&paths.imported_chats_file())?;
         let agent = Arc::new(Self {
             transport,
             auth,
@@ -293,6 +337,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             timings,
             events,
             drives: Mutex::new(map),
+            imported_chats: Mutex::new(imported_chats),
             persist: Mutex::new(()),
             started: Instant::now(),
             shutting_down: CancellationToken::new(),
@@ -358,6 +403,124 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         save_drives(&self.paths.drives_file(), &recs).map_err(|e| err(ErrorCode::Internal, e))
     }
 
+    async fn list_available_chats(&self) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        let chats = self
+            .transport
+            .list_dialogs()
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .into_iter()
+            .take(2000)
+            .map(|chat| ChatInfo {
+                id: chat.id,
+                title: chat.title,
+                kind: match chat.kind {
+                    telefs_telegram::transport::DialogKind::SavedMessages => {
+                        ChatKind::SavedMessages
+                    }
+                    telefs_telegram::transport::DialogKind::Group => ChatKind::Group,
+                    telefs_telegram::transport::DialogKind::Channel => ChatKind::Channel,
+                },
+            })
+            .collect();
+        Ok(ResponseBody::AvailableChats { chats })
+    }
+
+    async fn import_chat(&self, chat_id: i64) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        if let Some(chat) = lock(&self.imported_chats).get(&chat_id).cloned() {
+            return Ok(ResponseBody::ImportedChat(chat));
+        }
+        let chat = self
+            .transport
+            .list_dialogs()
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .into_iter()
+            .find(|chat| chat.id == chat_id)
+            .ok_or_else(|| err(ErrorCode::NotFound, "selected chat is not accessible"))?;
+        let imported = ImportedChatInfo {
+            id: chat.id,
+            title: chat.title,
+            kind: match chat.kind {
+                telefs_telegram::transport::DialogKind::SavedMessages => ChatKind::SavedMessages,
+                telefs_telegram::transport::DialogKind::Group => ChatKind::Group,
+                telefs_telegram::transport::DialogKind::Channel => ChatKind::Channel,
+            },
+        };
+        let _persist = lock(&self.persist);
+        let mut chats = lock(&self.imported_chats);
+        if let Some(existing) = chats.get(&chat_id) {
+            return Ok(ResponseBody::ImportedChat(existing.clone()));
+        }
+        chats.insert(chat_id, imported.clone());
+        let all: Vec<_> = chats.values().cloned().collect();
+        if let Err(e) = save_imported_chats(&self.paths.imported_chats_file(), &all) {
+            chats.remove(&chat_id);
+            return Err(err(ErrorCode::Internal, e));
+        }
+        Ok(ResponseBody::ImportedChat(imported))
+    }
+
+    fn list_imported_chats(&self) -> ResponseBody {
+        ResponseBody::ImportedChats {
+            drives: lock(&self.imported_chats).values().cloned().collect(),
+        }
+    }
+
+    async fn list_imported_chat_documents(&self, chat_id: i64) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        if !lock(&self.imported_chats).contains_key(&chat_id) {
+            return Err(err(
+                ErrorCode::NotFound,
+                "import the chat before listing its documents",
+            ));
+        }
+        let documents = self
+            .transport
+            .list_documents(chat_id, 2000)
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .into_iter()
+            .map(|document| ChatDocumentInfo {
+                message_id: document.message_id,
+                name: document.name,
+                size: document.size,
+            })
+            .collect();
+        Ok(ResponseBody::ChatDocuments { documents })
+    }
+
+    async fn set_snapshot_interval(
+        &self,
+        id: &str,
+        interval_secs: u64,
+    ) -> Result<ResponseBody, ErrorBody> {
+        if !(MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS).contains(&interval_secs) {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "snapshot interval is outside allowed bounds",
+            ));
+        }
+        let d = self.need_drive(id)?;
+        let previous = {
+            let mut rec = lock(&d.rec);
+            let previous = rec.snapshot_interval_secs;
+            rec.snapshot_interval_secs = interval_secs;
+            previous
+        };
+        if let Err(e) = self.save() {
+            lock(&d.rec).snapshot_interval_secs = previous;
+            return Err(e);
+        }
+        d.snapshot_interval
+            .send_replace(Duration::from_secs(interval_secs));
+        let info = self.info(&d).await;
+        self.emit(Event::Drive(info.clone()));
+        Ok(ResponseBody::Drive(info))
+    }
+
     fn ledger_path(&self, id: &str) -> PathBuf {
         self.paths.drive_dir(id).join("snapshots.json")
     }
@@ -396,6 +559,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             state,
             options: rec.options,
             encrypted: rec.encrypted,
+            snapshot_interval_secs: rec.snapshot_interval_secs,
             mounted_at: run.mount_point(),
             last_error: run.last_error.clone(),
         }
@@ -526,7 +690,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             ledger: self.ledger_path(&rec.id),
             lock: d.snap.clone(),
         };
-        let tasks = self.spawn_background(&rec.id, volume.clone(), snap, cancel.clone());
+        let tasks = self.spawn_background(
+            &rec.id,
+            volume.clone(),
+            snap,
+            cancel.clone(),
+            d.snapshot_interval.subscribe(),
+        );
         run.volume = Some(volume);
         run.storage = Some(storage);
         run.mount = Some(mount);
@@ -547,6 +717,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume: Vol<T>,
         snap: SnapCtx<T>,
         cancel: CancellationToken,
+        mut snapshot_interval: watch::Receiver<Duration>,
     ) -> Vec<JoinHandle<()>> {
         let (tick, purge_every) = (self.timings.tick, self.timings.purge_every);
         let (events, id_s) = (self.events.clone(), id.to_owned());
@@ -584,13 +755,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         });
         let snap = {
-            let every = self.timings.snapshot_every;
             let (events, id_s) = (self.events.clone(), id.to_owned());
             tokio::spawn(async move {
+                let mut every = *snapshot_interval.borrow_and_update();
                 loop {
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => return,
+                        changed = snapshot_interval.changed() => {
+                            if changed.is_err() { return; }
+                            every = *snapshot_interval.borrow_and_update();
+                            continue;
+                        }
                         () = tokio::time::sleep(every) => {}
                     }
                     match snap.publish().await {
@@ -739,6 +915,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             access_hash: channel.access_hash,
             options: a.options,
             encrypted: false,
+            snapshot_interval_secs: self
+                .timings
+                .snapshot_every
+                .as_secs()
+                .clamp(MIN_SNAPSHOT_INTERVAL_SECS, MAX_SNAPSHOT_INTERVAL_SECS),
             encrypted_data: false,
         };
         if fresh_channel {
@@ -1187,6 +1368,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             SnapshotNow { drive } => self.snapshot_now(&drive).await,
             RestoreCatalog { drive } => self.restore_catalog(&drive).await,
+            ListAvailableChats => self.list_available_chats().await,
+            ImportChat { chat_id } => self.import_chat(chat_id).await,
+            ListImportedChats => Ok(self.list_imported_chats()),
+            ListImportedChatDocuments { chat_id } => {
+                self.list_imported_chat_documents(chat_id).await
+            }
+            SetSnapshotInterval {
+                drive,
+                interval_secs,
+            } => self.set_snapshot_interval(&drive, interval_secs).await,
             Diagnostics { max_lines } => Ok(ResponseBody::Logs {
                 lines: logging::tail(&self.paths.logs_dir(), max_lines as usize),
             }),
