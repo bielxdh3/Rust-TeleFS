@@ -892,6 +892,68 @@ async fn encryption_cannot_be_disabled_once_encrypted_data_may_exist() {
     fx.agent.shutdown().await;
 }
 
+#[tokio::test]
+async fn failed_encryption_marker_save_is_retried_before_mounting() {
+    let fx = fixture(fast(), true).await;
+    let mount_point = fx._dir.path().join("mount");
+    std::fs::create_dir(&mount_point).unwrap();
+    let d = add(&fx.agent, "secret", mount_point.to_str().unwrap()).await;
+    ok(
+        &fx.agent,
+        RequestBody::SetEncryption {
+            drive: d.id.clone(),
+            enabled: true,
+            password: Secret::new("pw"),
+        },
+    )
+    .await;
+
+    let save_blocker = fx.paths.drives_file().with_extension("json.tmp");
+    std::fs::create_dir(&save_blocker).unwrap();
+    assert_eq!(
+        fx.agent
+            .handle(RequestBody::Mount {
+                drive: d.id.clone(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Internal
+    );
+    std::fs::remove_dir(&save_blocker).unwrap();
+
+    mount(&fx.agent, &d.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/secret.txt", b"encrypted remote data").await;
+    settled(&fx.agent, &d.id).await;
+    fx.agent.shutdown().await;
+
+    let (restarted, _) = build(&fx.paths, &fx.transport, fast());
+    restarted.start().await;
+    ok(
+        &restarted,
+        RequestBody::UnlockDrive {
+            drive: d.id.clone(),
+            password: Secret::new("pw"),
+        },
+    )
+    .await;
+    assert_eq!(
+        restarted
+            .handle(RequestBody::SetEncryption {
+                drive: d.id,
+                enabled: false,
+                password: Secret::default(),
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict,
+        "the persisted marker keeps encrypted remote parts readable after restart"
+    );
+    restarted.shutdown().await;
+}
+
 /// Regression (review 4896771007): parts that a retained remote catalog snapshot still
 /// references are not deleted when their file is overwritten, also across an agent restart;
 /// they go once newer snapshots retire that one.

@@ -448,7 +448,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if run.key.is_some() && !rec.encrypted_data {
             // recorded before anything can be uploaded with the key
             lock(&d.rec).encrypted_data = true;
-            self.save()?;
+            if let Err(e) = self.save() {
+                lock(&d.rec).encrypted_data = rec.encrypted_data;
+                return Err(e);
+            }
         }
         let cancel = CancellationToken::new();
         let storage_cancel = CancellationToken::new();
