@@ -5,11 +5,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use telefs_ui::{
         fonts,
         model::Model,
-        platform::PlatformRuntime,
+        platform::{DesktopInstance, PlatformRuntime},
         view::DesktopApp,
         worker::{PipeConnector, WorkerBackend},
     };
 
+    let Some(instance) = DesktopInstance::claim().map_err(std::io::Error::other)? else {
+        return Ok(());
+    };
     let pipe_name = default_pipe_name()?;
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -24,8 +27,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         options,
         Box::new(move |creation| {
             fonts::install(&creation.egui_ctx);
-            let platform =
-                PlatformRuntime::new(creation.egui_ctx.clone()).map_err(std::io::Error::other)?;
+            let platform = PlatformRuntime::new(creation.egui_ctx.clone(), instance)
+                .map_err(std::io::Error::other)?;
             let prefs = platform.load_prefs();
             let environment = platform.environment();
             let wake_context = creation.egui_ctx.clone();
