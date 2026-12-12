@@ -555,6 +555,7 @@ impl<S: RemoteStorage> Volume<S> {
                 if self.prepare_dirty(&node, false, &mut st)? {
                     st.epoch += 1;
                     self.note_unsynced(id, &mut st)?;
+                    self.hook("dirty.bytes");
                     self.inner.cache.write_dirty(id, offset, data)?;
                     return self.inner.catalog.set_size(id, node.size.max(end));
                 }
@@ -584,6 +585,7 @@ impl<S: RemoteStorage> Volume<S> {
                 if self.prepare_dirty(&node, len == 0, &mut st)? {
                     st.epoch += 1;
                     self.note_unsynced(id, &mut st)?;
+                    self.hook("dirty.bytes");
                     self.inner.cache.set_len_dirty(id, len)?;
                     return self.inner.catalog.set_size(id, len);
                 }

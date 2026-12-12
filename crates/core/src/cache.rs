@@ -361,7 +361,10 @@ impl Cache {
     /// Make the node's cache entry dirty with logical length `len`. A complete clean entry of
     /// the same `version` keeps its bytes; otherwise a fresh zero-filled file is created.
     pub fn make_dirty(&self, node: NodeId, version: u64, len: u64) -> Result<()> {
-        let created = self.db.tx(|c| {
+        let in_place = self
+            .entry(node)?
+            .is_some_and(|e| !e.dirty && e.version == version);
+        let created = self.tx_for(in_place, |c| {
             let existing = entry(c, node)?;
             if let Some(e) = existing {
                 if e.dirty {
@@ -395,7 +398,10 @@ impl Cache {
         len: u64,
         nblocks: u64,
     ) -> Result<bool> {
-        let created = self.db.tx(|c| {
+        if nblocks > 0 && !self.is_complete(node, version, nblocks)? {
+            return Ok(false); // cheap early answer; the transaction below checks again
+        }
+        let created = self.tx_for(nblocks > 0, |c| {
             match entry(c, node)? {
                 Some(e) if e.dirty => return Ok(Some(false)),
                 _ if nblocks > 0 => {
@@ -427,6 +433,27 @@ impl Cache {
             Some(false) => {}
         }
         Ok(true)
+    }
+
+    /// Are all `nblocks` blocks of the published `version` cached in a clean entry?
+    fn is_complete(&self, node: NodeId, version: u64, nblocks: u64) -> Result<bool> {
+        Ok(self
+            .entry(node)?
+            .is_some_and(|e| !e.dirty && e.version == version)
+            && self.cached_block_count(node, version)? == nblocks)
+    }
+
+    /// The transaction for a clean -> dirty conversion. Reusing the clean file `in_place`
+    /// means its bytes are about to be overwritten, so the transition (which also flags the
+    /// entry unsynced) must be durable first: otherwise a power loss could keep overwritten
+    /// bytes under a clean entry, later served as published data without verification. A
+    /// fresh file needs no flush: if its entry is lost, the file is quarantined as a stray.
+    fn tx_for<R>(&self, in_place: bool, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+        if in_place {
+            self.db.tx_durable(f)
+        } else {
+            self.db.tx(f)
+        }
     }
 
     pub fn write_dirty(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<()> {
@@ -470,7 +497,9 @@ impl Cache {
     /// that recovery after a power loss knows the file may be damaged. Idempotent.
     pub fn mark_unsynced(&self, node: NodeId) -> Result<()> {
         if self.entry(node)?.is_none_or(|e| e.unsynced) {
-            return Ok(()); // new dirty data is created unsynced: no commit needed
+            // dirty data starts out unsynced: durably so when an existing file is reused in
+            // place (see `tx_for`); a fresh file has nothing to protect yet
+            return Ok(());
         }
         self.db.tx_durable(|c| {
             c.execute(

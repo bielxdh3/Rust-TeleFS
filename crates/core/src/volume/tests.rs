@@ -41,6 +41,10 @@ impl Fx {
     }
 }
 
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
+
 /// Create `path` with `data`, flushed; returns the open handle.
 async fn put(v: &Vol, path: &str, data: &[u8]) -> Handle {
     let h = v.create(path).unwrap();
@@ -121,4 +125,44 @@ async fn a_crash_while_discarding_unverified_data_leaves_the_published_file() {
         "the discarded edit is never uploaded"
     );
     assert_eq!(fx.storage.calls(crate::storage::Op::Put), puts);
+}
+
+// ---------- durability of the dirty transition ----------
+
+/// Durable commits issued by the time the volume first passes `point` during `op`.
+async fn durable_commits_at<F: std::future::Future<Output = Result<()>>>(
+    v: &Vol,
+    point: &'static str,
+    op: F,
+) -> u64 {
+    let (db, seen) = (v.inner.db.clone(), Arc::new(Mutex::new(None)));
+    let s = seen.clone();
+    once_at(v, point, move || *lock(&s) = Some(db.durable_commits()));
+    op.await.unwrap();
+    lock(&seen).expect("the hook point was reached")
+}
+
+#[tokio::test]
+async fn a_published_file_is_durably_marked_dirty_before_its_cached_bytes_change() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let f = put(&v, "/f", &pattern(600)).await;
+    let g = put(&v, "/g", &pattern(600)).await;
+    upload_all(&v).await; // both are now clean, complete cache entries, reused in place
+    let commits = v.inner.db.durable_commits();
+    assert_eq!(
+        durable_commits_at(&v, "dirty.bytes", v.write(f, 10, b"XY")).await,
+        commits + 1,
+        "a power loss must not leave overwritten bytes under a clean entry"
+    );
+    let commits = v.inner.db.durable_commits();
+    assert_eq!(
+        durable_commits_at(&v, "dirty.bytes", v.truncate(g, 300)).await,
+        commits + 1,
+        "the same holds for a truncate"
+    );
+    for id in [v.node_id(f).unwrap(), v.node_id(g).unwrap()] {
+        let e = v.inner.cache.entry(id).unwrap().unwrap();
+        assert!(e.dirty && e.unsynced);
+    }
 }
