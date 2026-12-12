@@ -552,6 +552,49 @@ async fn imported_chat_metadata_is_removed_when_the_telegram_account_logs_out() 
 }
 
 #[tokio::test]
+async fn an_import_finishing_after_logout_does_not_restore_account_scoped_metadata() {
+    let owner = fixture(fast(), true).await;
+    let chat = owner
+        .transport
+        .seed_channel("Private references", "read-only source");
+    let initial_reads = owner.transport.calls("list_dialogs");
+    owner.transport.set_latency(Duration::from_millis(100));
+
+    let agent = owner.agent.clone();
+    let import = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::ImportChat {
+                chat_id: chat.channel.id,
+            })
+            .await
+    });
+    eventually("the in-flight selected-chat lookup", || async {
+        owner.transport.calls("list_dialogs") > initial_reads
+    })
+    .await;
+
+    // Let the in-flight lookup finish only after logout has removed the session and metadata.
+    owner.transport.set_latency(Duration::ZERO);
+    assert!(matches!(
+        ok(&owner.agent, RequestBody::AuthLogout).await,
+        ResponseBody::Auth(AuthInfo::LoggedOut)
+    ));
+    let imported_file = owner.paths.imported_chats_file();
+    assert!(!imported_file.exists());
+
+    let result = import.await.unwrap();
+    assert!(matches!(
+        result,
+        Err(ErrorBody {
+            code: ErrorCode::Unauthenticated,
+            ..
+        })
+    ));
+    assert!(!imported_file.exists());
+    owner.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn imported_chat_names_are_not_listed_without_a_telegram_session() {
     let fx = fixture(fast(), false).await;
     let error = fx

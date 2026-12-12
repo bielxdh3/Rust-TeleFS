@@ -385,6 +385,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .into_iter()
             .find(|chat| chat.id == chat_id)
             .ok_or_else(|| err(ErrorCode::NotFound, "selected chat is not accessible"))?;
+        let _persist = lock(&self.persist);
+        self.require_login()?;
         let imported = ImportedChatInfo {
             id: chat.id,
             title: chat.title,
@@ -394,7 +396,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 telefs_telegram::transport::DialogKind::Channel => ChatKind::Channel,
             },
         };
-        let _persist = lock(&self.persist);
         let mut chats = lock(&self.imported_chats);
         if let Some(existing) = chats.get(&chat_id) {
             return Ok(ResponseBody::ImportedChat(existing.clone()));
