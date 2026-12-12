@@ -2,6 +2,7 @@
 //! `testing::FakeTransport` implements it in memory.
 
 use crate::error::TgError;
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 
 pub type TgResult<T> = Result<T, TgError>;
@@ -45,10 +46,16 @@ pub enum SignIn {
     PasswordRequired { hint: Option<String> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChannelRef {
     pub id: i64,
     pub access_hash: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRoute {
+    pub dialog_id: i64,
+    pub channel: ChannelRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +78,8 @@ pub struct DialogInfo {
     pub id: i64,
     pub title: String,
     pub kind: DialogKind,
+    /// Present only when the selected dialog can be used as a writable broadcast channel.
+    pub channel: Option<ChannelRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

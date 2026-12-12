@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use telefs_core::crypto::KeyStore;
 use telefs_core::error::{CoreError, Result as CoreResult};
 use telefs_ipc::protocol::{DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions};
+use telefs_telegram::transport::{ChannelRef, ChannelRoute};
 
 fn default_snapshot_interval_secs() -> u64 {
     DEFAULT_SNAPSHOT_INTERVAL_SECS
@@ -25,6 +26,10 @@ pub struct DriveRecord {
     /// be encrypted, and only that key can read them, so encryption can no longer be turned off.
     #[serde(default)]
     pub encrypted_data: bool,
+    #[serde(default)]
+    pub folder_channels: std::collections::BTreeMap<String, ChannelRoute>,
+    #[serde(default)]
+    pub known_channels: Vec<ChannelRef>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -122,6 +127,8 @@ mod tests {
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
             encrypted_data: false,
+            folder_channels: Default::default(),
+            known_channels: Vec::new(),
         }
     }
 

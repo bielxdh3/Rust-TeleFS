@@ -176,6 +176,63 @@ async fn a_damaged_latest_snapshot_falls_back_to_the_previous_one() {
     assert!(matches!(s.restore().await, Err(SnapshotError::Corrupt(_))));
 }
 
+#[tokio::test]
+async fn route_metadata_tracks_the_restored_snapshot_and_its_fallback() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let (t, s, ch) = store(None);
+    let archive = t.seed_channel("Archive", "user-owned").channel;
+    let first = catalog(20);
+    let mut first_routes = BTreeMap::new();
+    first_routes.insert(
+        "Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+        },
+    );
+    let first_routing = RemoteRouting {
+        folder_channels: first_routes,
+        known_channels: vec![archive],
+    };
+    s.publish_with_routing(&first, first_routing.clone())
+        .await
+        .unwrap();
+
+    let mut second_routes = BTreeMap::new();
+    second_routes.insert(
+        "Other".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+        },
+    );
+    s.publish_with_routing(
+        &catalog(30),
+        RemoteRouting {
+            folder_channels: second_routes,
+            known_channels: vec![archive],
+        },
+    )
+    .await
+    .unwrap();
+
+    let (_, head) = s.latest().await.unwrap().unwrap();
+    let snapshot_doc = t
+        .get_message(ChannelRef_of(ch), head.snapshot.msg)
+        .await
+        .unwrap()
+        .unwrap()
+        .doc
+        .unwrap();
+    t.corrupt_document(snapshot_doc.id, 60);
+
+    let (restored, routing) = s.restore_with_routing().await.unwrap();
+    assert_eq!(restored, first);
+    assert_eq!(routing, first_routing);
+}
+
 #[allow(non_snake_case)]
 fn ChannelRef_of(id: i64) -> crate::transport::ChannelRef {
     crate::transport::ChannelRef {

@@ -9,7 +9,7 @@
 //! version N+1 atomically after every part is confirmed remotely.
 
 use crate::cache::{Cache, CacheStats};
-use crate::catalog::{Catalog, Node, NodeId, NodeKind};
+use crate::catalog::{Catalog, Node, NodeId, NodeKind, ROOT_ID};
 use crate::crypto::{BLOCK_OVERHEAD, BlockCipher, BlockMeta, MasterKey};
 use crate::db::{Db, now_ms};
 use crate::error::{CoreError, Result, StorageError};
@@ -199,6 +199,21 @@ struct Inner<S> {
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
     remote: Semaphore,
+}
+
+/// Return the root-level directory name for a node, if it lives below one. Storage adapters may
+/// use this namespace to route an entire subtree to one remote backend channel.
+fn upload_namespace(catalog: &Catalog, node: &Node) -> Result<Option<String>> {
+    let mut current = node.clone();
+    loop {
+        let Some(parent_id) = current.parent else {
+            return Ok(None);
+        };
+        if parent_id == ROOT_ID {
+            return Ok(Some(current.name));
+        }
+        current = catalog.get(parent_id)?;
+    }
 }
 
 pub struct Volume<S> {
@@ -1017,7 +1032,16 @@ impl<S: RemoteStorage> Volume<S> {
                     .acquire()
                     .await
                     .map_err(|_| CoreError::Cancelled)?;
-                match self.inner.storage.put_part(remote_len, reader).await {
+                match self
+                    .inner
+                    .storage
+                    .put_part_to(
+                        upload_namespace(&self.inner.catalog, &node)?,
+                        remote_len,
+                        reader,
+                    )
+                    .await
+                {
                     Ok(r) => r,
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e.into()),

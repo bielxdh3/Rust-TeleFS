@@ -24,9 +24,9 @@ use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthState};
 use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
-use telefs_telegram::snapshot::{Head, SnapshotError, SnapshotStore};
+use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
-use telefs_telegram::transport::{ChannelRef, Transport};
+use telefs_telegram::transport::{ChannelRef, ChannelRoute, DialogKind, Transport};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -122,6 +122,7 @@ struct Running<T: Transport> {
 
 struct Drive<T: Transport> {
     rec: Mutex<DriveRecord>,
+    routing: Arc<Mutex<RemoteRouting>>,
     run: tokio::sync::Mutex<Running<T>>,
     /// One catalog snapshot publication at a time (periodic and on request), so the ledger and the
     /// snapshot floor are updated in the order the head moved.
@@ -133,8 +134,13 @@ impl<T: Transport> Drive<T> {
     fn new(rec: DriveRecord) -> Self {
         let (snapshot_interval, _) =
             watch::channel(Duration::from_secs(rec.snapshot_interval_secs));
+        let routing = RemoteRouting {
+            folder_channels: rec.folder_channels.clone(),
+            known_channels: rec.known_channels.clone(),
+        };
         Self {
             rec: Mutex::new(rec),
+            routing: Arc::new(Mutex::new(routing)),
             run: tokio::sync::Mutex::new(Running::empty()),
             snap: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_interval,
@@ -150,6 +156,7 @@ struct SnapCtx<T: Transport> {
     tmp: PathBuf,
     ledger: PathBuf,
     lock: Arc<tokio::sync::Mutex<()>>,
+    routing: Arc<Mutex<RemoteRouting>>,
 }
 
 impl<T: Transport> SnapCtx<T> {
@@ -168,8 +175,9 @@ impl<T: Transport> SnapCtx<T> {
         let (export_ms, bytes) = tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
             .await
             .map_err(|e| e.to_string())??;
+        let routing = lock(&self.routing).clone();
         let head = SnapshotStore::new(self.storage.clone(), self.key.clone())
-            .publish(&bytes)
+            .publish_with_routing(&bytes, routing)
             .await
             .map_err(|e| e.to_string())?;
         let next = ledger.published(
@@ -534,7 +542,103 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&id),
             lock: d.snap.clone(),
+            routing: d.routing.clone(),
         })
+    }
+
+    async fn list_folder_channels(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
+        let drive = self.need_drive(id)?;
+        let rec = lock(&drive.rec);
+        let mappings = rec
+            .folder_channels
+            .iter()
+            .map(|(folder, route)| FolderChannelInfo {
+                folder: format!("/{folder}"),
+                chat_id: route.dialog_id,
+                channel_id: route.channel.id,
+            })
+            .collect();
+        Ok(ResponseBody::FolderChannels {
+            drive: rec.id.clone(),
+            mappings,
+        })
+    }
+
+    async fn set_folder_channel(
+        &self,
+        id: &str,
+        folder: &str,
+        chat_id: Option<i64>,
+    ) -> Result<ResponseBody, ErrorBody> {
+        self.require_login()?;
+        let drive = self.need_drive(id)?;
+        let name = folder.strip_prefix('/').ok_or_else(|| {
+            err(
+                ErrorCode::BadRequest,
+                "folder must be a top-level directory",
+            )
+        })?;
+        let selected = if let Some(chat_id) = chat_id {
+            let dialog = self
+                .transport
+                .list_dialogs()
+                .await
+                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+                .into_iter()
+                .find(|dialog| dialog.id == chat_id)
+                .ok_or_else(|| err(ErrorCode::NotFound, "selected channel is not accessible"))?;
+            if dialog.kind != DialogKind::Channel {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    "folder mappings require an existing Telegram channel",
+                ));
+            }
+            let channel = dialog.channel.ok_or_else(|| {
+                err(
+                    ErrorCode::BadRequest,
+                    "selected channel has no usable access reference",
+                )
+            })?;
+            Some(ChannelRoute {
+                dialog_id: chat_id,
+                channel,
+            })
+        } else {
+            None
+        };
+
+        let previous = {
+            let mut rec = lock(&drive.rec);
+            let previous = (rec.folder_channels.clone(), rec.known_channels.clone());
+            let key = telefs_core::path::name_key(name);
+            rec.folder_channels
+                .retain(|existing, _| telefs_core::path::name_key(existing) != key);
+            if let Some(route) = selected {
+                rec.folder_channels.insert(name.to_owned(), route);
+                if !rec.known_channels.contains(&route.channel) {
+                    rec.known_channels.push(route.channel);
+                }
+            }
+            previous
+        };
+        if let Err(e) = self.save() {
+            let mut rec = lock(&drive.rec);
+            rec.folder_channels = previous.0;
+            rec.known_channels = previous.1;
+            return Err(e);
+        }
+        {
+            let rec = lock(&drive.rec);
+            *lock(&drive.routing) = RemoteRouting {
+                folder_channels: rec.folder_channels.clone(),
+                known_channels: rec.known_channels.clone(),
+            };
+        }
+        if let Some(storage) = drive.run.lock().await.storage.clone() {
+            let routing = lock(&drive.routing).clone();
+            storage.configure_routes(&routing.folder_channels, &routing.known_channels);
+        }
+        self.list_folder_channels(id).await
     }
 
     fn emit(&self, e: Event) {
@@ -589,7 +693,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn do_mount(&self, d: &Arc<Drive<T>>) -> Result<(), ErrorBody> {
         self.require_login()?;
-        let rec = lock(&d.rec).clone();
+        let mut rec = lock(&d.rec).clone();
         let mut run = d.run.lock().await;
         if run.removed {
             return Err(err(ErrorCode::NotFound, "no such drive"));
@@ -625,6 +729,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             StorageConfig::default(),
             storage_cancel.clone(),
         );
+        storage.configure_routes(&rec.folder_channels, &rec.known_channels);
         let _ = storage.detect_premium().await; // best effort: only raises the size limit
         let cfg = volume_config(rec.options.cache_limit);
         let root = self.paths.drive_dir(&rec.id).join("vol");
@@ -645,10 +750,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let staged = tmp.join(format!("restore-{}.db", rec.id));
             let _ = std::fs::remove_file(&staged);
             match SnapshotStore::new(storage.clone(), run.key.clone())
-                .restore_to(&staged)
+                .restore_to_with_routing(&staged)
                 .await
             {
-                Ok(_) => {
+                Ok((_, routing)) => {
+                    rec.folder_channels = routing.folder_channels.clone();
+                    rec.known_channels = routing.known_channels.clone();
+                    storage.configure_routes(&rec.folder_channels, &rec.known_channels);
+                    *lock(&d.rec) = rec.clone();
+                    *lock(&d.routing) = routing;
+                    self.save()?;
                     std::fs::create_dir_all(&root)
                         .and_then(|()| install_catalog(&root, &staged))
                         .map_err(|e| {
@@ -689,6 +800,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&rec.id),
             lock: d.snap.clone(),
+            routing: d.routing.clone(),
         };
         let tasks = self.spawn_background(
             &rec.id,
@@ -921,6 +1033,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .as_secs()
                 .clamp(MIN_SNAPSHOT_INTERVAL_SECS, MAX_SNAPSHOT_INTERVAL_SECS),
             encrypted_data: false,
+            folder_channels: BTreeMap::new(),
+            known_channels: Vec::new(),
         };
         if fresh_channel {
             // a channel made just now holds no snapshot: nothing needs to be kept for one
@@ -1378,6 +1492,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 drive,
                 interval_secs,
             } => self.set_snapshot_interval(&drive, interval_secs).await,
+            SetFolderChannel {
+                drive,
+                folder,
+                chat_id,
+            } => self.set_folder_channel(&drive, &folder, chat_id).await,
+            ListFolderChannels { drive } => self.list_folder_channels(&drive).await,
             Diagnostics { max_lines } => Ok(ResponseBody::Logs {
                 lines: logging::tail(&self.paths.logs_dir(), max_lines as usize),
             }),
