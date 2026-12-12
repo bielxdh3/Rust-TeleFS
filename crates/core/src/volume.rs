@@ -201,8 +201,9 @@ struct Inner<S> {
     remote: Semaphore,
 }
 
-/// Return the root-level directory name for a node, if it lives below one. Storage adapters may
-/// use this namespace to route an entire subtree to one remote backend channel.
+/// Return the root-level directory identity and current name for a node, if it lives below one.
+/// Storage adapters can route a subtree by stable identity while retaining a name fallback for
+/// routing records written before identity-based routes were introduced.
 fn upload_namespace(catalog: &Catalog, node: &Node) -> Result<Option<String>> {
     let mut current = node.clone();
     loop {
@@ -210,7 +211,7 @@ fn upload_namespace(catalog: &Catalog, node: &Node) -> Result<Option<String>> {
             return Ok(None);
         };
         if parent_id == ROOT_ID {
-            return Ok(Some(current.name));
+            return Ok(Some(format!("node:{}|{}", current.id, current.name)));
         }
         current = catalog.get(parent_id)?;
     }

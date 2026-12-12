@@ -943,7 +943,7 @@ fn secret(len: usize) -> Vec<u8> {
 
 #[tokio::test]
 async fn encrypted_blocks_hide_plaintext_and_roundtrip() {
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     let mut fx = Fx::encrypted(1024, 1 << 20, key); // stored blocks of 256 = 216 plain + 40
     fx.put_file("/f", &secret(3000)).await;
     fx.upload_all().await;
@@ -966,7 +966,7 @@ async fn encrypted_blocks_hide_plaintext_and_roundtrip() {
 
 #[tokio::test]
 async fn encrypted_ranged_reads_fetch_one_stored_block() {
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     let mut fx = Fx::encrypted(1024, 1 << 20, key);
     fx.put_file("/f", &secret(3000)).await;
     fx.upload_all().await;
@@ -985,7 +985,7 @@ async fn encrypted_ranged_reads_fetch_one_stored_block() {
 
 #[tokio::test]
 async fn tampered_encrypted_data_is_rejected() {
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     let mut fx = Fx::encrypted(1024, 1 << 20, key);
     fx.put_file("/f", &secret(2000)).await;
     fx.upload_all().await;
@@ -1003,11 +1003,11 @@ async fn tampered_encrypted_data_is_rejected() {
 
 #[tokio::test]
 async fn wrong_or_missing_key_cannot_read_encrypted_parts() {
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     let mut fx = Fx::encrypted(1024, 1 << 20, key);
     fx.put_file("/f", &secret(500)).await;
     fx.upload_all().await;
-    let (_s2, other) = new_key("pw");
+    let (_s2, other) = new_key("password");
     fx.key = Some(other);
     fx.reopen_with_cold_cache();
     let h = fx.vol.open_file("/f").unwrap();
@@ -1047,7 +1047,7 @@ async fn changing_the_password_rewraps_the_key_without_touching_data() {
 
 #[tokio::test]
 async fn encrypted_upload_retries_leave_no_orphan_parts() {
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     let fx = Fx::encrypted(1000, 1 << 20, key);
     fx.put_file("/f", &secret(3500)).await;
     fx.storage.fail_nth(Op::Put, 3, Fault::Transient);
@@ -1370,7 +1370,7 @@ async fn plaintext_parts_stay_readable_when_encryption_is_turned_on() {
     let mut fx = Fx::new(1024, 1 << 20);
     fx.put_file("/f", &secret(1500)).await;
     fx.upload_all().await;
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     fx.key = Some(key);
     fx.reopen_with_cold_cache();
     let h = fx.vol.open_file("/f").unwrap();

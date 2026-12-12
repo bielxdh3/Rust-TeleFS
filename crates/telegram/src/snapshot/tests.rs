@@ -6,7 +6,7 @@ use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
 fn key() -> MasterKey {
     create_key(
         &MemoryKeyStore::new(),
-        "pw",
+        "password",
         KdfParams {
             memory_kib: 8,
             iterations: 1,
@@ -200,6 +200,7 @@ async fn route_metadata_tracks_the_restored_snapshot_and_its_fallback() {
         ChannelRoute {
             dialog_id: archive.id,
             channel: archive,
+            node_id: None,
         },
     );
     let first_routing = RemoteRouting {
@@ -216,6 +217,7 @@ async fn route_metadata_tracks_the_restored_snapshot_and_its_fallback() {
         ChannelRoute {
             dialog_id: archive.id,
             channel: archive,
+            node_id: None,
         },
     );
     s.publish_with_routing(

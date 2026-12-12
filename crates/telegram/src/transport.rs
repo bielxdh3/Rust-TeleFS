@@ -56,6 +56,9 @@ pub struct ChannelRef {
 pub struct ChannelRoute {
     pub dialog_id: i64,
     pub channel: ChannelRef,
+    /// Stable catalog identity of the mapped top-level directory. Missing on older routing data.
+    #[serde(default)]
+    pub node_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,4 +232,17 @@ pub trait Transport: Send + Sync + 'static {
         offset: u64,
         limit: u32,
     ) -> impl Future<Output = TgResult<Vec<u8>>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChannelRoute;
+
+    #[test]
+    fn folder_routes_without_node_ids_remain_readable() {
+        let old = r#"{"dialog_id":123,"channel":{"id":-100123,"access_hash":456}}"#;
+        let route: ChannelRoute = serde_json::from_str(old).unwrap();
+        assert_eq!(route.dialog_id, 123);
+        assert_eq!(route.node_id, None);
+    }
 }

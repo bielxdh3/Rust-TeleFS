@@ -7,11 +7,12 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::FileTimesExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use telefs_fs::host::parse_bye;
 use telefs_fs::winfsp_available;
 
@@ -413,6 +414,83 @@ fn attributes_and_listing() {
     let m = fs::metadata(fx.p("f")).unwrap();
     assert!(m.is_file() && m.len() == 10_000);
     assert!(fs::metadata(&fx.root).unwrap().is_dir());
+}
+
+#[test]
+fn basic_info_stores_and_reports_file_times() {
+    let mut fx = fx!(mount(1 << 20));
+    let path = fx.p("times.txt");
+    fs::write(&path, b"timestamps").unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let created = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let accessed = UNIX_EPOCH + Duration::from_secs(1_610_000_000);
+    let modified = UNIX_EPOCH + Duration::from_secs(1_620_000_000);
+    file.set_times(
+        std::fs::FileTimes::new()
+            .set_created(created)
+            .set_accessed(accessed)
+            .set_modified(modified),
+    )
+    .unwrap();
+
+    let metadata = fs::metadata(&path).unwrap();
+    assert_eq!(metadata.created().unwrap(), created);
+    assert_eq!(metadata.accessed().unwrap(), accessed);
+    assert_eq!(metadata.modified().unwrap(), modified);
+    let listed = fs::read_dir(&fx.root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .metadata()
+        .unwrap();
+    assert_eq!(listed.created().unwrap(), created);
+    assert_eq!(listed.accessed().unwrap(), accessed);
+    assert_eq!(listed.modified().unwrap(), modified);
+    drop(file);
+    assert!(fx.finish().0);
+}
+
+#[test]
+#[allow(clippy::permissions_set_readonly_false)]
+fn readonly_files_reject_writes_until_the_attribute_is_cleared() {
+    let mut fx = fx!(mount(1 << 20));
+    let path = fx.p("readonly.txt");
+    fs::write(&path, b"preserved").unwrap();
+    let mut already_open = OpenOptions::new().write(true).open(&path).unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    assert!(
+        fs::read_dir(&fx.root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    assert!(OpenOptions::new().write(true).open(&path).is_err());
+    assert!(already_open.write_all(b"blocked").is_err());
+    assert!(already_open.set_len(0).is_err());
+    assert!(fs::remove_file(&path).is_err());
+
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(&path, permissions).unwrap();
+    already_open.write_all(b"changed").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"changeded");
+    already_open.set_len(7).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"changed");
+    drop(already_open);
+    assert!(fx.finish().0);
 }
 
 #[test]

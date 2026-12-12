@@ -9,7 +9,6 @@
 
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use telefs_core::catalog::{Node, NodeKind};
 use telefs_core::error::CoreError;
@@ -37,15 +36,14 @@ pub(crate) struct Shared<S: RemoteStorage> {
 }
 
 pub(crate) struct FileCtx {
-    handle: Option<Handle>,
-    /// Directory enumeration goes by path; updated if this very handle is renamed.
-    path: Mutex<String>,
+    handle: Handle,
+    directory: bool,
     dirbuf: AtomicPtr<c_void>,
 }
 
 impl FileCtx {
     fn is_dir(&self) -> bool {
-        self.handle.is_none()
+        self.directory
     }
 }
 
@@ -57,6 +55,15 @@ fn run(f: impl FnOnce() -> NTSTATUS) -> NTSTATUS {
 
 fn st(e: &CoreError) -> NTSTATUS {
     status::status_of(e.kind())
+}
+
+fn requests_write_access(access: u32) -> bool {
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_APPEND_DATA: u32 = 0x0000_0004;
+    const DELETE: u32 = 0x0001_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    access & (FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | GENERIC_WRITE | GENERIC_ALL) != 0
 }
 
 /// SAFETY (all four): WinFsp passes the pointers it received from us / the kernel and keeps
@@ -83,7 +90,7 @@ fn info_of(n: &Node) -> FileInfo {
     let t = translate::ms_to_filetime;
     let dir = n.kind == NodeKind::Dir;
     FileInfo {
-        FileAttributes: translate::attributes(n.kind),
+        FileAttributes: translate::attributes(n.kind, n.readonly),
         AllocationSize: if dir {
             0
         } else {
@@ -91,7 +98,7 @@ fn info_of(n: &Node) -> FileInfo {
         },
         FileSize: if dir { 0 } else { n.size },
         CreationTime: t(n.ctime_ms),
-        LastAccessTime: t(n.mtime_ms),
+        LastAccessTime: t(n.atime_ms),
         LastWriteTime: t(n.mtime_ms),
         ChangeTime: t(n.mtime_ms),
         IndexNumber: n.id,
@@ -99,23 +106,18 @@ fn info_of(n: &Node) -> FileInfo {
     }
 }
 
-fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Option<Handle>, path: &str) -> *mut c_void {
+fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Handle, directory: bool) -> *mut c_void {
     sh.open_count.fetch_add(1, Ordering::AcqRel);
     Box::into_raw(Box::new(FileCtx {
         handle,
-        path: Mutex::new(path.to_owned()),
+        directory,
         dirbuf: AtomicPtr::new(std::ptr::null_mut()),
     }))
     .cast()
 }
 
 fn current_info<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<FileInfo, CoreError> {
-    let node = match c.handle {
-        Some(h) => sh.vol.fstat(h)?,
-        None => sh
-            .vol
-            .stat(&c.path.lock().unwrap_or_else(|e| e.into_inner()))?,
-    };
+    let node = sh.vol.fstat(c.handle)?;
     Ok(info_of(&node))
 }
 
@@ -173,7 +175,7 @@ unsafe extern "C" fn get_security_by_name<S: RemoteStorage>(
             Err(e) => return st(&e),
         };
         if !attrs.is_null() {
-            *attrs = translate::attributes(node.kind);
+            *attrs = translate::attributes(node.kind, node.readonly);
         }
         copy_sd(sh, sd, sd_len)
     })
@@ -193,7 +195,7 @@ unsafe extern "C" fn create<S: RemoteStorage>(
     name: PWSTR,
     options: u32,
     _access: u32,
-    _attrs: u32,
+    attrs: u32,
     _sd: *mut c_void,
     _alloc: u64,
     out_ctx: *mut *mut c_void,
@@ -206,8 +208,16 @@ unsafe extern "C" fn create<S: RemoteStorage>(
             match sh.vol.mkdir(&path) {
                 Ok(n) => {
                     *fi = info_of(&n);
-                    *out_ctx = new_ctx(sh, None, &path);
-                    w::STATUS_SUCCESS
+                    match sh.vol.open_dir(&path) {
+                        Ok(h) => {
+                            *out_ctx = new_ctx(sh, h, true);
+                            w::STATUS_SUCCESS
+                        }
+                        Err(e) => {
+                            let _ = sh.vol.delete(&path);
+                            st(&e)
+                        }
+                    }
                 }
                 Err(e) => status::status_of_for_create(e.kind()),
             }
@@ -217,9 +227,23 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                 .create(&path)
                 .and_then(|h| sh.vol.fstat(h).map(|n| (h, n)));
             match made {
-                Ok((h, n)) => {
+                Ok((h, _)) => {
+                    if attrs & translate::FILE_ATTRIBUTE_READONLY != 0
+                        && let Err(e) = sh.vol.set_readonly(h, true)
+                    {
+                        let _ = sh.vol.close(h);
+                        let _ = sh.vol.delete(&path);
+                        return st(&e);
+                    }
+                    let n = match sh.vol.fstat(h) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = sh.vol.close(h);
+                            return st(&e);
+                        }
+                    };
                     *fi = info_of(&n);
-                    *out_ctx = new_ctx(sh, Some(h), &path);
+                    *out_ctx = new_ctx(sh, h, false);
                     w::STATUS_SUCCESS
                 }
                 Err(e) => status::status_of_for_create(e.kind()),
@@ -232,7 +256,7 @@ unsafe extern "C" fn open<S: RemoteStorage>(
     fs: *mut FspFileSystem,
     name: PWSTR,
     options: u32,
-    _access: u32,
+    access: u32,
     out_ctx: *mut *mut c_void,
     fi: *mut FileInfo,
 ) -> NTSTATUS {
@@ -248,12 +272,20 @@ unsafe extern "C" fn open<S: RemoteStorage>(
             if want == translate::Want::File {
                 return w::STATUS_FILE_IS_A_DIRECTORY;
             }
-            *fi = info_of(&node);
-            *out_ctx = new_ctx(sh, None, &path);
-            return w::STATUS_SUCCESS;
+            match sh.vol.open_dir(&path) {
+                Ok(h) => {
+                    *fi = info_of(&node);
+                    *out_ctx = new_ctx(sh, h, true);
+                    return w::STATUS_SUCCESS;
+                }
+                Err(e) => return st(&e),
+            }
         }
         if want == translate::Want::Dir {
             return w::STATUS_NOT_A_DIRECTORY;
+        }
+        if node.readonly && requests_write_access(access) {
+            return w::STATUS_ACCESS_DENIED;
         }
         match sh
             .vol
@@ -262,7 +294,7 @@ unsafe extern "C" fn open<S: RemoteStorage>(
         {
             Ok((h, n)) => {
                 *fi = info_of(&n);
-                *out_ctx = new_ctx(sh, Some(h), &path);
+                *out_ctx = new_ctx(sh, h, false);
                 w::STATUS_SUCCESS
             }
             Err(e) => st(&e),
@@ -281,12 +313,15 @@ unsafe extern "C" fn overwrite<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        let Some(h) = c.handle else {
+        if c.is_dir() {
             return w::STATUS_FILE_IS_A_DIRECTORY;
-        };
+        }
+        if sh.vol.fstat(c.handle).is_ok_and(|node| node.readonly) {
+            return w::STATUS_ACCESS_DENIED;
+        }
         let r = sh
             .rt
-            .block_on(sh.vol.truncate(h, 0))
+            .block_on(sh.vol.truncate(c.handle, 0))
             .and_then(|()| current_info(sh, c));
         match r {
             Ok(i) => {
@@ -308,10 +343,13 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
         let sh = shared::<S>(fs);
         let c = ctx(c);
         if flags & w::CLEANUP_DELETE != 0 && !name.is_null() {
-            let _ = sh.vol.delete(&pwstr(name));
-        } else if let Some(h) = c.handle {
+            let path = pwstr(name);
+            if sh.vol.stat(&path).is_ok_and(|node| !node.readonly) {
+                let _ = sh.vol.delete(&path);
+            }
+        } else {
             // Make staged data durable and queue it for upload as soon as the last user handle closes.
-            let _ = sh.vol.flush(h);
+            let _ = sh.vol.flush(c.handle);
         }
         w::STATUS_SUCCESS
     });
@@ -322,9 +360,7 @@ unsafe extern "C" fn close<S: RemoteStorage>(fs: *mut FspFileSystem, c: *mut c_v
         let sh = shared::<S>(fs);
         // SAFETY: `c` came from `new_ctx` and WinFsp sends exactly one Close per open.
         let c = Box::from_raw(c.cast::<FileCtx>());
-        if let Some(h) = c.handle {
-            let _ = sh.vol.close(h);
-        }
+        let _ = sh.vol.close(c.handle);
         let mut db = c.dirbuf.load(Ordering::Acquire);
         (sh.api.FspFileSystemDeleteDirectoryBuffer)(&mut db);
         drop(c);
@@ -343,10 +379,11 @@ unsafe extern "C" fn read<S: RemoteStorage>(
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
-        let Some(h) = ctx(c).handle else {
+        let c = ctx(c);
+        if c.is_dir() {
             return w::STATUS_INVALID_DEVICE_REQUEST;
-        };
-        match sh.rt.block_on(sh.vol.read(h, offset, len as usize)) {
+        }
+        match sh.rt.block_on(sh.vol.read(c.handle, offset, len as usize)) {
             Ok(data) if data.is_empty() && len > 0 => w::STATUS_END_OF_FILE,
             Ok(data) => {
                 let n = data.len().min(len as usize);
@@ -373,9 +410,12 @@ unsafe extern "C" fn write<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        let Some(h) = c.handle else {
+        if c.is_dir() {
             return w::STATUS_INVALID_DEVICE_REQUEST;
-        };
+        }
+        if sh.vol.fstat(c.handle).is_ok_and(|node| node.readonly) {
+            return w::STATUS_ACCESS_DENIED;
+        }
         let data = std::slice::from_raw_parts(buf.cast::<u8>(), len as usize);
         *done = 0;
         let req = append::WriteReq {
@@ -383,7 +423,7 @@ unsafe extern "C" fn write<S: RemoteStorage>(
             to_end: to_end != 0,
             constrained: constrained != 0,
         };
-        match append::write(&sh.vol, &sh.rt, &sh.append_locks, h, data, req) {
+        match append::write(&sh.vol, &sh.rt, &sh.append_locks, c.handle, data, req) {
             Ok(n) => *done = n as u32,
             Err(e) => return st(&e),
         }
@@ -408,9 +448,7 @@ unsafe extern "C" fn flush<S: RemoteStorage>(
         }
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        if let Some(h) = c.handle
-            && let Err(e) = sh.vol.flush(h)
-        {
+        if let Err(e) = sh.vol.flush(c.handle) {
             return st(&e);
         }
         match current_info(sh, c) {
@@ -439,19 +477,44 @@ unsafe extern "C" fn get_file_info<S: RemoteStorage>(
     })
 }
 
-/// Timestamps and attributes are not settable in core yet: accept and report the real values
-/// so copy tools do not fail.
+/// Set Win32 basic metadata. WinFsp passes zero for fields that should remain unchanged.
 unsafe extern "C" fn set_basic_info<S: RemoteStorage>(
     fs: *mut FspFileSystem,
     c: *mut c_void,
-    _attrs: u32,
-    _ct: u64,
-    _at: u64,
-    _wt: u64,
+    attrs: u32,
+    ct: u64,
+    at: u64,
+    wt: u64,
     _cht: u64,
     fi: *mut FileInfo,
 ) -> NTSTATUS {
-    unsafe { get_file_info::<S>(fs, c, fi) }
+    run(|| unsafe {
+        let sh = shared::<S>(fs);
+        let c = ctx(c);
+        if attrs != 0
+            && let Err(e) = sh
+                .vol
+                .set_readonly(c.handle, attrs & translate::FILE_ATTRIBUTE_READONLY != 0)
+        {
+            return st(&e);
+        }
+        let times = sh.vol.set_times(
+            c.handle,
+            (ct != 0).then(|| translate::filetime_to_ms(ct)),
+            (wt != 0).then(|| translate::filetime_to_ms(wt)),
+            (at != 0).then(|| translate::filetime_to_ms(at)),
+        );
+        if let Err(e) = times {
+            return st(&e);
+        }
+        match current_info(sh, c) {
+            Ok(i) => {
+                *fi = i;
+                w::STATUS_SUCCESS
+            }
+            Err(e) => st(&e),
+        }
+    })
 }
 
 unsafe extern "C" fn set_file_size<S: RemoteStorage>(
@@ -464,11 +527,14 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        let Some(h) = c.handle else {
+        if c.is_dir() {
             return w::STATUS_INVALID_DEVICE_REQUEST;
-        };
+        }
+        if sh.vol.fstat(c.handle).is_ok_and(|node| node.readonly) {
+            return w::STATUS_ACCESS_DENIED;
+        }
         let target = if set_allocation != 0 {
-            match sh.vol.fstat(h) {
+            match sh.vol.fstat(c.handle) {
                 Ok(n) => translate::allocation_truncates(new_size, n.size),
                 Err(e) => return st(&e),
             }
@@ -476,7 +542,7 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
             Some(new_size)
         };
         if let Some(t) = target
-            && let Err(e) = sh.rt.block_on(sh.vol.truncate(h, t))
+            && let Err(e) = sh.rt.block_on(sh.vol.truncate(c.handle, t))
         {
             return st(&e);
         }
@@ -505,6 +571,9 @@ unsafe extern "C" fn can_delete<S: RemoteStorage>(
         if node.parent.is_none() {
             return w::STATUS_ACCESS_DENIED; // the root
         }
+        if node.readonly {
+            return w::STATUS_ACCESS_DENIED;
+        }
         if node.kind == NodeKind::Dir {
             match sh.vol.list(&path) {
                 Ok(v) if !v.is_empty() => return w::STATUS_DIRECTORY_NOT_EMPTY,
@@ -518,7 +587,7 @@ unsafe extern "C" fn can_delete<S: RemoteStorage>(
 
 unsafe extern "C" fn rename<S: RemoteStorage>(
     fs: *mut FspFileSystem,
-    c: *mut c_void,
+    _c: *mut c_void,
     from: PWSTR,
     to: PWSTR,
     replace: u8,
@@ -527,10 +596,7 @@ unsafe extern "C" fn rename<S: RemoteStorage>(
         let sh = shared::<S>(fs);
         let (from, to) = (pwstr(from), pwstr(to));
         match sh.vol.rename(&from, &to, replace != 0) {
-            Ok(_) => {
-                *ctx(c).path.lock().unwrap_or_else(|e| e.into_inner()) = to;
-                w::STATUS_SUCCESS
-            }
+            Ok(_) => w::STATUS_SUCCESS,
             // Replacing a directory (or a directory by a file) is refused by Windows semantics.
             Err(CoreError::AlreadyExists) if replace != 0 => w::STATUS_ACCESS_DENIED,
             Err(e) => status::status_of_for_create(e.kind()),
@@ -585,11 +651,10 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
         if (sh.api.FspFileSystemAcquireDirectoryBuffer)(dirbuf, marker.is_null() as u8, &mut status)
             != 0
         {
-            let path = c.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match sh
                 .vol
-                .stat(&path)
-                .and_then(|d| sh.vol.list(&path).map(|l| (d, l)))
+                .fstat(c.handle)
+                .and_then(|d| sh.vol.list_handle(c.handle).map(|l| (d, l)))
             {
                 Ok((dir, children)) => {
                     if dir.parent.is_some() {

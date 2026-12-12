@@ -794,18 +794,33 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn list_folder_channels(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         let drive = self.need_drive(id)?;
-        let rec = lock(&drive.rec);
+        let rec = lock(&drive.rec).clone();
+        let volume = drive.run.lock().await.volume.clone();
+        let path_by_id = rec
+            .folder_channels
+            .values()
+            .filter_map(|route| {
+                let id = route.node_id?;
+                volume
+                    .as_ref()
+                    .and_then(|volume| path_for_node(volume, id))
+                    .map(|path| (id, path))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
         let mappings = rec
             .folder_channels
             .iter()
             .map(|(folder, route)| FolderChannelInfo {
-                folder: format!("/{folder}"),
+                folder: route
+                    .node_id
+                    .and_then(|node_id| path_by_id.get(&node_id).cloned())
+                    .unwrap_or_else(|| format!("/{folder}")),
                 chat_id: route.dialog_id,
                 channel_id: route.channel.id,
             })
             .collect();
         Ok(ResponseBody::FolderChannels {
-            drive: rec.id.clone(),
+            drive: rec.id,
             mappings,
         })
     }
@@ -824,6 +839,29 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "folder must be a top-level directory",
             )
         })?;
+        if name.is_empty() || name.contains('/') || name.contains('\\') {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "folder must be a top-level directory",
+            ));
+        }
+        let volume = drive.run.lock().await.volume.clone().ok_or_else(|| {
+            err(
+                ErrorCode::Conflict,
+                "mount the drive before mapping a folder",
+            )
+        })?;
+        let node = volume
+            .stat(folder)
+            .map_err(|e| err(ErrorCode::NotFound, e.to_string()))?;
+        if node.parent != Some(telefs_core::catalog::ROOT_ID)
+            || node.kind != telefs_core::catalog::NodeKind::Dir
+        {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "folder must be an existing top-level directory",
+            ));
+        }
         let selected = if let Some(chat_id) = chat_id {
             let dialog = self
                 .transport
@@ -848,6 +886,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             Some(ChannelRoute {
                 dialog_id: chat_id,
                 channel,
+                node_id: Some(node.id),
             })
         } else {
             None
@@ -1648,6 +1687,19 @@ fn paths_of<S: telefs_core::storage::RemoteStorage>(
     let mut out = Vec::new();
     walk(vol, "/", ids, &mut out, 0);
     out
+}
+
+fn path_for_node<S: telefs_core::storage::RemoteStorage>(
+    vol: &Volume<S>,
+    id: telefs_core::catalog::NodeId,
+) -> Option<String> {
+    let node = vol.stat_id(id).ok()?;
+    if node.parent != Some(telefs_core::catalog::ROOT_ID)
+        || node.kind != telefs_core::catalog::NodeKind::Dir
+    {
+        return None;
+    }
+    Some(format!("/{}", node.name))
 }
 
 impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {

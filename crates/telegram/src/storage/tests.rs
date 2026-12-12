@@ -84,6 +84,7 @@ async fn folder_routes_store_and_read_parts_in_only_configured_channels() {
         ChannelRoute {
             dialog_id: archive.id,
             channel: archive,
+            node_id: None,
         },
     );
     s.configure_routes(&routes, &[archive]);

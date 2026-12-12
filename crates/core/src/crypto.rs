@@ -169,7 +169,7 @@ fn unwrap_key(blob: &[u8], password: &str) -> Result<MasterKey> {
 
 /// Generate a new master key and store it wrapped under `password`.
 pub fn create_key(store: &dyn KeyStore, password: &str, params: KdfParams) -> Result<MasterKey> {
-    if password.is_empty() {
+    if password.chars().count() < 6 {
         return Err(CoreError::BadPassword);
     }
     if store.load()?.is_some() {
@@ -192,7 +192,7 @@ pub fn change_password(
     new: &str,
     params: KdfParams,
 ) -> Result<()> {
-    if new.is_empty() {
+    if new.chars().count() < 6 {
         return Err(CoreError::BadPassword);
     }
     let key = unlock_key(store, old)?;
@@ -281,26 +281,30 @@ mod tests {
     #[test]
     fn key_roundtrip_wrong_password_and_password_change() {
         let store = MemoryKeyStore::new();
-        let key = create_key(&store, "pw", CHEAP).unwrap();
-        assert_eq!(unlock_key(&store, "pw").unwrap(), key);
+        let key = create_key(&store, "password", CHEAP).unwrap();
+        assert_eq!(unlock_key(&store, "password").unwrap(), key);
         assert!(matches!(
             unlock_key(&store, "nope"),
             Err(CoreError::BadPassword)
         ));
         let before = store.load().unwrap().unwrap();
-        change_password(&store, "pw", "pw2", CHEAP).unwrap();
+        change_password(&store, "password", "password2", CHEAP).unwrap();
         assert_ne!(store.load().unwrap().unwrap(), before);
-        assert_eq!(unlock_key(&store, "pw2").unwrap(), key, "same master key");
+        assert_eq!(
+            unlock_key(&store, "password2").unwrap(),
+            key,
+            "same master key"
+        );
         assert!(matches!(
-            unlock_key(&store, "pw"),
+            unlock_key(&store, "password"),
             Err(CoreError::BadPassword)
         ));
         assert!(matches!(
-            change_password(&store, "pw", "x", CHEAP),
+            change_password(&store, "password2", "x", CHEAP),
             Err(CoreError::BadPassword)
         ));
         assert!(matches!(
-            create_key(&store, "pw", CHEAP),
+            create_key(&store, "password", CHEAP),
             Err(CoreError::AlreadyExists)
         ));
     }
@@ -313,12 +317,31 @@ mod tests {
             Err(CoreError::BadPassword)
         ));
         assert_eq!(store.load().unwrap(), None);
-        create_key(&store, "pw", CHEAP).unwrap();
+        create_key(&store, "password", CHEAP).unwrap();
         assert!(matches!(
-            change_password(&store, "pw", "", CHEAP),
+            change_password(&store, "password", "", CHEAP),
             Err(CoreError::BadPassword)
         ));
-        unlock_key(&store, "pw").unwrap();
+        unlock_key(&store, "password").unwrap();
+    }
+
+    #[test]
+    fn passwords_shorter_than_six_are_rejected_without_replacing_the_key() {
+        let store = MemoryKeyStore::new();
+        assert!(matches!(
+            create_key(&store, "abcde", CHEAP),
+            Err(CoreError::BadPassword)
+        ));
+        assert_eq!(store.load().unwrap(), None);
+
+        let key = create_key(&store, "abcdef", CHEAP).unwrap();
+        assert!(matches!(
+            change_password(&store, "abcdef", "abcde", CHEAP),
+            Err(CoreError::BadPassword)
+        ));
+        assert_eq!(unlock_key(&store, "abcdef").unwrap(), key);
+        change_password(&store, "abcdef", "ghijkl", CHEAP).unwrap();
+        assert_eq!(unlock_key(&store, "ghijkl").unwrap(), key);
     }
 
     #[test]
@@ -335,22 +358,22 @@ mod tests {
     #[test]
     fn damaged_or_unknown_blobs_are_refused() {
         let store = MemoryKeyStore::new();
-        create_key(&store, "pw", CHEAP).unwrap();
+        create_key(&store, "password", CHEAP).unwrap();
         let blob = store.load().unwrap().unwrap();
         for i in [0usize, 1, 5, 20, 50, blob.len() - 1] {
             let mut bad = blob.clone();
             bad[i] ^= 1;
-            assert!(unwrap_key(&bad, "pw").is_err(), "byte {i}");
+            assert!(unwrap_key(&bad, "password").is_err(), "byte {i}");
         }
-        assert!(unwrap_key(&blob[..blob.len() - 1], "pw").is_err());
+        assert!(unwrap_key(&blob[..blob.len() - 1], "password").is_err());
         let mut huge = blob.clone();
         huge[2..6].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
-            unwrap_key(&huge, "pw"),
+            unwrap_key(&huge, "password"),
             Err(CoreError::Integrity(_))
         ));
         assert!(matches!(
-            unlock_key(&MemoryKeyStore::new(), "pw"),
+            unlock_key(&MemoryKeyStore::new(), "password"),
             Err(CoreError::NotFound)
         ));
     }

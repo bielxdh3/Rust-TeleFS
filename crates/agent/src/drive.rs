@@ -169,7 +169,15 @@ mod tests {
     fn volumes_are_opened_with_the_current_boot_id() {
         let cfg = volume_config(5);
         assert_eq!(cfg.cache_limit, 5);
-        assert_eq!(cfg.boot_id, telefs_boot::current_boot_id());
+        match (cfg.boot_id.as_deref(), telefs_boot::current_boot_id()) {
+            (Some(configured), Some(current)) => {
+                assert!(telefs_core::boot::same_boot(configured, &current));
+            }
+            (None, None) => {}
+            (configured, current) => {
+                panic!("boot id availability changed: {configured:?} / {current:?}")
+            }
+        }
         #[cfg(windows)]
         assert!(cfg.boot_id.is_some(), "Windows always has a boot id");
     }
@@ -190,10 +198,10 @@ mod tests {
             iterations: 1,
             parallelism: 1,
         };
-        let k = create_key(&ks, "pw", fast).unwrap();
+        let k = create_key(&ks, "password", fast).unwrap();
         assert!(unlock_key(&ks, "bad").is_err());
-        change_password(&ks, "pw", "pw2", fast).unwrap();
-        assert!(unlock_key(&ks, "pw").is_err());
-        assert!(unlock_key(&ks, "pw2").unwrap() == k);
+        change_password(&ks, "password", "password2", fast).unwrap();
+        assert!(unlock_key(&ks, "password").is_err());
+        assert!(unlock_key(&ks, "password2").unwrap() == k);
     }
 }

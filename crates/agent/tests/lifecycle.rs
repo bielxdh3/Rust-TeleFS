@@ -91,8 +91,8 @@ fn build(
     let agent = Agent::new(AgentDeps {
         transport: transport.clone(),
         creds: ApiCreds {
-            api_id: 1,
-            api_hash: "h".into(),
+            api_id: 12345,
+            api_hash: "0123456789abcdef0123456789abcdef".into(),
         },
         secrets: Arc::new(MemorySecretStore::new()),
         mounter: mounter.clone(),
@@ -614,6 +614,67 @@ async fn folder_channel_routes_uploads_and_restore_on_a_new_pc() {
 }
 
 #[tokio::test]
+async fn folder_channel_mapping_follows_renames_without_binding_a_reused_name() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "routed", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let archive = fx
+        .transport
+        .seed_channel("Archive", "selected existing channel");
+    let primary = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
+    let chats = match ok(&fx.agent, RequestBody::ListAvailableChats).await {
+        ResponseBody::AvailableChats { chats } => chats,
+        other => panic!("{other:?}"),
+    };
+    let selected = chats
+        .into_iter()
+        .find(|chat| chat.title == "Archive")
+        .unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(selected.id),
+        },
+    )
+    .await;
+
+    volume.rename("/Archive", "/Renamed", false).unwrap();
+    volume.mkdir("/Archive").unwrap();
+    write_file(&volume, "/Renamed/keeps-route.txt", b"renamed root route").await;
+    write_file(&volume, "/Archive/uses-primary.txt", b"new root is unbound").await;
+    settled(&fx.agent, &drive.id).await;
+
+    let contains = |channel: i64, bytes: &[u8]| {
+        fx.transport.message_ids(channel).iter().any(|id| {
+            fx.transport
+                .document_bytes(channel, *id)
+                .is_some_and(|body| body == bytes)
+        })
+    };
+    assert!(contains(archive.channel.id, b"renamed root route"));
+    assert!(!contains(primary, b"renamed root route"));
+    assert!(contains(primary, b"new root is unbound"));
+    assert!(!contains(archive.channel.id, b"new root is unbound"));
+    assert!(matches!(
+        ok(
+            &fx.agent,
+            RequestBody::ListFolderChannels {
+                drive: drive.id.clone(),
+            },
+        )
+        .await,
+        ResponseBody::FolderChannels { mappings, .. }
+            if mappings.iter().any(|mapping| mapping.folder == "/Renamed")
+                && mappings.iter().all(|mapping| mapping.folder != "/Archive")
+    ));
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_newer_remote_snapshot_keeps_the_local_edit_as_a_conflict_copy() {
     let base = fixture(fast(), true).await;
     let original = add(&base.agent, "shared", "X:").await;
@@ -876,7 +937,7 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         RequestBody::SetEncryption {
             drive: d.id.clone(),
             enabled: true,
-            password: Secret::new("pw1"),
+            password: Secret::new("password1"),
         },
     )
     .await
@@ -913,15 +974,15 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         &a2,
         RequestBody::ChangePassword {
             drive: d.id.clone(),
-            old: Secret::new("pw1"),
-            new: Secret::new("pw2"),
+            old: Secret::new("password1"),
+            new: Secret::new("password2"),
         },
     )
     .await;
     assert_eq!(
         a2.handle(RequestBody::UnlockDrive {
             drive: d.id.clone(),
-            password: Secret::new("pw1")
+            password: Secret::new("password1")
         })
         .await
         .unwrap_err()
@@ -933,7 +994,7 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         &a2,
         RequestBody::UnlockDrive {
             drive: d.id.clone(),
-            password: Secret::new("pw2"),
+            password: Secret::new("password2"),
         },
     )
     .await;
@@ -953,7 +1014,7 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         &a3,
         RequestBody::UnlockDrive {
             drive: d.id.clone(),
-            password: Secret::new("pw2"),
+            password: Secret::new("password2"),
         },
     )
     .await;
@@ -1332,7 +1393,7 @@ async fn encryption_cannot_be_disabled_once_encrypted_data_may_exist() {
         drive: d.id.clone(),
         enabled,
         password: if enabled {
-            Secret::new("pw")
+            Secret::new("password")
         } else {
             Secret::default()
         },
@@ -1381,7 +1442,7 @@ async fn failed_encryption_marker_save_is_retried_before_mounting() {
         RequestBody::SetEncryption {
             drive: d.id.clone(),
             enabled: true,
-            password: Secret::new("pw"),
+            password: Secret::new("password"),
         },
     )
     .await;
@@ -1412,7 +1473,7 @@ async fn failed_encryption_marker_save_is_retried_before_mounting() {
         &restarted,
         RequestBody::UnlockDrive {
             drive: d.id.clone(),
-            password: Secret::new("pw"),
+            password: Secret::new("password"),
         },
     )
     .await;

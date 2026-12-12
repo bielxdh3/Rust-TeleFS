@@ -301,7 +301,11 @@ impl<T: Transport> TelegramStorage<T> {
         let mut folders = HashMap::new();
         let mut allowed = HashSet::from([self.inner.channel]);
         for (folder, channel) in folder_channels {
-            folders.insert(telefs_core::path::name_key(folder), channel.channel);
+            let key = channel.node_id.map_or_else(
+                || telefs_core::path::name_key(folder),
+                |node_id| format!("node:{node_id}"),
+            );
+            folders.insert(key, channel.channel);
             allowed.insert(channel.channel);
         }
         allowed.extend(known_channels.iter().copied());
@@ -321,7 +325,19 @@ impl<T: Transport> TelegramStorage<T> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         folder
-            .and_then(|name| routes.folders.get(&telefs_core::path::name_key(name)))
+            .and_then(|namespace| {
+                if let Some((node_id, name)) = namespace
+                    .strip_prefix("node:")
+                    .and_then(|rest| rest.split_once('|'))
+                {
+                    routes
+                        .folders
+                        .get(&format!("node:{node_id}"))
+                        .or_else(|| routes.folders.get(&telefs_core::path::name_key(name)))
+                } else {
+                    routes.folders.get(&telefs_core::path::name_key(namespace))
+                }
+            })
             .copied()
             .unwrap_or(self.inner.channel)
     }
