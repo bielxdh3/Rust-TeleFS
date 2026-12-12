@@ -418,20 +418,21 @@ impl<S: RemoteStorage> Volume<S> {
     /// this does NOT fsync (that is what [`Volume::flush`] is for), so it costs no disk flush:
     /// the uploader fsyncs the cache file before it reads it, and until then the data is
     /// marked unsynced, so recovery after a power loss never trusts it blindly.
+    /// The handle is released even when queueing fails (the error is still returned).
     pub fn close(&self, h: Handle) -> Result<()> {
-        let id = self.node_of(h)?;
-        let queued = match self.inner.catalog.get(id) {
-            Ok(n)
-                if n.kind == NodeKind::File
-                    && self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) =>
-            {
-                self.inner.queue.promote(id)
+        let id = lock(&self.inner.handles)
+            .remove(&h.0)
+            .ok_or(CoreError::BadHandle)?;
+        match self.inner.catalog.get(id) {
+            Ok(n) if n.kind == NodeKind::File => {
+                if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+                    self.inner.queue.promote(id)?;
+                }
+                Ok(())
             }
             Ok(_) | Err(CoreError::NotFound) => Ok(()),
             Err(e) => Err(e),
-        };
-        lock(&self.inner.handles).remove(&h.0);
-        queued
+        }
     }
 
     /// Make the file's staged data durable locally (one cache fsync and one durable commit)
@@ -1311,3 +1312,6 @@ fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Res
     Cache::mark_clean_tx(c, id, new, size, blocks)?;
     Queue::confirm_tx(c, id, size)
 }
+
+#[cfg(test)]
+mod tests;
