@@ -85,7 +85,7 @@ impl Cache {
                 .collect();
             for stray in on_disk.difference(&known) {
                 if stray != QUARANTINE {
-                    cache.quarantine(stray);
+                    let _ = cache.quarantine(stray); // best effort: retried at the next open
                 }
             }
             for (n, dirty) in nodes {
@@ -99,15 +99,15 @@ impl Cache {
     }
 
     /// Keep a file nobody claims instead of deleting it: after a power loss it may hold the
-    /// only copy of data whose bookkeeping was not yet durable.
-    fn quarantine(&self, name: &str) {
+    /// only copy of data whose bookkeeping was not yet durable. Returns whether it moved.
+    fn quarantine(&self, name: &str) -> bool {
         let dir = self.dir.join(QUARANTINE);
-        if std::fs::create_dir_all(&dir).is_ok() {
-            let _ = std::fs::rename(
+        std::fs::create_dir_all(&dir).is_ok()
+            && std::fs::rename(
                 self.dir.join(name),
                 dir.join(format!("{name}.{}", now_ms())),
-            );
-        }
+            )
+            .is_ok()
     }
 
     /// Delete quarantined files older than [`QUARANTINE_DAYS`].
@@ -516,6 +516,25 @@ impl Cache {
 
     pub fn remove(&self, node: NodeId) -> Result<()> {
         self.db.tx(|c| self.drop_entry(c, node))
+    }
+
+    /// Inside a caller's transaction: forget the node's entry, leaving its file alone. Once
+    /// the transaction is committed, delete the file with [`Cache::discard_file`].
+    pub(crate) fn forget_tx(c: &Connection, node: NodeId) -> Result<()> {
+        c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
+        c.execute("DELETE FROM cache_entries WHERE node = ?1", [node as i64])?;
+        Ok(())
+    }
+
+    /// Delete the file of an entry already forgotten by a committed transaction. If it cannot
+    /// be deleted it is moved to quarantine; a file left behind by a crash is quarantined as a
+    /// stray at the next open. Either way it is never read as the node's data again.
+    pub(crate) fn discard_file(&self, node: NodeId) -> Result<()> {
+        let name = self.file_name(node);
+        match std::fs::remove_file(self.dir.join(&name)) {
+            Err(e) if e.kind() != ErrorKind::NotFound && !self.quarantine(&name) => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     /// Inside the publish transaction: the dirty entry now mirrors the confirmed parts, whose
