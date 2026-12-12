@@ -171,7 +171,12 @@ impl<T: Transport> Inner<T> {
     {
         let mut st = Retry::default();
         loop {
-            match f().await {
+            let response = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(transient("cancelled")),
+                response = f() => response,
+            };
+            match response {
                 Ok(v) => return Ok(v),
                 Err(e) => self.recover(&e, &mut st).await?,
             }
@@ -222,7 +227,12 @@ async fn fetch_cell<T: Transport>(
     let mut doc = inner.doc(id).await?;
     let mut dc = None;
     loop {
-        match inner.t.get_file(&doc, dc, offset, limit as u32).await {
+        let response = tokio::select! {
+            biased;
+            () = inner.cancel.cancelled() => return Err(transient("cancelled")),
+            response = inner.t.get_file(&doc, dc, offset, limit as u32) => response,
+        };
+        match response {
             Ok(bytes) => return Ok(bytes),
             Err(e) => match classify(&e) {
                 Action::FileMigrate(d) if migrations < 3 => {
@@ -287,7 +297,11 @@ impl<T: Transport> TelegramStorage<T> {
 
     /// Ask Telegram whether the account is premium (8000 parts instead of 4000).
     pub async fn detect_premium(&self) -> Result<bool, TgError> {
-        let p = self.inner.t.is_premium().await?;
+        let p = tokio::select! {
+            biased;
+            () = self.inner.cancel.cancelled() => return Err(TgError::Other("cancelled".into())),
+            result = self.inner.t.is_premium() => result?,
+        };
         self.inner.premium.store(p, Ordering::Relaxed);
         Ok(p)
     }

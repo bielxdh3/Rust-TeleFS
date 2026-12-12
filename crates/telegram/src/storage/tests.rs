@@ -205,6 +205,71 @@ async fn cancellation_interrupts_sleeps_and_uploads() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_a_transport_call_that_never_returns() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    t.set_latency(Duration::from_secs(24 * 60 * 60));
+    let upload = s.clone();
+    let task = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+    while t.calls("save_file_part") == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+    assert!(
+        result.is_ok(),
+        "cancellation must wake the pending transport call"
+    );
+    let error = result.unwrap().unwrap().unwrap_err();
+    assert!(
+        error.transient && error.message.contains("cancelled"),
+        "{error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_a_pending_file_download() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    let remote = put(&s, &data(100)).await;
+    t.set_latency(Duration::from_secs(24 * 60 * 60));
+    let download = s.clone();
+    let task = tokio::spawn(async move { download.get_range(&remote, 0, 100).await });
+    while t.calls("get_file") == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+    assert!(
+        result.is_ok(),
+        "cancellation must wake the pending file download"
+    );
+    let error = result.unwrap().unwrap().unwrap_err();
+    assert!(
+        error.transient && error.message.contains("cancelled"),
+        "{error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_pending_premium_detection() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    t.set_latency(Duration::from_secs(24 * 60 * 60));
+    let storage = s.clone();
+    let task = tokio::spawn(async move { storage.detect_premium().await });
+    while t.calls("is_premium") == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+    assert!(result.is_ok(), "cancellation must wake premium detection");
+    assert!(
+        matches!(result.unwrap().unwrap(), Err(TgError::Other(message)) if message == "cancelled")
+    );
+}
+
 #[tokio::test]
 async fn ranged_reads_use_valid_aligned_requests_and_trim() {
     let (t, s) = setup();
