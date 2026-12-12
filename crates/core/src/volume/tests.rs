@@ -1,4 +1,5 @@
-//! Unit tests that need the volume's internals.
+//! Unit tests that stop the volume at an exact point ([`Volume::hook`]): races are forced
+//! instead of hoped for, and a panic at a hook point stands in for a crash of the process.
 
 use super::*;
 use crate::storage::MemoryStorage;
@@ -40,6 +41,34 @@ impl Fx {
     }
 }
 
+/// Create `path` with `data`, flushed; returns the open handle.
+async fn put(v: &Vol, path: &str, data: &[u8]) -> Handle {
+    let h = v.create(path).unwrap();
+    v.write(h, 0, data).await.unwrap();
+    v.flush(h).unwrap();
+    h
+}
+
+async fn upload_all(v: &Vol) {
+    for r in v.run_uploads(1).await.unwrap() {
+        assert_eq!(r.outcome, UploadOutcome::Confirmed, "{r:?}");
+    }
+}
+
+/// Run `f` once, the first time the volume passes `point`.
+fn once_at(v: &Vol, point: &'static str, f: impl FnOnce() + Send + 'static) {
+    let f = Mutex::new(Some(f));
+    v.set_hook(move |p| {
+        if p != point {
+            return;
+        }
+        let f = lock(&f).take();
+        if let Some(f) = f {
+            f();
+        }
+    });
+}
+
 // ---------- handles ----------
 
 #[tokio::test]
@@ -57,4 +86,39 @@ async fn close_releases_the_handle_even_when_the_cache_lookup_fails() {
         matches!(v.node_id(h), Err(CoreError::BadHandle)),
         "but the closed handle is released"
     );
+}
+
+// ---------- recovery decisions ----------
+
+#[tokio::test]
+async fn a_crash_while_discarding_unverified_data_leaves_the_published_file() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = put(&v, "/f", b"published").await;
+    upload_all(&v).await;
+    v.write(h, 0, b"a longer edit, never flushed")
+        .await
+        .unwrap();
+    drop(v);
+    let v = fx.open("B"); // rebooted: the edit is unverified
+    assert_eq!(v.unverified().unwrap().len(), 1);
+
+    once_at(&v, "discard.index_updated", || panic!("simulated crash"));
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        v.resolve_unverified("/f", false)
+    }));
+    assert!(crashed.is_err());
+    drop(v);
+
+    let v = fx.open("B"); // the process starts again on the same boot
+    let puts = fx.storage.calls(crate::storage::Op::Put);
+    assert_eq!(v.stat("/f").unwrap().size, 9, "the published size is back");
+    let h = v.open_file("/f").unwrap();
+    assert_eq!(v.read(h, 0, 100).await.unwrap(), b"published");
+    assert!(v.unverified().unwrap().is_empty());
+    assert!(
+        v.process_next().await.unwrap().is_none(),
+        "the discarded edit is never uploaded"
+    );
+    assert_eq!(fx.storage.calls(crate::storage::Op::Put), puts);
 }

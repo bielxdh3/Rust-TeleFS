@@ -199,7 +199,13 @@ struct Inner<S> {
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
     remote: Semaphore,
+    /// Test-only callback run at named points (see [`Volume::hook`]).
+    #[cfg(test)]
+    hook: Mutex<Option<Hook>>,
 }
+
+#[cfg(test)]
+type Hook = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 pub struct Volume<S> {
     inner: Arc<Inner<S>>,
@@ -294,8 +300,25 @@ impl<S: RemoteStorage> Volume<S> {
                 handles: Mutex::default(),
                 next_handle: AtomicU64::new(1),
                 guards: Mutex::default(),
+                #[cfg(test)]
+                hook: Mutex::default(),
             }),
         })
+    }
+
+    /// Test-only: run `f` every time the volume passes a named point.
+    #[cfg(test)]
+    fn set_hook(&self, f: impl Fn(&'static str) + Send + Sync + 'static) {
+        *lock(&self.inner.hook) = Some(Arc::new(f));
+    }
+
+    /// A named point where unit tests can pause the volume or simulate a crash (a panic).
+    /// Compiled to nothing outside tests.
+    fn hook(&self, _point: &'static str) {
+        #[cfg(test)]
+        if let Some(f) = lock(&self.inner.hook).clone() {
+            f(_point);
+        }
     }
 
     // ----- namespace -----
@@ -1220,18 +1243,25 @@ impl<S: RemoteStorage> Volume<S> {
                 Err(CoreError::NotFound)
             };
         }
-        let published: i64 = self.inner.db.with(|c| {
-            Ok(c.query_row(
+        // One durable transaction drops the job (the only recovery marker), the cache entry
+        // and the edited size together; the file goes only after the commit. A crash at any
+        // point leaves either the unverified edit or the published file, never a mix.
+        let removed = self.inner.db.tx_durable(|c| {
+            if c.execute(
+                "DELETE FROM upload_jobs WHERE node = ?1 AND state = 'unverified'",
+                [node.id as i64],
+            )? == 0
+            {
+                return Ok(false);
+            }
+            let published: i64 = c.query_row(
                 "SELECT COALESCE(SUM(len), 0) FROM parts WHERE node = ?1 AND version = ?2 AND state = 'live'",
                 (node.id as i64, node.version as i64),
                 |r| r.get(0),
-            )?)
-        })?;
-        let removed = self.inner.db.tx(|c| {
-            Ok(c.execute(
-                "DELETE FROM upload_jobs WHERE node = ?1 AND state = 'unverified'",
-                [node.id as i64],
-            )? > 0)
+            )?;
+            Cache::forget_tx(c, node.id)?;
+            crate::catalog::set_size_tx(c, node.id, published as u64)?;
+            Ok(true)
         })?;
         if !removed {
             return Err(CoreError::NotFound);
@@ -1239,8 +1269,8 @@ impl<S: RemoteStorage> Volume<S> {
         st.epoch += 1;
         st.staged = false;
         st.unsynced = false;
-        self.inner.cache.remove(node.id)?;
-        self.inner.catalog.set_size(node.id, published as u64)
+        self.hook("discard.index_updated");
+        self.inner.cache.discard_file(node.id)
     }
 
     /// Write a consistent copy of the published catalog state (namespace and remote part
