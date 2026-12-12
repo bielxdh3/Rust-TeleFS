@@ -310,6 +310,39 @@ async fn drives_survive_a_restart_and_auto_mount() {
     agent2.shutdown().await;
 }
 
+/// Regression (review 4895549919): concurrent registry changes are all persisted, none is
+/// overwritten by an older snapshot of the map.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_drive_adds_are_all_persisted() {
+    let fx = fixture(fast(), true).await;
+    fx.transport.set_latency(Duration::from_millis(25));
+
+    let mut requests = Vec::new();
+    for i in 0..24 {
+        let agent = fx.agent.clone();
+        requests.push(tokio::spawn(async move {
+            agent
+                .handle(RequestBody::AddDrive(AddDrive {
+                    name: format!("drive-{i}"),
+                    channel: None,
+                    options: opts(&format!("M{i}:")),
+                }))
+                .await
+        }));
+    }
+
+    for request in requests {
+        request
+            .await
+            .unwrap()
+            .expect("each concurrent drive add should succeed");
+    }
+
+    assert!(fx.transport.max_in_flight("create_channel") > 1);
+    let stored = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(stored.len(), 24, "every accepted drive survives restart");
+}
+
 #[tokio::test]
 async fn shutdown_flushes_pending_uploads_before_unmounting() {
     let mut t = fast();
