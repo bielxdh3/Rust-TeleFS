@@ -2729,6 +2729,18 @@ mod tests {
         assert!(harness.state().model.selected_import_chats.contains(&-1003));
 
         harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Clear selection")
+            .click();
+        harness.run();
+        assert!(harness.state().model.selected_import_chats.is_empty());
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Select visible")
+            .click();
+        harness.run();
+        assert!(harness.state().model.selected_import_chats.contains(&-1003));
+
+        harness
             .get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chats")
             .click();
         harness.run();

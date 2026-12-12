@@ -1043,8 +1043,16 @@ fn conversation_filter_selects_multiple_chats_and_imports_each_once() {
     );
     r.act(Action::SelectAllFilteredChats);
     assert_eq!(r.m().selected_import_chats, BTreeSet::from([-1003]));
+    r.act(Action::SetImportChatSelected {
+        chat_id: -1003,
+        selected: false,
+    });
+    assert!(r.m().selected_import_chats.is_empty());
 
     r.act(Action::SetConversationFilter(String::new()));
+    r.act(Action::SelectAllFilteredChats);
+    r.act(Action::ClearSelectedChats);
+    assert!(r.m().selected_import_chats.is_empty());
     r.act(Action::SelectAllFilteredChats);
     assert_eq!(r.m().selected_import_chats, BTreeSet::from([-1003, -1001]));
 
