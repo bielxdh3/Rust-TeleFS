@@ -1,0 +1,558 @@
+//! In-memory Telegram for tests: scripted auth, a message/file store that enforces the
+//! documented upload/download rules, fault injection and request recording.
+
+use crate::error::TgError;
+use crate::ranges::{self, PART_SIZE};
+use crate::transport::*;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Mutex;
+use tokio::sync::Notify;
+
+#[derive(Default)]
+struct Stored {
+    text: String,
+    doc: Option<(i64, Vec<u8>)>, // doc id, bytes
+}
+
+#[derive(Default)]
+struct Inner {
+    // scripts: the next call pops from here, otherwise default behaviour
+    export: VecDeque<TgResult<LoginToken>>,
+    import: VecDeque<TgResult<LoginToken>>,
+    code: VecDeque<TgResult<()>>,
+    sign_in: VecDeque<TgResult<SignIn>>,
+    password: VecDeque<TgResult<()>>,
+    authorized: bool,
+    premium: bool,
+    logged_out: bool,
+    export_counter: u32,
+    expiry_secs: i64,
+    now: i64,
+
+    channels: Vec<ChannelInfo>,
+    next_id: i64,
+    parts: HashMap<i64, BTreeMap<u32, Vec<u8>>>,
+    messages: BTreeMap<(i64, i32), Stored>,
+    next_msg: i32,
+    pinned: HashMap<i64, Vec<i32>>,
+    doc_dc: HashMap<i64, i32>,
+    /// document id -> current valid file reference
+    refs: HashMap<i64, Vec<u8>>,
+    ref_counter: u32,
+
+    faults: HashMap<&'static str, VecDeque<TgError>>,
+    calls: HashMap<&'static str, u64>,
+    file_requests: Vec<(u64, u32, Option<i32>)>,
+    latency: std::time::Duration,
+    inflight: HashMap<&'static str, u64>,
+    max_inflight: HashMap<&'static str, u64>,
+}
+
+pub struct FakeTransport {
+    inner: Mutex<Inner>,
+    update: Notify,
+}
+
+impl Default for FakeTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FakeTransport {
+    pub fn new() -> Self {
+        let inner = Inner {
+            expiry_secs: 30,
+            now: 1_000_000,
+            next_id: 1000,
+            next_msg: 1,
+            ..Inner::default()
+        };
+        Self {
+            inner: Mutex::new(inner),
+            update: Notify::new(),
+        }
+    }
+
+    fn g(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // ----- scripting -----
+    pub fn push_export(&self, r: TgResult<LoginToken>) {
+        self.g().export.push_back(r);
+    }
+    pub fn push_import(&self, r: TgResult<LoginToken>) {
+        self.g().import.push_back(r);
+    }
+    pub fn push_code(&self, r: TgResult<()>) {
+        self.g().code.push_back(r);
+    }
+    pub fn push_sign_in(&self, r: TgResult<SignIn>) {
+        self.g().sign_in.push_back(r);
+    }
+    pub fn push_password(&self, r: TgResult<()>) {
+        self.g().password.push_back(r);
+    }
+    /// Pretend `updateLoginToken` arrived.
+    pub fn trigger_login_update(&self) {
+        self.update.notify_one();
+    }
+    pub fn set_now(&self, now: i64) {
+        self.g().now = now;
+    }
+    pub fn now(&self) -> i64 {
+        self.g().now
+    }
+    pub fn set_premium(&self, p: bool) {
+        self.g().premium = p;
+    }
+    pub fn set_authorized(&self, a: bool) {
+        self.g().authorized = a;
+    }
+    pub fn is_authorized_for_test(&self) -> bool {
+        self.g().authorized
+    }
+    pub fn was_logged_out(&self) -> bool {
+        self.g().logged_out
+    }
+    pub fn set_latency(&self, d: std::time::Duration) {
+        self.g().latency = d;
+    }
+
+    /// The next `n` calls to `op` fail with `err`. Ops: `save_file_part`, `send_document`,
+    /// `send_text`, `get_message`, `delete_messages`, `get_file`, `create_channel`, ...
+    pub fn fail_next(&self, op: &'static str, n: usize, err: TgError) {
+        let mut g = self.g();
+        let q = g.faults.entry(op).or_default();
+        for _ in 0..n {
+            q.push_back(err.clone());
+        }
+    }
+
+    /// Most simultaneous calls of `op` seen (meaningful with a latency set).
+    pub fn max_in_flight(&self, op: &'static str) -> u64 {
+        self.g().max_inflight.get(op).copied().unwrap_or(0)
+    }
+
+    pub fn calls(&self, op: &'static str) -> u64 {
+        self.g().calls.get(op).copied().unwrap_or(0)
+    }
+
+    /// `(offset, limit, dc)` of every `get_file`.
+    pub fn file_requests(&self) -> Vec<(u64, u32, Option<i32>)> {
+        self.g().file_requests.clone()
+    }
+
+    /// Make every file reference handed out so far stale (FILE_REFERENCE_EXPIRED).
+    pub fn expire_file_references(&self) {
+        let mut g = self.g();
+        g.ref_counter += 1;
+        let c = g.ref_counter;
+        for v in g.refs.values_mut() {
+            *v = format!("ref-{c}").into_bytes();
+        }
+    }
+
+    /// Serve this document from `dc`; requests to other data centers get FILE_MIGRATE.
+    pub fn set_document_dc(&self, doc_id: i64, dc: i32) {
+        self.g().doc_dc.insert(doc_id, dc);
+    }
+
+    pub fn corrupt_document(&self, doc_id: i64, at: usize) {
+        for m in self.g().messages.values_mut() {
+            if let Some((id, bytes)) = &mut m.doc
+                && *id == doc_id
+                && let Some(b) = bytes.get_mut(at)
+            {
+                *b ^= 0xff;
+            }
+        }
+    }
+
+    /// Cut the document down to its first `len` bytes (a damaged or partial upload).
+    pub fn truncate_document(&self, doc_id: i64, len: usize) {
+        for m in self.g().messages.values_mut() {
+            if let Some((id, bytes)) = &mut m.doc
+                && *id == doc_id
+            {
+                bytes.truncate(len);
+            }
+        }
+    }
+
+    pub fn message_ids(&self, channel: i64) -> Vec<i32> {
+        self.g()
+            .messages
+            .keys()
+            .filter(|(c, _)| *c == channel)
+            .map(|(_, m)| *m)
+            .collect()
+    }
+
+    pub fn message_text(&self, channel: i64, id: i32) -> Option<String> {
+        self.g()
+            .messages
+            .get(&(channel, id))
+            .map(|m| m.text.clone())
+    }
+
+    pub fn document_bytes(&self, channel: i64, id: i32) -> Option<Vec<u8>> {
+        self.g()
+            .messages
+            .get(&(channel, id))
+            .and_then(|m| m.doc.as_ref().map(|d| d.1.clone()))
+    }
+
+    /// Add a channel as if the user had created it earlier (for discovery tests).
+    pub fn seed_channel(&self, title: &str, about: &str) -> ChannelInfo {
+        let mut g = self.g();
+        g.next_id += 1;
+        let info = ChannelInfo {
+            channel: ChannelRef {
+                id: g.next_id,
+                access_hash: g.next_id * 7,
+            },
+            title: title.into(),
+            about: about.into(),
+        };
+        g.channels.push(info.clone());
+        info
+    }
+
+    pub fn about_of(&self, channel: i64) -> Option<String> {
+        self.g()
+            .channels
+            .iter()
+            .find(|c| c.channel.id == channel)
+            .map(|c| c.about.clone())
+    }
+
+    /// Count the call, apply latency, and pop an injected fault.
+    async fn enter(&self, op: &'static str) -> TgResult<()> {
+        let (latency, fault) = {
+            let mut g = self.g();
+            *g.calls.entry(op).or_default() += 1;
+            let now = {
+                let n = g.inflight.entry(op).or_default();
+                *n += 1;
+                *n
+            };
+            let m = g.max_inflight.entry(op).or_default();
+            *m = (*m).max(now);
+            let fault = g.faults.get_mut(op).and_then(VecDeque::pop_front);
+            (g.latency, fault)
+        };
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
+        if let Some(n) = self.g().inflight.get_mut(op) {
+            *n -= 1;
+        }
+        fault.map_or(Ok(()), Err)
+    }
+
+    fn doc_for(g: &mut Inner, channel: i64, id: i32) -> Option<Message> {
+        let m = g.messages.get(&(channel, id))?;
+        let text = m.text.clone();
+        let doc = m
+            .doc
+            .as_ref()
+            .map(|(doc_id, bytes)| (*doc_id, bytes.len() as u64));
+        let doc = doc.map(|(doc_id, size)| {
+            let reference = g
+                .refs
+                .entry(doc_id)
+                .or_insert_with(|| format!("ref-{}", g.ref_counter).into_bytes())
+                .clone();
+            DocRef {
+                id: doc_id,
+                access_hash: doc_id * 3,
+                file_reference: reference,
+                dc: g.doc_dc.get(&doc_id).copied().unwrap_or(2),
+                size,
+            }
+        });
+        Some(Message { id, text, doc })
+    }
+}
+
+fn rpc(code: i32, name: &str) -> TgError {
+    TgError::rpc(code, name, None)
+}
+
+impl Transport for FakeTransport {
+    fn session_bytes(&self) -> Option<Vec<u8>> {
+        Some(b"fake-session-bytes".to_vec())
+    }
+
+    async fn is_authorized(&self) -> TgResult<bool> {
+        self.enter("is_authorized").await?;
+        Ok(self.g().authorized)
+    }
+
+    async fn export_login_token(&self, _api_id: i32, _api_hash: &str) -> TgResult<LoginToken> {
+        self.enter("export_login_token").await?;
+        let mut g = self.g();
+        if let Some(r) = g.export.pop_front() {
+            if matches!(r, Ok(LoginToken::Success { .. })) {
+                g.authorized = true;
+            }
+            return r;
+        }
+        g.export_counter += 1;
+        let token = format!("token-{}", g.export_counter).into_bytes();
+        Ok(LoginToken::Token {
+            token,
+            expires: g.now + g.expiry_secs,
+        })
+    }
+
+    async fn import_login_token(&self, _dc: i32, _token: Vec<u8>) -> TgResult<LoginToken> {
+        self.enter("import_login_token").await?;
+        let mut g = self.g();
+        let r = g
+            .import
+            .pop_front()
+            .unwrap_or(Ok(LoginToken::Success { dc: Some(4) }));
+        if matches!(r, Ok(LoginToken::Success { .. })) {
+            g.authorized = true;
+        }
+        r
+    }
+
+    async fn login_token_update(&self) {
+        self.update.notified().await;
+    }
+
+    async fn request_code(&self, _phone: &str, _api_hash: &str) -> TgResult<()> {
+        self.enter("request_code").await?;
+        self.g().code.pop_front().unwrap_or(Ok(()))
+    }
+
+    async fn sign_in(&self, _code: &str) -> TgResult<SignIn> {
+        self.enter("sign_in").await?;
+        let mut g = self.g();
+        let r = g.sign_in.pop_front().unwrap_or(Ok(SignIn::Done));
+        if matches!(r, Ok(SignIn::Done)) {
+            g.authorized = true;
+        }
+        r
+    }
+
+    async fn check_password(&self, _password: &str) -> TgResult<()> {
+        self.enter("check_password").await?;
+        let mut g = self.g();
+        let r = g.password.pop_front().unwrap_or(Ok(()));
+        if r.is_ok() {
+            g.authorized = true;
+        }
+        r
+    }
+
+    async fn log_out(&self) -> TgResult<()> {
+        self.enter("log_out").await?;
+        let mut g = self.g();
+        g.logged_out = true;
+        g.authorized = false;
+        Ok(())
+    }
+
+    async fn is_premium(&self) -> TgResult<bool> {
+        self.enter("is_premium").await?;
+        Ok(self.g().premium)
+    }
+
+    async fn create_channel(&self, title: &str, about: &str) -> TgResult<ChannelInfo> {
+        self.enter("create_channel").await?;
+        let info = self.seed_channel(title, about);
+        Ok(info)
+    }
+
+    async fn owned_channels(&self) -> TgResult<Vec<ChannelInfo>> {
+        self.enter("owned_channels").await?;
+        Ok(self.g().channels.clone())
+    }
+
+    async fn set_about(&self, channel: ChannelRef, about: &str) -> TgResult<()> {
+        self.enter("set_about").await?;
+        let mut g = self.g();
+        let c = g
+            .channels
+            .iter_mut()
+            .find(|c| c.channel == channel)
+            .ok_or_else(|| rpc(400, "CHANNEL_INVALID"))?;
+        c.about = about.into();
+        Ok(())
+    }
+
+    async fn save_file_part(
+        &self,
+        file_id: i64,
+        part: u32,
+        total_parts: u32,
+        _big: bool,
+        bytes: Vec<u8>,
+    ) -> TgResult<()> {
+        self.enter("save_file_part").await?;
+        if bytes.is_empty() {
+            return Err(rpc(400, "FILE_PART_EMPTY"));
+        }
+        if bytes.len() as u64 > PART_SIZE {
+            return Err(rpc(400, "FILE_PART_TOO_BIG"));
+        }
+        if part >= total_parts || u64::from(total_parts) > ranges::MAX_PARTS_PREMIUM {
+            return Err(rpc(400, "FILE_PART_INVALID"));
+        }
+        self.g()
+            .parts
+            .entry(file_id)
+            .or_default()
+            .insert(part, bytes);
+        Ok(())
+    }
+
+    async fn send_document(&self, up: DocumentUpload<'_>) -> TgResult<Message> {
+        self.enter("send_document").await?;
+        let mut g = self.g();
+        let parts = g
+            .parts
+            .get(&up.file_id)
+            .ok_or_else(|| rpc(400, "FILE_PART_X_MISSING"))?;
+        if parts.len() as u32 != up.total_parts
+            || (0..up.total_parts).any(|i| !parts.contains_key(&i))
+        {
+            return Err(rpc(400, "FILE_PART_X_MISSING"));
+        }
+        let last = up.total_parts - 1;
+        if parts
+            .iter()
+            .any(|(i, b)| *i != last && b.len() as u64 != PART_SIZE)
+        {
+            return Err(rpc(400, "FILE_PART_SIZE_CHANGED"));
+        }
+        if up.big != (parts.values().map(|b| b.len() as u64).sum::<u64>() > ranges::BIG_FILE) {
+            // real servers are lenient; the fake insists so tests catch a wrong choice
+            return Err(rpc(400, "FILE_PARTS_INVALID"));
+        }
+        let bytes: Vec<u8> = parts.values().flatten().copied().collect();
+        g.parts.remove(&up.file_id);
+        g.next_id += 1;
+        let doc_id = g.next_id;
+        let id = g.next_msg;
+        g.next_msg += 1;
+        g.messages.insert(
+            (up.channel.id, id),
+            Stored {
+                text: up.caption.into(),
+                doc: Some((doc_id, bytes)),
+            },
+        );
+        Ok(Self::doc_for(&mut g, up.channel.id, id).expect("just inserted"))
+    }
+
+    async fn send_text(&self, channel: ChannelRef, text: &str) -> TgResult<Message> {
+        self.enter("send_text").await?;
+        let mut g = self.g();
+        let id = g.next_msg;
+        g.next_msg += 1;
+        g.messages.insert(
+            (channel.id, id),
+            Stored {
+                text: text.into(),
+                doc: None,
+            },
+        );
+        Ok(Message {
+            id,
+            text: text.into(),
+            doc: None,
+        })
+    }
+
+    async fn get_message(&self, channel: ChannelRef, id: i32) -> TgResult<Option<Message>> {
+        self.enter("get_message").await?;
+        let mut g = self.g();
+        // a refetch hands out the *current* file reference
+        Ok(Self::doc_for(&mut g, channel.id, id))
+    }
+
+    async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {
+        self.enter("delete_messages").await?;
+        let mut g = self.g();
+        for id in ids {
+            g.messages.remove(&(channel.id, *id));
+            if let Some(p) = g.pinned.get_mut(&channel.id) {
+                p.retain(|m| m != id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn pin_message(&self, channel: ChannelRef, id: i32) -> TgResult<()> {
+        self.enter("pin_message").await?;
+        let mut g = self.g();
+        if !g.messages.contains_key(&(channel.id, id)) {
+            return Err(rpc(400, "MESSAGE_ID_INVALID"));
+        }
+        g.pinned.entry(channel.id).or_default().push(id);
+        Ok(())
+    }
+
+    async fn pinned_messages(&self, channel: ChannelRef) -> TgResult<Vec<Message>> {
+        self.enter("pinned_messages").await?;
+        let mut g = self.g();
+        let ids: Vec<i32> = g
+            .pinned
+            .get(&channel.id)
+            .map(|p| p.iter().rev().copied().collect())
+            .unwrap_or_default();
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| Self::doc_for(&mut g, channel.id, id))
+            .collect())
+    }
+
+    async fn get_file(
+        &self,
+        doc: &DocRef,
+        dc: Option<i32>,
+        offset: u64,
+        limit: u32,
+    ) -> TgResult<Vec<u8>> {
+        self.enter("get_file").await?;
+        let mut g = self.g();
+        g.file_requests.push((offset, limit, dc));
+        if !ranges::valid_get_file(offset, u64::from(limit)) {
+            return Err(rpc(
+                400,
+                if offset % 4096 != 0 {
+                    "OFFSET_INVALID"
+                } else {
+                    "LIMIT_INVALID"
+                },
+            ));
+        }
+        let home = g.doc_dc.get(&doc.id).copied().unwrap_or(2);
+        if dc.unwrap_or(doc.dc) != home {
+            return Err(TgError::rpc(303, "FILE_MIGRATE", Some(home as u32)));
+        }
+        if g.refs
+            .get(&doc.id)
+            .map(|r| r != &doc.file_reference)
+            .unwrap_or(true)
+        {
+            return Err(rpc(400, "FILE_REFERENCE_EXPIRED"));
+        }
+        let bytes = g
+            .messages
+            .values()
+            .find_map(|m| m.doc.as_ref().filter(|d| d.0 == doc.id).map(|d| &d.1))
+            .ok_or_else(|| rpc(400, "LOCATION_INVALID"))?;
+        let start = (offset as usize).min(bytes.len());
+        let end = (offset as usize + limit as usize).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+}
