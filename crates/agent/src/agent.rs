@@ -830,19 +830,55 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .restore_to(&staged)
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        std::fs::create_dir_all(&root).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        let cur = root.join("catalog.db");
-        for ext in ["", "-wal", "-shm"] {
-            let p = root.join(format!("catalog.db{ext}"));
-            if p.exists() {
-                let _ = std::fs::rename(&p, root.join(format!("catalog.db{ext}.before-restore")));
-            }
+        let installed =
+            std::fs::create_dir_all(&root).and_then(|()| install_catalog(&root, &staged));
+        if let Err(e) = installed {
+            let _ = std::fs::remove_file(&staged);
+            return Err(err(
+                ErrorCode::Internal,
+                format!("could not install the restored catalog (the current one is kept): {e}"),
+            ));
         }
-        std::fs::rename(&staged, &cur).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         let _ = std::fs::remove_dir_all(root.join("cache")); // cache files belonged to the old catalog
         tracing::info!("catalog of drive {id} restored from the remote snapshot");
         Ok(ResponseBody::Ack)
     }
+}
+
+/// Set the active catalog and its SQLite sidecars aside as `*.before-restore`, then move `staged`
+/// in as `catalog.db`. If any step fails, whatever was already moved is put back, so the active
+/// catalog stays in use (a missing catalog.db would make the next mount start an empty one).
+fn install_catalog(root: &std::path::Path, staged: &std::path::Path) -> std::io::Result<()> {
+    use std::path::PathBuf;
+    fn roll_back(moved: &[(PathBuf, PathBuf)]) {
+        for (from, to) in moved.iter().rev() {
+            if let Err(e) = std::fs::rename(to, from) {
+                tracing::error!(
+                    "could not move {} back to {}: {e}",
+                    to.display(),
+                    from.display()
+                );
+            }
+        }
+    }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for ext in ["", "-wal", "-shm"] {
+        let from = root.join(format!("catalog.db{ext}"));
+        if !from.exists() {
+            continue;
+        }
+        let to = root.join(format!("catalog.db{ext}.before-restore"));
+        if let Err(e) = std::fs::rename(&from, &to) {
+            roll_back(&moved);
+            return Err(e);
+        }
+        moved.push((from, to));
+    }
+    if let Err(e) = std::fs::rename(staged, root.join("catalog.db")) {
+        roll_back(&moved);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Paths of the nodes in `ids`, found by walking the tree (rare, user-driven action).

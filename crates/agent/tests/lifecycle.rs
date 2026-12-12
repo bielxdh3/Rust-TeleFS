@@ -173,6 +173,25 @@ async fn write_file(vol: &Vol, path: &str, data: &[u8]) {
     vol.close(h).unwrap();
 }
 
+/// Wait until everything written to the drive is confirmed remotely.
+async fn settled(a: &Ag, id: &str) {
+    eventually("uploads to settle", || async {
+        let ResponseBody::Transfers { transfers: t } = ok(
+            a,
+            RequestBody::Transfers {
+                drive: Some(id.to_owned()),
+            },
+        )
+        .await
+        else {
+            panic!()
+        };
+        let s = t[0].stats;
+        s.confirmed_bytes > 0 && s.pending_bytes == 0 && s.staged == 0 && s.queued == 0
+    })
+    .await;
+}
+
 fn remote_contains(fx: &Fx, needle: &[u8]) -> bool {
     let t = &fx.transport;
     telefs_agent::drive::load_drives(&fx.paths.drives_file())
@@ -765,5 +784,55 @@ async fn an_unmount_past_its_deadline_is_reported_in_progress() {
         panic!()
     };
     assert_eq!(i.state, DriveState::Stopped);
+    fx.agent.shutdown().await;
+}
+
+/// Regression (review 4895549932): if the active catalog cannot be set aside, the restore must
+/// fail and leave it in place instead of overwriting it.
+#[tokio::test]
+async fn a_failed_restore_keeps_the_active_catalog() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/early.txt", b"early").await;
+    settled(&fx.agent, &d.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: d.id.clone(),
+        },
+    )
+    .await;
+    write_file(&vol, "/later.txt", b"later").await;
+    settled(&fx.agent, &d.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: d.id.clone(),
+        },
+    )
+    .await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+
+    // a non-empty directory in the backup slot: the catalog cannot be moved there
+    let root = fx.paths.drive_dir(&d.id).join("vol");
+    std::fs::create_dir_all(root.join("catalog.db.before-restore").join("x")).unwrap();
+    let e = fx
+        .agent
+        .handle(RequestBody::RestoreCatalog {
+            drive: d.id.clone(),
+        })
+        .await
+        .expect_err("the backup could not be made");
+    assert_eq!(e.code, ErrorCode::Internal);
+
+    mount(&fx.agent, &d.id).await;
+    let vol2 = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    assert!(
+        vol2.stat("/later.txt").is_ok(),
+        "the active catalog is still the one in use"
+    );
     fx.agent.shutdown().await;
 }
