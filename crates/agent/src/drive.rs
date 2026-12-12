@@ -15,6 +15,16 @@ pub struct DriveRecord {
     pub access_hash: i64,
     pub options: DriveOptions,
     pub encrypted: bool,
+    #[serde(default = "default_snapshot_interval_secs")]
+    pub snapshot_interval_secs: u64,
+    /// Once mounted with its key, encrypted data may exist remotely and encryption cannot be
+    /// disabled safely.
+    #[serde(default)]
+    pub encrypted_data: bool,
+}
+
+fn default_snapshot_interval_secs() -> u64 {
+    telefs_ipc::protocol::DEFAULT_SNAPSHOT_INTERVAL_SECS
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -110,6 +120,8 @@ mod tests {
                 auto_mount: true,
             },
             encrypted: false,
+            snapshot_interval_secs: default_snapshot_interval_secs(),
+            encrypted_data: false,
         }
     }
 

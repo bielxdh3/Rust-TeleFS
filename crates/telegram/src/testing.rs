@@ -30,9 +30,11 @@ struct Inner {
     now: i64,
 
     channels: Vec<ChannelInfo>,
+    dialogs: Vec<DialogInfo>,
     next_id: i64,
     parts: HashMap<i64, BTreeMap<u32, Vec<u8>>>,
     messages: BTreeMap<(i64, i32), Stored>,
+    document_names: HashMap<(i64, i32), String>,
     next_msg: i32,
     pinned: HashMap<i64, Vec<i32>>,
     doc_dc: HashMap<i64, i32>,
@@ -208,6 +210,23 @@ impl FakeTransport {
             about: about.into(),
         };
         g.channels.push(info.clone());
+        g.dialogs.push(DialogInfo {
+            id: info.channel.id,
+            title: info.title.clone(),
+            kind: DialogKind::Channel,
+        });
+        info
+    }
+
+    pub fn seed_group(&self, title: &str) -> DialogInfo {
+        let mut g = self.g();
+        g.next_id += 1;
+        let info = DialogInfo {
+            id: g.next_id,
+            title: title.into(),
+            kind: DialogKind::Group,
+        };
+        g.dialogs.push(info.clone());
         info
     }
 
@@ -217,6 +236,25 @@ impl FakeTransport {
             .iter()
             .find(|c| c.channel.id == channel)
             .map(|c| c.about.clone())
+    }
+
+    /// Seed a remote document for a dialog without counting it as an API mutation.
+    pub fn seed_document(&self, chat: i64, name: &str, bytes: Vec<u8>) -> (i32, u64) {
+        let mut g = self.g();
+        g.next_id += 1;
+        let doc = g.next_id;
+        let message = g.next_msg;
+        g.next_msg += 1;
+        let size = bytes.len() as u64;
+        g.messages.insert(
+            (chat, message),
+            Stored {
+                text: String::new(),
+                doc: Some((doc, bytes)),
+            },
+        );
+        g.document_names.insert((chat, message), name.to_owned());
+        (message, size)
     }
 
     /// Count the call, apply latency, and pop an injected fault.
@@ -365,6 +403,33 @@ impl Transport for FakeTransport {
         Ok(self.g().channels.clone())
     }
 
+    async fn list_dialogs(&self) -> TgResult<Vec<DialogInfo>> {
+        self.enter("list_dialogs").await?;
+        Ok(self.g().dialogs.iter().take(2000).cloned().collect())
+    }
+
+    async fn list_documents(&self, dialog: i64, limit: usize) -> TgResult<Vec<ChatDocument>> {
+        self.enter("list_documents").await?;
+        let g = self.g();
+        Ok(g.messages
+            .range((dialog, i32::MIN)..=(dialog, i32::MAX))
+            .rev()
+            .filter_map(|((_, id), m)| {
+                let (_, bytes) = m.doc.as_ref()?;
+                Some(ChatDocument {
+                    message_id: *id,
+                    name: g
+                        .document_names
+                        .get(&(dialog, *id))
+                        .cloned()
+                        .unwrap_or_default(),
+                    size: bytes.len() as u64,
+                })
+            })
+            .take(limit.min(2000))
+            .collect())
+    }
+
     async fn set_about(&self, channel: ChannelRef, about: &str) -> TgResult<()> {
         self.enter("set_about").await?;
         let mut g = self.g();
@@ -439,6 +504,8 @@ impl Transport for FakeTransport {
                 doc: Some((doc_id, bytes)),
             },
         );
+        g.document_names
+            .insert((up.channel.id, id), up.name.to_owned());
         Ok(Self::doc_for(&mut g, up.channel.id, id).expect("just inserted"))
     }
 

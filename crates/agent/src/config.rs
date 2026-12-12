@@ -29,6 +29,10 @@ impl Paths {
         self.root.join("drives.json")
     }
 
+    pub fn imported_chats_file(&self) -> PathBuf {
+        self.root.join("imported-chats.json")
+    }
+
     pub fn drive_dir(&self, id: &str) -> PathBuf {
         self.root.join("drives").join(id)
     }
