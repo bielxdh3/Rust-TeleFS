@@ -448,6 +448,46 @@ fn an_old_uninstaller_skips_shutdown_when_a_new_install_owns_the_agent() {
 }
 
 #[test]
+fn an_old_uninstaller_preserves_shared_data_owned_by_a_new_install() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let owner_var = installer.find("Var IsInstallOwner");
+    let initialize_owner = uninstall.find("StrCpy $IsInstallOwner 0");
+    let install_location_read = uninstall
+        .find(r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation""#);
+    let ownership_guard =
+        uninstall.find(r#"StrCmp $3 "$INSTDIR" un_current_install_owner un_agent_stopped"#);
+    let owner_label = uninstall.find("un_current_install_owner:");
+    let set_owner = uninstall.find("StrCpy $IsInstallOwner 1");
+    let data_option = uninstall.find("${If} $DeleteUserData == 1").unwrap();
+    let data_guard = uninstall.find("StrCmp $IsInstallOwner 1 0 un_data_removed");
+    let data_delete = uninstall.find("RMDir /r \"$APPDATA\\TeleFS\"").unwrap();
+
+    assert!(
+        owner_var.is_some(),
+        "uninstaller must track install ownership"
+    );
+    assert!(initialize_owner.is_some(), "ownership starts as unowned");
+    assert!(owner_label.is_some() && set_owner.is_some());
+    assert!(ownership_guard.is_some_and(|guard| {
+        install_location_read.is_some_and(|read| read < guard)
+            && owner_label.is_some_and(|label| guard < label)
+            && set_owner.is_some_and(|set| owner_label.is_some_and(|label| label < set))
+            && set_owner.is_some_and(|set| set < data_option)
+    }));
+    assert!(
+        data_guard.is_some_and(|guard| data_option < guard && guard < data_delete),
+        "an old uninstaller must skip shared data deletion when another install owns the agent"
+    );
+}
+
+#[test]
 fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let uninstall = installer

@@ -31,6 +31,7 @@ UninstPage instfiles
 
 Var DeleteUserData
 Var DeleteDataCheckbox
+Var IsInstallOwner
 
 Section "TeleFS agent and filesystem host (required)" SecCore
   SectionIn RO
@@ -128,6 +129,7 @@ FunctionEnd
 Section "Uninstall"
   SetShellVarContext current
   SetRegView 64
+  StrCpy $IsInstallOwner 0
 
   ; Shutdown uses the user's shared pipe, so only the registered install may request it.
   ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation"
@@ -135,6 +137,7 @@ Section "Uninstall"
   StrCmp $3 "$INSTDIR" un_current_install_owner un_agent_stopped
 
 un_current_install_owner:
+  StrCpy $IsInstallOwner 1
   IfFileExists "$INSTDIR\telefs-agent.exe" 0 un_agent_stopped
   ClearErrors
   ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0
@@ -165,6 +168,7 @@ un_agent_stopped:
 un_license_removed:
 
   ${If} $DeleteUserData == 1
+    StrCmp $IsInstallOwner 1 0 un_data_removed
     IfFileExists "$APPDATA\TeleFS" 0 un_data_removed
     ClearErrors
     RMDir /r "$APPDATA\TeleFS"
