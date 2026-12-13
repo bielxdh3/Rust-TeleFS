@@ -8,7 +8,7 @@
 //! format is independent of any legacy index.
 
 use crate::error::TgError;
-use crate::storage::{CAPTION_TAG, TelegramStorage};
+use crate::storage::{CAPTION_TAG, SnapshotReadError, TelegramStorage};
 use crate::transport::Transport;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -36,6 +36,8 @@ pub enum SnapshotError {
     Decrypt,
     #[error("the snapshot is damaged: {0}")]
     Corrupt(&'static str),
+    #[error("the snapshot document is missing")]
+    MissingDocument,
     #[error("the channel holds no snapshot")]
     NoSnapshot,
     #[error("the restored catalog is not usable: {0}")]
@@ -131,6 +133,10 @@ pub struct SnapshotRef {
     pub len: u64,
     /// blake3 of the whole snapshot document.
     pub b3: String,
+    /// When the catalog copy inside was taken (ms, from `Volume::export_catalog`). Remote
+    /// parts that became obsolete after this moment may still be referenced by it.
+    #[serde(default)]
+    pub taken_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +148,18 @@ pub struct Head {
     pub encrypted: bool,
     /// The previous head message and snapshot, kept as a fallback.
     pub prev: Option<(i32, SnapshotRef)>,
+}
+
+impl Head {
+    /// Time to give `Volume::set_snapshot_floor`: the oldest snapshot still retained (this one
+    /// and the previous generation). Parts that became obsolete after it must stay on the
+    /// remote, or restoring that snapshot would find them gone. Heads written before this
+    /// field existed report 0, which protects everything.
+    pub fn retention_floor_ms(&self) -> i64 {
+        self.prev.as_ref().map_or(self.snapshot.taken_ms, |(_, p)| {
+            p.taken_ms.min(self.snapshot.taken_ms)
+        })
+    }
 }
 
 pub struct SnapshotStore<T> {
@@ -185,7 +203,8 @@ impl<T: Transport> SnapshotStore<T> {
 
     /// Upload `catalog_db` as the new snapshot and move the head to it. Messages older than
     /// the previous snapshot are deleted afterwards.
-    pub async fn publish(&self, catalog_db: &[u8]) -> Result<Head, SnapshotError> {
+    /// `taken_ms` is when the catalog copy was made (what `catalog_bytes` returns with it).
+    pub async fn publish(&self, catalog_db: &[u8], taken_ms: i64) -> Result<Head, SnapshotError> {
         let doc = encode(catalog_db, self.key.as_ref())?;
         let current = self.latest().await?;
         let (msg, b3) = self
@@ -200,6 +219,7 @@ impl<T: Transport> SnapshotStore<T> {
                 msg: msg.id,
                 len: doc.len() as u64,
                 b3: hex(&b3),
+                taken_ms,
             },
             encrypted: self.key.is_some(),
             prev: current.as_ref().map(|(id, h)| (*id, h.snapshot.clone())),
@@ -222,7 +242,17 @@ impl<T: Transport> SnapshotStore<T> {
     }
 
     async fn fetch(&self, s: &SnapshotRef) -> Result<Vec<u8>, SnapshotError> {
-        let doc = self.storage.read_range(s.msg, 0, s.len).await?;
+        let doc = self
+            .storage
+            .read_snapshot_range(s.msg, 0, s.len)
+            .await
+            .map_err(|e| match e {
+                SnapshotReadError::MissingDocument => SnapshotError::MissingDocument,
+                SnapshotReadError::ShortDocument => {
+                    SnapshotError::Corrupt("document shorter than snapshot reference")
+                }
+                SnapshotReadError::Storage(e) => SnapshotError::Storage(e),
+            })?;
         if hex(blake3::hash(&doc).as_bytes()) != s.b3 {
             return Err(SnapshotError::Corrupt("document hash mismatch"));
         }
@@ -230,18 +260,30 @@ impl<T: Transport> SnapshotStore<T> {
     }
 
     /// The catalog database bytes of the latest intact snapshot; falls back to the previous
-    /// one when the latest is damaged.
+    /// one when the latest is damaged or permanently unavailable (document deleted or cut
+    /// short). Transient failures are reported instead: restoring an older generation while the
+    /// newest one is merely unreachable would silently drop recent changes.
     pub async fn restore(&self) -> Result<Vec<u8>, SnapshotError> {
         let (_, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
         match self.fetch(&head.snapshot).await {
-            Err(
-                e @ (SnapshotError::Corrupt(_) | SnapshotError::BadFormat | SnapshotError::Decrypt),
-            ) => match &head.prev {
+            Err(e) if Self::try_previous(&e) => match &head.prev {
                 Some((_, prev)) => self.fetch(prev).await.map_err(|_| e),
                 None => Err(e),
             },
             other => other,
         }
+    }
+
+    /// Whether a failure to read the latest snapshot means that copy is unusable for good, so
+    /// the previous generation should be tried. The previous copy is still verified by hash.
+    fn try_previous(e: &SnapshotError) -> bool {
+        matches!(
+            e,
+            SnapshotError::Corrupt(_)
+                | SnapshotError::BadFormat
+                | SnapshotError::Decrypt
+                | SnapshotError::MissingDocument
+        )
     }
 
     /// Restore into `dest` and check it opens read-only as a TeleFS catalog. On any failure
@@ -267,7 +309,7 @@ impl<T: Transport> SnapshotStore<T> {
         produce: P,
         report: R,
     ) where
-        P: Fn() -> Result<Vec<u8>, String> + Send + Sync + 'static,
+        P: Fn() -> Result<(Vec<u8>, i64), String> + Send + Sync + 'static,
         R: Fn(Result<Head, SnapshotError>),
     {
         let produce = Arc::new(produce);
@@ -280,7 +322,7 @@ impl<T: Transport> SnapshotStore<T> {
             let p = produce.clone();
             let bytes = tokio::task::spawn_blocking(move || p()).await;
             let result = match bytes {
-                Ok(Ok(b)) => self.publish(&b).await,
+                Ok(Ok((b, taken))) => self.publish(&b, taken).await,
                 Ok(Err(e)) => Err(SnapshotError::BadCatalog(e)),
                 Err(_) => Err(SnapshotError::Cancelled),
             };
@@ -307,18 +349,19 @@ pub fn verify_catalog(path: &Path) -> Result<u32, SnapshotError> {
     .map_err(bad)
 }
 
-/// Export the volume's catalog to a temporary file inside `tmp_dir` and read it back.
+/// Export the volume's catalog to a temporary file inside `tmp_dir` and read it back, with the
+/// time (ms) the copy was taken.
 pub fn catalog_bytes<S: telefs_core::storage::RemoteStorage>(
     volume: &telefs_core::volume::Volume<S>,
     tmp_dir: &Path,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, i64), String> {
     let mut id = [0u8; 8];
     getrandom::fill(&mut id).map_err(|e| e.to_string())?;
     let path = tmp_dir.join(format!("snapshot-{}.db", hex(&id)));
-    volume.export_catalog(&path).map_err(|e| e.to_string())?;
+    let taken_ms = volume.export_catalog(&path).map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&path);
-    bytes
+    bytes.map(|b| (b, taken_ms))
 }
 
 #[cfg(test)]

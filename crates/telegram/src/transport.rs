@@ -91,6 +91,8 @@ pub struct Message {
 pub struct DocumentUpload<'a> {
     pub channel: ChannelRef,
     pub file_id: i64,
+    /// Stable idempotency key for retries of this publication.
+    pub random_id: i64,
     pub total_parts: u32,
     /// `inputFileBig` (file above 10 MiB) instead of `inputFile`.
     pub big: bool,
@@ -168,6 +170,12 @@ pub trait Transport: Send + Sync + 'static {
         &self,
         channel: ChannelRef,
         id: i32,
+    ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
+    /// Find a document whose caption contains the exact stable publication marker.
+    fn find_document_by_marker(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
     ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
     fn delete_messages(
         &self,
