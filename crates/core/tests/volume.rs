@@ -1481,6 +1481,63 @@ async fn a_pending_dispatched_attempt_is_reconciled_without_another_upload() {
 }
 
 #[tokio::test]
+async fn unresolvable_attempts_do_not_starve_a_resolvable_one_behind_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let vol = Volume::open(&root, storage.clone(), config(1000, 1 << 20)).unwrap();
+    let handle = vol.create("/f").unwrap();
+    vol.write(handle, 0, b"old").await.unwrap();
+    vol.flush(handle).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    let node = vol.stat("/f").unwrap();
+
+    // `limit` attempts whose lookup always fails, then one the remote did accept.
+    let limit = 2usize;
+    let remote = RemoteRef("accepted-behind".into());
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    for i in 0..=limit {
+        let upload_id = UploadId::new_random().unwrap();
+        let publication_id = UploadId::new_random().unwrap();
+        if i == limit {
+            storage
+                .accepted
+                .lock()
+                .unwrap()
+                .insert(upload_id, remote.clone());
+        }
+        db.execute(
+            "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                         block_size, overhead, dispatched)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 3, 1048576, 0, 1)",
+            (
+                upload_id.as_bytes().as_slice(),
+                publication_id.as_bytes().as_slice(),
+                node.id as i64,
+                (node.version + 1) as i64,
+                i as i64,
+            ),
+        )
+        .unwrap();
+    }
+
+    for _ in 0..4 {
+        vol.process_deletions(limit).await.unwrap();
+    }
+    let pending: i64 = db
+        .query_row("SELECT COUNT(*) FROM upload_attempts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, limit as i64, "only the unresolvable rows remain");
+    assert!(
+        storage.deleted.lock().unwrap().contains(&remote),
+        "the resolvable attempt must be reconciled within a few passes"
+    );
+}
+
+#[tokio::test]
 async fn encrypted_retries_send_identical_stored_bytes() {
     let (_store, key) = new_key("pw");
     let dir = tempfile::tempdir().unwrap();

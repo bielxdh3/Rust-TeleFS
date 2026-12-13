@@ -20,7 +20,7 @@ use crate::stream::{CryptCtx, NodeState, PartReader};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -212,6 +212,9 @@ struct Inner<S> {
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
     remote: Semaphore,
+    /// Last journal row looked at by `reconcile_pending_attempts`; the next batch starts
+    /// after it, so rows whose lookup keeps failing cannot starve the ones behind them.
+    reconcile_cursor: AtomicI64,
     /// Test-only callback run at named points (see [`Volume::hook`]).
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
@@ -313,6 +316,7 @@ impl<S: RemoteStorage> Volume<S> {
                 handles: Mutex::default(),
                 next_handle: AtomicU64::new(1),
                 guards: Mutex::default(),
+                reconcile_cursor: AtomicI64::new(0),
                 #[cfg(test)]
                 hook: Mutex::default(),
             }),
@@ -1529,15 +1533,16 @@ impl<S: RemoteStorage> Volume<S> {
     /// Reconcile journal rows left by publications that are no longer current, without
     /// waiting for another upload of the same file.
     async fn reconcile_pending_attempts(&self, limit: usize) -> Result<()> {
-        let stale: Vec<(NodeId, PendingUploadAttempt)> = self.inner.db.with(|c| {
+        let after = self.inner.reconcile_cursor.load(Ordering::Relaxed);
+        let stale: Vec<(i64, NodeId, PendingUploadAttempt)> = self.inner.db.with(|c| {
             let mut st = c.prepare(
-                "SELECT upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched
+                "SELECT upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched, a.rowid
                  FROM upload_attempts a
-                 WHERE NOT EXISTS (SELECT 1 FROM upload_jobs j
+                 WHERE a.rowid > ?2 AND NOT EXISTS (SELECT 1 FROM upload_jobs j
                                    WHERE j.node = a.node AND j.upload_id = a.publication_id)
                  ORDER BY a.rowid LIMIT ?1",
             )?;
-            let rows = st.query_map([limit as i64], |r| {
+            let rows = st.query_map([limit as i64, after], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
@@ -1549,11 +1554,12 @@ impl<S: RemoteStorage> Volume<S> {
                     r.get::<_, i64>(7)? as u64,
                     r.get::<_, i64>(8)? as u64,
                     r.get::<_, i64>(9)? != 0,
+                    r.get::<_, i64>(10)?,
                 ))
             })?;
             let mut out = Vec::new();
             for row in rows {
-                let (u, p, node, version, idx, offset, len, block_size, overhead, dispatched) =
+                let (u, p, node, version, idx, offset, len, block_size, overhead, dispatched, rowid) =
                     row?;
                 let (Some(upload_id), Some(publication_id)) =
                     (UploadId::from_bytes(&u), UploadId::from_bytes(&p))
@@ -1563,6 +1569,7 @@ impl<S: RemoteStorage> Volume<S> {
                     ));
                 };
                 out.push((
+                    rowid,
                     node,
                     PendingUploadAttempt {
                         upload_id,
@@ -1579,7 +1586,14 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Ok(out)
         })?;
-        for (node, attempt) in stale {
+        // A full batch means more may follow: continue after it next time. A short batch
+        // reached the end, so wrap around to the oldest row.
+        let next = match stale.last() {
+            Some((rowid, _, _)) if stale.len() >= limit => *rowid,
+            _ => 0,
+        };
+        self.inner.reconcile_cursor.store(next, Ordering::Relaxed);
+        for (_, node, attempt) in stale {
             self.reconcile_stale_attempt(node, &attempt).await?;
         }
         Ok(())
