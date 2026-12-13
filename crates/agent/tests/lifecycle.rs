@@ -1007,6 +1007,46 @@ async fn a_newer_remote_snapshot_keeps_the_local_edit_as_a_conflict_copy() {
     conflict_volume.close(h).unwrap();
     assert!(conflict_volume.open_file("/remote-edit.txt").is_err());
 
+    let attribute_handle = first_volume.open_file("/renamed-local-edit.txt").unwrap();
+    first_volume
+        .set_times(attribute_handle, None, None, Some(987_654_321))
+        .unwrap();
+    eventually(
+        "a conflict copy with only the access-time change",
+        || async {
+            std::fs::read_dir(&conflict_root).ok().is_some_and(|dirs| {
+                dirs.filter_map(|entry| entry.ok()).any(|entry| {
+                    let path = entry.path();
+                    path.join("catalog.db").exists()
+                        && conflict_catalog(&path)
+                            .stat("/renamed-local-edit.txt")
+                            .is_ok_and(|node| node.atime_ms == 987_654_321)
+                })
+            })
+        },
+    )
+    .await;
+    let copies_after_atime = conflict_copy_count();
+
+    first_volume.set_readonly(attribute_handle, true).unwrap();
+    eventually("a conflict copy with only the read-only change", || async {
+        std::fs::read_dir(&conflict_root).ok().is_some_and(|dirs| {
+            dirs.filter_map(|entry| entry.ok()).any(|entry| {
+                let path = entry.path();
+                path.join("catalog.db").exists()
+                    && conflict_catalog(&path)
+                        .stat("/renamed-local-edit.txt")
+                        .is_ok_and(|node| node.readonly)
+            })
+        })
+    })
+    .await;
+    assert!(
+        conflict_copy_count() > copies_after_atime,
+        "a read-only-only change must use a new conflict identity"
+    );
+    first_volume.close(attribute_handle).unwrap();
+
     base.agent.shutdown().await;
     first.shutdown().await;
     second.shutdown().await;

@@ -299,6 +299,31 @@ async fn encrypted_legacy_snapshot_refuses_untrusted_head_routes() {
 }
 
 #[tokio::test]
+async fn encrypted_legacy_snapshot_does_not_trust_a_plaintext_head_flag() {
+    let k = key();
+    let (transport, store, _) = store(Some(k.clone()));
+    let channel = store.storage.channel();
+    let snapshot = legacy_snapshot_ref(&store, &catalog(10), &k).await;
+    let head = Head {
+        v: 1,
+        seq: 1,
+        time: 1,
+        snapshot,
+        encrypted: false,
+        prev: None,
+        routing: routed_to("tampered", 99),
+        prev_routing: RemoteRouting::default(),
+        key_envelope: None,
+    };
+    pin_head(&transport, channel, &head).await;
+
+    assert!(matches!(
+        store.restore_with_routing().await,
+        Err(SnapshotError::UntrustedLegacyRouting)
+    ));
+}
+
+#[tokio::test]
 async fn encrypted_legacy_fallback_refuses_untrusted_previous_routes() {
     let k = key();
     let (transport, store, _) = store(Some(k.clone()));
@@ -331,6 +356,41 @@ async fn encrypted_legacy_fallback_refuses_untrusted_previous_routes() {
         store.restore_with_routing().await.is_err(),
         "fallback must not apply editable routes from the previous legacy head"
     );
+}
+
+#[tokio::test]
+async fn encrypted_legacy_fallback_uses_document_encryption_not_head_flag() {
+    let k = key();
+    let (transport, store, _) = store(Some(k.clone()));
+    let channel = store.storage.channel();
+    let previous = legacy_snapshot_ref(&store, &catalog(10), &k).await;
+    let latest_doc = encode(&catalog(20), Some(&k)).unwrap();
+    let (latest_message, _) = store
+        .storage
+        .put_tagged("snapshot", latest_doc.len() as u64, &latest_doc[..])
+        .await
+        .unwrap();
+    let head = Head {
+        v: 1,
+        seq: 2,
+        time: 2,
+        snapshot: SnapshotRef {
+            msg: latest_message.id,
+            len: latest_doc.len() as u64,
+            b3: "wrong-hash".into(),
+        },
+        encrypted: false,
+        prev: Some((123, previous)),
+        routing: RemoteRouting::default(),
+        prev_routing: routed_to("tampered-previous", 99),
+        key_envelope: None,
+    };
+    pin_head(&transport, channel, &head).await;
+
+    assert!(matches!(
+        store.restore_with_routing().await,
+        Err(SnapshotError::UntrustedLegacyRouting)
+    ));
 }
 
 #[tokio::test]

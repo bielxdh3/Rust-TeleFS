@@ -115,6 +115,12 @@ pub(crate) fn decompress_bounded(
 
 /// Verify and unpack a snapshot document.
 pub fn decode(doc: &[u8], key: Option<&MasterKey>) -> Result<Vec<u8>, SnapshotError> {
+    decode_validated(doc, key).map(|(payload, _)| payload)
+}
+
+/// Return the payload and encryption state from the successfully validated document header.
+/// Callers making trust decisions must use this value rather than the unauthenticated head JSON.
+fn decode_validated(doc: &[u8], key: Option<&MasterKey>) -> Result<(Vec<u8>, bool), SnapshotError> {
     if doc.len() < HEADER_LEN || &doc[..4] != MAGIC {
         return Err(SnapshotError::BadFormat);
     }
@@ -125,8 +131,9 @@ pub fn decode(doc: &[u8], key: Option<&MasterKey>) -> Result<Vec<u8>, SnapshotEr
         return Err(SnapshotError::BadFormat);
     }
     let (head, body) = doc.split_at(HEADER_LEN);
+    let encrypted = head[5] & FLAG_ENCRYPTED != 0;
     let plain_len = u64::from_le_bytes(head[8..16].try_into().expect("8 bytes"));
-    let compressed = if head[5] & FLAG_ENCRYPTED != 0 {
+    let compressed = if encrypted {
         let key = key.ok_or(SnapshotError::KeyRequired)?;
         open_blob(key, head, body).map_err(|_| SnapshotError::Decrypt)?
     } else {
@@ -139,7 +146,7 @@ pub fn decode(doc: &[u8], key: Option<&MasterKey>) -> Result<Vec<u8>, SnapshotEr
     if blake3::hash(&plain).as_bytes() != &head[16..] {
         return Err(SnapshotError::Corrupt("content hash mismatch"));
     }
-    Ok(plain)
+    Ok((plain, encrypted))
 }
 
 fn encode_payload(
@@ -263,12 +270,12 @@ impl<T: Transport> SnapshotStore<T> {
         &self,
         embedded: Option<RemoteRouting>,
         head_routing: &RemoteRouting,
-        encrypted: bool,
+        document_encrypted: bool,
     ) -> Result<RemoteRouting, SnapshotError> {
         if let Some(routing) = embedded {
             return Ok(routing);
         }
-        if !encrypted {
+        if !document_encrypted {
             return Ok(head_routing.clone());
         }
         if let Some(local) = self.trusted_legacy_routing.as_ref()
@@ -419,12 +426,14 @@ impl<T: Transport> SnapshotStore<T> {
     async fn fetch(
         &self,
         s: &SnapshotRef,
-    ) -> Result<(Vec<u8>, Option<RemoteRouting>), SnapshotError> {
+    ) -> Result<(Vec<u8>, Option<RemoteRouting>, bool), SnapshotError> {
         let doc = self.storage.read_range(s.msg, 0, s.len).await?;
         if hex(blake3::hash(&doc).as_bytes()) != s.b3 {
             return Err(SnapshotError::Corrupt("document hash mismatch"));
         }
-        decode(&doc, self.key.as_ref()).and_then(|payload| decode_payload(&payload))
+        let (payload, encrypted) = decode_validated(&doc, self.key.as_ref())?;
+        let (catalog, routing) = decode_payload(&payload)?;
+        Ok((catalog, routing, encrypted))
     }
 
     /// The catalog database bytes of the latest intact snapshot; falls back to the previous
@@ -446,15 +455,16 @@ impl<T: Transport> SnapshotStore<T> {
                 | SnapshotError::PlaintextNotAllowed),
             ) => match &head.prev {
                 Some((prev_id, prev)) => {
-                    let (bytes, embedded) = self.fetch(prev).await.map_err(|_| e)?;
+                    let (bytes, embedded, document_encrypted) =
+                        self.fetch(prev).await.map_err(|_| e)?;
                     let routing =
-                        self.restored_routing(embedded, &head.prev_routing, head.encrypted)?;
+                        self.restored_routing(embedded, &head.prev_routing, document_encrypted)?;
                     Ok((bytes, routing, *prev_id))
                 }
                 None => Err(e),
             },
-            Ok((bytes, embedded)) => {
-                let routing = self.restored_routing(embedded, &head.routing, head.encrypted)?;
+            Ok((bytes, embedded, document_encrypted)) => {
+                let routing = self.restored_routing(embedded, &head.routing, document_encrypted)?;
                 Ok((bytes, routing, head_id))
             }
             Err(e) => Err(e),
@@ -476,8 +486,8 @@ impl<T: Transport> SnapshotStore<T> {
     ) -> Result<(u32, RemoteRouting, i32), SnapshotError> {
         let (head_id, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
         let latest_error = match self.fetch(&head.snapshot).await {
-            Ok((bytes, embedded)) => {
-                let routing = self.restored_routing(embedded, &head.routing, head.encrypted)?;
+            Ok((bytes, embedded, document_encrypted)) => {
+                let routing = self.restored_routing(embedded, &head.routing, document_encrypted)?;
                 match Self::write_and_verify(dest, &bytes) {
                     Ok(schema) => {
                         return Ok((schema, routing, head_id));
@@ -492,11 +502,11 @@ impl<T: Transport> SnapshotStore<T> {
         let Some((previous_id, previous)) = &head.prev else {
             return Err(latest_error);
         };
-        let (bytes, embedded) = match self.fetch(previous).await {
+        let (bytes, embedded, document_encrypted) = match self.fetch(previous).await {
             Ok(snapshot) => snapshot,
             Err(_) => return Err(latest_error),
         };
-        let routing = self.restored_routing(embedded, &head.prev_routing, head.encrypted)?;
+        let routing = self.restored_routing(embedded, &head.prev_routing, document_encrypted)?;
         match Self::write_and_verify(dest, &bytes) {
             Ok(schema) => Ok((schema, routing, *previous_id)),
             Err(_) => Err(latest_error),

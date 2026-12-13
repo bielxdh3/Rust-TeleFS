@@ -230,6 +230,7 @@ fn catalog_fingerprint(connection: &Connection) -> Result<[u8; 32]> {
             hash_i64(&mut hasher, row.get(7)?);
             hash_i64(&mut hasher, row.get(8)?);
             hash_i64(&mut hasher, row.get(9)?);
+            hash_i64(&mut hasher, row.get(10)?);
         }
     }
     {
