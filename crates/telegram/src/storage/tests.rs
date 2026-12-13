@@ -206,6 +206,39 @@ async fn cancellation_interrupts_sleeps_and_uploads() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_flood_wait_before_retrying_a_document_publish() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(100)),
+    );
+    let upload = s.clone();
+    let task = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+    while t.calls("send_document") == 0 {
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+    assert!(
+        result.is_ok(),
+        "cancellation must stop a known-rejected publication's flood wait"
+    );
+    let error = result.unwrap().unwrap().unwrap_err();
+    assert!(
+        error.transient && error.message.contains("cancelled"),
+        "{error}"
+    );
+    assert_eq!(
+        t.calls("send_document"),
+        1,
+        "a cancelled FLOOD_WAIT must not retry the rejected publication"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn cancellation_interrupts_a_transport_call_that_never_returns() {
     let (t, s, cancel) = setup_with(StorageConfig::default());
     t.set_latency(Duration::from_secs(24 * 60 * 60));

@@ -217,10 +217,16 @@ impl<T: Transport> Inner<T> {
                                 "Telegram reported a duplicate publication but marker {marker} is not searchable yet"
                             )));
                         }
-                        Err(error) => self.recover(&error, &mut st, false).await?,
+                        Err(error) => self.recover(&error, &mut st, true).await?,
                     }
                 }
-                Err(error) => self.recover(&error, &mut st, false).await?,
+                // A FloodWait response proves Telegram rejected this publication, so it is
+                // safe to cancel the wait and avoid retrying. Transport errors remain
+                // uncancellable here because the server may have accepted the document.
+                Err(error) => {
+                    let cancelable = matches!(classify(&error), Action::Flood(_));
+                    self.recover(&error, &mut st, cancelable).await?;
+                }
             }
         }
     }
