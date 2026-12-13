@@ -1,6 +1,7 @@
 mod common;
 
 use common::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use telefs_core::error::ErrorKind;
@@ -1235,6 +1236,80 @@ impl RemoteStorage for GeometryUploadAttempts {
     }
 }
 
+#[derive(Default)]
+struct AcceptedGeometryPublish {
+    attempts: std::sync::Mutex<Vec<(UploadId, u64, Vec<u8>)>>,
+    accepted: std::sync::Mutex<HashMap<UploadId, RemoteRef>>,
+    lost: std::sync::Mutex<Option<(UploadId, RemoteRef)>>,
+    deleted: std::sync::Mutex<Vec<RemoteRef>>,
+}
+
+impl RemoteStorage for AcceptedGeometryPublish {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let id = UploadId::new_random().map_err(|e| StorageError::permanent(e.to_string()))?;
+        self.put_part_with_id(id, len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let mut bytes = Vec::new();
+        data.take(len)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        assert_eq!(bytes.len() as u64, len);
+
+        let call_count = {
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push((id, len, bytes));
+            attempts.len()
+        };
+        let remote = {
+            let mut accepted = self.accepted.lock().unwrap();
+            if let Some((_, remote)) = accepted.iter().find(|(accepted_id, _)| **accepted_id == id)
+            {
+                remote.clone()
+            } else {
+                let remote = RemoteRef(format!("accepted-{}", accepted.len() + 1));
+                accepted.insert(id, remote.clone());
+                remote
+            }
+        };
+        if call_count == 3 {
+            *self.lost.lock().unwrap() = Some((id, remote));
+            Err(StorageError::transient("response lost after remote accept"))
+        } else {
+            Ok(remote)
+        }
+    }
+
+    async fn get_range(
+        &self,
+        _r: &RemoteRef,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::permanent("unused in uncertain geometry test"))
+    }
+
+    async fn delete(&self, remote: &RemoteRef) -> Result<(), StorageError> {
+        self.deleted.lock().unwrap().push(remote.clone());
+        self.accepted
+            .lock()
+            .unwrap()
+            .retain(|_, accepted| accepted != remote);
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn encrypted_retries_send_identical_stored_bytes() {
     let (_store, key) = new_key("pw");
@@ -1292,17 +1367,61 @@ async fn encrypted_retry_with_changed_part_geometry_uses_new_identities() {
     );
 
     let attempts = storage.attempts.lock().unwrap();
-    assert_eq!(attempts.len(), 9);
+    assert_eq!(attempts.len(), 10);
     assert_ne!(
-        attempts[0].0, attempts[3].0,
+        attempts[0].0, attempts[4].0,
         "part zero has a new identity when its range changes"
     );
     assert_ne!(
-        attempts[1].0, attempts[4].0,
+        attempts[1].0, attempts[5].0,
         "part one has a new identity when its range changes"
     );
-    assert_ne!(attempts[0].1, attempts[3].1);
-    assert_ne!(attempts[1].1, attempts[4].1);
+    assert_ne!(attempts[0].1, attempts[4].1);
+    assert_ne!(attempts[1].1, attempts[5].1);
+    assert_eq!(attempts[2].0, attempts[3].0);
+    assert_eq!(attempts[2].2, attempts[3].2);
+}
+
+#[tokio::test]
+async fn accepted_part_with_lost_response_and_changed_geometry_is_queued_for_cleanup() {
+    let (_store, key) = new_key("pw");
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let root = dir.path().join("vol");
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(1000, 1 << 20), &key).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &secret(3000)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    let (lost_id, lost_ref) = storage.lost.lock().unwrap().clone().unwrap();
+    drop(vol);
+
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(500, 1 << 20), &key).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    assert!(
+        storage.attempts.lock().unwrap()[3..]
+            .iter()
+            .any(|(attempt_id, _, _)| *attempt_id == lost_id),
+        "retry must reconcile the uncertain identity before using new geometry"
+    );
+    assert_eq!(
+        vol.stats().unwrap().queue.obsolete_parts,
+        3,
+        "the accepted part without a response must be recorded as obsolete"
+    );
+
+    vol.process_deletions(100).await.unwrap();
+    assert!(
+        storage.deleted.lock().unwrap().contains(&lost_ref),
+        "the accepted part must reach remote cleanup after reconciliation"
+    );
 }
 
 // ---------- failure: nothing pending is silently discarded ----------
@@ -1846,7 +1965,11 @@ async fn the_uploader_syncs_each_file_once_off_the_write_path() {
     fx.upload_all().await;
     let after = fx.vol.sync_counters();
     assert_eq!(after.file_fsyncs - before.file_fsyncs, 4);
-    assert!(after.durable_commits - before.durable_commits <= 4);
+    assert_eq!(
+        after.durable_commits - before.durable_commits,
+        8,
+        "four cache syncs and four durable per-part upload attempts"
+    );
 }
 
 #[tokio::test]

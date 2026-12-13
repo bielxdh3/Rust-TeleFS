@@ -21,6 +21,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v7.sql"),
     include_str!("schema_v8.sql"),
     include_str!("schema_v9.sql"),
+    include_str!("schema_v10.sql"),
 ];
 
 #[derive(Clone)]
@@ -62,7 +63,7 @@ impl Db {
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
-            "DELETE FROM cache_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs;
+            "DELETE FROM cache_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts;
              UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
              UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
                  WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)
@@ -224,6 +225,11 @@ mod tests {
             c.execute("INSERT INTO nodes(parent, name, name_key, kind, mtime, ctime) VALUES (1, 'f', 'F', 1, 0, 0)", [])?;
             c.execute("INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (2, 1, 5, 0, 0)", [])?;
             c.execute("INSERT INTO upload_jobs(node, state, updated_at) VALUES (2, 'queued', 0)", [])?;
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead)
+                 VALUES (zeroblob(16), zeroblob(16), 2, 1, 0, 0, 5, 5, 0)",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -235,8 +241,13 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            (count("nodes"), count("cache_entries"), count("upload_jobs")),
-            (2, 0, 0)
+            (
+                count("nodes"),
+                count("cache_entries"),
+                count("upload_jobs"),
+                count("upload_attempts")
+            ),
+            (2, 0, 0, 0)
         );
         assert!(db.export_to(&out).is_err(), "never overwrites");
     }

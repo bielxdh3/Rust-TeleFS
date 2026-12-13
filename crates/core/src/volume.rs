@@ -15,7 +15,7 @@ use crate::db::{Db, now_ms};
 use crate::error::{CoreError, Result, StorageError};
 use crate::path::VPath;
 use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
-use crate::storage::{RemoteRef, RemoteStorage};
+use crate::storage::{RemoteRef, RemoteStorage, UploadId};
 use crate::stream::{CryptCtx, NodeState, PartReader};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::HashMap;
@@ -121,6 +121,17 @@ struct PartRec {
     version: u64,
     node: NodeId,
     /// Bytes encryption adds to each stored block (0 = plaintext). `block_size` is plaintext.
+    overhead: u64,
+}
+
+#[derive(Clone)]
+struct PendingUploadAttempt {
+    upload_id: UploadId,
+    publication_id: UploadId,
+    idx: u32,
+    offset: u64,
+    len: u64,
+    block_size: u64,
     overhead: u64,
 }
 
@@ -1018,6 +1029,181 @@ impl<S: RemoteStorage> Volume<S> {
             return Err(CoreError::TooLarge); // part indexes are 32-bit
         }
         let target = node.version + 1;
+        let pending: Vec<PendingUploadAttempt> = self.inner.db.with(|c| {
+            let mut st = c.prepare(
+                "SELECT upload_id, publication_id, idx, offset, len, block_size, overhead FROM upload_attempts
+                 WHERE node = ?1 AND version = ?2 ORDER BY idx",
+            )?;
+            let rows = st.query_map((id as i64, target as i64), |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, u32>(2)?,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, i64>(4)? as u64,
+                    r.get::<_, i64>(5)? as u64,
+                    r.get::<_, i64>(6)? as u64,
+                ))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|(upload_id, publication_id, idx, offset, len, block_size, overhead)| {
+                    Ok(PendingUploadAttempt {
+                        upload_id: UploadId::from_bytes(&upload_id).ok_or_else(|| {
+                            CoreError::Integrity("invalid pending upload identity".into())
+                        })?,
+                        publication_id: UploadId::from_bytes(&publication_id).ok_or_else(|| {
+                            CoreError::Integrity("invalid pending publication identity".into())
+                        })?,
+                        idx,
+                        offset,
+                        len,
+                        block_size,
+                        overhead,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        let mut retry_attempts = HashMap::new();
+        for attempt in pending {
+            if attempt.publication_id != publication_id {
+                continue;
+            }
+            if attempt.upload_id
+                != publication_id.for_part(
+                    attempt.idx,
+                    attempt.offset,
+                    attempt.len,
+                    attempt.block_size,
+                    attempt.overhead,
+                    target,
+                )
+            {
+                return Err(CoreError::Integrity(
+                    "pending upload attempt belongs to a different publication".into(),
+                ));
+            }
+            let same_geometry = attempt.idx < nparts as u32
+                && (
+                    attempt.offset,
+                    attempt.len,
+                    attempt.block_size,
+                    attempt.overhead,
+                ) == (
+                    u64::from(attempt.idx) * ps,
+                    ps.min(size - u64::from(attempt.idx) * ps),
+                    bs,
+                    overhead,
+                );
+            if same_geometry {
+                retry_attempts.insert(attempt.idx, attempt);
+                continue;
+            }
+
+            if token.is_cancelled() {
+                self.inner.queue.requeue(id)?;
+                return Ok(UploadOutcome::Cancelled);
+            }
+            let reader = || -> Result<_> {
+                let file = self.inner.cache.open_read(id)?;
+                Ok(PartReader::new(
+                    file,
+                    attempt.offset,
+                    attempt.len,
+                    attempt.block_size,
+                    guard.clone(),
+                    epoch0,
+                    self.inner.cipher.as_ref().map(|cipher| CryptCtx {
+                        cipher: cipher.clone(),
+                        node: id,
+                        version: target,
+                        part: attempt.idx,
+                        upload_id: attempt.upload_id,
+                    }),
+                ))
+            };
+            let (reader, hashes) = match reader() {
+                Ok(r) => r,
+                Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                Err(e) => return Err(e),
+            };
+            let remote_len =
+                attempt.len + attempt.len.div_ceil(attempt.block_size) * attempt.overhead;
+            let remote = {
+                let permit = tokio::select! {
+                    biased;
+                    () = token.cancelled() => {
+                        self.inner.queue.requeue(id)?;
+                        return Ok(UploadOutcome::Cancelled);
+                    }
+                    permit = self.inner.remote.acquire() => {
+                        permit.map_err(|_| CoreError::Cancelled)?
+                    }
+                };
+                if token.is_cancelled() {
+                    drop(permit);
+                    self.inner.queue.requeue(id)?;
+                    return Ok(UploadOutcome::Cancelled);
+                }
+                self.inner
+                    .storage
+                    .put_part_with_id(attempt.upload_id, remote_len, reader)
+                    .await?
+            };
+            let h = hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if h.read != remote_len {
+                return Err(CoreError::Integrity(
+                    "the reconciled part stream ended early".into(),
+                ));
+            }
+            self.inner.db.tx(|c| {
+                let matching: Option<i64> = c
+                    .query_row(
+                        "SELECT id FROM parts WHERE node = ?1 AND version = ?2 AND idx = ?3
+                         AND state = 'staged' AND remote_ref = ?4",
+                        (id as i64, target as i64, attempt.idx, &remote.0),
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(row) = matching {
+                    c.execute(
+                        "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE id = ?1",
+                        (row, now_ms()),
+                    )?;
+                } else {
+                    c.execute(
+                        "UPDATE parts SET state = 'obsolete', obsolete_at = ?4
+                         WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
+                        (id as i64, target as i64, attempt.idx, now_ms()),
+                    )?;
+                    c.execute(
+                        "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'obsolete', ?8, ?9, ?10, ?11)",
+                        (
+                            id as i64,
+                            target as i64,
+                            attempt.idx,
+                            attempt.offset as i64,
+                            attempt.len as i64,
+                            h.whole.as_slice(),
+                            remote.0,
+                            attempt.block_size as i64,
+                            h.block_bytes(),
+                            attempt.overhead as i64,
+                            now_ms(),
+                        ),
+                    )?;
+                }
+                c.execute(
+                    "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                    [attempt.upload_id.as_bytes().as_slice()],
+                )?;
+                Ok(())
+            })?;
+        }
         let staged: HashMap<u32, PartRec> = self
             .inner
             .db
@@ -1033,7 +1219,10 @@ impl<S: RemoteStorage> Volume<S> {
             }
             let (offset, len) = (idx * ps, ps.min(size - idx * ps));
             let idx = idx as u32;
-            let upload_id = publication_id.for_part(idx, offset, len, bs, overhead, target);
+            let upload_id = retry_attempts.get(&idx).map_or_else(
+                || publication_id.for_part(idx, offset, len, bs, overhead, target),
+                |attempt| attempt.upload_id,
+            );
             let reader = || -> Result<_> {
                 let file = self.inner.cache.open_read(id)?;
                 Ok(PartReader::new(
@@ -1094,6 +1283,28 @@ impl<S: RemoteStorage> Volume<S> {
                     self.inner.queue.requeue(id)?;
                     return Ok(UploadOutcome::Cancelled);
                 }
+                self.inner.db.tx_durable(|c| {
+                    c.execute(
+                        "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                         ON CONFLICT(upload_id) DO UPDATE SET publication_id = excluded.publication_id,
+                             node = excluded.node, version = excluded.version, idx = excluded.idx,
+                             offset = excluded.offset, len = excluded.len, block_size = excluded.block_size,
+                             overhead = excluded.overhead",
+                        (
+                            upload_id.as_bytes().as_slice(),
+                            publication_id.as_bytes().as_slice(),
+                            id as i64,
+                            target as i64,
+                            idx,
+                            offset as i64,
+                            len as i64,
+                            bs as i64,
+                            overhead as i64,
+                        ),
+                    )?;
+                    Ok(())
+                })?;
                 // Do not cancel this future once started: the remote may have committed a part
                 // or document before returning its reference. Persist that reference first.
                 match self
@@ -1134,6 +1345,10 @@ impl<S: RemoteStorage> Volume<S> {
                         h.block_bytes(),
                         overhead as i64,
                     ),
+                )?;
+                c.execute(
+                    "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                    [upload_id.as_bytes().as_slice()],
                 )?;
                 Ok(())
             })?;
