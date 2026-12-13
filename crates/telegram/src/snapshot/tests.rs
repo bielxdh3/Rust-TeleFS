@@ -44,6 +44,49 @@ fn store(key: Option<MasterKey>) -> (Arc<FakeTransport>, SnapshotStore<FakeTrans
     (t, SnapshotStore::new(storage, key), ch.id)
 }
 
+async fn legacy_snapshot_ref(
+    store: &SnapshotStore<FakeTransport>,
+    catalog: &[u8],
+    key: &MasterKey,
+) -> SnapshotRef {
+    let document = encode(catalog, Some(key)).unwrap();
+    let (message, b3) = store
+        .storage
+        .put_tagged("snapshot", document.len() as u64, &document[..])
+        .await
+        .unwrap();
+    SnapshotRef {
+        msg: message.id,
+        len: document.len() as u64,
+        b3: hex(&b3),
+    }
+}
+
+fn routed_to(folder: &str, channel_id: i64) -> RemoteRouting {
+    let channel = ChannelRef {
+        id: channel_id,
+        access_hash: channel_id + 1,
+    };
+    RemoteRouting {
+        folder_channels: BTreeMap::from([(
+            folder.into(),
+            ChannelRoute {
+                dialog_id: channel_id,
+                channel,
+                node_id: Some(1),
+            },
+        )]),
+        known_channels: vec![channel],
+    }
+}
+
+async fn pin_head(transport: &FakeTransport, channel: ChannelRef, head: &Head) -> i32 {
+    let text = format!("{HEAD_PREFIX}{}", serde_json::to_string(head).unwrap());
+    let message = transport.send_text(channel, &text).await.unwrap();
+    transport.pin_message(channel, message.id).await.unwrap();
+    message.id
+}
+
 #[test]
 fn encode_decode_roundtrip_compresses_and_validates_the_header() {
     let plain = catalog(2000);
@@ -228,6 +271,66 @@ async fn encrypted_snapshot_routes_cannot_be_changed_by_editing_the_plaintext_he
         .await
         .expect("routing must come from the authenticated encrypted snapshot content");
     assert_eq!(restored_routing, routing);
+}
+
+#[tokio::test]
+async fn encrypted_legacy_snapshot_refuses_untrusted_head_routes() {
+    let k = key();
+    let (transport, store, _) = store(Some(k.clone()));
+    let channel = store.storage.channel();
+    let snapshot = legacy_snapshot_ref(&store, &catalog(10), &k).await;
+    let head = Head {
+        v: 1,
+        seq: 1,
+        time: 1,
+        snapshot,
+        encrypted: true,
+        prev: None,
+        routing: routed_to("tampered", 99),
+        prev_routing: RemoteRouting::default(),
+        key_envelope: None,
+    };
+    pin_head(&transport, channel, &head).await;
+
+    assert!(
+        store.restore_with_routing().await.is_err(),
+        "encrypted legacy snapshots without local trusted routes must not apply the editable head routes"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_legacy_fallback_refuses_untrusted_previous_routes() {
+    let k = key();
+    let (transport, store, _) = store(Some(k.clone()));
+    let channel = store.storage.channel();
+    let previous = legacy_snapshot_ref(&store, &catalog(10), &k).await;
+    let latest_doc = encode(&catalog(20), Some(&k)).unwrap();
+    let (latest_message, _) = store
+        .storage
+        .put_tagged("snapshot", latest_doc.len() as u64, &latest_doc[..])
+        .await
+        .unwrap();
+    let head = Head {
+        v: 1,
+        seq: 2,
+        time: 2,
+        snapshot: SnapshotRef {
+            msg: latest_message.id,
+            len: latest_doc.len() as u64,
+            b3: "wrong-hash".into(),
+        },
+        encrypted: true,
+        prev: Some((123, previous)),
+        routing: RemoteRouting::default(),
+        prev_routing: routed_to("tampered-previous", 99),
+        key_envelope: None,
+    };
+    pin_head(&transport, channel, &head).await;
+
+    assert!(
+        store.restore_with_routing().await.is_err(),
+        "fallback must not apply editable routes from the previous legacy head"
+    );
 }
 
 #[tokio::test]

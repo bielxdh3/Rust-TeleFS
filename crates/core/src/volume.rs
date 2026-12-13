@@ -1337,6 +1337,12 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.db.export_to(dest)
     }
 
+    /// Export the published catalog and return a stable identity for its visible namespace and
+    /// live remote content. The identity deliberately excludes retention-clock changes.
+    pub fn export_catalog_with_fingerprint(&self, dest: &Path) -> Result<(i64, [u8; 32])> {
+        self.inner.db.export_to_with_fingerprint(dest)
+    }
+
     /// Tell the volume when the oldest remote catalog snapshot that is still retained was
     /// taken (the value `export_catalog` returned for it), or `None` if there is none. A part
     /// that became obsolete at or after that time may still be referenced by a snapshot, so it

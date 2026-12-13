@@ -4,16 +4,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use telefs_agent::config::Paths;
+use telefs_agent::drive::{DriveRecord, FileKeyStore, load_drives, save_drives};
 use telefs_agent::mounter::{MountHandle, Mounter};
 use telefs_agent::{Agent, AgentDeps, Timings};
-use telefs_core::crypto::KdfParams;
-use telefs_core::volume::Volume;
+use telefs_core::crypto::{KdfParams, create_key};
+use telefs_core::storage::MemoryStorage;
+use telefs_core::volume::{Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
 use telefs_telegram::secrets::{ApiCreds, MemorySecretStore};
+use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotRef, encode};
 use telefs_telegram::storage::TelegramStorage;
 use telefs_telegram::testing::FakeTransport;
-use telefs_telegram::transport::Transport;
+use telefs_telegram::transport::{ChannelRoute, Transport};
 
 type Vol = Volume<TelegramStorage<FakeTransport>>;
 type Ag = Agent<FakeTransport, FakeMounter>;
@@ -899,6 +902,27 @@ async fn a_newer_remote_snapshot_keeps_the_local_edit_as_a_conflict_copy() {
         || async { conflict_root.exists() },
     )
     .await;
+    let conflict_copy_count = || {
+        std::fs::read_dir(&conflict_root)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.path().join("catalog.db").exists())
+                    .count()
+            })
+            .unwrap_or_default()
+    };
+    eventually("a complete initial conflict copy", || async {
+        conflict_copy_count() > 0
+    })
+    .await;
+    let copies_before_unchanged_checks = conflict_copy_count();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        conflict_copy_count(),
+        copies_before_unchanged_checks,
+        "repeated checks without catalog or route changes should reuse the conflict copy"
+    );
 
     let head_posts_before_conflict = base.transport.calls("send_text");
     let result = first
@@ -1360,6 +1384,123 @@ async fn a_new_pc_unlocks_the_existing_master_key_before_restoring() {
         restored.read(handle, 0, 100).await.unwrap(),
         b"shared encrypted catalog"
     );
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn mounting_legacy_encrypted_snapshot_keeps_local_trusted_folder_routes() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::new(root.path().join("agent"));
+    let mount_point = root.path().join("mount");
+    std::fs::create_dir(&mount_point).unwrap();
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let primary = transport
+        .seed_channel("volume", "telefs-volume:1:legacy")
+        .channel;
+    let trusted_channel = transport.seed_channel("trusted", "local mapping").channel;
+    let forged_channel = transport
+        .seed_channel("forged", "editable head mapping")
+        .channel;
+    let local_routes = RemoteRouting {
+        folder_channels: std::collections::BTreeMap::from([(
+            "mapped".into(),
+            ChannelRoute {
+                dialog_id: trusted_channel.id,
+                channel: trusted_channel,
+                node_id: Some(4),
+            },
+        )]),
+        known_channels: vec![trusted_channel],
+    };
+    let forged_routes = RemoteRouting {
+        folder_channels: std::collections::BTreeMap::from([(
+            "mapped".into(),
+            ChannelRoute {
+                dialog_id: forged_channel.id,
+                channel: forged_channel,
+                node_id: Some(4),
+            },
+        )]),
+        known_channels: vec![forged_channel],
+    };
+
+    let drive_id = "0123456789abcdef";
+    let key = create_key(
+        &FileKeyStore(paths.drive_dir(drive_id).join("key.bin")),
+        "legacy-password",
+        fast().kdf,
+    )
+    .unwrap();
+    save_drives(
+        &paths.drives_file(),
+        &[DriveRecord {
+            id: drive_id.into(),
+            name: "legacy encrypted".into(),
+            channel_id: primary.id,
+            access_hash: primary.access_hash,
+            options: opts(mount_point.to_str().unwrap()),
+            encrypted: true,
+            snapshot_interval_secs: 3600,
+            encrypted_data: true,
+            folder_channels: local_routes.folder_channels.clone(),
+            known_channels: local_routes.known_channels.clone(),
+        }],
+    )
+    .unwrap();
+
+    let catalog_dir = tempfile::tempdir().unwrap();
+    let catalog = Volume::open(
+        catalog_dir.path(),
+        Arc::new(MemoryStorage::new()),
+        VolumeConfig::default(),
+    )
+    .unwrap();
+    catalog.mkdir("/mapped").unwrap();
+    let catalog_path = catalog_dir.path().join("legacy-catalog.db");
+    catalog.export_catalog(&catalog_path).unwrap();
+    drop(catalog);
+    let catalog_bytes = std::fs::read(catalog_path).unwrap();
+    let encrypted = encode(&catalog_bytes, Some(&key)).unwrap();
+    let (snapshot_message, _) =
+        transport.seed_document(primary.id, "legacy snapshot", encrypted.clone());
+    let head = Head {
+        v: 1,
+        seq: 1,
+        time: 1,
+        snapshot: SnapshotRef {
+            msg: snapshot_message,
+            len: encrypted.len() as u64,
+            b3: blake3::hash(&encrypted).to_hex().to_string(),
+        },
+        encrypted: true,
+        prev: None,
+        routing: forged_routes,
+        prev_routing: RemoteRouting::default(),
+        key_envelope: None,
+    };
+    let text = format!("telefs:1 head {}", serde_json::to_string(&head).unwrap());
+    let head_message = transport.send_text(primary, &text).await.unwrap();
+    transport
+        .pin_message(primary, head_message.id)
+        .await
+        .unwrap();
+
+    let (agent, _) = build(&paths, &transport, fast());
+    agent.start().await;
+    ok(
+        &agent,
+        RequestBody::UnlockDrive {
+            drive: drive_id.into(),
+            password: Secret::new("legacy-password"),
+        },
+    )
+    .await;
+    mount(&agent, drive_id).await;
+
+    let restored = load_drives(&paths.drives_file()).unwrap().pop().unwrap();
+    assert_eq!(restored.folder_channels, local_routes.folder_channels);
+    assert_eq!(restored.known_channels, local_routes.known_channels);
     agent.shutdown().await;
 }
 

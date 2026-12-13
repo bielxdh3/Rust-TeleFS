@@ -43,6 +43,10 @@ pub enum SnapshotError {
     Decrypt,
     #[error("the snapshot is damaged: {0}")]
     Corrupt(&'static str),
+    #[error(
+        "encrypted legacy snapshot has unauthenticated routing; restore requires trusted local mappings"
+    )]
+    UntrustedLegacyRouting,
     #[error("the channel holds no snapshot")]
     NoSnapshot,
     #[error("the restored catalog is not usable: {0}")]
@@ -219,6 +223,7 @@ pub struct SnapshotStore<T> {
     storage: TelegramStorage<T>,
     key: Option<MasterKey>,
     key_envelope: Option<Vec<u8>>,
+    trusted_legacy_routing: Option<RemoteRouting>,
     clock: crate::auth::Clock,
 }
 
@@ -232,8 +237,16 @@ impl<T: Transport> SnapshotStore<T> {
             storage,
             key,
             key_envelope: None,
+            trusted_legacy_routing: None,
             clock: crate::auth::system_clock(),
         }
+    }
+
+    /// Supply routing recovered from trusted local drive configuration for legacy encrypted
+    /// snapshots, whose plaintext head routes are not authenticated by the old format.
+    pub fn with_trusted_legacy_routing(mut self, routing: RemoteRouting) -> Self {
+        self.trusted_legacy_routing = Some(routing);
+        self
     }
 
     pub fn with_key_envelope(mut self, key_envelope: Option<Vec<u8>>) -> Self {
@@ -244,6 +257,29 @@ impl<T: Transport> SnapshotStore<T> {
     pub fn with_clock(mut self, clock: crate::auth::Clock) -> Self {
         self.clock = clock;
         self
+    }
+
+    fn restored_routing(
+        &self,
+        embedded: Option<RemoteRouting>,
+        head_routing: &RemoteRouting,
+        encrypted: bool,
+    ) -> Result<RemoteRouting, SnapshotError> {
+        if let Some(routing) = embedded {
+            return Ok(routing);
+        }
+        if !encrypted {
+            return Ok(head_routing.clone());
+        }
+        if let Some(local) = self.trusted_legacy_routing.as_ref()
+            && (!local.folder_channels.is_empty() || !local.known_channels.is_empty())
+        {
+            return Ok(local.clone());
+        }
+        if head_routing.folder_channels.is_empty() && head_routing.known_channels.is_empty() {
+            return Ok(RemoteRouting::default());
+        }
+        Err(SnapshotError::UntrustedLegacyRouting)
     }
 
     /// The head message the channel currently points at, with its message id.
@@ -409,20 +445,18 @@ impl<T: Transport> SnapshotStore<T> {
                 | SnapshotError::Decrypt
                 | SnapshotError::PlaintextNotAllowed),
             ) => match &head.prev {
-                Some((prev_id, prev)) => self
-                    .fetch(prev)
-                    .await
-                    .map(|(bytes, routing)| {
-                        (
-                            bytes,
-                            routing.unwrap_or_else(|| head.prev_routing.clone()),
-                            *prev_id,
-                        )
-                    })
-                    .map_err(|_| e),
+                Some((prev_id, prev)) => {
+                    let (bytes, embedded) = self.fetch(prev).await.map_err(|_| e)?;
+                    let routing =
+                        self.restored_routing(embedded, &head.prev_routing, head.encrypted)?;
+                    Ok((bytes, routing, *prev_id))
+                }
                 None => Err(e),
             },
-            Ok((bytes, routing)) => Ok((bytes, routing.unwrap_or(head.routing), head_id)),
+            Ok((bytes, embedded)) => {
+                let routing = self.restored_routing(embedded, &head.routing, head.encrypted)?;
+                Ok((bytes, routing, head_id))
+            }
             Err(e) => Err(e),
         }
     }
@@ -442,28 +476,29 @@ impl<T: Transport> SnapshotStore<T> {
     ) -> Result<(u32, RemoteRouting, i32), SnapshotError> {
         let (head_id, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
         let latest_error = match self.fetch(&head.snapshot).await {
-            Ok((bytes, routing)) => match Self::write_and_verify(dest, &bytes) {
-                Ok(schema) => {
-                    return Ok((schema, routing.unwrap_or(head.routing), head_id));
+            Ok((bytes, embedded)) => {
+                let routing = self.restored_routing(embedded, &head.routing, head.encrypted)?;
+                match Self::write_and_verify(dest, &bytes) {
+                    Ok(schema) => {
+                        return Ok((schema, routing, head_id));
+                    }
+                    Err(error) if recoverable_generation_error(&error) => error,
+                    Err(error) => return Err(error),
                 }
-                Err(error) if recoverable_generation_error(&error) => error,
-                Err(error) => return Err(error),
-            },
+            }
             Err(error) if recoverable_generation_error(&error) => error,
             Err(error) => return Err(error),
         };
         let Some((previous_id, previous)) = &head.prev else {
             return Err(latest_error);
         };
-        match self.fetch(previous).await {
-            Ok((bytes, routing)) => match Self::write_and_verify(dest, &bytes) {
-                Ok(schema) => Ok((
-                    schema,
-                    routing.unwrap_or_else(|| head.prev_routing.clone()),
-                    *previous_id,
-                )),
-                Err(_) => Err(latest_error),
-            },
+        let (bytes, embedded) = match self.fetch(previous).await {
+            Ok(snapshot) => snapshot,
+            Err(_) => return Err(latest_error),
+        };
+        let routing = self.restored_routing(embedded, &head.prev_routing, head.encrypted)?;
+        match Self::write_and_verify(dest, &bytes) {
+            Ok(schema) => Ok((schema, routing, *previous_id)),
             Err(_) => Err(latest_error),
         }
     }

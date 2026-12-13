@@ -306,6 +306,19 @@ fn hash_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+fn conflict_identity(
+    catalog_fingerprint: &[u8; 32],
+    routing: &RemoteRouting,
+) -> Result<String, String> {
+    let routing = serde_json::to_vec(routing).map_err(|error| error.to_string())?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"telefs-conflict-identity-v1");
+    hasher.update(catalog_fingerprint);
+    hasher.update(&(routing.len() as u64).to_le_bytes());
+    hasher.update(&routing);
+    Ok(hash_hex(hasher.finalize().as_bytes()))
+}
+
 #[derive(Serialize, Deserialize)]
 struct PendingRestore {
     version: u32,
@@ -463,7 +476,8 @@ impl<T: Transport> SnapCtx<T> {
     async fn check_remote(&self) -> Result<Option<ConflictNotice>, String> {
         let _one = self.lock.lock().await;
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
-            .with_key_envelope(self.key_envelope.clone());
+            .with_key_envelope(self.key_envelope.clone())
+            .with_trusted_legacy_routing(lock(&self.routing).clone());
         let latest = store.latest().await.map_err(|e| e.to_string())?;
         self.preserve_if_stale(latest).await
     }
@@ -478,7 +492,8 @@ impl<T: Transport> SnapCtx<T> {
             if remote_id != pending.base_head_id
                 && let Some((latest_id, head)) = latest.as_ref()
             {
-                let store = SnapshotStore::new(self.storage.clone(), self.key.clone());
+                let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
+                    .with_trusted_legacy_routing(lock(&self.routing).clone());
                 let (bytes, _, restored_head_id) = store
                     .restore_with_routing()
                     .await
@@ -520,38 +535,41 @@ impl<T: Transport> SnapCtx<T> {
             .map_err(|e| e.to_string())?;
         let stats = self.volume.stats().map_err(|e| e.to_string())?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
-        let (_, bytes) = tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
-            .await
-            .map_err(|e| e.to_string())??;
+        let (_, bytes, fingerprint) =
+            tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
+                .await
+                .map_err(|e| e.to_string())??;
         let catalog_hash = hash_hex(&bytes);
+        let routing = lock(&self.routing).clone();
+        let conflict_identity = conflict_identity(&fingerprint, &routing)?;
         if cursor.observed_remote_head_id == remote_id
             && stats.queue.pending_bytes == 0
             && stats.queue.failed_bytes == 0
             && stats.queue.unverified == 0
             && cursor.conflict_confirmed_bytes == Some(stats.queue.confirmed_bytes)
-            && cursor.conflict_catalog_hash.as_deref() == Some(&catalog_hash)
+            && cursor.conflict_catalog_hash.as_deref() == Some(&conflict_identity)
         {
             let remote = remote_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
             return Ok(Some(ConflictNotice {
                 remote_head_message_id: remote_id,
                 path: self
                     .conflicts
-                    .join(format!("remote-{remote}-{catalog_hash}")),
+                    .join(format!("remote-{remote}-{conflict_identity}")),
             }));
         }
 
-        let routing = lock(&self.routing).clone();
         let path = self.conflicts.join(format!(
-            "remote-{}-{catalog_hash}",
+            "remote-{}-{conflict_identity}",
             remote_id.map_or_else(|| "none".to_owned(), |id| id.to_string())
         ));
         if cursor.observed_remote_head_id != remote_id
-            || cursor.conflict_catalog_hash.as_deref() != Some(&catalog_hash)
+            || cursor.conflict_catalog_hash.as_deref() != Some(&conflict_identity)
         {
             save_conflict_copy(
                 &self.conflicts,
                 cursor.head_message_id,
                 remote_id,
+                &conflict_identity,
                 &catalog_hash,
                 &bytes,
                 stats.queue.pending_bytes,
@@ -560,7 +578,7 @@ impl<T: Transport> SnapCtx<T> {
                 routing,
             )?;
             cursor.observed_remote_head_id = remote_id;
-            cursor.conflict_catalog_hash = Some(catalog_hash);
+            cursor.conflict_catalog_hash = Some(conflict_identity);
             cursor.conflict_confirmed_bytes = Some(stats.queue.confirmed_bytes);
             save_snapshot_cursor(&self.cursor_file, &cursor)?;
         }
@@ -577,7 +595,8 @@ impl<T: Transport> SnapCtx<T> {
     async fn publish(&self) -> Result<SnapshotPublish, String> {
         let _one = self.lock.lock().await;
         let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
-            .with_key_envelope(self.key_envelope.clone());
+            .with_key_envelope(self.key_envelope.clone())
+            .with_trusted_legacy_routing(lock(&self.routing).clone());
         let latest = store.latest().await.map_err(|e| e.to_string())?;
         if let Some(conflict) = self.preserve_if_stale(latest.clone()).await? {
             return Ok(SnapshotPublish::Conflict(conflict));
@@ -588,7 +607,7 @@ impl<T: Transport> SnapCtx<T> {
             .set_snapshot_floor(ledger.floor())
             .map_err(|e| e.to_string())?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
-        let (export_ms, bytes) = tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
+        let (export_ms, bytes, _) = tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
             .await
             .map_err(|e| e.to_string())??;
         let routing = lock(&self.routing).clone();
@@ -655,6 +674,7 @@ fn save_conflict_copy(
     root: &Path,
     base_head_message_id: Option<i32>,
     remote_head_message_id: Option<i32>,
+    conflict_identity: &str,
     catalog_hash: &str,
     bytes: &[u8],
     pending_bytes: u64,
@@ -663,7 +683,7 @@ fn save_conflict_copy(
     routing: RemoteRouting,
 ) -> Result<PathBuf, String> {
     let remote = remote_head_message_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
-    let path = root.join(format!("remote-{remote}-{catalog_hash}"));
+    let path = root.join(format!("remote-{remote}-{conflict_identity}"));
     std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
     let catalog = path.join("catalog.db");
     if !catalog.exists() {
@@ -692,13 +712,15 @@ fn save_conflict_copy(
 fn export_catalog<S: telefs_core::storage::RemoteStorage>(
     vol: &Volume<S>,
     tmp: &Path,
-) -> Result<(i64, Vec<u8>), String> {
+) -> Result<(i64, Vec<u8>, [u8; 32]), String> {
     std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     let path = tmp.join(format!("snapshot-{}.db", new_drive_id()));
-    let taken = vol.export_catalog(&path).map_err(|e| e.to_string())?;
+    let (taken, fingerprint) = vol
+        .export_catalog_with_fingerprint(&path)
+        .map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&path);
-    Ok((taken, bytes?))
+    Ok((taken, bytes?, fingerprint))
 }
 
 pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
@@ -1310,7 +1332,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
             let staged = tmp.join(format!("restore-{}.db", rec.id));
             let _ = std::fs::remove_file(&staged);
-            let store = SnapshotStore::new(storage.clone(), run.key.clone());
+            let store = SnapshotStore::new(storage.clone(), run.key.clone())
+                .with_trusted_legacy_routing(RemoteRouting {
+                    folder_channels: rec.folder_channels.clone(),
+                    known_channels: rec.known_channels.clone(),
+                });
             match store.restore_to_with_routing(&staged).await {
                 Ok((_, routing, restored_head_id)) => {
                     let bytes = std::fs::read(&staged)
@@ -1911,6 +1937,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let staged = tmp.join(format!("restore-{id}.db"));
         let _ = std::fs::remove_file(&staged);
         let (_, routing, restored_head_id) = SnapshotStore::new(storage, run.key.clone())
+            .with_trusted_legacy_routing(RemoteRouting {
+                folder_channels: rec.folder_channels.clone(),
+                known_channels: rec.known_channels.clone(),
+            })
             .restore_to_with_routing(&staged)
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
