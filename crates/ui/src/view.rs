@@ -1388,9 +1388,17 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             });
             ui.add_space(theme::space::S);
             ui.horizontal_wrapped(|ui| {
-                let mut interval = drive.snapshot_interval_secs;
+                // The slider edits a local value; the request is sent once when the gesture
+                // ends (drag released, focus left, or the Apply button), so the control is not
+                // disabled between steps.
+                let pending_id = ui
+                    .scope_id()
+                    .with(("snapshot-interval-pending", id.as_str()));
+                let pending: Option<u64> = ui.data(|data| data.get_temp(pending_id));
+                let mut interval = pending.unwrap_or(drive.snapshot_interval_secs);
+                let mut commit = false;
                 ui.add_enabled_ui(!interval_busy, |ui| {
-                    ui.add(
+                    let response = ui.add(
                         egui::Slider::new(
                             &mut interval,
                             MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS,
@@ -1398,13 +1406,39 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         .step_by(1.0)
                         .text("Snapshot interval"),
                     );
+                    if response.changed() {
+                        ui.data_mut(|data| data.insert_temp(pending_id, interval));
+                    }
+                    let enter = response.has_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let gesture_ended = (response.drag_stopped() || response.lost_focus() || enter)
+                        && !response.dragged();
                     widgets::small_muted(ui, snapshot_interval_label(interval));
+                    let differs = interval != drive.snapshot_interval_secs;
+                    if differs
+                        && widgets::button(
+                            ui,
+                            widgets::Kind::Secondary,
+                            None,
+                            "Apply interval",
+                            true,
+                        )
+                        .clicked()
+                    {
+                        commit = true;
+                    }
+                    if differs && gesture_ended {
+                        commit = true;
+                    }
                 });
-                if interval != drive.snapshot_interval_secs {
+                if commit {
+                    ui.data_mut(|data| data.remove_temp::<u64>(pending_id));
                     actions.push(Action::SetSnapshotInterval {
                         drive: id.clone(),
                         interval_secs: interval,
                     });
+                } else if interval == drive.snapshot_interval_secs && pending.is_some() {
+                    ui.data_mut(|data| data.remove_temp::<u64>(pending_id));
                 }
             });
             widgets::small_muted(ui, "Allowed cadence: 5 minutes to 24 hours.");
@@ -3035,6 +3069,95 @@ mod tests {
             ),
             "folder route dialog: {:?}",
             harness.state().model.dialog
+        );
+    }
+
+    #[test]
+    fn the_snapshot_interval_is_sent_once_when_the_gesture_ends() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.drives.push(DriveInfo {
+            id: "d1".into(),
+            name: "Archive".into(),
+            state: DriveState::Stopped,
+            options: DriveOptions {
+                mount_point: "X:".into(),
+                label: "TeleFS".into(),
+                cache_limit: 1_000_000_000,
+                auto_mount: false,
+            },
+            encrypted: false,
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            mounted_at: None,
+            last_error: None,
+        });
+        let mut harness = Harness::builder()
+            .with_size(vec2(1_080.0, 1_600.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval")
+            .focus();
+        harness.run();
+        for _ in 0..5 {
+            harness.key_press(egui::Key::ArrowRight);
+            harness.run();
+        }
+        let interval_actions = |harness: &Harness<'_, TestUi>| {
+            harness
+                .state()
+                .actions
+                .iter()
+                .filter(|action| matches!(action, Action::SetSnapshotInterval { .. }))
+                .count()
+        };
+        assert_eq!(
+            interval_actions(&harness),
+            0,
+            "nothing is sent while the value is still being changed"
+        );
+        assert!(
+            !harness
+                .state()
+                .model
+                .is_busy(&Busy::SnapshotInterval("d1".into())),
+            "the control stays usable during the gesture"
+        );
+        assert!(
+            !harness
+                .get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval")
+                .accesskit_node()
+                .is_disabled()
+        );
+
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        let sent: Vec<_> = harness
+            .state()
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::SetSnapshotInterval { interval_secs, .. } => Some(*interval_secs),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![DEFAULT_SNAPSHOT_INTERVAL_SECS + 5],
+            "exactly one request with the final value"
         );
     }
 
