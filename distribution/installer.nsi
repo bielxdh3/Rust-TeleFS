@@ -16,7 +16,7 @@ Unicode true
 
 Name "TeleFS"
 OutFile "${OUTPUT_DIR}\TeleFS-Setup-x64-${VERSION}-unsigned.exe"
-InstallDir "$LOCALAPPDATA\Programs\TeleFS"
+InstallDir ""
 RequestExecutionLevel user
 
 !define MUI_ABORTWARNING
@@ -67,11 +67,14 @@ Function .onInit
   SetRegView 32
   ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
   SetRegView 64
-  StrCmp $INSTDIR "$LOCALAPPDATA\Programs\TeleFS" 0 install_dir_done
+  StrCmp $INSTDIR "" 0 install_dir_done
   ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation"
-  StrCmp $3 "" install_dir_done
-  IfFileExists "$3\Uninstall.exe" 0 install_dir_done
+  StrCmp $3 "" install_dir_default
+  IfFileExists "$3\Uninstall.exe" 0 install_dir_default
   StrCpy $INSTDIR $3
+  Goto install_dir_done
+install_dir_default:
+  StrCpy $INSTDIR "$LOCALAPPDATA\Programs\TeleFS"
 install_dir_done:
   StrCmp $0 "" winfsp_missing
   IfFileExists "$0\bin\winfsp-x64.dll" winfsp_done winfsp_missing
