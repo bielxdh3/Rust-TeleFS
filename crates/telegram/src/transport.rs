@@ -138,6 +138,8 @@ pub trait Transport: Send + Sync + 'static {
     ) -> impl Future<Output = TgResult<ChannelInfo>> + Send;
     /// Broadcast channels the user created, with their `about`. Never scans other chats.
     fn owned_channels(&self) -> impl Future<Output = TgResult<Vec<ChannelInfo>>> + Send;
+    /// Delete a channel created by this request when its local registration cannot be committed.
+    fn delete_channel(&self, channel: ChannelRef) -> impl Future<Output = TgResult<()>> + Send;
     fn set_about(
         &self,
         channel: ChannelRef,

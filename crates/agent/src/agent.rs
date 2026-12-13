@@ -860,7 +860,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         }
         let d = Arc::new(Drive::new(rec.clone()));
-        self.register_drive(d.clone())?;
+        if let Err(error) = self.register_drive(d.clone()) {
+            if fresh_channel {
+                if let Err(cleanup_error) = self.transport.delete_channel(channel).await {
+                    tracing::error!(
+                        "cannot delete unregistered channel {} after AddDrive failed: {cleanup_error}",
+                        channel.id
+                    );
+                }
+                if let Err(cleanup_error) = std::fs::remove_file(self.ledger_path(&rec.id))
+                    && cleanup_error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        "cannot remove snapshot ledger for failed drive {}: {cleanup_error}",
+                        rec.id
+                    );
+                }
+            }
+            return Err(error);
+        }
         let info = self.info(&d).await;
         self.emit(Event::Drive(info.clone()));
         Ok(ResponseBody::Drive(info))

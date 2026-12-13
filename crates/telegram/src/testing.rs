@@ -369,6 +369,16 @@ impl Transport for FakeTransport {
         Ok(self.g().channels.clone())
     }
 
+    async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
+        self.enter("delete_channel").await?;
+        let mut g = self.g();
+        g.channels.retain(|info| info.channel.id != channel.id);
+        g.parts.remove(&channel.id);
+        g.messages.retain(|(id, _), _| *id != channel.id);
+        g.pinned.remove(&channel.id);
+        Ok(())
+    }
+
     async fn set_about(&self, channel: ChannelRef, about: &str) -> TgResult<()> {
         self.enter("set_about").await?;
         let mut g = self.g();

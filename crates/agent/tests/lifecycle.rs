@@ -16,7 +16,7 @@ use telefs_telegram::secrets::{ApiCreds, MemorySecretStore};
 use telefs_telegram::snapshot::SnapshotStore;
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
-use telefs_telegram::transport::{ChannelRef, LoginToken};
+use telefs_telegram::transport::{ChannelRef, LoginToken, Transport};
 use tokio_util::sync::CancellationToken;
 
 type Vol = Volume<TelegramStorage<FakeTransport>>;
@@ -442,6 +442,10 @@ async fn a_failed_add_drive_write_does_not_leave_a_ghost_drive_or_block_retry() 
         drives.is_empty(),
         "failed persistence must not keep the drive registered"
     );
+    assert!(
+        fx.transport.owned_channels().await.unwrap().is_empty(),
+        "a failed add must compensate its newly created remote channel"
+    );
 
     std::fs::remove_dir(&save_blocker).unwrap();
     let retry = fx.agent.handle(request()).await;
@@ -449,6 +453,15 @@ async fn a_failed_add_drive_write_does_not_leave_a_ghost_drive_or_block_retry() 
         retry.is_ok(),
         "the same add must be retryable after storage recovers"
     );
+    let channels = fx.transport.owned_channels().await.unwrap();
+    let stored = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(
+        channels.len(),
+        1,
+        "only the registered drive channel remains"
+    );
+    assert_eq!(stored.len(), 1);
+    assert_eq!(channels[0].channel.id, stored[0].channel_id);
     fx.agent.shutdown().await;
 }
 
