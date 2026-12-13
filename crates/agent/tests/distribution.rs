@@ -488,6 +488,49 @@ fn an_old_uninstaller_preserves_shared_data_owned_by_a_new_install() {
 }
 
 #[test]
+fn the_delete_data_option_is_disabled_with_an_explanation_when_another_install_owns_the_data() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let page = installer
+        .split_once("Function un.DeleteDataPageCreate")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    let owner_read = page.find(
+        r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation""#,
+    );
+    let owner_check = page.find(r#"StrCmp $3 "$INSTDIR""#);
+    let checkbox = page.find("${NSD_CreateCheckbox}").unwrap();
+    let disable = page.find("EnableWindow $DeleteDataCheckbox 0");
+    let explanation = page.find("Another TeleFS installation");
+
+    assert!(
+        owner_read.is_some_and(|read| owner_check.is_some_and(|check| read < check)),
+        "the page must read the registered install before offering data deletion"
+    );
+    assert!(
+        disable.is_some_and(|disable| checkbox < disable),
+        "the delete option must be disabled when another install owns the shared data"
+    );
+    assert!(
+        explanation.is_some(),
+        "the page must explain why the option is disabled"
+    );
+    let leave = installer
+        .split_once("Function un.DeleteDataPageLeave")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    assert!(
+        leave.contains("${NSD_GetState} $DeleteDataCheckbox $DeleteUserData"),
+        "the removal step keeps its own ownership guard"
+    );
+}
+
+#[test]
 fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let uninstall = installer

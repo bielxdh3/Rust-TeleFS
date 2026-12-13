@@ -114,11 +114,27 @@ Function un.DeleteDataPageCreate
   ${If} $0 == error
     Abort
   ${EndIf}
-  ${NSD_CreateLabel} 0 0 100% 28u "User data is kept by default. Select the checkbox only if you want to delete the default data directory."
+  ; Only the registered install may delete the shared data; the removal step checks this too.
+  SetShellVarContext current
+  SetRegView 64
+  ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation"
+  StrCpy $4 1
+  StrCmp $3 "" delete_page_owner
+  StrCmp $3 "$INSTDIR" delete_page_owner 0
+  StrCpy $4 0
+delete_page_owner:
+  ${If} $4 == 1
+    ${NSD_CreateLabel} 0 0 100% 28u "User data is kept by default. Select the checkbox only if you want to delete the default data directory."
+  ${Else}
+    ${NSD_CreateLabel} 0 0 100% 28u "User data is kept. Another TeleFS installation is registered as the owner of the shared data, so this uninstaller cannot delete it."
+  ${EndIf}
   Pop $0
   ${NSD_CreateCheckbox} 0 36u 100% 18u "Also delete %APPDATA%\TeleFS user data (cannot be undone)"
   Pop $DeleteDataCheckbox
   ${NSD_SetState} $DeleteDataCheckbox 0
+  ${If} $4 == 0
+    EnableWindow $DeleteDataCheckbox 0
+  ${EndIf}
   nsDialogs::Show
 FunctionEnd
 
