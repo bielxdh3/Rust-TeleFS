@@ -1562,6 +1562,32 @@ async fn parts_kept_by_a_retained_snapshot_are_not_deleted_remotely() {
     assert_eq!(fx.vol.process_deletions(10).await.unwrap(), 1);
 }
 
+#[tokio::test]
+async fn a_clock_rollback_cannot_delete_parts_referenced_by_a_retained_snapshot() {
+    let fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", b"version one").await;
+    fx.upload_all().await;
+    let snapshot = fx.dir.path().join("future-snapshot.db");
+    let taken = fx.vol.export_catalog(&snapshot).unwrap();
+    // Model a clock rollback: a retained snapshot's persisted generation is still ahead of
+    // this process's wall-clock retirement timestamp.
+    fx.vol
+        .set_snapshot_floor(Some(taken.saturating_add(60_000)))
+        .unwrap();
+
+    fx.vol.write(h, 0, b"VERSION TWO").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(
+        fx.vol.process_deletions(10).await.unwrap(),
+        0,
+        "a part referenced by the retained catalog must not be deleted"
+    );
+    let restored = restore_from_export(&fx, &snapshot, "rollback-restored");
+    let handle = restored.open_file("/f").unwrap();
+    assert_eq!(restored.read(handle, 0, 100).await.unwrap(), b"version one");
+}
+
 // ---------- latency of small files ----------
 
 #[tokio::test]
