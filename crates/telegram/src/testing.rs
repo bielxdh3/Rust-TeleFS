@@ -5,7 +5,7 @@ use crate::error::TgError;
 use crate::ranges::{self, PART_SIZE};
 use crate::transport::*;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 #[derive(Default)]
@@ -35,6 +35,7 @@ struct Inner {
     parts: HashMap<i64, BTreeMap<u32, Vec<u8>>>,
     messages: BTreeMap<(i64, i32), Stored>,
     document_names: HashMap<(i64, i32), String>,
+    published_by_random_id: HashMap<(i64, i64), i32>,
     next_msg: i32,
     pinned: HashMap<i64, Vec<i32>>,
     doc_dc: HashMap<i64, i32>,
@@ -46,8 +47,13 @@ struct Inner {
     calls: HashMap<&'static str, u64>,
     file_requests: Vec<(u64, u32, Option<i32>)>,
     latency: std::time::Duration,
+    send_document_response_delay: std::time::Duration,
+    lose_next_send_document_response: bool,
+    duplicate_reused_random_ids: bool,
+    hidden_marker_searches: u32,
     inflight: HashMap<&'static str, u64>,
     max_inflight: HashMap<&'static str, u64>,
+    create_channel_pause: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 pub struct FakeTransport {
@@ -120,8 +126,36 @@ impl FakeTransport {
     pub fn was_logged_out(&self) -> bool {
         self.g().logged_out
     }
+    /// Pause the next `create_channel` right after the channel exists (and is discoverable),
+    /// before it returns. Returns `(reached, release)`: wait on `reached`, then `notify_one`
+    /// on `release` to let the call finish.
+    pub fn pause_next_create_channel(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        self.g().create_channel_pause = Some(gates.clone());
+        gates
+    }
+
     pub fn set_latency(&self, d: std::time::Duration) {
         self.g().latency = d;
+    }
+
+    pub fn set_send_document_response_delay(&self, delay: std::time::Duration) {
+        self.g().send_document_response_delay = delay;
+    }
+
+    pub fn lose_next_send_document_response(&self) {
+        self.g().lose_next_send_document_response = true;
+    }
+
+    /// Model Telegram's documented response after a request was accepted but its response was
+    /// lost: retrying the same random_id returns RANDOM_ID_DUPLICATE.
+    pub fn duplicate_reused_random_ids(&self) {
+        self.g().duplicate_reused_random_ids = true;
+    }
+
+    /// Simulate delayed message search indexing for the next `count` lookups.
+    pub fn hide_next_marker_searches(&self, count: u32) {
+        self.g().hidden_marker_searches = count;
     }
 
     /// The next `n` calls to `op` fail with `err`. Ops: `save_file_part`, `send_document`,
@@ -141,6 +175,10 @@ impl FakeTransport {
 
     pub fn calls(&self, op: &'static str) -> u64 {
         self.g().calls.get(op).copied().unwrap_or(0)
+    }
+
+    pub fn in_flight(&self, op: &'static str) -> u64 {
+        self.g().inflight.get(op).copied().unwrap_or(0)
     }
 
     /// `(offset, limit, dc)` of every `get_file`.
@@ -174,6 +212,17 @@ impl FakeTransport {
         }
     }
 
+    /// Cut the document down to its first `len` bytes (a damaged or partial upload).
+    pub fn truncate_document(&self, doc_id: i64, len: usize) {
+        for m in self.g().messages.values_mut() {
+            if let Some((id, bytes)) = &mut m.doc
+                && *id == doc_id
+            {
+                bytes.truncate(len);
+            }
+        }
+    }
+
     pub fn message_ids(&self, channel: i64) -> Vec<i32> {
         self.g()
             .messages
@@ -188,6 +237,12 @@ impl FakeTransport {
             .messages
             .get(&(channel, id))
             .map(|m| m.text.clone())
+    }
+
+    pub fn unpin_for_test(&self, channel: i64, id: i32) {
+        if let Some(pinned) = self.g().pinned.get_mut(&channel) {
+            pinned.retain(|message_id| *message_id != id);
+        }
     }
 
     pub fn document_bytes(&self, channel: i64, id: i32) -> Option<Vec<u8>> {
@@ -397,6 +452,11 @@ impl Transport for FakeTransport {
     async fn create_channel(&self, title: &str, about: &str) -> TgResult<ChannelInfo> {
         self.enter("create_channel").await?;
         let info = self.seed_channel(title, about);
+        let pause = self.g().create_channel_pause.take();
+        if let Some((reached, release)) = pause {
+            reached.notify_one();
+            release.notified().await;
+        }
         Ok(info)
     }
 
@@ -428,8 +488,18 @@ impl Transport for FakeTransport {
                     size: bytes.len() as u64,
                 })
             })
-            .take(limit.min(2000))
+            .take(limit)
             .collect())
+    }
+
+    async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
+        self.enter("delete_channel").await?;
+        let mut g = self.g();
+        g.channels.retain(|info| info.channel.id != channel.id);
+        g.parts.remove(&channel.id);
+        g.messages.retain(|(id, _), _| *id != channel.id);
+        g.pinned.remove(&channel.id);
+        Ok(())
     }
 
     async fn set_about(&self, channel: ChannelRef, about: &str) -> TgResult<()> {
@@ -472,43 +542,72 @@ impl Transport for FakeTransport {
 
     async fn send_document(&self, up: DocumentUpload<'_>) -> TgResult<Message> {
         self.enter("send_document").await?;
-        let mut g = self.g();
-        let parts = g
-            .parts
-            .get(&up.file_id)
-            .ok_or_else(|| rpc(400, "FILE_PART_X_MISSING"))?;
-        if parts.len() as u32 != up.total_parts
-            || (0..up.total_parts).any(|i| !parts.contains_key(&i))
-        {
-            return Err(rpc(400, "FILE_PART_X_MISSING"));
+        let (message, response_delay) = {
+            let mut g = self.g();
+            if let Some(id) = g
+                .published_by_random_id
+                .get(&(up.channel.id, up.random_id))
+                .copied()
+            {
+                if g.duplicate_reused_random_ids {
+                    return Err(rpc(500, "RANDOM_ID_DUPLICATE"));
+                }
+                let message = Self::doc_for(&mut g, up.channel.id, id).expect("published message");
+                (message, std::time::Duration::ZERO)
+            } else {
+                let parts = g
+                    .parts
+                    .get(&up.file_id)
+                    .ok_or_else(|| rpc(400, "FILE_PART_X_MISSING"))?;
+                if parts.len() as u32 != up.total_parts
+                    || (0..up.total_parts).any(|i| !parts.contains_key(&i))
+                {
+                    return Err(rpc(400, "FILE_PART_X_MISSING"));
+                }
+                let last = up.total_parts - 1;
+                if parts
+                    .iter()
+                    .any(|(i, b)| *i != last && b.len() as u64 != PART_SIZE)
+                {
+                    return Err(rpc(400, "FILE_PART_SIZE_CHANGED"));
+                }
+                if up.big
+                    != (parts.values().map(|b| b.len() as u64).sum::<u64>() > ranges::BIG_FILE)
+                {
+                    // real servers are lenient; the fake insists so tests catch a wrong choice
+                    return Err(rpc(400, "FILE_PARTS_INVALID"));
+                }
+                let bytes: Vec<u8> = parts.values().flatten().copied().collect();
+                g.parts.remove(&up.file_id);
+                g.next_id += 1;
+                let doc_id = g.next_id;
+                let id = g.next_msg;
+                g.next_msg += 1;
+                g.messages.insert(
+                    (up.channel.id, id),
+                    Stored {
+                        text: up.caption.into(),
+                        doc: Some((doc_id, bytes)),
+                    },
+                );
+                g.document_names
+                    .insert((up.channel.id, id), up.name.to_owned());
+                g.published_by_random_id
+                    .insert((up.channel.id, up.random_id), id);
+                (
+                    Self::doc_for(&mut g, up.channel.id, id).expect("just inserted"),
+                    g.send_document_response_delay,
+                )
+            }
+        };
+        if !response_delay.is_zero() {
+            tokio::time::sleep(response_delay).await;
         }
-        let last = up.total_parts - 1;
-        if parts
-            .iter()
-            .any(|(i, b)| *i != last && b.len() as u64 != PART_SIZE)
-        {
-            return Err(rpc(400, "FILE_PART_SIZE_CHANGED"));
+        if self.g().lose_next_send_document_response {
+            self.g().lose_next_send_document_response = false;
+            return Err(TgError::Io("the response was lost after publish".into()));
         }
-        if up.big != (parts.values().map(|b| b.len() as u64).sum::<u64>() > ranges::BIG_FILE) {
-            // real servers are lenient; the fake insists so tests catch a wrong choice
-            return Err(rpc(400, "FILE_PARTS_INVALID"));
-        }
-        let bytes: Vec<u8> = parts.values().flatten().copied().collect();
-        g.parts.remove(&up.file_id);
-        g.next_id += 1;
-        let doc_id = g.next_id;
-        let id = g.next_msg;
-        g.next_msg += 1;
-        g.messages.insert(
-            (up.channel.id, id),
-            Stored {
-                text: up.caption.into(),
-                doc: Some((doc_id, bytes)),
-            },
-        );
-        g.document_names
-            .insert((up.channel.id, id), up.name.to_owned());
-        Ok(Self::doc_for(&mut g, up.channel.id, id).expect("just inserted"))
+        Ok(message)
     }
 
     async fn send_text(&self, channel: ChannelRef, text: &str) -> TgResult<Message> {
@@ -535,6 +634,29 @@ impl Transport for FakeTransport {
         let mut g = self.g();
         // a refetch hands out the *current* file reference
         Ok(Self::doc_for(&mut g, channel.id, id))
+    }
+
+    async fn find_document_by_marker(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> TgResult<Option<Message>> {
+        self.enter("find_document_by_marker").await?;
+        let mut g = self.g();
+        if g.hidden_marker_searches > 0 {
+            g.hidden_marker_searches -= 1;
+            return Ok(None);
+        }
+        let id = g.messages.iter().find_map(|((chat, id), message)| {
+            (*chat == channel.id
+                && message.doc.is_some()
+                && message
+                    .text
+                    .split_ascii_whitespace()
+                    .any(|word| word == marker))
+            .then_some(*id)
+        });
+        Ok(id.and_then(|id| Self::doc_for(&mut g, channel.id, id)))
     }
 
     async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {
@@ -612,5 +734,21 @@ impl Transport for FakeTransport {
         let start = (offset as usize).min(bytes.len());
         let end = (offset as usize + limit as usize).min(bytes.len());
         Ok(bytes[start..end].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fake_transport_lists_documents_beyond_two_thousand_when_requested() {
+        let fake = FakeTransport::new();
+        for index in 0..2001 {
+            fake.seed_document(7, &format!("doc-{index}"), vec![1]);
+        }
+
+        let documents = Transport::list_documents(&fake, 7, 2001).await.unwrap();
+        assert_eq!(documents.len(), 2001);
     }
 }

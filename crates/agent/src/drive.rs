@@ -5,11 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use telefs_core::crypto::KeyStore;
 use telefs_core::error::{CoreError, Result as CoreResult};
-use telefs_ipc::protocol::{
-    DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, MAX_SNAPSHOT_INTERVAL_SECS,
-    MIN_SNAPSHOT_INTERVAL_SECS,
-};
+use telefs_ipc::protocol::{DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute};
+
+fn default_snapshot_interval_secs() -> u64 {
+    DEFAULT_SNAPSHOT_INTERVAL_SECS
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveRecord {
@@ -21,18 +22,14 @@ pub struct DriveRecord {
     pub encrypted: bool,
     #[serde(default = "default_snapshot_interval_secs")]
     pub snapshot_interval_secs: u64,
-    /// Once mounted with its key, encrypted data may exist remotely and encryption cannot be
-    /// disabled safely.
+    /// Set once the drive was mounted with its key: from then on remote parts and snapshots may
+    /// be encrypted, and only that key can read them, so encryption can no longer be turned off.
     #[serde(default)]
     pub encrypted_data: bool,
     #[serde(default)]
     pub folder_channels: std::collections::BTreeMap<String, ChannelRoute>,
     #[serde(default)]
     pub known_channels: Vec<ChannelRef>,
-}
-
-fn default_snapshot_interval_secs() -> u64 {
-    DEFAULT_SNAPSHOT_INTERVAL_SECS
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -49,13 +46,7 @@ pub fn load_drives(path: &Path) -> Result<Vec<DriveRecord>, String> {
             if f.version != 1 {
                 return Err(format!("drives.json has unsupported version {}", f.version));
             }
-            let mut drives = f.drives;
-            for drive in &mut drives {
-                drive.snapshot_interval_secs = drive
-                    .snapshot_interval_secs
-                    .clamp(MIN_SNAPSHOT_INTERVAL_SECS, MAX_SNAPSHOT_INTERVAL_SECS);
-            }
-            Ok(drives)
+            Ok(f.drives)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e.to_string()),
@@ -134,7 +125,7 @@ mod tests {
                 auto_mount: true,
             },
             encrypted: false,
-            snapshot_interval_secs: default_snapshot_interval_secs(),
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
             encrypted_data: false,
             folder_channels: Default::default(),
             known_channels: Vec::new(),
@@ -155,20 +146,21 @@ mod tests {
     }
 
     #[test]
-    fn loading_drives_clamps_invalid_snapshot_intervals() {
-        use telefs_ipc::protocol::{MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS};
+    fn older_drive_records_default_to_no_folder_routes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("drives.json");
+        let mut file = serde_json::to_value(DrivesFile {
+            version: 1,
+            drives: vec![rec("legacy")],
+        })
+        .unwrap();
+        let drive = file["drives"][0].as_object_mut().unwrap();
+        drive.remove("folder_channels");
+        drive.remove("known_channels");
+        std::fs::write(&p, serde_json::to_vec(&file).unwrap()).unwrap();
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("drives.json");
-        let mut low = rec("low");
-        low.snapshot_interval_secs = 0;
-        let mut high = rec("high");
-        high.snapshot_interval_secs = MAX_SNAPSHOT_INTERVAL_SECS + 1;
-        save_drives(&path, &[low, high]).unwrap();
-
-        let loaded = load_drives(&path).unwrap();
-        assert_eq!(loaded[0].snapshot_interval_secs, MIN_SNAPSHOT_INTERVAL_SECS);
-        assert_eq!(loaded[1].snapshot_interval_secs, MAX_SNAPSHOT_INTERVAL_SECS);
+        let loaded = load_drives(&p).unwrap();
+        assert_eq!(loaded, vec![rec("legacy")]);
     }
 
     /// Regression: core only detects a reboot (and marks unflushed data `unverified`) when the caller
@@ -177,13 +169,14 @@ mod tests {
     fn volumes_are_opened_with_the_current_boot_id() {
         let cfg = volume_config(5);
         assert_eq!(cfg.cache_limit, 5);
-        let current = telefs_boot::current_boot_id();
-        assert_eq!(cfg.boot_id.is_some(), current.is_some());
-        if let (Some(configured), Some(current)) = (cfg.boot_id.as_deref(), current.as_deref()) {
-            assert!(
-                telefs_core::boot::same_boot(configured, current),
-                "volume config must use the current boot identity"
-            );
+        match (cfg.boot_id.as_deref(), telefs_boot::current_boot_id()) {
+            (Some(configured), Some(current)) => {
+                assert!(telefs_core::boot::same_boot(configured, &current));
+            }
+            (None, None) => {}
+            (configured, current) => {
+                panic!("boot id availability changed: {configured:?} / {current:?}")
+            }
         }
         #[cfg(windows)]
         assert!(cfg.boot_id.is_some(), "Windows always has a boot id");
@@ -205,10 +198,10 @@ mod tests {
             iterations: 1,
             parallelism: 1,
         };
-        let k = create_key(&ks, "pw", fast).unwrap();
+        let k = create_key(&ks, "password", fast).unwrap();
         assert!(unlock_key(&ks, "bad").is_err());
-        change_password(&ks, "pw", "pw2", fast).unwrap();
-        assert!(unlock_key(&ks, "pw").is_err());
-        assert!(unlock_key(&ks, "pw2").unwrap() == k);
+        change_password(&ks, "password", "password2", fast).unwrap();
+        assert!(unlock_key(&ks, "password").is_err());
+        assert!(unlock_key(&ks, "password2").unwrap() == k);
     }
 }

@@ -392,7 +392,11 @@ impl ErrorBody {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         let mut message: String = message.into();
         if message.len() > MAX_STRING {
-            message.truncate(MAX_STRING);
+            let mut end = MAX_STRING;
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            message.truncate(end);
         }
         Self { code, message }
     }
@@ -771,6 +775,16 @@ mod tests {
     fn error_messages_are_bounded() {
         let e = ErrorBody::new(ErrorCode::Internal, "x".repeat(MAX_STRING * 2));
         assert_eq!(e.message.len(), MAX_STRING);
+    }
+
+    #[test]
+    fn error_message_truncation_preserves_utf8_boundaries() {
+        let mut message = "x".repeat(MAX_STRING - 1);
+        message.push('€');
+
+        let error = ErrorBody::new(ErrorCode::Internal, message);
+
+        assert_eq!(error.message, "x".repeat(MAX_STRING - 1));
     }
 }
 

@@ -1,7 +1,7 @@
 //! The agent proper: drive registry, mounting, background work and the IPC handler.
 //!
-//! No lock is held across an `.await` except a drive's own `run` mutex (operations on ONE drive
-//! are serialised on purpose); the drive map is a plain mutex only held for short lookups.
+//! The drive map and `persist` locks never cross an `.await`. Per-drive `run` and the auth-flow
+//! lock serialize stateful operations for one drive or one login flow.
 
 use crate::config::Paths;
 use crate::drive::{
@@ -9,13 +9,14 @@ use crate::drive::{
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
+use crate::snapshots::{self, Ledger};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use telefs_core::crypto::{
-    KdfParams, KeyStore, MasterKey, change_password, create_key, unlock_key,
+    KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::volume::{Volume, VolumeConfig, VolumeStats};
@@ -24,22 +25,14 @@ use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthState};
 use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
-use telefs_telegram::snapshot::{
-    MAX_ROUTING_ENTRIES, RemoteRouting, SnapshotError, SnapshotStore, catalog_bytes,
-};
+use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute, DialogKind, Transport};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 type Vol<T> = Volume<TelegramStorage<T>>;
-
-struct SnapshotControl {
-    interval: watch::Receiver<Duration>,
-    routing: Arc<Mutex<RemoteRouting>>,
-    publication: Arc<tokio::sync::Mutex<()>>,
-}
 
 #[derive(Serialize, Deserialize)]
 struct ImportedChatsFile {
@@ -83,6 +76,8 @@ pub struct Timings {
     /// How often the upload / deletion loop wakes up.
     pub tick: Duration,
     pub snapshot_every: Duration,
+    /// How often to check for a snapshot published by another PC.
+    pub remote_check_every: Duration,
     pub purge_every: Duration,
     /// Total time `shutdown` may spend flushing and unmounting.
     pub shutdown_timeout: Duration,
@@ -94,6 +89,7 @@ impl Default for Timings {
         Self {
             tick: Duration::from_secs(5),
             snapshot_every: Duration::from_secs(DEFAULT_SNAPSHOT_INTERVAL_SECS),
+            remote_check_every: Duration::from_secs(60),
             purge_every: Duration::from_secs(3600),
             shutdown_timeout: Duration::from_secs(20),
             kdf: KdfParams::default(),
@@ -110,24 +106,689 @@ pub struct AgentDeps<T, M> {
     pub timings: Timings,
 }
 
+/// Admission gate for IPC handlers. The mutex only protects the short counter update; each
+/// permit can live across async handler work without holding a lock.
+struct RequestGate {
+    state: Mutex<RequestGateState>,
+    changed: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct RequestGateState {
+    closed: bool,
+    active: usize,
+}
+
+struct RequestPermit {
+    gate: Arc<RequestGate>,
+}
+
+impl RequestGate {
+    fn new() -> Self {
+        let (changed, _) = watch::channel(());
+        Self {
+            state: Mutex::new(RequestGateState::default()),
+            changed,
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> Option<RequestPermit> {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return None;
+        }
+        state.active += 1;
+        Some(RequestPermit { gate: self.clone() })
+    }
+
+    fn close(&self) {
+        lock(&self.state).closed = true;
+    }
+
+    async fn drain(&self) {
+        let mut changed = self.changed.subscribe();
+        loop {
+            let active = { lock(&self.state).active };
+            if active == 0 {
+                return;
+            }
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for RequestPermit {
+    fn drop(&mut self) {
+        let drained = {
+            let mut state = lock(&self.gate.state);
+            state.active -= 1;
+            state.closed && state.active == 0
+        };
+        if drained {
+            self.gate.changed.send_replace(());
+        }
+    }
+}
+
 struct Running<T: Transport> {
     volume: Option<Vol<T>>,
     storage: Option<TelegramStorage<T>>,
     mount: Option<Box<dyn MountHandle>>,
+    /// An unmount that outlived its deadline: the mount point and the blocking task, which still
+    /// owns the mount. The drive counts as mounted until the task has finished.
+    unmounting: Option<(String, JoinHandle<bool>)>,
     key: Option<MasterKey>,
     cancel: Option<CancellationToken>,
     /// Given to the storage; fired only after the final flush (cancelling it earlier would refuse the flush).
     storage_cancel: Option<CancellationToken>,
     tasks: Vec<JoinHandle<()>>,
     last_error: Option<String>,
+    /// Set (under this lock) when the drive leaves the registry: a request that looked the drive
+    /// up before that must not bring it back to life.
+    removed: bool,
 }
 
 struct Drive<T: Transport> {
     rec: Mutex<DriveRecord>,
     routing: Arc<Mutex<RemoteRouting>>,
     run: tokio::sync::Mutex<Running<T>>,
+    /// A per-drive restore recovery failure blocks mounting while healthy drives continue.
+    restore_error: Mutex<Option<String>>,
+    /// One catalog snapshot publication at a time (periodic and on request), so the ledger and the
+    /// snapshot floor are updated in the order the head moved.
     snap: Arc<tokio::sync::Mutex<()>>,
     snapshot_interval: watch::Sender<Duration>,
+}
+
+impl<T: Transport> Drive<T> {
+    fn new(rec: DriveRecord, restore_error: Option<String>) -> Self {
+        let (snapshot_interval, _) =
+            watch::channel(Duration::from_secs(rec.snapshot_interval_secs));
+        let routing = RemoteRouting {
+            folder_channels: rec.folder_channels.clone(),
+            known_channels: rec.known_channels.clone(),
+        };
+        Self {
+            rec: Mutex::new(rec),
+            routing: Arc::new(Mutex::new(routing)),
+            run: tokio::sync::Mutex::new(Running::empty()),
+            restore_error: Mutex::new(restore_error),
+            snap: Arc::new(tokio::sync::Mutex::new(())),
+            snapshot_interval,
+        }
+    }
+}
+
+/// Everything one snapshot publication needs.
+struct SnapCtx<T: Transport> {
+    volume: Vol<T>,
+    storage: TelegramStorage<T>,
+    key: Option<MasterKey>,
+    key_envelope: Option<Vec<u8>>,
+    tmp: PathBuf,
+    ledger: PathBuf,
+    cursor_file: PathBuf,
+    pending_publish_file: PathBuf,
+    conflicts: PathBuf,
+    lock: Arc<tokio::sync::Mutex<()>>,
+    routing: Arc<Mutex<RemoteRouting>>,
+}
+
+impl<T: Transport> Clone for SnapCtx<T> {
+    fn clone(&self) -> Self {
+        Self {
+            volume: self.volume.clone(),
+            storage: self.storage.clone(),
+            key: self.key.clone(),
+            key_envelope: self.key_envelope.clone(),
+            tmp: self.tmp.clone(),
+            ledger: self.ledger.clone(),
+            cursor_file: self.cursor_file.clone(),
+            pending_publish_file: self.pending_publish_file.clone(),
+            conflicts: self.conflicts.clone(),
+            lock: self.lock.clone(),
+            routing: self.routing.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SnapshotCursor {
+    head_message_id: Option<i32>,
+    catalog_hash: Option<String>,
+    observed_remote_head_id: Option<i32>,
+    conflict_catalog_hash: Option<String>,
+    conflict_confirmed_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PendingPublish {
+    version: u32,
+    base_head_id: Option<i32>,
+    export_ms: i64,
+    catalog_hash: String,
+}
+
+#[derive(Debug, Serialize)]
+struct ConflictManifest {
+    base_head_message_id: Option<i32>,
+    remote_head_message_id: Option<i32>,
+    catalog_hash: String,
+    complete: bool,
+    pending_bytes: u64,
+    unverified_files: u64,
+    routing: RemoteRouting,
+}
+
+#[derive(Debug, Clone)]
+struct ConflictNotice {
+    remote_head_message_id: Option<i32>,
+    path: PathBuf,
+}
+
+impl ConflictNotice {
+    fn message(&self) -> String {
+        let head = self
+            .remote_head_message_id
+            .map_or_else(|| "missing".to_owned(), |id| id.to_string());
+        format!(
+            "remote snapshot head {head} changed; the local catalog was kept as a conflict copy at {}",
+            self.path.display()
+        )
+    }
+}
+
+enum SnapshotPublish {
+    Published(Box<Head>),
+    Conflict(ConflictNotice),
+}
+
+fn load_snapshot_cursor(path: &Path) -> Result<SnapshotCursor, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SnapshotCursor::default()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn save_snapshot_cursor(path: &Path, cursor: &SnapshotCursor) -> Result<(), String> {
+    let parent = path.parent().ok_or("snapshot cursor has no parent")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(cursor).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn load_pending_publish(path: &Path) -> Result<Option<PendingPublish>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let pending: PendingPublish =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if pending.version != 1 {
+                return Err(format!(
+                    "unsupported pending publish version {}",
+                    pending.version
+                ));
+            }
+            Ok(Some(pending))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn save_pending_publish(path: &Path, pending: &PendingPublish) -> Result<(), String> {
+    let parent = path.parent().ok_or("pending publish has no parent")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(pending).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn clear_pending_publish(path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn hash_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes)
+        .as_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn conflict_identity(
+    catalog_fingerprint: &[u8; 32],
+    routing: &RemoteRouting,
+) -> Result<String, String> {
+    let routing = serde_json::to_vec(routing).map_err(|error| error.to_string())?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"telefs-conflict-identity-v1");
+    hasher.update(catalog_fingerprint);
+    hasher.update(&(routing.len() as u64).to_le_bytes());
+    hasher.update(&routing);
+    Ok(hash_hex(hasher.finalize().as_bytes()))
+}
+
+#[derive(Serialize, Deserialize)]
+struct PendingRestore {
+    version: u32,
+    #[serde(default)]
+    head_message_id: Option<i32>,
+    catalog_hash: String,
+    folder_channels: BTreeMap<String, ChannelRoute>,
+    known_channels: Vec<ChannelRef>,
+}
+
+fn pending_restore_path(root: &Path) -> PathBuf {
+    root.join("restore.pending.json")
+}
+
+fn pending_catalog_path(root: &Path) -> PathBuf {
+    root.join("catalog.db.restore-pending")
+}
+
+fn save_pending_restore(root: &Path, pending: &PendingRestore) -> std::io::Result<()> {
+    let path = pending_restore_path(root);
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(pending).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, bytes)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)?
+        .sync_all()?;
+    std::fs::rename(tmp, path)
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn clear_pending_restore(root: &Path) -> std::io::Result<()> {
+    remove_if_present(&pending_catalog_path(root))?;
+    remove_if_present(&pending_restore_path(root))
+}
+
+fn discard_pending_restore(root: &Path) -> std::io::Result<()> {
+    remove_if_present(&pending_restore_path(root))?;
+    remove_if_present(&pending_catalog_path(root))
+}
+
+/// Complete pending restores that can be recovered. Failed restores stay journaled and return
+/// a per-drive error so the agent can keep healthy drives available while blocking that drive.
+fn recover_pending_restores(
+    paths: &Paths,
+    records: &mut [DriveRecord],
+) -> BTreeMap<String, String> {
+    let mut recovered = Vec::new();
+    let mut errors = BTreeMap::new();
+    for record in records.iter_mut() {
+        let root = paths.drive_dir(&record.id).join("vol");
+        let journal_path = pending_restore_path(&root);
+        let result = (|| -> Result<Option<SnapshotCursor>, String> {
+            let bytes = match std::fs::read(&journal_path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("could not read {}: {e}", journal_path.display())),
+            };
+            let pending: PendingRestore = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("{} is damaged: {e}", journal_path.display()))?;
+            if pending.version != 1 {
+                return Err(format!(
+                    "{} has unsupported version {}",
+                    journal_path.display(),
+                    pending.version
+                ));
+            }
+
+            let catalog = root.join("catalog.db");
+            let installed = std::fs::read(&catalog)
+                .ok()
+                .is_some_and(|bytes| hash_hex(&bytes) == pending.catalog_hash);
+            if !installed {
+                let staged = pending_catalog_path(&root);
+                let staged_bytes = std::fs::read(&staged)
+                    .map_err(|e| format!("could not read {}: {e}", staged.display()))?;
+                if hash_hex(&staged_bytes) != pending.catalog_hash {
+                    return Err(format!(
+                        "{} does not match its restore journal",
+                        staged.display()
+                    ));
+                }
+                install_catalog(&root, &staged)
+                    .map_err(|e| format!("could not recover {}: {e}", catalog.display()))?;
+                let installed_bytes = std::fs::read(&catalog)
+                    .map_err(|e| format!("could not verify {}: {e}", catalog.display()))?;
+                if hash_hex(&installed_bytes) != pending.catalog_hash {
+                    return Err(format!(
+                        "{} does not match the recovered restore journal",
+                        catalog.display()
+                    ));
+                }
+            }
+            record.folder_channels = pending.folder_channels;
+            record.known_channels = pending.known_channels;
+            Ok(Some(SnapshotCursor {
+                head_message_id: pending.head_message_id,
+                catalog_hash: Some(pending.catalog_hash),
+                ..SnapshotCursor::default()
+            }))
+        })();
+        match result {
+            Ok(Some(cursor)) => recovered.push((record.id.clone(), root, cursor)),
+            Ok(None) => {}
+            Err(error) => {
+                errors.insert(record.id.clone(), error);
+            }
+        }
+    }
+
+    if !recovered.is_empty() {
+        if let Err(error) = save_drives(&paths.drives_file(), records) {
+            for (id, root, _) in recovered {
+                errors.insert(
+                    id,
+                    format!(
+                        "could not persist recovered routes for {}: {error}",
+                        root.display()
+                    ),
+                );
+            }
+            return errors;
+        }
+        for (id, root, cursor) in recovered {
+            let cursor_path = paths.drive_dir(&id).join("snapshot-state.json");
+            if let Err(error) = save_snapshot_cursor(&cursor_path, &cursor) {
+                errors.insert(
+                    id,
+                    format!("could not persist recovered snapshot cursor: {error}"),
+                );
+                continue;
+            }
+            if let Err(error) = clear_pending_restore(&root) {
+                errors.insert(
+                    id,
+                    format!(
+                        "could not clear restore journal in {}: {error}",
+                        root.display()
+                    ),
+                );
+            }
+        }
+    }
+    errors
+}
+
+impl<T: Transport> SnapCtx<T> {
+    async fn check_remote(&self) -> Result<Option<ConflictNotice>, String> {
+        let _one = self.lock.lock().await;
+        let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
+            .with_key_envelope(self.key_envelope.clone())
+            .with_trusted_legacy_routing(lock(&self.routing).clone());
+        let latest = store.latest().await.map_err(|e| e.to_string())?;
+        self.preserve_if_stale(latest).await
+    }
+
+    async fn preserve_if_stale(
+        &self,
+        latest: Option<(i32, Head)>,
+    ) -> Result<Option<ConflictNotice>, String> {
+        let mut cursor = load_snapshot_cursor(&self.cursor_file)?;
+        let remote_id = latest.as_ref().map(|(id, _)| *id);
+        if let Some(pending) = load_pending_publish(&self.pending_publish_file)? {
+            if remote_id != pending.base_head_id
+                && let Some((latest_id, head)) = latest.as_ref()
+            {
+                let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
+                    .with_trusted_legacy_routing(lock(&self.routing).clone());
+                let (bytes, _, restored_head_id) = store
+                    .restore_with_routing()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if restored_head_id == *latest_id && hash_hex(&bytes) == pending.catalog_hash {
+                    let next = Ledger::load(&self.ledger).published(
+                        pending.export_ms,
+                        head.snapshot.msg,
+                        head.prev.as_ref().map(|(_, snapshot)| snapshot.msg),
+                    );
+                    next.save(&self.ledger)?;
+                    self.volume
+                        .set_snapshot_floor(next.floor())
+                        .map_err(|e| e.to_string())?;
+                    cursor = SnapshotCursor {
+                        head_message_id: Some(*latest_id),
+                        catalog_hash: Some(pending.catalog_hash),
+                        ..SnapshotCursor::default()
+                    };
+                    save_snapshot_cursor(&self.cursor_file, &cursor)?;
+                    clear_pending_publish(&self.pending_publish_file)?;
+                    return Ok(None);
+                }
+            }
+            clear_pending_publish(&self.pending_publish_file)?;
+        }
+        if remote_id == cursor.head_message_id {
+            return Ok(None);
+        }
+
+        // Finish what can be confirmed before taking the conflict copy. Unverified or failed
+        // writes remain in the active local volume and are recorded in the copy's manifest.
+        self.volume
+            .set_snapshot_floor(Some(0))
+            .map_err(|e| e.to_string())?;
+        self.volume
+            .run_uploads(2)
+            .await
+            .map_err(|e| e.to_string())?;
+        let stats = self.volume.stats().map_err(|e| e.to_string())?;
+        let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
+        let (_, bytes, fingerprint) =
+            tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
+                .await
+                .map_err(|e| e.to_string())??;
+        let catalog_hash = hash_hex(&bytes);
+        let routing = lock(&self.routing).clone();
+        let conflict_identity = conflict_identity(&fingerprint, &routing)?;
+        if cursor.observed_remote_head_id == remote_id
+            && stats.queue.pending_bytes == 0
+            && stats.queue.failed_bytes == 0
+            && stats.queue.unverified == 0
+            && cursor.conflict_confirmed_bytes == Some(stats.queue.confirmed_bytes)
+            && cursor.conflict_catalog_hash.as_deref() == Some(&conflict_identity)
+        {
+            let remote = remote_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
+            return Ok(Some(ConflictNotice {
+                remote_head_message_id: remote_id,
+                path: self
+                    .conflicts
+                    .join(format!("remote-{remote}-{conflict_identity}")),
+            }));
+        }
+
+        let path = self.conflicts.join(format!(
+            "remote-{}-{conflict_identity}",
+            remote_id.map_or_else(|| "none".to_owned(), |id| id.to_string())
+        ));
+        if cursor.observed_remote_head_id != remote_id
+            || cursor.conflict_catalog_hash.as_deref() != Some(&conflict_identity)
+        {
+            save_conflict_copy(
+                &self.conflicts,
+                cursor.head_message_id,
+                remote_id,
+                &conflict_identity,
+                &catalog_hash,
+                &bytes,
+                stats.queue.pending_bytes,
+                stats.queue.unverified,
+                stats.queue.failed_bytes,
+                routing,
+            )?;
+            cursor.observed_remote_head_id = remote_id;
+            cursor.conflict_catalog_hash = Some(conflict_identity);
+            cursor.conflict_confirmed_bytes = Some(stats.queue.confirmed_bytes);
+            save_snapshot_cursor(&self.cursor_file, &cursor)?;
+        }
+        Ok(Some(ConflictNotice {
+            remote_head_message_id: remote_id,
+            path,
+        }))
+    }
+
+    /// Export the catalog and publish it as the new head, keeping the volume's snapshot floor at
+    /// or below the export time of every snapshot that may be retained remotely: lowered before
+    /// the export (the new snapshot references parts that may become obsolete meanwhile), raised
+    /// only once the publication has retired the oldest snapshot.
+    async fn publish(&self) -> Result<SnapshotPublish, String> {
+        let _one = self.lock.lock().await;
+        let store = SnapshotStore::new(self.storage.clone(), self.key.clone())
+            .with_key_envelope(self.key_envelope.clone())
+            .with_trusted_legacy_routing(lock(&self.routing).clone());
+        let latest = store.latest().await.map_err(|e| e.to_string())?;
+        if let Some(conflict) = self.preserve_if_stale(latest.clone()).await? {
+            return Ok(SnapshotPublish::Conflict(conflict));
+        }
+        let ledger = Ledger::load(&self.ledger).exporting(snapshots::now_ms());
+        ledger.save(&self.ledger)?;
+        self.volume
+            .set_snapshot_floor(ledger.floor())
+            .map_err(|e| e.to_string())?;
+        let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
+        let (export_ms, bytes, _) = tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
+            .await
+            .map_err(|e| e.to_string())??;
+        let routing = lock(&self.routing).clone();
+        let expected_head = latest.as_ref().map(|(id, _)| *id);
+        save_pending_publish(
+            &self.pending_publish_file,
+            &PendingPublish {
+                version: 1,
+                base_head_id: expected_head,
+                export_ms,
+                catalog_hash: hash_hex(&bytes),
+            },
+        )?;
+        let head = match store
+            .publish_if_head(&bytes, export_ms, routing, expected_head)
+            .await
+        {
+            Ok(head) => head,
+            Err(SnapshotError::HeadChanged) => {
+                let latest = store.latest().await.map_err(|e| e.to_string())?;
+                let conflict = self
+                    .preserve_if_stale(latest)
+                    .await?
+                    .ok_or_else(|| "remote snapshot changed during publication".to_owned())?;
+                return Ok(SnapshotPublish::Conflict(conflict));
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let (head_id, published) = store
+            .latest()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "published snapshot head is missing".to_owned())?;
+        if published.snapshot.msg != head.snapshot.msg {
+            let conflict = self
+                .preserve_if_stale(Some((head_id, published)))
+                .await?
+                .ok_or_else(|| "remote snapshot changed during publication".to_owned())?;
+            return Ok(SnapshotPublish::Conflict(conflict));
+        }
+        let next = ledger.published(
+            export_ms,
+            head.snapshot.msg,
+            head.prev.as_ref().map(|(_, s)| s.msg),
+        );
+        next.save(&self.ledger)?;
+        self.volume
+            .set_snapshot_floor(next.floor())
+            .map_err(|e| e.to_string())?;
+        save_snapshot_cursor(
+            &self.cursor_file,
+            &SnapshotCursor {
+                head_message_id: Some(head_id),
+                catalog_hash: Some(hash_hex(&bytes)),
+                observed_remote_head_id: None,
+                conflict_catalog_hash: None,
+                conflict_confirmed_bytes: None,
+            },
+        )?;
+        clear_pending_publish(&self.pending_publish_file)?;
+        Ok(SnapshotPublish::Published(Box::new(head)))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_conflict_copy(
+    root: &Path,
+    base_head_message_id: Option<i32>,
+    remote_head_message_id: Option<i32>,
+    conflict_identity: &str,
+    catalog_hash: &str,
+    bytes: &[u8],
+    pending_bytes: u64,
+    unverified_files: u64,
+    failed_bytes: u64,
+    routing: RemoteRouting,
+) -> Result<PathBuf, String> {
+    let remote = remote_head_message_id.map_or_else(|| "none".to_owned(), |id| id.to_string());
+    let path = root.join(format!("remote-{remote}-{conflict_identity}"));
+    std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    let catalog = path.join("catalog.db");
+    if !catalog.exists() {
+        let tmp = path.join("catalog.db.tmp");
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &catalog).map_err(|e| e.to_string())?;
+    }
+    let manifest = ConflictManifest {
+        base_head_message_id,
+        remote_head_message_id,
+        catalog_hash: catalog_hash.to_owned(),
+        complete: pending_bytes == 0 && unverified_files == 0 && failed_bytes == 0,
+        pending_bytes,
+        unverified_files,
+        routing,
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+    let tmp = path.join("manifest.json.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(tmp, path.join("manifest.json")).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+/// Export the published catalog state to a temporary file in `tmp` and read it back, with the
+/// time the copy was taken.
+fn export_catalog<S: telefs_core::storage::RemoteStorage>(
+    vol: &Volume<S>,
+    tmp: &Path,
+) -> Result<(i64, Vec<u8>, [u8; 32]), String> {
+    std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
+    let path = tmp.join(format!("snapshot-{}.db", new_drive_id()));
+    let (taken, fingerprint) = vol
+        .export_catalog_with_fingerprint(&path)
+        .map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string());
+    let _ = std::fs::remove_file(&path);
+    Ok((taken, bytes?, fingerprint))
 }
 
 pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
@@ -139,11 +800,24 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     events: broadcast::Sender<Event>,
     drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
     imported_chats: Mutex<BTreeMap<i64, ImportedChatInfo>>,
-    /// Serialize writes that share registry files and temporary paths.
+    /// Held from reading the registry to renaming the file into place, so a slower writer can
+    /// never replace a newer drives.json with an older view (all writers share one temp file).
     persist: Mutex<()>,
+    /// Channels this agent just created and may still delete if registration fails. Other
+    /// requests cannot register them meanwhile, so compensation never removes a channel that
+    /// belongs to a registered drive. Locked after `drives`.
+    reserved_channels: Mutex<BTreeSet<i64>>,
     started: Instant,
     shutting_down: CancellationToken,
-    qr: Mutex<Option<CancellationToken>>,
+    request_gate: Arc<RequestGate>,
+    /// Ensures an older QR task has stopped before another auth flow changes the state.
+    auth_transition: AsyncMutex<()>,
+    qr: Mutex<Option<QrRun>>,
+}
+
+struct QrRun {
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
 }
 
 fn lock<X>(m: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
@@ -203,13 +877,37 @@ impl<T: Transport> Running<T> {
             volume: None,
             storage: None,
             mount: None,
+            unmounting: None,
             key: None,
             cancel: None,
             storage_cancel: None,
             tasks: Vec::new(),
             last_error: None,
+            removed: false,
         }
     }
+
+    /// Mounted, or still unmounting.
+    fn active(&self) -> bool {
+        self.mount.is_some() || self.unmounting.is_some()
+    }
+
+    fn mount_point(&self) -> Option<String> {
+        match (&self.mount, &self.unmounting) {
+            (Some(m), _) => Some(m.mount_point()),
+            (None, Some((p, _))) => Some(p.clone()),
+            (None, None) => None,
+        }
+    }
+}
+
+/// How [`Agent::stop_drive`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// Unmounted (if it was mounted) and flushed; `drained` is false if open handles were cut.
+    Done { drained: bool },
+    /// The unmount did not finish before the deadline and is still running.
+    InProgress,
 }
 
 impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
@@ -229,28 +927,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             secrets,
             telefs_telegram::auth::system_clock(),
         ));
+        let mut records = load_drives(&paths.drives_file())?;
+        let restore_errors = recover_pending_restores(&paths, &mut records);
         let mut map = BTreeMap::new();
-        for rec in load_drives(&paths.drives_file())? {
-            let locked_key = None;
-            let (snapshot_interval, _) =
-                watch::channel(Duration::from_secs(rec.snapshot_interval_secs));
-            let routing = RemoteRouting {
-                folder_channels: rec.folder_channels.clone(),
-                known_channels: rec.known_channels.clone(),
-            };
-            map.insert(
-                rec.id.clone(),
-                Arc::new(Drive {
-                    rec: Mutex::new(rec),
-                    routing: Arc::new(Mutex::new(routing)),
-                    run: tokio::sync::Mutex::new(Running {
-                        key: locked_key,
-                        ..Running::empty()
-                    }),
-                    snap: Arc::new(tokio::sync::Mutex::new(())),
-                    snapshot_interval,
-                }),
-            );
+        for rec in records {
+            // encrypted drives start without their key (locked)
+            let id = rec.id.clone();
+            let restore_error = restore_errors.get(&id).cloned();
+            if let Some(error) = &restore_error {
+                tracing::error!("catalog restore for drive {id} needs recovery: {error}");
+            }
+            map.insert(id, Arc::new(Drive::new(rec, restore_error)));
         }
         let imported_chats = load_imported_chats(&paths.imported_chats_file())?;
         let agent = Arc::new(Self {
@@ -263,29 +950,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             drives: Mutex::new(map),
             imported_chats: Mutex::new(imported_chats),
             persist: Mutex::new(()),
+            reserved_channels: Mutex::new(BTreeSet::new()),
             started: Instant::now(),
             shutting_down: CancellationToken::new(),
+            request_gate: Arc::new(RequestGate::new()),
+            auth_transition: AsyncMutex::new(()),
             qr: Mutex::new(None),
         });
         // Forward login state changes to subscribers.
         let mut rx = agent.auth.subscribe();
         let ev = agent.events.clone();
         let stop = agent.shutting_down.clone();
-        let weak = Arc::downgrade(&agent);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = stop.cancelled() => return,
                     r = rx.changed() => if r.is_err() { return },
-                }
-                if matches!(&*rx.borrow(), AuthState::LoggedOut)
-                    && let Some(agent) = weak.upgrade()
-                    && let Err(error) = agent.clear_imported_chats()
-                {
-                    tracing::error!(
-                        "could not clear chat imports after logout: {}",
-                        error.message
-                    );
                 }
                 let _ = ev.send(Event::Auth(map_auth(&rx.borrow())));
             }
@@ -337,19 +1017,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         save_drives(&self.paths.drives_file(), &recs).map_err(|e| err(ErrorCode::Internal, e))
     }
 
-    fn clear_imported_chats(&self) -> Result<(), ErrorBody> {
-        let _persist = lock(&self.persist);
-        lock(&self.imported_chats).clear();
-        match std::fs::remove_file(self.paths.imported_chats_file()) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(err(
-                ErrorCode::Internal,
-                format!("could not clear imported chat state: {error}"),
-            )),
-        }
-    }
-
     async fn list_available_chats(&self) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
         let chats = self
@@ -387,8 +1054,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .into_iter()
             .find(|chat| chat.id == chat_id)
             .ok_or_else(|| err(ErrorCode::NotFound, "selected chat is not accessible"))?;
-        let _persist = lock(&self.persist);
-        self.require_login()?;
         let imported = ImportedChatInfo {
             id: chat.id,
             title: chat.title,
@@ -398,6 +1063,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 telefs_telegram::transport::DialogKind::Channel => ChatKind::Channel,
             },
         };
+        let _persist = lock(&self.persist);
         let mut chats = lock(&self.imported_chats);
         if let Some(existing) = chats.get(&chat_id) {
             return Ok(ResponseBody::ImportedChat(existing.clone()));
@@ -469,20 +1135,95 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::Drive(info))
     }
 
+    fn register_drive(&self, d: Arc<Drive<T>>, owns_reservation: bool) -> Result<(), ErrorBody> {
+        let rec = lock(&d.rec).clone();
+        let _persist = lock(&self.persist);
+        let mut drives = lock(&self.drives);
+        if Self::mount_point_taken(&drives, &rec.options.mount_point) {
+            return Err(err(
+                ErrorCode::Conflict,
+                "another drive already uses that mount point",
+            ));
+        }
+        if Self::channel_taken(&drives, rec.channel_id) {
+            return Err(err(
+                ErrorCode::Conflict,
+                "another drive already uses that Telegram channel",
+            ));
+        }
+
+        if !owns_reservation && lock(&self.reserved_channels).contains(&rec.channel_id) {
+            return Err(err(
+                ErrorCode::Conflict,
+                "that Telegram channel is being created by another request",
+            ));
+        }
+
+        drives.insert(rec.id.clone(), d);
+        let recs: Vec<DriveRecord> = drives
+            .values()
+            .map(|drive| lock(&drive.rec).clone())
+            .collect();
+        if let Err(error) = save_drives(&self.paths.drives_file(), &recs) {
+            drives.remove(&rec.id);
+            return Err(err(ErrorCode::Internal, error));
+        }
+        Ok(())
+    }
+
+    fn ledger_path(&self, id: &str) -> PathBuf {
+        self.paths.drive_dir(id).join("snapshots.json")
+    }
+
+    fn snap_ctx(&self, d: &Drive<T>, run: &Running<T>) -> Option<SnapCtx<T>> {
+        let id = lock(&d.rec).id.clone();
+        Some(SnapCtx {
+            volume: run.volume.clone()?,
+            storage: run.storage.clone()?,
+            key: run.key.clone(),
+            key_envelope: std::fs::read(self.paths.drive_dir(&id).join("key.bin")).ok(),
+            tmp: self.paths.tmp_dir(),
+            ledger: self.ledger_path(&id),
+            cursor_file: self.paths.drive_dir(&id).join("snapshot-state.json"),
+            pending_publish_file: self
+                .paths
+                .drive_dir(&id)
+                .join("snapshot-publish.pending.json"),
+            conflicts: self.paths.drive_dir(&id).join("conflicts"),
+            lock: d.snap.clone(),
+            routing: d.routing.clone(),
+        })
+    }
+
     async fn list_folder_channels(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         let drive = self.need_drive(id)?;
-        let rec = lock(&drive.rec);
+        let rec = lock(&drive.rec).clone();
+        let volume = drive.run.lock().await.volume.clone();
+        let path_by_id = rec
+            .folder_channels
+            .values()
+            .filter_map(|route| {
+                let id = route.node_id?;
+                volume
+                    .as_ref()
+                    .and_then(|volume| path_for_node(volume, id))
+                    .map(|path| (id, path))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
         let mappings = rec
             .folder_channels
             .iter()
             .map(|(folder, route)| FolderChannelInfo {
-                folder: format!("/{folder}"),
+                folder: route
+                    .node_id
+                    .and_then(|node_id| path_by_id.get(&node_id).cloned())
+                    .unwrap_or_else(|| format!("/{folder}")),
                 chat_id: route.dialog_id,
                 channel_id: route.channel.id,
             })
             .collect();
         Ok(ResponseBody::FolderChannels {
-            drive: rec.id.clone(),
+            drive: rec.id,
             mappings,
         })
     }
@@ -494,17 +1235,36 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         chat_id: Option<i64>,
     ) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
-        RequestBody::SetFolderChannel {
-            drive: id.to_owned(),
-            folder: folder.to_owned(),
-            chat_id,
-        }
-        .validate()
-        .map_err(|message| err(ErrorCode::BadRequest, message))?;
         let drive = self.need_drive(id)?;
-        let name = folder
-            .strip_prefix('/')
-            .expect("validated folder starts with a slash");
+        let name = folder.strip_prefix('/').ok_or_else(|| {
+            err(
+                ErrorCode::BadRequest,
+                "folder must be a top-level directory",
+            )
+        })?;
+        if name.is_empty() || name.contains('/') || name.contains('\\') {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "folder must be a top-level directory",
+            ));
+        }
+        let volume = drive.run.lock().await.volume.clone().ok_or_else(|| {
+            err(
+                ErrorCode::Conflict,
+                "mount the drive before mapping a folder",
+            )
+        })?;
+        let node = volume
+            .stat(folder)
+            .map_err(|e| err(ErrorCode::NotFound, e.to_string()))?;
+        if node.parent != Some(telefs_core::catalog::ROOT_ID)
+            || node.kind != telefs_core::catalog::NodeKind::Dir
+        {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "folder must be an existing top-level directory",
+            ));
+        }
         let selected = if let Some(chat_id) = chat_id {
             let dialog = self
                 .transport
@@ -529,6 +1289,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             Some(ChannelRoute {
                 dialog_id: chat_id,
                 channel,
+                node_id: Some(node.id),
             })
         } else {
             None
@@ -536,33 +1297,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
         let previous = {
             let mut rec = lock(&drive.rec);
-            let key = telefs_core::path::name_key(name);
-            let folder_exists = rec
-                .folder_channels
-                .keys()
-                .any(|existing| telefs_core::path::name_key(existing) == key);
-            if selected.is_some()
-                && !folder_exists
-                && rec.folder_channels.len() >= MAX_ROUTING_ENTRIES
-            {
-                return Err(err(
-                    ErrorCode::TooLarge,
-                    format!("a drive supports at most {MAX_ROUTING_ENTRIES} folder routes"),
-                ));
-            }
-            if selected.is_some_and(|route| !rec.known_channels.contains(&route.channel))
-                && rec.known_channels.len() >= MAX_ROUTING_ENTRIES
-            {
-                return Err(err(
-                    ErrorCode::TooLarge,
-                    format!(
-                        "a drive can retain at most {MAX_ROUTING_ENTRIES} Telegram channels in its route history"
-                    ),
-                ));
-            }
             let previous = (rec.folder_channels.clone(), rec.known_channels.clone());
-            rec.folder_channels
-                .retain(|existing, _| telefs_core::path::name_key(existing) != key);
+            let key = telefs_core::path::name_key(name);
+            rec.folder_channels.retain(|existing, route| {
+                telefs_core::path::name_key(existing) != key && route.node_id != Some(node.id)
+            });
             if let Some(route) = selected {
                 rec.folder_channels.insert(name.to_owned(), route);
                 if !rec.known_channels.contains(&route.channel) {
@@ -571,22 +1310,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
             previous
         };
-        if let Err(error) = self.save() {
+        if let Err(e) = self.save() {
             let mut rec = lock(&drive.rec);
             rec.folder_channels = previous.0;
             rec.known_channels = previous.1;
-            return Err(error);
+            return Err(e);
         }
-
-        let routing = {
+        {
             let rec = lock(&drive.rec);
-            RemoteRouting {
+            *lock(&drive.routing) = RemoteRouting {
                 folder_channels: rec.folder_channels.clone(),
                 known_channels: rec.known_channels.clone(),
-            }
-        };
-        *lock(&drive.routing) = routing.clone();
+            };
+        }
         if let Some(storage) = drive.run.lock().await.storage.clone() {
+            let routing = lock(&drive.routing).clone();
             storage.configure_routes(&routing.folder_channels, &routing.known_channels);
         }
         self.list_folder_channels(id).await
@@ -599,12 +1337,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn info(&self, d: &Drive<T>) -> DriveInfo {
         let rec = lock(&d.rec).clone();
         let run = d.run.lock().await;
-        let state = if run.mount.is_some() {
+        let restore_error = lock(&d.restore_error).clone();
+        let state = if run.active() {
             DriveState::Mounted
+        } else if restore_error.is_some() || run.last_error.is_some() {
+            DriveState::Error
         } else if rec.encrypted && run.key.is_none() {
             DriveState::Locked
-        } else if run.last_error.is_some() {
-            DriveState::Error
         } else {
             DriveState::Stopped
         };
@@ -615,8 +1354,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             options: rec.options,
             encrypted: rec.encrypted,
             snapshot_interval_secs: rec.snapshot_interval_secs,
-            mounted_at: run.mount.as_ref().map(|m| m.mount_point()),
-            last_error: run.last_error.clone(),
+            mounted_at: run.mount_point(),
+            last_error: run.last_error.clone().or(restore_error),
         }
     }
 
@@ -640,20 +1379,58 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
     }
 
+    async fn stop_qr(&self) {
+        let qr = { lock(&self.qr).take() };
+        if let Some(qr) = qr {
+            qr.cancel.cancel();
+            let _ = qr.task.await;
+        }
+    }
+
     // ----- mounting -----
 
     async fn do_mount(&self, d: &Arc<Drive<T>>) -> Result<(), ErrorBody> {
         self.require_login()?;
         let mut rec = lock(&d.rec).clone();
         let mut run = d.run.lock().await;
+        if run.removed {
+            return Err(err(ErrorCode::NotFound, "no such drive"));
+        }
+        if run.unmounting.is_some() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "the previous unmount is still in progress; unmount again to wait for it",
+            ));
+        }
         if run.mount.is_some() {
             return Ok(());
+        }
+        if let Some(error) = lock(&d.restore_error).clone() {
+            return Err(err(
+                ErrorCode::Conflict,
+                format!("catalog restore needs recovery before mounting: {error}"),
+            ));
         }
         if rec.encrypted && run.key.is_none() {
             return Err(err(
                 ErrorCode::Locked,
                 "unlock the drive with its password first",
             ));
+        }
+        let root = self.paths.drive_dir(&rec.id).join("vol");
+        if pending_restore_path(&root).exists() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "an interrupted catalog restore must be recovered before mounting; restart the agent",
+            ));
+        }
+        if run.key.is_some() && !rec.encrypted_data {
+            // recorded before anything can be uploaded with the key
+            lock(&d.rec).encrypted_data = true;
+            if let Err(e) = self.save() {
+                lock(&d.rec).encrypted_data = rec.encrypted_data;
+                return Err(e);
+            }
         }
         let cancel = CancellationToken::new();
         let storage_cancel = CancellationToken::new();
@@ -666,7 +1443,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         storage.configure_routes(&rec.folder_channels, &rec.known_channels);
         let _ = storage.detect_premium().await; // best effort: only raises the size limit
         let cfg = volume_config(rec.options.cache_limit);
-        let root = self.paths.drive_dir(&rec.id).join("vol");
         if !root.join("catalog.db").exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
@@ -683,23 +1459,30 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
             let staged = tmp.join(format!("restore-{}.db", rec.id));
             let _ = std::fs::remove_file(&staged);
-            match SnapshotStore::new(storage.clone(), run.key.clone())
-                .restore_to_with_routing(&staged)
-                .await
-            {
-                Ok((_, routing)) => {
-                    if routing != RemoteRouting::default() {
-                        let previous = rec.clone();
-                        rec.folder_channels = routing.folder_channels.clone();
-                        rec.known_channels = routing.known_channels.clone();
-                        *lock(&d.rec) = rec.clone();
-                        if let Err(error) = self.save() {
-                            *lock(&d.rec) = previous.clone();
-                            return Err(error);
-                        }
-                        *lock(&d.routing) = routing.clone();
-                        storage.configure_routes(&routing.folder_channels, &routing.known_channels);
-                    }
+            let store = SnapshotStore::new(storage.clone(), run.key.clone())
+                .with_trusted_legacy_routing(RemoteRouting {
+                    folder_channels: rec.folder_channels.clone(),
+                    known_channels: rec.known_channels.clone(),
+                });
+            match store.restore_to_with_routing(&staged).await {
+                Ok((_, routing, restored_head_id)) => {
+                    let bytes = std::fs::read(&staged)
+                        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                    rec.folder_channels = routing.folder_channels.clone();
+                    rec.known_channels = routing.known_channels.clone();
+                    storage.configure_routes(&rec.folder_channels, &rec.known_channels);
+                    *lock(&d.rec) = rec.clone();
+                    *lock(&d.routing) = routing;
+                    save_snapshot_cursor(
+                        &self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
+                        &SnapshotCursor {
+                            head_message_id: Some(restored_head_id),
+                            catalog_hash: Some(hash_hex(&bytes)),
+                            ..SnapshotCursor::default()
+                        },
+                    )
+                    .map_err(|e| err(ErrorCode::Internal, e))?;
+                    self.save()?;
                     std::fs::create_dir_all(&root)
                         .and_then(|()| install_catalog(&root, &staged))
                         .map_err(|e| {
@@ -723,23 +1506,38 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         .await
         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
         .map_err(core_err)?;
+        // before anything can process deletions: parts retained snapshots reference must stay
+        volume
+            .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
+            .map_err(core_err)?;
         let mounter = self.mounter.clone();
         let (vol2, opts) = (volume.clone(), rec.options.clone());
         let mount = tokio::task::spawn_blocking(move || mounter.mount(vol2, &opts))
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
             .map_err(|e| err(ErrorCode::Internal, format!("mount failed: {e}")))?;
+        let snap = SnapCtx {
+            volume: volume.clone(),
+            storage: storage.clone(),
+            key: run.key.clone(),
+            key_envelope: std::fs::read(self.paths.drive_dir(&rec.id).join("key.bin")).ok(),
+            tmp: self.paths.tmp_dir(),
+            ledger: self.ledger_path(&rec.id),
+            cursor_file: self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
+            pending_publish_file: self
+                .paths
+                .drive_dir(&rec.id)
+                .join("snapshot-publish.pending.json"),
+            conflicts: self.paths.drive_dir(&rec.id).join("conflicts"),
+            lock: d.snap.clone(),
+            routing: d.routing.clone(),
+        };
         let tasks = self.spawn_background(
             &rec.id,
             volume.clone(),
-            storage.clone(),
-            run.key.clone(),
+            snap,
             cancel.clone(),
-            SnapshotControl {
-                interval: d.snapshot_interval.subscribe(),
-                routing: d.routing.clone(),
-                publication: d.snap.clone(),
-            },
+            d.snapshot_interval.subscribe(),
         );
         run.volume = Some(volume);
         run.storage = Some(storage);
@@ -759,19 +1557,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         &self,
         id: &str,
         volume: Vol<T>,
-        storage: TelegramStorage<T>,
-        key: Option<MasterKey>,
+        snap: SnapCtx<T>,
         cancel: CancellationToken,
-        snapshot: SnapshotControl,
+        mut snapshot_interval: watch::Receiver<Duration>,
     ) -> Vec<JoinHandle<()>> {
-        let SnapshotControl {
-            interval,
-            routing,
-            publication,
-        } = snapshot;
-        let mut snapshot_interval = interval;
-        let snap = publication;
-        let (tick, purge_every) = (self.timings.tick, self.timings.purge_every);
+        // Sub-second timings exist only for tests; they replace the per-drive interval, which
+        // production values never go below `MIN_SNAPSHOT_INTERVAL_SECS`.
+        let test_snapshot_every = (self.timings.snapshot_every < Duration::from_secs(1))
+            .then_some(self.timings.snapshot_every);
+        let (tick, purge_every, remote_check_every) = (
+            self.timings.tick,
+            self.timings.purge_every,
+            self.timings
+                .remote_check_every
+                .max(Duration::from_millis(1)),
+        );
         let (events, id_s) = (self.events.clone(), id.to_owned());
         let (vol, c) = (volume.clone(), cancel.clone());
         let work = tokio::spawn(async move {
@@ -806,89 +1606,115 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
         });
-        let snap = {
-            let tmp = self.paths.tmp_dir();
-            let (events, id_s, vol) = (self.events.clone(), id.to_owned(), volume);
-            let (routing, snap) = (routing, snap);
+        let snap_publish = snap.clone();
+        let snapshot_task = {
+            let (events, id_s) = (self.events.clone(), id.to_owned());
+            let cancel = cancel.clone();
             tokio::spawn(async move {
-                let _ = std::fs::create_dir_all(&tmp);
-                let store = SnapshotStore::new(storage, key);
-                let mut every = *snapshot_interval.borrow_and_update();
+                let mut every =
+                    test_snapshot_every.unwrap_or_else(|| *snapshot_interval.borrow_and_update());
                 loop {
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => return,
                         changed = snapshot_interval.changed() => {
                             if changed.is_err() { return; }
-                            every = *snapshot_interval.borrow_and_update();
+                            every = test_snapshot_every
+                                .unwrap_or_else(|| *snapshot_interval.borrow_and_update());
                             continue;
                         }
                         () = tokio::time::sleep(every) => {}
                     }
-                    let _snapshot = snap.lock().await;
-                    let (vol, tmp) = (vol.clone(), tmp.clone());
-                    let bytes =
-                        tokio::task::spawn_blocking(move || catalog_bytes(&vol, &tmp)).await;
-                    let result = match bytes {
-                        Ok(Ok(bytes)) => {
-                            let routing = lock(&routing).clone();
-                            store.publish_with_routing(&bytes, routing).await
+                    match snap_publish.publish().await {
+                        Ok(SnapshotPublish::Published(h)) => {
+                            tracing::info!("snapshot {} of {id_s} published", h.seq)
                         }
-                        Ok(Err(error)) => {
-                            tracing::warn!("snapshot of {id_s} failed: {error}");
+                        Ok(SnapshotPublish::Conflict(conflict)) => {
+                            let message = conflict.message();
+                            tracing::warn!("{message}");
                             let _ = events.send(Event::Notice {
                                 drive: Some(id_s.clone()),
-                                message: format!("snapshot failed: {error}"),
+                                message,
                             });
-                            continue;
                         }
-                        Err(error) => {
-                            tracing::warn!("snapshot of {id_s} failed: {error}");
+                        Err(e) => {
+                            tracing::warn!("snapshot of {id_s} failed: {e}");
                             let _ = events.send(Event::Notice {
                                 drive: Some(id_s.clone()),
-                                message: format!("snapshot failed: {error}"),
-                            });
-                            continue;
-                        }
-                    };
-                    match result {
-                        Ok(head) => tracing::info!("snapshot {} of {id_s} published", head.seq),
-                        Err(error) => {
-                            tracing::warn!("snapshot of {id_s} failed: {error}");
-                            let _ = events.send(Event::Notice {
-                                drive: Some(id_s.clone()),
-                                message: format!("snapshot failed: {error}"),
+                                message: format!("snapshot failed: {e}"),
                             });
                         }
                     }
                 }
             })
         };
-        vec![work, snap]
+        let remote_watch = {
+            let (events, id_s, cancel) = (self.events.clone(), id.to_owned(), cancel.clone());
+            let snap = snap.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(remote_check_every) => {}
+                    }
+                    match snap.check_remote().await {
+                        Ok(Some(conflict)) => {
+                            let message = conflict.message();
+                            tracing::warn!("{message}");
+                            let _ = events.send(Event::Notice {
+                                drive: Some(id_s.clone()),
+                                message,
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::warn!("remote snapshot check on {id_s} failed: {error}")
+                        }
+                    }
+                }
+            })
+        };
+        vec![work, snapshot_task, remote_watch]
     }
 
-    /// Stop background work, unmount, then try one last upload pass within `budget`.
-    async fn stop_drive(d: &Arc<Drive<T>>, budget: Duration) -> bool {
+    /// Stop background work, unmount, then try one last upload pass within `budget`. If background
+    /// work or the unmount does not finish in time, it keeps running and is waited for by the next
+    /// call; the volume stays in place meanwhile (the mount still serves it).
+    async fn stop_drive(d: &Arc<Drive<T>>, budget: Duration) -> Stop {
         let deadline = Instant::now() + budget;
         let mut run = d.run.lock().await;
         if let Some(c) = run.cancel.take() {
             c.cancel();
         }
-        for t in run.tasks.drain(..) {
+        let mut tasks = std::mem::take(&mut run.tasks).into_iter();
+        while let Some(mut t) = tasks.next() {
             let left = deadline.saturating_duration_since(Instant::now());
-            if tokio::time::timeout(left, t).await.is_err() {
-                tracing::warn!("a background task did not stop in time");
+            if tokio::time::timeout(left, &mut t).await.is_err() {
+                tracing::warn!("a background task did not stop in time; still in progress");
+                run.tasks.push(t);
+                run.tasks.extend(tasks);
+                return Stop::InProgress;
             }
         }
         let mut drained = true;
-        if let Some(mut m) = run.mount.take() {
+        let pending = match run.mount.take() {
+            Some(mut m) => {
+                let point = m.mount_point();
+                let left = deadline.saturating_duration_since(Instant::now());
+                Some((point, tokio::task::spawn_blocking(move || m.unmount(left))))
+            }
+            None => run.unmounting.take(),
+        };
+        if let Some((point, mut task)) = pending {
             let left = deadline.saturating_duration_since(Instant::now());
-            let r =
-                tokio::time::timeout(left, tokio::task::spawn_blocking(move || m.unmount(left)))
-                    .await;
-            drained = matches!(r, Ok(Ok(true)));
-            if r.is_err() {
-                tracing::warn!("unmount did not finish in time");
+            match tokio::time::timeout(left, &mut task).await {
+                Ok(r) => drained = matches!(r, Ok(true)),
+                Err(_) => {
+                    tracing::warn!("unmount of {point} did not finish in time; still in progress");
+                    run.unmounting = Some((point, task));
+                    return Stop::InProgress;
+                }
             }
         }
         if let Some(vol) = run.volume.take() {
@@ -903,21 +1729,30 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Some(c) = run.storage_cancel.take() {
             c.cancel();
         }
-        drained
+        Stop::Done { drained }
     }
 
-    /// Graceful shutdown: every drive is flushed and unmounted within `timings.shutdown_timeout`.
+    /// Graceful shutdown: stop background work and wait until every drive is unmounted.
+    /// `shutdown_timeout` bounds each wait attempt; unlike manual unmount, process shutdown has no
+    /// later caller to resume an in-progress stop, so it keeps waiting before returning.
     pub async fn shutdown(&self) {
+        self.request_gate.close();
         self.shutting_down.cancel();
-        if let Some(q) = lock(&self.qr).take() {
-            q.cancel();
-        }
+        self.request_gate.drain().await;
+        self.stop_qr().await;
         let all: Vec<_> = lock(&self.drives).values().cloned().collect();
         let budget = self.timings.shutdown_timeout;
         // Drives are independent: stop them in parallel, each within the full budget.
         let mut set = tokio::task::JoinSet::new();
         for d in all {
-            set.spawn(async move { Self::stop_drive(&d, budget).await });
+            set.spawn(async move {
+                loop {
+                    match Self::stop_drive(&d, budget).await {
+                        Stop::Done { .. } => break,
+                        Stop::InProgress => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                }
+            });
         }
         while set.join_next().await.is_some() {}
         tracing::info!("agent stopped");
@@ -925,23 +1760,39 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     // ----- request handlers -----
 
+    fn mount_point_taken(drives: &BTreeMap<String, Arc<Drive<T>>>, mount_point: &str) -> bool {
+        drives.values().any(|d| {
+            lock(&d.rec)
+                .options
+                .mount_point
+                .eq_ignore_ascii_case(mount_point)
+        })
+    }
+
+    fn channel_taken(drives: &BTreeMap<String, Arc<Drive<T>>>, channel_id: i64) -> bool {
+        drives
+            .values()
+            .any(|d| lock(&d.rec).channel_id == channel_id)
+    }
+
     async fn add_drive(&self, a: AddDrive) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
+        if Self::mount_point_taken(&lock(&self.drives), &a.options.mount_point) {
+            return Err(err(
+                ErrorCode::Conflict,
+                "another drive already uses that mount point",
+            ));
+        }
+        if a.channel
+            .is_some_and(|id| Self::channel_taken(&lock(&self.drives), id))
         {
-            let drives = lock(&self.drives);
-            if drives.values().any(|d| {
-                lock(&d.rec)
-                    .options
-                    .mount_point
-                    .eq_ignore_ascii_case(&a.options.mount_point)
-            }) {
-                return Err(err(
-                    ErrorCode::Conflict,
-                    "another drive already uses that mount point",
-                ));
-            }
+            return Err(err(
+                ErrorCode::Conflict,
+                "another drive already uses that Telegram channel",
+            ));
         }
         let cm = ChannelManager::new(self.transport.clone());
+        let fresh_channel = a.channel.is_none();
         let channel = match a.channel {
             Some(id) => {
                 let found = cm
@@ -989,18 +1840,47 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             folder_channels: BTreeMap::new(),
             known_channels: Vec::new(),
         };
-        let (snapshot_interval, _) =
-            watch::channel(Duration::from_secs(rec.snapshot_interval_secs));
-        let routing = RemoteRouting::default();
-        let d = Arc::new(Drive {
-            rec: Mutex::new(rec.clone()),
-            routing: Arc::new(Mutex::new(routing)),
-            run: tokio::sync::Mutex::new(Running::empty()),
-            snap: Arc::new(tokio::sync::Mutex::new(())),
-            snapshot_interval,
-        });
-        lock(&self.drives).insert(rec.id.clone(), d.clone());
-        self.save()?;
+        if fresh_channel {
+            // a channel made just now holds no snapshot: nothing needs to be kept for one
+            if let Err(e) = Ledger::default().save(&self.ledger_path(&rec.id)) {
+                tracing::warn!("cannot write the snapshot ledger of {}: {e}", rec.id);
+            }
+        }
+        let d = Arc::new(Drive::new(rec.clone(), None));
+        if fresh_channel {
+            lock(&self.reserved_channels).insert(channel.id);
+        }
+        let registered = self.register_drive(d.clone(), fresh_channel);
+        if let Err(error) = registered {
+            if fresh_channel {
+                // The reservation is still held, so nobody can register this channel now:
+                // delete it only if no registered drive got it before the reservation.
+                if Self::channel_taken(&lock(&self.drives), channel.id) {
+                    tracing::warn!(
+                        "keeping channel {}: another drive registered it first",
+                        channel.id
+                    );
+                } else if let Err(cleanup_error) = self.transport.delete_channel(channel).await {
+                    tracing::error!(
+                        "cannot delete unregistered channel {} after AddDrive failed: {cleanup_error}",
+                        channel.id
+                    );
+                }
+                if let Err(cleanup_error) = std::fs::remove_file(self.ledger_path(&rec.id))
+                    && cleanup_error.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::warn!(
+                        "cannot remove snapshot ledger for failed drive {}: {cleanup_error}",
+                        rec.id
+                    );
+                }
+                lock(&self.reserved_channels).remove(&channel.id);
+            }
+            return Err(error);
+        }
+        if fresh_channel {
+            lock(&self.reserved_channels).remove(&channel.id);
+        }
         let info = self.info(&d).await;
         self.emit(Event::Drive(info.clone()));
         Ok(ResponseBody::Drive(info))
@@ -1008,12 +1888,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn remove_drive(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         let d = self.need_drive(id)?;
-        if d.run.lock().await.mount.is_some() {
+        let mut run = d.run.lock().await;
+        if run.removed {
+            return Err(err(ErrorCode::NotFound, "no such drive"));
+        }
+        if run.active() {
             return Err(err(ErrorCode::Conflict, "unmount the drive first"));
         }
+        // Marked and unregistered under the lifecycle lock, so a Mount that already holds this
+        // drive sees `removed` instead of mounting a drive nobody can list or shut down.
         // Only the registration goes away. Local files stay: they may hold data that was never confirmed remotely.
-        lock(&self.drives).remove(id);
-        self.save()?;
+        run.removed = true;
+        let removed = lock(&self.drives).remove(id);
+        if let Err(e) = self.save() {
+            run.removed = false;
+            if let Some(removed) = removed {
+                lock(&self.drives).insert(id.to_owned(), removed);
+            }
+            return Err(e);
+        }
         Ok(ResponseBody::Ack)
     }
 
@@ -1075,7 +1968,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     ) -> Result<ResponseBody, ErrorBody> {
         let d = self.need_drive(id)?;
         let mut run = d.run.lock().await;
-        if run.mount.is_some() {
+        if run.active() {
             return Err(err(
                 ErrorCode::Conflict,
                 "unmount the drive before changing encryption",
@@ -1087,21 +1980,47 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 return Err(err(ErrorCode::BadRequest, "a password is required"));
             }
             let kdf = self.timings.kdf;
-            // First time: create the key. Afterwards the same password re-enables it.
-            let key = match create_key(&ks, password.expose(), kdf) {
-                Ok(k) => k,
-                Err(CoreError::AlreadyExists) => {
-                    unlock_key(&ks, password.expose()).map_err(core_err)?
+            // Reuse the password-wrapped key published with an encrypted snapshot when this
+            // drive was adopted on a new device. Generate a key only for a new volume.
+            let key = match ks.load().map_err(core_err)? {
+                Some(_) => unlock_key(&ks, password.expose()).map_err(core_err)?,
+                None => {
+                    let rec = lock(&d.rec).clone();
+                    let storage = TelegramStorage::new(
+                        self.transport.clone(),
+                        Self::channel_of(&rec),
+                        StorageConfig::default(),
+                        CancellationToken::new(),
+                    );
+                    let latest = SnapshotStore::new(storage, None)
+                        .latest()
+                        .await
+                        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                    if let Some((_, head)) = latest.filter(|(_, head)| head.encrypted) {
+                        let blob = head.key_envelope.ok_or_else(|| {
+                            err(
+                                ErrorCode::Conflict,
+                                "the encrypted snapshot has no recoverable master key; use the original device to publish a recovery envelope",
+                            )
+                        })?;
+                        let remote_key = MemoryKeyStore::new();
+                        remote_key.save(&blob).map_err(core_err)?;
+                        let key = unlock_key(&remote_key, password.expose()).map_err(core_err)?;
+                        ks.save(&blob).map_err(core_err)?;
+                        key
+                    } else {
+                        create_key(&ks, password.expose(), kdf).map_err(core_err)?
+                    }
                 }
-                Err(e) => return Err(core_err(e)),
             };
             run.key = Some(key);
         } else {
-            if lock(&d.rec).encrypted || run.key.is_some() || ks.load().map_err(core_err)?.is_some()
-            {
+            if lock(&d.rec).encrypted_data {
+                // Volumes read encrypted parts (and snapshots) only with the key: dropping it would
+                // make the files written so far unreadable.
                 return Err(err(
                     ErrorCode::Conflict,
-                    "encryption cannot be disabled because the drive may contain encrypted files",
+                    "the drive already holds encrypted data that only its key can read; encryption cannot be turned off",
                 ));
             }
             run.key = None;
@@ -1116,25 +2035,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn snapshot_now(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
         let d = self.need_drive(id)?;
-        let (vol, storage, key) = {
-            let r = d.run.lock().await;
-            match (&r.volume, &r.storage) {
-                (Some(v), Some(s)) => (v.clone(), s.clone(), r.key.clone()),
-                _ => return Err(err(ErrorCode::Conflict, "the drive is not mounted")),
+        // The lifecycle lock stays held while publishing, so an Unmount cannot finish (and let the
+        // drive be restored) in the middle of a manual snapshot.
+        let run = d.run.lock().await;
+        let ctx = self
+            .snap_ctx(&d, &run)
+            .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
+        let head = match ctx
+            .publish()
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e))?
+        {
+            SnapshotPublish::Published(head) => *head,
+            SnapshotPublish::Conflict(conflict) => {
+                return Err(err(ErrorCode::Conflict, conflict.message()));
             }
         };
-        let _snapshot = d.snap.lock().await;
-        let tmp = self.paths.tmp_dir();
-        std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        let bytes = tokio::task::spawn_blocking(move || catalog_bytes(&vol, &tmp))
-            .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
-            .map_err(|e| err(ErrorCode::Internal, e))?;
-        let routing = lock(&d.routing).clone();
-        let head = SnapshotStore::new(storage, key)
-            .publish_with_routing(&bytes, routing)
-            .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         Ok(ResponseBody::Snapshot(SnapshotInfo {
             message_id: head.snapshot.msg,
             size: head.snapshot.len,
@@ -1144,9 +2060,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn restore_catalog(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
         let d = self.need_drive(id)?;
-        let mut rec = lock(&d.rec).clone();
+        let rec = lock(&d.rec).clone();
         let run = d.run.lock().await;
-        if run.mount.is_some() {
+        if run.active() {
             return Err(err(
                 ErrorCode::Conflict,
                 "unmount the drive before restoring",
@@ -1156,6 +2072,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             return Err(err(ErrorCode::Locked, "unlock the drive first"));
         }
         let root = self.paths.drive_dir(id).join("vol");
+        if pending_restore_path(&root).exists() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "an interrupted catalog restore must be recovered by restarting the agent",
+            ));
+        }
         // Never replace a catalog that describes data not yet confirmed remotely.
         if root.join("catalog.db").exists() {
             let r2 = root.clone();
@@ -1194,91 +2116,178 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             StorageConfig::default(),
             CancellationToken::new(),
         );
-        storage.configure_routes(&rec.folder_channels, &rec.known_channels);
         let tmp = self.paths.tmp_dir();
         std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         let staged = tmp.join(format!("restore-{id}.db"));
         let _ = std::fs::remove_file(&staged);
-        let (_, routing) = SnapshotStore::new(storage, run.key.clone())
+        let (_, routing, restored_head_id) = SnapshotStore::new(storage, run.key.clone())
+            .with_trusted_legacy_routing(RemoteRouting {
+                folder_channels: rec.folder_channels.clone(),
+                known_channels: rec.known_channels.clone(),
+            })
             .restore_to_with_routing(&staged)
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        let update_routes = routing != RemoteRouting::default();
-        let previous = rec.clone();
-        let previous_routing = RemoteRouting {
-            folder_channels: rec.folder_channels.clone(),
-            known_channels: rec.known_channels.clone(),
+
+        std::fs::create_dir_all(&root).map_err(|e| {
+            err(
+                ErrorCode::Internal,
+                format!("could not prepare volume directory for restore: {e}"),
+            )
+        })?;
+        let pending_catalog = pending_catalog_path(&root);
+        remove_if_present(&pending_catalog).map_err(|e| {
+            err(
+                ErrorCode::Internal,
+                format!("could not clear stale staged catalog: {e}"),
+            )
+        })?;
+        std::fs::copy(&staged, &pending_catalog)
+            .and_then(|_| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&pending_catalog)?
+                    .sync_all()
+            })
+            .map_err(|e| {
+                err(
+                    ErrorCode::Internal,
+                    format!("could not persist staged catalog for restore: {e}"),
+                )
+            })?;
+        let snapshot_bytes = std::fs::read(&pending_catalog).map_err(|e| {
+            err(
+                ErrorCode::Internal,
+                format!("could not verify staged catalog for restore: {e}"),
+            )
+        })?;
+        let pending = PendingRestore {
+            version: 1,
+            head_message_id: Some(restored_head_id),
+            catalog_hash: hash_hex(&snapshot_bytes),
+            folder_channels: routing.folder_channels.clone(),
+            known_channels: routing.known_channels.clone(),
         };
-        if update_routes {
-            rec.folder_channels = routing.folder_channels.clone();
-            rec.known_channels = routing.known_channels.clone();
-            *lock(&d.rec) = rec.clone();
-            if let Err(error) = self.save() {
-                *lock(&d.rec) = previous.clone();
-                return Err(error);
-            }
-            *lock(&d.routing) = routing.clone();
+        if let Err(e) = save_pending_restore(&root, &pending) {
+            let _ = discard_pending_restore(&root);
+            let _ = std::fs::remove_file(&staged);
+            return Err(err(
+                ErrorCode::Internal,
+                format!("could not persist catalog restore journal: {e}"),
+            ));
         }
-        std::fs::create_dir_all(&root).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        if let Err(error) = install_catalog(&root, &staged) {
-            if update_routes {
-                *lock(&d.rec) = previous.clone();
-                *lock(&d.routing) = previous_routing;
-                if let Err(rollback_error) = self.save() {
+
+        // Persist the routes from the same snapshot as the staged catalog before exposing the
+        // restored catalog to the next mount. The on-disk journal makes this pair recoverable if
+        // the process stops before installation completes.
+        let mut restored_rec = rec.clone();
+        restored_rec.folder_channels = routing.folder_channels.clone();
+        restored_rec.known_channels = routing.known_channels.clone();
+        *lock(&d.rec) = restored_rec;
+        if let Err(e) = self.save() {
+            *lock(&d.rec) = rec;
+            return Err(err(
+                ErrorCode::Internal,
+                format!(
+                    "could not persist routes for catalog restore: {}",
+                    e.message
+                ),
+            ));
+        }
+        let installed = install_catalog(&root, &pending_catalog);
+        if let Err(e) = installed {
+            *lock(&d.rec) = rec.clone();
+            if let Err(rollback) = self.save() {
+                return Err(err(
+                    ErrorCode::Internal,
+                    format!(
+                        "could not install the restored catalog ({e}); could not restore its route record ({})",
+                        rollback.message
+                    ),
+                ));
+            }
+            if root.join("catalog.db").exists() {
+                if let Err(cleanup) = discard_pending_restore(&root) {
                     return Err(err(
                         ErrorCode::Internal,
                         format!(
-                            "catalog restore failed ({error}); route rollback also failed ({})",
-                            rollback_error.message
+                            "could not install the restored catalog ({e}); could not clear its recovery journal ({cleanup})"
                         ),
                     ));
                 }
             }
-            return Err(err(ErrorCode::Internal, error.to_string()));
+            let _ = std::fs::remove_file(&staged);
+            return Err(err(
+                ErrorCode::Internal,
+                format!("could not install the restored catalog (the current one is kept): {e}"),
+            ));
         }
+        *lock(&d.routing) = routing;
+        save_snapshot_cursor(
+            &self.paths.drive_dir(id).join("snapshot-state.json"),
+            &SnapshotCursor {
+                head_message_id: Some(restored_head_id),
+                catalog_hash: Some(hash_hex(&snapshot_bytes)),
+                ..SnapshotCursor::default()
+            },
+        )
+        .map_err(|e| {
+            err(
+                ErrorCode::Internal,
+                format!("could not persist restore cursor: {e}"),
+            )
+        })?;
+        clear_pending_restore(&root).map_err(|e| {
+            err(
+                ErrorCode::Internal,
+                format!("catalog restored, but its recovery journal could not be cleared: {e}"),
+            )
+        })?;
+        *lock(&d.restore_error) = None;
+        let _ = std::fs::remove_file(&staged);
         let _ = std::fs::remove_dir_all(root.join("cache")); // cache files belonged to the old catalog
         tracing::info!("catalog of drive {id} restored from the remote snapshot");
         Ok(ResponseBody::Ack)
     }
 }
 
-/// Paths of the nodes in `ids`, found by walking the tree (rare, user-driven action).
-/// Set the active catalog and its SQLite sidecars aside as `*.before-restore`, then install the
-/// verified staged database. If any move fails, restore everything already moved so a mount never
-/// sees a missing or half-replaced catalog.
-fn install_catalog(root: &Path, staged: &Path) -> std::io::Result<()> {
+/// Set the active catalog and its SQLite sidecars aside as `*.before-restore`, then move `staged`
+/// in as `catalog.db`. If any step fails, whatever was already moved is put back, so the active
+/// catalog stays in use (a missing catalog.db would make the next mount start an empty one).
+fn install_catalog(root: &std::path::Path, staged: &std::path::Path) -> std::io::Result<()> {
     use std::path::PathBuf;
     fn roll_back(moved: &[(PathBuf, PathBuf)]) {
         for (from, to) in moved.iter().rev() {
-            if let Err(error) = std::fs::rename(to, from) {
+            if let Err(e) = std::fs::rename(to, from) {
                 tracing::error!(
-                    "could not move {} back to {}: {error}",
+                    "could not move {} back to {}: {e}",
                     to.display(),
                     from.display()
                 );
             }
         }
     }
-    let mut moved = Vec::new();
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for ext in ["", "-wal", "-shm"] {
         let from = root.join(format!("catalog.db{ext}"));
         if !from.exists() {
             continue;
         }
         let to = root.join(format!("catalog.db{ext}.before-restore"));
-        if let Err(error) = std::fs::rename(&from, &to) {
+        if let Err(e) = std::fs::rename(&from, &to) {
             roll_back(&moved);
-            return Err(error);
+            return Err(e);
         }
         moved.push((from, to));
     }
-    if let Err(error) = std::fs::rename(staged, root.join("catalog.db")) {
+    if let Err(e) = std::fs::rename(staged, root.join("catalog.db")) {
         roll_back(&moved);
-        return Err(error);
+        return Err(e);
     }
     Ok(())
 }
 
+/// Paths of the nodes in `ids`, found by walking the tree (rare, user-driven action).
 fn paths_of<S: telefs_core::storage::RemoteStorage>(
     vol: &Volume<S>,
     ids: &HashSet<u64>,
@@ -1308,15 +2317,32 @@ fn paths_of<S: telefs_core::storage::RemoteStorage>(
     out
 }
 
+fn path_for_node<S: telefs_core::storage::RemoteStorage>(
+    vol: &Volume<S>,
+    id: telefs_core::catalog::NodeId,
+) -> Option<String> {
+    let node = vol.stat_id(id).ok()?;
+    if node.parent != Some(telefs_core::catalog::ROOT_ID)
+        || node.kind != telefs_core::catalog::NodeKind::Dir
+    {
+        return None;
+    }
+    Some(format!("/{}", node.name))
+}
+
 impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
     async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+        let _request = self
+            .request_gate
+            .enter()
+            .ok_or_else(|| err(ErrorCode::Conflict, "agent is shutting down"))?;
         use RequestBody::*;
         match body {
             Status => {
                 let all: Vec<_> = lock(&self.drives).values().cloned().collect();
                 let mut mounted = 0;
                 for d in &all {
-                    if d.run.lock().await.mount.is_some() {
+                    if d.run.lock().await.active() {
                         mounted += 1;
                     }
                 }
@@ -1346,29 +2372,41 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             Unmount { drive } => {
                 let d = self.need_drive(&drive)?;
-                Self::stop_drive(&d, self.timings.shutdown_timeout).await;
+                let stop = Self::stop_drive(&d, self.timings.shutdown_timeout).await;
                 self.emit_drive(&d).await;
+                if stop == Stop::InProgress {
+                    return Err(err(
+                        ErrorCode::Conflict,
+                        "the unmount is still in progress (files may be open); unmount again to wait for it",
+                    ));
+                }
                 Ok(ResponseBody::Drive(self.info(&d).await))
             }
             AuthStatus => Ok(ResponseBody::Auth(map_auth(&self.auth.state()))),
             AuthStartQr => {
+                let _auth_transition = self.auth_transition.lock().await;
+                self.stop_qr().await;
                 let token = CancellationToken::new();
-                if let Some(old) = lock(&self.qr).replace(token.clone()) {
-                    old.cancel();
-                }
                 let auth = self.auth.clone();
                 let ev = self.events.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = auth.run_qr(&token).await {
+                let task_token = token.clone();
+                let task = tokio::spawn(async move {
+                    if let Err(e) = auth.run_qr(&task_token).await {
                         let _ = ev.send(Event::Notice {
                             drive: None,
                             message: format!("QR login: {e}"),
                         });
                     }
                 });
+                *lock(&self.qr) = Some(QrRun {
+                    cancel: token,
+                    task,
+                });
                 Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
             }
             AuthRequestCode { phone } => {
+                let _auth_transition = self.auth_transition.lock().await;
+                self.stop_qr().await;
                 self.auth
                     .request_code(phone.expose())
                     .await
@@ -1376,6 +2414,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
             }
             AuthSubmitCode { code } => {
+                let _auth_transition = self.auth_transition.lock().await;
+                self.stop_qr().await;
                 self.auth
                     .submit_code(code.expose())
                     .await
@@ -1383,6 +2423,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
             }
             AuthSubmitPassword { password } => {
+                let _auth_transition = self.auth_transition.lock().await;
+                self.stop_qr().await;
                 self.auth
                     .submit_password(password.expose())
                     .await
@@ -1390,11 +2432,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
             }
             AuthLogout => {
+                let _auth_transition = self.auth_transition.lock().await;
+                self.stop_qr().await;
                 self.auth
                     .logout()
                     .await
                     .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-                self.clear_imported_chats()?;
                 Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
             }
             Transfers { drive } => self.transfers(drive).await,
@@ -1438,17 +2481,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             UnlockDrive { drive, password } => {
                 let d = self.need_drive(&drive)?;
+                let mut run = d.run.lock().await;
                 if !lock(&d.rec).encrypted {
                     return Err(err(ErrorCode::Conflict, "the drive is not encrypted"));
                 }
                 let ks = FileKeyStore(self.paths.drive_dir(&drive).join("key.bin"));
                 let key = unlock_key(&ks, password.expose()).map_err(core_err)?;
-                d.run.lock().await.key = Some(key);
+                run.key = Some(key);
+                drop(run);
                 self.emit_drive(&d).await;
                 Ok(ResponseBody::Drive(self.info(&d).await))
             }
             SnapshotNow { drive } => self.snapshot_now(&drive).await,
             RestoreCatalog { drive } => self.restore_catalog(&drive).await,
+            ListAvailableChats => self.list_available_chats().await,
+            ImportChat { chat_id } => self.import_chat(chat_id).await,
+            ListImportedChats => Ok(self.list_imported_chats()),
+            ListImportedChatDocuments { chat_id } => {
+                self.list_imported_chat_documents(chat_id).await
+            }
             SetSnapshotInterval {
                 drive,
                 interval_secs,
@@ -1459,24 +2510,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 chat_id,
             } => self.set_folder_channel(&drive, &folder, chat_id).await,
             ListFolderChannels { drive } => self.list_folder_channels(&drive).await,
-            ListAvailableChats => self.list_available_chats().await,
-            ImportChat { chat_id } => self.import_chat(chat_id).await,
-            ListImportedChats => {
-                self.require_login()?;
-                Ok(self.list_imported_chats())
-            }
-            ListImportedChatDocuments { chat_id } => {
-                self.list_imported_chat_documents(chat_id).await
-            }
             Diagnostics { max_lines } => Ok(ResponseBody::Logs {
                 lines: logging::tail(&self.paths.logs_dir(), max_lines as usize),
             }),
             Subscribe => Ok(ResponseBody::Subscribed), // answered by the server loop itself
-            Shutdown => {
-                self.shutting_down.cancel();
-                Ok(ResponseBody::Ack)
-            }
+            Shutdown => Ok(ResponseBody::Ack),
         }
+    }
+
+    fn shutdown_ack_sent(&self) {
+        self.shutting_down.cancel();
     }
 
     fn subscribe(&self) -> broadcast::Receiver<Event> {

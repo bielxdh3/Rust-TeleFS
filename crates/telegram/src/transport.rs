@@ -56,6 +56,9 @@ pub struct ChannelRef {
 pub struct ChannelRoute {
     pub dialog_id: i64,
     pub channel: ChannelRef,
+    /// Stable catalog identity of the mapped top-level directory. Missing on older routing data.
+    #[serde(default)]
+    pub node_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +125,8 @@ pub struct Message {
 pub struct DocumentUpload<'a> {
     pub channel: ChannelRef,
     pub file_id: i64,
+    /// Stable idempotency key for retries of this publication.
+    pub random_id: i64,
     pub total_parts: u32,
     /// `inputFileBig` (file above 10 MiB) instead of `inputFile`.
     pub big: bool,
@@ -177,6 +182,8 @@ pub trait Transport: Send + Sync + 'static {
         dialog: i64,
         limit: usize,
     ) -> impl Future<Output = TgResult<Vec<ChatDocument>>> + Send;
+    /// Delete a channel created by this request when its local registration cannot be committed.
+    fn delete_channel(&self, channel: ChannelRef) -> impl Future<Output = TgResult<()>> + Send;
     fn set_about(
         &self,
         channel: ChannelRef,
@@ -206,6 +213,12 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         id: i32,
     ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
+    /// Find a document whose caption contains the exact stable publication marker.
+    fn find_document_by_marker(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
     fn delete_messages(
         &self,
         channel: ChannelRef,
@@ -229,4 +242,17 @@ pub trait Transport: Send + Sync + 'static {
         offset: u64,
         limit: u32,
     ) -> impl Future<Output = TgResult<Vec<u8>>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChannelRoute;
+
+    #[test]
+    fn folder_routes_without_node_ids_remain_readable() {
+        let old = r#"{"dialog_id":123,"channel":{"id":-100123,"access_hash":456}}"#;
+        let route: ChannelRoute = serde_json::from_str(old).unwrap();
+        assert_eq!(route.dialog_id, 123);
+        assert_eq!(route.node_id, None);
+    }
 }

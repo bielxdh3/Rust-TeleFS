@@ -15,8 +15,8 @@ fn fx() -> Fx {
     let t = Arc::new(FakeTransport::new());
     let secrets = Arc::new(MemorySecretStore::new());
     let creds = ApiCreds {
-        api_id: 1,
-        api_hash: "hash".into(),
+        api_id: 12345,
+        api_hash: "0123456789abcdef0123456789abcdef".into(),
     };
     let t2 = t.clone();
     let clock: Clock = Arc::new(move || t2.now());
@@ -237,8 +237,8 @@ async fn logout_wipes_the_session_even_if_the_server_is_unreachable() {
     let f = fx();
     f.secrets.put(KEY_SESSION, b"auth-key").unwrap();
     ApiCreds {
-        api_id: 1,
-        api_hash: "hash".into(),
+        api_id: 12345,
+        api_hash: "0123456789abcdef0123456789abcdef".into(),
     }
     .save(&*f.secrets)
     .unwrap();
@@ -384,8 +384,8 @@ impl SecretStore for NoRemove {
 async fn logout_reports_logged_out_even_if_the_wipe_fails() {
     let t = Arc::new(FakeTransport::new());
     let creds = ApiCreds {
-        api_id: 1,
-        api_hash: "h".into(),
+        api_id: 12345,
+        api_hash: "0123456789abcdef0123456789abcdef".into(),
     };
     let auth = Auth::new(
         t.clone(),

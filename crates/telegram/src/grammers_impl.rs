@@ -213,6 +213,82 @@ fn messages_of(m: tl::enums::messages::Messages) -> Vec<tl::enums::Message> {
     }
 }
 
+const DOCUMENT_PAGE_SIZE: usize = 100;
+
+async fn collect_document_pages<F, Fut>(
+    limit: usize,
+    page_size: usize,
+    mut fetch: F,
+) -> crate::transport::TgResult<Vec<ChatDocument>>
+where
+    F: FnMut(i32, usize) -> Fut,
+    Fut: std::future::Future<
+            Output = crate::transport::TgResult<(Vec<ChatDocument>, usize, Option<i32>)>,
+        >,
+{
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let page_size = page_size.max(1);
+    let mut documents = Vec::new();
+    let mut offset_id = 0;
+    while documents.len() < limit {
+        let (mut page, message_count, last_message_id) = fetch(offset_id, page_size).await?;
+        documents.append(&mut page);
+        if documents.len() >= limit {
+            documents.truncate(limit);
+            break;
+        }
+        if message_count < page_size {
+            break;
+        }
+        let Some(next_offset) = last_message_id else {
+            break;
+        };
+        if offset_id != 0 && next_offset >= offset_id {
+            break;
+        }
+        offset_id = next_offset;
+    }
+    Ok(documents)
+}
+
+const PINNED_SEARCH_LIMIT: i32 = 20;
+
+fn collect_owned_channels(
+    dialogs: impl IntoIterator<Item = Option<ChannelRef>>,
+) -> Vec<ChannelRef> {
+    dialogs.into_iter().flatten().collect()
+}
+
+async fn collect_pinned_pages<F, Fut>(
+    page_size: usize,
+    mut fetch: F,
+) -> crate::transport::TgResult<Vec<Message>>
+where
+    F: FnMut(i32) -> Fut,
+    Fut: std::future::Future<Output = crate::transport::TgResult<Vec<Message>>>,
+{
+    let mut messages = Vec::new();
+    let mut offset_id = 0;
+    loop {
+        let page = fetch(offset_id).await?;
+        let page_len = page.len();
+        let Some(next_offset) = page.last().map(|message| message.id) else {
+            break;
+        };
+        if offset_id != 0 && next_offset >= offset_id {
+            break;
+        }
+        messages.extend(page);
+        if page_len < page_size {
+            break;
+        }
+        offset_id = next_offset;
+    }
+    Ok(messages)
+}
+
 fn updates_list(u: tl::enums::Updates) -> Vec<tl::enums::Update> {
     match u {
         tl::enums::Updates::Updates(u) => u.updates,
@@ -242,20 +318,39 @@ fn token_result(t: tl::enums::auth::LoginToken) -> LoginToken {
             dc: m.dc_id,
             token: m.token,
         },
-        tl::enums::auth::LoginToken::Success(s) => {
-            let dc = match s.authorization {
-                tl::enums::auth::Authorization::Authorization(a) => match a.user {
-                    tl::enums::User::User(u) => u.photo.and_then(|p| match p {
-                        tl::enums::UserProfilePhoto::Photo(p) => Some(p.dc_id),
-                        _ => None,
-                    }),
-                    _ => None,
-                },
-                _ => None,
-            };
-            LoginToken::Success { dc }
-        }
+        // The home DC is only known from where the token was imported (see `import_result`).
+        tl::enums::auth::LoginToken::Success(_) => LoginToken::Success { dc: None },
     }
+}
+
+/// A token imported on `dc`: when that succeeds the account lives there, whatever its profile
+/// (a user without a photo still has a home data center).
+fn import_result(dc: i32, t: tl::enums::auth::LoginToken) -> LoginToken {
+    match token_result(t) {
+        LoginToken::Success { .. } => LoginToken::Success { dc: Some(dc) },
+        other => other,
+    }
+}
+
+/// Record what an `importLoginToken` on `dc` means for the session's home data center: the
+/// account lives on `dc` when the import succeeds, and also when it stops at the 2FA password
+/// (`SESSION_PASSWORD_NEEDED`), since `account.getPassword` and `auth.checkPassword` must reach
+/// the data center that holds the pending login.
+async fn settle_import(
+    session: &MemSession,
+    dc: i32,
+    r: TgResult<tl::enums::auth::LoginToken>,
+) -> TgResult<LoginToken> {
+    let out = r.map(|t| import_result(dc, t));
+    let home = match &out {
+        Ok(LoginToken::Success { dc: Some(home) }) => Some(*home),
+        Err(e) if e.name() == Some("SESSION_PASSWORD_NEEDED") => Some(dc),
+        _ => None,
+    };
+    if let Some(home) = home {
+        let _ = session.set_home_dc_id(home).await;
+    }
+    out
 }
 
 pub struct GrammersTransport {
@@ -337,12 +432,8 @@ impl Transport for GrammersTransport {
             .client
             .invoke_in_dc(dc, &tl::functions::auth::ImportLoginToken { token })
             .await
-            .map_err(map_err)?;
-        let out = token_result(r);
-        if let LoginToken::Success { dc: Some(home) } = &out {
-            let _ = self.session.set_home_dc_id(*home).await;
-        }
-        Ok(out)
+            .map_err(map_err);
+        settle_import(&self.session, dc, r).await
     }
 
     async fn login_token_update(&self) {
@@ -458,25 +549,25 @@ impl Transport for GrammersTransport {
 
     async fn owned_channels(&self) -> TgResult<Vec<ChannelInfo>> {
         // Only the dialog list's channel entries are read, and only those we created.
-        let mut mine = Vec::new();
+        let mut candidate_dialogs = Vec::new();
         let mut dialogs = self.client.iter_dialogs();
-        let mut seen = 0;
         while let Some(d) = dialogs.next().await.map_err(map_err)? {
-            seen += 1;
-            if seen > 500 {
-                break;
-            }
-            if let grammers_client::peer::Peer::Channel(ch) = d.peer()
-                && ch.raw.creator
-                && ch.raw.broadcast
-                && let Some(access_hash) = ch.raw.access_hash
-            {
-                mine.push(ChannelRef {
-                    id: ch.raw.id,
-                    access_hash,
-                });
-            }
+            candidate_dialogs.push(
+                if let grammers_client::peer::Peer::Channel(ch) = d.peer()
+                    && ch.raw.creator
+                    && ch.raw.broadcast
+                    && let Some(access_hash) = ch.raw.access_hash
+                {
+                    Some(ChannelRef {
+                        id: ch.raw.id,
+                        access_hash,
+                    })
+                } else {
+                    None
+                },
+            );
         }
+        let mine = collect_owned_channels(candidate_dialogs);
         let mut out = Vec::new();
         for c in mine {
             let full = self
@@ -558,23 +649,49 @@ impl Transport for GrammersTransport {
                 break entry.peer_ref();
             }
         };
-        let mut messages = self.client.iter_messages(peer).limit(limit.min(2000));
-        let mut out = Vec::new();
-        while let Some(message) = messages.next().await.map_err(map_err)? {
-            if let Some(grammers_client::media::Media::Document(document)) = message.media() {
-                let name = document
-                    .name()
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("document-{}", message.id()));
-                out.push(ChatDocument {
-                    message_id: message.id(),
-                    name,
-                    size: document.size().unwrap_or_default() as u64,
-                });
-            }
-        }
-        Ok(out)
+        collect_document_pages(
+            limit,
+            DOCUMENT_PAGE_SIZE,
+            |offset_id, page_size| async move {
+                let mut messages = self
+                    .client
+                    .iter_messages(peer)
+                    .offset_id(offset_id)
+                    .limit(page_size);
+                let mut documents = Vec::new();
+                let mut message_count = 0;
+                let mut last_message_id = None;
+                while let Some(message) = messages.next().await.map_err(map_err)? {
+                    message_count += 1;
+                    last_message_id = Some(message.id());
+                    if let Some(grammers_client::media::Media::Document(document)) = message.media()
+                    {
+                        let name = document
+                            .name()
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("document-{}", message.id()));
+                        documents.push(ChatDocument {
+                            message_id: message.id(),
+                            name,
+                            size: document.size().unwrap_or_default() as u64,
+                        });
+                    }
+                }
+                Ok((documents, message_count, last_message_id))
+            },
+        )
+        .await
+    }
+
+    async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
+        self.client
+            .invoke(&tl::functions::channels::DeleteChannel {
+                channel: input_channel(channel),
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(())
     }
 
     async fn set_about(&self, channel: ChannelRef, about: &str) -> TgResult<()> {
@@ -654,8 +771,6 @@ impl Transport for GrammersTransport {
             video_timestamp: None,
             ttl_seconds: None,
         };
-        let mut rid = [0u8; 8];
-        getrandom::fill(&mut rid).map_err(|e| TgError::Other(e.to_string()))?;
         let updates = self
             .client
             .invoke(&tl::functions::messages::SendMedia {
@@ -670,7 +785,7 @@ impl Transport for GrammersTransport {
                 reply_to: None,
                 media: media.into(),
                 message: up.caption.to_owned(),
-                random_id: i64::from_le_bytes(rid),
+                random_id: up.random_id,
                 reply_markup: None,
                 entities: None,
                 schedule_date: None,
@@ -744,6 +859,44 @@ impl Transport for GrammersTransport {
         Ok(messages_of(r).into_iter().find_map(message_from))
     }
 
+    async fn find_document_by_marker(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> TgResult<Option<Message>> {
+        let r = self
+            .client
+            .invoke(&tl::functions::messages::Search {
+                peer: input_peer(channel),
+                q: marker.to_owned(),
+                from_id: None,
+                saved_peer_id: None,
+                saved_reaction: None,
+                top_msg_id: None,
+                filter: tl::types::InputMessagesFilterDocument {}.into(),
+                min_date: 0,
+                max_date: 0,
+                offset_id: 0,
+                add_offset: 0,
+                limit: 20,
+                max_id: 0,
+                min_id: 0,
+                hash: 0,
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(messages_of(r)
+            .into_iter()
+            .filter_map(message_from)
+            .find(|message| {
+                message.doc.is_some()
+                    && message
+                        .text
+                        .split_ascii_whitespace()
+                        .any(|word| word == marker)
+            }))
+    }
+
     async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {
         self.client
             .invoke(&tl::functions::channels::DeleteMessages {
@@ -770,31 +923,34 @@ impl Transport for GrammersTransport {
     }
 
     async fn pinned_messages(&self, channel: ChannelRef) -> TgResult<Vec<Message>> {
-        let r = self
-            .client
-            .invoke(&tl::functions::messages::Search {
-                peer: input_peer(channel),
-                q: String::new(),
-                from_id: None,
-                saved_peer_id: None,
-                saved_reaction: None,
-                top_msg_id: None,
-                filter: tl::types::InputMessagesFilterPinned {}.into(),
-                min_date: 0,
-                max_date: 0,
-                offset_id: 0,
-                add_offset: 0,
-                limit: 20,
-                max_id: 0,
-                min_id: 0,
-                hash: 0,
-            })
-            .await
-            .map_err(map_err)?;
-        Ok(messages_of(r)
-            .into_iter()
-            .filter_map(message_from)
-            .collect())
+        collect_pinned_pages(PINNED_SEARCH_LIMIT as usize, |offset_id| async move {
+            let r = self
+                .client
+                .invoke(&tl::functions::messages::Search {
+                    peer: input_peer(channel),
+                    q: String::new(),
+                    from_id: None,
+                    saved_peer_id: None,
+                    saved_reaction: None,
+                    top_msg_id: None,
+                    filter: tl::types::InputMessagesFilterPinned {}.into(),
+                    min_date: 0,
+                    max_date: 0,
+                    offset_id,
+                    add_offset: 0,
+                    limit: PINNED_SEARCH_LIMIT,
+                    max_id: 0,
+                    min_id: 0,
+                    hash: 0,
+                })
+                .await
+                .map_err(map_err)?;
+            Ok(messages_of(r)
+                .into_iter()
+                .filter_map(message_from)
+                .collect())
+        })
+        .await
     }
 
     async fn get_file(
@@ -850,6 +1006,85 @@ mod tests {
     use crate::secrets::MemorySecretStore;
 
     #[tokio::test]
+    async fn document_discovery_paginates_past_two_thousand_messages() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let documents = collect_document_pages(2001, 2000, move |offset, page_size| {
+            recorded.lock().unwrap().push(offset);
+            let page = if offset == 0 {
+                (1..=page_size)
+                    .map(|message_id| ChatDocument {
+                        message_id: message_id as i32,
+                        name: format!("doc-{message_id}"),
+                        size: 1,
+                    })
+                    .collect()
+            } else {
+                vec![ChatDocument {
+                    message_id: 0,
+                    name: "doc-2001".into(),
+                    size: 1,
+                }]
+            };
+            let count = page.len();
+            let last_id = if offset == 0 { Some(1) } else { Some(0) };
+            async move { Ok((page, count, last_id)) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(documents.len(), 2001);
+        assert_eq!(*requests.lock().unwrap(), vec![0, 1]);
+    }
+
+    #[tokio::test]
+    async fn pinned_message_search_reads_past_the_first_page() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let messages = collect_pinned_pages(20, move |offset| {
+            recorded.lock().unwrap().push(offset);
+            let page = if offset == 0 {
+                (2..=21)
+                    .rev()
+                    .map(|id| Message {
+                        id,
+                        text: String::new(),
+                        doc: None,
+                    })
+                    .collect()
+            } else {
+                vec![Message {
+                    id: 1,
+                    text: String::new(),
+                    doc: None,
+                }]
+            };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(messages.len(), 21, "the head may follow the first page");
+        assert_eq!(*requests.lock().unwrap(), vec![0, 2]);
+    }
+
+    #[test]
+    fn owned_channel_discovery_includes_dialogs_after_the_first_five_hundred() {
+        let dialogs = std::iter::repeat_n(None, 500).chain(std::iter::once(Some(ChannelRef {
+            id: 77,
+            access_hash: 88,
+        })));
+
+        assert_eq!(
+            collect_owned_channels(dialogs),
+            vec![ChannelRef {
+                id: 77,
+                access_hash: 88,
+            }]
+        );
+    }
+
+    #[tokio::test]
     async fn session_roundtrips_through_the_secret_store() {
         let store = MemorySecretStore::new();
         assert_eq!(
@@ -866,6 +1101,58 @@ mod tests {
             MemSession::load(&store),
             Err(SecretError::Format(_))
         ));
+    }
+
+    #[test]
+    fn a_qr_import_sets_the_home_dc_even_for_accounts_without_a_photo() {
+        let success = tl::enums::auth::LoginToken::Success(tl::types::auth::LoginTokenSuccess {
+            authorization: tl::enums::auth::Authorization::Authorization(
+                tl::types::auth::Authorization {
+                    setup_password_required: false,
+                    otherwise_relogin_days: None,
+                    tmp_sessions: None,
+                    future_auth_token: None,
+                    user: tl::enums::User::Empty(tl::types::UserEmpty { id: 1 }), // no profile photo at all
+                },
+            ),
+        });
+        assert_eq!(
+            import_result(4, success),
+            LoginToken::Success { dc: Some(4) }
+        );
+        let again = tl::enums::auth::LoginToken::MigrateTo(tl::types::auth::LoginTokenMigrateTo {
+            dc_id: 5,
+            token: vec![1],
+        });
+        assert_eq!(
+            import_result(4, again),
+            LoginToken::MigrateTo {
+                dc: 5,
+                token: vec![1]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_qr_password_challenge_after_migration_stays_on_the_migrated_dc() {
+        // importLoginToken on DC 4 answers SESSION_PASSWORD_NEEDED: the pending login lives
+        // there, so account.getPassword / checkPassword (default-DC calls) must go to DC 4
+        let s = MemSession::default();
+        let before = s.home_dc_id().unwrap();
+        assert_ne!(before, 4);
+        let r = settle_import(
+            &s,
+            4,
+            Err(TgError::rpc(401, "SESSION_PASSWORD_NEEDED", None)),
+        )
+        .await;
+        assert_eq!(r, Err(TgError::rpc(401, "SESSION_PASSWORD_NEEDED", None)));
+        assert_eq!(s.home_dc_id().unwrap(), 4);
+        // any other failure leaves the home DC alone
+        let s = MemSession::default();
+        let r = settle_import(&s, 4, Err(TgError::rpc(400, "AUTH_TOKEN_EXPIRED", None))).await;
+        assert!(r.is_err());
+        assert_eq!(s.home_dc_id().unwrap(), before);
     }
 
     #[test]

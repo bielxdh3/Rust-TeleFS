@@ -3,6 +3,7 @@
 
 use crate::crypto::{BlockCipher, BlockMeta};
 use crate::fsio::read_into_zero_filled;
+use crate::storage::UploadId;
 use std::fs::File;
 use std::io;
 use std::pin::Pin;
@@ -43,6 +44,7 @@ pub(crate) struct CryptCtx {
     pub node: u64,
     pub version: u64,
     pub part: u32,
+    pub upload_id: UploadId,
 }
 
 pub(crate) struct PartReader {
@@ -156,7 +158,10 @@ impl PartReader {
                 part: c.part,
                 block: self.next_block,
             };
-            let sealed = c.cipher.seal(meta, &plain).map_err(io::Error::other)?;
+            let sealed = c
+                .cipher
+                .seal_for_upload(meta, c.upload_id, &plain)
+                .map_err(io::Error::other)?;
             self.next_block += 1;
             self.blocks.push(*blake3::hash(&sealed).as_bytes());
             self.whole.update(&sealed);

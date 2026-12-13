@@ -6,5 +6,6 @@ pub mod config;
 pub mod drive;
 pub mod logging;
 pub mod mounter;
+pub mod snapshots;
 
 pub use agent::{Agent, AgentDeps, Timings};
