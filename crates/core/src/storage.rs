@@ -87,6 +87,20 @@ pub trait RemoteStorage: Send + Sync + 'static {
         self.put_part(len, data)
     }
 
+    /// Resolve a prior upload identity without retransmitting its bytes. `None` means the
+    /// backend can confirm that no part was published for this ID; errors mean it cannot yet
+    /// determine the result or does not support lookup.
+    fn resolve_part_upload(
+        &self,
+        _id: UploadId,
+    ) -> impl Future<Output = Result<Option<RemoteRef>, StorageError>> + Send {
+        async {
+            Err(StorageError::permanent(
+                "remote storage cannot resolve upload identities",
+            ))
+        }
+    }
+
     fn get_range(
         &self,
         r: &RemoteRef,
@@ -125,6 +139,7 @@ struct Rule {
 #[derive(Default)]
 struct Inner {
     parts: HashMap<String, Vec<u8>>,
+    upload_ids: HashMap<UploadId, RemoteRef>,
     next_id: u64,
     calls: [u64; 3],
     rules: Vec<Rule>,
@@ -313,6 +328,54 @@ impl RemoteStorage for MemoryStorage {
         Ok(RemoteRef(id))
     }
 
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        upload_id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.enter(Op::Put).await?;
+        let mut buf = Vec::new();
+        let n = data
+            .take(len)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        if n as u64 != len {
+            return Err(StorageError::permanent(
+                "stream shorter than announced length",
+            ));
+        }
+        let mut i = self.inner();
+        if let Some(remote) = i.upload_ids.get(&upload_id) {
+            return match i.parts.get(&remote.0) {
+                Some(original) if *original == buf => Ok(remote.clone()),
+                Some(_) => Err(StorageError::permanent(
+                    "upload identity was reused with different bytes",
+                )),
+                None => Err(StorageError::permanent(
+                    "upload identity refers to a deleted part",
+                )),
+            };
+        }
+        i.next_id += 1;
+        let remote = RemoteRef(format!("mem-{}", i.next_id));
+        i.parts.insert(remote.0.clone(), buf);
+        i.upload_ids.insert(upload_id, remote.clone());
+        Ok(remote)
+    }
+
+    async fn resolve_part_upload(
+        &self,
+        upload_id: UploadId,
+    ) -> Result<Option<RemoteRef>, StorageError> {
+        let i = self.inner();
+        Ok(i.upload_ids
+            .get(&upload_id)
+            .filter(|remote| i.parts.contains_key(&remote.0))
+            .cloned())
+    }
+
     async fn get_range(
         &self,
         r: &RemoteRef,
@@ -342,7 +405,9 @@ impl RemoteStorage for MemoryStorage {
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
         self.enter(Op::Delete).await?;
-        self.inner().parts.remove(&r.0);
+        let mut i = self.inner();
+        i.parts.remove(&r.0);
+        i.upload_ids.retain(|_, remote| remote != r);
         Ok(())
     }
 }

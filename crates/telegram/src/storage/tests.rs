@@ -284,6 +284,24 @@ async fn random_id_duplicate_after_lost_response_reconciles_the_accepted_documen
     assert_eq!(t.calls("find_document_by_marker"), 1);
 }
 
+#[tokio::test]
+async fn prior_part_identity_resolves_by_marker_without_reuploading_bytes() {
+    let (t, s) = setup();
+    let id = UploadId::new_random().unwrap();
+    let expected = s.put_part_with_id(id, 100, &data(100)[..]).await.unwrap();
+
+    assert_eq!(s.resolve_part_upload(id).await.unwrap(), Some(expected));
+    assert_eq!(t.calls("send_document"), 1);
+    assert_eq!(t.calls("find_document_by_marker"), 1);
+
+    let absent = UploadId::new_random().unwrap();
+    let error = s.resolve_part_upload(absent).await.unwrap_err();
+    assert!(
+        error.transient,
+        "missing search results are not authoritative"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancellation_interrupts_a_pending_file_download() {
     let (t, s, cancel) = setup_with(StorageConfig::default());

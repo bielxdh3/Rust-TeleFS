@@ -128,6 +128,7 @@ struct PartRec {
 struct PendingUploadAttempt {
     upload_id: UploadId,
     publication_id: UploadId,
+    version: u64,
     idx: u32,
     offset: u64,
     len: u64,
@@ -1031,42 +1032,96 @@ impl<S: RemoteStorage> Volume<S> {
         let target = node.version + 1;
         let pending: Vec<PendingUploadAttempt> = self.inner.db.with(|c| {
             let mut st = c.prepare(
-                "SELECT upload_id, publication_id, idx, offset, len, block_size, overhead FROM upload_attempts
-                 WHERE node = ?1 AND version = ?2 ORDER BY idx",
+                "SELECT upload_id, publication_id, version, idx, offset, len, block_size, overhead
+                 FROM upload_attempts WHERE node = ?1 ORDER BY version, idx",
             )?;
-            let rows = st.query_map((id as i64, target as i64), |r| {
+            let rows = st.query_map([id as i64], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, u32>(2)?,
-                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                    r.get::<_, u32>(3)?,
                     r.get::<_, i64>(4)? as u64,
                     r.get::<_, i64>(5)? as u64,
                     r.get::<_, i64>(6)? as u64,
+                    r.get::<_, i64>(7)? as u64,
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
                 .into_iter()
-                .map(|(upload_id, publication_id, idx, offset, len, block_size, overhead)| {
-                    Ok(PendingUploadAttempt {
-                        upload_id: UploadId::from_bytes(&upload_id).ok_or_else(|| {
-                            CoreError::Integrity("invalid pending upload identity".into())
-                        })?,
-                        publication_id: UploadId::from_bytes(&publication_id).ok_or_else(|| {
-                            CoreError::Integrity("invalid pending publication identity".into())
-                        })?,
+                .map(
+                    |(
+                        upload_id,
+                        publication_id,
+                        version,
                         idx,
                         offset,
                         len,
                         block_size,
                         overhead,
-                    })
-                })
+                    )| {
+                        Ok(PendingUploadAttempt {
+                            upload_id: UploadId::from_bytes(&upload_id).ok_or_else(|| {
+                                CoreError::Integrity("invalid pending upload identity".into())
+                            })?,
+                            publication_id: UploadId::from_bytes(&publication_id).ok_or_else(
+                                || {
+                                    CoreError::Integrity(
+                                        "invalid pending publication identity".into(),
+                                    )
+                                },
+                            )?,
+                            version,
+                            idx,
+                            offset,
+                            len,
+                            block_size,
+                            overhead,
+                        })
+                    },
+                )
                 .collect::<Result<Vec<_>>>()
         })?;
         let mut retry_attempts = HashMap::new();
         for attempt in pending {
-            if attempt.publication_id != publication_id {
+            if attempt.publication_id != publication_id || attempt.version != target {
+                let remote = self
+                    .inner
+                    .storage
+                    .resolve_part_upload(attempt.upload_id)
+                    .await?;
+                self.inner.db.tx_durable(|c| {
+                    if let Some(remote) = remote {
+                        let exists: bool = c.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1)",
+                            [&remote.0],
+                            |r| r.get(0),
+                        )?;
+                        if !exists {
+                            c.execute(
+                                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state,
+                                                   block_size, block_hashes, overhead, obsolete_at)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, zeroblob(32), ?6, 'obsolete', ?7, X'', ?8, ?9)",
+                                (
+                                    id as i64,
+                                    attempt.version as i64,
+                                    attempt.idx,
+                                    attempt.offset as i64,
+                                    attempt.len as i64,
+                                    remote.0,
+                                    attempt.block_size as i64,
+                                    attempt.overhead as i64,
+                                    now_ms(),
+                                ),
+                            )?;
+                        }
+                    }
+                    c.execute(
+                        "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                        [attempt.upload_id.as_bytes().as_slice()],
+                    )?;
+                    Ok(())
+                })?;
                 continue;
             }
             if attempt.upload_id
@@ -1267,6 +1322,7 @@ impl<S: RemoteStorage> Volume<S> {
                 Err(e) => return Err(e),
             };
             let remote_len = len + len.div_ceil(bs) * overhead;
+            let was_pending = retry_attempts.contains_key(&idx);
             let remote = {
                 let permit = tokio::select! {
                     biased;
@@ -1314,6 +1370,16 @@ impl<S: RemoteStorage> Volume<S> {
                     .await
                 {
                     Ok(r) => r,
+                    Err(e) if !e.transient && !was_pending => {
+                        self.inner.db.tx_durable(|c| {
+                            c.execute(
+                                "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                                [upload_id.as_bytes().as_slice()],
+                            )?;
+                            Ok(())
+                        })?;
+                        return Err(e.into());
+                    }
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e.into()),
                 }

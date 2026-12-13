@@ -604,6 +604,27 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         Ok(encode_ref(self.inner.channel, msg.id))
     }
 
+    async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        let marker = format!("tfspub{}", hex(id.as_bytes()));
+        let message = self
+            .inner
+            .call(|| {
+                self.inner
+                    .t
+                    .find_document_by_marker(self.inner.channel, &marker)
+            })
+            .await?;
+        match message {
+            Some(message) if message.doc.is_some() => {
+                Ok(Some(encode_ref(self.inner.channel, message.id)))
+            }
+            Some(_) => Err(permanent("upload identity marker points to a non-document")),
+            None => Err(transient(format!(
+                "upload marker {marker} is not searchable yet"
+            ))),
+        }
+    }
+
     async fn get_range(
         &self,
         r: &RemoteRef,

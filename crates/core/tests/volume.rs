@@ -1308,6 +1308,10 @@ impl RemoteStorage for AcceptedGeometryPublish {
             .retain(|_, accepted| accepted != remote);
         Ok(())
     }
+
+    async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        Ok(self.accepted.lock().unwrap().get(&id).cloned())
+    }
 }
 
 #[tokio::test]
@@ -1421,6 +1425,43 @@ async fn accepted_part_with_lost_response_and_changed_geometry_is_queued_for_cle
     assert!(
         storage.deleted.lock().unwrap().contains(&lost_ref),
         "the accepted part must reach remote cleanup after reconciliation"
+    );
+}
+
+#[tokio::test]
+async fn accepted_prior_generation_part_is_resolved_after_edit_without_reusing_its_id() {
+    let (_store, key) = new_key("pw");
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let root = dir.path().join("vol");
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(1000, 1 << 20), &key).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &secret(3000)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    let (lost_id, lost_ref) = storage.lost.lock().unwrap().clone().unwrap();
+
+    vol.write(h, 0, &vec![0x5a; 3000]).await.unwrap();
+    vol.flush(h).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    assert!(
+        !storage.attempts.lock().unwrap()[3..]
+            .iter()
+            .any(|(attempt_id, _, _)| *attempt_id == lost_id),
+        "edited bytes must not be sent under the previous generation's identity"
+    );
+
+    vol.process_deletions(100).await.unwrap();
+    assert!(
+        storage.deleted.lock().unwrap().contains(&lost_ref),
+        "the previous generation's accepted part must reach remote cleanup"
     );
 }
 
