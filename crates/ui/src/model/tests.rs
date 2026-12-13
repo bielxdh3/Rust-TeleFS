@@ -236,6 +236,42 @@ fn losing_the_agent_shows_offline_frees_buttons_and_starts_the_agent_once() {
 }
 
 #[test]
+fn a_pending_restore_survives_disconnect_and_reconnect_until_replied_to() {
+    let mut r = Rig::logged_in(vec![drive("d2", DriveState::Stopped)]);
+    r.act(Action::AskRestore("d2".into()));
+    r.act(Action::ConfirmRestore);
+    let busy = Busy::Restore("d2".into());
+    assert!(r.m().is_busy(&busy));
+
+    r.incoming(Incoming::Disconnected {
+        reason: "event pipe closed".into(),
+    });
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::Restore { drive, .. }) if drive == "d2"
+    ));
+    assert!(r.m().is_busy(&busy));
+    assert!(r.m().restore_uncertain.contains("d2"));
+
+    r.incoming(Incoming::Connected);
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::Restore { drive, .. }) if drive == "d2"
+    ));
+    assert!(r.m().is_busy(&busy));
+    assert!(r.m().restore_uncertain.contains("d2"));
+
+    r.reply(
+        |body| matches!(body, RequestBody::RestoreCatalog { drive } if drive == "d2"),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert!(!r.m().is_busy(&busy));
+    assert!(!r.m().restore_uncertain.contains("d2"));
+    assert_eq!(r.toast_texts().last().unwrap().0, ToastKind::Success);
+}
+
+#[test]
 fn the_agent_is_not_started_when_the_preference_is_off_or_it_is_missing() {
     let mut r = Rig::new();
     r.c.model.prefs.start_agent = false;

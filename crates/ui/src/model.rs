@@ -420,6 +420,8 @@ pub struct Model {
     pub dialog: Option<Dialog>,
     pub toasts: Vec<Toast>,
     pub busy: BTreeSet<Busy>,
+    /// Restores whose replies may have been lost with a connection; keep the outcome visible.
+    pub restore_uncertain: BTreeSet<DriveId>,
     /// Last error of an action on a drive, shown on its card until the next action on it.
     pub card_errors: BTreeMap<DriveId, String>,
     pub unverified: BTreeMap<DriveId, Vec<String>>,
@@ -462,6 +464,7 @@ impl Model {
             dialog: None,
             toasts: Vec::new(),
             busy: BTreeSet::new(),
+            restore_uncertain: BTreeSet::new(),
             card_errors: BTreeMap::new(),
             unverified: BTreeMap::new(),
             snapshots: BTreeMap::new(),
@@ -645,8 +648,9 @@ impl Model {
         match msg {
             Incoming::Connected => {
                 self.connection = Connection::Online;
-                self.pending.clear();
-                self.busy.clear();
+                self.pending
+                    .retain(|_, pending| matches!(pending, Pending::Restore(_)));
+                self.busy.retain(|busy| matches!(busy, Busy::Restore(_)));
                 self.agent_start_tried = false;
                 self.login.qr_started = false;
                 self.last_refresh = self.now;
@@ -656,11 +660,24 @@ impl Model {
             }
             Incoming::Disconnected { reason } => {
                 self.connection = Connection::Offline { reason };
-                self.pending.clear();
-                self.busy.clear();
+                self.restore_uncertain
+                    .extend(self.pending.values().filter_map(|pending| {
+                        if let Pending::Restore(id) = pending {
+                            Some(id.clone())
+                        } else {
+                            None
+                        }
+                    }));
+                self.pending
+                    .retain(|_, pending| matches!(pending, Pending::Restore(_)));
+                self.busy.retain(|busy| matches!(busy, Busy::Restore(_)));
                 self.login.qr_started = false;
                 self.login.qr_requested_at = None;
-                if !matches!(self.dialog, Some(Dialog::CloseHint)) {
+                let restore_dialog_is_pending = matches!(
+                    &self.dialog,
+                    Some(Dialog::Restore { drive, .. }) if self.restore_uncertain.contains(drive)
+                );
+                if !matches!(self.dialog, Some(Dialog::CloseHint)) && !restore_dialog_is_pending {
                     self.dialog = None;
                 }
                 if !self.agent_start_tried && self.prefs.start_agent && self.env.can_start_agent {
@@ -1723,7 +1740,15 @@ impl Model {
             }
             (Pending::Restore(id), r) => {
                 self.busy.remove(&Busy::Restore(id.clone()));
-                if matches!(&self.dialog, Some(Dialog::Restore { drive, .. }) if *drive == id) {
+                let outcome_unknown = matches!(&r, Err(ReplyError::Transport(_)));
+                if outcome_unknown {
+                    self.restore_uncertain.insert(id.clone());
+                } else {
+                    self.restore_uncertain.remove(&id);
+                }
+                if !outcome_unknown
+                    && matches!(&self.dialog, Some(Dialog::Restore { drive, .. }) if *drive == id)
+                {
                     self.dialog = None;
                 }
                 match r {
@@ -1734,6 +1759,13 @@ impl Model {
                         );
                         self.toast(ToastKind::Success, text);
                     }
+                    Err(ReplyError::Transport(_)) => self.toast(
+                        ToastKind::Error,
+                        format!(
+                            "The result of restoring {} is unknown. Check the drive before trying again.",
+                            self.drive_name(&id)
+                        ),
+                    ),
                     Err(e) => self.fail(&id, &e),
                 }
             }

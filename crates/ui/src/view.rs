@@ -95,6 +95,12 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
         ui.add_space(theme::space::S);
         if offline {
             widgets::badge(ui, "Agent unavailable", widgets::Tone::Warning);
+            if !model.restore_uncertain.is_empty()
+                && !matches!(&model.dialog, Some(Dialog::Restore { .. }))
+            {
+                ui.add_space(theme::space::M);
+                restore_outcome_banner(ui);
+            }
             ui.add_space(theme::space::L);
             widgets::card(ui, |ui| {
                 ui.set_max_width(500.0);
@@ -436,6 +442,12 @@ fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         ui.set_min_size(available);
         ui.vertical(|ui| {
             render_topbar(ui, model, actions);
+            if !model.restore_uncertain.is_empty()
+                && !matches!(&model.dialog, Some(Dialog::Restore { .. }))
+            {
+                ui.add_space(theme::space::S);
+                restore_outcome_banner(ui);
+            }
             ui.add_space(theme::space::S);
             let content_height = ui.available_height();
             ui.horizontal(|ui| {
@@ -465,6 +477,17 @@ fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             });
         });
     });
+}
+
+fn restore_outcome_banner(ui: &mut egui::Ui) {
+    widgets::banner(
+        ui,
+        widgets::Tone::Warning,
+        widgets::icon::WARNING,
+        "Restore result not confirmed",
+        "The agent may still be processing this restore or may have completed it. Wait for its reply and check the drive before trying again.",
+        |_| {},
+    );
 }
 
 fn render_topbar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
@@ -1950,11 +1973,24 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
                     }
-                    Dialog::Restore { name, .. } => {
+                    Dialog::Restore { drive, name } => {
                         widgets::muted(ui, format!("Restore the newest remote catalog snapshot into {name}?"));
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "The drive must be stopped. This replaces the local catalog state; unconfirmed local files are preserved for recovery.");
-                        dialog_buttons(ui, actions, Action::ConfirmRestore, "Restore catalog", busy, true);
+                        let uncertain = model.restore_uncertain.contains(drive.as_str());
+                        if uncertain {
+                            ui.add_space(theme::space::M);
+                            restore_outcome_banner(ui);
+                            ui.add_space(theme::space::M);
+                        }
+                        dialog_buttons(
+                            ui,
+                            actions,
+                            Action::ConfirmRestore,
+                            if uncertain { "Retry restore" } else { "Restore catalog" },
+                            busy,
+                            true,
+                        );
                     }
                     Dialog::FolderMapping {
                         drive,
@@ -2691,6 +2727,37 @@ mod tests {
             "I understand that losing this password can make encrypted files unreadable.",
         );
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Enable encryption");
+    }
+
+    #[test]
+    fn pending_restore_status_is_visible_and_accessible() {
+        let mut state = logged_in_ui();
+        state.model.dialog = Some(Dialog::Restore {
+            drive: "drive-1".into(),
+            name: "Archive".into(),
+        });
+        state.model.busy.insert(Busy::Restore("drive-1".into()));
+        state.model.restore_uncertain.insert("drive-1".into());
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Status,
+            "Restore result not confirmed",
+        );
     }
 
     #[test]

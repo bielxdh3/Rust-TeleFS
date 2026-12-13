@@ -114,13 +114,20 @@ enum End {
 
 async fn run<C: Connector>(c: Arc<C>, mut cmds: mpsc::UnboundedReceiver<Cmd>, out: Out) {
     let mut backoff = MIN_BACKOFF;
+    let mut requests = JoinSet::new();
     loop {
         match open(&*c).await {
             Ok((events, first)) => {
                 backoff = MIN_BACKOFF;
                 out.send(Incoming::Connected);
-                match session(c.clone(), events, first, &mut cmds, &out).await {
-                    End::Closed => return,
+                let (end, pending) =
+                    session(c.clone(), events, first, &mut cmds, &out, requests).await;
+                requests = pending;
+                match end {
+                    End::Closed => {
+                        cancel_requests(&mut requests).await;
+                        return;
+                    }
                     End::Lost(reason) => out.send(Incoming::Disconnected { reason }),
                 }
             }
@@ -134,8 +141,12 @@ async fn run<C: Connector>(c: Arc<C>, mut cmds: mpsc::UnboundedReceiver<Cmd>, ou
         loop {
             tokio::select! {
                 () = &mut wait => break,
+                _ = requests.join_next(), if !requests.is_empty() => {}
                 cmd = cmds.recv() => match cmd {
-                    None => return,
+                    None => {
+                        cancel_requests(&mut requests).await;
+                        return;
+                    }
                     Some(Cmd::RetryNow) => break,
                     Some(Cmd::Request(tag, _)) => out.send(Incoming::Reply {
                         tag,
@@ -146,6 +157,11 @@ async fn run<C: Connector>(c: Arc<C>, mut cmds: mpsc::UnboundedReceiver<Cmd>, ou
         }
         backoff = (backoff * 2).min(MAX_BACKOFF);
     }
+}
+
+async fn cancel_requests(requests: &mut JoinSet<()>) {
+    requests.abort_all();
+    while requests.join_next().await.is_some() {}
 }
 
 /// An event connection (already subscribed) and a first request connection.
@@ -176,9 +192,9 @@ async fn session<C: Connector>(
     first: Client<C::Stream>,
     cmds: &mut mpsc::UnboundedReceiver<Cmd>,
     out: &Out,
-) -> End {
+    mut requests: JoinSet<()>,
+) -> (End, JoinSet<()>) {
     let pool = Arc::new(Mutex::new(vec![first]));
-    let mut requests = JoinSet::new();
     let (lost_tx, mut lost) = mpsc::channel::<String>(1);
     let reader = {
         let out = out.clone();
@@ -209,9 +225,7 @@ async fn session<C: Connector>(
     };
     reader.abort();
     let _ = reader.await;
-    requests.abort_all();
-    while requests.join_next().await.is_some() {}
-    end
+    (end, requests)
 }
 
 async fn call<C: Connector>(
@@ -257,8 +271,10 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use telefs_ipc::conn::serve_connection;
-    use telefs_ipc::protocol::{AuthInfo, ErrorCode, Event, Secret};
-    use tokio::io::AsyncReadExt;
+    use telefs_ipc::protocol::{
+        AuthInfo, ErrorCode, Event, PROTOCOL_VERSION, Response, Secret, ServerFrame,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Serves a fake agent over in-memory streams; the first `fail` attempts are refused.
     struct Duplex {
@@ -433,11 +449,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lost_event_session_closes_its_pending_request_connection() {
+    async fn a_lost_event_session_keeps_a_pending_restore_until_its_reply() {
         let (event_client, event_server) = tokio::io::duplex(1 << 16);
         let (request_client, mut request_server) = tokio::io::duplex(1 << 16);
         let (cmd_tx, mut cmds) = mpsc::unbounded_channel();
-        let (tx, _inbox) = std::sync::mpsc::channel();
+        let (tx, inbox) = std::sync::mpsc::channel();
         let out = Out {
             tx,
             wake: Arc::new(|| {}),
@@ -450,11 +466,19 @@ mod tests {
                 Client::new(request_client),
                 &mut cmds,
                 &out,
+                JoinSet::new(),
             )
             .await
         });
 
-        cmd_tx.send(Cmd::Request(1, RequestBody::Status)).unwrap();
+        cmd_tx
+            .send(Cmd::Request(
+                1,
+                RequestBody::RestoreCatalog {
+                    drive: "archive".into(),
+                },
+            ))
+            .unwrap();
         let mut frame_len = [0; 4];
         tokio::time::timeout(
             Duration::from_secs(1),
@@ -471,24 +495,58 @@ mod tests {
         .await
         .expect("request frame was incomplete")
         .unwrap();
+        let request: telefs_ipc::protocol::Request =
+            serde_json::from_slice(&request_frame).unwrap();
+        assert_eq!(
+            request.body,
+            RequestBody::RestoreCatalog {
+                drive: "archive".into(),
+            }
+        );
 
         drop(event_server);
-        assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(1), session)
-                .await
-                .unwrap()
-                .unwrap(),
-            End::Lost(_)
-        ));
+        let (end, mut pending_requests) = tokio::time::timeout(Duration::from_secs(1), session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(end, End::Lost(_)));
 
-        let mut byte = [0; 1];
-        assert_eq!(
-            tokio::time::timeout(Duration::from_millis(100), request_server.read(&mut byte))
-                .await
-                .expect("request pipe stayed open after its session ended")
-                .unwrap(),
-            0,
-            "request pipe should be closed after its session ends"
-        );
+        let response = serde_json::to_vec(&ServerFrame::Response(Response {
+            v: PROTOCOL_VERSION,
+            id: request.id,
+            body: Ok(ResponseBody::Ack),
+        }))
+        .unwrap();
+        let mut framed = (response.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(&response);
+        tokio::time::timeout(Duration::from_secs(1), request_server.write_all(&framed))
+            .await
+            .expect("agent response write timed out")
+            .expect("pending restore connection was closed with the event pipe");
+
+        tokio::time::timeout(Duration::from_secs(1), pending_requests.join_next())
+            .await
+            .expect("request task did not finish after the agent replied")
+            .expect("pending restore task disappeared")
+            .unwrap();
+
+        let reply = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match inbox.try_recv() {
+                    Ok(message) => break message,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                    Err(error) => panic!("worker inbox closed before the restore reply: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("worker did not forward the pending restore reply");
+        assert!(matches!(
+            reply,
+            Incoming::Reply {
+                tag: 1,
+                result: Ok(ResponseBody::Ack)
+            }
+        ));
     }
 }

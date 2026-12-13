@@ -419,7 +419,7 @@ pub fn banner(
 ) {
     let p = Palette::current(ui.ctx());
     let (fg, bg) = tone.colors(p);
-    Frame::new()
+    let response = Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, fg.gamma_multiply(0.45)))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
@@ -436,6 +436,9 @@ pub fn banner(
                 });
             });
         });
+    response
+        .response
+        .widget_info(|| WidgetInfo::labeled(Role::Status, true, heading));
 }
 
 /// The square brand mark (cloud on accent).
