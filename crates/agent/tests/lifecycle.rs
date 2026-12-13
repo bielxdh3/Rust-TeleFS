@@ -420,6 +420,39 @@ async fn concurrent_drive_adds_are_all_persisted() {
 }
 
 #[tokio::test]
+async fn a_failed_add_drive_write_does_not_leave_a_ghost_drive_or_block_retry() {
+    let fx = fixture(fast(), true).await;
+    let save_blocker = fx.paths.drives_file().with_extension("json.tmp");
+    std::fs::create_dir_all(save_blocker.parent().unwrap()).unwrap();
+    std::fs::create_dir(&save_blocker).unwrap();
+
+    let request = || {
+        RequestBody::AddDrive(AddDrive {
+            name: "retry me".into(),
+            channel: None,
+            options: opts("M:"),
+        })
+    };
+    let error = fx.agent.handle(request()).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal);
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert!(
+        drives.is_empty(),
+        "failed persistence must not keep the drive registered"
+    );
+
+    std::fs::remove_dir(&save_blocker).unwrap();
+    let retry = fx.agent.handle(request()).await;
+    assert!(
+        retry.is_ok(),
+        "the same add must be retryable after storage recovers"
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn adopting_an_existing_channel_requires_restore_before_mount() {
     fn catalog_has_keep_file(bytes: &[u8]) -> bool {
         let root = tempfile::tempdir().unwrap();

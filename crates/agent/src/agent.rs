@@ -433,6 +433,35 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         save_drives(&self.paths.drives_file(), &recs).map_err(|e| err(ErrorCode::Internal, e))
     }
 
+    fn register_drive(&self, d: Arc<Drive<T>>) -> Result<(), ErrorBody> {
+        let rec = lock(&d.rec).clone();
+        let _persist = lock(&self.persist);
+        let mut drives = lock(&self.drives);
+        if Self::mount_point_taken(&drives, &rec.options.mount_point) {
+            return Err(err(
+                ErrorCode::Conflict,
+                "another drive already uses that mount point",
+            ));
+        }
+        if Self::channel_taken(&drives, rec.channel_id) {
+            return Err(err(
+                ErrorCode::Conflict,
+                "another drive already uses that Telegram channel",
+            ));
+        }
+
+        drives.insert(rec.id.clone(), d);
+        let recs: Vec<DriveRecord> = drives
+            .values()
+            .map(|drive| lock(&drive.rec).clone())
+            .collect();
+        if let Err(error) = save_drives(&self.paths.drives_file(), &recs) {
+            drives.remove(&rec.id);
+            return Err(err(ErrorCode::Internal, error));
+        }
+        Ok(())
+    }
+
     fn ledger_path(&self, id: &str) -> PathBuf {
         self.paths.drive_dir(id).join("snapshots.json")
     }
@@ -831,24 +860,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         }
         let d = Arc::new(Drive::new(rec.clone()));
-        {
-            // checked again: another add may have taken the mount point while the channel was made
-            let mut drives = lock(&self.drives);
-            if Self::mount_point_taken(&drives, &rec.options.mount_point) {
-                return Err(err(
-                    ErrorCode::Conflict,
-                    "another drive already uses that mount point",
-                ));
-            }
-            if Self::channel_taken(&drives, rec.channel_id) {
-                return Err(err(
-                    ErrorCode::Conflict,
-                    "another drive already uses that Telegram channel",
-                ));
-            }
-            drives.insert(rec.id.clone(), d.clone());
-        }
-        self.save()?;
+        self.register_drive(d.clone())?;
         let info = self.info(&d).await;
         self.emit(Event::Drive(info.clone()));
         Ok(ResponseBody::Drive(info))
