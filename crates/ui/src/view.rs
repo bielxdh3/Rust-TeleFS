@@ -2117,7 +2117,7 @@ fn add_drive_dialog(
     );
     widgets::small_muted(
         ui,
-        &format!("Drive names may use up to {} UTF-8 bytes.", forms::MAX_NAME),
+        format!("Drive names may use up to {} UTF-8 bytes.", forms::MAX_NAME),
     );
     widgets::field(
         ui,
