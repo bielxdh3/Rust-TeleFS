@@ -22,6 +22,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v8.sql"),
     include_str!("schema_v9.sql"),
     include_str!("schema_v10.sql"),
+    include_str!("schema_v11.sql"),
 ];
 
 #[derive(Clone)]
@@ -215,6 +216,40 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn preexisting_upload_attempts_are_treated_as_maybe_dispatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v10.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            for (index, migration) in MIGRATIONS.iter().take(10).enumerate() {
+                c.execute_batch(migration).unwrap();
+                c.execute(
+                    "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 0)",
+                    [index as u32 + 1],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                             block_size, overhead)
+                 VALUES (zeroblob(16), zeroblob(16), 1, 1, 0, 0, 5, 5, 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let dispatched: i64 = db
+            .with(|c| Ok(c.query_row("SELECT dispatched FROM upload_attempts", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(dispatched, 1, "old attempts have an unknown send outcome");
     }
 
     #[test]

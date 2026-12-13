@@ -134,6 +134,7 @@ struct PendingUploadAttempt {
     len: u64,
     block_size: u64,
     overhead: u64,
+    dispatched: bool,
 }
 
 impl PartRec {
@@ -1032,7 +1033,7 @@ impl<S: RemoteStorage> Volume<S> {
         let target = node.version + 1;
         let pending: Vec<PendingUploadAttempt> = self.inner.db.with(|c| {
             let mut st = c.prepare(
-                "SELECT upload_id, publication_id, version, idx, offset, len, block_size, overhead
+                "SELECT upload_id, publication_id, version, idx, offset, len, block_size, overhead, dispatched
                  FROM upload_attempts WHERE node = ?1 ORDER BY version, idx",
             )?;
             let rows = st.query_map([id as i64], |r| {
@@ -1045,6 +1046,7 @@ impl<S: RemoteStorage> Volume<S> {
                     r.get::<_, i64>(5)? as u64,
                     r.get::<_, i64>(6)? as u64,
                     r.get::<_, i64>(7)? as u64,
+                    r.get::<_, i64>(8)? != 0,
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1059,6 +1061,7 @@ impl<S: RemoteStorage> Volume<S> {
                         len,
                         block_size,
                         overhead,
+                        dispatched,
                     )| {
                         Ok(PendingUploadAttempt {
                             upload_id: UploadId::from_bytes(&upload_id).ok_or_else(|| {
@@ -1077,6 +1080,7 @@ impl<S: RemoteStorage> Volume<S> {
                             len,
                             block_size,
                             overhead,
+                            dispatched,
                         })
                     },
                 )
@@ -1085,11 +1089,14 @@ impl<S: RemoteStorage> Volume<S> {
         let mut retry_attempts = HashMap::new();
         for attempt in pending {
             if attempt.publication_id != publication_id || attempt.version != target {
-                let remote = self
-                    .inner
-                    .storage
-                    .resolve_part_upload(attempt.upload_id)
-                    .await?;
+                let remote = if attempt.dispatched {
+                    self.inner
+                        .storage
+                        .resolve_part_upload(attempt.upload_id)
+                        .await?
+                } else {
+                    None
+                };
                 self.inner.db.tx_durable(|c| {
                     if let Some(remote) = remote {
                         let exists: bool = c.query_row(
@@ -1152,6 +1159,17 @@ impl<S: RemoteStorage> Volume<S> {
                 );
             if same_geometry {
                 retry_attempts.insert(attempt.idx, attempt);
+                continue;
+            }
+
+            if !attempt.dispatched {
+                self.inner.db.tx_durable(|c| {
+                    c.execute(
+                        "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                        [attempt.upload_id.as_bytes().as_slice()],
+                    )?;
+                    Ok(())
+                })?;
                 continue;
             }
 
@@ -1341,8 +1359,8 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 self.inner.db.tx_durable(|c| {
                     c.execute(
-                        "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                        "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
                          ON CONFLICT(upload_id) DO UPDATE SET publication_id = excluded.publication_id,
                              node = excluded.node, version = excluded.version, idx = excluded.idx,
                              offset = excluded.offset, len = excluded.len, block_size = excluded.block_size,
@@ -1358,6 +1376,13 @@ impl<S: RemoteStorage> Volume<S> {
                             bs as i64,
                             overhead as i64,
                         ),
+                    )?;
+                    Ok(())
+                })?;
+                self.inner.db.tx_durable(|c| {
+                    c.execute(
+                        "UPDATE upload_attempts SET dispatched = 1 WHERE upload_id = ?1",
+                        [upload_id.as_bytes().as_slice()],
                     )?;
                     Ok(())
                 })?;

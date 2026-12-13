@@ -1310,8 +1310,76 @@ impl RemoteStorage for AcceptedGeometryPublish {
     }
 
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
-        Ok(self.accepted.lock().unwrap().get(&id).cloned())
+        match self.accepted.lock().unwrap().get(&id).cloned() {
+            Some(remote) => Ok(Some(remote)),
+            None => Err(StorageError::transient(
+                "upload identity is not searchable yet",
+            )),
+        }
     }
+}
+
+#[tokio::test]
+async fn a_never_dispatched_attempt_does_not_block_a_later_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let vol = Volume::open(&root, storage.clone(), config(1000, 1 << 20)).unwrap();
+    let handle = vol.create("/f").unwrap();
+    vol.write(handle, 0, b"old").await.unwrap();
+    vol.flush(handle).unwrap();
+    let node = vol.stat("/f").unwrap();
+
+    // Simulate a durable journal row left by a crash before the storage call began.
+    let upload_id = UploadId::new_random().unwrap();
+    let publication_id = UploadId::new_random().unwrap();
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    let has_dispatched: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_attempts') WHERE name = 'dispatched')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    if has_dispatched {
+        db.execute(
+            "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                         block_size, overhead, dispatched)
+             VALUES (?1, ?2, ?3, ?4, 0, 0, 3, 1048576, 0, 0)",
+            (
+                upload_id.as_bytes().as_slice(),
+                publication_id.as_bytes().as_slice(),
+                node.id as i64,
+                (node.version + 1) as i64,
+            ),
+        )
+        .unwrap();
+    } else {
+        db.execute(
+            "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                         block_size, overhead)
+             VALUES (?1, ?2, ?3, ?4, 0, 0, 3, 1048576, 0)",
+            (
+                upload_id.as_bytes().as_slice(),
+                publication_id.as_bytes().as_slice(),
+                node.id as i64,
+                (node.version + 1) as i64,
+            ),
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    vol.write(handle, 0, b"new").await.unwrap();
+    vol.flush(handle).unwrap();
+    let result = vol.process_next().await;
+
+    assert!(
+        matches!(result, Ok(Some(report)) if report.outcome == UploadOutcome::Confirmed),
+        "the new generation must upload after discarding the never-dispatched attempt: {result:?}"
+    );
+    assert_eq!(storage.attempts.lock().unwrap().len(), 1);
+    assert_eq!(storage.attempts.lock().unwrap()[0].2, b"new");
 }
 
 #[tokio::test]
@@ -2008,8 +2076,8 @@ async fn the_uploader_syncs_each_file_once_off_the_write_path() {
     assert_eq!(after.file_fsyncs - before.file_fsyncs, 4);
     assert_eq!(
         after.durable_commits - before.durable_commits,
-        8,
-        "four cache syncs and four durable per-part upload attempts"
+        12,
+        "four cache syncs and three durable journal transitions per part attempt"
     );
 }
 

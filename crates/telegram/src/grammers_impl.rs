@@ -213,6 +213,42 @@ fn messages_of(m: tl::enums::messages::Messages) -> Vec<tl::enums::Message> {
     }
 }
 
+const PINNED_SEARCH_LIMIT: i32 = 20;
+
+fn collect_owned_channels(
+    dialogs: impl IntoIterator<Item = Option<ChannelRef>>,
+) -> Vec<ChannelRef> {
+    dialogs.into_iter().flatten().collect()
+}
+
+async fn collect_pinned_pages<F, Fut>(
+    page_size: usize,
+    mut fetch: F,
+) -> crate::transport::TgResult<Vec<Message>>
+where
+    F: FnMut(i32) -> Fut,
+    Fut: std::future::Future<Output = crate::transport::TgResult<Vec<Message>>>,
+{
+    let mut messages = Vec::new();
+    let mut offset_id = 0;
+    loop {
+        let page = fetch(offset_id).await?;
+        let page_len = page.len();
+        let Some(next_offset) = page.last().map(|message| message.id) else {
+            break;
+        };
+        if offset_id != 0 && next_offset >= offset_id {
+            break;
+        }
+        messages.extend(page);
+        if page_len < page_size {
+            break;
+        }
+        offset_id = next_offset;
+    }
+    Ok(messages)
+}
+
 fn updates_list(u: tl::enums::Updates) -> Vec<tl::enums::Update> {
     match u {
         tl::enums::Updates::Updates(u) => u.updates,
@@ -473,25 +509,25 @@ impl Transport for GrammersTransport {
 
     async fn owned_channels(&self) -> TgResult<Vec<ChannelInfo>> {
         // Only the dialog list's channel entries are read, and only those we created.
-        let mut mine = Vec::new();
+        let mut candidate_dialogs = Vec::new();
         let mut dialogs = self.client.iter_dialogs();
-        let mut seen = 0;
         while let Some(d) = dialogs.next().await.map_err(map_err)? {
-            seen += 1;
-            if seen > 500 {
-                break;
-            }
-            if let grammers_client::peer::Peer::Channel(ch) = d.peer()
-                && ch.raw.creator
-                && ch.raw.broadcast
-                && let Some(access_hash) = ch.raw.access_hash
-            {
-                mine.push(ChannelRef {
-                    id: ch.raw.id,
-                    access_hash,
-                });
-            }
+            candidate_dialogs.push(
+                if let grammers_client::peer::Peer::Channel(ch) = d.peer()
+                    && ch.raw.creator
+                    && ch.raw.broadcast
+                    && let Some(access_hash) = ch.raw.access_hash
+                {
+                    Some(ChannelRef {
+                        id: ch.raw.id,
+                        access_hash,
+                    })
+                } else {
+                    None
+                },
+            );
         }
+        let mine = collect_owned_channels(candidate_dialogs);
         let mut out = Vec::new();
         for c in mine {
             let full = self
@@ -752,31 +788,34 @@ impl Transport for GrammersTransport {
     }
 
     async fn pinned_messages(&self, channel: ChannelRef) -> TgResult<Vec<Message>> {
-        let r = self
-            .client
-            .invoke(&tl::functions::messages::Search {
-                peer: input_peer(channel),
-                q: String::new(),
-                from_id: None,
-                saved_peer_id: None,
-                saved_reaction: None,
-                top_msg_id: None,
-                filter: tl::types::InputMessagesFilterPinned {}.into(),
-                min_date: 0,
-                max_date: 0,
-                offset_id: 0,
-                add_offset: 0,
-                limit: 20,
-                max_id: 0,
-                min_id: 0,
-                hash: 0,
-            })
-            .await
-            .map_err(map_err)?;
-        Ok(messages_of(r)
-            .into_iter()
-            .filter_map(message_from)
-            .collect())
+        collect_pinned_pages(PINNED_SEARCH_LIMIT as usize, |offset_id| async move {
+            let r = self
+                .client
+                .invoke(&tl::functions::messages::Search {
+                    peer: input_peer(channel),
+                    q: String::new(),
+                    from_id: None,
+                    saved_peer_id: None,
+                    saved_reaction: None,
+                    top_msg_id: None,
+                    filter: tl::types::InputMessagesFilterPinned {}.into(),
+                    min_date: 0,
+                    max_date: 0,
+                    offset_id,
+                    add_offset: 0,
+                    limit: PINNED_SEARCH_LIMIT,
+                    max_id: 0,
+                    min_id: 0,
+                    hash: 0,
+                })
+                .await
+                .map_err(map_err)?;
+            Ok(messages_of(r)
+                .into_iter()
+                .filter_map(message_from)
+                .collect())
+        })
+        .await
     }
 
     async fn get_file(
@@ -830,6 +869,53 @@ impl GrammersTransport {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
+
+    #[tokio::test]
+    async fn pinned_message_search_reads_past_the_first_page() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let messages = collect_pinned_pages(20, move |offset| {
+            recorded.lock().unwrap().push(offset);
+            let page = if offset == 0 {
+                (2..=21)
+                    .rev()
+                    .map(|id| Message {
+                        id,
+                        text: String::new(),
+                        doc: None,
+                    })
+                    .collect()
+            } else {
+                vec![Message {
+                    id: 1,
+                    text: String::new(),
+                    doc: None,
+                }]
+            };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(messages.len(), 21, "the head may follow the first page");
+        assert_eq!(*requests.lock().unwrap(), vec![0, 2]);
+    }
+
+    #[test]
+    fn owned_channel_discovery_includes_dialogs_after_the_first_five_hundred() {
+        let dialogs = std::iter::repeat_n(None, 500).chain(std::iter::once(Some(ChannelRef {
+            id: 77,
+            access_hash: 88,
+        })));
+
+        assert_eq!(
+            collect_owned_channels(dialogs),
+            vec![ChannelRef {
+                id: 77,
+                access_hash: 88,
+            }]
+        );
+    }
 
     #[tokio::test]
     async fn session_roundtrips_through_the_secret_store() {
