@@ -26,7 +26,7 @@ use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::snapshot::{Head, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::transport::{ChannelRef, Transport};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -62,6 +62,72 @@ pub struct AgentDeps<T, M> {
     pub mounter: M,
     pub paths: Paths,
     pub timings: Timings,
+}
+
+/// Admission gate for IPC handlers. The mutex only protects the short counter update; each
+/// permit can live across async handler work without holding a lock.
+struct RequestGate {
+    state: Mutex<RequestGateState>,
+    changed: watch::Sender<()>,
+}
+
+#[derive(Default)]
+struct RequestGateState {
+    closed: bool,
+    active: usize,
+}
+
+struct RequestPermit {
+    gate: Arc<RequestGate>,
+}
+
+impl RequestGate {
+    fn new() -> Self {
+        let (changed, _) = watch::channel(());
+        Self {
+            state: Mutex::new(RequestGateState::default()),
+            changed,
+        }
+    }
+
+    fn enter(self: &Arc<Self>) -> Option<RequestPermit> {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return None;
+        }
+        state.active += 1;
+        Some(RequestPermit { gate: self.clone() })
+    }
+
+    fn close(&self) {
+        lock(&self.state).closed = true;
+    }
+
+    async fn drain(&self) {
+        let mut changed = self.changed.subscribe();
+        loop {
+            let active = { lock(&self.state).active };
+            if active == 0 {
+                return;
+            }
+            if changed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for RequestPermit {
+    fn drop(&mut self) {
+        let drained = {
+            let mut state = lock(&self.gate.state);
+            state.active -= 1;
+            state.closed && state.active == 0
+        };
+        if drained {
+            self.gate.changed.send_replace(());
+        }
+    }
 }
 
 struct Running<T: Transport> {
@@ -170,6 +236,7 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     persist: Mutex<()>,
     started: Instant,
     shutting_down: CancellationToken,
+    request_gate: Arc<RequestGate>,
     qr: Mutex<Option<CancellationToken>>,
 }
 
@@ -296,6 +363,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             persist: Mutex::new(()),
             started: Instant::now(),
             shutting_down: CancellationToken::new(),
+            request_gate: Arc::new(RequestGate::new()),
             qr: Mutex::new(None),
         });
         // Forward login state changes to subscribers.
@@ -632,7 +700,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     /// `shutdown_timeout` bounds each wait attempt; unlike manual unmount, process shutdown has no
     /// later caller to resume an in-progress stop, so it keeps waiting before returning.
     pub async fn shutdown(&self) {
+        self.request_gate.close();
         self.shutting_down.cancel();
+        self.request_gate.drain().await;
         if let Some(q) = lock(&self.qr).take() {
             q.cancel();
         }
@@ -1017,6 +1087,10 @@ fn paths_of<S: telefs_core::storage::RemoteStorage>(
 
 impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
     async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+        let _request = self
+            .request_gate
+            .enter()
+            .ok_or_else(|| err(ErrorCode::Conflict, "agent is shutting down"))?;
         use RequestBody::*;
         match body {
             Status => {

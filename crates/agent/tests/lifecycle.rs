@@ -1,5 +1,6 @@
 //! Agent lifecycle against `FakeTransport` and a fake mounter: nothing is mounted, no network.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,12 +24,14 @@ struct FakeMounter {
     mounted: Arc<Mutex<Vec<MountedRec>>>,
     /// How long each unmount blocks (a real unmount waits for open handles).
     unmount_delay: Arc<Mutex<Duration>>,
+    per_mount_unmount_delay: Arc<Mutex<BTreeMap<String, Duration>>>,
 }
 
 struct FakeHandle {
     point: String,
     unmounted: Arc<AtomicBool>,
     delay: Arc<Mutex<Duration>>,
+    per_mount_delay: Arc<Mutex<BTreeMap<String, Duration>>>,
 }
 
 impl MountHandle for FakeHandle {
@@ -37,7 +40,13 @@ impl MountHandle for FakeHandle {
     }
 
     fn unmount(&mut self, _t: Duration) -> bool {
-        let delay = *self.delay.lock().unwrap();
+        let delay = self
+            .per_mount_delay
+            .lock()
+            .unwrap()
+            .get(&self.point)
+            .copied()
+            .unwrap_or_else(|| *self.delay.lock().unwrap());
         std::thread::sleep(delay);
         self.unmounted.store(true, Ordering::SeqCst);
         true
@@ -55,7 +64,17 @@ impl Mounter<TelegramStorage<FakeTransport>> for FakeMounter {
             point: o.mount_point.clone(),
             unmounted: flag,
             delay: self.unmount_delay.clone(),
+            per_mount_delay: self.per_mount_unmount_delay.clone(),
         }))
+    }
+}
+
+impl FakeMounter {
+    fn set_unmount_delay(&self, mount_point: &str, delay: Duration) {
+        self.per_mount_unmount_delay
+            .lock()
+            .unwrap()
+            .insert(mount_point.to_owned(), delay);
     }
 }
 
@@ -838,6 +857,115 @@ async fn shutdown_waits_for_snapshot_publication_and_unmount() {
     assert!(
         unmounted.load(Ordering::SeqCst),
         "shutdown must not return while an unmount or snapshot task is still in progress"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_fences_mounts_after_one_drive_stops() {
+    let fx = fixture(fast(), true).await;
+    let first_mount = fx._dir.path().join("first-mount");
+    let second_mount = fx._dir.path().join("second-mount");
+    std::fs::create_dir(&first_mount).unwrap();
+    std::fs::create_dir(&second_mount).unwrap();
+    let first = add(&fx.agent, "first", first_mount.to_str().unwrap()).await;
+    let second = add(&fx.agent, "second", second_mount.to_str().unwrap()).await;
+    mount(&fx.agent, &first.id).await;
+    mount(&fx.agent, &second.id).await;
+
+    fx.mounter
+        .set_unmount_delay(first_mount.to_str().unwrap(), Duration::from_millis(20));
+    fx.mounter
+        .set_unmount_delay(second_mount.to_str().unwrap(), Duration::from_millis(500));
+    let unmounts = fx
+        .mounter
+        .mounted
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, flag)| flag.clone())
+        .collect::<Vec<_>>();
+    let agent = fx.agent.clone();
+    let shutdown = tokio::spawn(async move { agent.shutdown().await });
+
+    eventually(
+        "the first drive to stop while shutdown waits for the second",
+        || async { unmounts[0].load(Ordering::SeqCst) && !unmounts[1].load(Ordering::SeqCst) },
+    )
+    .await;
+
+    let result = fx
+        .agent
+        .handle(RequestBody::Mount {
+            drive: first.id.clone(),
+        })
+        .await;
+    assert_eq!(
+        result.unwrap_err().code,
+        ErrorCode::Conflict,
+        "an accepted mount request must not restart a drive after its shutdown stop completed"
+    );
+    assert!(
+        shutdown.await.is_ok(),
+        "shutdown must finish after draining the request and stopping the remaining drive"
+    );
+    let mounted = fx.mounter.mounted.lock().unwrap();
+    assert_eq!(mounted.len(), 2, "shutdown must not start a third mount");
+    assert!(
+        mounted
+            .iter()
+            .all(|(_, _, flag)| flag.load(Ordering::SeqCst))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_drains_an_accepted_mutation_before_stopping_drives() {
+    let fx = fixture(fast(), true).await;
+    let mount_point = fx._dir.path().join("accepted-drive");
+    std::fs::create_dir(&mount_point).unwrap();
+    fx.transport.set_latency(Duration::from_millis(350));
+    let agent = fx.agent.clone();
+    let add = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::AddDrive(AddDrive {
+                name: "accepted".into(),
+                channel: None,
+                options: opts(mount_point.to_str().unwrap()),
+            }))
+            .await
+    });
+
+    eventually(
+        "the accepted drive-add request to reach Telegram",
+        || async { fx.transport.in_flight("create_channel") > 0 },
+    )
+    .await;
+    let agent = fx.agent.clone();
+    let mut shutdown = tokio::spawn(async move { agent.shutdown().await });
+    eventually("shutdown to begin", || async {
+        fx.agent.shutdown_requested().is_cancelled()
+    })
+    .await;
+
+    let shutdown_finished_early =
+        match tokio::time::timeout(Duration::from_millis(50), &mut shutdown).await {
+            Ok(result) => {
+                result.expect("shutdown task must not panic");
+                true
+            }
+            Err(_) => false,
+        };
+    assert!(matches!(
+        add.await
+            .expect("accepted request task must not panic")
+            .unwrap(),
+        ResponseBody::Drive(_)
+    ));
+    if !shutdown_finished_early {
+        shutdown.await.expect("shutdown task must not panic");
+    }
+    assert!(
+        !shutdown_finished_early,
+        "shutdown must drain accepted IPC mutations before snapshotting drives"
     );
 }
 
