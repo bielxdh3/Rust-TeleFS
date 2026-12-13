@@ -6,7 +6,8 @@
 
 use crate::catalog::NodeId;
 use crate::db::{Db, now_ms};
-use crate::error::{Result, StorageError};
+use crate::error::{CoreError, Result, StorageError};
+use crate::storage::UploadId;
 use rusqlite::{Connection, OptionalExtension};
 use std::time::Duration;
 
@@ -119,14 +120,47 @@ impl Queue {
     /// The node has dirty data: make sure a job exists. Active jobs are left alone; finished
     /// ones (confirmed/failed) start a new cycle.
     pub(crate) fn stage_tx(c: &Connection, node: NodeId) -> Result<()> {
+        let upload_id = UploadId::new_random()?;
         c.execute(
-            "INSERT INTO upload_jobs(node, state, updated_at) VALUES (?1, 'staged', ?2)
+            "INSERT INTO upload_jobs(node, state, updated_at, upload_id) VALUES (?1, 'staged', ?2, ?3)
              ON CONFLICT(node) DO UPDATE SET state = 'staged', attempts = 0, next_attempt_at = 0,
-                 last_error = NULL, updated_at = ?2
+                 last_error = NULL, updated_at = ?2, upload_id = ?3
              WHERE state IN ('remote_confirmed', 'failed')",
-            (node as i64, now_ms()),
+            (node as i64, now_ms(), upload_id.as_bytes().as_slice()),
         )?;
         Ok(())
+    }
+
+    /// A content mutation starts a new remote publication generation.
+    pub(crate) fn rotate_upload_id_tx(c: &Connection, node: NodeId) -> Result<()> {
+        let upload_id = UploadId::new_random()?;
+        let changed = c.execute(
+            "UPDATE upload_jobs SET upload_id = ?1, updated_at = ?2 WHERE node = ?3",
+            (upload_id.as_bytes().as_slice(), now_ms(), node as i64),
+        )?;
+        if changed == 0 {
+            return Err(CoreError::Integrity(
+                "dirty cache entry has no upload job".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The key is committed with the job and remains unchanged through retries and restarts.
+    pub(crate) fn upload_id(&self, node: NodeId) -> Result<UploadId> {
+        self.db.with(|c| {
+            let bytes: Option<Vec<u8>> = c
+                .query_row(
+                    "SELECT upload_id FROM upload_jobs WHERE node = ?1",
+                    [node as i64],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            bytes
+                .as_deref()
+                .and_then(UploadId::from_bytes)
+                .ok_or_else(|| CoreError::Integrity("upload job has no valid identity".into()))
+        })
     }
 
     /// Closed or flushed: staged -> queued. Not durable on its own; the cache entry's
@@ -183,10 +217,13 @@ impl Queue {
 
     /// The user accepted the recovered data: queue it.
     pub fn keep_unverified(&self, node: NodeId) -> Result<bool> {
+        let upload_id = UploadId::new_random()?;
         self.db.tx_durable(|c| {
             let n = c.execute(
-                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'unverified'",
-                (now_ms(), node as i64),
+                "UPDATE upload_jobs SET upload_id = ?1, state = 'queued', attempts = 0,
+                     next_attempt_at = 0, updated_at = ?2
+                 WHERE node = ?3 AND state = 'unverified'",
+                (upload_id.as_bytes().as_slice(), now_ms(), node as i64),
             )?;
             Ok(n > 0)
         })
