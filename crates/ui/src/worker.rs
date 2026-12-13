@@ -24,6 +24,7 @@ use tokio::task::JoinSet;
 /// First retry delay after the agent could not be reached; doubles up to [`MAX_BACKOFF`].
 pub const MIN_BACKOFF: Duration = Duration::from_millis(250);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(4);
+const INITIAL_SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Idle request connections kept open.
 const POOL: usize = 4;
 #[cfg(test)]
@@ -171,20 +172,33 @@ async fn cancel_requests(requests: &mut JoinSet<()>) {
 /// An event connection (already subscribed) and a first request connection.
 async fn open<C: Connector>(c: &C) -> io::Result<(Client<C::Stream>, Client<C::Stream>)> {
     let mut events = Client::new(c.connect().await?);
-    match events.call(RequestBody::Subscribe).await {
-        Ok(ResponseBody::Subscribed) => {}
-        Ok(other) => {
+    match tokio::time::timeout(
+        INITIAL_SUBSCRIBE_TIMEOUT,
+        events.call(RequestBody::Subscribe),
+    )
+    .await
+    {
+        Ok(Ok(ResponseBody::Subscribed)) => {}
+        Ok(Ok(other)) => {
             return Err(io::Error::other(format!(
                 "unexpected answer to subscribe: {other:?}"
             )));
         }
-        Err(ClientError::Server(e)) => {
+        Ok(Err(ClientError::Server(e))) => {
             return Err(io::Error::other(format!(
                 "the agent refused: {}",
                 e.message
             )));
         }
-        Err(e) => return Err(io::Error::other(e.to_string())),
+        Ok(Err(e)) => return Err(io::Error::other(e.to_string())),
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "the agent did not answer the initial event subscription within {INITIAL_SUBSCRIBE_TIMEOUT:?}"
+                ),
+            ));
+        }
     }
     let first = Client::new(c.connect().await?);
     Ok((events, first))
@@ -321,8 +335,71 @@ mod tests {
         }
     }
 
+    struct SilentSubscribe {
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl Connector for SilentSubscribe {
+        type Stream = tokio::io::DuplexStream;
+
+        fn connect(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            async {
+                let (client, server) = tokio::io::duplex(1 << 16);
+                tokio::spawn(async move {
+                    let _server = server;
+                    std::future::pending::<()>().await;
+                });
+                Ok(client)
+            }
+        }
+    }
+
     fn spawn(c: Duplex) -> WorkerBackend {
         WorkerBackend::spawn(c, Arc::new(|| {})).unwrap()
+    }
+
+    #[test]
+    fn a_silent_initial_subscription_returns_to_reconnect_and_honors_retry_now() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut backend = WorkerBackend::spawn(
+            SilentSubscribe {
+                attempts: attempts.clone(),
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        let disconnected = wait_for(&mut backend, |messages| {
+            messages
+                .iter()
+                .any(|message| matches!(message, Incoming::Disconnected { .. }))
+        });
+        assert!(
+            !disconnected.contains(&Incoming::Connected),
+            "a session is not connected until the initial subscription is acknowledged"
+        );
+
+        backend.send(41, RequestBody::Status);
+        let got = wait_for(&mut backend, |messages| reply_of(messages, 41).is_some());
+        assert!(matches!(
+            reply_of(&got, 41),
+            Some(Err(ReplyError::Transport(_)))
+        ));
+
+        let before_retry = attempts.load(Ordering::SeqCst);
+        backend.retry_now();
+        let started = Instant::now();
+        while attempts.load(Ordering::SeqCst) == before_retry
+            && started.elapsed() < Duration::from_secs(2)
+        {
+            let _ = backend.drain();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            attempts.load(Ordering::SeqCst) > before_retry,
+            "RetryNow must interrupt reconnect backoff after a silent subscription"
+        );
     }
 
     /// Collect messages until `done` says so (or fail after a few seconds).
