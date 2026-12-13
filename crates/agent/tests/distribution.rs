@@ -269,6 +269,35 @@ fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
 }
 
 #[test]
+fn installer_update_reuses_an_existing_registered_install_location() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let on_init = installer
+        .split_once("Function .onInit")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    let registry_view = on_init.find("SetRegView 64").unwrap();
+    let read_location = on_init
+        .find(
+            "ReadRegStr $3 HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TeleFS\" \"InstallLocation\"",
+        )
+        .unwrap();
+    let validate_existing_install = on_init
+        .find("IfFileExists \"$3\\Uninstall.exe\" 0 install_dir_done")
+        .unwrap();
+    let select_previous_location = on_init.find("StrCpy $INSTDIR $3").unwrap();
+
+    assert!(
+        registry_view < read_location
+            && read_location < validate_existing_install
+            && validate_existing_install < select_previous_location
+    );
+    assert!(on_init.contains("StrCmp $3 \"\" install_dir_done"));
+}
+
+#[test]
 fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let uninstall = installer

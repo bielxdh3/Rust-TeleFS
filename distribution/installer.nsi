@@ -67,6 +67,11 @@ Function .onInit
   SetRegView 32
   ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
   SetRegView 64
+  ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation"
+  StrCmp $3 "" install_dir_done
+  IfFileExists "$3\Uninstall.exe" 0 install_dir_done
+  StrCpy $INSTDIR $3
+install_dir_done:
   StrCmp $0 "" winfsp_missing
   IfFileExists "$0\bin\winfsp-x64.dll" winfsp_done winfsp_missing
 winfsp_missing:
