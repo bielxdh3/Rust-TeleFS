@@ -38,9 +38,13 @@ impl Ledger {
 
     /// About to export the catalog for a new snapshot at (or after) `now_ms`.
     pub fn exporting(&self, now_ms: i64) -> Self {
+        let pending = self.pending.unwrap_or_else(|| {
+            let latest = self.retained.iter().map(|snapshot| snapshot.1).max();
+            latest.map_or(now_ms, |last| now_ms.max(last.saturating_add(1)))
+        });
         Self {
             retained: self.retained.clone(),
-            pending: Some(self.pending.map_or(now_ms, |p| p.min(now_ms))),
+            pending: Some(pending),
         }
     }
 
@@ -142,6 +146,15 @@ mod tests {
         // the head may be the snapshot of the failed attempt: it maps to "unknown"
         let l = again.published(305, 3, Some(2));
         assert_eq!(l.floor(), Some(0));
+    }
+
+    #[test]
+    fn a_backward_wall_clock_does_not_lower_the_retention_floor() {
+        let retained = Ledger::default().exporting(1_000).published(1_000, 1, None);
+        let after_clock_rollback = retained.exporting(500);
+
+        assert_eq!(after_clock_rollback.floor(), Some(1_000));
+        assert_eq!(after_clock_rollback.pending, Some(1_001));
     }
 
     #[test]

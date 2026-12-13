@@ -213,6 +213,46 @@ fn messages_of(m: tl::enums::messages::Messages) -> Vec<tl::enums::Message> {
     }
 }
 
+const DOCUMENT_PAGE_SIZE: usize = 100;
+
+async fn collect_document_pages<F, Fut>(
+    limit: usize,
+    page_size: usize,
+    mut fetch: F,
+) -> crate::transport::TgResult<Vec<ChatDocument>>
+where
+    F: FnMut(i32, usize) -> Fut,
+    Fut: std::future::Future<
+            Output = crate::transport::TgResult<(Vec<ChatDocument>, usize, Option<i32>)>,
+        >,
+{
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let page_size = page_size.max(1);
+    let mut documents = Vec::new();
+    let mut offset_id = 0;
+    while documents.len() < limit {
+        let (mut page, message_count, last_message_id) = fetch(offset_id, page_size).await?;
+        documents.append(&mut page);
+        if documents.len() >= limit {
+            documents.truncate(limit);
+            break;
+        }
+        if message_count < page_size {
+            break;
+        }
+        let Some(next_offset) = last_message_id else {
+            break;
+        };
+        if offset_id != 0 && next_offset >= offset_id {
+            break;
+        }
+        offset_id = next_offset;
+    }
+    Ok(documents)
+}
+
 fn updates_list(u: tl::enums::Updates) -> Vec<tl::enums::Update> {
     match u {
         tl::enums::Updates::Updates(u) => u.updates,
@@ -558,23 +598,39 @@ impl Transport for GrammersTransport {
                 break entry.peer_ref();
             }
         };
-        let mut messages = self.client.iter_messages(peer).limit(limit.min(2000));
-        let mut out = Vec::new();
-        while let Some(message) = messages.next().await.map_err(map_err)? {
-            if let Some(grammers_client::media::Media::Document(document)) = message.media() {
-                let name = document
-                    .name()
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("document-{}", message.id()));
-                out.push(ChatDocument {
-                    message_id: message.id(),
-                    name,
-                    size: document.size().unwrap_or_default() as u64,
-                });
-            }
-        }
-        Ok(out)
+        collect_document_pages(
+            limit,
+            DOCUMENT_PAGE_SIZE,
+            |offset_id, page_size| async move {
+                let mut messages = self
+                    .client
+                    .iter_messages(peer)
+                    .offset_id(offset_id)
+                    .limit(page_size);
+                let mut documents = Vec::new();
+                let mut message_count = 0;
+                let mut last_message_id = None;
+                while let Some(message) = messages.next().await.map_err(map_err)? {
+                    message_count += 1;
+                    last_message_id = Some(message.id());
+                    if let Some(grammers_client::media::Media::Document(document)) = message.media()
+                    {
+                        let name = document
+                            .name()
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("document-{}", message.id()));
+                        documents.push(ChatDocument {
+                            message_id: message.id(),
+                            name,
+                            size: document.size().unwrap_or_default() as u64,
+                        });
+                    }
+                }
+                Ok((documents, message_count, last_message_id))
+            },
+        )
+        .await
     }
 
     async fn set_about(&self, channel: ChannelRef, about: &str) -> TgResult<()> {
@@ -848,6 +904,38 @@ impl GrammersTransport {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
+
+    #[tokio::test]
+    async fn document_discovery_paginates_past_two_thousand_messages() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let documents = collect_document_pages(2001, 2000, move |offset, page_size| {
+            recorded.lock().unwrap().push(offset);
+            let page = if offset == 0 {
+                (1..=page_size)
+                    .map(|message_id| ChatDocument {
+                        message_id: message_id as i32,
+                        name: format!("doc-{message_id}"),
+                        size: 1,
+                    })
+                    .collect()
+            } else {
+                vec![ChatDocument {
+                    message_id: 0,
+                    name: "doc-2001".into(),
+                    size: 1,
+                }]
+            };
+            let count = page.len();
+            let last_id = if offset == 0 { Some(1) } else { Some(0) };
+            async move { Ok((page, count, last_id)) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(documents.len(), 2001);
+        assert_eq!(*requests.lock().unwrap(), vec![0, 1]);
+    }
 
     #[tokio::test]
     async fn session_roundtrips_through_the_secret_store() {

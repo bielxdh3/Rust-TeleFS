@@ -190,6 +190,12 @@ impl FakeTransport {
             .map(|m| m.text.clone())
     }
 
+    pub fn unpin_for_test(&self, channel: i64, id: i32) {
+        if let Some(pinned) = self.g().pinned.get_mut(&channel) {
+            pinned.retain(|message_id| *message_id != id);
+        }
+    }
+
     pub fn document_bytes(&self, channel: i64, id: i32) -> Option<Vec<u8>> {
         self.g()
             .messages

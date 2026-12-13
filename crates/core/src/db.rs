@@ -4,7 +4,7 @@
 //! spans an `.await`.
 
 use crate::error::{CoreError, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,6 +22,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v8.sql"),
 ];
 
+pub const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -32,6 +34,52 @@ pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn next_retention_timestamp(previous: Option<i64>, wall_clock_ms: i64) -> i64 {
+    previous.map_or(wall_clock_ms, |last| {
+        wall_clock_ms.max(last.saturating_add(1))
+    })
+}
+
+pub(crate) fn next_retention_timestamp_tx(c: &Connection) -> Result<i64> {
+    let clock: Option<i64> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'retention_clock_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let floor: Option<i64> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'snapshot_floor_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let max_obsolete: i64 = c.query_row(
+        "SELECT COALESCE(MAX(obsolete_at), 0) FROM parts",
+        [],
+        |row| row.get(0),
+    )?;
+    let previous = clock.into_iter().chain(floor).chain([max_obsolete]).max();
+    if clock.is_none()
+        && let Some(floor) = floor
+    {
+        // Older releases used wall-clock values. Clamp already obsolete parts to the current
+        // retained floor before switching to the durable logical clock.
+        c.execute(
+            "UPDATE parts SET obsolete_at = ?1 WHERE state = 'obsolete' AND obsolete_at < ?1",
+            [floor],
+        )?;
+    }
+    let next = next_retention_timestamp(previous, now_ms());
+    c.execute(
+        "INSERT INTO meta(key, value) VALUES ('retention_clock_ms', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [next],
+    )?;
+    Ok(next)
 }
 
 impl Db {
@@ -57,7 +105,7 @@ impl Db {
         let path = dest
             .to_str()
             .ok_or_else(|| CoreError::InvalidName("non-UTF-8 path".into()))?;
-        let taken = now_ms();
+        let taken = self.retention_timestamp()?;
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
@@ -69,6 +117,11 @@ impl Db {
              VACUUM;",
         )?;
         Ok(taken)
+    }
+
+    /// Reserve a durable, monotonically increasing timestamp for snapshot retention ordering.
+    pub(crate) fn retention_timestamp(&self) -> Result<i64> {
+        self.tx_durable(next_retention_timestamp_tx)
     }
 
     /// Run `f` without a transaction (reads, single statements).
@@ -134,6 +187,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_timestamps_do_not_move_backwards_with_the_wall_clock() {
+        assert!(
+            next_retention_timestamp(Some(1_000), 500) > 1_000,
+            "a backward wall-clock jump must not make post-snapshot parts appear older"
+        );
+    }
 
     #[test]
     fn creates_schema_with_version_row_and_wal() {

@@ -11,7 +11,7 @@
 use crate::cache::{Cache, CacheStats};
 use crate::catalog::{Catalog, Node, NodeId, NodeKind, ROOT_ID};
 use crate::crypto::{BLOCK_OVERHEAD, BlockCipher, BlockMeta, MasterKey};
-use crate::db::{Db, now_ms};
+use crate::db::{Db, next_retention_timestamp_tx, now_ms};
 use crate::error::{CoreError, Result, StorageError};
 use crate::path::VPath;
 use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
@@ -1259,6 +1259,7 @@ impl<S: RemoteStorage> Volume<S> {
                 .as_millis()
                 .min(i64::MAX as u128 / 2) as i64;
         self.inner.db.tx(|c| {
+            let obsolete_at = next_retention_timestamp_tx(c)?;
             let n = c.execute(
                 "UPDATE parts SET state = 'obsolete', obsolete_at = ?2
                  WHERE state = 'live'
@@ -1267,7 +1268,7 @@ impl<S: RemoteStorage> Volume<S> {
                        SELECT 1 FROM parts q JOIN nodes n ON n.id = q.node
                        WHERE q.remote_ref = parts.remote_ref AND q.id <> parts.id AND q.state <> 'obsolete'
                          AND NOT (n.deleted = 1 AND n.deleted_at <= ?1))",
-                (cutoff, now_ms()),
+                (cutoff, obsolete_at),
             )?;
             Ok(n as u64)
         })
@@ -1374,9 +1375,10 @@ impl<S: RemoteStorage> Volume<S> {
 /// (remote deletion happens later), the cache entry turns clean, the job is confirmed.
 fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Result<()> {
     let new = base + 1;
+    let obsolete_at = next_retention_timestamp_tx(c)?;
     c.execute(
         "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
-        (id as i64, now_ms()),
+        (id as i64, obsolete_at),
     )?;
     let live = c.execute(
         "UPDATE parts SET state = 'live' WHERE node = ?1 AND version = ?2 AND state = 'staged'",

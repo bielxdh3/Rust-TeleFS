@@ -57,11 +57,7 @@ fn encode_decode_roundtrip_compresses_and_validates_the_header() {
         plain.len()
     );
     assert_eq!(decode(&doc, None).unwrap(), plain);
-    assert_eq!(
-        decode(&doc, Some(&key())).unwrap(),
-        plain,
-        "a key is irrelevant for plain snapshots"
-    );
+    assert_eq!(decode(&doc, None).unwrap(), plain);
 }
 
 #[test]
@@ -87,6 +83,39 @@ fn encrypted_snapshots_hide_content_and_need_the_right_key() {
         decode(&tampered, Some(&k)),
         Err(SnapshotError::Decrypt)
     ));
+}
+
+#[test]
+fn plaintext_snapshot_is_not_accepted_when_encryption_is_configured() {
+    let doc = encode(&catalog(10), None).unwrap();
+    assert!(
+        decode(&doc, Some(&key())).is_err(),
+        "a keyed restore must reject a snapshot that carries no authentication"
+    );
+}
+
+#[test]
+fn a_catalog_from_a_newer_core_schema_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("future.db");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 0)",
+            [telefs_core::db::CURRENT_SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+    drop(connection);
+
+    assert!(
+        verify_catalog(&path).is_err(),
+        "a newer catalog must not be installed by an older core"
+    );
 }
 
 #[test]
@@ -147,6 +176,61 @@ async fn publish_and_restore_roundtrip_with_a_pinned_head() {
 }
 
 #[tokio::test]
+async fn encrypted_snapshot_routes_cannot_be_changed_by_editing_the_plaintext_head() {
+    let (transport, store, channel_id) = store(Some(key()));
+    let channel = store.storage.channel();
+    let routing = RemoteRouting {
+        folder_channels: BTreeMap::from([(
+            "private-folder".into(),
+            ChannelRoute {
+                dialog_id: 71,
+                channel: ChannelRef {
+                    id: 71,
+                    access_hash: 72,
+                },
+                node_id: Some(4),
+            },
+        )]),
+        known_channels: vec![ChannelRef {
+            id: 71,
+            access_hash: 72,
+        }],
+    };
+    store
+        .publish_with_routing(&catalog(10), routing.clone())
+        .await
+        .unwrap();
+    let (head_id, mut forged) = store.latest().await.unwrap().unwrap();
+    forged.routing = RemoteRouting {
+        folder_channels: BTreeMap::from([(
+            "tampered-folder".into(),
+            ChannelRoute {
+                dialog_id: 99,
+                channel: ChannelRef {
+                    id: 99,
+                    access_hash: 100,
+                },
+                node_id: Some(4),
+            },
+        )]),
+        known_channels: vec![ChannelRef {
+            id: 99,
+            access_hash: 100,
+        }],
+    };
+    let forged_text = format!("{HEAD_PREFIX}{}", serde_json::to_string(&forged).unwrap());
+    transport.unpin_for_test(channel_id, head_id);
+    let message = transport.send_text(channel, &forged_text).await.unwrap();
+    transport.pin_message(channel, message.id).await.unwrap();
+
+    let (_, restored_routing, _) = store
+        .restore_with_routing()
+        .await
+        .expect("routing must come from the authenticated encrypted snapshot content");
+    assert_eq!(restored_routing, routing);
+}
+
+#[tokio::test]
 async fn only_the_last_two_generations_are_kept() {
     let (t, s, ch) = store(None);
     for i in 1..=4u64 {
@@ -184,6 +268,20 @@ async fn a_damaged_latest_snapshot_falls_back_to_the_previous_one() {
         .id;
     t.corrupt_document(h1_doc, 60);
     assert!(matches!(s.restore().await, Err(SnapshotError::Corrupt(_))));
+}
+
+#[tokio::test]
+async fn a_sqlite_invalid_latest_snapshot_falls_back_to_the_previous_one() {
+    let (_, store, _) = store(None);
+    let valid = catalog(10);
+    store.publish(&valid).await.unwrap();
+    store.publish(b"not a sqlite database").await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("restored.db");
+
+    let schema = store.restore_to(&dest).await.unwrap();
+    assert_eq!(schema, 4);
+    assert_eq!(std::fs::read(dest).unwrap(), valid);
 }
 
 #[tokio::test]
@@ -240,7 +338,7 @@ async fn route_metadata_tracks_the_restored_snapshot_and_its_fallback() {
         .unwrap();
     t.corrupt_document(snapshot_doc.id, 60);
 
-    let (restored, routing) = s.restore_with_routing().await.unwrap();
+    let (restored, routing, _head_id) = s.restore_with_routing().await.unwrap();
     assert_eq!(restored, first);
     assert_eq!(routing, first_routing);
 }
@@ -265,6 +363,54 @@ async fn concurrent_publishers_detect_a_fork_from_the_same_head() {
             || matches!(b, Err(SnapshotError::HeadChanged)),
         "one concurrent publisher must observe the competing head: {a:?}, {b:?}"
     );
+}
+
+#[tokio::test]
+async fn a_forked_snapshot_head_is_not_selected_as_the_writable_base() {
+    let (transport, snapshots, channel) = store(None);
+    snapshots.publish(&catalog(10)).await.unwrap();
+    let (parent_id, parent) = snapshots.latest().await.unwrap().unwrap();
+    let peer = snapshots.storage.channel();
+
+    for rows in [20, 30] {
+        let bytes = encode(&catalog(rows), None).unwrap();
+        let (document, hash) = snapshots
+            .storage
+            .put_tagged("snapshot", bytes.len() as u64, &bytes[..])
+            .await
+            .unwrap();
+        let head = Head {
+            v: 1,
+            seq: parent.seq + 1,
+            time: rows as i64,
+            snapshot: SnapshotRef {
+                msg: document.id,
+                len: bytes.len() as u64,
+                b3: hex(&hash),
+            },
+            encrypted: false,
+            prev: Some((parent_id, parent.snapshot.clone())),
+            routing: RemoteRouting::default(),
+            prev_routing: parent.routing.clone(),
+            key_envelope: None,
+        };
+        let text = format!("{HEAD_PREFIX}{}", serde_json::to_string(&head).unwrap());
+        let message = transport.send_text(peer, &text).await.unwrap();
+        transport.pin_message(peer, message.id).await.unwrap();
+    }
+
+    assert_eq!(
+        transport.pinned_messages(peer).await.unwrap().len(),
+        3,
+        "both conflicting head messages remain available for recovery"
+    );
+    let result = snapshots.latest().await;
+
+    assert!(
+        matches!(result, Err(SnapshotError::HeadChanged)),
+        "the two competing catalogs must remain a conflict, not become one writable base: {result:?}"
+    );
+    assert_eq!(transport.message_ids(channel).len(), 6);
 }
 
 #[allow(non_snake_case)]
