@@ -249,6 +249,115 @@ fn hash_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[derive(Serialize, Deserialize)]
+struct PendingRestore {
+    version: u32,
+    catalog_hash: String,
+    folder_channels: BTreeMap<String, ChannelRoute>,
+    known_channels: Vec<ChannelRef>,
+}
+
+fn pending_restore_path(root: &Path) -> PathBuf {
+    root.join("restore.pending.json")
+}
+
+fn pending_catalog_path(root: &Path) -> PathBuf {
+    root.join("catalog.db.restore-pending")
+}
+
+fn save_pending_restore(root: &Path, pending: &PendingRestore) -> std::io::Result<()> {
+    let path = pending_restore_path(root);
+    let tmp = path.with_extension("json.tmp");
+    let bytes = serde_json::to_vec_pretty(pending).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp, bytes)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)?
+        .sync_all()?;
+    std::fs::rename(tmp, path)
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn clear_pending_restore(root: &Path) -> std::io::Result<()> {
+    remove_if_present(&pending_catalog_path(root))?;
+    remove_if_present(&pending_restore_path(root))
+}
+
+fn discard_pending_restore(root: &Path) -> std::io::Result<()> {
+    remove_if_present(&pending_restore_path(root))?;
+    remove_if_present(&pending_catalog_path(root))
+}
+
+/// Complete any restore whose process was interrupted after its intent was recorded. Drive
+/// records are not exposed to the agent until the matching catalog and routes are both installed.
+fn recover_pending_restores(paths: &Paths, records: &mut [DriveRecord]) -> Result<(), String> {
+    let mut recovered = Vec::new();
+    for record in records.iter_mut() {
+        let root = paths.drive_dir(&record.id).join("vol");
+        let journal_path = pending_restore_path(&root);
+        let bytes = match std::fs::read(&journal_path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("could not read {}: {e}", journal_path.display())),
+        };
+        let pending: PendingRestore = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("{} is damaged: {e}", journal_path.display()))?;
+        if pending.version != 1 {
+            return Err(format!(
+                "{} has unsupported version {}",
+                journal_path.display(),
+                pending.version
+            ));
+        }
+
+        let catalog = root.join("catalog.db");
+        let installed = std::fs::read(&catalog)
+            .ok()
+            .is_some_and(|bytes| hash_hex(&bytes) == pending.catalog_hash);
+        if !installed {
+            let staged = pending_catalog_path(&root);
+            let staged_bytes = std::fs::read(&staged)
+                .map_err(|e| format!("could not read {}: {e}", staged.display()))?;
+            if hash_hex(&staged_bytes) != pending.catalog_hash {
+                return Err(format!(
+                    "{} does not match its restore journal",
+                    staged.display()
+                ));
+            }
+            install_catalog(&root, &staged)
+                .map_err(|e| format!("could not recover {}: {e}", catalog.display()))?;
+            let installed_bytes = std::fs::read(&catalog)
+                .map_err(|e| format!("could not verify {}: {e}", catalog.display()))?;
+            if hash_hex(&installed_bytes) != pending.catalog_hash {
+                return Err(format!(
+                    "{} does not match the recovered restore journal",
+                    catalog.display()
+                ));
+            }
+        }
+        record.folder_channels = pending.folder_channels;
+        record.known_channels = pending.known_channels;
+        recovered.push(root);
+    }
+
+    if recovered.is_empty() {
+        return Ok(());
+    }
+    save_drives(&paths.drives_file(), records)?;
+    for root in recovered {
+        clear_pending_restore(&root)
+            .map_err(|e| format!("could not clear restore journal in {}: {e}", root.display()))?;
+    }
+    Ok(())
+}
+
 impl<T: Transport> SnapCtx<T> {
     async fn check_remote(&self) -> Result<Option<ConflictNotice>, String> {
         let _one = self.lock.lock().await;
@@ -575,8 +684,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             secrets,
             telefs_telegram::auth::system_clock(),
         ));
+        let mut records = load_drives(&paths.drives_file())?;
+        recover_pending_restores(&paths, &mut records)?;
         let mut map = BTreeMap::new();
-        for rec in load_drives(&paths.drives_file())? {
+        for rec in records {
             // encrypted drives start without their key (locked)
             map.insert(rec.id.clone(), Arc::new(Drive::new(rec)));
         }
@@ -998,6 +1109,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "unlock the drive with its password first",
             ));
         }
+        let root = self.paths.drive_dir(&rec.id).join("vol");
+        if pending_restore_path(&root).exists() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "an interrupted catalog restore must be recovered before mounting; restart the agent",
+            ));
+        }
         if run.key.is_some() && !rec.encrypted_data {
             // recorded before anything can be uploaded with the key
             lock(&d.rec).encrypted_data = true;
@@ -1017,7 +1135,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         storage.configure_routes(&rec.folder_channels, &rec.known_channels);
         let _ = storage.detect_premium().await; // best effort: only raises the size limit
         let cfg = volume_config(rec.options.cache_limit);
-        let root = self.paths.drive_dir(&rec.id).join("vol");
         if !root.join("catalog.db").exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
@@ -1562,6 +1679,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             return Err(err(ErrorCode::Locked, "unlock the drive first"));
         }
         let root = self.paths.drive_dir(id).join("vol");
+        if pending_restore_path(&root).exists() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "an interrupted catalog restore must be recovered by restarting the agent",
+            ));
+        }
         // Never replace a catalog that describes data not yet confirmed remotely.
         if root.join("catalog.db").exists() {
             let r2 = root.clone();
@@ -1609,24 +1732,74 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
 
+        std::fs::create_dir_all(&root).map_err(|e| {
+            err(
+                ErrorCode::Internal,
+                format!("could not prepare volume directory for restore: {e}"),
+            )
+        })?;
+        let pending_catalog = pending_catalog_path(&root);
+        remove_if_present(&pending_catalog).map_err(|e| {
+            err(
+                ErrorCode::Internal,
+                format!("could not clear stale staged catalog: {e}"),
+            )
+        })?;
+        std::fs::copy(&staged, &pending_catalog)
+            .and_then(|_| {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&pending_catalog)?
+                    .sync_all()
+            })
+            .map_err(|e| {
+                err(
+                    ErrorCode::Internal,
+                    format!("could not persist staged catalog for restore: {e}"),
+                )
+            })?;
+        let snapshot_bytes = std::fs::read(&pending_catalog).map_err(|e| {
+            err(
+                ErrorCode::Internal,
+                format!("could not verify staged catalog for restore: {e}"),
+            )
+        })?;
+        let pending = PendingRestore {
+            version: 1,
+            catalog_hash: hash_hex(&snapshot_bytes),
+            folder_channels: routing.folder_channels.clone(),
+            known_channels: routing.known_channels.clone(),
+        };
+        if let Err(e) = save_pending_restore(&root, &pending) {
+            let _ = discard_pending_restore(&root);
+            let _ = std::fs::remove_file(&staged);
+            return Err(err(
+                ErrorCode::Internal,
+                format!("could not persist catalog restore journal: {e}"),
+            ));
+        }
+
         // Persist the routes from the same snapshot as the staged catalog before exposing the
-        // restored catalog to the next mount. If installation fails, put the old route record
-        // back along with the catalog that install_catalog preserved.
+        // restored catalog to the next mount. The on-disk journal makes this pair recoverable if
+        // the process stops before installation completes.
         let mut restored_rec = rec.clone();
         restored_rec.folder_channels = routing.folder_channels.clone();
         restored_rec.known_channels = routing.known_channels.clone();
         *lock(&d.rec) = restored_rec;
         if let Err(e) = self.save() {
             *lock(&d.rec) = rec;
-            let _ = std::fs::remove_file(&staged);
-            return Err(e);
+            return Err(err(
+                ErrorCode::Internal,
+                format!(
+                    "could not persist routes for catalog restore: {}",
+                    e.message
+                ),
+            ));
         }
-        let installed =
-            std::fs::create_dir_all(&root).and_then(|()| install_catalog(&root, &staged));
+        let installed = install_catalog(&root, &pending_catalog);
         if let Err(e) = installed {
             *lock(&d.rec) = rec.clone();
             if let Err(rollback) = self.save() {
-                let _ = std::fs::remove_file(&staged);
                 return Err(err(
                     ErrorCode::Internal,
                     format!(
@@ -1635,6 +1808,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     ),
                 ));
             }
+            if root.join("catalog.db").exists() {
+                if let Err(cleanup) = discard_pending_restore(&root) {
+                    return Err(err(
+                        ErrorCode::Internal,
+                        format!(
+                            "could not install the restored catalog ({e}); could not clear its recovery journal ({cleanup})"
+                        ),
+                    ));
+                }
+            }
             let _ = std::fs::remove_file(&staged);
             return Err(err(
                 ErrorCode::Internal,
@@ -1642,6 +1825,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             ));
         }
         *lock(&d.routing) = routing;
+        clear_pending_restore(&root).map_err(|e| {
+            err(
+                ErrorCode::Internal,
+                format!("catalog restored, but its recovery journal could not be cleared: {e}"),
+            )
+        })?;
+        let _ = std::fs::remove_file(&staged);
         let _ = std::fs::remove_dir_all(root.join("cache")); // cache files belonged to the old catalog
         tracing::info!("catalog of drive {id} restored from the remote snapshot");
         Ok(ResponseBody::Ack)

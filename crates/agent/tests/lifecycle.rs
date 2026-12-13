@@ -1225,6 +1225,124 @@ async fn explicit_restore_persists_snapshot_routes_for_the_next_mount() {
 }
 
 #[tokio::test]
+async fn interrupted_restore_recovers_catalog_and_routes_before_mounting() {
+    let fx = fixture(fast(), true).await;
+    let mapped = fx
+        .transport
+        .seed_channel("snapshot route", "snapshot routing target")
+        .channel;
+    let stale = fx
+        .transport
+        .seed_channel("stale route", "pre-restore routing target")
+        .channel;
+    let mount_point = fx._dir.path().join("interrupted-restore-mount");
+    std::fs::create_dir(&mount_point).unwrap();
+    let drive = add(&fx.agent, "interrupted", mount_point.to_str().unwrap()).await;
+    mount(&fx.agent, &drive.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    vol.mkdir("/mapped").unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/mapped".into(),
+            chat_id: Some(mapped.id),
+        },
+    )
+    .await;
+    write_file(&vol, "/mapped/snapshot.txt", b"from snapshot").await;
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    // Give the local catalog and route registry a later generation than the snapshot.
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/mapped".into(),
+            chat_id: Some(stale.id),
+        },
+    )
+    .await;
+    write_file(&vol, "/local-only.txt", b"newer local generation").await;
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.agent.shutdown().await;
+
+    // Model interruption after drives.json is updated to the snapshot routes but before the
+    // staged snapshot catalog replaces the active catalog.db.
+    let mut records = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    let record = records
+        .iter_mut()
+        .find(|record| record.id == drive.id)
+        .unwrap();
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        telefs_telegram::transport::ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        },
+        telefs_telegram::storage::StorageConfig::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let staged = fx.paths.tmp_dir().join("interrupted-snapshot.db");
+    std::fs::create_dir_all(fx.paths.tmp_dir()).unwrap();
+    let (_, routing) = telefs_telegram::snapshot::SnapshotStore::new(storage, None)
+        .restore_to_with_routing(&staged)
+        .await
+        .unwrap();
+    let snapshot_bytes = std::fs::read(&staged).unwrap();
+    record.folder_channels = routing.folder_channels.clone();
+    record.known_channels = routing.known_channels.clone();
+    telefs_agent::drive::save_drives(&fx.paths.drives_file(), &records).unwrap();
+
+    let root = fx.paths.drive_dir(&drive.id).join("vol");
+    std::fs::copy(&staged, root.join("catalog.db.restore-pending")).unwrap();
+    let journal = serde_json::json!({
+        "version": 1,
+        "catalog_hash": blake3::hash(&snapshot_bytes).to_hex().to_string(),
+        "folder_channels": routing.folder_channels,
+        "known_channels": routing.known_channels,
+    });
+    std::fs::write(
+        root.join("restore.pending.json"),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+
+    let (recovered, mounter) = build(&fx.paths, &fx.transport, fast());
+    recovered.start().await;
+    mount(&recovered, &drive.id).await;
+    let recovered_vol = mounter.mounted.lock().unwrap()[0].1.clone();
+    assert!(
+        recovered_vol.stat("/local-only.txt").is_err(),
+        "recovery must install the snapshot catalog paired with the persisted routes"
+    );
+    let h = recovered_vol.open_file("/mapped/snapshot.txt").unwrap();
+    assert_eq!(
+        recovered_vol.read(h, 0, 64).await.unwrap(),
+        b"from snapshot",
+        "the snapshot catalog must remain readable through its restored route"
+    );
+    recovered_vol.close(h).unwrap();
+    recovered.shutdown().await;
+}
+
+#[tokio::test]
 async fn remove_drive_keeps_local_files_and_requires_unmount() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
