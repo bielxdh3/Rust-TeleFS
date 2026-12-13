@@ -5,7 +5,7 @@ use crate::error::TgError;
 use crate::ranges::{self, PART_SIZE};
 use crate::transport::*;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
 #[derive(Default)]
@@ -51,6 +51,7 @@ struct Inner {
     hidden_marker_searches: u32,
     inflight: HashMap<&'static str, u64>,
     max_inflight: HashMap<&'static str, u64>,
+    create_channel_pause: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 pub struct FakeTransport {
@@ -123,6 +124,15 @@ impl FakeTransport {
     pub fn was_logged_out(&self) -> bool {
         self.g().logged_out
     }
+    /// Pause the next `create_channel` right after the channel exists (and is discoverable),
+    /// before it returns. Returns `(reached, release)`: wait on `reached`, then `notify_one`
+    /// on `release` to let the call finish.
+    pub fn pause_next_create_channel(&self) -> (Arc<Notify>, Arc<Notify>) {
+        let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        self.g().create_channel_pause = Some(gates.clone());
+        gates
+    }
+
     pub fn set_latency(&self, d: std::time::Duration) {
         self.g().latency = d;
     }
@@ -396,6 +406,11 @@ impl Transport for FakeTransport {
     async fn create_channel(&self, title: &str, about: &str) -> TgResult<ChannelInfo> {
         self.enter("create_channel").await?;
         let info = self.seed_channel(title, about);
+        let pause = self.g().create_channel_pause.take();
+        if let Some((reached, release)) = pause {
+            reached.notify_one();
+            release.notified().await;
+        }
         Ok(info)
     }
 

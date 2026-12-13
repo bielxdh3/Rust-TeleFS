@@ -10,7 +10,7 @@ use crate::drive::{
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
 use crate::snapshots::{self, Ledger};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -233,6 +233,10 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     /// Held from reading the registry to renaming the file into place, so a slower writer can
     /// never replace a newer drives.json with an older view (all writers share one temp file).
     persist: Mutex<()>,
+    /// Channels this agent just created and may still delete if registration fails. Other
+    /// requests cannot register them meanwhile, so compensation never removes a channel that
+    /// belongs to a registered drive. Locked after `drives`.
+    reserved_channels: Mutex<BTreeSet<i64>>,
     started: Instant,
     shutting_down: CancellationToken,
     request_gate: Arc<RequestGate>,
@@ -367,6 +371,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             events,
             drives: Mutex::new(map),
             persist: Mutex::new(()),
+            reserved_channels: Mutex::new(BTreeSet::new()),
             started: Instant::now(),
             shutting_down: CancellationToken::new(),
             request_gate: Arc::new(RequestGate::new()),
@@ -433,7 +438,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         save_drives(&self.paths.drives_file(), &recs).map_err(|e| err(ErrorCode::Internal, e))
     }
 
-    fn register_drive(&self, d: Arc<Drive<T>>) -> Result<(), ErrorBody> {
+    fn register_drive(&self, d: Arc<Drive<T>>, owns_reservation: bool) -> Result<(), ErrorBody> {
         let rec = lock(&d.rec).clone();
         let _persist = lock(&self.persist);
         let mut drives = lock(&self.drives);
@@ -447,6 +452,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             return Err(err(
                 ErrorCode::Conflict,
                 "another drive already uses that Telegram channel",
+            ));
+        }
+
+        if !owns_reservation && lock(&self.reserved_channels).contains(&rec.channel_id) {
+            return Err(err(
+                ErrorCode::Conflict,
+                "that Telegram channel is being created by another request",
             ));
         }
 
@@ -860,9 +872,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         }
         let d = Arc::new(Drive::new(rec.clone()));
-        if let Err(error) = self.register_drive(d.clone()) {
+        if fresh_channel {
+            lock(&self.reserved_channels).insert(channel.id);
+        }
+        let registered = self.register_drive(d.clone(), fresh_channel);
+        if let Err(error) = registered {
             if fresh_channel {
-                if let Err(cleanup_error) = self.transport.delete_channel(channel).await {
+                // The reservation is still held, so nobody can register this channel now:
+                // delete it only if no registered drive got it before the reservation.
+                if Self::channel_taken(&lock(&self.drives), channel.id) {
+                    tracing::warn!(
+                        "keeping channel {}: another drive registered it first",
+                        channel.id
+                    );
+                } else if let Err(cleanup_error) = self.transport.delete_channel(channel).await {
                     tracing::error!(
                         "cannot delete unregistered channel {} after AddDrive failed: {cleanup_error}",
                         channel.id
@@ -876,8 +899,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         rec.id
                     );
                 }
+                lock(&self.reserved_channels).remove(&channel.id);
             }
             return Err(error);
+        }
+        if fresh_channel {
+            lock(&self.reserved_channels).remove(&channel.id);
         }
         let info = self.info(&d).await;
         self.emit(Event::Drive(info.clone()));

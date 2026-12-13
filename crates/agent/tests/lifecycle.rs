@@ -465,6 +465,53 @@ async fn a_failed_add_drive_write_does_not_leave_a_ghost_drive_or_block_retry() 
     fx.agent.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_add_never_deletes_a_channel_another_request_already_registered() {
+    let fx = fixture(fast(), true).await;
+    // Request A creates a channel and stalls right after it becomes discoverable.
+    let (reached, release) = fx.transport.pause_next_create_channel();
+    let agent = fx.agent.clone();
+    let creating = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::AddDrive(AddDrive {
+                name: "fresh".into(),
+                channel: None,
+                options: opts("M1:"),
+            }))
+            .await
+    });
+    reached.notified().await;
+
+    // Request B adopts that channel and registers it first.
+    let found = fx.transport.owned_channels().await.unwrap();
+    assert_eq!(found.len(), 1);
+    let channel_id = found[0].channel.id;
+    ok(
+        &fx.agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "adopted".into(),
+            channel: Some(channel_id),
+            options: opts("M2:"),
+        }),
+    )
+    .await;
+
+    // A resumes: its registration now conflicts and must not touch B's channel.
+    release.notify_one();
+    let error = creating.await.unwrap().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    let channels = fx.transport.owned_channels().await.unwrap();
+    assert_eq!(
+        channels.len(),
+        1,
+        "the channel of the registered drive must survive the failed add"
+    );
+    let stored = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].channel_id, channel_id);
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn adopting_an_existing_channel_requires_restore_before_mount() {
     fn catalog_has_keep_file(bytes: &[u8]) -> bool {
