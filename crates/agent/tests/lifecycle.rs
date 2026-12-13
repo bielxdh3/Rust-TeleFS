@@ -794,10 +794,10 @@ async fn an_unmount_past_its_deadline_is_reported_in_progress() {
     fx.agent.shutdown().await;
 }
 
-/// Regression (review 4899252932): a snapshot already publishing when unmount starts must keep
-/// the drive mounted until that publication finishes.
+/// Regression (reviews 4899252932 and 4900690263): shutdown must keep the drive mounted while a
+/// snapshot is publishing, then wait for the kept task and confirm unmount before returning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unmount_stays_in_progress_while_a_snapshot_is_publishing() {
+async fn shutdown_waits_for_snapshot_publication_and_unmount() {
     let mut t = fast();
     t.snapshot_every = Duration::from_millis(200);
     t.shutdown_timeout = Duration::from_millis(150);
@@ -806,8 +806,9 @@ async fn unmount_stays_in_progress_while_a_snapshot_is_publishing() {
     std::fs::create_dir(&mount_point).unwrap();
     let d = add(&fx.agent, "v", mount_point.to_str().unwrap()).await;
     mount(&fx.agent, &d.id).await;
-    fx.transport.set_latency(Duration::from_secs(5));
+    fx.transport.set_latency(Duration::from_millis(700));
     *fx.mounter.unmount_delay.lock().unwrap() = Duration::from_millis(10);
+    let unmounted = fx.mounter.mounted.lock().unwrap()[0].2.clone();
 
     eventually("the snapshot upload to start", || async {
         fx.transport.calls("send_document") > 0
@@ -834,6 +835,10 @@ async fn unmount_stays_in_progress_while_a_snapshot_is_publishing() {
         assert_eq!(drives[0].state, DriveState::Mounted);
     }
     fx.agent.shutdown().await;
+    assert!(
+        unmounted.load(Ordering::SeqCst),
+        "shutdown must not return while an unmount or snapshot task is still in progress"
+    );
 }
 
 /// Regression (review 4895549932): if the active catalog cannot be set aside, the restore must

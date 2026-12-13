@@ -628,7 +628,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Stop::Done { drained }
     }
 
-    /// Graceful shutdown: every drive is flushed and unmounted within `timings.shutdown_timeout`.
+    /// Graceful shutdown: stop background work and wait until every drive is unmounted.
+    /// `shutdown_timeout` bounds each wait attempt; unlike manual unmount, process shutdown has no
+    /// later caller to resume an in-progress stop, so it keeps waiting before returning.
     pub async fn shutdown(&self) {
         self.shutting_down.cancel();
         if let Some(q) = lock(&self.qr).take() {
@@ -640,8 +642,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let mut set = tokio::task::JoinSet::new();
         for d in all {
             set.spawn(async move {
-                if Self::stop_drive(&d, budget).await == Stop::InProgress {
-                    tracing::warn!("exiting while an unmount is still in progress");
+                loop {
+                    match Self::stop_drive(&d, budget).await {
+                        Stop::Done { .. } => break,
+                        Stop::InProgress => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
                 }
             });
         }
