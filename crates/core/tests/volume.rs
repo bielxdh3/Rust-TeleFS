@@ -1538,6 +1538,68 @@ async fn unresolvable_attempts_do_not_starve_a_resolvable_one_behind_them() {
 }
 
 #[tokio::test]
+async fn a_growing_backlog_does_not_keep_early_attempts_from_being_revisited() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let vol = Volume::open(&root, storage.clone(), config(1000, 1 << 20)).unwrap();
+    let handle = vol.create("/f").unwrap();
+    vol.write(handle, 0, b"old").await.unwrap();
+    vol.flush(handle).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    let node = vol.stat("/f").unwrap();
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    let mut next_idx = 0i64;
+    let mut add_row = |count: usize| -> Vec<UploadId> {
+        (0..count)
+            .map(|_| {
+                let upload_id = UploadId::new_random().unwrap();
+                let publication_id = UploadId::new_random().unwrap();
+                db.execute(
+                    "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                                 block_size, overhead, dispatched)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 3, 1048576, 0, 1)",
+                    (
+                        upload_id.as_bytes().as_slice(),
+                        publication_id.as_bytes().as_slice(),
+                        node.id as i64,
+                        (node.version + 1) as i64,
+                        next_idx,
+                    ),
+                )
+                .unwrap();
+                next_idx += 1;
+                upload_id
+            })
+            .collect()
+    };
+
+    // Four attempts whose lookup fails at first; the oldest one becomes resolvable later.
+    let limit = 2usize;
+    let early = add_row(4)[0];
+    vol.process_deletions(limit).await.unwrap();
+    let remote = RemoteRef("accepted-early".into());
+    storage
+        .accepted
+        .lock()
+        .unwrap()
+        .insert(early, remote.clone());
+
+    // The backlog keeps growing, so every batch stays full.
+    for _ in 0..8 {
+        add_row(limit);
+        vol.process_deletions(limit).await.unwrap();
+    }
+    assert!(
+        storage.deleted.lock().unwrap().contains(&remote),
+        "the oldest attempt must be revisited while new rows keep arriving"
+    );
+}
+
+#[tokio::test]
 async fn encrypted_retries_send_identical_stored_bytes() {
     let (_store, key) = new_key("pw");
     let dir = tempfile::tempdir().unwrap();

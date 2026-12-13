@@ -215,6 +215,9 @@ struct Inner<S> {
     /// Last journal row looked at by `reconcile_pending_attempts`; the next batch starts
     /// after it, so rows whose lookup keeps failing cannot starve the ones behind them.
     reconcile_cursor: AtomicI64,
+    /// Highest journal row when the current sweep began; a sweep ends once it passes this,
+    /// so rows added meanwhile cannot postpone revisiting the oldest ones.
+    reconcile_sweep_end: AtomicI64,
     /// Test-only callback run at named points (see [`Volume::hook`]).
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
@@ -317,6 +320,7 @@ impl<S: RemoteStorage> Volume<S> {
                 next_handle: AtomicU64::new(1),
                 guards: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
+                reconcile_sweep_end: AtomicI64::new(0),
                 #[cfg(test)]
                 hook: Mutex::default(),
             }),
@@ -1533,16 +1537,28 @@ impl<S: RemoteStorage> Volume<S> {
     /// Reconcile journal rows left by publications that are no longer current, without
     /// waiting for another upload of the same file.
     async fn reconcile_pending_attempts(&self, limit: usize) -> Result<()> {
-        let after = self.inner.reconcile_cursor.load(Ordering::Relaxed);
+        let mut after = self.inner.reconcile_cursor.load(Ordering::Relaxed);
+        if after == 0 {
+            let end = self.inner.db.with(|c| {
+                Ok(c.query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM upload_attempts",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })?;
+            self.inner.reconcile_sweep_end.store(end, Ordering::Relaxed);
+        }
+        let sweep_end = self.inner.reconcile_sweep_end.load(Ordering::Relaxed);
+        after = after.max(0);
         let stale: Vec<(i64, NodeId, PendingUploadAttempt)> = self.inner.db.with(|c| {
             let mut st = c.prepare(
                 "SELECT upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched, a.rowid
                  FROM upload_attempts a
-                 WHERE a.rowid > ?2 AND NOT EXISTS (SELECT 1 FROM upload_jobs j
+                 WHERE a.rowid > ?2 AND a.rowid <= ?3 AND NOT EXISTS (SELECT 1 FROM upload_jobs j
                                    WHERE j.node = a.node AND j.upload_id = a.publication_id)
                  ORDER BY a.rowid LIMIT ?1",
             )?;
-            let rows = st.query_map([limit as i64, after], |r| {
+            let rows = st.query_map([limit as i64, after, sweep_end], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
@@ -1586,10 +1602,10 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Ok(out)
         })?;
-        // A full batch means more may follow: continue after it next time. A short batch
-        // reached the end, so wrap around to the oldest row.
+        // A full batch short of the sweep end continues after itself next time. Reaching the
+        // end of the sweep (or a short batch) wraps to the oldest row for a new sweep.
         let next = match stale.last() {
-            Some((rowid, _, _)) if stale.len() >= limit => *rowid,
+            Some((rowid, _, _)) if stale.len() >= limit && *rowid < sweep_end => *rowid,
             _ => 0,
         };
         self.inner.reconcile_cursor.store(next, Ordering::Relaxed);
