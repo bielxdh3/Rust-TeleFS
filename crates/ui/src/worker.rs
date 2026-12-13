@@ -19,6 +19,7 @@ use telefs_ipc::conn::{Client, ClientError};
 use telefs_ipc::protocol::{RequestBody, ResponseBody};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 /// First retry delay after the agent could not be reached; doubles up to [`MAX_BACKOFF`].
 pub const MIN_BACKOFF: Duration = Duration::from_millis(250);
@@ -177,6 +178,7 @@ async fn session<C: Connector>(
     out: &Out,
 ) -> End {
     let pool = Arc::new(Mutex::new(vec![first]));
+    let mut requests = JoinSet::new();
     let (lost_tx, mut lost) = mpsc::channel::<String>(1);
     let reader = {
         let out = out.clone();
@@ -199,12 +201,16 @@ async fn session<C: Connector>(
                 None => break End::Closed,
                 Some(Cmd::RetryNow) => {}
                 Some(Cmd::Request(tag, body)) => {
-                    tokio::spawn(call(c.clone(), pool.clone(), tag, body, out.clone()));
+                    requests.spawn(call(c.clone(), pool.clone(), tag, body, out.clone()));
                 }
             },
+            _ = requests.join_next(), if !requests.is_empty() => {}
         }
     };
     reader.abort();
+    let _ = reader.await;
+    requests.abort_all();
+    while requests.join_next().await.is_some() {}
     end
 }
 
@@ -252,6 +258,7 @@ mod tests {
     use std::time::Instant;
     use telefs_ipc::conn::serve_connection;
     use telefs_ipc::protocol::{AuthInfo, ErrorCode, Event, Secret};
+    use tokio::io::AsyncReadExt;
 
     /// Serves a fake agent over in-memory streams; the first `fail` attempts are refused.
     struct Duplex {
@@ -423,5 +430,65 @@ mod tests {
         .unwrap();
         wait_for(&mut b, |m| m.contains(&Incoming::Connected));
         assert!(hits.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[tokio::test]
+    async fn a_lost_event_session_closes_its_pending_request_connection() {
+        let (event_client, event_server) = tokio::io::duplex(1 << 16);
+        let (request_client, mut request_server) = tokio::io::duplex(1 << 16);
+        let (cmd_tx, mut cmds) = mpsc::unbounded_channel();
+        let (tx, _inbox) = std::sync::mpsc::channel();
+        let out = Out {
+            tx,
+            wake: Arc::new(|| {}),
+        };
+        let connector = Arc::new(Duplex::new(FakeAgent::fresh(), 0));
+        let session = tokio::spawn(async move {
+            session(
+                connector,
+                Client::new(event_client),
+                Client::new(request_client),
+                &mut cmds,
+                &out,
+            )
+            .await
+        });
+
+        cmd_tx.send(Cmd::Request(1, RequestBody::Status)).unwrap();
+        let mut frame_len = [0; 4];
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            request_server.read_exact(&mut frame_len),
+        )
+        .await
+        .expect("request was not sent")
+        .unwrap();
+        let mut request_frame = vec![0; u32::from_le_bytes(frame_len) as usize];
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            request_server.read_exact(&mut request_frame),
+        )
+        .await
+        .expect("request frame was incomplete")
+        .unwrap();
+
+        drop(event_server);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), session)
+                .await
+                .unwrap()
+                .unwrap(),
+            End::Lost(_)
+        ));
+
+        let mut byte = [0; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(100), request_server.read(&mut byte))
+                .await
+                .expect("request pipe stayed open after its session ended")
+                .unwrap(),
+            0,
+            "request pipe should be closed after its session ends"
+        );
     }
 }
