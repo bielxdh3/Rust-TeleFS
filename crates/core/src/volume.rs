@@ -1089,54 +1089,7 @@ impl<S: RemoteStorage> Volume<S> {
         let mut retry_attempts = HashMap::new();
         for attempt in pending {
             if attempt.publication_id != publication_id || attempt.version != target {
-                let remote = if attempt.dispatched {
-                    match self
-                        .inner
-                        .storage
-                        .resolve_part_upload(attempt.upload_id)
-                        .await
-                    {
-                        Ok(remote) => remote,
-                        // The old identity cannot be searched right now. Keep its
-                        // journal row so reconciliation is retried later, but do
-                        // not block publishing the current edit.
-                        Err(_) => continue,
-                    }
-                } else {
-                    None
-                };
-                self.inner.db.tx_durable(|c| {
-                    if let Some(remote) = remote {
-                        let exists: bool = c.query_row(
-                            "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1)",
-                            [&remote.0],
-                            |r| r.get(0),
-                        )?;
-                        if !exists {
-                            c.execute(
-                                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state,
-                                                   block_size, block_hashes, overhead, obsolete_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?5, zeroblob(32), ?6, 'obsolete', ?7, X'', ?8, ?9)",
-                                (
-                                    id as i64,
-                                    attempt.version as i64,
-                                    attempt.idx,
-                                    attempt.offset as i64,
-                                    attempt.len as i64,
-                                    remote.0,
-                                    attempt.block_size as i64,
-                                    attempt.overhead as i64,
-                                    now_ms(),
-                                ),
-                            )?;
-                        }
-                    }
-                    c.execute(
-                        "DELETE FROM upload_attempts WHERE upload_id = ?1",
-                        [attempt.upload_id.as_bytes().as_slice()],
-                    )?;
-                    Ok(())
-                })?;
+                self.reconcile_stale_attempt(id, &attempt).await?;
                 continue;
             }
             if attempt.upload_id
@@ -1518,9 +1471,124 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// Settle an attempt that belongs to an older publication: record the part the remote
+    /// accepted (if any) as obsolete and drop the journal row. A lookup that fails keeps the
+    /// row for a later pass, so it never blocks the caller.
+    async fn reconcile_stale_attempt(
+        &self,
+        id: NodeId,
+        attempt: &PendingUploadAttempt,
+    ) -> Result<()> {
+        let remote = if attempt.dispatched {
+            match self
+                .inner
+                .storage
+                .resolve_part_upload(attempt.upload_id)
+                .await
+            {
+                Ok(remote) => remote,
+                Err(_) => return Ok(()),
+            }
+        } else {
+            None
+        };
+        self.inner.db.tx_durable(|c| {
+            if let Some(remote) = remote {
+                let exists: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1)",
+                    [&remote.0],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    c.execute(
+                        "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state,
+                                           block_size, block_hashes, overhead, obsolete_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, zeroblob(32), ?6, 'obsolete', ?7, X'', ?8, ?9)",
+                        (
+                            id as i64,
+                            attempt.version as i64,
+                            attempt.idx,
+                            attempt.offset as i64,
+                            attempt.len as i64,
+                            remote.0,
+                            attempt.block_size as i64,
+                            attempt.overhead as i64,
+                            now_ms(),
+                        ),
+                    )?;
+                }
+            }
+            c.execute(
+                "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                [attempt.upload_id.as_bytes().as_slice()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Reconcile journal rows left by publications that are no longer current, without
+    /// waiting for another upload of the same file.
+    async fn reconcile_pending_attempts(&self, limit: usize) -> Result<()> {
+        let stale: Vec<(NodeId, PendingUploadAttempt)> = self.inner.db.with(|c| {
+            let mut st = c.prepare(
+                "SELECT upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched
+                 FROM upload_attempts a
+                 WHERE NOT EXISTS (SELECT 1 FROM upload_jobs j
+                                   WHERE j.node = a.node AND j.upload_id = a.publication_id)
+                 ORDER BY a.rowid LIMIT ?1",
+            )?;
+            let rows = st.query_map([limit as i64], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, i64>(2)? as NodeId,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, u32>(4)?,
+                    r.get::<_, i64>(5)? as u64,
+                    r.get::<_, i64>(6)? as u64,
+                    r.get::<_, i64>(7)? as u64,
+                    r.get::<_, i64>(8)? as u64,
+                    r.get::<_, i64>(9)? != 0,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (u, p, node, version, idx, offset, len, block_size, overhead, dispatched) =
+                    row?;
+                let (Some(upload_id), Some(publication_id)) =
+                    (UploadId::from_bytes(&u), UploadId::from_bytes(&p))
+                else {
+                    return Err(CoreError::Integrity(
+                        "invalid pending upload identity".into(),
+                    ));
+                };
+                out.push((
+                    node,
+                    PendingUploadAttempt {
+                        upload_id,
+                        publication_id,
+                        version,
+                        idx,
+                        offset,
+                        len,
+                        block_size,
+                        overhead,
+                        dispatched,
+                    },
+                ));
+            }
+            Ok(out)
+        })?;
+        for (node, attempt) in stale {
+            self.reconcile_stale_attempt(node, &attempt).await?;
+        }
+        Ok(())
+    }
+
     /// Delete up to `limit` obsolete remote parts. Returns how many were deleted; failures
     /// stay queued (ten failed attempts park a part).
     pub async fn process_deletions(&self, limit: usize) -> Result<usize> {
+        self.reconcile_pending_attempts(limit.max(1)).await?;
         let todo: Vec<(i64, RemoteRef)> = self.inner.db.with(|c| {
             let mut st = c.prepare(
                 "SELECT id, remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10

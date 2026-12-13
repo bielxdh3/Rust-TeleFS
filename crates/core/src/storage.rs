@@ -149,6 +149,8 @@ struct Inner {
     get_bytes: u64,
     inflight: [u64; 3],
     max_inflight: [u64; 3],
+    /// (op, calls that must be in flight together, first calls still to be held)
+    rendezvous: Option<(Op, u64, u64)>,
 }
 
 /// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
@@ -240,6 +242,13 @@ impl MemoryStorage {
         self.inner().max_inflight[op as usize]
     }
 
+    /// Hold the next `n` calls of `op` until all `n` are in flight at once, so concurrency
+    /// tests measure a deterministic peak instead of racing a latency. Gives up after five
+    /// seconds, so a concurrency bound below `n` fails the assertion rather than hanging.
+    pub fn rendezvous(&self, op: Op, n: u64) {
+        self.inner().rendezvous = Some((op, n, n));
+    }
+
     pub fn calls(&self, op: Op) -> u64 {
         self.inner().calls[op as usize]
     }
@@ -263,7 +272,7 @@ impl MemoryStorage {
 
     /// Count the call, sleep the configured latency, and return the injected fault if any.
     async fn enter(&self, op: Op) -> Result<(), StorageError> {
-        let (latency, fault) = {
+        let (latency, fault, hold) = {
             let mut i = self.inner();
             i.calls[op as usize] += 1;
             i.inflight[op as usize] += 1;
@@ -285,8 +294,21 @@ impl MemoryStorage {
                     break;
                 }
             }
-            (i.latency, hit)
+            let mut hold = None;
+            if let Some((rop, n, remaining)) = &mut i.rendezvous {
+                if *rop == op && *remaining > 0 {
+                    *remaining -= 1;
+                    hold = Some(*n);
+                }
+            }
+            (i.latency, hit, hold)
         };
+        if let Some(n) = hold {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while self.inner().inflight[op as usize] < n && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
         }

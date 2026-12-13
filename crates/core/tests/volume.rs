@@ -1431,6 +1431,56 @@ async fn a_dispatched_attempt_that_cannot_be_resolved_does_not_block_a_later_edi
 }
 
 #[tokio::test]
+async fn a_pending_dispatched_attempt_is_reconciled_without_another_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let vol = Volume::open(&root, storage.clone(), config(1000, 1 << 20)).unwrap();
+    let handle = vol.create("/f").unwrap();
+    vol.write(handle, 0, b"old").await.unwrap();
+    vol.flush(handle).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    let node = vol.stat("/f").unwrap();
+
+    // A dispatched attempt of an older publication whose part the remote accepted.
+    let upload_id = UploadId::new_random().unwrap();
+    let publication_id = UploadId::new_random().unwrap();
+    let remote = RemoteRef("accepted-late".into());
+    storage
+        .accepted
+        .lock()
+        .unwrap()
+        .insert(upload_id, remote.clone());
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    db.execute(
+        "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                     block_size, overhead, dispatched)
+         VALUES (?1, ?2, ?3, ?4, 0, 0, 3, 1048576, 0, 1)",
+        (
+            upload_id.as_bytes().as_slice(),
+            publication_id.as_bytes().as_slice(),
+            node.id as i64,
+            (node.version + 1) as i64,
+        ),
+    )
+    .unwrap();
+
+    // No further upload of this file: maintenance alone must collect the attempt.
+    vol.process_deletions(100).await.unwrap();
+    let pending: i64 = db
+        .query_row("SELECT COUNT(*) FROM upload_attempts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, 0, "the attempt must be reconciled");
+    assert!(
+        storage.deleted.lock().unwrap().contains(&remote),
+        "the accepted part must reach remote cleanup"
+    );
+}
+
+#[tokio::test]
 async fn encrypted_retries_send_identical_stored_bytes() {
     let (_store, key) = new_key("pw");
     let dir = tempfile::tempdir().unwrap();
@@ -1807,6 +1857,8 @@ async fn remote_concurrency_is_bounded_by_the_configuration() {
         fx.put_file(&format!("/f{i}"), &pattern(900)).await;
     }
     fx.storage.set_latency(Duration::from_millis(30));
+    // Both permitted calls must be in flight together before the peak is read.
+    fx.storage.rendezvous(Op::Put, 2);
     let reports = fx.vol.run_uploads(6).await.unwrap();
     assert_eq!(reports.len(), 6);
     assert_eq!(
