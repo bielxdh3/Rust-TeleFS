@@ -36,10 +36,28 @@ Section "TeleFS agent and filesystem host (required)" SecCore
   SectionIn RO
   SetShellVarContext current
   SetRegView 64
+  ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation"
+  StrCmp $3 "" install_check_current_agent
+  IfFileExists "$3\telefs-agent.exe" 0 install_check_current_agent
+  StrCpy $4 "$3\telefs-agent.exe"
+  Goto install_stop_agent
+install_check_current_agent:
+  IfFileExists "$INSTDIR\telefs-agent.exe" 0 install_agent_stopped
+  StrCpy $4 "$INSTDIR\telefs-agent.exe"
+install_stop_agent:
+  ClearErrors
+  ExecWait '"$4" --shutdown' $0
+  IfErrors install_stop_failed
+  StrCmp $0 0 install_agent_stopped install_stop_failed
+install_stop_failed:
+  MessageBox MB_ICONSTOP|MB_OK "TeleFS could not stop its running agent. No files were replaced; close TeleFS and retry the update."
+  Abort
+install_agent_stopped:
   SetOutPath "$INSTDIR"
   File "${PAYLOAD_DIR}\telefs-agent.exe"
   File "${PAYLOAD_DIR}\telefs-fs-host.exe"
   File "${PAYLOAD_DIR}\README.txt"
+  File "${PAYLOAD_DIR}\LICENSE-winfsp.txt"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "DisplayName" "TeleFS"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "DisplayVersion" "${VERSION}"
@@ -133,6 +151,13 @@ un_agent_stopped:
   IfErrors un_files_locked
   IfFileExists "$INSTDIR\README.txt" un_files_locked
 
+  IfFileExists "$INSTDIR\LICENSE-winfsp.txt" 0 un_license_removed
+  ClearErrors
+  Delete "$INSTDIR\LICENSE-winfsp.txt"
+  IfErrors un_files_locked
+  IfFileExists "$INSTDIR\LICENSE-winfsp.txt" un_files_locked
+un_license_removed:
+
   ${If} $DeleteUserData == 1
     IfFileExists "$APPDATA\TeleFS" 0 un_data_removed
     ClearErrors
@@ -157,7 +182,15 @@ un_files_locked:
   Abort
 
 un_files_removed:
+  ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
+  StrCmp $3 '"$INSTDIR\telefs-agent.exe"' un_remove_run_entry un_check_install_owner
+un_remove_run_entry:
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
+un_check_install_owner:
+  ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation"
+  StrCmp $3 "$INSTDIR" un_remove_uninstall_entry un_registry_entries_preserved
+un_remove_uninstall_entry:
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS"
+un_registry_entries_preserved:
   RMDir "$INSTDIR"
 SectionEnd

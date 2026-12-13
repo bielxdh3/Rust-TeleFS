@@ -6,6 +6,9 @@ sign or publish a release.
 WinFsp is required for filesystem mounts. It is a separate prerequisite and is
 not bundled or installed by TeleFS. Get the official MSI from:
 https://winfsp.dev/rel/
+WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos.
+Project: https://github.com/winfsp/winfsp
+See LICENSE-winfsp.txt for its license and special exception terms.
 
 The installer installs for the current Windows user under LocalAppData. Its
 sign-in autostart option is unchecked by default. Uninstall keeps user data in

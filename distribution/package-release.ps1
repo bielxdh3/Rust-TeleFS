@@ -15,6 +15,7 @@ New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'target/release/telefs-agent.exe') -Destination $payload
 Copy-Item -LiteralPath (Join-Path $root 'target/release/telefs-fs-host.exe') -Destination $payload
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.txt') -Destination $payload
+Copy-Item -LiteralPath (Join-Path $root 'vendor/LICENSE-winfsp.txt') -Destination (Join-Path $payload 'LICENSE-winfsp.txt')
 
 $installer = Join-Path $PSScriptRoot 'installer.nsi'
 & makensis.exe "/DVERSION=$Version" "/DPAYLOAD_DIR=$payload" "/DOUTPUT_DIR=$artifacts" $installer

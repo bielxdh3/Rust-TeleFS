@@ -318,6 +318,98 @@ fn installer_update_preserves_explicit_default_destination_and_uses_registered_f
 }
 
 #[test]
+fn installer_stops_the_registered_agent_before_replacing_binaries() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let install = installer
+        .split_once("Section \"TeleFS agent and filesystem host (required)\" SecCore")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let read_location = install
+        .find(
+            "ReadRegStr $3 HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TeleFS\" \"InstallLocation\"",
+        )
+        .unwrap();
+    let stop_agent = install.find(r#"ExecWait '"$4" --shutdown' $0"#).unwrap();
+    let replace_files = install.find("SetOutPath \"$INSTDIR\"").unwrap();
+    let copy_agent = install
+        .find(r#"File "${PAYLOAD_DIR}\telefs-agent.exe""#)
+        .unwrap();
+    let abort = install.find("Abort").unwrap();
+
+    assert!(read_location < stop_agent && stop_agent < replace_files && replace_files < copy_agent);
+    assert!(install.contains("IfFileExists \"$3\\telefs-agent.exe\""));
+    assert!(install.contains("StrCmp $0 0 install_agent_stopped install_stop_failed"));
+    assert!(
+        abort < replace_files,
+        "failed shutdown must abort before file replacement"
+    );
+}
+
+#[test]
+fn release_package_includes_the_required_winfsp_license_notice() {
+    let package = include_str!("../../../distribution/package-release.ps1");
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let readme = include_str!("../../../distribution/README.txt");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+
+    assert!(package.contains("vendor/LICENSE-winfsp.txt"));
+    assert!(installer.contains(r#"File "${PAYLOAD_DIR}\LICENSE-winfsp.txt""#));
+    assert!(uninstall.contains(r#"Delete "$INSTDIR\LICENSE-winfsp.txt""#));
+    assert!(
+        readme.contains("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos")
+    );
+    assert!(readme.contains("https://github.com/winfsp/winfsp"));
+}
+
+#[test]
+fn an_old_uninstaller_preserves_registry_entries_owned_by_a_new_install() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let cleanup = uninstall.split_once("un_files_removed:").unwrap().1;
+    let run_read = cleanup
+        .find(r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS""#)
+        .unwrap();
+    let run_guard = cleanup
+        .find(
+            r#"StrCmp $3 '"$INSTDIR\telefs-agent.exe"' un_remove_run_entry un_check_install_owner"#,
+        )
+        .unwrap();
+    let run_delete = cleanup
+        .find(r#"DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS""#)
+        .unwrap();
+    let install_location_read = cleanup
+        .find(r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation""#)
+        .unwrap();
+    let install_location_guard = cleanup
+        .find(r#"StrCmp $3 "$INSTDIR" un_remove_uninstall_entry un_registry_entries_preserved"#)
+        .unwrap();
+    let uninstall_key_delete = cleanup
+        .find(r#"DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS""#)
+        .unwrap();
+
+    assert!(run_read < run_guard && run_guard < run_delete);
+    assert!(
+        install_location_read < install_location_guard
+            && install_location_guard < uninstall_key_delete
+    );
+}
+
+#[test]
 fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let uninstall = installer
