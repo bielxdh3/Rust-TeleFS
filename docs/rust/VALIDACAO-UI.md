@@ -31,11 +31,14 @@ Lido o log (`Speaking ...`) ao navegar com Tab: Quit, Drives, Transfers, Sync & 
 | 5 | Selo de falhas em Transfers dizia "12.0 MB bytes" (unidade repetida) | passa a dizer "12.0 MB failed" | `transfer_summary_does_not_repeat_the_byte_unit` |
 | 6 | Menu lateral não rolava: com escala 150% ou janela baixa, "Sign out…" ficava fora da tela e inalcançável; o fundo do menu também parava no meio da janela | menu lateral dentro de `ScrollArea` com a altura real do painel | `sidebar_sign_out_is_reachable_in_a_short_window` (o teste existente de navegação por clique pegou uma primeira versão errada da correção) |
 
-Observações honestas sobre os testes: o item 2 (alinhamento ao topo dos três cartões) foi conferido à mão na janela real; o teste de layout do kittest passa também com o layout antigo, então ele cobre a largura e a ausência de vazio, não o desalinhamento vertical. Os itens 1, 2 (largura), 3, 4, 5 e 6 foram vistos falhando antes da correção.
+| 7 | Diálogos de senha de criptografia diziam "At least 8 characters", mas o núcleo (`crypto::create_key`) aceita 6 | `MIN_PASSWORD` passa a 6 e o texto sai de `forms::password_hint()` | `password_rule_matches_the_core_minimum_of_six`, `encryption_dialog_hint_states_the_real_minimum` |
+| 8 | Formulário de novo drive sugeria a letra T: | sugestão padrão é a pasta `%USERPROFILE%\TeleFS` (nenhuma letra preenchida) | `a_new_drive_is_offered_a_folder_not_a_drive_letter` |
+| 9 | Botões do cartão "Agent unavailable" ficavam à esquerda num cartão centralizado | botões centralizados | `offline_card_buttons_are_centered` |
+
+Observações honestas sobre os testes: o item 2 (alinhamento ao topo dos três cartões) foi conferido à mão na janela real; o teste de layout do kittest passa também com o layout antigo, então ele cobre a largura e a ausência de vazio, não o desalinhamento vertical. Os itens 1, 2 (largura), 3, 4, 5 e 6 foram vistos falhando antes da correção. Nos itens 7 a 9 os testes de regra (7 e 8) foram vistos falhando; o de centralização (9) e o do texto do diálogo (7) não foram reexecutados sem a correção. O núcleo guarda o mínimo de 6 como literal (não exposto), por isso a UI repete o valor em `MIN_PASSWORD`.
 
 ## O que ficou como está (pequeno, não corrigido)
 
-- No cartão "Agent unavailable" os botões ficam alinhados à esquerda dentro de um cartão centralizado.
 - O aviso azul de "Automatic catalog history" tem uma folga extra embaixo.
 - O nome do item de menu da última página é "Diagnostics" (a página e o atalho Ctrl+5 funcionam; só difere do nome "About" usado no código).
 

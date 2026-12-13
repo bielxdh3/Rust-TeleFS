@@ -111,7 +111,7 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
                     };
                     widgets::muted(ui, reason);
                     ui.add_space(theme::space::M);
-                    ui.horizontal(|ui| {
+                    ui.vertical_centered(|ui| {
                         if widgets::button(
                             ui,
                             widgets::Kind::Primary,
@@ -2044,7 +2044,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::S);
                         widgets::banner(ui, widgets::Tone::Warning, widgets::icon::WARNING, "Keep this password safe", "The agent cannot recover an encryption password. Existing uploaded blocks will not be converted by this setting.", |_| {});
                         ui.add_space(theme::space::M);
-                        widgets::field(ui, "New encryption password", &mut password.0, "At least 8 characters", true, 256);
+                        widgets::field(ui, "New encryption password", &mut password.0, &forms::password_hint(), true, 256);
                         widgets::field(ui, "Confirm password", &mut confirm.0, "Enter it again", true, 256);
                         ui.checkbox(understood, "I understand that losing this password can make encrypted files unreadable.");
                         if let Some(error) = error { error_message(ui, error); }
@@ -2059,7 +2059,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, "Change the password that unlocks this drive's encryption key.");
                         ui.add_space(theme::space::M);
                         widgets::field(ui, "Current password", &mut old.0, "Current password", true, 256);
-                        widgets::field(ui, "New password", &mut new.0, "At least 8 characters", true, 256);
+                        widgets::field(ui, "New password", &mut new.0, &forms::password_hint(), true, 256);
                         widgets::field(ui, "Confirm new password", &mut confirm.0, "Enter it again", true, 256);
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
@@ -3452,6 +3452,45 @@ mod tests {
             sign_out.rect().bottom() <= 420.0,
             "Sign out stays off screen: {:?}",
             sign_out.rect()
+        );
+    }
+
+    /// The offline card is centered, so its buttons are too (they sat at the far left).
+    #[test]
+    fn offline_card_buttons_are_centered() {
+        let mut state = logged_in_ui();
+        state.model.connection = Connection::Offline {
+            reason: "The TeleFS agent is not running.".into(),
+        };
+        let harness = harness_for(state, vec2(1_280.0, 800.0));
+        let retry = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Try again");
+        assert!(
+            (retry.rect().center().x - 640.0).abs() < 4.0,
+            "Try again is off center: {:?}",
+            retry.rect()
+        );
+    }
+
+    /// The dialogs promised "At least 8 characters" while the core accepts 6.
+    #[test]
+    fn encryption_dialog_hint_states_the_real_minimum() {
+        let mut state = logged_in_ui();
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        state.model.dialog = Some(Dialog::EnableEncryption {
+            drive: "a".into(),
+            password: Default::default(),
+            confirm: Default::default(),
+            understood: false,
+            error: None,
+        });
+        let harness = harness_for(state, vec2(1_080.0, 900.0));
+        let field = harness.get_by_role_and_label(
+            egui::accesskit::Role::PasswordInput,
+            "New encryption password",
+        );
+        assert_eq!(
+            field.accesskit_node().placeholder().as_deref(),
+            Some("At least 6 characters")
         );
     }
 }
