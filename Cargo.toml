@@ -24,3 +24,8 @@ tempfile = "3"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# SQLite is C code compiled by cc with the profile's opt-level; unoptimised it makes every catalog
+# operation ~10x slower, which pushes the mount tests past their 30 s watchdog.
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
