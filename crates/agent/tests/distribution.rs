@@ -269,7 +269,7 @@ fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
 }
 
 #[test]
-fn installer_update_reuses_an_existing_registered_install_location() {
+fn installer_update_uses_registered_location_only_as_fallback_to_explicit_destination() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let on_init = installer
         .split_once("Function .onInit")
@@ -278,6 +278,9 @@ fn installer_update_reuses_an_existing_registered_install_location() {
         .split_once("FunctionEnd")
         .unwrap()
         .0;
+    let explicit_destination_guard = on_init
+        .find(r#"StrCmp $INSTDIR "$LOCALAPPDATA\Programs\TeleFS" 0 install_dir_done"#)
+        .unwrap();
     let registry_view = on_init.find("SetRegView 64").unwrap();
     let read_location = on_init
         .find(
@@ -288,11 +291,14 @@ fn installer_update_reuses_an_existing_registered_install_location() {
         .find("IfFileExists \"$3\\Uninstall.exe\" 0 install_dir_done")
         .unwrap();
     let select_previous_location = on_init.find("StrCpy $INSTDIR $3").unwrap();
+    let skip_registered_location = on_init.find("install_dir_done:").unwrap();
 
     assert!(
-        registry_view < read_location
+        registry_view < explicit_destination_guard
+            && explicit_destination_guard < read_location
             && read_location < validate_existing_install
             && validate_existing_install < select_previous_location
+            && select_previous_location < skip_registered_location
     );
     assert!(on_init.contains("StrCmp $3 \"\" install_dir_done"));
 }
