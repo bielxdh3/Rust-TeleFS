@@ -192,7 +192,7 @@ impl<T: Transport> SnapCtx<T> {
             .await
             .map_err(|e| e.to_string())??;
         let head = SnapshotStore::new(self.storage.clone(), self.key.clone())
-            .publish(&bytes)
+            .publish(&bytes, export_ms)
             .await
             .map_err(|e| e.to_string())?;
         let next = ledger.published(
