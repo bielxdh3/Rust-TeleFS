@@ -5,6 +5,7 @@ use telefs_core::catalog::{Node, NodeKind};
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 pub const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+pub const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 pub const FILE_DIRECTORY_FILE: u32 = 0x1;
 pub const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
 /// Allocation granularity reported to Windows (matches the sector/cluster geometry we declare).
@@ -16,10 +17,11 @@ pub fn ms_to_filetime(ms: i64) -> u64 {
     (ms.saturating_mul(10_000).saturating_add(EPOCH_DIFF_100NS)).max(0) as u64
 }
 
+/// FILETIME (100 ns ticks since 1601-01-01) -> milliseconds since the Unix epoch.
 pub fn filetime_to_ms(filetime: u64) -> i64 {
     const EPOCH_DIFF_100NS: i128 = 116_444_736_000_000_000;
-    ((filetime as i128 - EPOCH_DIFF_100NS) / 10_000).clamp(i64::MIN as i128, i64::MAX as i128)
-        as i64
+    let ms = (i128::from(filetime) - EPOCH_DIFF_100NS) / 10_000;
+    ms.clamp(i64::MIN as i128, i64::MAX as i128) as i64
 }
 
 pub fn attributes(kind: NodeKind, readonly: bool) -> u32 {
@@ -92,6 +94,8 @@ mod tests {
         assert_eq!(ms_to_filetime(0), 116_444_736_000_000_000);
         assert_eq!(ms_to_filetime(1_000), 116_444_736_000_000_000 + 10_000_000);
         assert_eq!(ms_to_filetime(i64::MIN), 0);
+        assert_eq!(filetime_to_ms(ms_to_filetime(0)), 0);
+        assert_eq!(filetime_to_ms(ms_to_filetime(-1)), -1);
     }
 
     #[test]
