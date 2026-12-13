@@ -1,0 +1,709 @@
+use std::fs;
+#[cfg(windows)]
+use std::io::Write;
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(windows)]
+use std::time::Duration;
+#[cfg(windows)]
+use std::{hash::Hash, hash::Hasher};
+use telefs_agent::distribution::{
+    UpdateCheck, check_for_updates, copy_legacy_backup, preview_legacy_backup, user_install_paths,
+};
+#[cfg(windows)]
+use telefs_ipc::conn::{Handler, serve_connection};
+#[cfg(windows)]
+use telefs_ipc::pipe::PipeListener;
+#[cfg(windows)]
+use telefs_ipc::protocol::{ErrorBody, ErrorCode, Event, RequestBody, ResponseBody};
+#[cfg(windows)]
+use tokio::sync::broadcast;
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::CreateMutexW;
+
+#[test]
+fn install_and_data_paths_stay_in_the_current_users_profile() {
+    let paths = user_install_paths(
+        Path::new(r"D:\Profiles\alice\AppData\Local"),
+        Path::new(r"D:\Profiles\alice\AppData\Roaming"),
+    );
+
+    assert_eq!(
+        paths.install_dir,
+        Path::new(r"D:\Profiles\alice\AppData\Local\Programs\TeleFS")
+    );
+    assert_eq!(
+        paths.data_dir,
+        Path::new(r"D:\Profiles\alice\AppData\Roaming\TeleFS")
+    );
+}
+
+#[test]
+fn update_check_reports_the_stub_without_contacting_a_service() {
+    assert_eq!(
+        check_for_updates(),
+        UpdateCheck::NotConfigured {
+            current_version: env!("CARGO_PKG_VERSION")
+        }
+    );
+}
+
+#[test]
+fn legacy_backup_copies_only_sanitized_settings_after_opt_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("legacy");
+    fs::create_dir_all(source.join("cache")).unwrap();
+    fs::create_dir_all(source.join("secrets")).unwrap();
+    let config = source.join("config.json");
+    let original_config = br#"{"theme":"dark","autoMount":true,"apiId":22,"apiHash":"private-hash","session":"private-session","channel":{"id":9},"indice":{"nodes":4},"cachePath":"private-cache","lastBackupMsgId":77}"#;
+    fs::write(&config, original_config).unwrap();
+    fs::write(source.join("preferences.json"), br#"{"accent":"blue"}"#).unwrap();
+    fs::write(source.join("indice.json"), br#"{"nodes":4}"#).unwrap();
+    fs::write(source.join("cache").join("preview.bin"), b"cache bytes").unwrap();
+    fs::write(source.join("secrets").join("credentials.json"), b"secret").unwrap();
+
+    let plan = preview_legacy_backup(&source).unwrap();
+    assert_eq!(
+        plan.files
+            .iter()
+            .map(|file| file.relative_path.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            PathBuf::from("config.json"),
+            PathBuf::from("preferences.json")
+        ]
+    );
+
+    let backup = dir.path().join("legacy-backup");
+    assert!(copy_legacy_backup(&plan, &backup, false).is_err());
+    assert!(!backup.exists(), "declining the opt-in creates no backup");
+
+    let report = copy_legacy_backup(&plan, &backup, true).unwrap();
+    assert_eq!(report.files, plan.files);
+    let copied_config = fs::read(backup.join("config.json")).unwrap();
+    let copied: serde_json::Value = serde_json::from_slice(&copied_config).unwrap();
+    assert_eq!(copied["theme"], "dark");
+    for key in [
+        "apiId",
+        "apiHash",
+        "session",
+        "channel",
+        "indice",
+        "cachePath",
+        "lastBackupMsgId",
+    ] {
+        assert!(copied.get(key).is_none(), "{key} must not be backed up");
+    }
+    assert_eq!(
+        report.files[0].blake3,
+        blake3::hash(&copied_config).to_hex().to_string()
+    );
+    assert!(!backup.join("indice.json").exists());
+    assert!(!backup.join("cache").exists());
+    assert_eq!(fs::read(config).unwrap(), original_config);
+    assert_eq!(
+        fs::read(source.join("cache/preview.bin")).unwrap(),
+        b"cache bytes"
+    );
+}
+
+#[test]
+fn failed_legacy_backup_leaves_destination_available_for_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("legacy");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a.json"), br#"{"theme":"dark"}"#).unwrap();
+    let second = source.join("b.json");
+    let original_second = br#"{"accent":"blue"}"#;
+    fs::write(&second, original_second).unwrap();
+
+    let plan = preview_legacy_backup(&source).unwrap();
+    assert_eq!(
+        plan.files
+            .iter()
+            .map(|file| file.relative_path.as_path())
+            .collect::<Vec<_>>(),
+        vec![Path::new("a.json"), Path::new("b.json")]
+    );
+
+    fs::write(&second, br#"{"accent":"red"}"#).unwrap();
+    let backup = dir.path().join("legacy-backup");
+    assert!(copy_legacy_backup(&plan, &backup, true).is_err());
+    assert!(
+        !backup.exists(),
+        "a rejected copy must not publish its earlier files at the final path"
+    );
+
+    fs::write(&second, original_second).unwrap();
+    let retry = copy_legacy_backup(&plan, &backup, true);
+    assert!(
+        retry.is_ok(),
+        "the same destination must be reusable after the failed copy"
+    );
+    assert_eq!(
+        fs::read(backup.join("a.json")).unwrap(),
+        br#"{"theme":"dark"}"#
+    );
+    assert_eq!(fs::read(backup.join("b.json")).unwrap(), original_second);
+}
+
+#[cfg(windows)]
+#[test]
+fn confirmed_legacy_backup_requires_confirmation_of_the_current_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("legacy");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("config.json"), br#"{"theme":"dark"}"#).unwrap();
+    let backup = dir.path().join("legacy-backup");
+    let agent = env!("CARGO_BIN_EXE_telefs-agent");
+
+    let preview = Command::new(agent)
+        .args([
+            "--backup-legacy-from",
+            source.to_str().unwrap(),
+            "--backup-legacy-to",
+            backup.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(preview.status.success());
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("config.json"));
+    assert!(!backup.exists());
+
+    // A new safe file appears after the preview. The confirmed run must show this updated plan
+    // and wait for a fresh confirmation before copying it.
+    fs::write(source.join("preferences.json"), br#"{"accent":"blue"}"#).unwrap();
+    let declined = Command::new(agent)
+        .args([
+            "--backup-legacy-from",
+            source.to_str().unwrap(),
+            "--backup-legacy-to",
+            backup.to_str().unwrap(),
+            "--confirm-copy",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!declined.status.success());
+    assert!(String::from_utf8_lossy(&declined.stdout).contains("preferences.json"));
+    assert!(!backup.exists(), "the displayed plan was not confirmed");
+
+    let mut confirmed = Command::new(agent)
+        .args([
+            "--backup-legacy-from",
+            source.to_str().unwrap(),
+            "--backup-legacy-to",
+            backup.to_str().unwrap(),
+            "--confirm-copy",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    confirmed
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"COPY\n")
+        .unwrap();
+    let confirmed = confirmed.wait_with_output().unwrap();
+    assert!(confirmed.status.success());
+    assert!(String::from_utf8_lossy(&confirmed.stdout).contains("preferences.json"));
+    assert_eq!(
+        fs::read(backup.join("preferences.json")).unwrap(),
+        br#"{"accent":"blue"}"#
+    );
+    assert!(source.join("preferences.json").exists());
+}
+
+#[test]
+fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let on_init = installer
+        .split_once("Function .onInit")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    assert!(on_init.contains(
+        "ReadRegStr $1 HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Run\" \"TeleFS\""
+    ));
+    assert!(on_init.contains("${If} $1 != \"\""));
+    assert!(on_init.contains("SectionSetFlags ${SecAutostart} $2"));
+
+    let autostart = installer
+        .split_once("Section /o \"Start the TeleFS agent when I sign in (optional)\" SecAutostart")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    assert!(autostart.contains("WriteRegStr HKCU"));
+
+    let clear_unchecked = installer
+        .split_once("Section -ClearAutostartIfUnchecked")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    assert!(clear_unchecked.contains("SectionGetFlags ${SecAutostart} $0"));
+    assert!(clear_unchecked.contains("IntOp $0 $0 & ${SF_SELECTED}"));
+    assert!(clear_unchecked.contains("${If} $0 == 0"));
+    assert!(clear_unchecked.contains("DeleteRegValue HKCU"));
+    assert!(
+        installer.find("Section /o").unwrap()
+            < installer
+                .find("Section -ClearAutostartIfUnchecked")
+                .unwrap()
+    );
+}
+
+#[test]
+fn installer_update_preserves_explicit_default_destination_and_uses_registered_fallback() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let on_init = installer
+        .split_once("Function .onInit")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    let default_install_dir = installer
+        .lines()
+        .find(|line| line.trim_start().starts_with("InstallDir "))
+        .unwrap()
+        .trim();
+    let explicit_destination_guard = on_init
+        .find(r#"StrCmp $INSTDIR "" 0 install_dir_done"#)
+        .unwrap();
+    let registry_view = on_init.find("SetRegView 64").unwrap();
+    let read_location = on_init
+        .find(
+            "ReadRegStr $3 HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TeleFS\" \"InstallLocation\"",
+        )
+        .unwrap();
+    let validate_existing_install = on_init
+        .find("IfFileExists \"$3\\Uninstall.exe\" 0 install_dir_default")
+        .unwrap();
+    let select_previous_location = on_init.find("StrCpy $INSTDIR $3").unwrap();
+    let skip_default_for_registered_location = on_init.find("Goto install_dir_done").unwrap();
+    let default_location = on_init.find("install_dir_default:").unwrap();
+    let select_default_location = on_init
+        .find(r#"StrCpy $INSTDIR "$LOCALAPPDATA\Programs\TeleFS""#)
+        .unwrap();
+    let skip_registered_location = on_init.find("install_dir_done:").unwrap();
+
+    assert_eq!(default_install_dir, r#"InstallDir """#);
+    assert!(
+        registry_view < explicit_destination_guard
+            && explicit_destination_guard < read_location
+            && read_location < validate_existing_install
+            && validate_existing_install < select_previous_location
+            && select_previous_location < skip_default_for_registered_location
+            && skip_default_for_registered_location < default_location
+            && default_location < select_default_location
+            && select_default_location < skip_registered_location
+    );
+    assert!(on_init.contains("StrCmp $3 \"\" install_dir_default"));
+}
+
+#[test]
+fn installer_stops_the_registered_agent_before_replacing_binaries() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let install = installer
+        .split_once("Section \"TeleFS agent and filesystem host (required)\" SecCore")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let read_location = install
+        .find(
+            "ReadRegStr $3 HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TeleFS\" \"InstallLocation\"",
+        )
+        .unwrap();
+    let stop_agent = install.find(r#"ExecWait '"$4" --shutdown' $0"#).unwrap();
+    let replace_files = install.find("SetOutPath \"$INSTDIR\"").unwrap();
+    let copy_agent = install
+        .find(r#"File "${PAYLOAD_DIR}\telefs-agent.exe""#)
+        .unwrap();
+    let abort = install.find("Abort").unwrap();
+
+    assert!(read_location < stop_agent && stop_agent < replace_files && replace_files < copy_agent);
+    assert!(install.contains("IfFileExists \"$3\\telefs-agent.exe\""));
+    assert!(install.contains("StrCmp $0 0 install_agent_stopped install_stop_failed"));
+    assert!(
+        abort < replace_files,
+        "failed shutdown must abort before file replacement"
+    );
+}
+
+#[test]
+fn release_package_includes_the_required_winfsp_license_notice() {
+    let package = include_str!("../../../distribution/package-release.ps1");
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let readme = include_str!("../../../distribution/README.txt");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+
+    assert!(package.contains("vendor/LICENSE-winfsp.txt"));
+    assert!(installer.contains(r#"File "${PAYLOAD_DIR}\LICENSE-winfsp.txt""#));
+    assert!(uninstall.contains(r#"Delete "$INSTDIR\LICENSE-winfsp.txt""#));
+    assert!(
+        readme.contains("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos")
+    );
+    assert!(readme.contains("https://github.com/winfsp/winfsp"));
+}
+
+#[test]
+fn an_old_uninstaller_preserves_registry_entries_owned_by_a_new_install() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let cleanup = uninstall.split_once("un_files_removed:").unwrap().1;
+    let run_read = cleanup
+        .find(r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS""#)
+        .unwrap();
+    let run_guard = cleanup
+        .find(
+            r#"StrCmp $3 '"$INSTDIR\telefs-agent.exe"' un_remove_run_entry un_check_install_owner"#,
+        )
+        .unwrap();
+    let run_delete = cleanup
+        .find(r#"DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS""#)
+        .unwrap();
+    let install_location_read = cleanup
+        .find(r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation""#)
+        .unwrap();
+    let install_location_guard = cleanup
+        .find(r#"StrCmp $3 "$INSTDIR" un_remove_uninstall_entry un_registry_entries_preserved"#)
+        .unwrap();
+    let uninstall_key_delete = cleanup
+        .find(r#"DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS""#)
+        .unwrap();
+
+    assert!(run_read < run_guard && run_guard < run_delete);
+    assert!(
+        install_location_read < install_location_guard
+            && install_location_guard < uninstall_key_delete
+    );
+}
+
+#[test]
+fn an_old_uninstaller_skips_shutdown_when_a_new_install_owns_the_agent() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let install_location_read = uninstall
+        .find(r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation""#)
+        .unwrap();
+    let ownership_guard =
+        uninstall.find(r#"StrCmp $3 "$INSTDIR" un_current_install_owner un_agent_stopped"#);
+    assert!(
+        ownership_guard.is_some(),
+        "shutdown must be skipped when this uninstaller does not own the registered install"
+    );
+    let ownership_guard = ownership_guard.unwrap();
+    let shutdown = uninstall
+        .find(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0"#)
+        .unwrap();
+
+    assert!(
+        install_location_read < ownership_guard && ownership_guard < shutdown,
+        "an old uninstaller must prove it owns the registered install before sending the shared shutdown request"
+    );
+    let skip_shutdown = uninstall.find("un_agent_stopped:").unwrap();
+    let remove_old_host = uninstall
+        .find(r#"Delete "$INSTDIR\telefs-fs-host.exe""#)
+        .unwrap();
+    assert!(
+        ownership_guard < skip_shutdown && skip_shutdown < remove_old_host,
+        "skipping shutdown for another registered install must still clean up this install's files"
+    );
+}
+
+#[test]
+fn an_old_uninstaller_preserves_shared_data_owned_by_a_new_install() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let owner_var = installer.find("Var IsInstallOwner");
+    let initialize_owner = uninstall.find("StrCpy $IsInstallOwner 0");
+    let install_location_read = uninstall
+        .find(r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation""#);
+    let ownership_guard =
+        uninstall.find(r#"StrCmp $3 "$INSTDIR" un_current_install_owner un_agent_stopped"#);
+    let owner_label = uninstall.find("un_current_install_owner:");
+    let set_owner = uninstall.find("StrCpy $IsInstallOwner 1");
+    let data_option = uninstall.find("${If} $DeleteUserData == 1").unwrap();
+    let data_guard = uninstall.find("StrCmp $IsInstallOwner 1 0 un_data_removed");
+    let data_delete = uninstall.find("RMDir /r \"$APPDATA\\TeleFS\"").unwrap();
+
+    assert!(
+        owner_var.is_some(),
+        "uninstaller must track install ownership"
+    );
+    assert!(initialize_owner.is_some(), "ownership starts as unowned");
+    assert!(owner_label.is_some() && set_owner.is_some());
+    assert!(ownership_guard.is_some_and(|guard| {
+        install_location_read.is_some_and(|read| read < guard)
+            && owner_label.is_some_and(|label| guard < label)
+            && set_owner.is_some_and(|set| owner_label.is_some_and(|label| label < set))
+            && set_owner.is_some_and(|set| set < data_option)
+    }));
+    assert!(
+        data_guard.is_some_and(|guard| data_option < guard && guard < data_delete),
+        "an old uninstaller must skip shared data deletion when another install owns the agent"
+    );
+}
+
+#[test]
+fn the_delete_data_option_is_disabled_with_an_explanation_when_another_install_owns_the_data() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let page = installer
+        .split_once("Function un.DeleteDataPageCreate")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    let owner_read = page.find(
+        r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation""#,
+    );
+    let owner_check = page.find(r#"StrCmp $3 "$INSTDIR""#);
+    let checkbox = page.find("${NSD_CreateCheckbox}").unwrap();
+    let disable = page.find("EnableWindow $DeleteDataCheckbox 0");
+    let explanation = page.find("Another TeleFS installation");
+
+    assert!(
+        owner_read.is_some_and(|read| owner_check.is_some_and(|check| read < check)),
+        "the page must read the registered install before offering data deletion"
+    );
+    assert!(
+        disable.is_some_and(|disable| checkbox < disable),
+        "the delete option must be disabled when another install owns the shared data"
+    );
+    assert!(
+        explanation.is_some(),
+        "the page must explain why the option is disabled"
+    );
+    let leave = installer
+        .split_once("Function un.DeleteDataPageLeave")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    assert!(
+        leave.contains("${NSD_GetState} $DeleteDataCheckbox $DeleteUserData"),
+        "the removal step keeps its own ownership guard"
+    );
+}
+
+#[test]
+fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let stop_agent = uninstall
+        .find(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0"#)
+        .unwrap();
+    assert!(!uninstall.contains("--shutdown --data-dir \"$APPDATA\\TeleFS\""));
+    let host = uninstall
+        .find("Delete \"$INSTDIR\\telefs-fs-host.exe\"")
+        .unwrap();
+    let agent = uninstall
+        .find("Delete \"$INSTDIR\\telefs-agent.exe\"")
+        .unwrap();
+    let readme = uninstall.find("Delete \"$INSTDIR\\README.txt\"").unwrap();
+    let uninstaller = uninstall
+        .find("Delete \"$INSTDIR\\Uninstall.exe\"")
+        .unwrap();
+    let files_removed = uninstall.find("un_files_removed:").unwrap();
+    let run_entry = uninstall
+        .find(
+            "DeleteRegValue HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Run\" \"TeleFS\"",
+        )
+        .unwrap();
+    let uninstall_entry = uninstall
+        .find(
+            "DeleteRegKey HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TeleFS\"",
+        )
+        .unwrap();
+
+    assert!(stop_agent < host && host < agent && agent < readme && readme < uninstaller);
+    assert!(
+        uninstaller < files_removed && files_removed < run_entry && run_entry < uninstall_entry
+    );
+    assert!(uninstall.contains("IfErrors un_stop_failed"));
+    assert!(uninstall.matches("IfErrors un_files_locked").count() >= 4);
+    let stop_failure = uninstall
+        .split_once("un_stop_failed:")
+        .unwrap()
+        .1
+        .split_once("un_files_locked:")
+        .unwrap()
+        .0;
+    let file_failure = uninstall
+        .split_once("un_files_locked:")
+        .unwrap()
+        .1
+        .split_once("un_files_removed:")
+        .unwrap()
+        .0;
+    assert!(stop_failure.contains("Abort"));
+    assert!(file_failure.contains("Abort"));
+}
+
+#[cfg(windows)]
+struct ShutdownOnly {
+    requested: Arc<AtomicBool>,
+    events: broadcast::Sender<Event>,
+}
+
+#[cfg(windows)]
+impl Handler for ShutdownOnly {
+    async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+        match body {
+            RequestBody::Shutdown => {
+                self.requested.store(true, Ordering::SeqCst);
+                Ok(ResponseBody::Ack)
+            }
+            _ => Err(ErrorBody::new(
+                ErrorCode::Unsupported,
+                "only shutdown is supported",
+            )),
+        }
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+}
+
+#[cfg(windows)]
+struct AgentMutexGuard(isize);
+
+#[cfg(windows)]
+impl Drop for AgentMutexGuard {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0 as _);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn hold_agent_mutex(root: &Path) -> AgentMutexGuard {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    root.to_string_lossy().to_lowercase().hash(&mut hasher);
+    let name: Vec<u16> = format!("Local\\TeleFS-Agent-{:016x}", hasher.finish())
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    assert!(!mutex.is_null(), "test agent mutex should be created");
+    assert_ne!(
+        unsafe { GetLastError() },
+        ERROR_ALREADY_EXISTS,
+        "the test data directory must not already be locked"
+    );
+    AgentMutexGuard(mutex as isize)
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uninstall_shutdown_uses_environment_data_dir_and_waits_for_agent_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("agent-data");
+    std::fs::create_dir(&data_dir).unwrap();
+    let agent_mutex = hold_agent_mutex(&data_dir);
+    let pipe_name = format!(r"\\.\pipe\telefs-uninstall-test-{}", std::process::id());
+    let mut listener = PipeListener::bind(&pipe_name).unwrap();
+    let requested = Arc::new(AtomicBool::new(false));
+    let handler = Arc::new(ShutdownOnly {
+        requested: requested.clone(),
+        events: broadcast::channel(4).0,
+    });
+    let server = tokio::spawn(async move {
+        let connection = listener.accept().await.unwrap();
+        serve_connection(connection, handler).await;
+    });
+
+    let agent = env!("CARGO_BIN_EXE_telefs-agent");
+    let mut child = Command::new(agent)
+        .args(["--shutdown", "--pipe-name", &pipe_name])
+        .env("TELEFS_DATA_DIR", data_dir.as_os_str())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if requested.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("shutdown command exited before requesting shutdown: {status}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("shutdown command should request graceful agent shutdown");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the shutdown command must wait for the agent to exit"
+    );
+
+    drop(agent_mutex);
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("shutdown command should finish after the agent exits");
+    assert!(status.success(), "shutdown command failed with {status}");
+    server.await.unwrap();
+}

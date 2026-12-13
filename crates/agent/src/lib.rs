@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod config;
+pub mod distribution;
 pub mod drive;
 pub mod logging;
 pub mod mounter;

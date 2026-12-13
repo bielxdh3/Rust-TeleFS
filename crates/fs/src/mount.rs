@@ -73,7 +73,7 @@ impl Default for MountOptions {
 
 #[derive(Debug, thiserror::Error)]
 pub enum MountError {
-    #[error("WinFsp is not installed")]
+    #[error("{}", crate::WINFSP_INSTALL_NOTICE)]
     NotInstalled,
     #[error("{0}")]
     Load(String),
@@ -307,6 +307,14 @@ impl<S: RemoteStorage> Drop for Mount<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_winfsp_error_points_to_the_official_installer() {
+        let message = MountError::NotInstalled.to_string();
+        assert!(message.contains("https://winfsp.dev/rel/"));
+        assert!(message.contains("will not bundle or install WinFsp"));
+    }
+
     use telefs_core::storage::MemoryStorage;
 
     #[test]

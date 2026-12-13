@@ -1,0 +1,40 @@
+name: release-artifacts
+
+on:
+  pull_request:
+  push:
+    branches: [main, "rust/**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unsigned-artifacts:
+    name: Build unsigned signed-ready artifacts
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-pc-windows-msvc
+      - uses: nsis-dev/setup-nsis@v1
+        with:
+          version: "3.13"
+      - name: Build release binaries
+        run: cargo build --release --locked --workspace
+      - name: Package per-user installer and portable archive
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object { $_.name -eq 'telefs-agent' }).version
+          if (-not $version) { throw 'Could not read telefs-agent package version' }
+          .\distribution\package-release.ps1 -Version $version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TeleFS-${{ github.sha }}-unsigned
+          path: ${{ runner.temp }}/telefs-package-${{ github.run_id }}-${{ github.run_attempt }}/artifacts/
+          if-no-files-found: error
+          retention-days: 30

@@ -17,7 +17,10 @@ impl Paths {
     pub fn resolve(override_dir: Option<PathBuf>) -> Option<Self> {
         override_dir
             .or_else(|| std::env::var_os("TELEFS_DATA_DIR").map(PathBuf::from))
-            .or_else(|| std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("TeleFS")))
+            .or_else(|| {
+                std::env::var_os("APPDATA")
+                    .map(|a| crate::distribution::user_data_dir(&PathBuf::from(a)))
+            })
             .map(Self::new)
     }
 
