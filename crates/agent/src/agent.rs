@@ -128,7 +128,7 @@ struct Drive<T: Transport> {
     routing: Arc<Mutex<RemoteRouting>>,
     run: tokio::sync::Mutex<Running<T>>,
     /// A per-drive restore recovery failure blocks mounting while healthy drives continue.
-    restore_error: Option<String>,
+    restore_error: Mutex<Option<String>>,
     /// One catalog snapshot publication at a time (periodic and on request), so the ledger and the
     /// snapshot floor are updated in the order the head moved.
     snap: Arc<tokio::sync::Mutex<()>>,
@@ -147,7 +147,7 @@ impl<T: Transport> Drive<T> {
             rec: Mutex::new(rec),
             routing: Arc::new(Mutex::new(routing)),
             run: tokio::sync::Mutex::new(Running::empty()),
-            restore_error,
+            restore_error: Mutex::new(restore_error),
             snap: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_interval,
         }
@@ -1082,9 +1082,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn info(&self, d: &Drive<T>) -> DriveInfo {
         let rec = lock(&d.rec).clone();
         let run = d.run.lock().await;
+        let restore_error = lock(&d.restore_error).clone();
         let state = if run.active() {
             DriveState::Mounted
-        } else if d.restore_error.is_some() || run.last_error.is_some() {
+        } else if restore_error.is_some() || run.last_error.is_some() {
             DriveState::Error
         } else if rec.encrypted && run.key.is_none() {
             DriveState::Locked
@@ -1099,7 +1100,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             encrypted: rec.encrypted,
             snapshot_interval_secs: rec.snapshot_interval_secs,
             mounted_at: run.mount_point(),
-            last_error: run.last_error.clone().or_else(|| d.restore_error.clone()),
+            last_error: run.last_error.clone().or(restore_error),
         }
     }
 
@@ -1141,7 +1142,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if run.mount.is_some() {
             return Ok(());
         }
-        if let Some(error) = &d.restore_error {
+        if let Some(error) = lock(&d.restore_error).clone() {
             return Err(err(
                 ErrorCode::Conflict,
                 format!("catalog restore needs recovery before mounting: {error}"),
@@ -1875,6 +1876,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 format!("catalog restored, but its recovery journal could not be cleared: {e}"),
             )
         })?;
+        *lock(&d.restore_error) = None;
         let _ = std::fs::remove_file(&staged);
         let _ = std::fs::remove_dir_all(root.join("cache")); // cache files belonged to the old catalog
         tracing::info!("catalog of drive {id} restored from the remote snapshot");

@@ -1431,6 +1431,86 @@ async fn invalid_restore_state_blocks_only_its_drive_during_startup() {
 }
 
 #[tokio::test]
+async fn explicit_restore_clears_boot_recovery_error_for_same_process_mount() {
+    let fx = fixture(fast(), true).await;
+    let mount_point = fx._dir.path().join("repair-restore-mount");
+    std::fs::create_dir_all(&mount_point).unwrap();
+    let drive = add(&fx.agent, "repair restore", mount_point.to_str().unwrap()).await;
+    mount(&fx.agent, &drive.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/snapshot.txt", b"restored without restart").await;
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.agent.shutdown().await;
+
+    let root = fx.paths.drive_dir(&drive.id).join("vol");
+    let journal = root.join("restore.pending.json");
+    std::fs::write(&journal, b"{broken journal").unwrap();
+    let (recovered, mounter) = build(&fx.paths, &fx.transport, fast());
+    recovered.start().await;
+    let ResponseBody::Drives { drives } = ok(&recovered, RequestBody::ListDrives).await else {
+        panic!("expected drive list")
+    };
+    assert_eq!(
+        drives
+            .iter()
+            .find(|info| info.id == drive.id)
+            .unwrap()
+            .state,
+        DriveState::Error
+    );
+
+    std::fs::copy(&journal, root.join("restore.pending.json.saved")).unwrap();
+    std::fs::remove_file(&journal).unwrap();
+    assert_eq!(
+        ok(
+            &recovered,
+            RequestBody::RestoreCatalog {
+                drive: drive.id.clone(),
+            },
+        )
+        .await,
+        ResponseBody::Ack
+    );
+
+    let mounted = recovered
+        .handle(RequestBody::Mount { drive: drive.id })
+        .await;
+    assert!(
+        mounted.is_ok(),
+        "a successful explicit restore clears the stale startup recovery error"
+    );
+    let ResponseBody::Drive(info) = mounted.unwrap() else {
+        panic!("expected mounted drive info")
+    };
+    assert_eq!(info.state, DriveState::Mounted);
+    assert_eq!(info.last_error, None);
+    let restored = mounter.mounted.lock().unwrap().last().unwrap().1.clone();
+    let h = restored.open_file("/snapshot.txt").unwrap();
+    assert_eq!(
+        restored.read(h, 0, 64).await.unwrap(),
+        b"restored without restart"
+    );
+    restored.close(h).unwrap();
+    recovered.shutdown().await;
+}
+
+#[tokio::test]
 async fn remove_drive_keeps_local_files_and_requires_unmount() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
