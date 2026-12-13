@@ -434,7 +434,7 @@ impl Transport for FakeTransport {
                     size: bytes.len() as u64,
                 })
             })
-            .take(limit.min(2000))
+            .take(limit)
             .collect())
     }
 
@@ -618,5 +618,21 @@ impl Transport for FakeTransport {
         let start = (offset as usize).min(bytes.len());
         let end = (offset as usize + limit as usize).min(bytes.len());
         Ok(bytes[start..end].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fake_transport_lists_documents_beyond_two_thousand_when_requested() {
+        let fake = FakeTransport::new();
+        for index in 0..2001 {
+            fake.seed_document(7, &format!("doc-{index}"), vec![1]);
+        }
+
+        let documents = Transport::list_documents(&fake, 7, 2001).await.unwrap();
+        assert_eq!(documents.len(), 2001);
     }
 }
