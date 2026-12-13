@@ -127,6 +127,8 @@ struct Drive<T: Transport> {
     rec: Mutex<DriveRecord>,
     routing: Arc<Mutex<RemoteRouting>>,
     run: tokio::sync::Mutex<Running<T>>,
+    /// A per-drive restore recovery failure blocks mounting while healthy drives continue.
+    restore_error: Option<String>,
     /// One catalog snapshot publication at a time (periodic and on request), so the ledger and the
     /// snapshot floor are updated in the order the head moved.
     snap: Arc<tokio::sync::Mutex<()>>,
@@ -134,7 +136,7 @@ struct Drive<T: Transport> {
 }
 
 impl<T: Transport> Drive<T> {
-    fn new(rec: DriveRecord) -> Self {
+    fn new(rec: DriveRecord, restore_error: Option<String>) -> Self {
         let (snapshot_interval, _) =
             watch::channel(Duration::from_secs(rec.snapshot_interval_secs));
         let routing = RemoteRouting {
@@ -145,6 +147,7 @@ impl<T: Transport> Drive<T> {
             rec: Mutex::new(rec),
             routing: Arc::new(Mutex::new(routing)),
             run: tokio::sync::Mutex::new(Running::empty()),
+            restore_error,
             snap: Arc::new(tokio::sync::Mutex::new(())),
             snapshot_interval,
         }
@@ -295,67 +298,97 @@ fn discard_pending_restore(root: &Path) -> std::io::Result<()> {
     remove_if_present(&pending_catalog_path(root))
 }
 
-/// Complete any restore whose process was interrupted after its intent was recorded. Drive
-/// records are not exposed to the agent until the matching catalog and routes are both installed.
-fn recover_pending_restores(paths: &Paths, records: &mut [DriveRecord]) -> Result<(), String> {
+/// Complete pending restores that can be recovered. Failed restores stay journaled and return
+/// a per-drive error so the agent can keep healthy drives available while blocking that drive.
+fn recover_pending_restores(
+    paths: &Paths,
+    records: &mut [DriveRecord],
+) -> BTreeMap<String, String> {
     let mut recovered = Vec::new();
+    let mut errors = BTreeMap::new();
     for record in records.iter_mut() {
         let root = paths.drive_dir(&record.id).join("vol");
         let journal_path = pending_restore_path(&root);
-        let bytes = match std::fs::read(&journal_path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("could not read {}: {e}", journal_path.display())),
-        };
-        let pending: PendingRestore = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("{} is damaged: {e}", journal_path.display()))?;
-        if pending.version != 1 {
-            return Err(format!(
-                "{} has unsupported version {}",
-                journal_path.display(),
-                pending.version
-            ));
-        }
-
-        let catalog = root.join("catalog.db");
-        let installed = std::fs::read(&catalog)
-            .ok()
-            .is_some_and(|bytes| hash_hex(&bytes) == pending.catalog_hash);
-        if !installed {
-            let staged = pending_catalog_path(&root);
-            let staged_bytes = std::fs::read(&staged)
-                .map_err(|e| format!("could not read {}: {e}", staged.display()))?;
-            if hash_hex(&staged_bytes) != pending.catalog_hash {
+        let result = (|| -> Result<bool, String> {
+            let bytes = match std::fs::read(&journal_path) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => return Err(format!("could not read {}: {e}", journal_path.display())),
+            };
+            let pending: PendingRestore = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("{} is damaged: {e}", journal_path.display()))?;
+            if pending.version != 1 {
                 return Err(format!(
-                    "{} does not match its restore journal",
-                    staged.display()
+                    "{} has unsupported version {}",
+                    journal_path.display(),
+                    pending.version
                 ));
             }
-            install_catalog(&root, &staged)
-                .map_err(|e| format!("could not recover {}: {e}", catalog.display()))?;
-            let installed_bytes = std::fs::read(&catalog)
-                .map_err(|e| format!("could not verify {}: {e}", catalog.display()))?;
-            if hash_hex(&installed_bytes) != pending.catalog_hash {
-                return Err(format!(
-                    "{} does not match the recovered restore journal",
-                    catalog.display()
-                ));
+
+            let catalog = root.join("catalog.db");
+            let installed = std::fs::read(&catalog)
+                .ok()
+                .is_some_and(|bytes| hash_hex(&bytes) == pending.catalog_hash);
+            if !installed {
+                let staged = pending_catalog_path(&root);
+                let staged_bytes = std::fs::read(&staged)
+                    .map_err(|e| format!("could not read {}: {e}", staged.display()))?;
+                if hash_hex(&staged_bytes) != pending.catalog_hash {
+                    return Err(format!(
+                        "{} does not match its restore journal",
+                        staged.display()
+                    ));
+                }
+                install_catalog(&root, &staged)
+                    .map_err(|e| format!("could not recover {}: {e}", catalog.display()))?;
+                let installed_bytes = std::fs::read(&catalog)
+                    .map_err(|e| format!("could not verify {}: {e}", catalog.display()))?;
+                if hash_hex(&installed_bytes) != pending.catalog_hash {
+                    return Err(format!(
+                        "{} does not match the recovered restore journal",
+                        catalog.display()
+                    ));
+                }
+            }
+            record.folder_channels = pending.folder_channels;
+            record.known_channels = pending.known_channels;
+            Ok(true)
+        })();
+        match result {
+            Ok(true) => recovered.push((record.id.clone(), root)),
+            Ok(false) => {}
+            Err(error) => {
+                errors.insert(record.id.clone(), error);
             }
         }
-        record.folder_channels = pending.folder_channels;
-        record.known_channels = pending.known_channels;
-        recovered.push(root);
     }
 
-    if recovered.is_empty() {
-        return Ok(());
+    if !recovered.is_empty() {
+        if let Err(error) = save_drives(&paths.drives_file(), records) {
+            for (id, root) in recovered {
+                errors.insert(
+                    id,
+                    format!(
+                        "could not persist recovered routes for {}: {error}",
+                        root.display()
+                    ),
+                );
+            }
+            return errors;
+        }
+        for (id, root) in recovered {
+            if let Err(error) = clear_pending_restore(&root) {
+                errors.insert(
+                    id,
+                    format!(
+                        "could not clear restore journal in {}: {error}",
+                        root.display()
+                    ),
+                );
+            }
+        }
     }
-    save_drives(&paths.drives_file(), records)?;
-    for root in recovered {
-        clear_pending_restore(&root)
-            .map_err(|e| format!("could not clear restore journal in {}: {e}", root.display()))?;
-    }
-    Ok(())
+    errors
 }
 
 impl<T: Transport> SnapCtx<T> {
@@ -685,11 +718,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             telefs_telegram::auth::system_clock(),
         ));
         let mut records = load_drives(&paths.drives_file())?;
-        recover_pending_restores(&paths, &mut records)?;
+        let restore_errors = recover_pending_restores(&paths, &mut records);
         let mut map = BTreeMap::new();
         for rec in records {
             // encrypted drives start without their key (locked)
-            map.insert(rec.id.clone(), Arc::new(Drive::new(rec)));
+            let id = rec.id.clone();
+            let restore_error = restore_errors.get(&id).cloned();
+            if let Some(error) = &restore_error {
+                tracing::error!("catalog restore for drive {id} needs recovery: {error}");
+            }
+            map.insert(id, Arc::new(Drive::new(rec, restore_error)));
         }
         let imported_chats = load_imported_chats(&paths.imported_chats_file())?;
         let agent = Arc::new(Self {
@@ -1046,10 +1084,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let run = d.run.lock().await;
         let state = if run.active() {
             DriveState::Mounted
+        } else if d.restore_error.is_some() || run.last_error.is_some() {
+            DriveState::Error
         } else if rec.encrypted && run.key.is_none() {
             DriveState::Locked
-        } else if run.last_error.is_some() {
-            DriveState::Error
         } else {
             DriveState::Stopped
         };
@@ -1061,7 +1099,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             encrypted: rec.encrypted,
             snapshot_interval_secs: rec.snapshot_interval_secs,
             mounted_at: run.mount_point(),
-            last_error: run.last_error.clone(),
+            last_error: run.last_error.clone().or_else(|| d.restore_error.clone()),
         }
     }
 
@@ -1102,6 +1140,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         if run.mount.is_some() {
             return Ok(());
+        }
+        if let Some(error) = &d.restore_error {
+            return Err(err(
+                ErrorCode::Conflict,
+                format!("catalog restore needs recovery before mounting: {error}"),
+            ));
         }
         if rec.encrypted && run.key.is_none() {
             return Err(err(
@@ -1506,7 +1550,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 tracing::warn!("cannot write the snapshot ledger of {}: {e}", rec.id);
             }
         }
-        let d = Arc::new(Drive::new(rec.clone()));
+        let d = Arc::new(Drive::new(rec.clone(), None));
         {
             // checked again: another add may have taken the mount point while the channel was made
             let mut drives = lock(&self.drives);

@@ -1343,6 +1343,94 @@ async fn interrupted_restore_recovers_catalog_and_routes_before_mounting() {
 }
 
 #[tokio::test]
+async fn invalid_restore_state_blocks_only_its_drive_during_startup() {
+    let fx = fixture(fast(), true).await;
+    let bad_mount = fx._dir.path().join("damaged-restore-mount");
+    let missing_stage_mount = fx._dir.path().join("missing-stage-mount");
+    let healthy_mount = fx._dir.path().join("healthy-mount");
+    std::fs::create_dir_all(&bad_mount).unwrap();
+    std::fs::create_dir_all(&missing_stage_mount).unwrap();
+    std::fs::create_dir_all(&healthy_mount).unwrap();
+    let bad = add(&fx.agent, "damaged", bad_mount.to_str().unwrap()).await;
+    let missing_stage = add(
+        &fx.agent,
+        "missing staged catalog",
+        missing_stage_mount.to_str().unwrap(),
+    )
+    .await;
+    let healthy = add(&fx.agent, "healthy", healthy_mount.to_str().unwrap()).await;
+    fx.agent.shutdown().await;
+
+    let root = fx.paths.drive_dir(&bad.id).join("vol");
+    std::fs::create_dir_all(&root).unwrap();
+    let journal = root.join("restore.pending.json");
+    std::fs::write(&journal, b"{not valid json").unwrap();
+
+    let missing_root = fx.paths.drive_dir(&missing_stage.id).join("vol");
+    std::fs::create_dir_all(&missing_root).unwrap();
+    std::fs::write(missing_root.join("catalog.db"), b"the active catalog").unwrap();
+    let missing_stage_journal = serde_json::json!({
+        "version": 1,
+        "catalog_hash": blake3::hash(b"the restored catalog").to_hex().to_string(),
+        "folder_channels": {},
+        "known_channels": [],
+    });
+    let missing_stage_journal_path = missing_root.join("restore.pending.json");
+    std::fs::write(
+        &missing_stage_journal_path,
+        serde_json::to_vec(&missing_stage_journal).unwrap(),
+    )
+    .unwrap();
+
+    let (recovered, mounter) = build(&fx.paths, &fx.transport, fast());
+    recovered.start().await;
+    let ResponseBody::Drives { drives } = ok(&recovered, RequestBody::ListDrives).await else {
+        panic!("expected drive list")
+    };
+    let damaged_info = drives.iter().find(|drive| drive.id == bad.id).unwrap();
+    assert_eq!(damaged_info.state, DriveState::Error);
+    assert!(
+        damaged_info
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("restore.pending.json")),
+        "the affected drive must expose its recovery error"
+    );
+    let missing_stage_info = drives
+        .iter()
+        .find(|drive| drive.id == missing_stage.id)
+        .unwrap();
+    assert_eq!(missing_stage_info.state, DriveState::Error);
+    assert!(
+        missing_stage_info
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("catalog.db.restore-pending"))
+    );
+
+    mount(&recovered, &healthy.id).await;
+    for id in [&bad.id, &missing_stage.id] {
+        let error = recovered
+            .handle(RequestBody::Mount { drive: id.clone() })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+    assert!(
+        journal.exists(),
+        "the damaged journal is preserved for recovery"
+    );
+    assert!(missing_stage_journal_path.exists());
+    assert_eq!(
+        std::fs::read(missing_root.join("catalog.db")).unwrap(),
+        b"the active catalog",
+        "the active catalog is left untouched when its staged replacement is missing"
+    );
+    assert_eq!(mounter.mounted.lock().unwrap().len(), 1);
+    recovered.shutdown().await;
+}
+
+#[tokio::test]
 async fn remove_drive_keeps_local_files_and_requires_unmount() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
