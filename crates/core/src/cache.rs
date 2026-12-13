@@ -85,7 +85,7 @@ impl Cache {
                 .collect();
             for stray in on_disk.difference(&known) {
                 if stray != QUARANTINE {
-                    cache.quarantine(stray);
+                    let _ = cache.quarantine(stray); // best effort: retried at the next open
                 }
             }
             for (n, dirty) in nodes {
@@ -99,15 +99,15 @@ impl Cache {
     }
 
     /// Keep a file nobody claims instead of deleting it: after a power loss it may hold the
-    /// only copy of data whose bookkeeping was not yet durable.
-    fn quarantine(&self, name: &str) {
+    /// only copy of data whose bookkeeping was not yet durable. Returns whether it moved.
+    fn quarantine(&self, name: &str) -> bool {
         let dir = self.dir.join(QUARANTINE);
-        if std::fs::create_dir_all(&dir).is_ok() {
-            let _ = std::fs::rename(
+        std::fs::create_dir_all(&dir).is_ok()
+            && std::fs::rename(
                 self.dir.join(name),
                 dir.join(format!("{name}.{}", now_ms())),
-            );
-        }
+            )
+            .is_ok()
     }
 
     /// Delete quarantined files older than [`QUARANTINE_DAYS`].
@@ -258,6 +258,46 @@ impl Cache {
         })
     }
 
+    /// Open the cache file to read the block of the published `version` that covers
+    /// `[off, end)`, if that block is cached in full. The check and the open happen under
+    /// the database lock, which evictions also hold, so the file opened is the one that was
+    /// checked; once open, the handle keeps those bytes even if the entry is evicted later.
+    /// Callers hold the node guard, so nothing rewrites the block meanwhile. `None` means
+    /// it is not (or no longer) cached: fetch it from the remote.
+    pub fn open_clean_block(
+        &self,
+        node: NodeId,
+        version: u64,
+        off: u64,
+        end: u64,
+    ) -> Result<Option<File>> {
+        self.db.with(|c| {
+            let hit = c
+                .query_row(
+                    "SELECT 1 FROM cache_blocks p JOIN cache_entries e ON e.node = p.node
+                     WHERE p.node = ?1 AND p.off = ?2 AND e.version = ?3 AND e.dirty = 0",
+                    (node as i64, off as i64, version as i64),
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !hit {
+                return Ok(None);
+            }
+            let file = match self.open_file(node, false) {
+                Ok(f) => f,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            // a file shorter than the block would be read as invented zeros
+            if file.metadata()?.len() < end {
+                return Ok(None);
+            }
+            Self::touch(c, node)?;
+            Ok(Some(file))
+        })
+    }
+
     /// Number of blocks of the published `version` present in the cache.
     pub fn cached_block_count(&self, node: NodeId, version: u64) -> Result<u64> {
         self.db.with(|c| {
@@ -361,7 +401,10 @@ impl Cache {
     /// Make the node's cache entry dirty with logical length `len`. A complete clean entry of
     /// the same `version` keeps its bytes; otherwise a fresh zero-filled file is created.
     pub fn make_dirty(&self, node: NodeId, version: u64, len: u64) -> Result<()> {
-        let created = self.db.tx(|c| {
+        let in_place = self
+            .entry(node)?
+            .is_some_and(|e| !e.dirty && e.version == version);
+        let created = self.tx_for(in_place, |c| {
             let existing = entry(c, node)?;
             if let Some(e) = existing {
                 if e.dirty {
@@ -395,7 +438,10 @@ impl Cache {
         len: u64,
         nblocks: u64,
     ) -> Result<bool> {
-        let created = self.db.tx(|c| {
+        if nblocks > 0 && !self.is_complete(node, version, nblocks)? {
+            return Ok(false); // cheap early answer; the transaction below checks again
+        }
+        let created = self.tx_for(nblocks > 0, |c| {
             match entry(c, node)? {
                 Some(e) if e.dirty => return Ok(Some(false)),
                 _ if nblocks > 0 => {
@@ -427,6 +473,27 @@ impl Cache {
             Some(false) => {}
         }
         Ok(true)
+    }
+
+    /// Are all `nblocks` blocks of the published `version` cached in a clean entry?
+    fn is_complete(&self, node: NodeId, version: u64, nblocks: u64) -> Result<bool> {
+        Ok(self
+            .entry(node)?
+            .is_some_and(|e| !e.dirty && e.version == version)
+            && self.cached_block_count(node, version)? == nblocks)
+    }
+
+    /// The transaction for a clean -> dirty conversion. Reusing the clean file `in_place`
+    /// means its bytes are about to be overwritten, so the transition (which also flags the
+    /// entry unsynced) must be durable first: otherwise a power loss could keep overwritten
+    /// bytes under a clean entry, later served as published data without verification. A
+    /// fresh file needs no flush: if its entry is lost, the file is quarantined as a stray.
+    fn tx_for<R>(&self, in_place: bool, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+        if in_place {
+            self.db.tx_durable(f)
+        } else {
+            self.db.tx(f)
+        }
     }
 
     pub fn write_dirty(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<()> {
@@ -470,7 +537,9 @@ impl Cache {
     /// that recovery after a power loss knows the file may be damaged. Idempotent.
     pub fn mark_unsynced(&self, node: NodeId) -> Result<()> {
         if self.entry(node)?.is_none_or(|e| e.unsynced) {
-            return Ok(()); // new dirty data is created unsynced: no commit needed
+            // dirty data starts out unsynced: durably so when an existing file is reused in
+            // place (see `tx_for`); a fresh file has nothing to protect yet
+            return Ok(());
         }
         self.db.tx_durable(|c| {
             c.execute(
@@ -516,6 +585,25 @@ impl Cache {
 
     pub fn remove(&self, node: NodeId) -> Result<()> {
         self.db.tx(|c| self.drop_entry(c, node))
+    }
+
+    /// Inside a caller's transaction: forget the node's entry, leaving its file alone. Once
+    /// the transaction is committed, delete the file with [`Cache::discard_file`].
+    pub(crate) fn forget_tx(c: &Connection, node: NodeId) -> Result<()> {
+        c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
+        c.execute("DELETE FROM cache_entries WHERE node = ?1", [node as i64])?;
+        Ok(())
+    }
+
+    /// Delete the file of an entry already forgotten by a committed transaction. If it cannot
+    /// be deleted it is moved to quarantine; a file left behind by a crash is quarantined as a
+    /// stray at the next open. Either way it is never read as the node's data again.
+    pub(crate) fn discard_file(&self, node: NodeId) -> Result<()> {
+        let name = self.file_name(node);
+        match std::fs::remove_file(self.dir.join(&name)) {
+            Err(e) if e.kind() != ErrorKind::NotFound && !self.quarantine(&name) => Err(e.into()),
+            _ => Ok(()),
+        }
     }
 
     /// Inside the publish transaction: the dirty entry now mirrors the confirmed parts, whose

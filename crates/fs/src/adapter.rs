@@ -7,6 +7,7 @@
 //! Every callback body runs under `catch_unwind`: a panic becomes `STATUS_INTERNAL_ERROR`
 //! instead of unwinding into the driver.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -32,21 +33,65 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub label: Vec<u16>,
     /// Number of live `FileCtx` (opens not yet closed); unmount waits for it to reach zero.
     pub open_count: AtomicUsize,
+    /// Owns callback contexts until Close or dispatcher shutdown.
+    pub contexts: ContextRegistry,
     /// Makes write-to-end-of-file atomic per file.
     pub append_locks: AppendLocks,
 }
 
 pub(crate) struct FileCtx {
-    handle: Option<Handle>,
-    /// Directory enumeration goes by path; updated if this very handle is renamed.
-    path: Mutex<String>,
+    handle: Handle,
+    is_dir: bool,
     dirbuf: AtomicPtr<c_void>,
 }
 
-impl FileCtx {
-    fn is_dir(&self) -> bool {
-        self.handle.is_none()
+#[derive(Default)]
+pub(crate) struct ContextRegistry(Mutex<HashMap<usize, Box<FileCtx>>>);
+
+impl ContextRegistry {
+    pub(crate) fn insert(&self, context: FileCtx) -> *mut c_void {
+        let mut context = Box::new(context);
+        let ptr = (&mut *context as *mut FileCtx).cast();
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(ptr as usize, context);
+        ptr
     }
+
+    pub(crate) fn take(&self, ptr: *mut c_void) -> Option<Box<FileCtx>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(ptr as usize))
+    }
+
+    pub(crate) fn drain_with(&self, mut release: impl FnMut(Box<FileCtx>)) -> usize {
+        let contexts = std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()));
+        let count = contexts.len();
+        for context in contexts.into_values() {
+            release(context);
+        }
+        count
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+}
+
+pub(crate) fn release_ctx<S: RemoteStorage>(
+    vol: &Volume<S>,
+    open_count: &AtomicUsize,
+    context: Box<FileCtx>,
+    delete_directory_buffer: impl FnOnce(&mut *mut c_void),
+) {
+    let _ = vol.close(context.handle);
+    let mut dirbuf = context.dirbuf.load(Ordering::Acquire);
+    delete_directory_buffer(&mut dirbuf);
+    drop(context);
+    open_count.fetch_sub(1, Ordering::AcqRel);
 }
 
 // ---- helpers -----------------------------------------------------------------------------------
@@ -83,7 +128,7 @@ fn info_of(n: &Node) -> FileInfo {
     let t = translate::ms_to_filetime;
     let dir = n.kind == NodeKind::Dir;
     FileInfo {
-        FileAttributes: translate::attributes(n.kind),
+        FileAttributes: translate::attributes(n.kind, n.readonly),
         AllocationSize: if dir {
             0
         } else {
@@ -91,7 +136,7 @@ fn info_of(n: &Node) -> FileInfo {
         },
         FileSize: if dir { 0 } else { n.size },
         CreationTime: t(n.ctime_ms),
-        LastAccessTime: t(n.mtime_ms),
+        LastAccessTime: t(n.atime_ms),
         LastWriteTime: t(n.mtime_ms),
         ChangeTime: t(n.mtime_ms),
         IndexNumber: n.id,
@@ -99,24 +144,41 @@ fn info_of(n: &Node) -> FileInfo {
     }
 }
 
-fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Option<Handle>, path: &str) -> *mut c_void {
+fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Handle, is_dir: bool) -> *mut c_void {
     sh.open_count.fetch_add(1, Ordering::AcqRel);
-    Box::into_raw(Box::new(FileCtx {
+    sh.contexts.insert(FileCtx {
         handle,
-        path: Mutex::new(path.to_owned()),
+        is_dir,
         dirbuf: AtomicPtr::new(std::ptr::null_mut()),
-    }))
-    .cast()
+    })
 }
 
 fn current_info<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<FileInfo, CoreError> {
-    let node = match c.handle {
-        Some(h) => sh.vol.fstat(h)?,
-        None => sh
-            .vol
-            .stat(&c.path.lock().unwrap_or_else(|e| e.into_inner()))?,
+    let node = if c.is_dir {
+        sh.vol.stat_id(sh.vol.node_id(c.handle)?)?
+    } else {
+        sh.vol.fstat(c.handle)?
     };
     Ok(info_of(&node))
+}
+
+fn deny_readonly_file<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<(), NTSTATUS> {
+    if c.is_dir {
+        return Ok(());
+    }
+    match sh.vol.fstat(c.handle) {
+        Ok(node) if node.readonly => Err(w::STATUS_ACCESS_DENIED),
+        Ok(_) => Ok(()),
+        Err(e) => Err(st(&e)),
+    }
+}
+
+fn write_access(access: u32) -> bool {
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    access & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL) != 0
 }
 
 // ---- callbacks ---------------------------------------------------------------------------------
@@ -173,7 +235,7 @@ unsafe extern "C" fn get_security_by_name<S: RemoteStorage>(
             Err(e) => return st(&e),
         };
         if !attrs.is_null() {
-            *attrs = translate::attributes(node.kind);
+            *attrs = translate::attributes(node.kind, node.readonly);
         }
         copy_sd(sh, sd, sd_len)
     })
@@ -203,10 +265,14 @@ unsafe extern "C" fn create<S: RemoteStorage>(
         let sh = shared::<S>(fs);
         let path = pwstr(name);
         if translate::want(options) == translate::Want::Dir {
-            match sh.vol.mkdir(&path) {
-                Ok(n) => {
+            match sh
+                .vol
+                .mkdir(&path)
+                .and_then(|n| sh.vol.open_dir(&path).map(|h| (h, n)))
+            {
+                Ok((h, n)) => {
                     *fi = info_of(&n);
-                    *out_ctx = new_ctx(sh, None, &path);
+                    *out_ctx = new_ctx(sh, h, true);
                     w::STATUS_SUCCESS
                 }
                 Err(e) => status::status_of_for_create(e.kind()),
@@ -219,7 +285,7 @@ unsafe extern "C" fn create<S: RemoteStorage>(
             match made {
                 Ok((h, n)) => {
                     *fi = info_of(&n);
-                    *out_ctx = new_ctx(sh, Some(h), &path);
+                    *out_ctx = new_ctx(sh, h, false);
                     w::STATUS_SUCCESS
                 }
                 Err(e) => status::status_of_for_create(e.kind()),
@@ -232,7 +298,7 @@ unsafe extern "C" fn open<S: RemoteStorage>(
     fs: *mut FspFileSystem,
     name: PWSTR,
     options: u32,
-    _access: u32,
+    access: u32,
     out_ctx: *mut *mut c_void,
     fi: *mut FileInfo,
 ) -> NTSTATUS {
@@ -248,12 +314,26 @@ unsafe extern "C" fn open<S: RemoteStorage>(
             if want == translate::Want::File {
                 return w::STATUS_FILE_IS_A_DIRECTORY;
             }
+            let h = match sh.vol.open_dir(&path) {
+                Ok(h) => h,
+                Err(e) => return st(&e),
+            };
+            let node = match sh.vol.fstat(h) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = sh.vol.close(h);
+                    return st(&e);
+                }
+            };
             *fi = info_of(&node);
-            *out_ctx = new_ctx(sh, None, &path);
+            *out_ctx = new_ctx(sh, h, true);
             return w::STATUS_SUCCESS;
         }
         if want == translate::Want::Dir {
             return w::STATUS_NOT_A_DIRECTORY;
+        }
+        if node.readonly && write_access(access) {
+            return w::STATUS_ACCESS_DENIED;
         }
         match sh
             .vol
@@ -262,7 +342,7 @@ unsafe extern "C" fn open<S: RemoteStorage>(
         {
             Ok((h, n)) => {
                 *fi = info_of(&n);
-                *out_ctx = new_ctx(sh, Some(h), &path);
+                *out_ctx = new_ctx(sh, h, false);
                 w::STATUS_SUCCESS
             }
             Err(e) => st(&e),
@@ -281,12 +361,15 @@ unsafe extern "C" fn overwrite<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        let Some(h) = c.handle else {
+        if c.is_dir {
             return w::STATUS_FILE_IS_A_DIRECTORY;
-        };
+        }
+        if let Err(s) = deny_readonly_file(sh, c) {
+            return s;
+        }
         let r = sh
             .rt
-            .block_on(sh.vol.truncate(h, 0))
+            .block_on(sh.vol.truncate(c.handle, 0))
             .and_then(|()| current_info(sh, c));
         match r {
             Ok(i) => {
@@ -308,10 +391,17 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
         let sh = shared::<S>(fs);
         let c = ctx(c);
         if flags & w::CLEANUP_DELETE != 0 && !name.is_null() {
-            let _ = sh.vol.delete(&pwstr(name));
-        } else if let Some(h) = c.handle {
+            let path = pwstr(name);
+            let readonly = sh
+                .vol
+                .stat(&path)
+                .is_ok_and(|node| node.kind == NodeKind::File && node.readonly);
+            if !readonly {
+                let _ = sh.vol.delete(&path);
+            }
+        } else if !c.is_dir {
             // Make staged data durable and queue it for upload as soon as the last user handle closes.
-            let _ = sh.vol.flush(h);
+            let _ = sh.vol.flush(c.handle);
         }
         w::STATUS_SUCCESS
     });
@@ -320,15 +410,11 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
 unsafe extern "C" fn close<S: RemoteStorage>(fs: *mut FspFileSystem, c: *mut c_void) {
     let _ = run(|| unsafe {
         let sh = shared::<S>(fs);
-        // SAFETY: `c` came from `new_ctx` and WinFsp sends exactly one Close per open.
-        let c = Box::from_raw(c.cast::<FileCtx>());
-        if let Some(h) = c.handle {
-            let _ = sh.vol.close(h);
+        if let Some(context) = sh.contexts.take(c) {
+            release_ctx(&sh.vol, &sh.open_count, context, |db| {
+                (sh.api.FspFileSystemDeleteDirectoryBuffer)(db)
+            });
         }
-        let mut db = c.dirbuf.load(Ordering::Acquire);
-        (sh.api.FspFileSystemDeleteDirectoryBuffer)(&mut db);
-        drop(c);
-        sh.open_count.fetch_sub(1, Ordering::AcqRel);
         w::STATUS_SUCCESS
     });
 }
@@ -343,10 +429,11 @@ unsafe extern "C" fn read<S: RemoteStorage>(
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
-        let Some(h) = ctx(c).handle else {
+        let c = ctx(c);
+        if c.is_dir {
             return w::STATUS_INVALID_DEVICE_REQUEST;
-        };
-        match sh.rt.block_on(sh.vol.read(h, offset, len as usize)) {
+        }
+        match sh.rt.block_on(sh.vol.read(c.handle, offset, len as usize)) {
             Ok(data) if data.is_empty() && len > 0 => w::STATUS_END_OF_FILE,
             Ok(data) => {
                 let n = data.len().min(len as usize);
@@ -373,17 +460,20 @@ unsafe extern "C" fn write<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        let Some(h) = c.handle else {
-            return w::STATUS_INVALID_DEVICE_REQUEST;
-        };
-        let data = std::slice::from_raw_parts(buf.cast::<u8>(), len as usize);
         *done = 0;
+        if c.is_dir {
+            return w::STATUS_INVALID_DEVICE_REQUEST;
+        }
+        if let Err(s) = deny_readonly_file(sh, c) {
+            return s;
+        }
+        let data = std::slice::from_raw_parts(buf.cast::<u8>(), len as usize);
         let req = append::WriteReq {
             offset,
             to_end: to_end != 0,
             constrained: constrained != 0,
         };
-        match append::write(&sh.vol, &sh.rt, &sh.append_locks, h, data, req) {
+        match append::write(&sh.vol, &sh.rt, &sh.append_locks, c.handle, data, req) {
             Ok(n) => *done = n as u32,
             Err(e) => return st(&e),
         }
@@ -408,8 +498,8 @@ unsafe extern "C" fn flush<S: RemoteStorage>(
         }
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        if let Some(h) = c.handle
-            && let Err(e) = sh.vol.flush(h)
+        if !c.is_dir
+            && let Err(e) = sh.vol.flush(c.handle)
         {
             return st(&e);
         }
@@ -439,19 +529,42 @@ unsafe extern "C" fn get_file_info<S: RemoteStorage>(
     })
 }
 
-/// Timestamps and attributes are not settable in core yet: accept and report the real values
-/// so copy tools do not fail.
 unsafe extern "C" fn set_basic_info<S: RemoteStorage>(
     fs: *mut FspFileSystem,
     c: *mut c_void,
-    _attrs: u32,
-    _ct: u64,
-    _at: u64,
-    _wt: u64,
+    attrs: u32,
+    ct: u64,
+    at: u64,
+    wt: u64,
     _cht: u64,
     fi: *mut FileInfo,
 ) -> NTSTATUS {
-    unsafe { get_file_info::<S>(fs, c, fi) }
+    run(|| unsafe {
+        let sh = shared::<S>(fs);
+        let c = ctx(c);
+        if attrs != translate::INVALID_FILE_ATTRIBUTES
+            && let Err(e) = sh
+                .vol
+                .set_readonly(c.handle, attrs & translate::FILE_ATTRIBUTE_READONLY != 0)
+        {
+            return st(&e);
+        }
+        let created = (ct != 0).then(|| translate::filetime_to_ms(ct));
+        let modified = (wt != 0).then(|| translate::filetime_to_ms(wt));
+        let accessed = (at != 0).then(|| translate::filetime_to_ms(at));
+        if (created.is_some() || modified.is_some() || accessed.is_some())
+            && let Err(e) = sh.vol.set_times(c.handle, created, modified, accessed)
+        {
+            return st(&e);
+        }
+        match current_info(sh, c) {
+            Ok(i) => {
+                *fi = i;
+                w::STATUS_SUCCESS
+            }
+            Err(e) => st(&e),
+        }
+    })
 }
 
 unsafe extern "C" fn set_file_size<S: RemoteStorage>(
@@ -464,9 +577,13 @@ unsafe extern "C" fn set_file_size<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        let Some(h) = c.handle else {
+        if c.is_dir {
             return w::STATUS_INVALID_DEVICE_REQUEST;
-        };
+        }
+        if let Err(s) = deny_readonly_file(sh, c) {
+            return s;
+        }
+        let h = c.handle;
         let target = if set_allocation != 0 {
             match sh.vol.fstat(h) {
                 Ok(n) => translate::allocation_truncates(new_size, n.size),
@@ -505,6 +622,9 @@ unsafe extern "C" fn can_delete<S: RemoteStorage>(
         if node.parent.is_none() {
             return w::STATUS_ACCESS_DENIED; // the root
         }
+        if node.kind == NodeKind::File && node.readonly {
+            return w::STATUS_ACCESS_DENIED;
+        }
         if node.kind == NodeKind::Dir {
             match sh.vol.list(&path) {
                 Ok(v) if !v.is_empty() => return w::STATUS_DIRECTORY_NOT_EMPTY,
@@ -518,7 +638,7 @@ unsafe extern "C" fn can_delete<S: RemoteStorage>(
 
 unsafe extern "C" fn rename<S: RemoteStorage>(
     fs: *mut FspFileSystem,
-    c: *mut c_void,
+    _c: *mut c_void,
     from: PWSTR,
     to: PWSTR,
     replace: u8,
@@ -527,10 +647,7 @@ unsafe extern "C" fn rename<S: RemoteStorage>(
         let sh = shared::<S>(fs);
         let (from, to) = (pwstr(from), pwstr(to));
         match sh.vol.rename(&from, &to, replace != 0) {
-            Ok(_) => {
-                *ctx(c).path.lock().unwrap_or_else(|e| e.into_inner()) = to;
-                w::STATUS_SUCCESS
-            }
+            Ok(_) => w::STATUS_SUCCESS,
             // Replacing a directory (or a directory by a file) is refused by Windows semantics.
             Err(CoreError::AlreadyExists) if replace != 0 => w::STATUS_ACCESS_DENIED,
             Err(e) => status::status_of_for_create(e.kind()),
@@ -576,7 +693,7 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
     run(|| unsafe {
         let sh = shared::<S>(fs);
         let c = ctx(c);
-        if !c.is_dir() {
+        if !c.is_dir {
             return w::STATUS_NOT_A_DIRECTORY;
         }
         let dirbuf = c.dirbuf.as_ptr();
@@ -585,21 +702,27 @@ unsafe extern "C" fn read_directory<S: RemoteStorage>(
         if (sh.api.FspFileSystemAcquireDirectoryBuffer)(dirbuf, marker.is_null() as u8, &mut status)
             != 0
         {
-            let path = c.path.lock().unwrap_or_else(|e| e.into_inner()).clone();
             match sh
                 .vol
-                .stat(&path)
-                .and_then(|d| sh.vol.list(&path).map(|l| (d, l)))
+                .node_id(c.handle)
+                .and_then(|id| sh.vol.stat_id(id))
+                .and_then(|d| sh.vol.list_handle(c.handle).map(|children| (d, children)))
             {
                 Ok((dir, children)) => {
-                    if dir.parent.is_some() {
-                        let i = info_of(&dir);
-                        fill_entry(sh, dirbuf, ".", &i, &mut status);
-                        fill_entry(sh, dirbuf, "..", &i, &mut status);
+                    if let Some(parent_id) = dir.parent {
+                        match sh.vol.stat_id(parent_id) {
+                            Ok(parent) => {
+                                fill_entry(sh, dirbuf, ".", &info_of(&dir), &mut status);
+                                fill_entry(sh, dirbuf, "..", &info_of(&parent), &mut status);
+                            }
+                            Err(e) => status = st(&e),
+                        }
                     }
-                    for n in &children {
-                        if !fill_entry(sh, dirbuf, &n.name, &info_of(n), &mut status) {
-                            break;
+                    if status >= 0 {
+                        for n in &children {
+                            if !fill_entry(sh, dirbuf, &n.name, &info_of(n), &mut status) {
+                                break;
+                            }
                         }
                     }
                 }
@@ -635,4 +758,50 @@ pub(crate) fn interface<S: RemoteStorage>() -> FsInterface {
     i.GetSecurity = Some(get_security::<S>);
     i.ReadDirectory = Some(read_directory::<S>);
     i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use telefs_core::storage::MemoryStorage;
+    use telefs_core::volume::VolumeConfig;
+
+    #[test]
+    fn draining_contexts_closes_volume_handles_and_directory_buffers() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = Volume::open(
+            &root.path().join("vol"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        volume.mkdir("/open-dir").unwrap();
+        let handle = volume.open_dir("/open-dir").unwrap();
+        let open_count = AtomicUsize::new(1);
+        let contexts = ContextRegistry::default();
+        let directory_buffer = Box::into_raw(Box::new(7_u8)).cast::<c_void>();
+        contexts.insert(FileCtx {
+            handle,
+            is_dir: true,
+            dirbuf: AtomicPtr::new(directory_buffer),
+        });
+        let deleted_buffers = AtomicUsize::new(0);
+
+        let drained = contexts.drain_with(|context| {
+            release_ctx(&volume, &open_count, context, |buffer| unsafe {
+                assert_eq!(*buffer, directory_buffer);
+                drop(Box::from_raw((*buffer).cast::<u8>()));
+                *buffer = std::ptr::null_mut();
+                deleted_buffers.fetch_add(1, Ordering::SeqCst);
+            });
+        });
+
+        assert_eq!(drained, 1);
+        assert_eq!(contexts.len(), 0);
+        assert!(volume.fstat(handle).is_err());
+        assert_eq!(open_count.load(Ordering::SeqCst), 0);
+        assert_eq!(deleted_buffers.load(Ordering::SeqCst), 1);
+    }
 }
