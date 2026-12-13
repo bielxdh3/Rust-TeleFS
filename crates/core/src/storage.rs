@@ -177,6 +177,8 @@ struct Inner {
     max_inflight: [u64; 3],
     /// (op, calls that must be in flight together, first calls still to be held)
     rendezvous: Option<(Op, u64, u64)>,
+    /// Per-op gate: calls wait here (still counted as in flight) while it is closed.
+    gates: [Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>; 3],
 }
 
 /// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
@@ -275,6 +277,24 @@ impl MemoryStorage {
         self.inner().rendezvous = Some((op, n, n));
     }
 
+    /// Make every call of `op` wait, still counted as in flight, until [`open_gate`] is called.
+    /// Tests use it to hold an operation open without racing a timer.
+    ///
+    /// [`open_gate`]: MemoryStorage::open_gate
+    pub fn close_gate(&self, op: Op) {
+        let mut i = self.inner();
+        let gate = i.gates[op as usize]
+            .get_or_insert_with(|| std::sync::Arc::new(tokio::sync::watch::channel(true).0));
+        gate.send_replace(false);
+    }
+
+    /// Release every call held by [`close_gate`](MemoryStorage::close_gate).
+    pub fn open_gate(&self, op: Op) {
+        if let Some(gate) = self.inner().gates[op as usize].as_ref() {
+            gate.send_replace(true);
+        }
+    }
+
     pub fn calls(&self, op: Op) -> u64 {
         self.inner().calls[op as usize]
     }
@@ -298,7 +318,7 @@ impl MemoryStorage {
 
     /// Count the call, sleep the configured latency, and return the injected fault if any.
     async fn enter(&self, op: Op) -> Result<(), StorageError> {
-        let (latency, fault, hold) = {
+        let (latency, fault, hold, gate) = {
             let mut i = self.inner();
             i.calls[op as usize] += 1;
             i.inflight[op as usize] += 1;
@@ -327,13 +347,17 @@ impl MemoryStorage {
                     hold = Some(*n);
                 }
             }
-            (i.latency, hit, hold)
+            let gate = i.gates[op as usize].as_ref().map(|g| g.subscribe());
+            (i.latency, hit, hold, gate)
         };
         if let Some(n) = hold {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while self.inner().inflight[op as usize] < n && std::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+        }
+        if let Some(mut gate) = gate {
+            let _ = gate.wait_for(|open| *open).await;
         }
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;

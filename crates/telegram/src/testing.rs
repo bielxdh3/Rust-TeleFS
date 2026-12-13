@@ -54,6 +54,7 @@ struct Inner {
     inflight: HashMap<&'static str, u64>,
     max_inflight: HashMap<&'static str, u64>,
     create_channel_pause: Option<(Arc<Notify>, Arc<Notify>)>,
+    gates: HashMap<&'static str, Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 pub struct FakeTransport {
@@ -133,6 +134,26 @@ impl FakeTransport {
         let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         self.g().create_channel_pause = Some(gates.clone());
         gates
+    }
+
+    /// Make every call of `op` wait, still counted as in flight, until [`open_gate`] is called.
+    /// Tests use it to hold an operation open without racing a timer.
+    ///
+    /// [`open_gate`]: FakeTransport::open_gate
+    pub fn close_gate(&self, op: &'static str) {
+        let mut g = self.g();
+        let gate = g
+            .gates
+            .entry(op)
+            .or_insert_with(|| Arc::new(tokio::sync::watch::channel(true).0));
+        gate.send_replace(false);
+    }
+
+    /// Release every call held by [`close_gate`](FakeTransport::close_gate).
+    pub fn open_gate(&self, op: &'static str) {
+        if let Some(gate) = self.g().gates.get(op) {
+            gate.send_replace(true);
+        }
     }
 
     pub fn set_latency(&self, d: std::time::Duration) {
@@ -316,7 +337,7 @@ impl FakeTransport {
 
     /// Count the call, apply latency, and pop an injected fault.
     async fn enter(&self, op: &'static str) -> TgResult<()> {
-        let (latency, fault) = {
+        let (latency, fault, gate) = {
             let mut g = self.g();
             *g.calls.entry(op).or_default() += 1;
             let now = {
@@ -327,8 +348,12 @@ impl FakeTransport {
             let m = g.max_inflight.entry(op).or_default();
             *m = (*m).max(now);
             let fault = g.faults.get_mut(op).and_then(VecDeque::pop_front);
-            (g.latency, fault)
+            let gate = g.gates.get(op).map(|gate| gate.subscribe());
+            (g.latency, fault, gate)
         };
+        if let Some(mut gate) = gate {
+            let _ = gate.wait_for(|open| *open).await;
+        }
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
         }

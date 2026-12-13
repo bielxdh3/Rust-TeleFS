@@ -1775,8 +1775,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .any(|d| lock(&d.rec).channel_id == channel_id)
     }
 
-    async fn add_drive(&self, a: AddDrive) -> Result<ResponseBody, ErrorBody> {
+    async fn add_drive(&self, mut a: AddDrive) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
+        // One place decides which id form a request used; everything below sees the raw id.
+        a.channel = a.channel.map(raw_channel_id);
         if Self::mount_point_taken(&lock(&self.drives), &a.options.mount_point) {
             return Err(err(
                 ErrorCode::Conflict,
@@ -2315,6 +2317,17 @@ fn paths_of<S: telefs_core::storage::RemoteStorage>(
     let mut out = Vec::new();
     walk(vol, "/", ids, &mut out, 0);
     out
+}
+
+/// Telegram clients show a channel as `-100` followed by its raw id; the agent stores and
+/// compares the raw id. Accept both forms from a request.
+fn raw_channel_id(id: i64) -> i64 {
+    const BOT_API_CHANNEL_PREFIX: i64 = 1_000_000_000_000;
+    if id <= -BOT_API_CHANNEL_PREFIX {
+        -id - BOT_API_CHANNEL_PREFIX
+    } else {
+        id
+    }
 }
 
 fn path_for_node<S: telefs_core::storage::RemoteStorage>(
