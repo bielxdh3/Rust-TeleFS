@@ -86,7 +86,23 @@ impl std::fmt::Debug for ApiCreds {
 }
 
 impl ApiCreds {
+    fn validate(&self) -> Result<(), SecretError> {
+        if self.api_id < 100 || self.api_id.to_string().len() > 12 {
+            return Err(SecretError::Format(
+                "api_id must contain 3 to 12 digits".into(),
+            ));
+        }
+        if self.api_hash.len() != 32 || !self.api_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(SecretError::Format(
+                "api_hash must contain 32 hexadecimal characters".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn save(&self, store: &dyn SecretStore) -> Result<(), SecretError> {
+        self.validate()?;
         store.put(
             KEY_API_CREDS,
             &serde_json::to_vec(self).map_err(|e| SecretError::Format(e.to_string()))?,
@@ -96,7 +112,9 @@ impl ApiCreds {
     pub fn load(store: &dyn SecretStore) -> Result<Option<Self>, SecretError> {
         store
             .get(KEY_API_CREDS)?
-            .map(|b| serde_json::from_slice(&b).map_err(|e| SecretError::Format(e.to_string())))
+            .map(|bytes| {
+                serde_json::from_slice(&bytes).map_err(|e| SecretError::Format(e.to_string()))
+            })
             .transpose()
     }
 }
@@ -265,7 +283,7 @@ mod tests {
         assert_eq!(ApiCreds::load(&store).unwrap(), None);
         let c = ApiCreds {
             api_id: 12345,
-            api_hash: "deadbeefcafe".into(),
+            api_hash: "deadbeefcafedeadbeefcafedeadbeef".into(),
         };
         c.save(&store).unwrap();
         assert_eq!(ApiCreds::load(&store).unwrap().unwrap(), c);
@@ -275,5 +293,34 @@ mod tests {
             ApiCreds::load(&store),
             Err(SecretError::Format(_))
         ));
+    }
+
+    #[test]
+    fn invalid_api_credential_shapes_are_rejected_before_storage() {
+        let store = MemorySecretStore::new();
+        for creds in [
+            ApiCreds {
+                api_id: 12,
+                api_hash: "0123456789abcdef0123456789abcdef".into(),
+            },
+            ApiCreds {
+                api_id: 12345,
+                api_hash: "0123456789abcdef0123456789abcdeg".into(),
+            },
+            ApiCreds {
+                api_id: 12345,
+                api_hash: "0123456789abcdef0123456789abcde".into(),
+            },
+        ] {
+            assert!(matches!(creds.save(&store), Err(SecretError::Format(_))));
+            assert_eq!(store.get(KEY_API_CREDS).unwrap(), None);
+        }
+
+        let valid = ApiCreds {
+            api_id: 12345,
+            api_hash: "0123456789abcdef0123456789abcdef".into(),
+        };
+        valid.save(&store).unwrap();
+        assert_eq!(ApiCreds::load(&store).unwrap(), Some(valid));
     }
 }

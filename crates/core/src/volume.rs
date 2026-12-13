@@ -9,9 +9,9 @@
 //! version N+1 atomically after every part is confirmed remotely.
 
 use crate::cache::{Cache, CacheStats};
-use crate::catalog::{Catalog, Node, NodeId, NodeKind};
+use crate::catalog::{Catalog, Node, NodeId, NodeKind, ROOT_ID};
 use crate::crypto::{BLOCK_OVERHEAD, BlockCipher, BlockMeta, MasterKey};
-use crate::db::{Db, now_ms};
+use crate::db::{Db, next_retention_timestamp_tx, now_ms};
 use crate::error::{CoreError, Result, StorageError};
 use crate::path::VPath;
 use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
@@ -221,6 +221,22 @@ struct Inner<S> {
     /// Test-only callback run at named points (see [`Volume::hook`]).
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
+}
+
+/// Return the root-level directory identity and current name for a node, if it lives below one.
+/// Storage adapters can route a subtree by stable identity while retaining a name fallback for
+/// routing records written before identity-based routes were introduced.
+fn upload_namespace(catalog: &Catalog, node: &Node) -> Result<Option<String>> {
+    let mut current = node.clone();
+    loop {
+        let Some(parent_id) = current.parent else {
+            return Ok(None);
+        };
+        if parent_id == ROOT_ID {
+            return Ok(Some(format!("node:{}|{}", current.id, current.name)));
+        }
+        current = catalog.get(parent_id)?;
+    }
 }
 
 #[cfg(test)]
@@ -1360,7 +1376,12 @@ impl<S: RemoteStorage> Volume<S> {
                 match self
                     .inner
                     .storage
-                    .put_part_with_id(upload_id, remote_len, reader)
+                    .put_part_with_id_to(
+                        upload_namespace(&self.inner.catalog, &node)?,
+                        upload_id,
+                        remote_len,
+                        reader,
+                    )
                     .await
                 {
                     Ok(r) => r,
@@ -1680,6 +1701,7 @@ impl<S: RemoteStorage> Volume<S> {
                 .as_millis()
                 .min(i64::MAX as u128 / 2) as i64;
         self.inner.db.tx(|c| {
+            let obsolete_at = next_retention_timestamp_tx(c)?;
             let n = c.execute(
                 "UPDATE parts SET state = 'obsolete', obsolete_at = ?2
                  WHERE state = 'live'
@@ -1688,7 +1710,7 @@ impl<S: RemoteStorage> Volume<S> {
                        SELECT 1 FROM parts q JOIN nodes n ON n.id = q.node
                        WHERE q.remote_ref = parts.remote_ref AND q.id <> parts.id AND q.state <> 'obsolete'
                          AND NOT (n.deleted = 1 AND n.deleted_at <= ?1))",
-                (cutoff, now_ms()),
+                (cutoff, obsolete_at),
             )?;
             Ok(n as u64)
         })
@@ -1757,6 +1779,12 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.db.export_to(dest)
     }
 
+    /// Export the published catalog and return a stable identity for its visible namespace and
+    /// live remote content. The identity deliberately excludes retention-clock changes.
+    pub fn export_catalog_with_fingerprint(&self, dest: &Path) -> Result<(i64, [u8; 32])> {
+        self.inner.db.export_to_with_fingerprint(dest)
+    }
+
     /// Tell the volume when the oldest remote catalog snapshot that is still retained was
     /// taken (the value `export_catalog` returned for it), or `None` if there is none. A part
     /// that became obsolete at or after that time may still be referenced by a snapshot, so it
@@ -1795,9 +1823,10 @@ impl<S: RemoteStorage> Volume<S> {
 /// (remote deletion happens later), the cache entry turns clean, the job is confirmed.
 fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Result<()> {
     let new = base + 1;
+    let obsolete_at = next_retention_timestamp_tx(c)?;
     c.execute(
         "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
-        (id as i64, now_ms()),
+        (id as i64, obsolete_at),
     )?;
     let live = c.execute(
         "UPDATE parts SET state = 'live' WHERE node = ?1 AND version = ?2 AND state = 'staged'",

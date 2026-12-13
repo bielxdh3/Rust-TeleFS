@@ -1016,7 +1016,7 @@ fn secret(len: usize) -> Vec<u8> {
 
 #[tokio::test]
 async fn encrypted_blocks_hide_plaintext_and_roundtrip() {
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     let mut fx = Fx::encrypted(1024, 1 << 20, key); // stored blocks of 256 = 216 plain + 40
     fx.put_file("/f", &secret(3000)).await;
     fx.upload_all().await;
@@ -1039,7 +1039,7 @@ async fn encrypted_blocks_hide_plaintext_and_roundtrip() {
 
 #[tokio::test]
 async fn encrypted_ranged_reads_fetch_one_stored_block() {
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     let mut fx = Fx::encrypted(1024, 1 << 20, key);
     fx.put_file("/f", &secret(3000)).await;
     fx.upload_all().await;
@@ -1058,7 +1058,7 @@ async fn encrypted_ranged_reads_fetch_one_stored_block() {
 
 #[tokio::test]
 async fn tampered_encrypted_data_is_rejected() {
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     let mut fx = Fx::encrypted(1024, 1 << 20, key);
     fx.put_file("/f", &secret(2000)).await;
     fx.upload_all().await;
@@ -1076,11 +1076,11 @@ async fn tampered_encrypted_data_is_rejected() {
 
 #[tokio::test]
 async fn wrong_or_missing_key_cannot_read_encrypted_parts() {
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     let mut fx = Fx::encrypted(1024, 1 << 20, key);
     fx.put_file("/f", &secret(500)).await;
     fx.upload_all().await;
-    let (_s2, other) = new_key("pw");
+    let (_s2, other) = new_key("password");
     fx.key = Some(other);
     fx.reopen_with_cold_cache();
     let h = fx.vol.open_file("/f").unwrap();
@@ -1120,7 +1120,7 @@ async fn changing_the_password_rewraps_the_key_without_touching_data() {
 
 #[tokio::test]
 async fn encrypted_upload_retries_leave_no_orphan_parts() {
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     let fx = Fx::encrypted(1000, 1 << 20, key);
     fx.put_file("/f", &secret(3500)).await;
     fx.storage.fail_nth(Op::Put, 3, Fault::Transient);
@@ -1601,7 +1601,7 @@ async fn a_growing_backlog_does_not_keep_early_attempts_from_being_revisited() {
 
 #[tokio::test]
 async fn encrypted_retries_send_identical_stored_bytes() {
-    let (_store, key) = new_key("pw");
+    let (_store, key) = new_key("password1");
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(CapturedUploadAttempts::default());
     let root = dir.path().join("vol");
@@ -1635,7 +1635,7 @@ async fn encrypted_retries_send_identical_stored_bytes() {
 
 #[tokio::test]
 async fn encrypted_retry_with_changed_part_geometry_uses_new_identities() {
-    let (_store, key) = new_key("pw");
+    let (_store, key) = new_key("password1");
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(GeometryUploadAttempts::default());
     let root = dir.path().join("vol");
@@ -1673,7 +1673,7 @@ async fn encrypted_retry_with_changed_part_geometry_uses_new_identities() {
 
 #[tokio::test]
 async fn accepted_part_with_lost_response_and_changed_geometry_is_queued_for_cleanup() {
-    let (_store, key) = new_key("pw");
+    let (_store, key) = new_key("password1");
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(AcceptedGeometryPublish::default());
     let root = dir.path().join("vol");
@@ -1715,7 +1715,7 @@ async fn accepted_part_with_lost_response_and_changed_geometry_is_queued_for_cle
 
 #[tokio::test]
 async fn accepted_prior_generation_part_is_resolved_after_edit_without_reusing_its_id() {
-    let (_store, key) = new_key("pw");
+    let (_store, key) = new_key("password1");
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(AcceptedGeometryPublish::default());
     let root = dir.path().join("vol");
@@ -2059,7 +2059,7 @@ async fn plaintext_parts_stay_readable_when_encryption_is_turned_on() {
     let mut fx = Fx::new(1024, 1 << 20);
     fx.put_file("/f", &secret(1500)).await;
     fx.upload_all().await;
-    let (_s, key) = new_key("pw");
+    let (_s, key) = new_key("password");
     fx.key = Some(key);
     fx.reopen_with_cold_cache();
     let h = fx.vol.open_file("/f").unwrap();
@@ -2234,6 +2234,32 @@ async fn parts_kept_by_a_retained_snapshot_are_not_deleted_remotely() {
     let taken2 = fx.vol.export_catalog(&newer).unwrap();
     fx.vol.set_snapshot_floor(Some(taken2)).unwrap();
     assert_eq!(fx.vol.process_deletions(10).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_clock_rollback_cannot_delete_parts_referenced_by_a_retained_snapshot() {
+    let fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", b"version one").await;
+    fx.upload_all().await;
+    let snapshot = fx.dir.path().join("future-snapshot.db");
+    let taken = fx.vol.export_catalog(&snapshot).unwrap();
+    // Model a clock rollback: a retained snapshot's persisted generation is still ahead of
+    // this process's wall-clock retirement timestamp.
+    fx.vol
+        .set_snapshot_floor(Some(taken.saturating_add(60_000)))
+        .unwrap();
+
+    fx.vol.write(h, 0, b"VERSION TWO").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(
+        fx.vol.process_deletions(10).await.unwrap(),
+        0,
+        "a part referenced by the retained catalog must not be deleted"
+    );
+    let restored = restore_from_export(&fx, &snapshot, "rollback-restored");
+    let handle = restored.open_file("/f").unwrap();
+    assert_eq!(restored.read(handle, 0, 100).await.unwrap(), b"version one");
 }
 
 // ---------- latency of small files ----------

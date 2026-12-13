@@ -72,6 +72,42 @@ async fn uploads_stream_as_512k_parts_and_tag_the_caption() {
 }
 
 #[tokio::test]
+async fn folder_routes_store_and_read_parts_in_only_configured_channels() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let (t, s) = setup();
+    let archive = t.seed_channel("archive", "user-owned channel").channel;
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+            node_id: None,
+        },
+    );
+    s.configure_routes(&routes, &[archive]);
+
+    let remote = s
+        .put_part_to(Some("archive".into()), 12, &b"folder bytes"[..])
+        .await
+        .unwrap();
+    let (routed_channel, routed_message) = decode_ref(&remote).unwrap();
+    assert_eq!(routed_channel, archive);
+    assert_eq!(
+        t.document_bytes(archive.id, routed_message).unwrap(),
+        b"folder bytes"
+    );
+    assert_eq!(s.get_range(&remote, 0, 12).await.unwrap(), b"folder bytes");
+    assert_eq!(t.message_ids(archive.id).len(), 1);
+
+    let (_t2, unconfigured) = setup();
+    let denied = unconfigured.get_range(&remote, 0, 12).await.unwrap_err();
+    assert!(denied.message.contains("unconfigured channel"));
+}
+
+#[tokio::test]
 async fn limits_and_bad_streams_are_permanent_errors() {
     let (t, s) = setup();
     assert_eq!(s.max_part_size(), 2_097_152_000);
@@ -427,7 +463,7 @@ async fn file_migrate_switches_data_center_and_is_remembered() {
     let (t, s) = setup();
     let r = put(&s, &data(2 * MIB as usize)).await;
     let (ch, msg) = decode_ref(&r).unwrap();
-    let doc_id = s.inner.cached(msg).unwrap().id;
+    let doc_id = s.inner.cached(s.inner.channel, msg).unwrap().id;
     t.set_document_dc(doc_id, 5);
     assert_eq!(s.get_range(&r, 0, 100).await.unwrap(), data(100));
     let first = t.file_requests();
@@ -439,7 +475,7 @@ async fn file_migrate_switches_data_center_and_is_remembered() {
     let n = first.len();
     s.get_range(&r, MIB, 100).await.unwrap();
     assert_eq!(t.file_requests().len(), n + 1, "no second migration");
-    assert_eq!(s.inner.cached(msg).unwrap().dc, 5);
+    assert_eq!(s.inner.cached(s.inner.channel, msg).unwrap().dc, 5);
     let _ = ch;
 }
 

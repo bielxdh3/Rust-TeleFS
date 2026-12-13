@@ -1,16 +1,19 @@
-//! Remote catalog snapshots. A snapshot is the catalog database, zstd-compressed (and sealed
-//! with the volume key when encryption is on), stored as one document in the channel. A small
-//! pinned text message, the *head*, points at the latest snapshot and the one before it.
+//! Remote catalog snapshots. A snapshot payload is zstd-compressed (and sealed with the volume
+//! key when encryption is on), stored as one document in the channel. A small pinned text
+//! message, the *head*, points at the latest snapshot and the one before it.
 //!
 //! Snapshot document (all integers little endian):
 //! `"TFSS" | version u8 | flags u8 (bit0 = encrypted) | reserved u16 | plain_len u64 | blake3(plain) [32] | body`
-//! where body = zstd(plain), or `seal_blob(key, header, zstd(plain))` when encrypted. The
-//! format is independent of any legacy index.
+//! New payloads are `"TFSP" | routing_len u32 | routing JSON | catalog DB`; older payloads
+//! contain the catalog bytes directly. `body` is zstd(payload), or
+//! `seal_blob(key, header, zstd(payload))` when encrypted. The format is independent of any
+//! legacy index.
 
 use crate::error::TgError;
 use crate::storage::{CAPTION_TAG, SnapshotReadError, TelegramStorage};
-use crate::transport::Transport;
+use crate::transport::{ChannelRef, ChannelRoute, Transport};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +26,8 @@ const VERSION: u8 = 1;
 const HEADER_LEN: usize = 48;
 const FLAG_ENCRYPTED: u8 = 1;
 const HEAD_PREFIX: &str = "telefs:1 head ";
+const ROUTING_MAGIC: &[u8; 4] = b"TFSP";
+const MAX_ROUTING_BYTES: usize = 1 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
@@ -32,16 +37,24 @@ pub enum SnapshotError {
     UnsupportedVersion(u8),
     #[error("the snapshot is encrypted and no key was given")]
     KeyRequired,
+    #[error("an unencrypted snapshot cannot be restored for an encrypted volume")]
+    PlaintextNotAllowed,
     #[error("the snapshot could not be decrypted (wrong key?)")]
     Decrypt,
     #[error("the snapshot is damaged: {0}")]
     Corrupt(&'static str),
+    #[error(
+        "encrypted legacy snapshot has unauthenticated routing; restore requires trusted local mappings"
+    )]
+    UntrustedLegacyRouting,
     #[error("the snapshot document is missing")]
     MissingDocument,
     #[error("the channel holds no snapshot")]
     NoSnapshot,
     #[error("the restored catalog is not usable: {0}")]
     BadCatalog(String),
+    #[error("catalog schema {found} is newer than the supported schema {supported}")]
+    UnsupportedCatalogSchema { found: u32, supported: u32 },
     #[error(transparent)]
     Storage(#[from] StorageError),
     #[error(transparent)]
@@ -50,6 +63,8 @@ pub enum SnapshotError {
     Io(#[from] std::io::Error),
     #[error("cancelled")]
     Cancelled,
+    #[error("the remote snapshot head changed during publication")]
+    HeadChanged,
 }
 
 fn header(plain_len: u64, plain_hash: &[u8; 32], encrypted: bool) -> [u8; HEADER_LEN] {
@@ -102,6 +117,12 @@ pub(crate) fn decompress_bounded(
 
 /// Verify and unpack a snapshot document.
 pub fn decode(doc: &[u8], key: Option<&MasterKey>) -> Result<Vec<u8>, SnapshotError> {
+    decode_validated(doc, key).map(|(payload, _)| payload)
+}
+
+/// Return the payload and encryption state from the successfully validated document header.
+/// Callers making trust decisions must use this value rather than the unauthenticated head JSON.
+fn decode_validated(doc: &[u8], key: Option<&MasterKey>) -> Result<(Vec<u8>, bool), SnapshotError> {
     if doc.len() < HEADER_LEN || &doc[..4] != MAGIC {
         return Err(SnapshotError::BadFormat);
     }
@@ -112,18 +133,61 @@ pub fn decode(doc: &[u8], key: Option<&MasterKey>) -> Result<Vec<u8>, SnapshotEr
         return Err(SnapshotError::BadFormat);
     }
     let (head, body) = doc.split_at(HEADER_LEN);
+    let encrypted = head[5] & FLAG_ENCRYPTED != 0;
     let plain_len = u64::from_le_bytes(head[8..16].try_into().expect("8 bytes"));
-    let compressed = if head[5] & FLAG_ENCRYPTED != 0 {
+    let compressed = if encrypted {
         let key = key.ok_or(SnapshotError::KeyRequired)?;
         open_blob(key, head, body).map_err(|_| SnapshotError::Decrypt)?
     } else {
+        if key.is_some() {
+            return Err(SnapshotError::PlaintextNotAllowed);
+        }
         body.to_vec()
     };
     let plain = decompress_bounded(&compressed, plain_len)?;
     if blake3::hash(&plain).as_bytes() != &head[16..] {
         return Err(SnapshotError::Corrupt("content hash mismatch"));
     }
-    Ok(plain)
+    Ok((plain, encrypted))
+}
+
+fn encode_payload(
+    catalog: &[u8],
+    routing: &RemoteRouting,
+    key: Option<&MasterKey>,
+) -> Result<Vec<u8>, SnapshotError> {
+    let routes = serde_json::to_vec(routing).map_err(|e| TgError::Other(e.to_string()))?;
+    if routes.len() > MAX_ROUTING_BYTES {
+        return Err(SnapshotError::Corrupt("routing metadata is too large"));
+    }
+    let route_len = u32::try_from(routes.len())
+        .map_err(|_| SnapshotError::Corrupt("routing metadata is too large"))?;
+    let mut payload = Vec::with_capacity(8 + routes.len() + catalog.len());
+    payload.extend_from_slice(ROUTING_MAGIC);
+    payload.extend_from_slice(&route_len.to_le_bytes());
+    payload.extend_from_slice(&routes);
+    payload.extend_from_slice(catalog);
+    encode(&payload, key)
+}
+
+fn decode_payload(payload: &[u8]) -> Result<(Vec<u8>, Option<RemoteRouting>), SnapshotError> {
+    if !payload.starts_with(ROUTING_MAGIC) {
+        return Ok((payload.to_vec(), None));
+    }
+    if payload.len() < 8 {
+        return Err(SnapshotError::Corrupt("truncated routing metadata"));
+    }
+    let route_len = u32::from_le_bytes(payload[4..8].try_into().expect("four bytes")) as usize;
+    if route_len > MAX_ROUTING_BYTES {
+        return Err(SnapshotError::Corrupt("routing metadata is too large"));
+    }
+    let catalog_start = 8usize
+        .checked_add(route_len)
+        .filter(|end| *end <= payload.len())
+        .ok_or(SnapshotError::Corrupt("truncated routing metadata"))?;
+    let routing = serde_json::from_slice(&payload[8..catalog_start])
+        .map_err(|_| SnapshotError::Corrupt("invalid routing metadata"))?;
+    Ok((payload[catalog_start..].to_vec(), Some(routing)))
 }
 
 /// Where one snapshot lives.
@@ -139,6 +203,16 @@ pub struct SnapshotRef {
     pub taken_ms: i64,
 }
 
+/// Remote storage routes needed to open a catalog on another PC. Known channels include former
+/// mappings so old catalog parts remain readable after a folder is unmapped.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRouting {
+    #[serde(default)]
+    pub folder_channels: BTreeMap<String, ChannelRoute>,
+    #[serde(default)]
+    pub known_channels: Vec<ChannelRef>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
     pub v: u32,
@@ -148,6 +222,14 @@ pub struct Head {
     pub encrypted: bool,
     /// The previous head message and snapshot, kept as a fallback.
     pub prev: Option<(i32, SnapshotRef)>,
+    #[serde(default)]
+    pub routing: RemoteRouting,
+    #[serde(default)]
+    pub prev_routing: RemoteRouting,
+    /// Password-wrapped master key so another device can unlock this volume with the same
+    /// password. The blob is authenticated and encrypted independently of the snapshot body.
+    #[serde(default)]
+    pub key_envelope: Option<Vec<u8>>,
 }
 
 impl Head {
@@ -165,6 +247,8 @@ impl Head {
 pub struct SnapshotStore<T> {
     storage: TelegramStorage<T>,
     key: Option<MasterKey>,
+    key_envelope: Option<Vec<u8>>,
+    trusted_legacy_routing: Option<RemoteRouting>,
     clock: crate::auth::Clock,
 }
 
@@ -177,8 +261,22 @@ impl<T: Transport> SnapshotStore<T> {
         Self {
             storage,
             key,
+            key_envelope: None,
+            trusted_legacy_routing: None,
             clock: crate::auth::system_clock(),
         }
+    }
+
+    /// Supply routing recovered from trusted local drive configuration for legacy encrypted
+    /// snapshots, whose plaintext head routes are not authenticated by the old format.
+    pub fn with_trusted_legacy_routing(mut self, routing: RemoteRouting) -> Self {
+        self.trusted_legacy_routing = Some(routing);
+        self
+    }
+
+    pub fn with_key_envelope(mut self, key_envelope: Option<Vec<u8>>) -> Self {
+        self.key_envelope = key_envelope;
+        self
     }
 
     pub fn with_clock(mut self, clock: crate::auth::Clock) -> Self {
@@ -186,33 +284,114 @@ impl<T: Transport> SnapshotStore<T> {
         self
     }
 
+    fn restored_routing(
+        &self,
+        embedded: Option<RemoteRouting>,
+        head_routing: &RemoteRouting,
+        document_encrypted: bool,
+    ) -> Result<RemoteRouting, SnapshotError> {
+        if let Some(routing) = embedded {
+            return Ok(routing);
+        }
+        if !document_encrypted {
+            return Ok(head_routing.clone());
+        }
+        if let Some(local) = self.trusted_legacy_routing.as_ref()
+            && (!local.folder_channels.is_empty() || !local.known_channels.is_empty())
+        {
+            return Ok(local.clone());
+        }
+        if head_routing.folder_channels.is_empty() && head_routing.known_channels.is_empty() {
+            return Ok(RemoteRouting::default());
+        }
+        Err(SnapshotError::UntrustedLegacyRouting)
+    }
+
     /// The head message the channel currently points at, with its message id.
     pub async fn latest(&self) -> Result<Option<(i32, Head)>, SnapshotError> {
+        Ok(self.heads().await?.into_iter().next())
+    }
+
+    async fn heads(&self) -> Result<Vec<(i32, Head)>, SnapshotError> {
         let t = self.storage.transport();
         // Anyone may pin other messages afterwards: take the newest pinned message that is a head.
         let pinned = t.pinned_messages(self.storage.channel()).await?;
-        Ok(pinned.into_iter().find_map(|m| {
-            let head = m
-                .text
-                .strip_prefix(HEAD_PREFIX)
-                .and_then(|j| serde_json::from_str::<Head>(j).ok())
-                .filter(|h| h.v == 1)?;
-            Some((m.id, head))
-        }))
+        let heads: Vec<_> = pinned
+            .into_iter()
+            .filter_map(|m| {
+                let head = m
+                    .text
+                    .strip_prefix(HEAD_PREFIX)
+                    .and_then(|j| serde_json::from_str::<Head>(j).ok())
+                    .filter(|h| h.v == 1 || h.v == 2)?;
+                Some((m.id, head))
+            })
+            .collect();
+        let mut parents = HashSet::new();
+        if heads
+            .iter()
+            .any(|(_, head)| !parents.insert(head.prev.as_ref().map(|(id, _)| *id)))
+        {
+            return Err(SnapshotError::HeadChanged);
+        }
+        Ok(heads)
     }
 
     /// Upload `catalog_db` as the new snapshot and move the head to it. Messages older than
     /// the previous snapshot are deleted afterwards.
-    /// `taken_ms` is when the catalog copy was made (what `catalog_bytes` returns with it).
     pub async fn publish(&self, catalog_db: &[u8], taken_ms: i64) -> Result<Head, SnapshotError> {
-        let doc = encode(catalog_db, self.key.as_ref())?;
+        self.publish_with_routing(catalog_db, taken_ms, RemoteRouting::default())
+            .await
+    }
+
+    /// Publish a catalog and its remote folder routes as one versioned head.
+    pub async fn publish_with_routing(
+        &self,
+        catalog_db: &[u8],
+        taken_ms: i64,
+        routing: RemoteRouting,
+    ) -> Result<Head, SnapshotError> {
         let current = self.latest().await?;
+        self.publish_from_current(catalog_db, taken_ms, routing, current)
+            .await
+    }
+
+    /// Publish only if the head still has the identity this client last observed. The check is
+    /// repeated after the document upload and after pinning to catch concurrent writers.
+    pub async fn publish_if_head(
+        &self,
+        catalog_db: &[u8],
+        taken_ms: i64,
+        routing: RemoteRouting,
+        expected_head_id: Option<i32>,
+    ) -> Result<Head, SnapshotError> {
+        let current = self.latest().await?;
+        if current.as_ref().map(|(id, _)| *id) != expected_head_id {
+            return Err(SnapshotError::HeadChanged);
+        }
+        self.publish_from_current(catalog_db, taken_ms, routing, current)
+            .await
+    }
+
+    async fn publish_from_current(
+        &self,
+        catalog_db: &[u8],
+        taken_ms: i64,
+        routing: RemoteRouting,
+        current: Option<(i32, Head)>,
+    ) -> Result<Head, SnapshotError> {
+        let doc = encode_payload(catalog_db, &routing, self.key.as_ref())?;
         let (msg, b3) = self
             .storage
             .put_tagged("snapshot", doc.len() as u64, &doc[..])
             .await?;
+        let after_upload = self.latest().await?;
+        if after_upload.as_ref().map(|(id, _)| *id) != current.as_ref().map(|(id, _)| *id) {
+            let _ = self.storage.delete_message(msg.id).await;
+            return Err(SnapshotError::HeadChanged);
+        }
         let head = Head {
-            v: 1,
+            v: 2,
             seq: current.as_ref().map_or(1, |(_, h)| h.seq + 1),
             time: (self.clock)(),
             snapshot: SnapshotRef {
@@ -223,6 +402,15 @@ impl<T: Transport> SnapshotStore<T> {
             },
             encrypted: self.key.is_some(),
             prev: current.as_ref().map(|(id, h)| (*id, h.snapshot.clone())),
+            routing: if self.key.is_some() {
+                RemoteRouting::default()
+            } else {
+                routing
+            },
+            prev_routing: current
+                .as_ref()
+                .map_or_else(RemoteRouting::default, |(_, head)| head.routing.clone()),
+            key_envelope: self.key_envelope.clone(),
         };
         let text = format!(
             "{HEAD_PREFIX}{}",
@@ -233,6 +421,22 @@ impl<T: Transport> SnapshotStore<T> {
         let ch = self.storage.channel();
         let head_msg = t.send_text(ch, &text).await?;
         t.pin_message(ch, head_msg.id).await?;
+        let pinned_heads = self.heads().await?;
+        let branches_from_current = pinned_heads
+            .iter()
+            .filter(|(_, candidate)| match current.as_ref().map(|(id, _)| *id) {
+                Some(previous) => candidate
+                    .prev
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == previous),
+                None => candidate.prev.is_none(),
+            })
+            .count();
+        if pinned_heads.first().map(|(id, _)| *id) != Some(head_msg.id)
+            || branches_from_current != 1
+        {
+            return Err(SnapshotError::HeadChanged);
+        }
         // retire what is now two generations old; failures only leave extra messages behind
         if let Some((old_head, old_snapshot)) = current.and_then(|(_, h)| h.prev) {
             let _ = self.storage.delete_message(old_head).await;
@@ -241,7 +445,10 @@ impl<T: Transport> SnapshotStore<T> {
         Ok(head)
     }
 
-    async fn fetch(&self, s: &SnapshotRef) -> Result<Vec<u8>, SnapshotError> {
+    async fn fetch(
+        &self,
+        s: &SnapshotRef,
+    ) -> Result<(Vec<u8>, Option<RemoteRouting>, bool), SnapshotError> {
         let doc = self
             .storage
             .read_snapshot_range(s.msg, 0, s.len)
@@ -256,7 +463,9 @@ impl<T: Transport> SnapshotStore<T> {
         if hex(blake3::hash(&doc).as_bytes()) != s.b3 {
             return Err(SnapshotError::Corrupt("document hash mismatch"));
         }
-        decode(&doc, self.key.as_ref())
+        let (payload, encrypted) = decode_validated(&doc, self.key.as_ref())?;
+        let (catalog, routing) = decode_payload(&payload)?;
+        Ok((catalog, routing, encrypted))
     }
 
     /// The catalog database bytes of the latest intact snapshot; falls back to the previous
@@ -264,13 +473,30 @@ impl<T: Transport> SnapshotStore<T> {
     /// short). Transient failures are reported instead: restoring an older generation while the
     /// newest one is merely unreachable would silently drop recent changes.
     pub async fn restore(&self) -> Result<Vec<u8>, SnapshotError> {
-        let (_, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
+        self.restore_with_routing().await.map(|(bytes, _, _)| bytes)
+    }
+
+    /// Restore the catalog, routing, and head identity belonging to the snapshot that succeeded.
+    pub async fn restore_with_routing(
+        &self,
+    ) -> Result<(Vec<u8>, RemoteRouting, i32), SnapshotError> {
+        let (head_id, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
         match self.fetch(&head.snapshot).await {
             Err(e) if Self::try_previous(&e) => match &head.prev {
-                Some((_, prev)) => self.fetch(prev).await.map_err(|_| e),
+                Some((prev_id, prev)) => {
+                    let (bytes, embedded, document_encrypted) =
+                        self.fetch(prev).await.map_err(|_| e)?;
+                    let routing =
+                        self.restored_routing(embedded, &head.prev_routing, document_encrypted)?;
+                    Ok((bytes, routing, *prev_id))
+                }
                 None => Err(e),
             },
-            other => other,
+            Ok((bytes, embedded, document_encrypted)) => {
+                let routing = self.restored_routing(embedded, &head.routing, document_encrypted)?;
+                Ok((bytes, routing, head_id))
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -282,6 +508,7 @@ impl<T: Transport> SnapshotStore<T> {
             SnapshotError::Corrupt(_)
                 | SnapshotError::BadFormat
                 | SnapshotError::Decrypt
+                | SnapshotError::PlaintextNotAllowed
                 | SnapshotError::MissingDocument
         )
     }
@@ -289,8 +516,47 @@ impl<T: Transport> SnapshotStore<T> {
     /// Restore into `dest` and check it opens read-only as a TeleFS catalog. On any failure
     /// `dest` is removed. Returns the catalog schema version.
     pub async fn restore_to(&self, dest: &Path) -> Result<u32, SnapshotError> {
-        let bytes = self.restore().await?;
-        std::fs::write(dest, &bytes)?;
+        self.restore_to_with_routing(dest)
+            .await
+            .map(|(schema, _, _)| schema)
+    }
+
+    /// Restore and return routing metadata from the same intact snapshot.
+    pub async fn restore_to_with_routing(
+        &self,
+        dest: &Path,
+    ) -> Result<(u32, RemoteRouting, i32), SnapshotError> {
+        let (head_id, head) = self.latest().await?.ok_or(SnapshotError::NoSnapshot)?;
+        let latest_error = match self.fetch(&head.snapshot).await {
+            Ok((bytes, embedded, document_encrypted)) => {
+                let routing = self.restored_routing(embedded, &head.routing, document_encrypted)?;
+                match Self::write_and_verify(dest, &bytes) {
+                    Ok(schema) => {
+                        return Ok((schema, routing, head_id));
+                    }
+                    Err(error) if recoverable_generation_error(&error) => error,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) if recoverable_generation_error(&error) => error,
+            Err(error) => return Err(error),
+        };
+        let Some((previous_id, previous)) = &head.prev else {
+            return Err(latest_error);
+        };
+        let (bytes, embedded, document_encrypted) = match self.fetch(previous).await {
+            Ok(snapshot) => snapshot,
+            Err(_) => return Err(latest_error),
+        };
+        let routing = self.restored_routing(embedded, &head.prev_routing, document_encrypted)?;
+        match Self::write_and_verify(dest, &bytes) {
+            Ok(schema) => Ok((schema, routing, *previous_id)),
+            Err(_) => Err(latest_error),
+        }
+    }
+
+    fn write_and_verify(dest: &Path, bytes: &[u8]) -> Result<u32, SnapshotError> {
+        std::fs::write(dest, bytes)?;
         match verify_catalog(dest) {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -343,10 +609,31 @@ pub fn verify_catalog(path: &Path) -> Result<u32, SnapshotError> {
     if check != "ok" {
         return Err(SnapshotError::BadCatalog(check));
     }
-    conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
-        r.get::<_, u32>(0)
-    })
-    .map_err(bad)
+    let version = conn
+        .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+            r.get::<_, u32>(0)
+        })
+        .map_err(bad)?;
+    if version > telefs_core::db::CURRENT_SCHEMA_VERSION {
+        return Err(SnapshotError::UnsupportedCatalogSchema {
+            found: version,
+            supported: telefs_core::db::CURRENT_SCHEMA_VERSION,
+        });
+    }
+    Ok(version)
+}
+
+fn recoverable_generation_error(error: &SnapshotError) -> bool {
+    matches!(
+        error,
+        SnapshotError::Corrupt(_)
+            | SnapshotError::BadFormat
+            | SnapshotError::Decrypt
+            | SnapshotError::PlaintextNotAllowed
+            | SnapshotError::MissingDocument
+            | SnapshotError::BadCatalog(_)
+            | SnapshotError::UnsupportedCatalogSchema { .. }
+    )
 }
 
 /// Export the volume's catalog to a temporary file inside `tmp_dir` and read it back, with the

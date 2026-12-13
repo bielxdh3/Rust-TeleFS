@@ -5,7 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use telefs_core::crypto::KeyStore;
 use telefs_core::error::{CoreError, Result as CoreResult};
-use telefs_ipc::protocol::DriveOptions;
+use telefs_ipc::protocol::{DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions};
+use telefs_telegram::transport::{ChannelRef, ChannelRoute};
+
+fn default_snapshot_interval_secs() -> u64 {
+    DEFAULT_SNAPSHOT_INTERVAL_SECS
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DriveRecord {
@@ -15,10 +20,16 @@ pub struct DriveRecord {
     pub access_hash: i64,
     pub options: DriveOptions,
     pub encrypted: bool,
+    #[serde(default = "default_snapshot_interval_secs")]
+    pub snapshot_interval_secs: u64,
     /// Set once the drive was mounted with its key: from then on remote parts and snapshots may
     /// be encrypted, and only that key can read them, so encryption can no longer be turned off.
     #[serde(default)]
     pub encrypted_data: bool,
+    #[serde(default)]
+    pub folder_channels: std::collections::BTreeMap<String, ChannelRoute>,
+    #[serde(default)]
+    pub known_channels: Vec<ChannelRef>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -114,7 +125,10 @@ mod tests {
                 auto_mount: true,
             },
             encrypted: false,
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
             encrypted_data: false,
+            folder_channels: Default::default(),
+            known_channels: Vec::new(),
         }
     }
 
@@ -131,19 +145,38 @@ mod tests {
         assert!(load_drives(&p).unwrap_err().contains("unsupported"));
     }
 
+    #[test]
+    fn older_drive_records_default_to_no_folder_routes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("drives.json");
+        let mut file = serde_json::to_value(DrivesFile {
+            version: 1,
+            drives: vec![rec("legacy")],
+        })
+        .unwrap();
+        let drive = file["drives"][0].as_object_mut().unwrap();
+        drive.remove("folder_channels");
+        drive.remove("known_channels");
+        std::fs::write(&p, serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let loaded = load_drives(&p).unwrap();
+        assert_eq!(loaded, vec![rec("legacy")]);
+    }
+
     /// Regression: core only detects a reboot (and marks unflushed data `unverified`) when the caller
     /// passes the boot id; without it the check silently never runs.
     #[test]
     fn volumes_are_opened_with_the_current_boot_id() {
         let cfg = volume_config(5);
         assert_eq!(cfg.cache_limit, 5);
-        let current = telefs_boot::current_boot_id();
-        match (cfg.boot_id.as_deref(), current.as_deref()) {
-            (Some(configured), Some(current)) => assert!(
-                telefs_core::boot::same_boot(configured, current),
-                "configured boot id {configured} should match current boot id {current} within the core tolerance"
-            ),
-            _ => assert_eq!(cfg.boot_id, current),
+        match (cfg.boot_id.as_deref(), telefs_boot::current_boot_id()) {
+            (Some(configured), Some(current)) => {
+                assert!(telefs_core::boot::same_boot(configured, &current));
+            }
+            (None, None) => {}
+            (configured, current) => {
+                panic!("boot id availability changed: {configured:?} / {current:?}")
+            }
         }
         #[cfg(windows)]
         assert!(cfg.boot_id.is_some(), "Windows always has a boot id");
@@ -165,10 +198,10 @@ mod tests {
             iterations: 1,
             parallelism: 1,
         };
-        let k = create_key(&ks, "pw", fast).unwrap();
+        let k = create_key(&ks, "password", fast).unwrap();
         assert!(unlock_key(&ks, "bad").is_err());
-        change_password(&ks, "pw", "pw2", fast).unwrap();
-        assert!(unlock_key(&ks, "pw").is_err());
-        assert!(unlock_key(&ks, "pw2").unwrap() == k);
+        change_password(&ks, "password", "password2", fast).unwrap();
+        assert!(unlock_key(&ks, "password").is_err());
+        assert!(unlock_key(&ks, "password2").unwrap() == k);
     }
 }

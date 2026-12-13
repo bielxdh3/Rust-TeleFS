@@ -213,6 +213,46 @@ fn messages_of(m: tl::enums::messages::Messages) -> Vec<tl::enums::Message> {
     }
 }
 
+const DOCUMENT_PAGE_SIZE: usize = 100;
+
+async fn collect_document_pages<F, Fut>(
+    limit: usize,
+    page_size: usize,
+    mut fetch: F,
+) -> crate::transport::TgResult<Vec<ChatDocument>>
+where
+    F: FnMut(i32, usize) -> Fut,
+    Fut: std::future::Future<
+            Output = crate::transport::TgResult<(Vec<ChatDocument>, usize, Option<i32>)>,
+        >,
+{
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let page_size = page_size.max(1);
+    let mut documents = Vec::new();
+    let mut offset_id = 0;
+    while documents.len() < limit {
+        let (mut page, message_count, last_message_id) = fetch(offset_id, page_size).await?;
+        documents.append(&mut page);
+        if documents.len() >= limit {
+            documents.truncate(limit);
+            break;
+        }
+        if message_count < page_size {
+            break;
+        }
+        let Some(next_offset) = last_message_id else {
+            break;
+        };
+        if offset_id != 0 && next_offset >= offset_id {
+            break;
+        }
+        offset_id = next_offset;
+    }
+    Ok(documents)
+}
+
 const PINNED_SEARCH_LIMIT: i32 = 20;
 
 fn collect_owned_channels(
@@ -559,6 +599,91 @@ impl Transport for GrammersTransport {
         Ok(out)
     }
 
+    async fn list_dialogs(&self) -> TgResult<Vec<DialogInfo>> {
+        let mut out = Vec::new();
+        let mut dialogs = self.client.iter_dialogs();
+        for _ in 0..2000 {
+            let Some(dialog) = dialogs.next().await.map_err(map_err)? else {
+                break;
+            };
+            let kind = match dialog.peer() {
+                grammers_client::peer::Peer::User(user) if user.is_self() => {
+                    DialogKind::SavedMessages
+                }
+                grammers_client::peer::Peer::User(_) => continue,
+                grammers_client::peer::Peer::Group(_) => DialogKind::Group,
+                grammers_client::peer::Peer::Channel(_) => DialogKind::Channel,
+                grammers_client::peer::Peer::Community(_) => continue,
+            };
+            let Some(id) = dialog.peer_id().bot_api_dialog_id() else {
+                continue;
+            };
+            let channel = match dialog.peer() {
+                grammers_client::peer::Peer::Channel(channel) => {
+                    channel.raw.access_hash.map(|access_hash| ChannelRef {
+                        id: channel.raw.id,
+                        access_hash,
+                    })
+                }
+                _ => None,
+            };
+            out.push(DialogInfo {
+                id,
+                title: dialog.peer().name().unwrap_or_default().to_owned(),
+                kind,
+                channel,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn list_documents(&self, dialog: i64, limit: usize) -> TgResult<Vec<ChatDocument>> {
+        let id = PeerId::from_bot_api_dialog_id(dialog)
+            .ok_or_else(|| other("invalid selected dialog"))?;
+        let mut dialogs = self.client.iter_dialogs();
+        let peer = loop {
+            let Some(entry) = dialogs.next().await.map_err(map_err)? else {
+                return Err(other("selected dialog is no longer accessible"));
+            };
+            if entry.peer_id() == id {
+                break entry.peer_ref();
+            }
+        };
+        collect_document_pages(
+            limit,
+            DOCUMENT_PAGE_SIZE,
+            |offset_id, page_size| async move {
+                let mut messages = self
+                    .client
+                    .iter_messages(peer)
+                    .offset_id(offset_id)
+                    .limit(page_size);
+                let mut documents = Vec::new();
+                let mut message_count = 0;
+                let mut last_message_id = None;
+                while let Some(message) = messages.next().await.map_err(map_err)? {
+                    message_count += 1;
+                    last_message_id = Some(message.id());
+                    if let Some(grammers_client::media::Media::Document(document)) = message.media()
+                    {
+                        let name = document
+                            .name()
+                            .filter(|name| !name.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("document-{}", message.id()));
+                        documents.push(ChatDocument {
+                            message_id: message.id(),
+                            name,
+                            size: document.size().unwrap_or_default() as u64,
+                        });
+                    }
+                }
+                Ok((documents, message_count, last_message_id))
+            },
+        )
+        .await
+    }
+
     async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
         self.client
             .invoke(&tl::functions::channels::DeleteChannel {
@@ -879,6 +1004,38 @@ impl GrammersTransport {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
+
+    #[tokio::test]
+    async fn document_discovery_paginates_past_two_thousand_messages() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let documents = collect_document_pages(2001, 2000, move |offset, page_size| {
+            recorded.lock().unwrap().push(offset);
+            let page = if offset == 0 {
+                (1..=page_size)
+                    .map(|message_id| ChatDocument {
+                        message_id: message_id as i32,
+                        name: format!("doc-{message_id}"),
+                        size: 1,
+                    })
+                    .collect()
+            } else {
+                vec![ChatDocument {
+                    message_id: 0,
+                    name: "doc-2001".into(),
+                    size: 1,
+                }]
+            };
+            let count = page.len();
+            let last_id = if offset == 0 { Some(1) } else { Some(0) };
+            async move { Ok((page, count, last_id)) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(documents.len(), 2001);
+        assert_eq!(*requests.lock().unwrap(), vec![0, 1]);
+    }
 
     #[tokio::test]
     async fn pinned_message_search_reads_past_the_first_page() {

@@ -30,9 +30,11 @@ struct Inner {
     now: i64,
 
     channels: Vec<ChannelInfo>,
+    dialogs: Vec<DialogInfo>,
     next_id: i64,
     parts: HashMap<i64, BTreeMap<u32, Vec<u8>>>,
     messages: BTreeMap<(i64, i32), Stored>,
+    document_names: HashMap<(i64, i32), String>,
     published_by_random_id: HashMap<(i64, i64), i32>,
     next_msg: i32,
     pinned: HashMap<i64, Vec<i32>>,
@@ -237,6 +239,12 @@ impl FakeTransport {
             .map(|m| m.text.clone())
     }
 
+    pub fn unpin_for_test(&self, channel: i64, id: i32) {
+        if let Some(pinned) = self.g().pinned.get_mut(&channel) {
+            pinned.retain(|message_id| *message_id != id);
+        }
+    }
+
     pub fn document_bytes(&self, channel: i64, id: i32) -> Option<Vec<u8>> {
         self.g()
             .messages
@@ -257,6 +265,25 @@ impl FakeTransport {
             about: about.into(),
         };
         g.channels.push(info.clone());
+        g.dialogs.push(DialogInfo {
+            id: info.channel.id,
+            title: info.title.clone(),
+            kind: DialogKind::Channel,
+            channel: Some(info.channel),
+        });
+        info
+    }
+
+    pub fn seed_group(&self, title: &str) -> DialogInfo {
+        let mut g = self.g();
+        g.next_id += 1;
+        let info = DialogInfo {
+            id: g.next_id,
+            title: title.into(),
+            kind: DialogKind::Group,
+            channel: None,
+        };
+        g.dialogs.push(info.clone());
         info
     }
 
@@ -266,6 +293,25 @@ impl FakeTransport {
             .iter()
             .find(|c| c.channel.id == channel)
             .map(|c| c.about.clone())
+    }
+
+    /// Seed a remote document for a dialog without counting it as an API mutation.
+    pub fn seed_document(&self, chat: i64, name: &str, bytes: Vec<u8>) -> (i32, u64) {
+        let mut g = self.g();
+        g.next_id += 1;
+        let doc = g.next_id;
+        let message = g.next_msg;
+        g.next_msg += 1;
+        let size = bytes.len() as u64;
+        g.messages.insert(
+            (chat, message),
+            Stored {
+                text: String::new(),
+                doc: Some((doc, bytes)),
+            },
+        );
+        g.document_names.insert((chat, message), name.to_owned());
+        (message, size)
     }
 
     /// Count the call, apply latency, and pop an injected fault.
@@ -419,6 +465,33 @@ impl Transport for FakeTransport {
         Ok(self.g().channels.clone())
     }
 
+    async fn list_dialogs(&self) -> TgResult<Vec<DialogInfo>> {
+        self.enter("list_dialogs").await?;
+        Ok(self.g().dialogs.iter().take(2000).cloned().collect())
+    }
+
+    async fn list_documents(&self, dialog: i64, limit: usize) -> TgResult<Vec<ChatDocument>> {
+        self.enter("list_documents").await?;
+        let g = self.g();
+        Ok(g.messages
+            .range((dialog, i32::MIN)..=(dialog, i32::MAX))
+            .rev()
+            .filter_map(|((_, id), m)| {
+                let (_, bytes) = m.doc.as_ref()?;
+                Some(ChatDocument {
+                    message_id: *id,
+                    name: g
+                        .document_names
+                        .get(&(dialog, *id))
+                        .cloned()
+                        .unwrap_or_default(),
+                    size: bytes.len() as u64,
+                })
+            })
+            .take(limit)
+            .collect())
+    }
+
     async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
         self.enter("delete_channel").await?;
         let mut g = self.g();
@@ -517,6 +590,8 @@ impl Transport for FakeTransport {
                         doc: Some((doc_id, bytes)),
                     },
                 );
+                g.document_names
+                    .insert((up.channel.id, id), up.name.to_owned());
                 g.published_by_random_id
                     .insert((up.channel.id, up.random_id), id);
                 (
@@ -659,5 +734,21 @@ impl Transport for FakeTransport {
         let start = (offset as usize).min(bytes.len());
         let end = (offset as usize + limit as usize).min(bytes.len());
         Ok(bytes[start..end].to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn fake_transport_lists_documents_beyond_two_thousand_when_requested() {
+        let fake = FakeTransport::new();
+        for index in 0..2001 {
+            fake.seed_document(7, &format!("doc-{index}"), vec![1]);
+        }
+
+        let documents = Transport::list_documents(&fake, 7, 2001).await.unwrap();
+        assert_eq!(documents.len(), 2001);
     }
 }

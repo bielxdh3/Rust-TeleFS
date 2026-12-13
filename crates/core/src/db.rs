@@ -4,7 +4,7 @@
 //! spans an `.await`.
 
 use crate::error::{CoreError, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -25,6 +25,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v11.sql"),
 ];
 
+pub const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
@@ -35,6 +37,52 @@ pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn next_retention_timestamp(previous: Option<i64>, wall_clock_ms: i64) -> i64 {
+    previous.map_or(wall_clock_ms, |last| {
+        wall_clock_ms.max(last.saturating_add(1))
+    })
+}
+
+pub(crate) fn next_retention_timestamp_tx(c: &Connection) -> Result<i64> {
+    let clock: Option<i64> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'retention_clock_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let floor: Option<i64> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'snapshot_floor_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let max_obsolete: i64 = c.query_row(
+        "SELECT COALESCE(MAX(obsolete_at), 0) FROM parts",
+        [],
+        |row| row.get(0),
+    )?;
+    let previous = clock.into_iter().chain(floor).chain([max_obsolete]).max();
+    if clock.is_none()
+        && let Some(floor) = floor
+    {
+        // Older releases used wall-clock values. Clamp already obsolete parts to the current
+        // retained floor before switching to the durable logical clock.
+        c.execute(
+            "UPDATE parts SET obsolete_at = ?1 WHERE state = 'obsolete' AND obsolete_at < ?1",
+            [floor],
+        )?;
+    }
+    let next = next_retention_timestamp(previous, now_ms());
+    c.execute(
+        "INSERT INTO meta(key, value) VALUES ('retention_clock_ms', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [next],
+    )?;
+    Ok(next)
 }
 
 impl Db {
@@ -57,10 +105,22 @@ impl Db {
     /// truncates and unpublished uploads are not part of it. Local-only state (cache index,
     /// upload jobs) is left out.
     pub fn export_to(&self, dest: &Path) -> Result<i64> {
+        self.export_to_inner(dest, false).map(|(taken, _)| taken)
+    }
+
+    /// Export the published catalog and return a semantic fingerprint of the exported state.
+    /// The fingerprint excludes local-only metadata and retention timestamps, while retaining
+    /// namespace and remote-part content so repeated exports of unchanged state have one identity.
+    pub fn export_to_with_fingerprint(&self, dest: &Path) -> Result<(i64, [u8; 32])> {
+        let (taken, fingerprint) = self.export_to_inner(dest, true)?;
+        Ok((taken, fingerprint.expect("fingerprint requested")))
+    }
+
+    fn export_to_inner(&self, dest: &Path, fingerprint: bool) -> Result<(i64, Option<[u8; 32]>)> {
         let path = dest
             .to_str()
             .ok_or_else(|| CoreError::InvalidName("non-UTF-8 path".into()))?;
-        let taken = now_ms();
+        let taken = self.retention_timestamp()?;
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
@@ -71,7 +131,15 @@ impl Db {
               WHERE kind = 1;
              VACUUM;",
         )?;
-        Ok(taken)
+        let fingerprint = fingerprint
+            .then(|| catalog_fingerprint(&copy))
+            .transpose()?;
+        Ok((taken, fingerprint))
+    }
+
+    /// Reserve a durable, monotonically increasing timestamp for snapshot retention ordering.
+    pub(crate) fn retention_timestamp(&self) -> Result<i64> {
+        self.tx_durable(next_retention_timestamp_tx)
     }
 
     /// Run `f` without a transaction (reads, single statements).
@@ -109,6 +177,90 @@ impl Db {
     }
 }
 
+fn hash_field(hasher: &mut blake3::Hasher, tag: u8, value: &[u8]) {
+    hasher.update(&[tag]);
+    hasher.update(&(value.len() as u64).to_le_bytes());
+    hasher.update(value);
+}
+
+fn hash_i64(hasher: &mut blake3::Hasher, value: i64) {
+    hash_field(hasher, b'i', &value.to_le_bytes());
+}
+
+fn hash_optional_i64(hasher: &mut blake3::Hasher, value: Option<i64>) {
+    match value {
+        Some(value) => hash_i64(hasher, value),
+        None => hash_field(hasher, b'n', &[]),
+    }
+}
+
+fn hash_text(hasher: &mut blake3::Hasher, value: &str) {
+    hash_field(hasher, b's', value.as_bytes());
+}
+
+fn hash_blob(hasher: &mut blake3::Hasher, value: &[u8]) {
+    hash_field(hasher, b'b', value);
+}
+
+/// Hash the user-visible namespace and live remote content from an exported catalog. Fields are
+/// encoded with type tags and lengths so concatenated values cannot be ambiguous. Retention
+/// timestamps, obsolete parts, caches, and upload bookkeeping do not affect this identity.
+fn catalog_fingerprint(connection: &Connection) -> Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"telefs-catalog-identity-v1");
+    {
+        let mut statement = connection.prepare(
+            "SELECT id, parent, name, name_key, kind,
+                    CASE WHEN kind = 1 THEN COALESCE((
+                        SELECT SUM(len) FROM parts
+                        WHERE parts.node = nodes.id
+                          AND parts.version = nodes.version
+                          AND parts.state = 'live'
+                    ), 0) ELSE size END,
+                    mtime, ctime, version, atime, readonly
+             FROM nodes WHERE deleted = 0 ORDER BY id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            hasher.update(b"N");
+            hash_i64(&mut hasher, row.get(0)?);
+            hash_optional_i64(&mut hasher, row.get(1)?);
+            hash_text(&mut hasher, &row.get::<_, String>(2)?);
+            hash_text(&mut hasher, &row.get::<_, String>(3)?);
+            hash_i64(&mut hasher, row.get(4)?);
+            hash_i64(&mut hasher, row.get(5)?);
+            hash_i64(&mut hasher, row.get(6)?);
+            hash_i64(&mut hasher, row.get(7)?);
+            hash_i64(&mut hasher, row.get(8)?);
+            hash_i64(&mut hasher, row.get(9)?);
+            hash_i64(&mut hasher, row.get(10)?);
+        }
+    }
+    {
+        let mut statement = connection.prepare(
+            "SELECT id, node, version, idx, offset, len, hash, remote_ref,
+                    block_size, block_hashes, overhead
+             FROM parts WHERE state = 'live' ORDER BY id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            hasher.update(b"P");
+            hash_i64(&mut hasher, row.get(0)?);
+            hash_i64(&mut hasher, row.get(1)?);
+            hash_i64(&mut hasher, row.get(2)?);
+            hash_i64(&mut hasher, row.get(3)?);
+            hash_i64(&mut hasher, row.get(4)?);
+            hash_i64(&mut hasher, row.get(5)?);
+            hash_blob(&mut hasher, &row.get::<_, Vec<u8>>(6)?);
+            hash_text(&mut hasher, &row.get::<_, String>(7)?);
+            hash_i64(&mut hasher, row.get(8)?);
+            hash_blob(&mut hasher, &row.get::<_, Vec<u8>>(9)?);
+            hash_i64(&mut hasher, row.get(10)?);
+        }
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
 fn migrate(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations(
@@ -137,6 +289,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_timestamps_do_not_move_backwards_with_the_wall_clock() {
+        assert!(
+            next_retention_timestamp(Some(1_000), 500) > 1_000,
+            "a backward wall-clock jump must not make post-snapshot parts appear older"
+        );
+    }
 
     #[test]
     fn creates_schema_with_version_row_and_wal() {

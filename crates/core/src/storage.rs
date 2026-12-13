@@ -75,6 +75,17 @@ pub trait RemoteStorage: Send + Sync + 'static {
         data: R,
     ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send;
 
+    /// Upload to the backend namespace selected for a file's first-level folder. Backends that
+    /// use one namespace can ignore it.
+    fn put_part_to<R: AsyncRead + Send + Unpin>(
+        &self,
+        _namespace: Option<String>,
+        len: u64,
+        data: R,
+    ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
+        self.put_part(len, data)
+    }
+
     /// Upload one part using a durable idempotency key. Backends without remote deduplication
     /// retain the legacy behavior; idempotent backends should return the original reference for
     /// repeated calls with the same ID.
@@ -85,6 +96,21 @@ pub trait RemoteStorage: Send + Sync + 'static {
         data: R,
     ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
         self.put_part(len, data)
+    }
+
+    /// Idempotent upload into the namespace chosen for a folder: [`put_part_with_id`] plus the
+    /// routing of [`put_part_to`]. Backends with one namespace ignore `namespace`.
+    ///
+    /// [`put_part_with_id`]: RemoteStorage::put_part_with_id
+    /// [`put_part_to`]: RemoteStorage::put_part_to
+    fn put_part_with_id_to<R: AsyncRead + Send + Unpin>(
+        &self,
+        _namespace: Option<String>,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
+        self.put_part_with_id(id, len, data)
     }
 
     /// Resolve a prior upload identity without retransmitting its bytes. `None` means the
