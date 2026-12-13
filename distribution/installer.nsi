@@ -109,7 +109,7 @@ Section "Uninstall"
 
   IfFileExists "$INSTDIR\telefs-agent.exe" 0 un_agent_stopped
   ClearErrors
-  ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown --data-dir "$APPDATA\TeleFS"' $0
+  ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0
   IfErrors un_stop_failed
   StrCmp $0 0 un_agent_stopped un_stop_failed
 

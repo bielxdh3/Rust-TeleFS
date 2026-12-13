@@ -307,7 +307,10 @@ fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
         .split_once("SectionEnd")
         .unwrap()
         .0;
-    let stop_agent = uninstall.find("--shutdown --data-dir").unwrap();
+    let stop_agent = uninstall
+        .find(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0"#)
+        .unwrap();
+    assert!(!uninstall.contains("--shutdown --data-dir \"$APPDATA\\TeleFS\""));
     let host = uninstall
         .find("Delete \"$INSTDIR\\telefs-fs-host.exe\"")
         .unwrap();
@@ -412,7 +415,7 @@ fn hold_agent_mutex(root: &Path) -> AgentMutexGuard {
 
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn uninstall_shutdown_requests_graceful_stop_and_waits_for_agent_exit() {
+async fn uninstall_shutdown_uses_environment_data_dir_and_waits_for_agent_exit() {
     let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("agent-data");
     std::fs::create_dir(&data_dir).unwrap();
@@ -431,13 +434,8 @@ async fn uninstall_shutdown_requests_graceful_stop_and_waits_for_agent_exit() {
 
     let agent = env!("CARGO_BIN_EXE_telefs-agent");
     let mut child = Command::new(agent)
-        .args([
-            "--shutdown",
-            "--data-dir",
-            data_dir.to_str().unwrap(),
-            "--pipe-name",
-            &pipe_name,
-        ])
+        .args(["--shutdown", "--pipe-name", &pipe_name])
+        .env("TELEFS_DATA_DIR", data_dir.as_os_str())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
