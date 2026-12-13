@@ -1,0 +1,246 @@
+//! Unit tests that stop the volume at an exact point ([`Volume::hook`]): races are forced
+//! instead of hoped for, and a panic at a hook point stands in for a crash of the process.
+
+use super::*;
+use crate::storage::MemoryStorage;
+use std::sync::mpsc;
+
+type Vol = Volume<MemoryStorage>;
+
+struct Fx {
+    dir: tempfile::TempDir,
+    storage: Arc<MemoryStorage>,
+    cfg: VolumeConfig,
+}
+
+impl Fx {
+    fn new(cache_limit: u64) -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            storage: Arc::new(MemoryStorage::new()),
+            cfg: VolumeConfig {
+                cache_limit,
+                part_size: 1000,
+                block_size: 256,
+                queue: QueueConfig {
+                    retry_base: Duration::ZERO,
+                    max_attempts: 4,
+                },
+                purge_grace: Duration::ZERO,
+                ..VolumeConfig::default()
+            },
+        }
+    }
+
+    /// Open the volume as a new process would, on OS boot `boot`.
+    fn open(&self, boot: &str) -> Vol {
+        let cfg = VolumeConfig {
+            boot_id: Some(boot.into()),
+            ..self.cfg.clone()
+        };
+        Volume::open(&self.dir.path().join("vol"), self.storage.clone(), cfg).unwrap()
+    }
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+/// Create `path` with `data`, flushed; returns the open handle.
+async fn put(v: &Vol, path: &str, data: &[u8]) -> Handle {
+    let h = v.create(path).unwrap();
+    v.write(h, 0, data).await.unwrap();
+    v.flush(h).unwrap();
+    h
+}
+
+async fn upload_all(v: &Vol) {
+    for r in v.run_uploads(1).await.unwrap() {
+        assert_eq!(r.outcome, UploadOutcome::Confirmed, "{r:?}");
+    }
+}
+
+/// Run `f` once, the first time the volume passes `point`.
+fn once_at(v: &Vol, point: &'static str, f: impl FnOnce() + Send + 'static) {
+    let f = Mutex::new(Some(f));
+    v.set_hook(move |p| {
+        if p != point {
+            return;
+        }
+        let f = lock(&f).take();
+        if let Some(f) = f {
+            f();
+        }
+    });
+}
+
+/// Run `op` on its own thread and runtime, as another caller of the volume would. The
+/// receiver gets a message when `op` has finished.
+fn spawn_op(
+    op: impl std::future::Future<Output = ()> + Send + 'static,
+) -> (std::thread::JoinHandle<()>, mpsc::Receiver<()>) {
+    let (tx, rx) = mpsc::channel();
+    let t = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(op);
+        let _ = tx.send(());
+    });
+    (t, rx)
+}
+
+/// How long a hook waits for an operation that must stay blocked behind the node guard. In
+/// a correct volume the wait always times out; the assertions never depend on its length.
+const BLOCKED: Duration = Duration::from_millis(500);
+
+// ---------- handles ----------
+
+#[tokio::test]
+async fn close_releases_the_handle_even_when_the_cache_lookup_fails() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, b"abc").await.unwrap();
+    v.inner
+        .db
+        .with(|c| Ok(c.execute_batch("ALTER TABLE cache_entries RENAME TO unreadable")?))
+        .unwrap();
+    assert!(v.close(h).is_err(), "the failure is reported");
+    assert!(
+        matches!(v.node_id(h), Err(CoreError::BadHandle)),
+        "but the closed handle is released"
+    );
+}
+
+// ---------- recovery decisions ----------
+
+#[tokio::test]
+async fn a_crash_while_discarding_unverified_data_leaves_the_published_file() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = put(&v, "/f", b"published").await;
+    upload_all(&v).await;
+    v.write(h, 0, b"a longer edit, never flushed")
+        .await
+        .unwrap();
+    drop(v);
+    let v = fx.open("B"); // rebooted: the edit is unverified
+    assert_eq!(v.unverified().unwrap().len(), 1);
+
+    once_at(&v, "discard.index_updated", || panic!("simulated crash"));
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        v.resolve_unverified("/f", false)
+    }));
+    assert!(crashed.is_err());
+    drop(v);
+
+    let v = fx.open("B"); // the process starts again on the same boot
+    let puts = fx.storage.calls(crate::storage::Op::Put);
+    assert_eq!(v.stat("/f").unwrap().size, 9, "the published size is back");
+    let h = v.open_file("/f").unwrap();
+    assert_eq!(v.read(h, 0, 100).await.unwrap(), b"published");
+    assert!(v.unverified().unwrap().is_empty());
+    assert!(
+        v.process_next().await.unwrap().is_none(),
+        "the discarded edit is never uploaded"
+    );
+    assert_eq!(fx.storage.calls(crate::storage::Op::Put), puts);
+}
+
+// ---------- durability of the dirty transition ----------
+
+/// Durable commits issued by the time the volume first passes `point` during `op`.
+async fn durable_commits_at<F: std::future::Future<Output = Result<()>>>(
+    v: &Vol,
+    point: &'static str,
+    op: F,
+) -> u64 {
+    let (db, seen) = (v.inner.db.clone(), Arc::new(Mutex::new(None)));
+    let s = seen.clone();
+    once_at(v, point, move || *lock(&s) = Some(db.durable_commits()));
+    op.await.unwrap();
+    lock(&seen).expect("the hook point was reached")
+}
+
+#[tokio::test]
+async fn a_published_file_is_durably_marked_dirty_before_its_cached_bytes_change() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let f = put(&v, "/f", &pattern(600)).await;
+    let g = put(&v, "/g", &pattern(600)).await;
+    upload_all(&v).await; // both are now clean, complete cache entries, reused in place
+    let commits = v.inner.db.durable_commits();
+    assert_eq!(
+        durable_commits_at(&v, "dirty.bytes", v.write(f, 10, b"XY")).await,
+        commits + 1,
+        "a power loss must not leave overwritten bytes under a clean entry"
+    );
+    let commits = v.inner.db.durable_commits();
+    assert_eq!(
+        durable_commits_at(&v, "dirty.bytes", v.truncate(g, 300)).await,
+        commits + 1,
+        "the same holds for a truncate"
+    );
+    for id in [v.node_id(f).unwrap(), v.node_id(g).unwrap()] {
+        let e = v.inner.cache.entry(id).unwrap().unwrap();
+        assert!(e.dirty && e.unsynced);
+    }
+}
+
+// ---------- reads from the clean cache ----------
+
+#[tokio::test]
+async fn a_cached_read_racing_a_truncate_never_returns_invented_zeros() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = put(&v, "/f", &pattern(512)).await;
+    upload_all(&v).await; // clean and fully cached
+    let (v2, h2) = (v.clone(), v.open_file("/f").unwrap());
+    let racer = Arc::new(Mutex::new(None));
+    let r = racer.clone();
+    once_at(&v, "read.cache_hit", move || {
+        let (t, done) = spawn_op(async move { v2.truncate(h2, 0).await.unwrap() });
+        let _ = done.recv_timeout(BLOCKED); // returns at once only if nothing serializes it
+        *lock(&r) = Some(t);
+    });
+    assert_eq!(
+        v.read(h, 0, 256).await.unwrap(),
+        pattern(256),
+        "the published bytes: the read is ordered before the truncate"
+    );
+    let t = lock(&racer).take().expect("the read was a cache hit");
+    t.join().unwrap();
+    assert!(v.read(h, 0, 256).await.unwrap().is_empty(), "then EOF");
+}
+
+#[tokio::test]
+async fn a_cached_read_racing_an_eviction_and_a_refill_never_returns_invented_zeros() {
+    let fx = Fx::new(1024);
+    let v = fx.open("A");
+    let h = put(&v, "/a", &pattern(512)).await;
+    upload_all(&v).await; // "/a" is clean and fully cached: 512 of 1024 bytes
+    let (v2, h2) = (v.clone(), v.open_file("/a").unwrap());
+    let racer = Arc::new(Mutex::new(None));
+    let r = racer.clone();
+    once_at(&v, "read.cache_hit", move || {
+        let (evicted_tx, evicted) = mpsc::channel();
+        let (t, done) = spawn_op(async move {
+            // dirty data of another file needs the room: "/a" is evicted
+            let b = v2.create("/b").unwrap();
+            v2.write(b, 0, &[7; 700]).await.unwrap();
+            evicted_tx.send(()).unwrap();
+            // another reader caches a different block of "/a" in a fresh, sparse file
+            assert_eq!(v2.read(h2, 256, 256).await.unwrap(), pattern(512)[256..]);
+        });
+        evicted
+            .recv_timeout(Duration::from_secs(20))
+            .expect("an eviction needs no guard of \"/a\": it always happens");
+        let _ = done.recv_timeout(BLOCKED);
+        *lock(&r) = Some(t);
+    });
+    assert_eq!(v.read(h, 0, 256).await.unwrap(), pattern(256));
+    let t = lock(&racer).take().expect("the read was a cache hit");
+    t.join().unwrap();
+}

@@ -307,17 +307,20 @@ impl Catalog {
     }
 
     pub fn set_size(&self, id: NodeId, size: u64) -> Result<()> {
-        self.db.with(|c| {
-            let n = c.execute(
-                "UPDATE nodes SET size = ?1, mtime = ?2 WHERE id = ?3 AND deleted = 0",
-                (size as i64, now_ms(), id as i64),
-            )?;
-            if n == 0 {
-                Err(CoreError::NotFound)
-            } else {
-                Ok(())
-            }
-        })
+        self.db.with(|c| set_size_tx(c, id, size))
+    }
+}
+
+/// [`Catalog::set_size`] inside a caller's transaction.
+pub(crate) fn set_size_tx(c: &Connection, id: NodeId, size: u64) -> Result<()> {
+    let n = c.execute(
+        "UPDATE nodes SET size = ?1, mtime = ?2 WHERE id = ?3 AND deleted = 0",
+        (size as i64, now_ms(), id as i64),
+    )?;
+    if n == 0 {
+        Err(CoreError::NotFound)
+    } else {
+        Ok(())
     }
 }
 

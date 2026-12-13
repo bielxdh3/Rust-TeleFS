@@ -221,6 +221,33 @@ fn convert_to_dirty_refuses_incomplete_or_evicted_entries() {
     assert!(f.cache.entry(b).unwrap().unwrap().dirty);
 }
 
+#[test]
+fn reusing_a_clean_file_in_place_is_a_durable_commit_but_a_fresh_file_is_not() {
+    let f = fx(1000);
+    let (a, b) = (f.node("a"), f.node("b"));
+    assert!(f.clean(a, 0, 100) && f.clean(b, 0, 100));
+    let commits = f.db.durable_commits();
+    assert!(f.cache.convert_to_dirty(a, 1, 100, 1).unwrap());
+    f.cache.make_dirty(b, 1, 100).unwrap();
+    assert_eq!(
+        f.db.durable_commits(),
+        commits + 2,
+        "both keep the clean bytes and are about to overwrite them"
+    );
+    assert!(f.cache.entry(a).unwrap().unwrap().unsynced);
+    assert!(f.cache.convert_to_dirty(f.node("c"), 0, 0, 0).unwrap());
+    f.cache.make_dirty(f.node("d"), 0, 0).unwrap();
+    assert!(
+        !f.cache.convert_to_dirty(f.node("e"), 1, 100, 1).unwrap(),
+        "nothing cached"
+    );
+    assert_eq!(
+        f.db.durable_commits(),
+        commits + 2,
+        "fresh files need no flush"
+    );
+}
+
 fn break_file(f: &Fx, node: u64) {
     let p = f._dir.path().join("cache").join(format!("{node:016x}.dat"));
     let _ = std::fs::remove_file(&p);
