@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use telefs_core::error::StorageError;
-use telefs_core::storage::{RemoteRef, RemoteStorage};
+use telefs_core::storage::{RemoteRef, RemoteStorage, UploadId};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -73,6 +73,12 @@ pub struct TelegramStorage<T> {
     inner: Arc<Inner<T>>,
 }
 
+pub(crate) enum SnapshotReadError {
+    MissingDocument,
+    ShortDocument,
+    Storage(StorageError),
+}
+
 impl<T> Clone for TelegramStorage<T> {
     fn clone(&self) -> Self {
         Self {
@@ -120,17 +126,27 @@ struct Retry {
 }
 
 impl<T: Transport> Inner<T> {
-    async fn sleep(&self, d: Duration) -> Result<(), StorageError> {
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => Err(transient("cancelled")),
-            () = tokio::time::sleep(d) => Ok(()),
+    async fn sleep(&self, d: Duration, cancelable: bool) -> Result<(), StorageError> {
+        if cancelable {
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => Err(transient("cancelled")),
+                () = tokio::time::sleep(d) => Ok(()),
+            }
+        } else {
+            tokio::time::sleep(d).await;
+            Ok(())
         }
     }
 
     /// Decide what to do about `e`: sleep and return `Ok` to retry, or an error to give up.
-    async fn recover(&self, e: &TgError, st: &mut Retry) -> Result<(), StorageError> {
-        if self.cancel.is_cancelled() {
+    async fn recover(
+        &self,
+        e: &TgError,
+        st: &mut Retry,
+        cancelable: bool,
+    ) -> Result<(), StorageError> {
+        if cancelable && self.cancel.is_cancelled() {
             return Err(transient("cancelled"));
         }
         // The server lost a part: the stream is gone here, so the core must re-send the whole part.
@@ -144,7 +160,7 @@ impl<T: Transport> Inner<T> {
                 if wait > self.cfg.flood_cap || st.floods > self.cfg.max_floods {
                     return Err(transient(format!("flood wait of {secs} s: {e}")));
                 }
-                self.sleep(wait + jitter(1000)).await
+                self.sleep(wait + jitter(1000), cancelable).await
             }
             Action::RetryNow => {
                 st.attempts += 1;
@@ -152,7 +168,7 @@ impl<T: Transport> Inner<T> {
                     return Err(transient(e.to_string()));
                 }
                 let exp = self.cfg.backoff_base * 2u32.saturating_pow(st.attempts - 1);
-                self.sleep(exp.min(self.cfg.backoff_max) + jitter(250))
+                self.sleep(exp.min(self.cfg.backoff_max) + jitter(250), cancelable)
                     .await
             }
             Action::ReauthDc => Err(permanent(format!(
@@ -172,9 +188,52 @@ impl<T: Transport> Inner<T> {
     {
         let mut st = Retry::default();
         loop {
-            match f().await {
+            let response = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => return Err(transient("cancelled")),
+                response = f() => response,
+            };
+            match response {
                 Ok(v) => return Ok(v),
-                Err(e) => self.recover(&e, &mut st).await?,
+                Err(e) => self.recover(&e, &mut st, true).await?,
+            }
+        }
+    }
+
+    /// Once a publish request is dispatched, wait for its result and retry with the same
+    /// Telegram random_id so a lost response cannot turn into a second document.
+    async fn publish<F, Fut>(&self, marker: &str, mut f: F) -> Result<Message, StorageError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<Message, TgError>>,
+    {
+        if self.cancel.is_cancelled() {
+            return Err(transient("cancelled"));
+        }
+        let mut st = Retry::default();
+        loop {
+            match f().await {
+                Ok(value) => return Ok(value),
+                Err(TgError::Rpc {
+                    code: 500, name, ..
+                }) if name == "RANDOM_ID_DUPLICATE" => {
+                    match self.t.find_document_by_marker(self.channel, marker).await {
+                        Ok(Some(message)) => return Ok(message),
+                        Ok(None) => {
+                            return Err(transient(format!(
+                                "Telegram reported a duplicate publication but marker {marker} is not searchable yet"
+                            )));
+                        }
+                        Err(error) => self.recover(&error, &mut st, true).await?,
+                    }
+                }
+                // A FloodWait response proves Telegram rejected this publication, so it is
+                // safe to cancel the wait and avoid retrying. Transport errors remain
+                // uncancellable here because the server may have accepted the document.
+                Err(error) => {
+                    let cancelable = matches!(classify(&error), Action::Flood(_));
+                    self.recover(&error, &mut st, cancelable).await?;
+                }
             }
         }
     }
@@ -224,7 +283,12 @@ async fn fetch_cell<T: Transport>(
     let mut doc = inner.doc(channel, id).await?;
     let mut dc = None;
     loop {
-        match inner.t.get_file(&doc, dc, offset, limit as u32).await {
+        let response = tokio::select! {
+            biased;
+            () = inner.cancel.cancelled() => return Err(transient("cancelled")),
+            response = inner.t.get_file(&doc, dc, offset, limit as u32) => response,
+        };
+        match response {
             Ok(bytes) => return Ok(bytes),
             Err(e) => match classify(&e) {
                 Action::FileMigrate(d) if migrations < 3 => {
@@ -237,7 +301,7 @@ async fn fetch_cell<T: Transport>(
                     refreshed = true;
                     doc = inner.refresh(channel, id).await?;
                 }
-                _ => inner.recover(&e, &mut st).await?,
+                _ => inner.recover(&e, &mut st, true).await?,
             },
         }
     }
@@ -262,6 +326,19 @@ async fn upload_part<T: Transport>(
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn stable_upload_value(id: UploadId, purpose: &str) -> i64 {
+    let mut hash = blake3::Hasher::new_derive_key("telefs telegram upload value v1");
+    hash.update(purpose.as_bytes());
+    hash.update(id.as_bytes());
+    let digest = hash.finalize();
+    let value = i64::from_le_bytes(
+        digest.as_bytes()[..8]
+            .try_into()
+            .expect("fixed digest length"),
+    );
+    if value == 0 { 1 } else { value }
 }
 
 impl<T: Transport> TelegramStorage<T> {
@@ -353,7 +430,11 @@ impl<T: Transport> TelegramStorage<T> {
 
     /// Ask Telegram whether the account is premium (8000 parts instead of 4000).
     pub async fn detect_premium(&self) -> Result<bool, TgError> {
-        let p = self.inner.t.is_premium().await?;
+        let p = tokio::select! {
+            biased;
+            () = self.inner.cancel.cancelled() => return Err(TgError::Other("cancelled".into())),
+            result = self.inner.t.is_premium() => result?,
+        };
         self.inner.premium.store(p, Ordering::Relaxed);
         Ok(p)
     }
@@ -366,16 +447,18 @@ impl<T: Transport> TelegramStorage<T> {
         len: u64,
         data: R,
     ) -> Result<(Message, [u8; 32]), StorageError> {
-        self.put_tagged_to(self.inner.channel, kind, len, data)
+        let upload_id = UploadId::new_random().map_err(|e| permanent(e.to_string()))?;
+        self.put_tagged_with_id(self.inner.channel, kind, len, data, upload_id)
             .await
     }
 
-    async fn put_tagged_to<R: AsyncRead + Send + Unpin>(
+    async fn put_tagged_with_id<R: AsyncRead + Send + Unpin>(
         &self,
         channel: ChannelRef,
         kind: &str,
         len: u64,
         mut data: R,
+        upload_id: UploadId,
     ) -> Result<(Message, [u8; 32]), StorageError> {
         let inner = &self.inner;
         if len == 0 {
@@ -389,9 +472,8 @@ impl<T: Transport> TelegramStorage<T> {
             ))
         })?;
         let big = len > BIG_FILE;
-        let mut id_bytes = [0u8; 8];
-        getrandom::fill(&mut id_bytes).map_err(|e| permanent(e.to_string()))?;
-        let file_id = i64::from_le_bytes(id_bytes);
+        let file_id = stable_upload_value(upload_id, "file");
+        let random_id = stable_upload_value(upload_id, "random");
 
         let slots = Arc::new(Semaphore::new(inner.cfg.upload_parallelism.max(1)));
         let mut tasks = JoinSet::new();
@@ -443,8 +525,9 @@ impl<T: Transport> TelegramStorage<T> {
         }
 
         let b3 = *hasher.finalize().as_bytes();
+        let marker = format!("tfspub{}", hex(upload_id.as_bytes()));
         let caption = format!(
-            "{CAPTION_TAG} kind={kind} id={} b3={}",
+            "{CAPTION_TAG} kind={kind} id={} b3={} {marker}",
             hex(&file_id.to_le_bytes()),
             hex(&b3)
         );
@@ -452,12 +535,13 @@ impl<T: Transport> TelegramStorage<T> {
         let up = DocumentUpload {
             channel,
             file_id,
+            random_id,
             total_parts: total,
             big,
             name: &name,
             caption: &caption,
         };
-        let msg = inner.call(|| inner.t.send_document(up)).await?;
+        let msg = inner.publish(&marker, || inner.t.send_document(up)).await?;
         match &msg.doc {
             Some(doc) if doc.size == len => {
                 inner.remember(channel, msg.id, doc.clone());
@@ -517,6 +601,34 @@ impl<T: Transport> TelegramStorage<T> {
             parts[i] = bytes;
         }
         Ok(parts.concat())
+    }
+
+    /// Read a snapshot after refreshing its message metadata so callers can distinguish a
+    /// genuinely missing or truncated document from authorization and transport failures.
+    pub(crate) async fn read_snapshot_range(
+        &self,
+        message: i32,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, SnapshotReadError> {
+        let inner = &self.inner;
+        let msg = inner
+            .call(|| inner.t.get_message(inner.channel, message))
+            .await
+            .map_err(SnapshotReadError::Storage)?;
+        let doc = msg
+            .and_then(|m| m.doc)
+            .ok_or(SnapshotReadError::MissingDocument)?;
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| SnapshotReadError::Storage(permanent("range end overflows")))?;
+        if doc.size < end {
+            return Err(SnapshotReadError::ShortDocument);
+        }
+        inner.remember(inner.channel, message, doc);
+        self.read_range(message, offset, len)
+            .await
+            .map_err(SnapshotReadError::Storage)
     }
 
     pub(crate) fn transport(&self) -> &Arc<T> {
@@ -582,9 +694,72 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         len: u64,
         data: R,
     ) -> Result<RemoteRef, StorageError> {
+        let upload_id = UploadId::new_random().map_err(|e| permanent(e.to_string()))?;
+        self.put_part_with_id_to(namespace, upload_id, len, data)
+            .await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.put_part_with_id_to(None, id, len, data).await
+    }
+
+    async fn put_part_with_id_to<R: AsyncRead + Send + Unpin>(
+        &self,
+        namespace: Option<String>,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
         let channel = self.route_for(namespace.as_deref());
-        let (msg, _) = self.put_tagged_to(channel, "part", len, data).await?;
+        let (msg, _) = self
+            .put_tagged_with_id(channel, "part", len, data, id)
+            .await?;
         Ok(encode_ref(channel, msg.id))
+    }
+
+    async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        let marker = format!("tfspub{}", hex(id.as_bytes()));
+        // The folder routes may have changed since the attempt, so look in every channel this
+        // drive may write to: the primary one first, then the routed ones.
+        let mut channels = vec![self.inner.channel];
+        {
+            let routes = self
+                .inner
+                .routes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut routed: Vec<ChannelRef> = routes
+                .allowed
+                .iter()
+                .copied()
+                .filter(|channel| *channel != self.inner.channel)
+                .collect();
+            routed.sort_by_key(|channel| channel.id);
+            channels.extend(routed);
+        }
+        for channel in channels {
+            let message = self
+                .inner
+                .call(|| self.inner.t.find_document_by_marker(channel, &marker))
+                .await?;
+            match message {
+                Some(message) if message.doc.is_some() => {
+                    return Ok(Some(encode_ref(channel, message.id)));
+                }
+                Some(_) => {
+                    return Err(permanent("upload identity marker points to a non-document"));
+                }
+                None => {}
+            }
+        }
+        Err(transient(format!(
+            "upload marker {marker} is not searchable yet"
+        )))
     }
 
     async fn get_range(

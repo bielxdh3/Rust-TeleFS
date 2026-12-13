@@ -1,5 +1,6 @@
 //! Agent lifecycle against `FakeTransport` and a fake mounter: nothing is mounted, no network.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,10 +14,11 @@ use telefs_core::volume::{Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
 use telefs_telegram::secrets::{ApiCreds, MemorySecretStore};
-use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotRef, encode};
-use telefs_telegram::storage::TelegramStorage;
+use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotRef, SnapshotStore, encode};
+use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
-use telefs_telegram::transport::{ChannelRoute, Transport};
+use telefs_telegram::transport::{ChannelRef, ChannelRoute, LoginToken, Transport};
+use tokio_util::sync::CancellationToken;
 
 type Vol = Volume<TelegramStorage<FakeTransport>>;
 type Ag = Agent<FakeTransport, FakeMounter>;
@@ -27,12 +29,14 @@ struct FakeMounter {
     mounted: Arc<Mutex<Vec<MountedRec>>>,
     /// How long each unmount blocks (a real unmount waits for open handles).
     unmount_delay: Arc<Mutex<Duration>>,
+    per_mount_unmount_delay: Arc<Mutex<BTreeMap<String, Duration>>>,
 }
 
 struct FakeHandle {
     point: String,
     unmounted: Arc<AtomicBool>,
     delay: Arc<Mutex<Duration>>,
+    per_mount_delay: Arc<Mutex<BTreeMap<String, Duration>>>,
 }
 
 impl MountHandle for FakeHandle {
@@ -41,7 +45,13 @@ impl MountHandle for FakeHandle {
     }
 
     fn unmount(&mut self, _t: Duration) -> bool {
-        let delay = *self.delay.lock().unwrap();
+        let delay = self
+            .per_mount_delay
+            .lock()
+            .unwrap()
+            .get(&self.point)
+            .copied()
+            .unwrap_or_else(|| *self.delay.lock().unwrap());
         std::thread::sleep(delay);
         self.unmounted.store(true, Ordering::SeqCst);
         true
@@ -59,7 +69,17 @@ impl Mounter<TelegramStorage<FakeTransport>> for FakeMounter {
             point: o.mount_point.clone(),
             unmounted: flag,
             delay: self.unmount_delay.clone(),
+            per_mount_delay: self.per_mount_unmount_delay.clone(),
         }))
+    }
+}
+
+impl FakeMounter {
+    fn set_unmount_delay(&self, mount_point: &str, delay: Duration) {
+        self.per_mount_unmount_delay
+            .lock()
+            .unwrap()
+            .insert(mount_point.to_owned(), delay);
     }
 }
 
@@ -69,6 +89,27 @@ struct Fx {
     transport: Arc<FakeTransport>,
     mounter: FakeMounter,
     agent: Arc<Ag>,
+}
+
+struct ObservedShutdownHandler {
+    agent: Arc<Ag>,
+    handled: Arc<AtomicBool>,
+}
+
+impl Handler for ObservedShutdownHandler {
+    async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+        let result = self.agent.handle(body).await;
+        self.handled.store(true, Ordering::SeqCst);
+        result
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.agent.subscribe()
+    }
+
+    fn shutdown_ack_sent(&self) {
+        self.agent.shutdown_ack_sent();
+    }
 }
 
 fn fast() -> Timings {
@@ -1245,6 +1286,344 @@ async fn concurrent_drive_adds_are_all_persisted() {
 }
 
 #[tokio::test]
+async fn a_failed_add_drive_write_does_not_leave_a_ghost_drive_or_block_retry() {
+    let fx = fixture(fast(), true).await;
+    let save_blocker = fx.paths.drives_file().with_extension("json.tmp");
+    std::fs::create_dir_all(save_blocker.parent().unwrap()).unwrap();
+    std::fs::create_dir(&save_blocker).unwrap();
+
+    let request = || {
+        RequestBody::AddDrive(AddDrive {
+            name: "retry me".into(),
+            channel: None,
+            options: opts("M:"),
+        })
+    };
+    let error = fx.agent.handle(request()).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal);
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert!(
+        drives.is_empty(),
+        "failed persistence must not keep the drive registered"
+    );
+    assert!(
+        fx.transport.owned_channels().await.unwrap().is_empty(),
+        "a failed add must compensate its newly created remote channel"
+    );
+
+    std::fs::remove_dir(&save_blocker).unwrap();
+    let retry = fx.agent.handle(request()).await;
+    assert!(
+        retry.is_ok(),
+        "the same add must be retryable after storage recovers"
+    );
+    let channels = fx.transport.owned_channels().await.unwrap();
+    let stored = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(
+        channels.len(),
+        1,
+        "only the registered drive channel remains"
+    );
+    assert_eq!(stored.len(), 1);
+    assert_eq!(channels[0].channel.id, stored[0].channel_id);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_add_never_deletes_a_channel_another_request_already_registered() {
+    let fx = fixture(fast(), true).await;
+    // Request A creates a channel and stalls right after it becomes discoverable.
+    let (reached, release) = fx.transport.pause_next_create_channel();
+    let agent = fx.agent.clone();
+    let creating = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::AddDrive(AddDrive {
+                name: "fresh".into(),
+                channel: None,
+                options: opts("M1:"),
+            }))
+            .await
+    });
+    reached.notified().await;
+
+    // Request B adopts that channel and registers it first.
+    let found = fx.transport.owned_channels().await.unwrap();
+    assert_eq!(found.len(), 1);
+    let channel_id = found[0].channel.id;
+    ok(
+        &fx.agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "adopted".into(),
+            channel: Some(channel_id),
+            options: opts("M2:"),
+        }),
+    )
+    .await;
+
+    // A resumes: its registration now conflicts and must not touch B's channel.
+    release.notify_one();
+    let error = creating.await.unwrap().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    let channels = fx.transport.owned_channels().await.unwrap();
+    assert_eq!(
+        channels.len(),
+        1,
+        "the channel of the registered drive must survive the failed add"
+    );
+    let stored = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].channel_id, channel_id);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn adopting_an_existing_channel_restores_the_remote_catalog_on_first_mount() {
+    fn catalog_has_keep_file(bytes: &[u8]) -> bool {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("catalog.db"), bytes).unwrap();
+        Volume::open(
+            root.path(),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap()
+        .stat("/keep.txt")
+        .is_ok()
+    }
+
+    let fx = fixture(fast(), true).await;
+    let original = add(&fx.agent, "original", "X:").await;
+    mount(&fx.agent, &original.id).await;
+    let original_volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(
+        &original_volume,
+        "/keep.txt",
+        b"remote catalog must survive adoption",
+    )
+    .await;
+    settled(&fx.agent, &original.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+
+    let record = telefs_agent::drive::load_drives(&fx.paths.drives_file())
+        .unwrap()
+        .remove(0);
+    let channel = ChannelRef {
+        id: record.channel_id,
+        access_hash: record.access_hash,
+    };
+    let store = || {
+        SnapshotStore::new(
+            TelegramStorage::new(
+                fx.transport.clone(),
+                channel,
+                StorageConfig::default(),
+                CancellationToken::new(),
+            ),
+            None,
+        )
+    };
+    let before = store().restore().await.unwrap();
+    assert!(
+        catalog_has_keep_file(&before),
+        "the remote snapshot starts with the file"
+    );
+
+    let adopter_paths = Paths::new(fx._dir.path().join("adopter"));
+    let (adopter, _) = build(&adopter_paths, &fx.transport, fast());
+    adopter.start().await;
+    let ResponseBody::Drive(adopted) = ok(
+        &adopter,
+        RequestBody::AddDrive(AddDrive {
+            name: "adopted".into(),
+            channel: Some(channel.id),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    else {
+        panic!("expected adopted drive");
+    };
+
+    let mount = adopter
+        .handle(RequestBody::Mount {
+            drive: adopted.id.clone(),
+        })
+        .await;
+    if mount.is_ok() {
+        ok(
+            &adopter,
+            RequestBody::SnapshotNow {
+                drive: adopted.id.clone(),
+            },
+        )
+        .await;
+    }
+    let after = store().restore().await.unwrap();
+    let preserved = catalog_has_keep_file(&after);
+    let mount_error = mount.err().map(|e| e.code);
+
+    adopter.shutdown().await;
+    fx.agent.shutdown().await;
+
+    assert!(
+        preserved,
+        "mounting an adopted channel without restore must not publish an empty catalog"
+    );
+    assert_eq!(
+        mount_error, None,
+        "the first mount restores the remote catalog instead of starting empty"
+    );
+}
+
+#[tokio::test]
+async fn a_telegram_channel_cannot_back_two_local_drives() {
+    let fx = fixture(fast(), true).await;
+    add(&fx.agent, "first", "X:").await;
+    let channel_id =
+        telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
+
+    let error = fx
+        .agent
+        .handle(RequestBody::AddDrive(AddDrive {
+            name: "duplicate".into(),
+            channel: Some(channel_id),
+            options: opts("Y:"),
+        }))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Conflict);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_drive_removal_persistence_keeps_the_drive_registered() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    let path = fx.paths.drives_file();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let error = fx
+        .agent
+        .handle(RequestBody::RemoveDrive {
+            drive: d.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    fx.agent.shutdown().await;
+
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert_eq!(drives.len(), 1, "a failed save must roll back removal");
+    assert_eq!(drives[0].id, d.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starting_phone_auth_cancels_the_previous_qr_task() {
+    let fx = fixture(fast(), true).await;
+    ok(&fx.agent, RequestBody::AuthStartQr).await;
+    eventually("QR auth to become pending", || async {
+        matches!(
+            ok(&fx.agent, RequestBody::AuthStatus).await,
+            ResponseBody::Auth(AuthInfo::QrPending { .. })
+        )
+    })
+    .await;
+
+    ok(
+        &fx.agent,
+        RequestBody::AuthRequestCode {
+            phone: Secret::new("+15550000000"),
+        },
+    )
+    .await;
+    fx.transport
+        .push_export(Ok(LoginToken::Success { dc: Some(4) }));
+    fx.transport.trigger_login_update();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let state = match ok(&fx.agent, RequestBody::AuthStatus).await {
+        ResponseBody::Auth(state) => state,
+        other => panic!("{other:?}"),
+    };
+    fx.agent.shutdown().await;
+
+    assert_eq!(state, AuthInfo::CodeSent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logout_cancels_the_previous_qr_task() {
+    let fx = fixture(fast(), true).await;
+    ok(&fx.agent, RequestBody::AuthStartQr).await;
+    eventually("QR auth to become pending", || async {
+        matches!(
+            ok(&fx.agent, RequestBody::AuthStatus).await,
+            ResponseBody::Auth(AuthInfo::QrPending { .. })
+        )
+    })
+    .await;
+
+    ok(&fx.agent, RequestBody::AuthLogout).await;
+    fx.transport
+        .push_export(Ok(LoginToken::Success { dc: Some(4) }));
+    fx.transport.trigger_login_update();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let state = match ok(&fx.agent, RequestBody::AuthStatus).await {
+        ResponseBody::Auth(state) => state,
+        other => panic!("{other:?}"),
+    };
+    fx.agent.shutdown().await;
+
+    assert_eq!(state, AuthInfo::LoggedOut);
+}
+
+#[tokio::test]
+async fn unmount_waits_for_a_manual_snapshot_to_finish() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    fx.transport.set_latency(Duration::from_millis(300));
+
+    let agent = fx.agent.clone();
+    let id = d.id.clone();
+    let snapshot =
+        tokio::spawn(async move { agent.handle(RequestBody::SnapshotNow { drive: id }).await });
+    eventually("manual snapshot upload to start", || async {
+        fx.transport.in_flight("send_document") > 0
+    })
+    .await;
+
+    let agent = fx.agent.clone();
+    let id = d.id.clone();
+    let mut unmount =
+        tokio::spawn(async move { agent.handle(RequestBody::Unmount { drive: id }).await });
+    let (returned_before_snapshot, unmount_result) =
+        match tokio::time::timeout(Duration::from_millis(50), &mut unmount).await {
+            Ok(result) => (true, result.unwrap()),
+            Err(_) => (false, unmount.await.unwrap()),
+        };
+    let snapshot_result = snapshot.await.unwrap();
+    fx.agent.shutdown().await;
+
+    assert!(snapshot_result.is_ok());
+    assert!(unmount_result.is_ok());
+    assert!(
+        !returned_before_snapshot,
+        "unmount must wait for an in-flight manual publish before the drive can be restored"
+    );
+}
+
+#[tokio::test]
 async fn shutdown_flushes_pending_uploads_before_unmounting() {
     let mut t = fast();
     t.tick = Duration::from_secs(3600); // only the shutdown flush may upload
@@ -1361,6 +1740,62 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         ErrorCode::Conflict
     );
     a3.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabling_encryption_cannot_race_an_unlock() {
+    let mut timings = fast();
+    timings.kdf = KdfParams {
+        memory_kib: 32 * 1024,
+        iterations: 10,
+        parallelism: 1,
+    };
+    let fx = fixture(timings, true).await;
+    let d = add(&fx.agent, "secret", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetEncryption {
+            drive: d.id.clone(),
+            enabled: true,
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+
+    let agent = fx.agent.clone();
+    let drive = d.id.clone();
+    let unlock = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::UnlockDrive {
+                drive,
+                password: Secret::new("password1"),
+            })
+            .await
+    });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    ok(
+        &fx.agent,
+        RequestBody::SetEncryption {
+            drive: d.id.clone(),
+            enabled: false,
+            password: Secret::default(),
+        },
+    )
+    .await;
+    assert!(unlock.await.unwrap().is_ok());
+
+    mount(&fx.agent, &d.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/race.txt", b"ENCRYPTION-DISABLE-RACE").await;
+    settled(&fx.agent, &d.id).await;
+    let plaintext_is_remote = remote_contains(&fx, b"ENCRYPTION-DISABLE-RACE");
+    fx.agent.shutdown().await;
+
+    assert!(
+        plaintext_is_remote,
+        "an unlock that raced with disabling encryption must not leave a key active"
+    );
 }
 
 #[tokio::test]
@@ -1512,6 +1947,7 @@ async fn mounting_legacy_encrypted_snapshot_keeps_local_trusted_folder_routes() 
             msg: snapshot_message,
             len: encrypted.len() as u64,
             b3: blake3::hash(&encrypted).to_hex().to_string(),
+            taken_ms: 0,
         },
         encrypted: true,
         prev: None,
@@ -2142,6 +2578,57 @@ async fn ipc_end_to_end_with_events_and_a_shutdown_request() {
 }
 
 #[tokio::test]
+async fn shutdown_is_not_signaled_until_the_ack_is_written() {
+    let fx = fixture(fast(), true).await;
+    let (client_stream, server_stream) = tokio::io::duplex(1);
+    let (mut rd, mut wr) = tokio::io::split(client_stream);
+    let handled = Arc::new(AtomicBool::new(false));
+    let handler = Arc::new(ObservedShutdownHandler {
+        agent: fx.agent.clone(),
+        handled: handled.clone(),
+    });
+    let server = tokio::spawn(serve_connection(server_stream, handler));
+
+    telefs_ipc::frame::write_json(
+        &mut wr,
+        &Request {
+            v: PROTOCOL_VERSION,
+            id: 1,
+            body: RequestBody::Shutdown,
+        },
+    )
+    .await
+    .unwrap();
+    eventually("shutdown handler to return", || async {
+        handled.load(Ordering::SeqCst)
+    })
+    .await;
+    let signaled_before_ack = fx.agent.shutdown_requested().is_cancelled();
+
+    let response = telefs_ipc::frame::read_json::<ServerFrame, _>(&mut rd)
+        .await
+        .unwrap()
+        .unwrap();
+    fx.agent.shutdown().await;
+    drop(wr);
+    drop(rd);
+    server.await.unwrap();
+
+    assert!(matches!(
+        response,
+        ServerFrame::Response(Response {
+            body: Ok(ResponseBody::Ack),
+            ..
+        })
+    ));
+    assert!(
+        !signaled_before_ack,
+        "the process may exit only after the shutdown acknowledgement is sent"
+    );
+    assert!(fx.agent.shutdown_requested().is_cancelled());
+}
+
+#[tokio::test]
 async fn unverified_list_is_empty_on_a_fresh_drive_and_cache_options_round_trip() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
@@ -2279,6 +2766,162 @@ async fn an_unmount_past_its_deadline_is_reported_in_progress() {
     };
     assert_eq!(i.state, DriveState::Stopped);
     fx.agent.shutdown().await;
+}
+
+/// Regression (reviews 4899252932 and 4900690263): shutdown must keep the drive mounted while a
+/// snapshot is publishing, then wait for the kept task and confirm unmount before returning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_waits_for_snapshot_publication_and_unmount() {
+    let mut t = fast();
+    t.snapshot_every = Duration::from_millis(200);
+    t.shutdown_timeout = Duration::from_millis(150);
+    let fx = fixture(t, true).await;
+    let mount_point = fx._dir.path().join("mount");
+    std::fs::create_dir(&mount_point).unwrap();
+    let d = add(&fx.agent, "v", mount_point.to_str().unwrap()).await;
+    mount(&fx.agent, &d.id).await;
+    fx.transport.set_latency(Duration::from_millis(700));
+    *fx.mounter.unmount_delay.lock().unwrap() = Duration::from_millis(10);
+    let unmounted = fx.mounter.mounted.lock().unwrap()[0].2.clone();
+
+    eventually("the snapshot upload to start", || async {
+        fx.transport.calls("send_document") > 0
+    })
+    .await;
+
+    for _ in 0..2 {
+        let result = fx
+            .agent
+            .handle(RequestBody::Unmount {
+                drive: d.id.clone(),
+            })
+            .await;
+        assert!(
+            fx.transport.in_flight("send_document") > 0,
+            "snapshot upload must still be in flight when unmount responds"
+        );
+        let e = result.expect_err("a snapshot publication is still running");
+        assert_eq!(e.code, ErrorCode::Conflict);
+
+        let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+            panic!()
+        };
+        assert_eq!(drives[0].state, DriveState::Mounted);
+    }
+    fx.agent.shutdown().await;
+    assert!(
+        unmounted.load(Ordering::SeqCst),
+        "shutdown must not return while an unmount or snapshot task is still in progress"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_fences_mounts_after_one_drive_stops() {
+    let fx = fixture(fast(), true).await;
+    let first_mount = fx._dir.path().join("first-mount");
+    let second_mount = fx._dir.path().join("second-mount");
+    std::fs::create_dir(&first_mount).unwrap();
+    std::fs::create_dir(&second_mount).unwrap();
+    let first = add(&fx.agent, "first", first_mount.to_str().unwrap()).await;
+    let second = add(&fx.agent, "second", second_mount.to_str().unwrap()).await;
+    mount(&fx.agent, &first.id).await;
+    mount(&fx.agent, &second.id).await;
+
+    fx.mounter
+        .set_unmount_delay(first_mount.to_str().unwrap(), Duration::from_millis(20));
+    fx.mounter
+        .set_unmount_delay(second_mount.to_str().unwrap(), Duration::from_millis(500));
+    let unmounts = fx
+        .mounter
+        .mounted
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, flag)| flag.clone())
+        .collect::<Vec<_>>();
+    let agent = fx.agent.clone();
+    let shutdown = tokio::spawn(async move { agent.shutdown().await });
+
+    eventually(
+        "the first drive to stop while shutdown waits for the second",
+        || async { unmounts[0].load(Ordering::SeqCst) && !unmounts[1].load(Ordering::SeqCst) },
+    )
+    .await;
+
+    let result = fx
+        .agent
+        .handle(RequestBody::Mount {
+            drive: first.id.clone(),
+        })
+        .await;
+    assert_eq!(
+        result.unwrap_err().code,
+        ErrorCode::Conflict,
+        "an accepted mount request must not restart a drive after its shutdown stop completed"
+    );
+    assert!(
+        shutdown.await.is_ok(),
+        "shutdown must finish after draining the request and stopping the remaining drive"
+    );
+    let mounted = fx.mounter.mounted.lock().unwrap();
+    assert_eq!(mounted.len(), 2, "shutdown must not start a third mount");
+    assert!(
+        mounted
+            .iter()
+            .all(|(_, _, flag)| flag.load(Ordering::SeqCst))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_drains_an_accepted_mutation_before_stopping_drives() {
+    let fx = fixture(fast(), true).await;
+    let mount_point = fx._dir.path().join("accepted-drive");
+    std::fs::create_dir(&mount_point).unwrap();
+    fx.transport.set_latency(Duration::from_millis(350));
+    let agent = fx.agent.clone();
+    let add = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::AddDrive(AddDrive {
+                name: "accepted".into(),
+                channel: None,
+                options: opts(mount_point.to_str().unwrap()),
+            }))
+            .await
+    });
+
+    eventually(
+        "the accepted drive-add request to reach Telegram",
+        || async { fx.transport.in_flight("create_channel") > 0 },
+    )
+    .await;
+    let agent = fx.agent.clone();
+    let mut shutdown = tokio::spawn(async move { agent.shutdown().await });
+    eventually("shutdown to begin", || async {
+        fx.agent.shutdown_requested().is_cancelled()
+    })
+    .await;
+
+    let shutdown_finished_early =
+        match tokio::time::timeout(Duration::from_millis(50), &mut shutdown).await {
+            Ok(result) => {
+                result.expect("shutdown task must not panic");
+                true
+            }
+            Err(_) => false,
+        };
+    assert!(matches!(
+        add.await
+            .expect("accepted request task must not panic")
+            .unwrap(),
+        ResponseBody::Drive(_)
+    ));
+    if !shutdown_finished_early {
+        shutdown.await.expect("shutdown task must not panic");
+    }
+    assert!(
+        !shutdown_finished_early,
+        "shutdown must drain accepted IPC mutations before snapshotting drives"
+    );
 }
 
 /// Regression (review 4895549932): if the active catalog cannot be set aside, the restore must

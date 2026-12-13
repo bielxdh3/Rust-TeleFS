@@ -1,7 +1,7 @@
 //! Server loop and client over any byte stream (a named pipe in production, an in-memory duplex
 //! stream in tests).
 
-use crate::frame::{FrameError, read_json, write_json};
+use crate::frame::{FrameError, MAX_FRAME, read_json, write_frame, write_json};
 use crate::protocol::*;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -16,6 +16,7 @@ pub trait Handler: Send + Sync + 'static {
         body: RequestBody,
     ) -> impl Future<Output = Result<ResponseBody, ErrorBody>> + Send;
     fn subscribe(&self) -> broadcast::Receiver<Event>;
+    fn shutdown_ack_sent(&self) {}
 }
 
 fn reply(id: u64, body: Result<ResponseBody, ErrorBody>) -> ServerFrame {
@@ -24,6 +25,28 @@ fn reply(id: u64, body: Result<ResponseBody, ErrorBody>) -> ServerFrame {
         id,
         body,
     })
+}
+
+async fn write_response<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    id: u64,
+    body: Result<ResponseBody, ErrorBody>,
+) -> Result<(), FrameError> {
+    let response = serde_json::to_vec(&reply(id, body))?;
+    if response.len() > MAX_FRAME {
+        return write_json(
+            wr,
+            &reply(
+                id,
+                Err(ErrorBody::new(
+                    ErrorCode::TooLarge,
+                    "response exceeds the IPC frame limit; request less data",
+                )),
+            ),
+        )
+        .await;
+    }
+    write_frame(wr, &response).await
 }
 
 /// Serve one connection until the peer leaves or sends something unframeable.
@@ -84,23 +107,37 @@ pub async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin + Se
                 }
                 Some(Ok(Some(value))) => {
                     let id = value.get("id").and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    let out = match serde_json::from_value::<Request>(value) {
-                        Err(e) => Err(ErrorBody::new(ErrorCode::BadRequest, format!("bad request: {e}"))),
-                        Ok(r) if r.v != PROTOCOL_VERSION => Err(ErrorBody::new(
-                            ErrorCode::VersionMismatch,
-                            format!("server speaks protocol {PROTOCOL_VERSION}, request used {}", r.v),
-                        )),
-                        Ok(r) => match r.body.validate() {
-                            Err(m) => Err(ErrorBody::new(ErrorCode::BadRequest, m)),
-                            Ok(()) if r.body == RequestBody::Subscribe => {
-                                events.get_or_insert_with(|| handler.subscribe());
-                                Ok(ResponseBody::Subscribed)
-                            }
-                            Ok(()) => handler.handle(r.body).await,
-                        },
+                    let (out, shutdown_request) = match serde_json::from_value::<Request>(value) {
+                        Err(e) => (
+                            Err(ErrorBody::new(ErrorCode::BadRequest, format!("bad request: {e}"))),
+                            false,
+                        ),
+                        Ok(r) if r.v != PROTOCOL_VERSION => (
+                            Err(ErrorBody::new(
+                                ErrorCode::VersionMismatch,
+                                format!("server speaks protocol {PROTOCOL_VERSION}, request used {}", r.v),
+                            )),
+                            false,
+                        ),
+                        Ok(r) => {
+                            let shutdown = matches!(&r.body, RequestBody::Shutdown);
+                            let out = match r.body.validate() {
+                                Err(m) => Err(ErrorBody::new(ErrorCode::BadRequest, m)),
+                                Ok(()) if r.body == RequestBody::Subscribe => {
+                                    events.get_or_insert_with(|| handler.subscribe());
+                                    Ok(ResponseBody::Subscribed)
+                                }
+                                Ok(()) => handler.handle(r.body).await,
+                            };
+                            (out, shutdown)
+                        }
                     };
-                    if write_json(&mut wr, &reply(id, out)).await.is_err() {
+                    let shutdown_ack = shutdown_request && out.is_ok();
+                    if write_response(&mut wr, id, out).await.is_err() {
                         break;
+                    }
+                    if shutdown_ack {
+                        handler.shutdown_ack_sent();
                     }
                 }
             },
@@ -205,6 +242,24 @@ mod tests {
         }
     }
 
+    struct OversizedDiagnostics(broadcast::Sender<Event>);
+
+    impl Handler for OversizedDiagnostics {
+        async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+            match body {
+                RequestBody::Diagnostics { .. } => Ok(ResponseBody::Logs {
+                    lines: vec!["x".repeat(crate::frame::MAX_FRAME * 2)],
+                }),
+                RequestBody::Status => Ok(ResponseBody::Ack),
+                _ => Ok(ResponseBody::Ack),
+            }
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            self.0.subscribe()
+        }
+    }
+
     fn pair() -> (
         Client<tokio::io::DuplexStream>,
         Arc<Echo>,
@@ -227,6 +282,30 @@ mod tests {
             Err(ClientError::Server(e)) => assert_eq!(e.code, ErrorCode::Unsupported),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_diagnostics_return_a_structured_error_without_closing() {
+        let (client, server) = duplex(crate::frame::MAX_FRAME * 2 + 16);
+        let (events, _) = broadcast::channel(4);
+        let task = tokio::spawn(serve_connection(
+            server,
+            Arc::new(OversizedDiagnostics(events)),
+        ));
+        let mut client = Client::new(client);
+
+        match client
+            .call(RequestBody::Diagnostics { max_lines: 1000 })
+            .await
+        {
+            Err(ClientError::Server(error)) => assert_eq!(error.code, ErrorCode::TooLarge),
+            other => panic!("expected a structured size error, got {other:?}"),
+        }
+        assert_eq!(
+            client.call(RequestBody::Status).await.unwrap(),
+            ResponseBody::Ack
+        );
+        task.abort();
     }
 
     #[tokio::test]

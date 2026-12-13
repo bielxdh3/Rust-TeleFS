@@ -20,6 +20,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v6.sql"),
     include_str!("schema_v7.sql"),
     include_str!("schema_v8.sql"),
+    include_str!("schema_v9.sql"),
+    include_str!("schema_v10.sql"),
+    include_str!("schema_v11.sql"),
 ];
 
 pub const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -121,7 +124,7 @@ impl Db {
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
-            "DELETE FROM cache_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs;
+            "DELETE FROM cache_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts;
              UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
              UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
                  WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)
@@ -326,6 +329,7 @@ mod tests {
                  INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime) VALUES (2, 1, 'f', 'F', 1, 0, 0), (3, 1, 'g', 'G', 1, 0, 0);
                  INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state) VALUES (2, 1, 0, 0, 5, x'00', 'r1', 'live');
                  INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (2, 0, 5, 1, 0), (3, 1, 7, 0, 0);
+                 INSERT INTO upload_jobs(node, state, updated_at) VALUES (3, 'queued', 0);
                  INSERT INTO cache_parts VALUES (2, 0);",
             )
             .unwrap();
@@ -355,6 +359,12 @@ mod tests {
                 [3],
                 "clean cache entries are dropped, dirty data is kept"
             );
+            let upload_id_len: i64 = c.query_row(
+                "SELECT length(upload_id) FROM upload_jobs WHERE node = 3",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(upload_id_len, 16, "legacy jobs receive a stable identity");
             c.query_row("SELECT COUNT(*) FROM cache_blocks", [], |r| {
                 r.get::<_, i64>(0)
             })?;
@@ -369,6 +379,40 @@ mod tests {
     }
 
     #[test]
+    fn preexisting_upload_attempts_are_treated_as_maybe_dispatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v10.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            for (index, migration) in MIGRATIONS.iter().take(10).enumerate() {
+                c.execute_batch(migration).unwrap();
+                c.execute(
+                    "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 0)",
+                    [index as u32 + 1],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                             block_size, overhead)
+                 VALUES (zeroblob(16), zeroblob(16), 1, 1, 0, 0, 5, 5, 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let dispatched: i64 = db
+            .with(|c| Ok(c.query_row("SELECT dispatched FROM upload_attempts", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(dispatched, 1, "old attempts have an unknown send outcome");
+    }
+
+    #[test]
     fn export_copies_namespace_and_parts_but_not_local_state() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("c.db")).unwrap();
@@ -376,6 +420,11 @@ mod tests {
             c.execute("INSERT INTO nodes(parent, name, name_key, kind, mtime, ctime) VALUES (1, 'f', 'F', 1, 0, 0)", [])?;
             c.execute("INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (2, 1, 5, 0, 0)", [])?;
             c.execute("INSERT INTO upload_jobs(node, state, updated_at) VALUES (2, 'queued', 0)", [])?;
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead)
+                 VALUES (zeroblob(16), zeroblob(16), 2, 1, 0, 0, 5, 5, 0)",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -387,8 +436,13 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            (count("nodes"), count("cache_entries"), count("upload_jobs")),
-            (2, 0, 0)
+            (
+                count("nodes"),
+                count("cache_entries"),
+                count("upload_jobs"),
+                count("upload_attempts")
+            ),
+            (2, 0, 0, 0)
         );
         assert!(db.export_to(&out).is_err(), "never overwrites");
     }

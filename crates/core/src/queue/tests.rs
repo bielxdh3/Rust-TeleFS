@@ -70,6 +70,39 @@ fn staging_twice_keeps_one_job_and_does_not_disturb_active_ones() {
 }
 
 #[test]
+fn upload_identity_survives_requeue_and_rotates_for_new_content() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 5);
+    let original = f.q.upload_id(n).unwrap();
+    assert_eq!(f.q.claim_next().unwrap(), Some(n));
+    f.q.requeue(n).unwrap();
+    assert_eq!(f.q.upload_id(n).unwrap(), original);
+
+    f.db.tx(|c| Queue::rotate_upload_id_tx(c, n)).unwrap();
+    assert_ne!(f.q.upload_id(n).unwrap(), original);
+}
+
+#[test]
+fn accepting_unverified_content_starts_a_new_remote_generation() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 5);
+    f.db.tx(|c| {
+        c.execute(
+            "UPDATE upload_jobs SET state = 'unverified' WHERE node = ?1",
+            [n as i64],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let previous = f.q.upload_id(n).unwrap();
+
+    assert!(f.q.keep_unverified(n).unwrap());
+
+    assert_ne!(f.q.upload_id(n).unwrap(), previous);
+    assert_eq!(f.state(n), JobState::Queued);
+}
+
+#[test]
 fn recover_resets_uploading_and_staged_to_queued() {
     let f = fx(Duration::ZERO, 3);
     let (a, b) = (f.queued("a", 1), f.node("b", 1));

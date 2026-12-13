@@ -1,12 +1,15 @@
 mod common;
 
 use common::*;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use telefs_core::error::ErrorKind;
+use telefs_core::error::StorageError;
 use telefs_core::queue::JobState;
-use telefs_core::storage::{Fault, MemoryStorage, Op};
+use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
 use telefs_core::volume::{UploadOutcome, Volume};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 fn kind<T: std::fmt::Debug>(r: telefs_core::error::Result<T>) -> ErrorKind {
     r.unwrap_err().kind()
@@ -708,6 +711,61 @@ async fn cancelled_upload_is_requeued_and_resumes_without_duplicates() {
     );
 }
 
+/// Regression (review 4901340564): cancellation while waiting for the remote slot must requeue
+/// the claimed job without waiting for the operation currently using that slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
+    use tokio_util::sync::CancellationToken;
+
+    let mut cfg = config(1000, 1 << 20);
+    cfg.max_remote_concurrency = 1;
+    let mut fx = Fx::with_config(cfg);
+    fx.put_file("/read", &pattern(500)).await;
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+
+    let read_handle = fx.vol.open_file("/read").unwrap();
+    fx.storage.set_latency(Duration::from_secs(2));
+    let read_vol = fx.vol.clone();
+    let read_task = tokio::spawn(async move { read_vol.read(read_handle, 0, 100).await });
+    wait_until(|| fx.storage.max_in_flight(Op::Get) > 0).await;
+
+    fx.put_file("/pending", &pattern(500)).await;
+    let puts_before = fx.storage.calls(Op::Put);
+    let token = CancellationToken::new();
+    let (vol, worker_token) = (fx.vol.clone(), token.clone());
+    let worker = tokio::spawn(async move { vol.process_next_cancellable(&worker_token).await });
+    wait_until(|| {
+        fx.vol
+            .upload_state("/pending")
+            .unwrap()
+            .is_some_and(|job| job.state == JobState::Uploading)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    token.cancel();
+    let report = tokio::time::timeout(Duration::from_millis(100), worker)
+        .await
+        .expect("cancellation must interrupt waiting for the remote slot")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.outcome, UploadOutcome::Cancelled);
+    let job = fx.vol.upload_state("/pending").unwrap().unwrap();
+    assert_eq!((job.state, job.attempts), (JobState::Queued, 0));
+    assert_eq!(
+        fx.storage.calls(Op::Put),
+        puts_before,
+        "no remote upload starts before the semaphore is acquired"
+    );
+
+    read_task.await.unwrap().unwrap();
+    fx.storage.set_latency(Duration::ZERO);
+    fx.upload_all().await;
+    assert_eq!(fx.vol.stat("/pending").unwrap().version, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_read_returns_cancelled_and_the_next_read_works() {
     use tokio_util::sync::CancellationToken;
@@ -1078,6 +1136,620 @@ async fn encrypted_upload_retries_leave_no_orphan_parts() {
     assert_eq!(fx.storage.part_count(), 4);
 }
 
+#[derive(Default)]
+struct CapturedUploadAttempts {
+    attempts: std::sync::Mutex<Vec<(UploadId, Vec<u8>)>>,
+}
+
+impl RemoteStorage for CapturedUploadAttempts {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let id = UploadId::new_random().map_err(|e| StorageError::permanent(e.to_string()))?;
+        self.put_part_with_id(id, len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let mut bytes = Vec::new();
+        data.take(len)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        assert_eq!(bytes.len() as u64, len);
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.push((id, bytes));
+        if attempts.len() == 1 {
+            Err(StorageError::transient("response lost after remote accept"))
+        } else {
+            Ok(RemoteRef(format!("capture-{}", attempts.len())))
+        }
+    }
+
+    async fn get_range(
+        &self,
+        _r: &RemoteRef,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::permanent("unused in upload retry test"))
+    }
+
+    async fn delete(&self, _r: &RemoteRef) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct GeometryUploadAttempts {
+    attempts: std::sync::Mutex<Vec<(UploadId, u64, Vec<u8>)>>,
+}
+
+impl RemoteStorage for GeometryUploadAttempts {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let id = UploadId::new_random().map_err(|e| StorageError::permanent(e.to_string()))?;
+        self.put_part_with_id(id, len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let mut bytes = Vec::new();
+        data.take(len)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        assert_eq!(bytes.len() as u64, len);
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.push((id, len, bytes));
+        if attempts.len() == 3 {
+            Err(StorageError::transient("response lost after remote accept"))
+        } else {
+            Ok(RemoteRef(format!("geometry-{}", attempts.len())))
+        }
+    }
+
+    async fn get_range(
+        &self,
+        _r: &RemoteRef,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::permanent("unused in geometry retry test"))
+    }
+
+    async fn delete(&self, _r: &RemoteRef) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct AcceptedGeometryPublish {
+    attempts: std::sync::Mutex<Vec<(UploadId, u64, Vec<u8>)>>,
+    accepted: std::sync::Mutex<HashMap<UploadId, RemoteRef>>,
+    lost: std::sync::Mutex<Option<(UploadId, RemoteRef)>>,
+    deleted: std::sync::Mutex<Vec<RemoteRef>>,
+}
+
+impl RemoteStorage for AcceptedGeometryPublish {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let id = UploadId::new_random().map_err(|e| StorageError::permanent(e.to_string()))?;
+        self.put_part_with_id(id, len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let mut bytes = Vec::new();
+        data.take(len)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        assert_eq!(bytes.len() as u64, len);
+
+        let call_count = {
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push((id, len, bytes));
+            attempts.len()
+        };
+        let remote = {
+            let mut accepted = self.accepted.lock().unwrap();
+            if let Some((_, remote)) = accepted.iter().find(|(accepted_id, _)| **accepted_id == id)
+            {
+                remote.clone()
+            } else {
+                let remote = RemoteRef(format!("accepted-{}", accepted.len() + 1));
+                accepted.insert(id, remote.clone());
+                remote
+            }
+        };
+        if call_count == 3 {
+            *self.lost.lock().unwrap() = Some((id, remote));
+            Err(StorageError::transient("response lost after remote accept"))
+        } else {
+            Ok(remote)
+        }
+    }
+
+    async fn get_range(
+        &self,
+        _r: &RemoteRef,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::permanent("unused in uncertain geometry test"))
+    }
+
+    async fn delete(&self, remote: &RemoteRef) -> Result<(), StorageError> {
+        self.deleted.lock().unwrap().push(remote.clone());
+        self.accepted
+            .lock()
+            .unwrap()
+            .retain(|_, accepted| accepted != remote);
+        Ok(())
+    }
+
+    async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        match self.accepted.lock().unwrap().get(&id).cloned() {
+            Some(remote) => Ok(Some(remote)),
+            None => Err(StorageError::transient(
+                "upload identity is not searchable yet",
+            )),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_never_dispatched_attempt_does_not_block_a_later_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let vol = Volume::open(&root, storage.clone(), config(1000, 1 << 20)).unwrap();
+    let handle = vol.create("/f").unwrap();
+    vol.write(handle, 0, b"old").await.unwrap();
+    vol.flush(handle).unwrap();
+    let node = vol.stat("/f").unwrap();
+
+    // Simulate a durable journal row left by a crash before the storage call began.
+    let upload_id = UploadId::new_random().unwrap();
+    let publication_id = UploadId::new_random().unwrap();
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    let has_dispatched: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_attempts') WHERE name = 'dispatched')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    if has_dispatched {
+        db.execute(
+            "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                         block_size, overhead, dispatched)
+             VALUES (?1, ?2, ?3, ?4, 0, 0, 3, 1048576, 0, 0)",
+            (
+                upload_id.as_bytes().as_slice(),
+                publication_id.as_bytes().as_slice(),
+                node.id as i64,
+                (node.version + 1) as i64,
+            ),
+        )
+        .unwrap();
+    } else {
+        db.execute(
+            "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                         block_size, overhead)
+             VALUES (?1, ?2, ?3, ?4, 0, 0, 3, 1048576, 0)",
+            (
+                upload_id.as_bytes().as_slice(),
+                publication_id.as_bytes().as_slice(),
+                node.id as i64,
+                (node.version + 1) as i64,
+            ),
+        )
+        .unwrap();
+    }
+    drop(db);
+
+    vol.write(handle, 0, b"new").await.unwrap();
+    vol.flush(handle).unwrap();
+    let result = vol.process_next().await;
+
+    assert!(
+        matches!(result, Ok(Some(report)) if report.outcome == UploadOutcome::Confirmed),
+        "the new generation must upload after discarding the never-dispatched attempt: {result:?}"
+    );
+    assert_eq!(storage.attempts.lock().unwrap().len(), 1);
+    assert_eq!(storage.attempts.lock().unwrap()[0].2, b"new");
+}
+
+#[tokio::test]
+async fn a_dispatched_attempt_that_cannot_be_resolved_does_not_block_a_later_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let vol = Volume::open(&root, storage.clone(), config(1000, 1 << 20)).unwrap();
+    let handle = vol.create("/f").unwrap();
+    vol.write(handle, 0, b"old").await.unwrap();
+    vol.flush(handle).unwrap();
+    let node = vol.stat("/f").unwrap();
+
+    // A previous publication was dispatched, but its identity never becomes searchable.
+    let upload_id = UploadId::new_random().unwrap();
+    let publication_id = UploadId::new_random().unwrap();
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    db.execute(
+        "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                     block_size, overhead, dispatched)
+         VALUES (?1, ?2, ?3, ?4, 0, 0, 3, 1048576, 0, 1)",
+        (
+            upload_id.as_bytes().as_slice(),
+            publication_id.as_bytes().as_slice(),
+            node.id as i64,
+            (node.version + 1) as i64,
+        ),
+    )
+    .unwrap();
+
+    vol.write(handle, 0, b"new").await.unwrap();
+    vol.flush(handle).unwrap();
+    let result = vol.process_next().await;
+
+    assert!(
+        matches!(result, Ok(Some(report)) if report.outcome == UploadOutcome::Confirmed),
+        "the current edit must publish while the old reconciliation stays pending: {result:?}"
+    );
+    assert_eq!(storage.attempts.lock().unwrap().len(), 1);
+    assert_eq!(storage.attempts.lock().unwrap()[0].2, b"new");
+    let pending: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM upload_attempts WHERE upload_id = ?1",
+            [upload_id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 1, "the unresolved attempt must stay pending");
+}
+
+#[tokio::test]
+async fn a_pending_dispatched_attempt_is_reconciled_without_another_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let vol = Volume::open(&root, storage.clone(), config(1000, 1 << 20)).unwrap();
+    let handle = vol.create("/f").unwrap();
+    vol.write(handle, 0, b"old").await.unwrap();
+    vol.flush(handle).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    let node = vol.stat("/f").unwrap();
+
+    // A dispatched attempt of an older publication whose part the remote accepted.
+    let upload_id = UploadId::new_random().unwrap();
+    let publication_id = UploadId::new_random().unwrap();
+    let remote = RemoteRef("accepted-late".into());
+    storage
+        .accepted
+        .lock()
+        .unwrap()
+        .insert(upload_id, remote.clone());
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    db.execute(
+        "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                     block_size, overhead, dispatched)
+         VALUES (?1, ?2, ?3, ?4, 0, 0, 3, 1048576, 0, 1)",
+        (
+            upload_id.as_bytes().as_slice(),
+            publication_id.as_bytes().as_slice(),
+            node.id as i64,
+            (node.version + 1) as i64,
+        ),
+    )
+    .unwrap();
+
+    // No further upload of this file: maintenance alone must collect the attempt.
+    vol.process_deletions(100).await.unwrap();
+    let pending: i64 = db
+        .query_row("SELECT COUNT(*) FROM upload_attempts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, 0, "the attempt must be reconciled");
+    assert!(
+        storage.deleted.lock().unwrap().contains(&remote),
+        "the accepted part must reach remote cleanup"
+    );
+}
+
+#[tokio::test]
+async fn unresolvable_attempts_do_not_starve_a_resolvable_one_behind_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let vol = Volume::open(&root, storage.clone(), config(1000, 1 << 20)).unwrap();
+    let handle = vol.create("/f").unwrap();
+    vol.write(handle, 0, b"old").await.unwrap();
+    vol.flush(handle).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    let node = vol.stat("/f").unwrap();
+
+    // `limit` attempts whose lookup always fails, then one the remote did accept.
+    let limit = 2usize;
+    let remote = RemoteRef("accepted-behind".into());
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    for i in 0..=limit {
+        let upload_id = UploadId::new_random().unwrap();
+        let publication_id = UploadId::new_random().unwrap();
+        if i == limit {
+            storage
+                .accepted
+                .lock()
+                .unwrap()
+                .insert(upload_id, remote.clone());
+        }
+        db.execute(
+            "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                         block_size, overhead, dispatched)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 3, 1048576, 0, 1)",
+            (
+                upload_id.as_bytes().as_slice(),
+                publication_id.as_bytes().as_slice(),
+                node.id as i64,
+                (node.version + 1) as i64,
+                i as i64,
+            ),
+        )
+        .unwrap();
+    }
+
+    for _ in 0..4 {
+        vol.process_deletions(limit).await.unwrap();
+    }
+    let pending: i64 = db
+        .query_row("SELECT COUNT(*) FROM upload_attempts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(pending, limit as i64, "only the unresolvable rows remain");
+    assert!(
+        storage.deleted.lock().unwrap().contains(&remote),
+        "the resolvable attempt must be reconciled within a few passes"
+    );
+}
+
+#[tokio::test]
+async fn a_growing_backlog_does_not_keep_early_attempts_from_being_revisited() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let vol = Volume::open(&root, storage.clone(), config(1000, 1 << 20)).unwrap();
+    let handle = vol.create("/f").unwrap();
+    vol.write(handle, 0, b"old").await.unwrap();
+    vol.flush(handle).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    let node = vol.stat("/f").unwrap();
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    let mut next_idx = 0i64;
+    let mut add_row = |count: usize| -> Vec<UploadId> {
+        (0..count)
+            .map(|_| {
+                let upload_id = UploadId::new_random().unwrap();
+                let publication_id = UploadId::new_random().unwrap();
+                db.execute(
+                    "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                                 block_size, overhead, dispatched)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 3, 1048576, 0, 1)",
+                    (
+                        upload_id.as_bytes().as_slice(),
+                        publication_id.as_bytes().as_slice(),
+                        node.id as i64,
+                        (node.version + 1) as i64,
+                        next_idx,
+                    ),
+                )
+                .unwrap();
+                next_idx += 1;
+                upload_id
+            })
+            .collect()
+    };
+
+    // Four attempts whose lookup fails at first; the oldest one becomes resolvable later.
+    let limit = 2usize;
+    let early = add_row(4)[0];
+    vol.process_deletions(limit).await.unwrap();
+    let remote = RemoteRef("accepted-early".into());
+    storage
+        .accepted
+        .lock()
+        .unwrap()
+        .insert(early, remote.clone());
+
+    // The backlog keeps growing, so every batch stays full.
+    for _ in 0..8 {
+        add_row(limit);
+        vol.process_deletions(limit).await.unwrap();
+    }
+    assert!(
+        storage.deleted.lock().unwrap().contains(&remote),
+        "the oldest attempt must be revisited while new rows keep arriving"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_retries_send_identical_stored_bytes() {
+    let (_store, key) = new_key("password1");
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(CapturedUploadAttempts::default());
+    let root = dir.path().join("vol");
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(1000, 1 << 20), &key).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &secret(300)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    drop(vol);
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(1000, 1 << 20), &key).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+
+    let attempts = storage.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        attempts[0].0, attempts[1].0,
+        "a queued publication must retain its ID across a restart"
+    );
+    assert_eq!(
+        attempts[0].1, attempts[1].1,
+        "one queued publication must reuse its encrypted bytes on retry"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_retry_with_changed_part_geometry_uses_new_identities() {
+    let (_store, key) = new_key("password1");
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(GeometryUploadAttempts::default());
+    let root = dir.path().join("vol");
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(1000, 1 << 20), &key).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &secret(3000)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    drop(vol);
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(500, 1 << 20), &key).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+
+    let attempts = storage.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 10);
+    assert_ne!(
+        attempts[0].0, attempts[4].0,
+        "part zero has a new identity when its range changes"
+    );
+    assert_ne!(
+        attempts[1].0, attempts[5].0,
+        "part one has a new identity when its range changes"
+    );
+    assert_ne!(attempts[0].1, attempts[4].1);
+    assert_ne!(attempts[1].1, attempts[5].1);
+    assert_eq!(attempts[2].0, attempts[3].0);
+    assert_eq!(attempts[2].2, attempts[3].2);
+}
+
+#[tokio::test]
+async fn accepted_part_with_lost_response_and_changed_geometry_is_queued_for_cleanup() {
+    let (_store, key) = new_key("password1");
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let root = dir.path().join("vol");
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(1000, 1 << 20), &key).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &secret(3000)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    let (lost_id, lost_ref) = storage.lost.lock().unwrap().clone().unwrap();
+    drop(vol);
+
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(500, 1 << 20), &key).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    assert!(
+        storage.attempts.lock().unwrap()[3..]
+            .iter()
+            .any(|(attempt_id, _, _)| *attempt_id == lost_id),
+        "retry must reconcile the uncertain identity before using new geometry"
+    );
+    assert_eq!(
+        vol.stats().unwrap().queue.obsolete_parts,
+        3,
+        "the accepted part without a response must be recorded as obsolete"
+    );
+
+    vol.process_deletions(100).await.unwrap();
+    assert!(
+        storage.deleted.lock().unwrap().contains(&lost_ref),
+        "the accepted part must reach remote cleanup after reconciliation"
+    );
+}
+
+#[tokio::test]
+async fn accepted_prior_generation_part_is_resolved_after_edit_without_reusing_its_id() {
+    let (_store, key) = new_key("password1");
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let root = dir.path().join("vol");
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(1000, 1 << 20), &key).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &secret(3000)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    let (lost_id, lost_ref) = storage.lost.lock().unwrap().clone().unwrap();
+
+    vol.write(h, 0, &vec![0x5a; 3000]).await.unwrap();
+    vol.flush(h).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+    assert!(
+        !storage.attempts.lock().unwrap()[3..]
+            .iter()
+            .any(|(attempt_id, _, _)| *attempt_id == lost_id),
+        "edited bytes must not be sent under the previous generation's identity"
+    );
+
+    vol.process_deletions(100).await.unwrap();
+    assert!(
+        storage.deleted.lock().unwrap().contains(&lost_ref),
+        "the previous generation's accepted part must reach remote cleanup"
+    );
+}
+
 // ---------- failure: nothing pending is silently discarded ----------
 
 #[tokio::test]
@@ -1304,6 +1976,8 @@ async fn remote_concurrency_is_bounded_by_the_configuration() {
         fx.put_file(&format!("/f{i}"), &pattern(900)).await;
     }
     fx.storage.set_latency(Duration::from_millis(30));
+    // Both permitted calls must be in flight together before the peak is read.
+    fx.storage.rendezvous(Op::Put, 2);
     let reports = fx.vol.run_uploads(6).await.unwrap();
     assert_eq!(reports.len(), 6);
     assert_eq!(
@@ -1645,7 +2319,11 @@ async fn the_uploader_syncs_each_file_once_off_the_write_path() {
     fx.upload_all().await;
     let after = fx.vol.sync_counters();
     assert_eq!(after.file_fsyncs - before.file_fsyncs, 4);
-    assert!(after.durable_commits - before.durable_commits <= 4);
+    assert_eq!(
+        after.durable_commits - before.durable_commits,
+        12,
+        "four cache syncs and three durable journal transitions per part attempt"
+    );
 }
 
 #[tokio::test]

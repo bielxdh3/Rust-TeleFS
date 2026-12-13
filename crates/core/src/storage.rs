@@ -7,6 +7,55 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+/// Durable identity for one dirty publication. The queue keeps this value across retries and
+/// derives a distinct value for each part of that publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UploadId([u8; 16]);
+
+impl UploadId {
+    pub fn new_random() -> std::io::Result<Self> {
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(Self(id))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Some(Self(bytes.try_into().ok()?))
+    }
+
+    /// Derive a stable identity from one part's complete encryption and upload geometry.
+    /// Retries with different ranges, block sizes, encryption overhead or content versions must
+    /// not be deduplicated as the same remote document.
+    pub fn for_part(
+        self,
+        index: u32,
+        offset: u64,
+        len: u64,
+        block_size: u64,
+        overhead: u64,
+        version: u64,
+    ) -> Self {
+        let mut hash = blake3::Hasher::new_derive_key("telefs remote part identity v1");
+        hash.update(&self.0);
+        hash.update(&index.to_le_bytes());
+        hash.update(&offset.to_le_bytes());
+        hash.update(&len.to_le_bytes());
+        hash.update(&block_size.to_le_bytes());
+        hash.update(&overhead.to_le_bytes());
+        hash.update(&version.to_le_bytes());
+        let digest = hash.finalize();
+        Self(
+            digest.as_bytes()[..16]
+                .try_into()
+                .expect("fixed digest length"),
+        )
+    }
+}
+
 /// Opaque handle to one uploaded part (for Telegram: a message/file reference).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RemoteRef(pub String);
@@ -35,6 +84,47 @@ pub trait RemoteStorage: Send + Sync + 'static {
         data: R,
     ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
         self.put_part(len, data)
+    }
+
+    /// Upload one part using a durable idempotency key. Backends without remote deduplication
+    /// retain the legacy behavior; idempotent backends should return the original reference for
+    /// repeated calls with the same ID.
+    fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        _id: UploadId,
+        len: u64,
+        data: R,
+    ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
+        self.put_part(len, data)
+    }
+
+    /// Idempotent upload into the namespace chosen for a folder: [`put_part_with_id`] plus the
+    /// routing of [`put_part_to`]. Backends with one namespace ignore `namespace`.
+    ///
+    /// [`put_part_with_id`]: RemoteStorage::put_part_with_id
+    /// [`put_part_to`]: RemoteStorage::put_part_to
+    fn put_part_with_id_to<R: AsyncRead + Send + Unpin>(
+        &self,
+        _namespace: Option<String>,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
+        self.put_part_with_id(id, len, data)
+    }
+
+    /// Resolve a prior upload identity without retransmitting its bytes. `None` means the
+    /// backend can confirm that no part was published for this ID; errors mean it cannot yet
+    /// determine the result or does not support lookup.
+    fn resolve_part_upload(
+        &self,
+        _id: UploadId,
+    ) -> impl Future<Output = Result<Option<RemoteRef>, StorageError>> + Send {
+        async {
+            Err(StorageError::permanent(
+                "remote storage cannot resolve upload identities",
+            ))
+        }
     }
 
     fn get_range(
@@ -75,6 +165,7 @@ struct Rule {
 #[derive(Default)]
 struct Inner {
     parts: HashMap<String, Vec<u8>>,
+    upload_ids: HashMap<UploadId, RemoteRef>,
     next_id: u64,
     calls: [u64; 3],
     rules: Vec<Rule>,
@@ -84,6 +175,8 @@ struct Inner {
     get_bytes: u64,
     inflight: [u64; 3],
     max_inflight: [u64; 3],
+    /// (op, calls that must be in flight together, first calls still to be held)
+    rendezvous: Option<(Op, u64, u64)>,
 }
 
 /// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
@@ -175,6 +268,13 @@ impl MemoryStorage {
         self.inner().max_inflight[op as usize]
     }
 
+    /// Hold the next `n` calls of `op` until all `n` are in flight at once, so concurrency
+    /// tests measure a deterministic peak instead of racing a latency. Gives up after five
+    /// seconds, so a concurrency bound below `n` fails the assertion rather than hanging.
+    pub fn rendezvous(&self, op: Op, n: u64) {
+        self.inner().rendezvous = Some((op, n, n));
+    }
+
     pub fn calls(&self, op: Op) -> u64 {
         self.inner().calls[op as usize]
     }
@@ -198,7 +298,7 @@ impl MemoryStorage {
 
     /// Count the call, sleep the configured latency, and return the injected fault if any.
     async fn enter(&self, op: Op) -> Result<(), StorageError> {
-        let (latency, fault) = {
+        let (latency, fault, hold) = {
             let mut i = self.inner();
             i.calls[op as usize] += 1;
             i.inflight[op as usize] += 1;
@@ -220,8 +320,21 @@ impl MemoryStorage {
                     break;
                 }
             }
-            (i.latency, hit)
+            let mut hold = None;
+            if let Some((rop, n, remaining)) = &mut i.rendezvous {
+                if *rop == op && *remaining > 0 {
+                    *remaining -= 1;
+                    hold = Some(*n);
+                }
+            }
+            (i.latency, hit, hold)
         };
+        if let Some(n) = hold {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while self.inner().inflight[op as usize] < n && std::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
         }
@@ -263,6 +376,54 @@ impl RemoteStorage for MemoryStorage {
         Ok(RemoteRef(id))
     }
 
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        upload_id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.enter(Op::Put).await?;
+        let mut buf = Vec::new();
+        let n = data
+            .take(len)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        if n as u64 != len {
+            return Err(StorageError::permanent(
+                "stream shorter than announced length",
+            ));
+        }
+        let mut i = self.inner();
+        if let Some(remote) = i.upload_ids.get(&upload_id) {
+            return match i.parts.get(&remote.0) {
+                Some(original) if *original == buf => Ok(remote.clone()),
+                Some(_) => Err(StorageError::permanent(
+                    "upload identity was reused with different bytes",
+                )),
+                None => Err(StorageError::permanent(
+                    "upload identity refers to a deleted part",
+                )),
+            };
+        }
+        i.next_id += 1;
+        let remote = RemoteRef(format!("mem-{}", i.next_id));
+        i.parts.insert(remote.0.clone(), buf);
+        i.upload_ids.insert(upload_id, remote.clone());
+        Ok(remote)
+    }
+
+    async fn resolve_part_upload(
+        &self,
+        upload_id: UploadId,
+    ) -> Result<Option<RemoteRef>, StorageError> {
+        let i = self.inner();
+        Ok(i.upload_ids
+            .get(&upload_id)
+            .filter(|remote| i.parts.contains_key(&remote.0))
+            .cloned())
+    }
+
     async fn get_range(
         &self,
         r: &RemoteRef,
@@ -292,7 +453,9 @@ impl RemoteStorage for MemoryStorage {
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
         self.enter(Op::Delete).await?;
-        self.inner().parts.remove(&r.0);
+        let mut i = self.inner();
+        i.parts.remove(&r.0);
+        i.upload_ids.retain(|_, remote| remote != r);
         Ok(())
     }
 }

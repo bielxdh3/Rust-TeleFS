@@ -1,11 +1,14 @@
 //! Optional authenticated encryption of stored blocks and password wrapping of the master key.
 //!
-//! Every stored block is `nonce(24) || XChaCha20-Poly1305(ciphertext) || tag(16)` with a random
-//! nonce and AAD = (node id, version, part index, block index): a block cannot be moved to
-//! another place or version undetected. The random 256-bit master key is wrapped with a key
-//! derived from the password by Argon2id; changing the password re-wraps the key only.
+//! Every stored block is `nonce(24) || XChaCha20-Poly1305(ciphertext) || tag(16)`. Upload
+//! nonces are derived from a random, durable publication identity and the block's position, so
+//! retries reproduce the same ciphertext without reusing a nonce for changed content. AAD
+//! (node id, version, part index, block index) prevents moving blocks undetected. The random
+//! 256-bit master key is wrapped with a key derived from the password by Argon2id; changing the
+//! password re-wraps the key only.
 
 use crate::error::{CoreError, Result};
+use crate::storage::UploadId;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -256,8 +259,28 @@ impl BlockCipher {
         Self(XChaCha20Poly1305::new(key.0.as_ref().into()))
     }
 
+    #[cfg(test)]
     pub fn seal(&self, meta: BlockMeta, plain: &[u8]) -> Result<Vec<u8>> {
         self.seal_with(&meta.aad(), plain)
+    }
+
+    /// Seal a block with a nonce derived from its durable publication identity. Retrying the
+    /// same dirty generation reproduces identical stored bytes; each content mutation gets a
+    /// new random upload identity before its cache bytes change.
+    pub fn seal_for_upload(
+        &self,
+        meta: BlockMeta,
+        upload_id: UploadId,
+        plain: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut hash = blake3::Hasher::new_derive_key("telefs encrypted upload nonce v1");
+        hash.update(upload_id.as_bytes());
+        hash.update(&meta.aad());
+        let digest = hash.finalize();
+        let nonce: [u8; NONCE_LEN] = digest.as_bytes()[..NONCE_LEN]
+            .try_into()
+            .expect("fixed digest length");
+        self.seal_with_nonce(&meta.aad(), &nonce, plain)
     }
 
     pub fn open(&self, meta: BlockMeta, stored: &[u8]) -> Result<Vec<u8>> {
@@ -266,12 +289,21 @@ impl BlockCipher {
 
     fn seal_with(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         let nonce = random::<NONCE_LEN>()?;
+        self.seal_with_nonce(aad, &nonce, plain)
+    }
+
+    fn seal_with_nonce(
+        &self,
+        aad: &[u8],
+        nonce: &[u8; NONCE_LEN],
+        plain: &[u8],
+    ) -> Result<Vec<u8>> {
         let sealed = self
             .0
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad })
+            .encrypt(XNonce::from_slice(nonce), Payload { msg: plain, aad })
             .map_err(|_| CoreError::Integrity("block encryption failed".into()))?;
         let mut out = Vec::with_capacity(NONCE_LEN + sealed.len());
-        out.extend_from_slice(&nonce);
+        out.extend_from_slice(nonce);
         out.extend_from_slice(&sealed);
         Ok(out)
     }
@@ -440,7 +472,7 @@ mod tests {
     };
 
     #[test]
-    fn blocks_roundtrip_with_unique_nonces_and_fixed_overhead() {
+    fn random_block_seals_use_unique_nonces_and_fixed_overhead() {
         let c = cipher();
         let a = c.seal(META, b"hello").unwrap();
         let b = c.seal(META, b"hello").unwrap();
@@ -448,6 +480,19 @@ mod tests {
         assert_ne!(a, b, "random nonce per block");
         assert_eq!(c.open(META, &a).unwrap(), b"hello");
         assert_eq!(c.open(META, &c.seal(META, b"").unwrap()).unwrap(), b"");
+    }
+
+    #[test]
+    fn encrypted_upload_retries_reproduce_bytes_only_for_the_same_publication() {
+        let c = cipher();
+        let first = UploadId::new_random().unwrap();
+        let next = UploadId::new_random().unwrap();
+        let a = c.seal_for_upload(META, first, b"hello").unwrap();
+        let retry = c.seal_for_upload(META, first, b"hello").unwrap();
+        let changed = c.seal_for_upload(META, next, b"hello").unwrap();
+        assert_eq!(a, retry);
+        assert_ne!(a, changed);
+        assert_eq!(c.open(META, &a).unwrap(), b"hello");
     }
 
     #[test]
