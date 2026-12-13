@@ -26,6 +26,10 @@ pub const MIN_BACKOFF: Duration = Duration::from_millis(250);
 pub const MAX_BACKOFF: Duration = Duration::from_secs(4);
 /// Idle request connections kept open.
 const POOL: usize = 4;
+#[cfg(test)]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(not(test))]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Opens a byte stream to the agent.
 pub trait Connector: Send + Sync + 'static {
@@ -248,17 +252,20 @@ async fn call<C: Connector>(
     };
     let result = match client {
         Err(e) => Err(ReplyError::Transport(e.to_string())),
-        Ok(mut cl) => match cl.call(body).await {
-            Ok(b) => {
+        Ok(mut cl) => match tokio::time::timeout(REQUEST_TIMEOUT, cl.call(body)).await {
+            Ok(Ok(b)) => {
                 give_back(cl);
                 Ok(b)
             }
-            Err(ClientError::Server(e)) => {
+            Ok(Err(ClientError::Server(e))) => {
                 give_back(cl);
                 Err(ReplyError::Server(e))
             }
-            // Framing or transport broke: this connection is not reused.
-            Err(e) => Err(ReplyError::Transport(e.to_string())),
+            // Framing, transport, or timeout broke the request: do not reuse the connection.
+            Ok(Err(e)) => Err(ReplyError::Transport(e.to_string())),
+            Err(_) => Err(ReplyError::Transport(format!(
+                "agent request timed out after {REQUEST_TIMEOUT:?}"
+            ))),
         },
     };
     out.send(Incoming::Reply { tag, result });
@@ -411,6 +418,26 @@ mod tests {
             pos(2) < pos(1),
             "status answered before the slow mount: {got:?}"
         );
+    }
+
+    #[test]
+    fn a_request_times_out_if_the_agent_accepts_but_never_answers() {
+        let mut agent = FakeAgent::demo();
+        agent.mount_delay = Duration::from_secs(30);
+        let mut b = spawn(Duplex::new(agent, 0));
+        wait_for(&mut b, |messages| messages.contains(&Incoming::Connected));
+        b.send(
+            31,
+            RequestBody::Mount {
+                drive: "archive".into(),
+            },
+        );
+
+        let got = wait_for(&mut b, |messages| reply_of(messages, 31).is_some());
+        assert!(matches!(
+            reply_of(&got, 31),
+            Some(Err(ReplyError::Transport(message))) if message.contains("timed out")
+        ));
     }
 
     #[test]

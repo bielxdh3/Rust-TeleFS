@@ -28,6 +28,8 @@ pub const TOAST_ERROR: Duration = Duration::from_secs(7);
 pub const LOG_LINES: u32 = 200;
 /// Safety-net refresh of drives and transfers (events normally keep them current).
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
+/// Delay preference writes until the interface-size slider has settled.
+const ZOOM_SAVE_DELAY: Duration = Duration::from_millis(300);
 /// A QR code that expired this long ago without a replacement offers a manual refresh.
 pub const QR_GRACE_SECS: i64 = 5;
 /// Waiting this long for the first QR code offers a manual retry.
@@ -173,6 +175,24 @@ pub enum Busy {
     Logout,
     Shutdown,
     Refresh,
+}
+
+impl Busy {
+    fn keep_after_disconnect(&self) -> bool {
+        matches!(
+            self,
+            Self::Login
+                | Self::AddDrive
+                | Self::Drive(_)
+                | Self::Snapshot(_)
+                | Self::SnapshotInterval(_)
+                | Self::ChatImport(_)
+                | Self::FolderRoute(_)
+                | Self::Restore(_)
+                | Self::Logout
+                | Self::Shutdown
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -405,6 +425,31 @@ enum Pending {
     Shutdown,
 }
 
+impl Pending {
+    fn keep_after_disconnect(&self) -> bool {
+        matches!(
+            self,
+            Self::Login
+                | Self::AddDrive
+                | Self::Mount(_)
+                | Self::Unmount(_)
+                | Self::Remove(_)
+                | Self::SetCache(_, _)
+                | Self::Unlock(_)
+                | Self::SetEncryption(_, _)
+                | Self::ChangePassword(_)
+                | Self::Resolve(_, _, _)
+                | Self::Snapshot(_)
+                | Self::ImportChat(_)
+                | Self::SetSnapshotInterval(_, _)
+                | Self::SetFolderChannel(_)
+                | Self::Restore(_)
+                | Self::Logout
+                | Self::Shutdown
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct Model {
     pub now: Instant,
@@ -444,6 +489,7 @@ pub struct Model {
     next_tag: Tag,
     next_toast: u64,
     last_refresh: Instant,
+    zoom_save_at: Option<Instant>,
     agent_start_tried: bool,
     available_chats_loaded: bool,
     imported_chats_loaded: bool,
@@ -485,6 +531,7 @@ impl Model {
             next_tag: 1,
             next_toast: 1,
             last_refresh: now,
+            zoom_save_at: None,
             agent_start_tried: false,
             available_chats_loaded: false,
             imported_chats_loaded: false,
@@ -635,6 +682,9 @@ impl Model {
         self.now = now;
         self.unix_now = unix_now;
         self.toasts.retain(|t| t.until > now);
+        if self.zoom_save_at.is_some_and(|deadline| now >= deadline) {
+            self.save_prefs();
+        }
         if self.connection == Connection::Online
             && self.logged_in()
             && now.saturating_duration_since(self.last_refresh) >= REFRESH_EVERY
@@ -649,8 +699,8 @@ impl Model {
             Incoming::Connected => {
                 self.connection = Connection::Online;
                 self.pending
-                    .retain(|_, pending| matches!(pending, Pending::Restore(_)));
-                self.busy.retain(|busy| matches!(busy, Busy::Restore(_)));
+                    .retain(|_, pending| pending.keep_after_disconnect());
+                self.busy.retain(Busy::keep_after_disconnect);
                 self.agent_start_tried = false;
                 self.login.qr_started = false;
                 self.last_refresh = self.now;
@@ -669,8 +719,8 @@ impl Model {
                         }
                     }));
                 self.pending
-                    .retain(|_, pending| matches!(pending, Pending::Restore(_)));
-                self.busy.retain(|busy| matches!(busy, Busy::Restore(_)));
+                    .retain(|_, pending| pending.keep_after_disconnect());
+                self.busy.retain(Busy::keep_after_disconnect);
                 self.login.qr_started = false;
                 self.login.qr_requested_at = None;
                 let restore_dialog_is_pending = matches!(
@@ -1231,7 +1281,7 @@ impl Model {
             Action::SetZoom(z) => {
                 self.prefs.zoom = z;
                 self.prefs = self.prefs.clone().sanitized();
-                self.save_prefs();
+                self.zoom_save_at = Some(self.now + ZOOM_SAVE_DELAY);
             }
             Action::SetCloseToTray(b) => {
                 self.prefs.close_to_tray = b;
@@ -1281,7 +1331,16 @@ impl Model {
             Action::OpenUrl(u) => self.effects.push(Effect::OpenUrl(u)),
             Action::DismissToast(id) => self.toasts.retain(|t| t.id != id),
             Action::CloseRequested => {
-                if !self.prefs.close_to_tray {
+                if self.zoom_save_at.is_some() {
+                    self.save_prefs();
+                }
+                if matches!(self.connection, Connection::Offline { .. })
+                    && !self.prefs.close_to_tray
+                {
+                    self.quitting = true;
+                    self.dialog = None;
+                    self.effects.push(Effect::Quit);
+                } else if !self.prefs.close_to_tray {
                     self.act(Action::Quit);
                 } else if !self.prefs.tray_hint_shown {
                     self.dialog = Some(Dialog::CloseHint);
@@ -1351,6 +1410,7 @@ impl Model {
     }
 
     fn save_prefs(&mut self) {
+        self.zoom_save_at = None;
         self.effects.push(Effect::SaveSettings(self.prefs.clone()));
     }
 

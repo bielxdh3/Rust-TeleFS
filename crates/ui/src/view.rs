@@ -244,6 +244,19 @@ fn render_qr_step(ui: &mut egui::Ui, model: &Model, cache: &ViewCache, actions: 
                         actions.push(Action::RefreshQr);
                     }
                 }
+            } else if model.qr_stale() {
+                ui.add_space(theme::space::M);
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    Some(widgets::icon::REFRESH),
+                    "Refresh code",
+                    true,
+                )
+                .clicked()
+                {
+                    actions.push(Action::RefreshQr);
+                }
             } else if model.is_busy(&Busy::Login) {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new());
@@ -2102,6 +2115,10 @@ fn add_drive_dialog(
         false,
         forms::MAX_NAME,
     );
+    widgets::small_muted(
+        ui,
+        &format!("Drive names may use up to {} UTF-8 bytes.", forms::MAX_NAME),
+    );
     widgets::field(
         ui,
         "Explorer label",
@@ -2656,6 +2673,7 @@ mod tests {
             Some(Dialog::AddDrive(_))
         ));
         harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Drive name");
+        harness.get_by_label("Drive names may use up to 128 UTF-8 bytes.");
         harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Explorer label");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Create drive");
     }
@@ -2696,6 +2714,36 @@ mod tests {
         harness.state_mut().model.auth = Some(AuthInfo::PasswordRequired { hint: None });
         harness.run();
         harness.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Telegram password");
+    }
+
+    #[test]
+    fn failed_first_qr_request_has_an_accessible_refresh_action() {
+        let mut state = qr_login_ui();
+        state.model.auth = Some(AuthInfo::LoggedOut);
+        state.model.login.error = Some("Telegram is unavailable".into());
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run_steps(1);
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Refresh code")
+            .click();
+        harness.run_steps(1);
+
+        assert!(harness.state().actions.contains(&Action::RefreshQr));
     }
 
     #[test]

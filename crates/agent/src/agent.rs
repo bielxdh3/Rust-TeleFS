@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use telefs_core::crypto::{KdfParams, MasterKey, change_password, create_key, unlock_key};
+use telefs_core::crypto::{
+    KdfParams, KeyStore, MasterKey, change_password, create_key, unlock_key,
+};
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::volume::{Volume, VolumeConfig, VolumeStats};
 use telefs_ipc::conn::Handler;
@@ -1095,6 +1097,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             };
             run.key = Some(key);
         } else {
+            if lock(&d.rec).encrypted || run.key.is_some() || ks.load().map_err(core_err)?.is_some()
+            {
+                return Err(err(
+                    ErrorCode::Conflict,
+                    "encryption cannot be disabled because the drive may contain encrypted files",
+                ));
+            }
             run.key = None;
         }
         lock(&d.rec).encrypted = enabled;

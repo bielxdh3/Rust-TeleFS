@@ -208,7 +208,7 @@ fn connecting_then_online_loads_status_drives_and_transfers() {
 }
 
 #[test]
-fn losing_the_agent_shows_offline_frees_buttons_and_starts_the_agent_once() {
+fn losing_the_agent_keeps_mutations_pending_and_starts_the_agent_once() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     r.act(Action::Mount("d1".into()));
     assert!(r.m().is_busy(&Busy::Drive("d1".into())));
@@ -216,23 +216,45 @@ fn losing_the_agent_shows_offline_frees_buttons_and_starts_the_agent_once() {
         reason: "pipe closed".into(),
     });
     assert_eq!(r.m().screen(), Screen::Offline);
-    assert!(r.m().busy.is_empty(), "nothing can be in flight any more");
+    assert!(
+        r.m().is_busy(&Busy::Drive("d1".into())),
+        "the operation may still finish on the agent"
+    );
     assert_eq!(r.effects(), vec![Effect::StartAgent]);
     // the backend keeps retrying and reporting; the agent is not started again and again
     r.incoming(Incoming::Disconnected {
         reason: "not found".into(),
     });
     assert!(r.effects().is_empty());
-    // a late reply to the old connection is ignored
+    // A late reply reconciles the operation's result.
     r.reply(
         |b| matches!(b, RequestBody::Mount { .. }),
         Ok(ResponseBody::Drive(drive("d1", DriveState::Mounted))),
     );
-    assert_eq!(r.m().drives[0].state, DriveState::Stopped);
+    assert_eq!(r.m().drives[0].state, DriveState::Mounted);
+    assert!(!r.m().is_busy(&Busy::Drive("d1".into())));
     // once back online, a later loss may start it again
     r.incoming(Incoming::Connected);
     r.incoming(Incoming::Disconnected { reason: "x".into() });
     assert_eq!(r.effects(), vec![Effect::StartAgent]);
+}
+
+#[test]
+fn a_late_mount_reply_after_reconnect_updates_the_drive() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::Mount("d1".into()));
+    r.incoming(Incoming::Disconnected {
+        reason: "event pipe closed".into(),
+    });
+    r.incoming(Incoming::Connected);
+    assert!(r.m().is_busy(&Busy::Drive("d1".into())));
+
+    r.reply(
+        |body| matches!(body, RequestBody::Mount { drive } if drive == "d1"),
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Mounted))),
+    );
+
+    assert_eq!(r.m().drive("d1").unwrap().state, DriveState::Mounted);
 }
 
 #[test]
@@ -1307,13 +1329,39 @@ fn preferences_are_saved_and_autostart_goes_to_the_platform() {
     assert!(matches!(&r.effects()[..], [Effect::SaveSettings(p)] if p.theme == ThemeChoice::Dark));
     r.act(Action::SetZoom(7.0));
     assert_eq!(r.m().prefs.zoom, 2.0, "zoom is clamped");
-    let _ = r.effects();
+    assert!(r.effects().is_empty(), "zoom saves after the drag settles");
+    r.advance(0.31);
+    assert!(matches!(
+        r.effects().as_slice(),
+        [Effect::SaveSettings(prefs)] if prefs.zoom == 2.0
+    ));
     r.act(Action::SetAutostart(true));
     assert_eq!(r.effects(), vec![Effect::SetAutostart(true)]);
     r.act(Action::GetWinFsp);
     assert_eq!(r.effects(), vec![Effect::OpenUrl(WINFSP_URL.into())]);
     r.act(Action::CheckWinFsp);
     assert_eq!(r.effects(), vec![Effect::CheckEnvironment]);
+}
+
+#[test]
+fn zoom_persistence_waits_for_the_slider_to_settle() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::SetZoom(1.1));
+    assert!(
+        r.effects().is_empty(),
+        "drag updates must not sync the settings file"
+    );
+
+    r.advance(0.2);
+    r.act(Action::SetZoom(1.3));
+    assert!(r.effects().is_empty());
+    r.advance(0.2);
+    assert!(r.effects().is_empty(), "the debounce resets while dragging");
+    r.advance(0.11);
+    assert!(matches!(
+        r.effects().as_slice(),
+        [Effect::SaveSettings(prefs)] if prefs.zoom == 1.3
+    ));
 }
 
 #[test]
@@ -1493,6 +1541,25 @@ fn closing_the_window_hides_it_and_explains_that_once() {
             pending_bytes: 0,
         })
     );
+}
+
+#[test]
+fn closing_without_tray_quits_even_if_the_agent_is_offline() {
+    let mut r = Rig::logged_in(vec![]);
+    r.incoming(Incoming::Disconnected {
+        reason: "agent unavailable".into(),
+    });
+    let _ = r.effects();
+    r.c.model.prefs.close_to_tray = false;
+
+    r.act(Action::CloseRequested);
+
+    assert!(
+        r.m().quitting,
+        "the window must not wait for a shutdown reply"
+    );
+    assert_eq!(r.effects(), vec![Effect::Quit]);
+    assert!(r.m().dialog.is_none());
 }
 
 #[test]

@@ -954,6 +954,43 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
 }
 
 #[tokio::test]
+async fn encryption_cannot_be_disabled_after_encrypted_files_have_been_written() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "secret", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetEncryption {
+            drive: drive.id.clone(),
+            enabled: true,
+            password: Secret::new("pw1"),
+        },
+    )
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/secret.txt", b"encrypted data").await;
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    let error = fx
+        .agent
+        .handle(RequestBody::SetEncryption {
+            drive: drive.id,
+            enabled: false,
+            password: Secret::default(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+}
+
+#[tokio::test]
 async fn restore_catalog_needs_a_stopped_drive_with_nothing_pending() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;

@@ -320,7 +320,17 @@ impl<T: Transport> TelegramStorage<T> {
             .routes
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        folder
+        // Core namespaces carry the root node id and name. Folder-route records currently use
+        // the name, so use it as the compatibility key while retaining the stable identity in
+        // the storage namespace for backends that can route by id.
+        let folder_name = folder.map(|namespace| {
+            namespace
+                .strip_prefix("node:")
+                .and_then(|identity| identity.split_once('|'))
+                .filter(|(id, _)| id.parse::<u64>().is_ok())
+                .map_or(namespace, |(_, name)| name)
+        });
+        folder_name
             .and_then(|name| routes.folders.get(&telefs_core::path::name_key(name)))
             .copied()
             .unwrap_or(self.inner.channel)

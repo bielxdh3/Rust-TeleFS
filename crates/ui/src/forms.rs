@@ -62,7 +62,7 @@ impl AddDriveForm {
             return Err("Give the drive a name.".into());
         }
         if name.len() > MAX_NAME {
-            return Err(format!("The name can have at most {MAX_NAME} characters."));
+            return Err(format!("The name can use at most {MAX_NAME} UTF-8 bytes."));
         }
         let label = self.label.trim();
         if label.len() > MAX_LABEL {
@@ -244,6 +244,16 @@ mod tests {
         f.use_existing_channel = true;
         f.channel_id = "abc".into();
         assert!(err(f).contains("channel"));
+    }
+
+    #[test]
+    fn accented_names_report_the_utf8_byte_limit() {
+        let mut f = valid();
+        f.name = "é".repeat(65);
+        assert_eq!(f.name.chars().count(), 65);
+
+        let error = f.to_request().unwrap_err();
+        assert!(error.contains("128 UTF-8 bytes"), "{error}");
     }
 
     #[test]
