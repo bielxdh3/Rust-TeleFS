@@ -693,6 +693,61 @@ async fn cancelled_upload_is_requeued_and_resumes_without_duplicates() {
     );
 }
 
+/// Regression (review 4901340564): cancellation while waiting for the remote slot must requeue
+/// the claimed job without waiting for the operation currently using that slot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
+    use tokio_util::sync::CancellationToken;
+
+    let mut cfg = config(1000, 1 << 20);
+    cfg.max_remote_concurrency = 1;
+    let mut fx = Fx::with_config(cfg);
+    fx.put_file("/read", &pattern(500)).await;
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+
+    let read_handle = fx.vol.open_file("/read").unwrap();
+    fx.storage.set_latency(Duration::from_secs(2));
+    let read_vol = fx.vol.clone();
+    let read_task = tokio::spawn(async move { read_vol.read(read_handle, 0, 100).await });
+    wait_until(|| fx.storage.max_in_flight(Op::Get) > 0).await;
+
+    fx.put_file("/pending", &pattern(500)).await;
+    let puts_before = fx.storage.calls(Op::Put);
+    let token = CancellationToken::new();
+    let (vol, worker_token) = (fx.vol.clone(), token.clone());
+    let worker = tokio::spawn(async move { vol.process_next_cancellable(&worker_token).await });
+    wait_until(|| {
+        fx.vol
+            .upload_state("/pending")
+            .unwrap()
+            .is_some_and(|job| job.state == JobState::Uploading)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    token.cancel();
+    let report = tokio::time::timeout(Duration::from_millis(100), worker)
+        .await
+        .expect("cancellation must interrupt waiting for the remote slot")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.outcome, UploadOutcome::Cancelled);
+    let job = fx.vol.upload_state("/pending").unwrap().unwrap();
+    assert_eq!((job.state, job.attempts), (JobState::Queued, 0));
+    assert_eq!(
+        fx.storage.calls(Op::Put),
+        puts_before,
+        "no remote upload starts before the semaphore is acquired"
+    );
+
+    read_task.await.unwrap().unwrap();
+    fx.storage.set_latency(Duration::ZERO);
+    fx.upload_all().await;
+    assert_eq!(fx.vol.stat("/pending").unwrap().version, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_read_returns_cancelled_and_the_next_read_works() {
     use tokio_util::sync::CancellationToken;

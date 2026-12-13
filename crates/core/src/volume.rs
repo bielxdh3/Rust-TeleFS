@@ -1071,12 +1071,16 @@ impl<S: RemoteStorage> Volume<S> {
             };
             let remote_len = len + len.div_ceil(bs) * overhead;
             let remote = {
-                let permit = self
-                    .inner
-                    .remote
-                    .acquire()
-                    .await
-                    .map_err(|_| CoreError::Cancelled)?;
+                let permit = tokio::select! {
+                    biased;
+                    () = token.cancelled() => {
+                        self.inner.queue.requeue(id)?;
+                        return Ok(UploadOutcome::Cancelled);
+                    }
+                    permit = self.inner.remote.acquire() => {
+                        permit.map_err(|_| CoreError::Cancelled)?
+                    }
+                };
                 if token.is_cancelled() {
                     drop(permit);
                     self.inner.queue.requeue(id)?;
