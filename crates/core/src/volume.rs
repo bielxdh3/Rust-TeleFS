@@ -1034,7 +1034,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             let (offset, len) = (idx * ps, ps.min(size - idx * ps));
             let idx = idx as u32;
-            let upload_id = publication_id.for_part(idx);
+            let upload_id = publication_id.for_part(idx, offset, len, bs, overhead, target);
             let reader = || -> Result<_> {
                 let file = self.inner.cache.open_read(id)?;
                 Ok(PartReader::new(
@@ -1053,7 +1053,8 @@ impl<S: RemoteStorage> Volume<S> {
                     }),
                 ))
             };
-            // encrypted parts use random nonces: bytes differ per attempt, so they are re-uploaded
+            // Re-send encrypted staged parts so the remote adapter confirms the message under
+            // this geometry-bound publication identity before the catalog reuses its reference.
             if let Some(p) = staged.get(&idx)
                 && overhead == 0
                 && (p.offset, p.len, p.block_size, p.overhead) == (offset, len, bs, 0)

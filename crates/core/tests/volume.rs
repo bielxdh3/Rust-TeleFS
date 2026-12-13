@@ -1170,6 +1170,56 @@ impl RemoteStorage for CapturedUploadAttempts {
     }
 }
 
+#[derive(Default)]
+struct GeometryUploadAttempts {
+    attempts: std::sync::Mutex<Vec<(UploadId, u64, Vec<u8>)>>,
+}
+
+impl RemoteStorage for GeometryUploadAttempts {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let id = UploadId::new_random().map_err(|e| StorageError::permanent(e.to_string()))?;
+        self.put_part_with_id(id, len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let mut bytes = Vec::new();
+        data.take(len)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        assert_eq!(bytes.len() as u64, len);
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.push((id, len, bytes));
+        if attempts.len() == 3 {
+            Err(StorageError::transient("response lost after remote accept"))
+        } else {
+            Ok(RemoteRef(format!("geometry-{}", attempts.len())))
+        }
+    }
+
+    async fn get_range(
+        &self,
+        _r: &RemoteRef,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::permanent("unused in geometry retry test"))
+    }
+
+    async fn delete(&self, _r: &RemoteRef) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn encrypted_retries_send_identical_stored_bytes() {
     let (_store, key) = new_key("pw");
@@ -1202,6 +1252,42 @@ async fn encrypted_retries_send_identical_stored_bytes() {
         attempts[0].1, attempts[1].1,
         "one queued publication must reuse its encrypted bytes on retry"
     );
+}
+
+#[tokio::test]
+async fn encrypted_retry_with_changed_part_geometry_uses_new_identities() {
+    let (_store, key) = new_key("pw");
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(GeometryUploadAttempts::default());
+    let root = dir.path().join("vol");
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(1000, 1 << 20), &key).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &secret(3000)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    drop(vol);
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(500, 1 << 20), &key).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+
+    let attempts = storage.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 9);
+    assert_ne!(
+        attempts[0].0, attempts[3].0,
+        "part zero has a new identity when its range changes"
+    );
+    assert_ne!(
+        attempts[1].0, attempts[4].0,
+        "part one has a new identity when its range changes"
+    );
+    assert_ne!(attempts[0].1, attempts[3].1);
+    assert_ne!(attempts[1].1, attempts[4].1);
 }
 
 // ---------- failure: nothing pending is silently discarded ----------

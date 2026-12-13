@@ -27,11 +27,26 @@ impl UploadId {
         Some(Self(bytes.try_into().ok()?))
     }
 
-    /// Derive the stable identity of one part within a publication.
-    pub fn for_part(self, index: u32) -> Self {
+    /// Derive a stable identity from one part's complete encryption and upload geometry.
+    /// Retries with different ranges, block sizes, encryption overhead or content versions must
+    /// not be deduplicated as the same remote document.
+    pub fn for_part(
+        self,
+        index: u32,
+        offset: u64,
+        len: u64,
+        block_size: u64,
+        overhead: u64,
+        version: u64,
+    ) -> Self {
         let mut hash = blake3::Hasher::new_derive_key("telefs remote part identity v1");
         hash.update(&self.0);
         hash.update(&index.to_le_bytes());
+        hash.update(&offset.to_le_bytes());
+        hash.update(&len.to_le_bytes());
+        hash.update(&block_size.to_le_bytes());
+        hash.update(&overhead.to_le_bytes());
+        hash.update(&version.to_le_bytes());
         let digest = hash.finalize();
         Self(
             digest.as_bytes()[..16]
