@@ -199,7 +199,13 @@ struct Inner<S> {
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
     remote: Semaphore,
+    /// Test-only callback run at named points (see [`Volume::hook`]).
+    #[cfg(test)]
+    hook: Mutex<Option<Hook>>,
 }
+
+#[cfg(test)]
+type Hook = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 pub struct Volume<S> {
     inner: Arc<Inner<S>>,
@@ -294,8 +300,29 @@ impl<S: RemoteStorage> Volume<S> {
                 handles: Mutex::default(),
                 next_handle: AtomicU64::new(1),
                 guards: Mutex::default(),
+                #[cfg(test)]
+                hook: Mutex::default(),
             }),
         })
+    }
+
+    /// Test-only: run `f` every time the volume passes a named point.
+    #[cfg(test)]
+    fn set_hook(&self, f: impl Fn(&'static str) + Send + Sync + 'static) {
+        *lock(&self.inner.hook) = Some(Arc::new(f));
+    }
+
+    /// A named point where unit tests can pause the volume or simulate a crash (a panic).
+    /// Compiled to nothing outside tests.
+    fn hook(&self, _point: &'static str) {
+        #[cfg(test)]
+        {
+            // released before the call: other threads may pass hook points meanwhile
+            let f = lock(&self.inner.hook).clone();
+            if let Some(f) = f {
+                f(_point);
+            }
+        }
     }
 
     // ----- namespace -----
@@ -418,9 +445,12 @@ impl<S: RemoteStorage> Volume<S> {
     /// this does NOT fsync (that is what [`Volume::flush`] is for), so it costs no disk flush:
     /// the uploader fsyncs the cache file before it reads it, and until then the data is
     /// marked unsynced, so recovery after a power loss never trusts it blindly.
+    /// The handle is released even when queueing fails (the error is still returned).
     pub fn close(&self, h: Handle) -> Result<()> {
-        let id = self.node_of(h)?;
-        let queued = match self.inner.catalog.get(id) {
+        let id = lock(&self.inner.handles)
+            .remove(&h.0)
+            .ok_or(CoreError::BadHandle)?;
+        match self.inner.catalog.get(id) {
             Ok(n) if n.kind == NodeKind::File => match self.inner.cache.entry(id) {
                 Ok(Some(entry)) if entry.dirty => self.inner.queue.promote(id),
                 Ok(_) => Ok(()),
@@ -428,9 +458,7 @@ impl<S: RemoteStorage> Volume<S> {
             },
             Ok(_) | Err(CoreError::NotFound) => Ok(()),
             Err(e) => Err(e),
-        };
-        lock(&self.inner.handles).remove(&h.0);
-        queued
+        }
     }
 
     /// Make the file's staged data durable locally (one cache fsync and one durable commit)
@@ -530,6 +558,7 @@ impl<S: RemoteStorage> Volume<S> {
                 if self.prepare_dirty(&node, false, &mut st)? {
                     st.epoch += 1;
                     self.note_unsynced(id, &mut st)?;
+                    self.hook("dirty.bytes");
                     self.inner.cache.write_dirty(id, offset, data)?;
                     return self.inner.catalog.set_size(id, node.size.max(end));
                 }
@@ -559,6 +588,7 @@ impl<S: RemoteStorage> Volume<S> {
                 if self.prepare_dirty(&node, len == 0, &mut st)? {
                     st.epoch += 1;
                     self.note_unsynced(id, &mut st)?;
+                    self.hook("dirty.bytes");
                     self.inner.cache.set_len_dirty(id, len)?;
                     return self.inner.catalog.set_size(id, len);
                 }
@@ -784,6 +814,33 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// Bytes `[from, to)` of the cached block `[block.0, block.1)` of the published `version`,
+    /// or `None` when that block is not (or no longer) cached. Checked and read under the node
+    /// guard, so no write, truncate or refill of this node can replace the block in between;
+    /// an eviction by another node cannot either (see [`Cache::open_clean_block`]).
+    fn read_cached(
+        &self,
+        id: NodeId,
+        version: u64,
+        block: (u64, u64),
+        from: u64,
+        to: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let guard = self.guard(id);
+        let _st = lock(&guard);
+        let Some(file) = self
+            .inner
+            .cache
+            .open_clean_block(id, version, block.0, block.1)?
+        else {
+            return Ok(None);
+        };
+        self.hook("read.cache_hit");
+        let mut buf = vec![0; (to - from) as usize];
+        crate::fsio::read_into_zero_filled(&file, &mut buf, from)?;
+        Ok(Some(buf))
+    }
+
     /// Read from the published version, from cache when possible, else verified from remote.
     async fn read_published(
         &self,
@@ -808,9 +865,8 @@ impl<S: RemoteStorage> Volume<S> {
             while k <= b1 {
                 let bstart = p.offset + k * p.block_size;
                 let (f, t) = (from.max(bstart), to.min(bstart + p.block_len(k)));
-                if self.inner.cache.has_block(id, node.version, bstart)?
-                    && let Some(d) = self.inner.cache.read(id, f, (t - f) as usize)?
-                {
+                let bend = bstart + p.block_len(k);
+                if let Some(d) = self.read_cached(id, node.version, (bstart, bend), f, t)? {
                     out.extend_from_slice(&d);
                     k += 1;
                     continue;
@@ -1218,18 +1274,25 @@ impl<S: RemoteStorage> Volume<S> {
                 Err(CoreError::NotFound)
             };
         }
-        let published: i64 = self.inner.db.with(|c| {
-            Ok(c.query_row(
+        // One durable transaction drops the job (the only recovery marker), the cache entry
+        // and the edited size together; the file goes only after the commit. A crash at any
+        // point leaves either the unverified edit or the published file, never a mix.
+        let removed = self.inner.db.tx_durable(|c| {
+            if c.execute(
+                "DELETE FROM upload_jobs WHERE node = ?1 AND state = 'unverified'",
+                [node.id as i64],
+            )? == 0
+            {
+                return Ok(false);
+            }
+            let published: i64 = c.query_row(
                 "SELECT COALESCE(SUM(len), 0) FROM parts WHERE node = ?1 AND version = ?2 AND state = 'live'",
                 (node.id as i64, node.version as i64),
                 |r| r.get(0),
-            )?)
-        })?;
-        let removed = self.inner.db.tx(|c| {
-            Ok(c.execute(
-                "DELETE FROM upload_jobs WHERE node = ?1 AND state = 'unverified'",
-                [node.id as i64],
-            )? > 0)
+            )?;
+            Cache::forget_tx(c, node.id)?;
+            crate::catalog::set_size_tx(c, node.id, published as u64)?;
+            Ok(true)
         })?;
         if !removed {
             return Err(CoreError::NotFound);
@@ -1237,8 +1300,8 @@ impl<S: RemoteStorage> Volume<S> {
         st.epoch += 1;
         st.staged = false;
         st.unsynced = false;
-        self.inner.cache.remove(node.id)?;
-        self.inner.catalog.set_size(node.id, published as u64)
+        self.hook("discard.index_updated");
+        self.inner.cache.discard_file(node.id)
     }
 
     /// Write a consistent copy of the published catalog state (namespace and remote part
@@ -1310,3 +1373,6 @@ fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Res
     Cache::mark_clean_tx(c, id, new, size, blocks)?;
     Queue::confirm_tx(c, id, size)
 }
+
+#[cfg(test)]
+mod tests;
