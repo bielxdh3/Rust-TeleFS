@@ -3489,7 +3489,7 @@ mod tests {
             "New encryption password",
         );
         assert_eq!(
-            field.accesskit_node().placeholder().as_deref(),
+            field.accesskit_node().placeholder(),
             Some("At least 6 characters")
         );
     }
