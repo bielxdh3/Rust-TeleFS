@@ -410,6 +410,44 @@ fn an_old_uninstaller_preserves_registry_entries_owned_by_a_new_install() {
 }
 
 #[test]
+fn an_old_uninstaller_skips_shutdown_when_a_new_install_owns_the_agent() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let install_location_read = uninstall
+        .find(r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation""#)
+        .unwrap();
+    let ownership_guard =
+        uninstall.find(r#"StrCmp $3 "$INSTDIR" un_current_install_owner un_agent_stopped"#);
+    assert!(
+        ownership_guard.is_some(),
+        "shutdown must be skipped when this uninstaller does not own the registered install"
+    );
+    let ownership_guard = ownership_guard.unwrap();
+    let shutdown = uninstall
+        .find(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0"#)
+        .unwrap();
+
+    assert!(
+        install_location_read < ownership_guard && ownership_guard < shutdown,
+        "an old uninstaller must prove it owns the registered install before sending the shared shutdown request"
+    );
+    let skip_shutdown = uninstall.find("un_agent_stopped:").unwrap();
+    let remove_old_host = uninstall
+        .find(r#"Delete "$INSTDIR\telefs-fs-host.exe""#)
+        .unwrap();
+    assert!(
+        ownership_guard < skip_shutdown && skip_shutdown < remove_old_host,
+        "skipping shutdown for another registered install must still clean up this install's files"
+    );
+}
+
+#[test]
 fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let uninstall = installer

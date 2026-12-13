@@ -129,6 +129,12 @@ Section "Uninstall"
   SetShellVarContext current
   SetRegView 64
 
+  ; Shutdown uses the user's shared pipe, so only the registered install may request it.
+  ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation"
+  StrCmp $3 "" un_current_install_owner
+  StrCmp $3 "$INSTDIR" un_current_install_owner un_agent_stopped
+
+un_current_install_owner:
   IfFileExists "$INSTDIR\telefs-agent.exe" 0 un_agent_stopped
   ClearErrors
   ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0
