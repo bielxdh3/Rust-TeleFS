@@ -451,12 +451,11 @@ impl<S: RemoteStorage> Volume<S> {
             .remove(&h.0)
             .ok_or(CoreError::BadHandle)?;
         match self.inner.catalog.get(id) {
-            Ok(n) if n.kind == NodeKind::File => {
-                if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
-                    self.inner.queue.promote(id)?;
-                }
-                Ok(())
-            }
+            Ok(n) if n.kind == NodeKind::File => match self.inner.cache.entry(id) {
+                Ok(Some(entry)) if entry.dirty => self.inner.queue.promote(id),
+                Ok(_) => Ok(()),
+                Err(e) => Err(e),
+            },
             Ok(_) | Err(CoreError::NotFound) => Ok(()),
             Err(e) => Err(e),
         }
