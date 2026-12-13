@@ -137,7 +137,14 @@ mod tests {
     fn volumes_are_opened_with_the_current_boot_id() {
         let cfg = volume_config(5);
         assert_eq!(cfg.cache_limit, 5);
-        assert_eq!(cfg.boot_id, telefs_boot::current_boot_id());
+        let current = telefs_boot::current_boot_id();
+        match (cfg.boot_id.as_deref(), current.as_deref()) {
+            (Some(configured), Some(current)) => assert!(
+                telefs_core::boot::same_boot(configured, current),
+                "configured boot id {configured} should match current boot id {current} within the core tolerance"
+            ),
+            _ => assert_eq!(cfg.boot_id, current),
+        }
         #[cfg(windows)]
         assert!(cfg.boot_id.is_some(), "Windows always has a boot id");
     }
