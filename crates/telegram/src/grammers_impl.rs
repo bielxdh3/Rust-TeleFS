@@ -559,6 +559,16 @@ impl Transport for GrammersTransport {
         Ok(out)
     }
 
+    async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
+        self.client
+            .invoke(&tl::functions::channels::DeleteChannel {
+                channel: input_channel(channel),
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
     async fn set_about(&self, channel: ChannelRef, about: &str) -> TgResult<()> {
         self.client
             .invoke(&tl::functions::messages::EditChatAbout {

@@ -1,0 +1,63 @@
+//! Per-user directory layout. The root defaults to `%APPDATA%\TeleFS` and is overridable
+//! (`--data-dir`, `TELEFS_DATA_DIR`) so tests use temp dirs.
+
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct Paths {
+    root: PathBuf,
+}
+
+impl Paths {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// `override_dir` (flag) wins over `TELEFS_DATA_DIR`, which wins over `%APPDATA%\TeleFS`.
+    pub fn resolve(override_dir: Option<PathBuf>) -> Option<Self> {
+        override_dir
+            .or_else(|| std::env::var_os("TELEFS_DATA_DIR").map(PathBuf::from))
+            .or_else(|| std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("TeleFS")))
+            .map(Self::new)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn drives_file(&self) -> PathBuf {
+        self.root.join("drives.json")
+    }
+
+    pub fn drive_dir(&self, id: &str) -> PathBuf {
+        self.root.join("drives").join(id)
+    }
+
+    pub fn secrets_dir(&self) -> PathBuf {
+        self.root.join("secrets")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    pub fn tmp_dir(&self) -> PathBuf {
+        self.root.join("tmp")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_dir_wins_and_layout_is_stable() {
+        let p = Paths::resolve(Some(PathBuf::from("X/agent"))).unwrap();
+        assert_eq!(p.root(), Path::new("X/agent"));
+        assert_eq!(
+            p.drive_dir("d1"),
+            Path::new("X/agent").join("drives").join("d1")
+        );
+        assert_eq!(p.drives_file(), Path::new("X/agent").join("drives.json"));
+    }
+}

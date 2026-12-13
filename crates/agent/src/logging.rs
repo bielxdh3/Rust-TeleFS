@@ -1,0 +1,176 @@
+//! Logging to a rotating file with secrets removed before anything is written.
+
+use std::io::Write;
+use std::path::Path;
+use tracing_subscriber::fmt::MakeWriter;
+
+fn is_b64url(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+/// Removes login tokens (`tg://login?token=...`), phone numbers (`+` and 7 to 15 digits) and
+/// 32-character hexadecimal strings (api_hash, hashes of secrets).
+pub fn redact(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let b = line.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let rest = &line[i..];
+        if let Some(r) = rest.strip_prefix("tg://login?token=") {
+            out.push_str("tg://login?token=<redacted>");
+            i += "tg://login?token=".len() + r.bytes().take_while(|&c| is_b64url(c)).count();
+        } else if b[i] == b'+' && b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count() >= 7
+        {
+            out.push_str("+<redacted>");
+            i += 1 + b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+        } else if b[i].is_ascii_hexdigit() && (i == 0 || !is_b64url(b[i - 1])) {
+            let n = b[i..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+            let end = i + n;
+            if n == 32 && (end == b.len() || !is_b64url(b[end])) {
+                out.push_str("<redacted-hex>");
+            } else {
+                out.push_str(&line[i..end]);
+            }
+            i = end;
+        } else {
+            let ch = rest.chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Collects one event's bytes and writes them redacted when dropped.
+pub struct RedactingWriter<W: Write> {
+    inner: W,
+    buf: Vec<u8>,
+}
+
+impl<W: Write> Write for RedactingWriter<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.buf.is_empty() {
+            let clean = redact(&String::from_utf8_lossy(&self.buf));
+            self.buf.clear();
+            self.inner.write_all(clean.as_bytes())?;
+        }
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> Drop for RedactingWriter<W> {
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
+}
+
+pub struct RedactingMakeWriter<M>(pub M);
+
+impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for RedactingMakeWriter<M> {
+    type Writer = RedactingWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactingWriter {
+            inner: self.0.make_writer(),
+            buf: Vec::new(),
+        }
+    }
+}
+
+/// Daily rotating file `agent.log.<date>` in `dir`, seven files kept. Keep the guard alive.
+pub fn init(dir: &Path) -> std::io::Result<tracing_appender::non_blocking::WorkerGuard> {
+    std::fs::create_dir_all(dir)?;
+    let file = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("agent.log")
+        .max_log_files(7)
+        .build(dir)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let (writer, guard) = tracing_appender::non_blocking(file);
+    let _ = tracing_subscriber::fmt()
+        .with_writer(RedactingMakeWriter(writer))
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .try_init();
+    Ok(guard)
+}
+
+/// The last `max` lines of the newest log file (already redacted when written).
+pub fn tail(dir: &Path, max: usize) -> Vec<String> {
+    let newest = std::fs::read_dir(dir).ok().and_then(|d| {
+        d.flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("agent.log"))
+            .max_by_key(|e| e.file_name())
+    });
+    let Some(f) = newest else { return Vec::new() };
+    let text = std::fs::read_to_string(f.path()).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(max)..]
+        .iter()
+        .map(|l| redact(l))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_phones_and_hashes_are_removed() {
+        let r = redact("qr tg://login?token=AbC-d_9xyz ok");
+        assert_eq!(r, "qr tg://login?token=<redacted> ok");
+        assert_eq!(redact("call +5511999990000 now"), "call +<redacted> now");
+        assert_eq!(
+            redact("hash 0123456789abcdef0123456789abcdef end"),
+            "hash <redacted-hex> end"
+        );
+    }
+
+    #[test]
+    fn ordinary_text_survives() {
+        for s in [
+            "drive d1 mounted at Y:",
+            "uploaded 1048576 bytes in 3 parts",
+            "x+1 = 2",
+            "id 0123abcd",
+            "áéí ünï",
+        ] {
+            assert_eq!(redact(s), s);
+        }
+        // a 40-hex string (git sha, blake3 prefix) is not a 32-char secret
+        let sha = "a".repeat(40);
+        assert_eq!(redact(&sha), sha);
+    }
+
+    #[test]
+    fn the_writer_redacts_before_the_file() {
+        let mut sink = Vec::new();
+        {
+            let mut w = RedactingWriter {
+                inner: &mut sink,
+                buf: Vec::new(),
+            };
+            w.write_all(b"login tg://login?token=SECRETSECRET for +551199999")
+                .unwrap();
+        }
+        let s = String::from_utf8(sink).unwrap();
+        assert!(
+            !s.contains("SECRETSECRET") && !s.contains("551199999"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn tail_reads_the_newest_file() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("agent.log.2026-12-10"), "old\n").unwrap();
+        std::fs::write(d.path().join("agent.log.2026-12-11"), "a\nb\nc\n").unwrap();
+        assert_eq!(tail(d.path(), 2), vec!["b", "c"]);
+        assert!(tail(&d.path().join("nope"), 5).is_empty());
+    }
+}
