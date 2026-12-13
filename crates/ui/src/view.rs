@@ -95,9 +95,7 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
         ui.add_space(theme::space::S);
         if offline {
             widgets::badge(ui, "Agent unavailable", widgets::Tone::Warning);
-            if !model.restore_uncertain.is_empty()
-                && !matches!(&model.dialog, Some(Dialog::Restore { .. }))
-            {
+            if has_uncovered_restore_uncertainty(model) {
                 ui.add_space(theme::space::M);
                 restore_outcome_banner(ui);
             }
@@ -442,9 +440,7 @@ fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         ui.set_min_size(available);
         ui.vertical(|ui| {
             render_topbar(ui, model, actions);
-            if !model.restore_uncertain.is_empty()
-                && !matches!(&model.dialog, Some(Dialog::Restore { .. }))
-            {
+            if has_uncovered_restore_uncertainty(model) {
                 ui.add_space(theme::space::S);
                 restore_outcome_banner(ui);
             }
@@ -488,6 +484,18 @@ fn restore_outcome_banner(ui: &mut egui::Ui) {
         "The agent may still be processing this restore or may have completed it. Wait for its reply and check the drive before trying again.",
         |_| {},
     );
+}
+
+fn has_uncovered_restore_uncertainty(model: &Model) -> bool {
+    model.restore_uncertain.iter().any(|drive| {
+        !matches!(
+            &model.dialog,
+            Some(Dialog::Restore {
+                drive: dialog_drive,
+                ..
+            }) if dialog_drive == drive
+        )
+    })
 }
 
 fn render_topbar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
@@ -2753,6 +2761,37 @@ mod tests {
                 },
                 state,
             );
+        harness.run();
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Status,
+            "Restore result not confirmed",
+        );
+    }
+
+    #[test]
+    fn uncertain_restore_remains_visible_while_another_drive_restore_dialog_is_open() {
+        let mut state = logged_in_ui();
+        state.model.restore_uncertain.insert("drive-a".into());
+        state.model.dialog = Some(Dialog::Restore {
+            drive: "drive-b".into(),
+            name: "Backup B".into(),
+        });
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+
         harness.run();
         harness.get_by_role_and_label(
             egui::accesskit::Role::Status,
