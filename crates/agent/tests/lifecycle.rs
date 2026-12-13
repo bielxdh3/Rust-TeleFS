@@ -1109,6 +1109,122 @@ async fn restore_catalog_needs_a_stopped_drive_with_nothing_pending() {
 }
 
 #[tokio::test]
+async fn explicit_restore_persists_snapshot_routes_for_the_next_mount() {
+    let fx = fixture(fast(), true).await;
+    let mapped = fx
+        .transport
+        .seed_channel("mapped", "ordinary mapped channel")
+        .channel;
+    let mount_point = fx._dir.path().join("routed-mount");
+    std::fs::create_dir(&mount_point).unwrap();
+    let drive = add(&fx.agent, "routed", mount_point.to_str().unwrap()).await;
+    mount(&fx.agent, &drive.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    vol.mkdir("/mapped").unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/mapped".into(),
+            chat_id: Some(mapped.id),
+        },
+    )
+    .await;
+    write_file(&vol, "/mapped/notes.txt", b"read from mapped channel").await;
+    settled(&fx.agent, &drive.id).await;
+    assert!(
+        !fx.transport.message_ids(mapped.id).is_empty(),
+        "the file part must be stored in the mapped channel"
+    );
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.agent.shutdown().await;
+
+    // Model a new/stale local registry which has the catalog but not its snapshot routes.
+    let mut records = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    let record = records
+        .iter_mut()
+        .find(|record| record.id == drive.id)
+        .unwrap();
+    record.folder_channels.clear();
+    record.known_channels.clear();
+    telefs_agent::drive::save_drives(&fx.paths.drives_file(), &records).unwrap();
+
+    let (restored, _mounter) = build(&fx.paths, &fx.transport, fast());
+    restored.start().await;
+    assert_eq!(
+        ok(
+            &restored,
+            RequestBody::RestoreCatalog {
+                drive: drive.id.clone(),
+            },
+        )
+        .await,
+        ResponseBody::Ack
+    );
+    let ResponseBody::FolderChannels { mappings, .. } = ok(
+        &restored,
+        RequestBody::ListFolderChannels {
+            drive: drive.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(
+        mappings,
+        vec![FolderChannelInfo {
+            folder: "/mapped".into(),
+            chat_id: mapped.id,
+            channel_id: mapped.id,
+        }]
+    );
+    restored.shutdown().await;
+
+    let (remounted, mounter) = build(&fx.paths, &fx.transport, fast());
+    remounted.start().await;
+    let ResponseBody::FolderChannels {
+        mappings: persisted,
+        ..
+    } = ok(
+        &remounted,
+        RequestBody::ListFolderChannels {
+            drive: drive.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(persisted, mappings, "restored routes must survive restart");
+    mount(&remounted, &drive.id).await;
+    let restored_vol = mounter.mounted.lock().unwrap().last().unwrap().1.clone();
+    let h = restored_vol.open_file("/mapped/notes.txt").unwrap();
+    assert_eq!(
+        restored_vol.read(h, 0, 64).await.unwrap(),
+        b"read from mapped channel"
+    );
+    restored_vol.close(h).unwrap();
+    remounted.shutdown().await;
+}
+
+#[tokio::test]
 async fn remove_drive_keeps_local_files_and_requires_unmount() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
@@ -1338,15 +1454,39 @@ async fn an_unmount_past_its_deadline_is_reported_in_progress() {
 #[tokio::test]
 async fn a_failed_restore_keeps_the_active_catalog() {
     let fx = fixture(fast(), true).await;
+    let mapped = fx
+        .transport
+        .seed_channel("mapped", "ordinary mapped channel")
+        .channel;
     let d = add(&fx.agent, "v", "X:").await;
     mount(&fx.agent, &d.id).await;
     let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    vol.mkdir("/mapped").unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: d.id.clone(),
+            folder: "/mapped".into(),
+            chat_id: Some(mapped.id),
+        },
+    )
+    .await;
     write_file(&vol, "/early.txt", b"early").await;
+    write_file(&vol, "/mapped/routed.txt", b"mapped snapshot file").await;
     settled(&fx.agent, &d.id).await;
     ok(
         &fx.agent,
         RequestBody::SnapshotNow {
             drive: d.id.clone(),
+        },
+    )
+    .await;
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: d.id.clone(),
+            folder: "/mapped".into(),
+            chat_id: None,
         },
     )
     .await;
@@ -1373,6 +1513,23 @@ async fn a_failed_restore_keeps_the_active_catalog() {
         .await
         .expect_err("the backup could not be made");
     assert_eq!(e.code, ErrorCode::Internal);
+    let records = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    let record = records.iter().find(|record| record.id == d.id).unwrap();
+    assert!(
+        record.folder_channels.is_empty(),
+        "routes from a catalog that failed to install must not be persisted"
+    );
+    let ResponseBody::FolderChannels { mappings, .. } = ok(
+        &fx.agent,
+        RequestBody::ListFolderChannels {
+            drive: d.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert!(mappings.is_empty());
 
     mount(&fx.agent, &d.id).await;
     let vol2 = fx.mounter.mounted.lock().unwrap()[0].1.clone();

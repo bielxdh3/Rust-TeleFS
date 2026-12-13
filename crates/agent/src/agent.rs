@@ -1604,19 +1604,44 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         let staged = tmp.join(format!("restore-{id}.db"));
         let _ = std::fs::remove_file(&staged);
-        SnapshotStore::new(storage, run.key.clone())
-            .restore_to(&staged)
+        let (_, routing) = SnapshotStore::new(storage, run.key.clone())
+            .restore_to_with_routing(&staged)
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+
+        // Persist the routes from the same snapshot as the staged catalog before exposing the
+        // restored catalog to the next mount. If installation fails, put the old route record
+        // back along with the catalog that install_catalog preserved.
+        let mut restored_rec = rec.clone();
+        restored_rec.folder_channels = routing.folder_channels.clone();
+        restored_rec.known_channels = routing.known_channels.clone();
+        *lock(&d.rec) = restored_rec;
+        if let Err(e) = self.save() {
+            *lock(&d.rec) = rec;
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
+        }
         let installed =
             std::fs::create_dir_all(&root).and_then(|()| install_catalog(&root, &staged));
         if let Err(e) = installed {
+            *lock(&d.rec) = rec.clone();
+            if let Err(rollback) = self.save() {
+                let _ = std::fs::remove_file(&staged);
+                return Err(err(
+                    ErrorCode::Internal,
+                    format!(
+                        "could not install the restored catalog ({e}); could not restore its route record ({})",
+                        rollback.message
+                    ),
+                ));
+            }
             let _ = std::fs::remove_file(&staged);
             return Err(err(
                 ErrorCode::Internal,
                 format!("could not install the restored catalog (the current one is kept): {e}"),
             ));
         }
+        *lock(&d.routing) = routing;
         let _ = std::fs::remove_dir_all(root.join("cache")); // cache files belonged to the old catalog
         tracing::info!("catalog of drive {id} restored from the remote snapshot");
         Ok(ResponseBody::Ack)
