@@ -1383,6 +1383,54 @@ async fn a_never_dispatched_attempt_does_not_block_a_later_edit() {
 }
 
 #[tokio::test]
+async fn a_dispatched_attempt_that_cannot_be_resolved_does_not_block_a_later_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(AcceptedGeometryPublish::default());
+    let vol = Volume::open(&root, storage.clone(), config(1000, 1 << 20)).unwrap();
+    let handle = vol.create("/f").unwrap();
+    vol.write(handle, 0, b"old").await.unwrap();
+    vol.flush(handle).unwrap();
+    let node = vol.stat("/f").unwrap();
+
+    // A previous publication was dispatched, but its identity never becomes searchable.
+    let upload_id = UploadId::new_random().unwrap();
+    let publication_id = UploadId::new_random().unwrap();
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    db.execute(
+        "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                     block_size, overhead, dispatched)
+         VALUES (?1, ?2, ?3, ?4, 0, 0, 3, 1048576, 0, 1)",
+        (
+            upload_id.as_bytes().as_slice(),
+            publication_id.as_bytes().as_slice(),
+            node.id as i64,
+            (node.version + 1) as i64,
+        ),
+    )
+    .unwrap();
+
+    vol.write(handle, 0, b"new").await.unwrap();
+    vol.flush(handle).unwrap();
+    let result = vol.process_next().await;
+
+    assert!(
+        matches!(result, Ok(Some(report)) if report.outcome == UploadOutcome::Confirmed),
+        "the current edit must publish while the old reconciliation stays pending: {result:?}"
+    );
+    assert_eq!(storage.attempts.lock().unwrap().len(), 1);
+    assert_eq!(storage.attempts.lock().unwrap()[0].2, b"new");
+    let pending: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM upload_attempts WHERE upload_id = ?1",
+            [upload_id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(pending, 1, "the unresolved attempt must stay pending");
+}
+
+#[tokio::test]
 async fn encrypted_retries_send_identical_stored_bytes() {
     let (_store, key) = new_key("pw");
     let dir = tempfile::tempdir().unwrap();

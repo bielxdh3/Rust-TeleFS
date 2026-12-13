@@ -1090,10 +1090,18 @@ impl<S: RemoteStorage> Volume<S> {
         for attempt in pending {
             if attempt.publication_id != publication_id || attempt.version != target {
                 let remote = if attempt.dispatched {
-                    self.inner
+                    match self
+                        .inner
                         .storage
                         .resolve_part_upload(attempt.upload_id)
-                        .await?
+                        .await
+                    {
+                        Ok(remote) => remote,
+                        // The old identity cannot be searched right now. Keep its
+                        // journal row so reconciliation is retried later, but do
+                        // not block publishing the current edit.
+                        Err(_) => continue,
+                    }
                 } else {
                     None
                 };
