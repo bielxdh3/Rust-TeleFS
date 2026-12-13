@@ -2,6 +2,7 @@
 //! `testing::FakeTransport` implements it in memory.
 
 use crate::error::TgError;
+use serde::{Deserialize, Serialize};
 use std::future::Future;
 
 pub type TgResult<T> = Result<T, TgError>;
@@ -45,10 +46,19 @@ pub enum SignIn {
     PasswordRequired { hint: Option<String> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChannelRef {
     pub id: i64,
     pub access_hash: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelRoute {
+    pub dialog_id: i64,
+    pub channel: ChannelRef,
+    /// Stable catalog identity of the mapped top-level directory. Missing on older routing data.
+    #[serde(default)]
+    pub node_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +66,30 @@ pub struct ChannelInfo {
     pub channel: ChannelRef,
     pub title: String,
     pub about: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    SavedMessages,
+    Group,
+    Channel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogInfo {
+    /// Opaque account-local ID accepted by `list_documents`.
+    pub id: i64,
+    pub title: String,
+    pub kind: DialogKind,
+    /// Present only when the selected dialog can be used as a writable broadcast channel.
+    pub channel: Option<ChannelRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatDocument {
+    pub message_id: i32,
+    pub name: String,
+    pub size: u64,
 }
 
 /// Everything needed to download a document. `Debug` hides the access hash and file reference.
@@ -91,6 +125,8 @@ pub struct Message {
 pub struct DocumentUpload<'a> {
     pub channel: ChannelRef,
     pub file_id: i64,
+    /// Stable idempotency key for retries of this publication.
+    pub random_id: i64,
     pub total_parts: u32,
     /// `inputFileBig` (file above 10 MiB) instead of `inputFile`.
     pub big: bool,
@@ -138,6 +174,16 @@ pub trait Transport: Send + Sync + 'static {
     ) -> impl Future<Output = TgResult<ChannelInfo>> + Send;
     /// Broadcast channels the user created, with their `about`. Never scans other chats.
     fn owned_channels(&self) -> impl Future<Output = TgResult<Vec<ChannelInfo>>> + Send;
+    /// Dialogs the user explicitly asks to inspect, bounded by the implementation.
+    fn list_dialogs(&self) -> impl Future<Output = TgResult<Vec<DialogInfo>>> + Send;
+    /// Documents in one explicitly selected dialog. This call is read-only.
+    fn list_documents(
+        &self,
+        dialog: i64,
+        limit: usize,
+    ) -> impl Future<Output = TgResult<Vec<ChatDocument>>> + Send;
+    /// Delete a channel created by this request when its local registration cannot be committed.
+    fn delete_channel(&self, channel: ChannelRef) -> impl Future<Output = TgResult<()>> + Send;
     fn set_about(
         &self,
         channel: ChannelRef,
@@ -167,6 +213,12 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         id: i32,
     ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
+    /// Find a document whose caption contains the exact stable publication marker.
+    fn find_document_by_marker(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
     fn delete_messages(
         &self,
         channel: ChannelRef,
@@ -190,4 +242,17 @@ pub trait Transport: Send + Sync + 'static {
         offset: u64,
         limit: u32,
     ) -> impl Future<Output = TgResult<Vec<u8>>> + Send;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ChannelRoute;
+
+    #[test]
+    fn folder_routes_without_node_ids_remain_readable() {
+        let old = r#"{"dialog_id":123,"channel":{"id":-100123,"access_hash":456}}"#;
+        let route: ChannelRoute = serde_json::from_str(old).unwrap();
+        assert_eq!(route.dialog_id, 123);
+        assert_eq!(route.node_id, None);
+    }
 }

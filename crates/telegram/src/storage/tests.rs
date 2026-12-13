@@ -72,6 +72,42 @@ async fn uploads_stream_as_512k_parts_and_tag_the_caption() {
 }
 
 #[tokio::test]
+async fn folder_routes_store_and_read_parts_in_only_configured_channels() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let (t, s) = setup();
+    let archive = t.seed_channel("archive", "user-owned channel").channel;
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+            node_id: None,
+        },
+    );
+    s.configure_routes(&routes, &[archive]);
+
+    let remote = s
+        .put_part_to(Some("archive".into()), 12, &b"folder bytes"[..])
+        .await
+        .unwrap();
+    let (routed_channel, routed_message) = decode_ref(&remote).unwrap();
+    assert_eq!(routed_channel, archive);
+    assert_eq!(
+        t.document_bytes(archive.id, routed_message).unwrap(),
+        b"folder bytes"
+    );
+    assert_eq!(s.get_range(&remote, 0, 12).await.unwrap(), b"folder bytes");
+    assert_eq!(t.message_ids(archive.id).len(), 1);
+
+    let (_t2, unconfigured) = setup();
+    let denied = unconfigured.get_range(&remote, 0, 12).await.unwrap_err();
+    assert!(denied.message.contains("unconfigured channel"));
+}
+
+#[tokio::test]
 async fn limits_and_bad_streams_are_permanent_errors() {
     let (t, s) = setup();
     assert_eq!(s.max_part_size(), 2_097_152_000);
@@ -205,6 +241,178 @@ async fn cancellation_interrupts_sleeps_and_uploads() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_flood_wait_before_retrying_a_document_publish() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(100)),
+    );
+    let upload = s.clone();
+    let task = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+    while t.calls("send_document") == 0 {
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+    assert!(
+        result.is_ok(),
+        "cancellation must stop a known-rejected publication's flood wait"
+    );
+    let error = result.unwrap().unwrap().unwrap_err();
+    assert!(
+        error.transient && error.message.contains("cancelled"),
+        "{error}"
+    );
+    assert_eq!(
+        t.calls("send_document"),
+        1,
+        "a cancelled FLOOD_WAIT must not retry the rejected publication"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_a_transport_call_that_never_returns() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    t.set_latency(Duration::from_secs(24 * 60 * 60));
+    let upload = s.clone();
+    let task = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+    while t.calls("save_file_part") == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+    assert!(
+        result.is_ok(),
+        "cancellation must wake the pending transport call"
+    );
+    let error = result.unwrap().unwrap().unwrap_err();
+    assert!(
+        error.transient && error.message.contains("cancelled"),
+        "{error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_after_document_persist_waits_for_the_message_id() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.set_send_document_response_delay(Duration::from_secs(60));
+    t.lose_next_send_document_response();
+    let upload = s.clone();
+    let task = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+    while t.message_ids(channel.id).is_empty() {
+        tokio::task::yield_now().await;
+    }
+
+    cancel.cancel();
+    tokio::task::yield_now().await;
+    assert!(
+        !task.is_finished(),
+        "a dispatched publication must not be reported cancelled before its result is known"
+    );
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let remote = task.await.unwrap().unwrap();
+    let (published_channel, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(published_channel, channel);
+    assert_eq!(t.message_ids(channel.id), vec![message_id]);
+    assert!(t.document_bytes(channel.id, message_id).is_some());
+}
+
+#[tokio::test]
+async fn random_id_duplicate_after_lost_response_reconciles_the_accepted_document() {
+    let cfg = StorageConfig {
+        max_retries: 1,
+        ..StorageConfig::default()
+    };
+    let (t, s, _) = setup_with(cfg);
+    let channel = s.channel();
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+
+    let remote = s
+        .put_part(100, &data(100)[..])
+        .await
+        .expect("RANDOM_ID_DUPLICATE must reconcile the accepted message");
+
+    let (published_channel, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(published_channel, channel);
+    assert_eq!(t.message_ids(channel.id), vec![message_id]);
+    assert_eq!(t.document_bytes(channel.id, message_id).unwrap(), data(100));
+    assert!(
+        t.message_text(channel.id, message_id)
+            .unwrap()
+            .split_ascii_whitespace()
+            .any(|word| word.starts_with("tfspub"))
+    );
+    assert_eq!(t.calls("find_document_by_marker"), 1);
+}
+
+#[tokio::test]
+async fn prior_part_identity_resolves_by_marker_without_reuploading_bytes() {
+    let (t, s) = setup();
+    let id = UploadId::new_random().unwrap();
+    let expected = s.put_part_with_id(id, 100, &data(100)[..]).await.unwrap();
+
+    assert_eq!(s.resolve_part_upload(id).await.unwrap(), Some(expected));
+    assert_eq!(t.calls("send_document"), 1);
+    assert_eq!(t.calls("find_document_by_marker"), 1);
+
+    let absent = UploadId::new_random().unwrap();
+    let error = s.resolve_part_upload(absent).await.unwrap_err();
+    assert!(
+        error.transient,
+        "missing search results are not authoritative"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_a_pending_file_download() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    let remote = put(&s, &data(100)).await;
+    t.set_latency(Duration::from_secs(24 * 60 * 60));
+    let download = s.clone();
+    let task = tokio::spawn(async move { download.get_range(&remote, 0, 100).await });
+    while t.calls("get_file") == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+    assert!(
+        result.is_ok(),
+        "cancellation must wake the pending file download"
+    );
+    let error = result.unwrap().unwrap().unwrap_err();
+    assert!(
+        error.transient && error.message.contains("cancelled"),
+        "{error}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_interrupts_pending_premium_detection() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    t.set_latency(Duration::from_secs(24 * 60 * 60));
+    let storage = s.clone();
+    let task = tokio::spawn(async move { storage.detect_premium().await });
+    while t.calls("is_premium") == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), task).await;
+    assert!(result.is_ok(), "cancellation must wake premium detection");
+    assert!(
+        matches!(result.unwrap().unwrap(), Err(TgError::Other(message)) if message == "cancelled")
+    );
+}
+
 #[tokio::test]
 async fn ranged_reads_use_valid_aligned_requests_and_trim() {
     let (t, s) = setup();
@@ -255,7 +463,7 @@ async fn file_migrate_switches_data_center_and_is_remembered() {
     let (t, s) = setup();
     let r = put(&s, &data(2 * MIB as usize)).await;
     let (ch, msg) = decode_ref(&r).unwrap();
-    let doc_id = s.inner.cached(msg).unwrap().id;
+    let doc_id = s.inner.cached(s.inner.channel, msg).unwrap().id;
     t.set_document_dc(doc_id, 5);
     assert_eq!(s.get_range(&r, 0, 100).await.unwrap(), data(100));
     let first = t.file_requests();
@@ -267,7 +475,7 @@ async fn file_migrate_switches_data_center_and_is_remembered() {
     let n = first.len();
     s.get_range(&r, MIB, 100).await.unwrap();
     assert_eq!(t.file_requests().len(), n + 1, "no second migration");
-    assert_eq!(s.inner.cached(msg).unwrap().dc, 5);
+    assert_eq!(s.inner.cached(s.inner.channel, msg).unwrap().dc, 5);
     let _ = ch;
 }
 

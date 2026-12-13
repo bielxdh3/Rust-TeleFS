@@ -1,18 +1,24 @@
 //! Agent lifecycle against `FakeTransport` and a fake mounter: nothing is mounted, no network.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use telefs_agent::config::Paths;
+use telefs_agent::drive::{DriveRecord, FileKeyStore, load_drives, save_drives};
 use telefs_agent::mounter::{MountHandle, Mounter};
 use telefs_agent::{Agent, AgentDeps, Timings};
-use telefs_core::crypto::KdfParams;
-use telefs_core::volume::Volume;
+use telefs_core::crypto::{KdfParams, create_key};
+use telefs_core::storage::MemoryStorage;
+use telefs_core::volume::{Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
 use telefs_telegram::secrets::{ApiCreds, MemorySecretStore};
-use telefs_telegram::storage::TelegramStorage;
+use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotRef, SnapshotStore, encode};
+use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
+use telefs_telegram::transport::{ChannelRef, ChannelRoute, LoginToken, Transport};
+use tokio_util::sync::CancellationToken;
 
 type Vol = Volume<TelegramStorage<FakeTransport>>;
 type Ag = Agent<FakeTransport, FakeMounter>;
@@ -23,12 +29,14 @@ struct FakeMounter {
     mounted: Arc<Mutex<Vec<MountedRec>>>,
     /// How long each unmount blocks (a real unmount waits for open handles).
     unmount_delay: Arc<Mutex<Duration>>,
+    per_mount_unmount_delay: Arc<Mutex<BTreeMap<String, Duration>>>,
 }
 
 struct FakeHandle {
     point: String,
     unmounted: Arc<AtomicBool>,
     delay: Arc<Mutex<Duration>>,
+    per_mount_delay: Arc<Mutex<BTreeMap<String, Duration>>>,
 }
 
 impl MountHandle for FakeHandle {
@@ -37,7 +45,13 @@ impl MountHandle for FakeHandle {
     }
 
     fn unmount(&mut self, _t: Duration) -> bool {
-        let delay = *self.delay.lock().unwrap();
+        let delay = self
+            .per_mount_delay
+            .lock()
+            .unwrap()
+            .get(&self.point)
+            .copied()
+            .unwrap_or_else(|| *self.delay.lock().unwrap());
         std::thread::sleep(delay);
         self.unmounted.store(true, Ordering::SeqCst);
         true
@@ -55,7 +69,17 @@ impl Mounter<TelegramStorage<FakeTransport>> for FakeMounter {
             point: o.mount_point.clone(),
             unmounted: flag,
             delay: self.unmount_delay.clone(),
+            per_mount_delay: self.per_mount_unmount_delay.clone(),
         }))
+    }
+}
+
+impl FakeMounter {
+    fn set_unmount_delay(&self, mount_point: &str, delay: Duration) {
+        self.per_mount_unmount_delay
+            .lock()
+            .unwrap()
+            .insert(mount_point.to_owned(), delay);
     }
 }
 
@@ -67,10 +91,32 @@ struct Fx {
     agent: Arc<Ag>,
 }
 
+struct ObservedShutdownHandler {
+    agent: Arc<Ag>,
+    handled: Arc<AtomicBool>,
+}
+
+impl Handler for ObservedShutdownHandler {
+    async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+        let result = self.agent.handle(body).await;
+        self.handled.store(true, Ordering::SeqCst);
+        result
+    }
+
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.agent.subscribe()
+    }
+
+    fn shutdown_ack_sent(&self) {
+        self.agent.shutdown_ack_sent();
+    }
+}
+
 fn fast() -> Timings {
     Timings {
         tick: Duration::from_millis(20),
         snapshot_every: Duration::from_secs(3600),
+        remote_check_every: Duration::from_secs(3600),
         purge_every: Duration::from_secs(3600),
         shutdown_timeout: Duration::from_secs(10),
         kdf: KdfParams {
@@ -90,8 +136,8 @@ fn build(
     let agent = Agent::new(AgentDeps {
         transport: transport.clone(),
         creds: ApiCreds {
-            api_id: 1,
-            api_hash: "h".into(),
+            api_id: 12345,
+            api_hash: "0123456789abcdef0123456789abcdef".into(),
         },
         secrets: Arc::new(MemorySecretStore::new()),
         mounter: mounter.clone(),
@@ -269,6 +315,870 @@ async fn start_add_mount_write_upload_snapshot_shutdown() {
 }
 
 #[tokio::test]
+async fn a_new_pc_adopting_a_drive_restores_its_pinned_snapshot_before_mount() {
+    let owner = fixture(fast(), true).await;
+    let original = add(&owner.agent, "shared", "X:").await;
+    mount(&owner.agent, &original.id).await;
+    let local = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&local, "/remote.txt", b"from the other PC").await;
+    settled(&owner.agent, &original.id).await;
+    assert!(matches!(
+        ok(
+            &owner.agent,
+            RequestBody::SnapshotNow {
+                drive: original.id.clone()
+            }
+        )
+        .await,
+        ResponseBody::Snapshot(_)
+    ));
+    let saved = telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap();
+    let channel = saved[0].channel_id;
+    owner.agent.shutdown().await;
+
+    let new_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(new_pc.path().join("agent"));
+    let (agent, mounter) = build(&paths, &owner.transport, fast());
+    agent.start().await;
+    let adopted = match ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&agent, &adopted.id).await;
+
+    let restored = mounter.mounted.lock().unwrap()[0].1.clone();
+    let h = restored.open_file("/remote.txt").unwrap();
+    assert_eq!(
+        restored.read(h, 0, 100).await.unwrap(),
+        b"from the other PC"
+    );
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn damaged_latest_snapshot_records_the_fallback_head_as_the_restore_cursor() {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "shared", "X:").await;
+    mount(&owner.agent, &drive.id).await;
+    let volume = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/first.txt", b"first generation").await;
+    settled(&owner.agent, &drive.id).await;
+    ok(
+        &owner.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    write_file(&volume, "/second.txt", b"second generation").await;
+    settled(&owner.agent, &drive.id).await;
+    ok(
+        &owner.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    let record = telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap()[0].clone();
+    let channel = telefs_telegram::transport::ChannelRef {
+        id: record.channel_id,
+        access_hash: record.access_hash,
+    };
+    let storage = TelegramStorage::new(
+        owner.transport.clone(),
+        channel,
+        telefs_telegram::storage::StorageConfig::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let store = telefs_telegram::snapshot::SnapshotStore::new(storage, None);
+    let (latest_head_id, latest) = store.latest().await.unwrap().unwrap();
+    let fallback_head_id = latest.prev.as_ref().unwrap().0;
+    let accepted = owner
+        .transport
+        .get_message(channel, latest.snapshot.msg)
+        .await
+        .unwrap()
+        .unwrap();
+    owner
+        .transport
+        .corrupt_document(accepted.doc.unwrap().id, 60);
+    owner.agent.shutdown().await;
+
+    let new_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(new_pc.path().join("agent"));
+    let (agent, _) = build(&paths, &owner.transport, fast());
+    agent.start().await;
+    let adopted = match ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(record.channel_id),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(drive) => drive,
+        other => panic!("{other:?}"),
+    };
+    mount(&agent, &adopted.id).await;
+
+    let cursor: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(paths.drive_dir(&adopted.id).join("snapshot-state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cursor["head_message_id"].as_i64(),
+        Some(i64::from(fallback_head_id)),
+        "the cursor must name the head whose snapshot supplied the restored catalog; latest was {latest_head_id}"
+    );
+    agent.shutdown().await;
+}
+
+async fn remote_drive_with_snapshot() -> (Arc<FakeTransport>, i64) {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "shared", "X:").await;
+    mount(&owner.agent, &drive.id).await;
+    let local = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&local, "/remote.txt", b"from the other PC").await;
+    settled(&owner.agent, &drive.id).await;
+    ok(
+        &owner.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap()[0].channel_id;
+    owner.agent.shutdown().await;
+    (owner.transport, channel)
+}
+
+#[tokio::test]
+async fn snapshot_restore_does_not_replace_or_discard_incomplete_local_state() {
+    let (transport, channel) = remote_drive_with_snapshot().await;
+    let local = tempfile::tempdir().unwrap();
+    let paths = Paths::new(local.path().join("agent"));
+    let (agent, _) = build(&paths, &transport, fast());
+    agent.start().await;
+    let adopted = match ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    let root = paths.drive_dir(&adopted.id).join("vol");
+    let dirty = root.join("cache").join("unverified.bin");
+    std::fs::create_dir_all(dirty.parent().unwrap()).unwrap();
+    std::fs::write(&dirty, b"unverified local bytes").unwrap();
+
+    let error = agent
+        .handle(RequestBody::Mount { drive: adopted.id })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(std::fs::read(dirty).unwrap(), b"unverified local bytes");
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
+    let fx = fixture(fast(), true).await;
+    let chat = fx
+        .transport
+        .seed_channel("Archive", "ordinary user channel");
+    let (message_id, size) =
+        fx.transport
+            .seed_document(chat.channel.id, "notes.txt", b"read only".to_vec());
+    let mutations_before = [
+        "create_channel",
+        "send_text",
+        "send_document",
+        "delete_messages",
+    ]
+    .map(|op| fx.transport.calls(op));
+    let unimported = fx
+        .agent
+        .handle(RequestBody::ListImportedChatDocuments {
+            chat_id: chat.channel.id,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unimported.code, ErrorCode::NotFound);
+
+    let available = match ok(&fx.agent, RequestBody::ListAvailableChats).await {
+        ResponseBody::AvailableChats { chats } => chats,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        available,
+        vec![ChatInfo {
+            id: chat.channel.id,
+            title: "Archive".into(),
+            kind: ChatKind::Channel,
+        }]
+    );
+    assert_eq!(
+        ok(
+            &fx.agent,
+            RequestBody::ImportChat {
+                chat_id: chat.channel.id,
+            }
+        )
+        .await,
+        ResponseBody::ImportedChat(ImportedChatInfo {
+            id: chat.channel.id,
+            title: "Archive".into(),
+            kind: ChatKind::Channel,
+        })
+    );
+    assert_eq!(
+        ok(
+            &fx.agent,
+            RequestBody::ListImportedChatDocuments {
+                chat_id: chat.channel.id,
+            }
+        )
+        .await,
+        ResponseBody::ChatDocuments {
+            documents: vec![ChatDocumentInfo {
+                message_id,
+                name: "notes.txt".into(),
+                size,
+            }],
+        }
+    );
+    assert_eq!(
+        ok(&fx.agent, RequestBody::ListImportedChats).await,
+        ResponseBody::ImportedChats {
+            drives: vec![ImportedChatInfo {
+                id: chat.channel.id,
+                title: "Archive".into(),
+                kind: ChatKind::Channel,
+            }],
+        }
+    );
+    assert_eq!(
+        [
+            "create_channel",
+            "send_text",
+            "send_document",
+            "delete_messages"
+        ]
+        .map(|op| fx.transport.calls(op)),
+        mutations_before,
+        "listing and importing never create, send, or delete Telegram messages"
+    );
+
+    let dialog_reads = fx.transport.calls("list_dialogs");
+    let (restarted, _) = build(&fx.paths, &fx.transport, fast());
+    restarted.start().await;
+    assert_eq!(
+        fx.transport.calls("list_dialogs"),
+        dialog_reads,
+        "restarting never scans conversations automatically"
+    );
+    assert_eq!(
+        ok(&restarted, RequestBody::ListImportedChats).await,
+        ResponseBody::ImportedChats {
+            drives: vec![ImportedChatInfo {
+                id: chat.channel.id,
+                title: "Archive".into(),
+                kind: ChatKind::Channel,
+            }],
+        }
+    );
+    fx.agent.shutdown().await;
+    restarted.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_restart() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "scheduled", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let baseline = fx.transport.calls("send_text");
+
+    let updated = ok(
+        &fx.agent,
+        RequestBody::SetSnapshotInterval {
+            drive: drive.id.clone(),
+            interval_secs: 300,
+        },
+    )
+    .await;
+    assert!(matches!(
+        updated,
+        ResponseBody::Drive(DriveInfo {
+            snapshot_interval_secs: 300,
+            ..
+        })
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(299)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(fx.transport.calls("send_text"), baseline);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    eventually("the configured snapshot interval", || async {
+        fx.transport.calls("send_text") > baseline
+    })
+    .await;
+    fx.agent.shutdown().await;
+
+    let (restarted, _) = build(&fx.paths, &fx.transport, fast());
+    let ResponseBody::Drives { drives } = ok(&restarted, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives[0].snapshot_interval_secs, 300);
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn folder_channel_routes_uploads_and_restore_on_a_new_pc() {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "shared", "X:").await;
+    mount(&owner.agent, &drive.id).await;
+    let volume = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    volume.mkdir("/Archive/Sub").unwrap();
+    let archive = owner
+        .transport
+        .seed_channel("Archive", "existing user channel");
+    let primary =
+        telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap()[0].channel_id;
+
+    let available = match ok(&owner.agent, RequestBody::ListAvailableChats).await {
+        ResponseBody::AvailableChats { chats } => chats,
+        other => panic!("{other:?}"),
+    };
+    let selected = available
+        .into_iter()
+        .find(|chat| chat.title == "Archive")
+        .unwrap();
+    let mapped = ok(
+        &owner.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(selected.id),
+        },
+    )
+    .await;
+    assert!(matches!(mapped, ResponseBody::FolderChannels { .. }));
+    let h = volume.create("/Archive/Sub/file.txt").unwrap();
+    volume.write(h, 0, b"routed folder bytes").await.unwrap();
+    volume.close(h).unwrap();
+    settled(&owner.agent, &drive.id).await;
+    assert!(
+        owner
+            .transport
+            .message_ids(archive.channel.id)
+            .iter()
+            .any(|id| owner
+                .transport
+                .document_bytes(archive.channel.id, *id)
+                .is_some_and(|bytes| bytes == b"routed folder bytes"))
+    );
+    assert!(!owner.transport.message_ids(primary).iter().any(|id| {
+        owner
+            .transport
+            .document_bytes(primary, *id)
+            .is_some_and(|bytes| bytes == b"routed folder bytes")
+    }));
+    ok(
+        &owner.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    owner.agent.shutdown().await;
+
+    let new_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(new_pc.path().join("agent"));
+    let (agent, mounter) = build(&paths, &owner.transport, fast());
+    agent.start().await;
+    let adopted = match ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(primary),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&agent, &adopted.id).await;
+    let restored = mounter.mounted.lock().unwrap()[0].1.clone();
+    let h = restored.open_file("/Archive/Sub/file.txt").unwrap();
+    assert_eq!(
+        restored.read(h, 0, 100).await.unwrap(),
+        b"routed folder bytes"
+    );
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn folder_channel_mapping_follows_renames_without_binding_a_reused_name() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "routed", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let archive = fx
+        .transport
+        .seed_channel("Archive", "selected existing channel");
+    let primary = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
+    let chats = match ok(&fx.agent, RequestBody::ListAvailableChats).await {
+        ResponseBody::AvailableChats { chats } => chats,
+        other => panic!("{other:?}"),
+    };
+    let selected = chats
+        .into_iter()
+        .find(|chat| chat.title == "Archive")
+        .unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(selected.id),
+        },
+    )
+    .await;
+
+    volume.rename("/Archive", "/Renamed", false).unwrap();
+    volume.mkdir("/Archive").unwrap();
+    write_file(&volume, "/Renamed/keeps-route.txt", b"renamed root route").await;
+    write_file(&volume, "/Archive/uses-primary.txt", b"new root is unbound").await;
+    settled(&fx.agent, &drive.id).await;
+
+    let contains = |channel: i64, bytes: &[u8]| {
+        fx.transport.message_ids(channel).iter().any(|id| {
+            fx.transport
+                .document_bytes(channel, *id)
+                .is_some_and(|body| body == bytes)
+        })
+    };
+    assert!(contains(archive.channel.id, b"renamed root route"));
+    assert!(!contains(primary, b"renamed root route"));
+    assert!(contains(primary, b"new root is unbound"));
+    assert!(!contains(archive.channel.id, b"new root is unbound"));
+    assert!(matches!(
+        ok(
+            &fx.agent,
+            RequestBody::ListFolderChannels {
+                drive: drive.id.clone(),
+            },
+        )
+        .await,
+        ResponseBody::FolderChannels { mappings, .. }
+            if mappings.iter().any(|mapping| mapping.folder == "/Renamed")
+                && mappings.iter().all(|mapping| mapping.folder != "/Archive")
+    ));
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn remapping_a_renamed_folder_replaces_its_old_node_route() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "routed", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let first_channel = fx.transport.seed_channel("first", "first route").channel;
+    let second_channel = fx.transport.seed_channel("second", "second route").channel;
+    let chats = match ok(&fx.agent, RequestBody::ListAvailableChats).await {
+        ResponseBody::AvailableChats { chats } => chats,
+        other => panic!("{other:?}"),
+    };
+    let first_chat = chats.iter().find(|item| item.title == "first").unwrap().id;
+    assert_eq!(first_chat, first_channel.id);
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(first_chat),
+        },
+    )
+    .await;
+
+    volume.rename("/Archive", "/Alpha", false).unwrap();
+    let second_chat = chats.iter().find(|item| item.title == "second").unwrap().id;
+    assert_eq!(second_chat, second_channel.id);
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Alpha".into(),
+            chat_id: Some(second_chat),
+        },
+    )
+    .await;
+    write_file(&volume, "/Alpha/new-route.txt", b"route must change").await;
+    settled(&fx.agent, &drive.id).await;
+
+    let has_file = |channel: i64| {
+        fx.transport.message_ids(channel).iter().any(|id| {
+            fx.transport
+                .document_bytes(channel, *id)
+                .is_some_and(|bytes| bytes == b"route must change")
+        })
+    };
+    assert!(has_file(second_channel.id));
+    assert!(!has_file(first_channel.id));
+    let ResponseBody::FolderChannels { mappings, .. } = ok(
+        &fx.agent,
+        RequestBody::ListFolderChannels {
+            drive: drive.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(mappings.len(), 1);
+    assert_eq!(mappings[0].folder, "/Alpha");
+    assert_eq!(mappings[0].channel_id, second_channel.id);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_newer_remote_snapshot_keeps_the_local_edit_as_a_conflict_copy() {
+    let base = fixture(fast(), true).await;
+    let original = add(&base.agent, "shared", "X:").await;
+    mount(&base.agent, &original.id).await;
+    let original_volume = base.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&original_volume, "/base.txt", b"common base").await;
+    settled(&base.agent, &original.id).await;
+    ok(
+        &base.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let primary =
+        telefs_agent::drive::load_drives(&base.paths.drives_file()).unwrap()[0].channel_id;
+
+    let first_dir = tempfile::tempdir().unwrap();
+    let first_paths = Paths::new(first_dir.path().join("agent"));
+    let mut first_timings = fast();
+    first_timings.remote_check_every = Duration::from_millis(20);
+    let (first, first_mounter) = build(&first_paths, &base.transport, first_timings);
+    first.start().await;
+    let first_drive = match ok(
+        &first,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared-first".into(),
+            channel: Some(primary),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(drive) => drive,
+        other => panic!("{other:?}"),
+    };
+    mount(&first, &first_drive.id).await;
+    let second_dir = tempfile::tempdir().unwrap();
+    let second_paths = Paths::new(second_dir.path().join("agent"));
+    let (second, second_mounter) = build(&second_paths, &base.transport, fast());
+    second.start().await;
+    let second_drive = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared-second".into(),
+            channel: Some(primary),
+            options: opts("Z:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(drive) => drive,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &second_drive.id).await;
+
+    // Both clients loaded the same base. The second publishes first.
+    let first_volume = first_mounter.mounted.lock().unwrap()[0].1.clone();
+    let second_volume = second_mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&first_volume, "/local-edit.txt", b"local edit to preserve").await;
+    write_file(&second_volume, "/remote-edit.txt", b"newer remote edit").await;
+    settled(&first, &first_drive.id).await;
+    settled(&second, &second_drive.id).await;
+    ok(
+        &second,
+        RequestBody::SnapshotNow {
+            drive: second_drive.id.clone(),
+        },
+    )
+    .await;
+
+    let conflict_root = first_paths.drive_dir(&first_drive.id).join("conflicts");
+    eventually(
+        "the remote snapshot watcher to preserve the local catalog",
+        || async { conflict_root.exists() },
+    )
+    .await;
+    let conflict_copy_count = || {
+        std::fs::read_dir(&conflict_root)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter(|entry| entry.path().join("catalog.db").exists())
+                    .count()
+            })
+            .unwrap_or_default()
+    };
+    eventually("a complete initial conflict copy", || async {
+        conflict_copy_count() > 0
+    })
+    .await;
+    let copies_before_unchanged_checks = conflict_copy_count();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        conflict_copy_count(),
+        copies_before_unchanged_checks,
+        "repeated checks without catalog or route changes should reuse the conflict copy"
+    );
+
+    let head_posts_before_conflict = base.transport.calls("send_text");
+    let result = first
+        .handle(RequestBody::SnapshotNow {
+            drive: first_drive.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(result.code, ErrorCode::Conflict);
+    assert_eq!(
+        base.transport.calls("send_text"),
+        head_posts_before_conflict,
+        "the stale client does not publish a replacement head"
+    );
+
+    first_volume
+        .rename("/local-edit.txt", "/renamed-local-edit.txt", false)
+        .unwrap();
+    let conflict_catalog = |path: &std::path::Path| {
+        Volume::open(
+            path,
+            Arc::new(TelegramStorage::new(
+                base.transport.clone(),
+                telefs_telegram::transport::ChannelRef {
+                    id: primary,
+                    access_hash: primary * 7,
+                },
+                telefs_telegram::storage::StorageConfig::default(),
+                tokio_util::sync::CancellationToken::new(),
+            )),
+            telefs_agent::drive::volume_config(1 << 20),
+        )
+        .unwrap()
+    };
+    eventually(
+        "a conflict copy containing the metadata-only rename",
+        || async {
+            std::fs::read_dir(&conflict_root).ok().is_some_and(|dirs| {
+                dirs.filter_map(|entry| entry.ok()).any(|entry| {
+                    let path = entry.path();
+                    path.join("catalog.db").exists()
+                        && conflict_catalog(&path)
+                            .stat("/renamed-local-edit.txt")
+                            .is_ok()
+                })
+            })
+        },
+    )
+    .await;
+
+    let conflict_dirs: Vec<_> = std::fs::read_dir(&conflict_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert!(conflict_dirs.len() >= 2);
+    let old_catalog = conflict_dirs
+        .iter()
+        .find(|path| conflict_catalog(path).stat("/local-edit.txt").is_ok())
+        .unwrap();
+    let refreshed_catalog = conflict_dirs
+        .iter()
+        .find(|path| {
+            conflict_catalog(path)
+                .stat("/renamed-local-edit.txt")
+                .is_ok()
+        })
+        .unwrap();
+    assert_ne!(old_catalog, refreshed_catalog);
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(old_catalog.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["complete"], true);
+    assert_ne!(
+        manifest["base_head_message_id"],
+        manifest["remote_head_message_id"]
+    );
+    let conflict_volume = conflict_catalog(old_catalog);
+    let h = conflict_volume.open_file("/local-edit.txt").unwrap();
+    assert_eq!(
+        conflict_volume.read(h, 0, 100).await.unwrap(),
+        b"local edit to preserve"
+    );
+    conflict_volume.close(h).unwrap();
+    assert!(conflict_volume.open_file("/remote-edit.txt").is_err());
+
+    let attribute_handle = first_volume.open_file("/renamed-local-edit.txt").unwrap();
+    first_volume
+        .set_times(attribute_handle, None, None, Some(987_654_321))
+        .unwrap();
+    eventually(
+        "a conflict copy with only the access-time change",
+        || async {
+            std::fs::read_dir(&conflict_root).ok().is_some_and(|dirs| {
+                dirs.filter_map(|entry| entry.ok()).any(|entry| {
+                    let path = entry.path();
+                    path.join("catalog.db").exists()
+                        && conflict_catalog(&path)
+                            .stat("/renamed-local-edit.txt")
+                            .is_ok_and(|node| node.atime_ms == 987_654_321)
+                })
+            })
+        },
+    )
+    .await;
+    let copies_after_atime = conflict_copy_count();
+
+    first_volume.set_readonly(attribute_handle, true).unwrap();
+    eventually("a conflict copy with only the read-only change", || async {
+        std::fs::read_dir(&conflict_root).ok().is_some_and(|dirs| {
+            dirs.filter_map(|entry| entry.ok()).any(|entry| {
+                let path = entry.path();
+                path.join("catalog.db").exists()
+                    && conflict_catalog(&path)
+                        .stat("/renamed-local-edit.txt")
+                        .is_ok_and(|node| node.readonly)
+            })
+        })
+    })
+    .await;
+    assert!(
+        conflict_copy_count() > copies_after_atime,
+        "a read-only-only change must use a new conflict identity"
+    );
+    first_volume.close(attribute_handle).unwrap();
+
+    base.agent.shutdown().await;
+    first.shutdown().await;
+    second.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_crash_after_publish_reconciles_its_pending_local_snapshot() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "snapshot recovery", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/base.txt", b"base").await;
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    let record = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].clone();
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        telefs_telegram::transport::ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        },
+        telefs_telegram::storage::StorageConfig::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let store = telefs_telegram::snapshot::SnapshotStore::new(storage, None);
+    let (base_head_id, _) = store.latest().await.unwrap().unwrap();
+    let base_catalog_hash = blake3::hash(&store.restore().await.unwrap())
+        .to_hex()
+        .to_string();
+
+    write_file(&volume, "/new.txt", b"published before the simulated crash").await;
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    let (published_head_id, _) = store.latest().await.unwrap().unwrap();
+    assert_ne!(published_head_id, base_head_id);
+    let published_bytes = store.restore().await.unwrap();
+    let hash = blake3::hash(&published_bytes).to_hex().to_string();
+    let drive_root = fx.paths.drive_dir(&drive.id);
+    std::fs::write(
+        drive_root.join("snapshot-state.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "head_message_id": base_head_id,
+            "catalog_hash": base_catalog_hash,
+            "observed_remote_head_id": null,
+            "conflict_catalog_hash": null,
+            "conflict_confirmed_bytes": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        drive_root.join("snapshot-publish.pending.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1,
+            "base_head_id": base_head_id,
+            "export_ms": 123,
+            "catalog_hash": hash,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let response = ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(response, ResponseBody::Snapshot(_)));
+    assert!(
+        !drive_root.join("conflicts").exists(),
+        "the local copy of its own published snapshot must not be reported as a conflict"
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn drives_need_a_login_and_unique_mount_points() {
     let fx = fixture(fast(), false).await;
     let e = fx
@@ -376,6 +1286,344 @@ async fn concurrent_drive_adds_are_all_persisted() {
 }
 
 #[tokio::test]
+async fn a_failed_add_drive_write_does_not_leave_a_ghost_drive_or_block_retry() {
+    let fx = fixture(fast(), true).await;
+    let save_blocker = fx.paths.drives_file().with_extension("json.tmp");
+    std::fs::create_dir_all(save_blocker.parent().unwrap()).unwrap();
+    std::fs::create_dir(&save_blocker).unwrap();
+
+    let request = || {
+        RequestBody::AddDrive(AddDrive {
+            name: "retry me".into(),
+            channel: None,
+            options: opts("M:"),
+        })
+    };
+    let error = fx.agent.handle(request()).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Internal);
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert!(
+        drives.is_empty(),
+        "failed persistence must not keep the drive registered"
+    );
+    assert!(
+        fx.transport.owned_channels().await.unwrap().is_empty(),
+        "a failed add must compensate its newly created remote channel"
+    );
+
+    std::fs::remove_dir(&save_blocker).unwrap();
+    let retry = fx.agent.handle(request()).await;
+    assert!(
+        retry.is_ok(),
+        "the same add must be retryable after storage recovers"
+    );
+    let channels = fx.transport.owned_channels().await.unwrap();
+    let stored = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(
+        channels.len(),
+        1,
+        "only the registered drive channel remains"
+    );
+    assert_eq!(stored.len(), 1);
+    assert_eq!(channels[0].channel.id, stored[0].channel_id);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_add_never_deletes_a_channel_another_request_already_registered() {
+    let fx = fixture(fast(), true).await;
+    // Request A creates a channel and stalls right after it becomes discoverable.
+    let (reached, release) = fx.transport.pause_next_create_channel();
+    let agent = fx.agent.clone();
+    let creating = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::AddDrive(AddDrive {
+                name: "fresh".into(),
+                channel: None,
+                options: opts("M1:"),
+            }))
+            .await
+    });
+    reached.notified().await;
+
+    // Request B adopts that channel and registers it first.
+    let found = fx.transport.owned_channels().await.unwrap();
+    assert_eq!(found.len(), 1);
+    let channel_id = found[0].channel.id;
+    ok(
+        &fx.agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "adopted".into(),
+            channel: Some(channel_id),
+            options: opts("M2:"),
+        }),
+    )
+    .await;
+
+    // A resumes: its registration now conflicts and must not touch B's channel.
+    release.notify_one();
+    let error = creating.await.unwrap().unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    let channels = fx.transport.owned_channels().await.unwrap();
+    assert_eq!(
+        channels.len(),
+        1,
+        "the channel of the registered drive must survive the failed add"
+    );
+    let stored = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].channel_id, channel_id);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn adopting_an_existing_channel_restores_the_remote_catalog_on_first_mount() {
+    fn catalog_has_keep_file(bytes: &[u8]) -> bool {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("catalog.db"), bytes).unwrap();
+        Volume::open(
+            root.path(),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap()
+        .stat("/keep.txt")
+        .is_ok()
+    }
+
+    let fx = fixture(fast(), true).await;
+    let original = add(&fx.agent, "original", "X:").await;
+    mount(&fx.agent, &original.id).await;
+    let original_volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(
+        &original_volume,
+        "/keep.txt",
+        b"remote catalog must survive adoption",
+    )
+    .await;
+    settled(&fx.agent, &original.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+
+    let record = telefs_agent::drive::load_drives(&fx.paths.drives_file())
+        .unwrap()
+        .remove(0);
+    let channel = ChannelRef {
+        id: record.channel_id,
+        access_hash: record.access_hash,
+    };
+    let store = || {
+        SnapshotStore::new(
+            TelegramStorage::new(
+                fx.transport.clone(),
+                channel,
+                StorageConfig::default(),
+                CancellationToken::new(),
+            ),
+            None,
+        )
+    };
+    let before = store().restore().await.unwrap();
+    assert!(
+        catalog_has_keep_file(&before),
+        "the remote snapshot starts with the file"
+    );
+
+    let adopter_paths = Paths::new(fx._dir.path().join("adopter"));
+    let (adopter, _) = build(&adopter_paths, &fx.transport, fast());
+    adopter.start().await;
+    let ResponseBody::Drive(adopted) = ok(
+        &adopter,
+        RequestBody::AddDrive(AddDrive {
+            name: "adopted".into(),
+            channel: Some(channel.id),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    else {
+        panic!("expected adopted drive");
+    };
+
+    let mount = adopter
+        .handle(RequestBody::Mount {
+            drive: adopted.id.clone(),
+        })
+        .await;
+    if mount.is_ok() {
+        ok(
+            &adopter,
+            RequestBody::SnapshotNow {
+                drive: adopted.id.clone(),
+            },
+        )
+        .await;
+    }
+    let after = store().restore().await.unwrap();
+    let preserved = catalog_has_keep_file(&after);
+    let mount_error = mount.err().map(|e| e.code);
+
+    adopter.shutdown().await;
+    fx.agent.shutdown().await;
+
+    assert!(
+        preserved,
+        "mounting an adopted channel without restore must not publish an empty catalog"
+    );
+    assert_eq!(
+        mount_error, None,
+        "the first mount restores the remote catalog instead of starting empty"
+    );
+}
+
+#[tokio::test]
+async fn a_telegram_channel_cannot_back_two_local_drives() {
+    let fx = fixture(fast(), true).await;
+    add(&fx.agent, "first", "X:").await;
+    let channel_id =
+        telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
+
+    let error = fx
+        .agent
+        .handle(RequestBody::AddDrive(AddDrive {
+            name: "duplicate".into(),
+            channel: Some(channel_id),
+            options: opts("Y:"),
+        }))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Conflict);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_drive_removal_persistence_keeps_the_drive_registered() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    let path = fx.paths.drives_file();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    let error = fx
+        .agent
+        .handle(RequestBody::RemoveDrive {
+            drive: d.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    fx.agent.shutdown().await;
+
+    assert_eq!(error.code, ErrorCode::Internal);
+    assert_eq!(drives.len(), 1, "a failed save must roll back removal");
+    assert_eq!(drives[0].id, d.id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starting_phone_auth_cancels_the_previous_qr_task() {
+    let fx = fixture(fast(), true).await;
+    ok(&fx.agent, RequestBody::AuthStartQr).await;
+    eventually("QR auth to become pending", || async {
+        matches!(
+            ok(&fx.agent, RequestBody::AuthStatus).await,
+            ResponseBody::Auth(AuthInfo::QrPending { .. })
+        )
+    })
+    .await;
+
+    ok(
+        &fx.agent,
+        RequestBody::AuthRequestCode {
+            phone: Secret::new("+15550000000"),
+        },
+    )
+    .await;
+    fx.transport
+        .push_export(Ok(LoginToken::Success { dc: Some(4) }));
+    fx.transport.trigger_login_update();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let state = match ok(&fx.agent, RequestBody::AuthStatus).await {
+        ResponseBody::Auth(state) => state,
+        other => panic!("{other:?}"),
+    };
+    fx.agent.shutdown().await;
+
+    assert_eq!(state, AuthInfo::CodeSent);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logout_cancels_the_previous_qr_task() {
+    let fx = fixture(fast(), true).await;
+    ok(&fx.agent, RequestBody::AuthStartQr).await;
+    eventually("QR auth to become pending", || async {
+        matches!(
+            ok(&fx.agent, RequestBody::AuthStatus).await,
+            ResponseBody::Auth(AuthInfo::QrPending { .. })
+        )
+    })
+    .await;
+
+    ok(&fx.agent, RequestBody::AuthLogout).await;
+    fx.transport
+        .push_export(Ok(LoginToken::Success { dc: Some(4) }));
+    fx.transport.trigger_login_update();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let state = match ok(&fx.agent, RequestBody::AuthStatus).await {
+        ResponseBody::Auth(state) => state,
+        other => panic!("{other:?}"),
+    };
+    fx.agent.shutdown().await;
+
+    assert_eq!(state, AuthInfo::LoggedOut);
+}
+
+#[tokio::test]
+async fn unmount_waits_for_a_manual_snapshot_to_finish() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    fx.transport.set_latency(Duration::from_millis(300));
+
+    let agent = fx.agent.clone();
+    let id = d.id.clone();
+    let snapshot =
+        tokio::spawn(async move { agent.handle(RequestBody::SnapshotNow { drive: id }).await });
+    eventually("manual snapshot upload to start", || async {
+        fx.transport.in_flight("send_document") > 0
+    })
+    .await;
+
+    let agent = fx.agent.clone();
+    let id = d.id.clone();
+    let mut unmount =
+        tokio::spawn(async move { agent.handle(RequestBody::Unmount { drive: id }).await });
+    let (returned_before_snapshot, unmount_result) =
+        match tokio::time::timeout(Duration::from_millis(50), &mut unmount).await {
+            Ok(result) => (true, result.unwrap()),
+            Err(_) => (false, unmount.await.unwrap()),
+        };
+    let snapshot_result = snapshot.await.unwrap();
+    fx.agent.shutdown().await;
+
+    assert!(snapshot_result.is_ok());
+    assert!(unmount_result.is_ok());
+    assert!(
+        !returned_before_snapshot,
+        "unmount must wait for an in-flight manual publish before the drive can be restored"
+    );
+}
+
+#[tokio::test]
 async fn shutdown_flushes_pending_uploads_before_unmounting() {
     let mut t = fast();
     t.tick = Duration::from_secs(3600); // only the shutdown flush may upload
@@ -398,7 +1646,7 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         RequestBody::SetEncryption {
             drive: d.id.clone(),
             enabled: true,
-            password: Secret::new("pw1"),
+            password: Secret::new("password1"),
         },
     )
     .await
@@ -435,15 +1683,15 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         &a2,
         RequestBody::ChangePassword {
             drive: d.id.clone(),
-            old: Secret::new("pw1"),
-            new: Secret::new("pw2"),
+            old: Secret::new("password1"),
+            new: Secret::new("password2"),
         },
     )
     .await;
     assert_eq!(
         a2.handle(RequestBody::UnlockDrive {
             drive: d.id.clone(),
-            password: Secret::new("pw1")
+            password: Secret::new("password1")
         })
         .await
         .unwrap_err()
@@ -455,7 +1703,7 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         &a2,
         RequestBody::UnlockDrive {
             drive: d.id.clone(),
-            password: Secret::new("pw2"),
+            password: Secret::new("password2"),
         },
     )
     .await;
@@ -475,7 +1723,7 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         &a3,
         RequestBody::UnlockDrive {
             drive: d.id.clone(),
-            password: Secret::new("pw2"),
+            password: Secret::new("password2"),
         },
     )
     .await;
@@ -492,6 +1740,244 @@ async fn encryption_locks_the_drive_and_keeps_plaintext_off_the_remote() {
         ErrorCode::Conflict
     );
     a3.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabling_encryption_cannot_race_an_unlock() {
+    let mut timings = fast();
+    timings.kdf = KdfParams {
+        memory_kib: 32 * 1024,
+        iterations: 10,
+        parallelism: 1,
+    };
+    let fx = fixture(timings, true).await;
+    let d = add(&fx.agent, "secret", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetEncryption {
+            drive: d.id.clone(),
+            enabled: true,
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+
+    let agent = fx.agent.clone();
+    let drive = d.id.clone();
+    let unlock = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::UnlockDrive {
+                drive,
+                password: Secret::new("password1"),
+            })
+            .await
+    });
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    ok(
+        &fx.agent,
+        RequestBody::SetEncryption {
+            drive: d.id.clone(),
+            enabled: false,
+            password: Secret::default(),
+        },
+    )
+    .await;
+    assert!(unlock.await.unwrap().is_ok());
+
+    mount(&fx.agent, &d.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/race.txt", b"ENCRYPTION-DISABLE-RACE").await;
+    settled(&fx.agent, &d.id).await;
+    let plaintext_is_remote = remote_contains(&fx, b"ENCRYPTION-DISABLE-RACE");
+    fx.agent.shutdown().await;
+
+    assert!(
+        plaintext_is_remote,
+        "an unlock that raced with disabling encryption must not leave a key active"
+    );
+}
+
+#[tokio::test]
+async fn a_new_pc_unlocks_the_existing_master_key_before_restoring() {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "secret", "X:").await;
+    ok(
+        &owner.agent,
+        RequestBody::SetEncryption {
+            drive: drive.id.clone(),
+            enabled: true,
+            password: Secret::new("same-password"),
+        },
+    )
+    .await;
+    mount(&owner.agent, &drive.id).await;
+    let local = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&local, "/secret.txt", b"shared encrypted catalog").await;
+    settled(&owner.agent, &drive.id).await;
+    ok(
+        &owner.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap()[0].channel_id;
+    owner.agent.shutdown().await;
+
+    let new_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(new_pc.path().join("agent"));
+    let (agent, mounter) = build(&paths, &owner.transport, fast());
+    agent.start().await;
+    let adopted = match ok(
+        &agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "secret".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(drive) => drive,
+        other => panic!("{other:?}"),
+    };
+    ok(
+        &agent,
+        RequestBody::SetEncryption {
+            drive: adopted.id.clone(),
+            enabled: true,
+            password: Secret::new("same-password"),
+        },
+    )
+    .await;
+    mount(&agent, &adopted.id).await;
+    let restored = mounter.mounted.lock().unwrap()[0].1.clone();
+    let handle = restored.open_file("/secret.txt").unwrap();
+    assert_eq!(
+        restored.read(handle, 0, 100).await.unwrap(),
+        b"shared encrypted catalog"
+    );
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn mounting_legacy_encrypted_snapshot_keeps_local_trusted_folder_routes() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::new(root.path().join("agent"));
+    let mount_point = root.path().join("mount");
+    std::fs::create_dir(&mount_point).unwrap();
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let primary = transport
+        .seed_channel("volume", "telefs-volume:1:legacy")
+        .channel;
+    let trusted_channel = transport.seed_channel("trusted", "local mapping").channel;
+    let forged_channel = transport
+        .seed_channel("forged", "editable head mapping")
+        .channel;
+    let local_routes = RemoteRouting {
+        folder_channels: std::collections::BTreeMap::from([(
+            "mapped".into(),
+            ChannelRoute {
+                dialog_id: trusted_channel.id,
+                channel: trusted_channel,
+                node_id: Some(4),
+            },
+        )]),
+        known_channels: vec![trusted_channel],
+    };
+    let forged_routes = RemoteRouting {
+        folder_channels: std::collections::BTreeMap::from([(
+            "mapped".into(),
+            ChannelRoute {
+                dialog_id: forged_channel.id,
+                channel: forged_channel,
+                node_id: Some(4),
+            },
+        )]),
+        known_channels: vec![forged_channel],
+    };
+
+    let drive_id = "0123456789abcdef";
+    let key = create_key(
+        &FileKeyStore(paths.drive_dir(drive_id).join("key.bin")),
+        "legacy-password",
+        fast().kdf,
+    )
+    .unwrap();
+    save_drives(
+        &paths.drives_file(),
+        &[DriveRecord {
+            id: drive_id.into(),
+            name: "legacy encrypted".into(),
+            channel_id: primary.id,
+            access_hash: primary.access_hash,
+            options: opts(mount_point.to_str().unwrap()),
+            encrypted: true,
+            snapshot_interval_secs: 3600,
+            encrypted_data: true,
+            folder_channels: local_routes.folder_channels.clone(),
+            known_channels: local_routes.known_channels.clone(),
+        }],
+    )
+    .unwrap();
+
+    let catalog_dir = tempfile::tempdir().unwrap();
+    let catalog = Volume::open(
+        catalog_dir.path(),
+        Arc::new(MemoryStorage::new()),
+        VolumeConfig::default(),
+    )
+    .unwrap();
+    catalog.mkdir("/mapped").unwrap();
+    let catalog_path = catalog_dir.path().join("legacy-catalog.db");
+    catalog.export_catalog(&catalog_path).unwrap();
+    drop(catalog);
+    let catalog_bytes = std::fs::read(catalog_path).unwrap();
+    let encrypted = encode(&catalog_bytes, Some(&key)).unwrap();
+    let (snapshot_message, _) =
+        transport.seed_document(primary.id, "legacy snapshot", encrypted.clone());
+    let head = Head {
+        v: 1,
+        seq: 1,
+        time: 1,
+        snapshot: SnapshotRef {
+            msg: snapshot_message,
+            len: encrypted.len() as u64,
+            b3: blake3::hash(&encrypted).to_hex().to_string(),
+            taken_ms: 0,
+        },
+        encrypted: true,
+        prev: None,
+        routing: forged_routes,
+        prev_routing: RemoteRouting::default(),
+        key_envelope: None,
+    };
+    let text = format!("telefs:1 head {}", serde_json::to_string(&head).unwrap());
+    let head_message = transport.send_text(primary, &text).await.unwrap();
+    transport
+        .pin_message(primary, head_message.id)
+        .await
+        .unwrap();
+
+    let (agent, _) = build(&paths, &transport, fast());
+    agent.start().await;
+    ok(
+        &agent,
+        RequestBody::UnlockDrive {
+            drive: drive_id.into(),
+            password: Secret::new("legacy-password"),
+        },
+    )
+    .await;
+    mount(&agent, drive_id).await;
+
+    let restored = load_drives(&paths.drives_file()).unwrap().pop().unwrap();
+    assert_eq!(restored.folder_channels, local_routes.folder_channels);
+    assert_eq!(restored.known_channels, local_routes.known_channels);
+    agent.shutdown().await;
 }
 
 #[tokio::test]
@@ -567,6 +2053,443 @@ async fn restore_catalog_needs_a_stopped_drive_with_nothing_pending() {
         "the restored catalog has the file"
     );
     fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_restore_persists_snapshot_routes_for_the_next_mount() {
+    let fx = fixture(fast(), true).await;
+    let mapped = fx
+        .transport
+        .seed_channel("mapped", "ordinary mapped channel")
+        .channel;
+    let mount_point = fx._dir.path().join("routed-mount");
+    std::fs::create_dir(&mount_point).unwrap();
+    let drive = add(&fx.agent, "routed", mount_point.to_str().unwrap()).await;
+    mount(&fx.agent, &drive.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    vol.mkdir("/mapped").unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/mapped".into(),
+            chat_id: Some(mapped.id),
+        },
+    )
+    .await;
+    write_file(&vol, "/mapped/notes.txt", b"read from mapped channel").await;
+    settled(&fx.agent, &drive.id).await;
+    assert!(
+        !fx.transport.message_ids(mapped.id).is_empty(),
+        "the file part must be stored in the mapped channel"
+    );
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.agent.shutdown().await;
+
+    // Model a new/stale local registry which has the catalog but not its snapshot routes.
+    let mut records = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    let (channel_id, access_hash) = {
+        let record = records
+            .iter_mut()
+            .find(|record| record.id == drive.id)
+            .unwrap();
+        record.folder_channels.clear();
+        record.known_channels.clear();
+        (record.channel_id, record.access_hash)
+    };
+    telefs_agent::drive::save_drives(&fx.paths.drives_file(), &records).unwrap();
+    let channel = telefs_telegram::transport::ChannelRef {
+        id: channel_id,
+        access_hash,
+    };
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        channel,
+        telefs_telegram::storage::StorageConfig::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let expected_head_id = telefs_telegram::snapshot::SnapshotStore::new(storage, None)
+        .latest()
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("snapshot-state.json")).unwrap();
+
+    let (restored, _mounter) = build(&fx.paths, &fx.transport, fast());
+    restored.start().await;
+    assert_eq!(
+        ok(
+            &restored,
+            RequestBody::RestoreCatalog {
+                drive: drive.id.clone(),
+            },
+        )
+        .await,
+        ResponseBody::Ack
+    );
+    let ResponseBody::FolderChannels { mappings, .. } = ok(
+        &restored,
+        RequestBody::ListFolderChannels {
+            drive: drive.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(
+        mappings,
+        vec![FolderChannelInfo {
+            folder: "/mapped".into(),
+            chat_id: mapped.id,
+            channel_id: mapped.id,
+        }]
+    );
+    let cursor: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fx.paths.drive_dir(&drive.id).join("snapshot-state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cursor["head_message_id"].as_i64(),
+        Some(i64::from(expected_head_id))
+    );
+    restored.shutdown().await;
+
+    let (remounted, mounter) = build(&fx.paths, &fx.transport, fast());
+    remounted.start().await;
+    let ResponseBody::FolderChannels {
+        mappings: persisted,
+        ..
+    } = ok(
+        &remounted,
+        RequestBody::ListFolderChannels {
+            drive: drive.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(persisted, mappings, "restored routes must survive restart");
+    mount(&remounted, &drive.id).await;
+    let restored_vol = mounter.mounted.lock().unwrap().last().unwrap().1.clone();
+    let h = restored_vol.open_file("/mapped/notes.txt").unwrap();
+    assert_eq!(
+        restored_vol.read(h, 0, 64).await.unwrap(),
+        b"read from mapped channel"
+    );
+    restored_vol.close(h).unwrap();
+    remounted.shutdown().await;
+}
+
+#[tokio::test]
+async fn interrupted_restore_recovers_catalog_and_routes_before_mounting() {
+    let fx = fixture(fast(), true).await;
+    let mapped = fx
+        .transport
+        .seed_channel("snapshot route", "snapshot routing target")
+        .channel;
+    let stale = fx
+        .transport
+        .seed_channel("stale route", "pre-restore routing target")
+        .channel;
+    let mount_point = fx._dir.path().join("interrupted-restore-mount");
+    std::fs::create_dir(&mount_point).unwrap();
+    let drive = add(&fx.agent, "interrupted", mount_point.to_str().unwrap()).await;
+    mount(&fx.agent, &drive.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    vol.mkdir("/mapped").unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/mapped".into(),
+            chat_id: Some(mapped.id),
+        },
+    )
+    .await;
+    write_file(&vol, "/mapped/snapshot.txt", b"from snapshot").await;
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    // Give the local catalog and route registry a later generation than the snapshot.
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/mapped".into(),
+            chat_id: Some(stale.id),
+        },
+    )
+    .await;
+    write_file(&vol, "/local-only.txt", b"newer local generation").await;
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.agent.shutdown().await;
+
+    // Model interruption after drives.json is updated to the snapshot routes but before the
+    // staged snapshot catalog replaces the active catalog.db.
+    let mut records = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    let record = records
+        .iter_mut()
+        .find(|record| record.id == drive.id)
+        .unwrap();
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        telefs_telegram::transport::ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        },
+        telefs_telegram::storage::StorageConfig::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let staged = fx.paths.tmp_dir().join("interrupted-snapshot.db");
+    std::fs::create_dir_all(fx.paths.tmp_dir()).unwrap();
+    let (_, routing, head_id) = telefs_telegram::snapshot::SnapshotStore::new(storage, None)
+        .restore_to_with_routing(&staged)
+        .await
+        .unwrap();
+    let snapshot_bytes = std::fs::read(&staged).unwrap();
+    record.folder_channels = routing.folder_channels.clone();
+    record.known_channels = routing.known_channels.clone();
+    telefs_agent::drive::save_drives(&fx.paths.drives_file(), &records).unwrap();
+
+    let root = fx.paths.drive_dir(&drive.id).join("vol");
+    let _ = std::fs::remove_file(fx.paths.drive_dir(&drive.id).join("snapshot-state.json"));
+    std::fs::copy(&staged, root.join("catalog.db.restore-pending")).unwrap();
+    let journal = serde_json::json!({
+        "version": 1,
+        "head_message_id": head_id,
+        "catalog_hash": blake3::hash(&snapshot_bytes).to_hex().to_string(),
+        "folder_channels": routing.folder_channels,
+        "known_channels": routing.known_channels,
+    });
+    std::fs::write(
+        root.join("restore.pending.json"),
+        serde_json::to_vec(&journal).unwrap(),
+    )
+    .unwrap();
+
+    let (recovered, mounter) = build(&fx.paths, &fx.transport, fast());
+    recovered.start().await;
+    mount(&recovered, &drive.id).await;
+    let recovered_vol = mounter.mounted.lock().unwrap()[0].1.clone();
+    assert!(
+        recovered_vol.stat("/local-only.txt").is_err(),
+        "recovery must install the snapshot catalog paired with the persisted routes"
+    );
+    let h = recovered_vol.open_file("/mapped/snapshot.txt").unwrap();
+    assert_eq!(
+        recovered_vol.read(h, 0, 64).await.unwrap(),
+        b"from snapshot",
+        "the snapshot catalog must remain readable through its restored route"
+    );
+    recovered_vol.close(h).unwrap();
+    let cursor: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fx.paths.drive_dir(&drive.id).join("snapshot-state.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cursor["head_message_id"].as_i64(), Some(i64::from(head_id)));
+    recovered.shutdown().await;
+}
+
+#[tokio::test]
+async fn invalid_restore_state_blocks_only_its_drive_during_startup() {
+    let fx = fixture(fast(), true).await;
+    let bad_mount = fx._dir.path().join("damaged-restore-mount");
+    let missing_stage_mount = fx._dir.path().join("missing-stage-mount");
+    let healthy_mount = fx._dir.path().join("healthy-mount");
+    std::fs::create_dir_all(&bad_mount).unwrap();
+    std::fs::create_dir_all(&missing_stage_mount).unwrap();
+    std::fs::create_dir_all(&healthy_mount).unwrap();
+    let bad = add(&fx.agent, "damaged", bad_mount.to_str().unwrap()).await;
+    let missing_stage = add(
+        &fx.agent,
+        "missing staged catalog",
+        missing_stage_mount.to_str().unwrap(),
+    )
+    .await;
+    let healthy = add(&fx.agent, "healthy", healthy_mount.to_str().unwrap()).await;
+    fx.agent.shutdown().await;
+
+    let root = fx.paths.drive_dir(&bad.id).join("vol");
+    std::fs::create_dir_all(&root).unwrap();
+    let journal = root.join("restore.pending.json");
+    std::fs::write(&journal, b"{not valid json").unwrap();
+
+    let missing_root = fx.paths.drive_dir(&missing_stage.id).join("vol");
+    std::fs::create_dir_all(&missing_root).unwrap();
+    std::fs::write(missing_root.join("catalog.db"), b"the active catalog").unwrap();
+    let missing_stage_journal = serde_json::json!({
+        "version": 1,
+        "catalog_hash": blake3::hash(b"the restored catalog").to_hex().to_string(),
+        "folder_channels": {},
+        "known_channels": [],
+    });
+    let missing_stage_journal_path = missing_root.join("restore.pending.json");
+    std::fs::write(
+        &missing_stage_journal_path,
+        serde_json::to_vec(&missing_stage_journal).unwrap(),
+    )
+    .unwrap();
+
+    let (recovered, mounter) = build(&fx.paths, &fx.transport, fast());
+    recovered.start().await;
+    let ResponseBody::Drives { drives } = ok(&recovered, RequestBody::ListDrives).await else {
+        panic!("expected drive list")
+    };
+    let damaged_info = drives.iter().find(|drive| drive.id == bad.id).unwrap();
+    assert_eq!(damaged_info.state, DriveState::Error);
+    assert!(
+        damaged_info
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("restore.pending.json")),
+        "the affected drive must expose its recovery error"
+    );
+    let missing_stage_info = drives
+        .iter()
+        .find(|drive| drive.id == missing_stage.id)
+        .unwrap();
+    assert_eq!(missing_stage_info.state, DriveState::Error);
+    assert!(
+        missing_stage_info
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("catalog.db.restore-pending"))
+    );
+
+    mount(&recovered, &healthy.id).await;
+    for id in [&bad.id, &missing_stage.id] {
+        let error = recovered
+            .handle(RequestBody::Mount { drive: id.clone() })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+    assert!(
+        journal.exists(),
+        "the damaged journal is preserved for recovery"
+    );
+    assert!(missing_stage_journal_path.exists());
+    assert_eq!(
+        std::fs::read(missing_root.join("catalog.db")).unwrap(),
+        b"the active catalog",
+        "the active catalog is left untouched when its staged replacement is missing"
+    );
+    assert_eq!(mounter.mounted.lock().unwrap().len(), 1);
+    recovered.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_restore_clears_boot_recovery_error_for_same_process_mount() {
+    let fx = fixture(fast(), true).await;
+    let mount_point = fx._dir.path().join("repair-restore-mount");
+    std::fs::create_dir_all(&mount_point).unwrap();
+    let drive = add(&fx.agent, "repair restore", mount_point.to_str().unwrap()).await;
+    mount(&fx.agent, &drive.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/snapshot.txt", b"restored without restart").await;
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.agent.shutdown().await;
+
+    let root = fx.paths.drive_dir(&drive.id).join("vol");
+    let journal = root.join("restore.pending.json");
+    std::fs::write(&journal, b"{broken journal").unwrap();
+    let (recovered, mounter) = build(&fx.paths, &fx.transport, fast());
+    recovered.start().await;
+    let ResponseBody::Drives { drives } = ok(&recovered, RequestBody::ListDrives).await else {
+        panic!("expected drive list")
+    };
+    assert_eq!(
+        drives
+            .iter()
+            .find(|info| info.id == drive.id)
+            .unwrap()
+            .state,
+        DriveState::Error
+    );
+
+    std::fs::copy(&journal, root.join("restore.pending.json.saved")).unwrap();
+    std::fs::remove_file(&journal).unwrap();
+    assert_eq!(
+        ok(
+            &recovered,
+            RequestBody::RestoreCatalog {
+                drive: drive.id.clone(),
+            },
+        )
+        .await,
+        ResponseBody::Ack
+    );
+
+    let mounted = recovered
+        .handle(RequestBody::Mount { drive: drive.id })
+        .await;
+    assert!(
+        mounted.is_ok(),
+        "a successful explicit restore clears the stale startup recovery error"
+    );
+    let ResponseBody::Drive(info) = mounted.unwrap() else {
+        panic!("expected mounted drive info")
+    };
+    assert_eq!(info.state, DriveState::Mounted);
+    assert_eq!(info.last_error, None);
+    let restored = mounter.mounted.lock().unwrap().last().unwrap().1.clone();
+    let h = restored.open_file("/snapshot.txt").unwrap();
+    assert_eq!(
+        restored.read(h, 0, 64).await.unwrap(),
+        b"restored without restart"
+    );
+    restored.close(h).unwrap();
+    recovered.shutdown().await;
 }
 
 #[tokio::test]
@@ -651,6 +2574,57 @@ async fn ipc_end_to_end_with_events_and_a_shutdown_request() {
         panic!()
     };
     client.call(RequestBody::Shutdown).await.unwrap();
+    assert!(fx.agent.shutdown_requested().is_cancelled());
+}
+
+#[tokio::test]
+async fn shutdown_is_not_signaled_until_the_ack_is_written() {
+    let fx = fixture(fast(), true).await;
+    let (client_stream, server_stream) = tokio::io::duplex(1);
+    let (mut rd, mut wr) = tokio::io::split(client_stream);
+    let handled = Arc::new(AtomicBool::new(false));
+    let handler = Arc::new(ObservedShutdownHandler {
+        agent: fx.agent.clone(),
+        handled: handled.clone(),
+    });
+    let server = tokio::spawn(serve_connection(server_stream, handler));
+
+    telefs_ipc::frame::write_json(
+        &mut wr,
+        &Request {
+            v: PROTOCOL_VERSION,
+            id: 1,
+            body: RequestBody::Shutdown,
+        },
+    )
+    .await
+    .unwrap();
+    eventually("shutdown handler to return", || async {
+        handled.load(Ordering::SeqCst)
+    })
+    .await;
+    let signaled_before_ack = fx.agent.shutdown_requested().is_cancelled();
+
+    let response = telefs_ipc::frame::read_json::<ServerFrame, _>(&mut rd)
+        .await
+        .unwrap()
+        .unwrap();
+    fx.agent.shutdown().await;
+    drop(wr);
+    drop(rd);
+    server.await.unwrap();
+
+    assert!(matches!(
+        response,
+        ServerFrame::Response(Response {
+            body: Ok(ResponseBody::Ack),
+            ..
+        })
+    ));
+    assert!(
+        !signaled_before_ack,
+        "the process may exit only after the shutdown acknowledgement is sent"
+    );
     assert!(fx.agent.shutdown_requested().is_cancelled());
 }
 
@@ -794,10 +2768,10 @@ async fn an_unmount_past_its_deadline_is_reported_in_progress() {
     fx.agent.shutdown().await;
 }
 
-/// Regression (review 4899252932): a snapshot already publishing when unmount starts must keep
-/// the drive mounted until that publication finishes.
+/// Regression (reviews 4899252932 and 4900690263): shutdown must keep the drive mounted while a
+/// snapshot is publishing, then wait for the kept task and confirm unmount before returning.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn unmount_stays_in_progress_while_a_snapshot_is_publishing() {
+async fn shutdown_waits_for_snapshot_publication_and_unmount() {
     let mut t = fast();
     t.snapshot_every = Duration::from_millis(200);
     t.shutdown_timeout = Duration::from_millis(150);
@@ -806,8 +2780,9 @@ async fn unmount_stays_in_progress_while_a_snapshot_is_publishing() {
     std::fs::create_dir(&mount_point).unwrap();
     let d = add(&fx.agent, "v", mount_point.to_str().unwrap()).await;
     mount(&fx.agent, &d.id).await;
-    fx.transport.set_latency(Duration::from_secs(5));
+    fx.transport.set_latency(Duration::from_millis(700));
     *fx.mounter.unmount_delay.lock().unwrap() = Duration::from_millis(10);
+    let unmounted = fx.mounter.mounted.lock().unwrap()[0].2.clone();
 
     eventually("the snapshot upload to start", || async {
         fx.transport.calls("send_document") > 0
@@ -834,6 +2809,119 @@ async fn unmount_stays_in_progress_while_a_snapshot_is_publishing() {
         assert_eq!(drives[0].state, DriveState::Mounted);
     }
     fx.agent.shutdown().await;
+    assert!(
+        unmounted.load(Ordering::SeqCst),
+        "shutdown must not return while an unmount or snapshot task is still in progress"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_fences_mounts_after_one_drive_stops() {
+    let fx = fixture(fast(), true).await;
+    let first_mount = fx._dir.path().join("first-mount");
+    let second_mount = fx._dir.path().join("second-mount");
+    std::fs::create_dir(&first_mount).unwrap();
+    std::fs::create_dir(&second_mount).unwrap();
+    let first = add(&fx.agent, "first", first_mount.to_str().unwrap()).await;
+    let second = add(&fx.agent, "second", second_mount.to_str().unwrap()).await;
+    mount(&fx.agent, &first.id).await;
+    mount(&fx.agent, &second.id).await;
+
+    fx.mounter
+        .set_unmount_delay(first_mount.to_str().unwrap(), Duration::from_millis(20));
+    fx.mounter
+        .set_unmount_delay(second_mount.to_str().unwrap(), Duration::from_millis(500));
+    let unmounts = fx
+        .mounter
+        .mounted
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, _, flag)| flag.clone())
+        .collect::<Vec<_>>();
+    let agent = fx.agent.clone();
+    let shutdown = tokio::spawn(async move { agent.shutdown().await });
+
+    eventually(
+        "the first drive to stop while shutdown waits for the second",
+        || async { unmounts[0].load(Ordering::SeqCst) && !unmounts[1].load(Ordering::SeqCst) },
+    )
+    .await;
+
+    let result = fx
+        .agent
+        .handle(RequestBody::Mount {
+            drive: first.id.clone(),
+        })
+        .await;
+    assert_eq!(
+        result.unwrap_err().code,
+        ErrorCode::Conflict,
+        "an accepted mount request must not restart a drive after its shutdown stop completed"
+    );
+    assert!(
+        shutdown.await.is_ok(),
+        "shutdown must finish after draining the request and stopping the remaining drive"
+    );
+    let mounted = fx.mounter.mounted.lock().unwrap();
+    assert_eq!(mounted.len(), 2, "shutdown must not start a third mount");
+    assert!(
+        mounted
+            .iter()
+            .all(|(_, _, flag)| flag.load(Ordering::SeqCst))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_drains_an_accepted_mutation_before_stopping_drives() {
+    let fx = fixture(fast(), true).await;
+    let mount_point = fx._dir.path().join("accepted-drive");
+    std::fs::create_dir(&mount_point).unwrap();
+    fx.transport.set_latency(Duration::from_millis(350));
+    let agent = fx.agent.clone();
+    let add = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::AddDrive(AddDrive {
+                name: "accepted".into(),
+                channel: None,
+                options: opts(mount_point.to_str().unwrap()),
+            }))
+            .await
+    });
+
+    eventually(
+        "the accepted drive-add request to reach Telegram",
+        || async { fx.transport.in_flight("create_channel") > 0 },
+    )
+    .await;
+    let agent = fx.agent.clone();
+    let mut shutdown = tokio::spawn(async move { agent.shutdown().await });
+    eventually("shutdown to begin", || async {
+        fx.agent.shutdown_requested().is_cancelled()
+    })
+    .await;
+
+    let shutdown_finished_early =
+        match tokio::time::timeout(Duration::from_millis(50), &mut shutdown).await {
+            Ok(result) => {
+                result.expect("shutdown task must not panic");
+                true
+            }
+            Err(_) => false,
+        };
+    assert!(matches!(
+        add.await
+            .expect("accepted request task must not panic")
+            .unwrap(),
+        ResponseBody::Drive(_)
+    ));
+    if !shutdown_finished_early {
+        shutdown.await.expect("shutdown task must not panic");
+    }
+    assert!(
+        !shutdown_finished_early,
+        "shutdown must drain accepted IPC mutations before snapshotting drives"
+    );
 }
 
 /// Regression (review 4895549932): if the active catalog cannot be set aside, the restore must
@@ -841,15 +2929,39 @@ async fn unmount_stays_in_progress_while_a_snapshot_is_publishing() {
 #[tokio::test]
 async fn a_failed_restore_keeps_the_active_catalog() {
     let fx = fixture(fast(), true).await;
+    let mapped = fx
+        .transport
+        .seed_channel("mapped", "ordinary mapped channel")
+        .channel;
     let d = add(&fx.agent, "v", "X:").await;
     mount(&fx.agent, &d.id).await;
     let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    vol.mkdir("/mapped").unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: d.id.clone(),
+            folder: "/mapped".into(),
+            chat_id: Some(mapped.id),
+        },
+    )
+    .await;
     write_file(&vol, "/early.txt", b"early").await;
+    write_file(&vol, "/mapped/routed.txt", b"mapped snapshot file").await;
     settled(&fx.agent, &d.id).await;
     ok(
         &fx.agent,
         RequestBody::SnapshotNow {
             drive: d.id.clone(),
+        },
+    )
+    .await;
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: d.id.clone(),
+            folder: "/mapped".into(),
+            chat_id: None,
         },
     )
     .await;
@@ -876,6 +2988,23 @@ async fn a_failed_restore_keeps_the_active_catalog() {
         .await
         .expect_err("the backup could not be made");
     assert_eq!(e.code, ErrorCode::Internal);
+    let records = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    let record = records.iter().find(|record| record.id == d.id).unwrap();
+    assert!(
+        record.folder_channels.is_empty(),
+        "routes from a catalog that failed to install must not be persisted"
+    );
+    let ResponseBody::FolderChannels { mappings, .. } = ok(
+        &fx.agent,
+        RequestBody::ListFolderChannels {
+            drive: d.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert!(mappings.is_empty());
 
     mount(&fx.agent, &d.id).await;
     let vol2 = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -896,7 +3025,7 @@ async fn encryption_cannot_be_disabled_once_encrypted_data_may_exist() {
         drive: d.id.clone(),
         enabled,
         password: if enabled {
-            Secret::new("pw")
+            Secret::new("password")
         } else {
             Secret::default()
         },
@@ -945,7 +3074,7 @@ async fn failed_encryption_marker_save_is_retried_before_mounting() {
         RequestBody::SetEncryption {
             drive: d.id.clone(),
             enabled: true,
-            password: Secret::new("pw"),
+            password: Secret::new("password"),
         },
     )
     .await;
@@ -976,7 +3105,7 @@ async fn failed_encryption_marker_save_is_retried_before_mounting() {
         &restarted,
         RequestBody::UnlockDrive {
             drive: d.id.clone(),
-            password: Secret::new("pw"),
+            password: Secret::new("password"),
         },
     )
     .await;

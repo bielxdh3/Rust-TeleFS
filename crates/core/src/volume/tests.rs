@@ -189,6 +189,24 @@ async fn a_published_file_is_durably_marked_dirty_before_its_cached_bytes_change
     }
 }
 
+#[tokio::test]
+async fn each_write_to_dirty_content_rotates_its_remote_publication_identity() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, b"a").await.unwrap();
+    let node = v.node_id(h).unwrap();
+    let first = v.inner.queue.upload_id(node).unwrap();
+
+    v.write(h, 1, b"b").await.unwrap();
+
+    assert_ne!(
+        v.inner.queue.upload_id(node).unwrap(),
+        first,
+        "encrypted nonce and remote message identities must change with content"
+    );
+}
+
 // ---------- reads from the clean cache ----------
 
 #[tokio::test]

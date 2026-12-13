@@ -129,6 +129,26 @@ fn rename_collisions_and_replace_semantics() {
 }
 
 #[test]
+fn rename_replace_preserves_a_readonly_destination() {
+    let (_d, cat, _) = setup();
+    let source = cat.create(ROOT_ID, "source").unwrap();
+    let destination = cat.create(ROOT_ID, "destination").unwrap();
+    cat.set_readonly(destination.id, true).unwrap();
+
+    assert_eq!(
+        kind(cat.rename_replacing(source.id, ROOT_ID, "destination", true)),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(cat.get(source.id).unwrap().name, "source");
+    assert!(cat.get(destination.id).unwrap().readonly);
+    assert_eq!(cat.lookup(ROOT_ID, "source").unwrap().id, source.id);
+    assert_eq!(
+        cat.lookup(ROOT_ID, "destination").unwrap().id,
+        destination.id
+    );
+}
+
+#[test]
 fn directory_cannot_move_into_its_own_subtree() {
     let (_d, cat, _) = setup();
     let a = cat.mkdir(ROOT_ID, "a").unwrap();

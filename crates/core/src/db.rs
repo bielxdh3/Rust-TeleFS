@@ -4,7 +4,7 @@
 //! spans an `.await`.
 
 use crate::error::{CoreError, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +20,12 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v6.sql"),
     include_str!("schema_v7.sql"),
     include_str!("schema_v8.sql"),
+    include_str!("schema_v9.sql"),
+    include_str!("schema_v10.sql"),
+    include_str!("schema_v11.sql"),
 ];
+
+pub const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
 #[derive(Clone)]
 pub struct Db {
@@ -32,6 +37,52 @@ pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn next_retention_timestamp(previous: Option<i64>, wall_clock_ms: i64) -> i64 {
+    previous.map_or(wall_clock_ms, |last| {
+        wall_clock_ms.max(last.saturating_add(1))
+    })
+}
+
+pub(crate) fn next_retention_timestamp_tx(c: &Connection) -> Result<i64> {
+    let clock: Option<i64> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'retention_clock_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let floor: Option<i64> = c
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'snapshot_floor_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let max_obsolete: i64 = c.query_row(
+        "SELECT COALESCE(MAX(obsolete_at), 0) FROM parts",
+        [],
+        |row| row.get(0),
+    )?;
+    let previous = clock.into_iter().chain(floor).chain([max_obsolete]).max();
+    if clock.is_none()
+        && let Some(floor) = floor
+    {
+        // Older releases used wall-clock values. Clamp already obsolete parts to the current
+        // retained floor before switching to the durable logical clock.
+        c.execute(
+            "UPDATE parts SET obsolete_at = ?1 WHERE state = 'obsolete' AND obsolete_at < ?1",
+            [floor],
+        )?;
+    }
+    let next = next_retention_timestamp(previous, now_ms());
+    c.execute(
+        "INSERT INTO meta(key, value) VALUES ('retention_clock_ms', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [next],
+    )?;
+    Ok(next)
 }
 
 impl Db {
@@ -54,21 +105,41 @@ impl Db {
     /// truncates and unpublished uploads are not part of it. Local-only state (cache index,
     /// upload jobs) is left out.
     pub fn export_to(&self, dest: &Path) -> Result<i64> {
+        self.export_to_inner(dest, false).map(|(taken, _)| taken)
+    }
+
+    /// Export the published catalog and return a semantic fingerprint of the exported state.
+    /// The fingerprint excludes local-only metadata and retention timestamps, while retaining
+    /// namespace and remote-part content so repeated exports of unchanged state have one identity.
+    pub fn export_to_with_fingerprint(&self, dest: &Path) -> Result<(i64, [u8; 32])> {
+        let (taken, fingerprint) = self.export_to_inner(dest, true)?;
+        Ok((taken, fingerprint.expect("fingerprint requested")))
+    }
+
+    fn export_to_inner(&self, dest: &Path, fingerprint: bool) -> Result<(i64, Option<[u8; 32]>)> {
         let path = dest
             .to_str()
             .ok_or_else(|| CoreError::InvalidName("non-UTF-8 path".into()))?;
-        let taken = now_ms();
+        let taken = self.retention_timestamp()?;
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
-            "DELETE FROM cache_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs;
+            "DELETE FROM cache_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts;
              UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
              UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
                  WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)
               WHERE kind = 1;
              VACUUM;",
         )?;
-        Ok(taken)
+        let fingerprint = fingerprint
+            .then(|| catalog_fingerprint(&copy))
+            .transpose()?;
+        Ok((taken, fingerprint))
+    }
+
+    /// Reserve a durable, monotonically increasing timestamp for snapshot retention ordering.
+    pub(crate) fn retention_timestamp(&self) -> Result<i64> {
+        self.tx_durable(next_retention_timestamp_tx)
     }
 
     /// Run `f` without a transaction (reads, single statements).
@@ -106,6 +177,90 @@ impl Db {
     }
 }
 
+fn hash_field(hasher: &mut blake3::Hasher, tag: u8, value: &[u8]) {
+    hasher.update(&[tag]);
+    hasher.update(&(value.len() as u64).to_le_bytes());
+    hasher.update(value);
+}
+
+fn hash_i64(hasher: &mut blake3::Hasher, value: i64) {
+    hash_field(hasher, b'i', &value.to_le_bytes());
+}
+
+fn hash_optional_i64(hasher: &mut blake3::Hasher, value: Option<i64>) {
+    match value {
+        Some(value) => hash_i64(hasher, value),
+        None => hash_field(hasher, b'n', &[]),
+    }
+}
+
+fn hash_text(hasher: &mut blake3::Hasher, value: &str) {
+    hash_field(hasher, b's', value.as_bytes());
+}
+
+fn hash_blob(hasher: &mut blake3::Hasher, value: &[u8]) {
+    hash_field(hasher, b'b', value);
+}
+
+/// Hash the user-visible namespace and live remote content from an exported catalog. Fields are
+/// encoded with type tags and lengths so concatenated values cannot be ambiguous. Retention
+/// timestamps, obsolete parts, caches, and upload bookkeeping do not affect this identity.
+fn catalog_fingerprint(connection: &Connection) -> Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"telefs-catalog-identity-v1");
+    {
+        let mut statement = connection.prepare(
+            "SELECT id, parent, name, name_key, kind,
+                    CASE WHEN kind = 1 THEN COALESCE((
+                        SELECT SUM(len) FROM parts
+                        WHERE parts.node = nodes.id
+                          AND parts.version = nodes.version
+                          AND parts.state = 'live'
+                    ), 0) ELSE size END,
+                    mtime, ctime, version, atime, readonly
+             FROM nodes WHERE deleted = 0 ORDER BY id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            hasher.update(b"N");
+            hash_i64(&mut hasher, row.get(0)?);
+            hash_optional_i64(&mut hasher, row.get(1)?);
+            hash_text(&mut hasher, &row.get::<_, String>(2)?);
+            hash_text(&mut hasher, &row.get::<_, String>(3)?);
+            hash_i64(&mut hasher, row.get(4)?);
+            hash_i64(&mut hasher, row.get(5)?);
+            hash_i64(&mut hasher, row.get(6)?);
+            hash_i64(&mut hasher, row.get(7)?);
+            hash_i64(&mut hasher, row.get(8)?);
+            hash_i64(&mut hasher, row.get(9)?);
+            hash_i64(&mut hasher, row.get(10)?);
+        }
+    }
+    {
+        let mut statement = connection.prepare(
+            "SELECT id, node, version, idx, offset, len, hash, remote_ref,
+                    block_size, block_hashes, overhead
+             FROM parts WHERE state = 'live' ORDER BY id",
+        )?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            hasher.update(b"P");
+            hash_i64(&mut hasher, row.get(0)?);
+            hash_i64(&mut hasher, row.get(1)?);
+            hash_i64(&mut hasher, row.get(2)?);
+            hash_i64(&mut hasher, row.get(3)?);
+            hash_i64(&mut hasher, row.get(4)?);
+            hash_i64(&mut hasher, row.get(5)?);
+            hash_blob(&mut hasher, &row.get::<_, Vec<u8>>(6)?);
+            hash_text(&mut hasher, &row.get::<_, String>(7)?);
+            hash_i64(&mut hasher, row.get(8)?);
+            hash_blob(&mut hasher, &row.get::<_, Vec<u8>>(9)?);
+            hash_i64(&mut hasher, row.get(10)?);
+        }
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
 fn migrate(conn: &mut Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations(
@@ -134,6 +289,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retention_timestamps_do_not_move_backwards_with_the_wall_clock() {
+        assert!(
+            next_retention_timestamp(Some(1_000), 500) > 1_000,
+            "a backward wall-clock jump must not make post-snapshot parts appear older"
+        );
+    }
 
     #[test]
     fn creates_schema_with_version_row_and_wal() {
@@ -166,6 +329,7 @@ mod tests {
                  INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime) VALUES (2, 1, 'f', 'F', 1, 0, 0), (3, 1, 'g', 'G', 1, 0, 0);
                  INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state) VALUES (2, 1, 0, 0, 5, x'00', 'r1', 'live');
                  INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (2, 0, 5, 1, 0), (3, 1, 7, 0, 0);
+                 INSERT INTO upload_jobs(node, state, updated_at) VALUES (3, 'queued', 0);
                  INSERT INTO cache_parts VALUES (2, 0);",
             )
             .unwrap();
@@ -195,6 +359,12 @@ mod tests {
                 [3],
                 "clean cache entries are dropped, dirty data is kept"
             );
+            let upload_id_len: i64 = c.query_row(
+                "SELECT length(upload_id) FROM upload_jobs WHERE node = 3",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(upload_id_len, 16, "legacy jobs receive a stable identity");
             c.query_row("SELECT COUNT(*) FROM cache_blocks", [], |r| {
                 r.get::<_, i64>(0)
             })?;
@@ -209,6 +379,40 @@ mod tests {
     }
 
     #[test]
+    fn preexisting_upload_attempts_are_treated_as_maybe_dispatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v10.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            for (index, migration) in MIGRATIONS.iter().take(10).enumerate() {
+                c.execute_batch(migration).unwrap();
+                c.execute(
+                    "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 0)",
+                    [index as u32 + 1],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                             block_size, overhead)
+                 VALUES (zeroblob(16), zeroblob(16), 1, 1, 0, 0, 5, 5, 0)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let dispatched: i64 = db
+            .with(|c| Ok(c.query_row("SELECT dispatched FROM upload_attempts", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(dispatched, 1, "old attempts have an unknown send outcome");
+    }
+
+    #[test]
     fn export_copies_namespace_and_parts_but_not_local_state() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("c.db")).unwrap();
@@ -216,6 +420,11 @@ mod tests {
             c.execute("INSERT INTO nodes(parent, name, name_key, kind, mtime, ctime) VALUES (1, 'f', 'F', 1, 0, 0)", [])?;
             c.execute("INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (2, 1, 5, 0, 0)", [])?;
             c.execute("INSERT INTO upload_jobs(node, state, updated_at) VALUES (2, 'queued', 0)", [])?;
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead)
+                 VALUES (zeroblob(16), zeroblob(16), 2, 1, 0, 0, 5, 5, 0)",
+                [],
+            )?;
             Ok(())
         })
         .unwrap();
@@ -227,8 +436,13 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            (count("nodes"), count("cache_entries"), count("upload_jobs")),
-            (2, 0, 0)
+            (
+                count("nodes"),
+                count("cache_entries"),
+                count("upload_jobs"),
+                count("upload_attempts")
+            ),
+            (2, 0, 0, 0)
         );
         assert!(db.export_to(&out).is_err(), "never overwrites");
     }

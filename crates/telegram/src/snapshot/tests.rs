@@ -6,7 +6,7 @@ use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
 fn key() -> MasterKey {
     create_key(
         &MemoryKeyStore::new(),
-        "pw",
+        "password",
         KdfParams {
             memory_kib: 8,
             iterations: 1,
@@ -44,6 +44,50 @@ fn store(key: Option<MasterKey>) -> (Arc<FakeTransport>, SnapshotStore<FakeTrans
     (t, SnapshotStore::new(storage, key), ch.id)
 }
 
+async fn legacy_snapshot_ref(
+    store: &SnapshotStore<FakeTransport>,
+    catalog: &[u8],
+    key: &MasterKey,
+) -> SnapshotRef {
+    let document = encode(catalog, Some(key)).unwrap();
+    let (message, b3) = store
+        .storage
+        .put_tagged("snapshot", document.len() as u64, &document[..])
+        .await
+        .unwrap();
+    SnapshotRef {
+        msg: message.id,
+        len: document.len() as u64,
+        b3: hex(&b3),
+        taken_ms: 0,
+    }
+}
+
+fn routed_to(folder: &str, channel_id: i64) -> RemoteRouting {
+    let channel = ChannelRef {
+        id: channel_id,
+        access_hash: channel_id + 1,
+    };
+    RemoteRouting {
+        folder_channels: BTreeMap::from([(
+            folder.into(),
+            ChannelRoute {
+                dialog_id: channel_id,
+                channel,
+                node_id: Some(1),
+            },
+        )]),
+        known_channels: vec![channel],
+    }
+}
+
+async fn pin_head(transport: &FakeTransport, channel: ChannelRef, head: &Head) -> i32 {
+    let text = format!("{HEAD_PREFIX}{}", serde_json::to_string(head).unwrap());
+    let message = transport.send_text(channel, &text).await.unwrap();
+    transport.pin_message(channel, message.id).await.unwrap();
+    message.id
+}
+
 #[test]
 fn encode_decode_roundtrip_compresses_and_validates_the_header() {
     let plain = catalog(2000);
@@ -57,11 +101,7 @@ fn encode_decode_roundtrip_compresses_and_validates_the_header() {
         plain.len()
     );
     assert_eq!(decode(&doc, None).unwrap(), plain);
-    assert_eq!(
-        decode(&doc, Some(&key())).unwrap(),
-        plain,
-        "a key is irrelevant for plain snapshots"
-    );
+    assert_eq!(decode(&doc, None).unwrap(), plain);
 }
 
 #[test]
@@ -87,6 +127,49 @@ fn encrypted_snapshots_hide_content_and_need_the_right_key() {
         decode(&tampered, Some(&k)),
         Err(SnapshotError::Decrypt)
     ));
+}
+
+#[test]
+fn plaintext_snapshot_is_not_accepted_when_encryption_is_configured() {
+    let doc = encode(&catalog(10), None).unwrap();
+    assert!(
+        decode(&doc, Some(&key())).is_err(),
+        "a keyed restore must reject a snapshot that carries no authentication"
+    );
+}
+
+#[test]
+fn a_catalog_from_a_newer_core_schema_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("future.db");
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 0)",
+            [telefs_core::db::CURRENT_SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+    drop(connection);
+
+    assert!(
+        verify_catalog(&path).is_err(),
+        "a newer catalog must not be installed by an older core"
+    );
+}
+
+#[test]
+fn heads_from_before_folder_routing_default_to_primary_channel_routes() {
+    let head: Head = serde_json::from_str(
+        r#"{"v":1,"seq":4,"time":100,"snapshot":{"msg":9,"len":128,"b3":"abc"},"encrypted":false,"prev":null}"#,
+    )
+    .unwrap();
+    assert_eq!(head.routing, RemoteRouting::default());
+    assert_eq!(head.prev_routing, RemoteRouting::default());
 }
 
 #[test]
@@ -121,7 +204,7 @@ async fn publish_and_restore_roundtrip_with_a_pinned_head() {
     assert!(s.latest().await.unwrap().is_none());
     assert!(matches!(s.restore().await, Err(SnapshotError::NoSnapshot)));
     let plain = catalog(500);
-    let head = s.publish(&plain).await.unwrap();
+    let head = s.publish(&plain, 1).await.unwrap();
     assert_eq!(
         (head.seq, head.prev.is_none(), head.encrypted),
         (1, true, false)
@@ -137,10 +220,187 @@ async fn publish_and_restore_roundtrip_with_a_pinned_head() {
 }
 
 #[tokio::test]
+async fn encrypted_snapshot_routes_cannot_be_changed_by_editing_the_plaintext_head() {
+    let (transport, store, channel_id) = store(Some(key()));
+    let channel = store.storage.channel();
+    let routing = RemoteRouting {
+        folder_channels: BTreeMap::from([(
+            "private-folder".into(),
+            ChannelRoute {
+                dialog_id: 71,
+                channel: ChannelRef {
+                    id: 71,
+                    access_hash: 72,
+                },
+                node_id: Some(4),
+            },
+        )]),
+        known_channels: vec![ChannelRef {
+            id: 71,
+            access_hash: 72,
+        }],
+    };
+    store
+        .publish_with_routing(&catalog(10), 1, routing.clone())
+        .await
+        .unwrap();
+    let (head_id, mut forged) = store.latest().await.unwrap().unwrap();
+    forged.routing = RemoteRouting {
+        folder_channels: BTreeMap::from([(
+            "tampered-folder".into(),
+            ChannelRoute {
+                dialog_id: 99,
+                channel: ChannelRef {
+                    id: 99,
+                    access_hash: 100,
+                },
+                node_id: Some(4),
+            },
+        )]),
+        known_channels: vec![ChannelRef {
+            id: 99,
+            access_hash: 100,
+        }],
+    };
+    let forged_text = format!("{HEAD_PREFIX}{}", serde_json::to_string(&forged).unwrap());
+    transport.unpin_for_test(channel_id, head_id);
+    let message = transport.send_text(channel, &forged_text).await.unwrap();
+    transport.pin_message(channel, message.id).await.unwrap();
+
+    let (_, restored_routing, _) = store
+        .restore_with_routing()
+        .await
+        .expect("routing must come from the authenticated encrypted snapshot content");
+    assert_eq!(restored_routing, routing);
+}
+
+#[tokio::test]
+async fn encrypted_legacy_snapshot_refuses_untrusted_head_routes() {
+    let k = key();
+    let (transport, store, _) = store(Some(k.clone()));
+    let channel = store.storage.channel();
+    let snapshot = legacy_snapshot_ref(&store, &catalog(10), &k).await;
+    let head = Head {
+        v: 1,
+        seq: 1,
+        time: 1,
+        snapshot,
+        encrypted: true,
+        prev: None,
+        routing: routed_to("tampered", 99),
+        prev_routing: RemoteRouting::default(),
+        key_envelope: None,
+    };
+    pin_head(&transport, channel, &head).await;
+
+    assert!(
+        store.restore_with_routing().await.is_err(),
+        "encrypted legacy snapshots without local trusted routes must not apply the editable head routes"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_legacy_snapshot_does_not_trust_a_plaintext_head_flag() {
+    let k = key();
+    let (transport, store, _) = store(Some(k.clone()));
+    let channel = store.storage.channel();
+    let snapshot = legacy_snapshot_ref(&store, &catalog(10), &k).await;
+    let head = Head {
+        v: 1,
+        seq: 1,
+        time: 1,
+        snapshot,
+        encrypted: false,
+        prev: None,
+        routing: routed_to("tampered", 99),
+        prev_routing: RemoteRouting::default(),
+        key_envelope: None,
+    };
+    pin_head(&transport, channel, &head).await;
+
+    assert!(matches!(
+        store.restore_with_routing().await,
+        Err(SnapshotError::UntrustedLegacyRouting)
+    ));
+}
+
+#[tokio::test]
+async fn encrypted_legacy_fallback_refuses_untrusted_previous_routes() {
+    let k = key();
+    let (transport, store, _) = store(Some(k.clone()));
+    let channel = store.storage.channel();
+    let previous = legacy_snapshot_ref(&store, &catalog(10), &k).await;
+    let latest_doc = encode(&catalog(20), Some(&k)).unwrap();
+    let (latest_message, _) = store
+        .storage
+        .put_tagged("snapshot", latest_doc.len() as u64, &latest_doc[..])
+        .await
+        .unwrap();
+    let head = Head {
+        v: 1,
+        seq: 2,
+        time: 2,
+        snapshot: SnapshotRef {
+            msg: latest_message.id,
+            len: latest_doc.len() as u64,
+            b3: "wrong-hash".into(),
+            taken_ms: 0,
+        },
+        encrypted: true,
+        prev: Some((123, previous)),
+        routing: RemoteRouting::default(),
+        prev_routing: routed_to("tampered-previous", 99),
+        key_envelope: None,
+    };
+    pin_head(&transport, channel, &head).await;
+
+    assert!(
+        store.restore_with_routing().await.is_err(),
+        "fallback must not apply editable routes from the previous legacy head"
+    );
+}
+
+#[tokio::test]
+async fn encrypted_legacy_fallback_uses_document_encryption_not_head_flag() {
+    let k = key();
+    let (transport, store, _) = store(Some(k.clone()));
+    let channel = store.storage.channel();
+    let previous = legacy_snapshot_ref(&store, &catalog(10), &k).await;
+    let latest_doc = encode(&catalog(20), Some(&k)).unwrap();
+    let (latest_message, _) = store
+        .storage
+        .put_tagged("snapshot", latest_doc.len() as u64, &latest_doc[..])
+        .await
+        .unwrap();
+    let head = Head {
+        v: 1,
+        seq: 2,
+        time: 2,
+        snapshot: SnapshotRef {
+            msg: latest_message.id,
+            len: latest_doc.len() as u64,
+            b3: "wrong-hash".into(),
+            taken_ms: 0,
+        },
+        encrypted: false,
+        prev: Some((123, previous)),
+        routing: RemoteRouting::default(),
+        prev_routing: routed_to("tampered-previous", 99),
+        key_envelope: None,
+    };
+    pin_head(&transport, channel, &head).await;
+
+    assert!(matches!(
+        store.restore_with_routing().await,
+        Err(SnapshotError::UntrustedLegacyRouting)
+    ));
+}
+
+#[tokio::test]
 async fn only_the_last_two_generations_are_kept() {
     let (t, s, ch) = store(None);
     for i in 1..=4u64 {
-        let h = s.publish(&catalog(10 + i as usize)).await.unwrap();
+        let h = s.publish(&catalog(10 + i as usize), 1).await.unwrap();
         assert_eq!(h.seq, i);
     }
     assert_eq!(t.message_ids(ch).len(), 4, "two snapshots plus two heads");
@@ -151,8 +411,8 @@ async fn only_the_last_two_generations_are_kept() {
 async fn a_damaged_latest_snapshot_falls_back_to_the_previous_one() {
     let (t, s, ch) = store(None);
     let first = catalog(20);
-    s.publish(&first).await.unwrap();
-    let h2 = s.publish(&catalog(30)).await.unwrap();
+    s.publish(&first, 1).await.unwrap();
+    let h2 = s.publish(&catalog(30), 1).await.unwrap();
     let doc_id = t
         .get_message(ChannelRef_of(ch), h2.snapshot.msg)
         .await
@@ -176,6 +436,229 @@ async fn a_damaged_latest_snapshot_falls_back_to_the_previous_one() {
     assert!(matches!(s.restore().await, Err(SnapshotError::Corrupt(_))));
 }
 
+#[tokio::test]
+async fn a_sqlite_invalid_latest_snapshot_falls_back_to_the_previous_one() {
+    let (_, store, _) = store(None);
+    let valid = catalog(10);
+    store.publish(&valid, 1).await.unwrap();
+    store.publish(b"not a sqlite database", 1).await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("restored.db");
+
+    let schema = store.restore_to(&dest).await.unwrap();
+    assert_eq!(schema, 4);
+    assert_eq!(std::fs::read(dest).unwrap(), valid);
+}
+
+#[tokio::test]
+async fn route_metadata_tracks_the_restored_snapshot_and_its_fallback() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let (t, s, ch) = store(None);
+    let archive = t.seed_channel("Archive", "user-owned").channel;
+    let first = catalog(20);
+    let mut first_routes = BTreeMap::new();
+    first_routes.insert(
+        "Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+            node_id: None,
+        },
+    );
+    let first_routing = RemoteRouting {
+        folder_channels: first_routes,
+        known_channels: vec![archive],
+    };
+    s.publish_with_routing(&first, 1, first_routing.clone())
+        .await
+        .unwrap();
+
+    let mut second_routes = BTreeMap::new();
+    second_routes.insert(
+        "Other".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+            node_id: None,
+        },
+    );
+    s.publish_with_routing(
+        &catalog(30),
+        1,
+        RemoteRouting {
+            folder_channels: second_routes,
+            known_channels: vec![archive],
+        },
+    )
+    .await
+    .unwrap();
+
+    let (_, head) = s.latest().await.unwrap().unwrap();
+    let snapshot_doc = t
+        .get_message(ChannelRef_of(ch), head.snapshot.msg)
+        .await
+        .unwrap()
+        .unwrap()
+        .doc
+        .unwrap();
+    t.corrupt_document(snapshot_doc.id, 60);
+
+    let (restored, routing, _head_id) = s.restore_with_routing().await.unwrap();
+    assert_eq!(restored, first);
+    assert_eq!(routing, first_routing);
+}
+
+#[tokio::test]
+async fn concurrent_publishers_detect_a_fork_from_the_same_head() {
+    let (transport, original, _) = store(None);
+    original.publish(&catalog(10), 1).await.unwrap();
+    let (base_id, _) = original.latest().await.unwrap().unwrap();
+    transport.set_latency(std::time::Duration::from_millis(1));
+    let first = SnapshotStore::new(original.storage.clone(), None);
+    let second = SnapshotStore::new(original.storage.clone(), None);
+    let first_catalog = catalog(20);
+    let second_catalog = catalog(30);
+
+    let (a, b) = tokio::join!(
+        first.publish_if_head(&first_catalog, 1, RemoteRouting::default(), Some(base_id)),
+        second.publish_if_head(&second_catalog, 1, RemoteRouting::default(), Some(base_id)),
+    );
+    assert!(
+        matches!(a, Err(SnapshotError::HeadChanged))
+            || matches!(b, Err(SnapshotError::HeadChanged)),
+        "one concurrent publisher must observe the competing head: {a:?}, {b:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_forked_snapshot_head_is_not_selected_as_the_writable_base() {
+    let (transport, snapshots, channel) = store(None);
+    snapshots.publish(&catalog(10), 1).await.unwrap();
+    let (parent_id, parent) = snapshots.latest().await.unwrap().unwrap();
+    let peer = snapshots.storage.channel();
+
+    for rows in [20, 30] {
+        let bytes = encode(&catalog(rows), None).unwrap();
+        let (document, hash) = snapshots
+            .storage
+            .put_tagged("snapshot", bytes.len() as u64, &bytes[..])
+            .await
+            .unwrap();
+        let head = Head {
+            v: 1,
+            seq: parent.seq + 1,
+            time: rows as i64,
+            snapshot: SnapshotRef {
+                msg: document.id,
+                len: bytes.len() as u64,
+                b3: hex(&hash),
+                taken_ms: 0,
+            },
+            encrypted: false,
+            prev: Some((parent_id, parent.snapshot.clone())),
+            routing: RemoteRouting::default(),
+            prev_routing: parent.routing.clone(),
+            key_envelope: None,
+        };
+        let text = format!("{HEAD_PREFIX}{}", serde_json::to_string(&head).unwrap());
+        let message = transport.send_text(peer, &text).await.unwrap();
+        transport.pin_message(peer, message.id).await.unwrap();
+    }
+
+    assert_eq!(
+        transport.pinned_messages(peer).await.unwrap().len(),
+        3,
+        "both conflicting head messages remain available for recovery"
+    );
+    let result = snapshots.latest().await;
+
+    assert!(
+        matches!(result, Err(SnapshotError::HeadChanged)),
+        "the two competing catalogs must remain a conflict, not become one writable base: {result:?}"
+    );
+    assert_eq!(transport.message_ids(channel).len(), 6);
+}
+
+async fn doc_id_of(t: &FakeTransport, ch: i64, msg: i32) -> i64 {
+    t.get_message(ChannelRef_of(ch), msg)
+        .await
+        .unwrap()
+        .unwrap()
+        .doc
+        .unwrap()
+        .id
+}
+
+#[tokio::test]
+async fn a_deleted_latest_document_falls_back_to_the_previous_one() {
+    let (t, s, ch) = store(None);
+    let first = catalog(20);
+    s.publish(&first, 1).await.unwrap();
+    let h2 = s.publish(&catalog(30), 1).await.unwrap();
+    // only the newest document is gone; its pinned head and the previous generation remain
+    t.delete_messages(ChannelRef_of(ch), &[h2.snapshot.msg])
+        .await
+        .unwrap();
+    assert!(
+        s.latest().await.unwrap().is_some(),
+        "the head is still pinned"
+    );
+    assert_eq!(s.restore().await.unwrap(), first, "previous generation");
+    // with both documents gone the original error is reported
+    t.delete_messages(ChannelRef_of(ch), &[h2.prev.as_ref().unwrap().1.msg])
+        .await
+        .unwrap();
+    assert!(matches!(
+        s.restore().await,
+        Err(SnapshotError::MissingDocument)
+    ));
+}
+
+#[tokio::test]
+async fn a_truncated_latest_document_falls_back_to_the_previous_one() {
+    let (t, s, ch) = store(None);
+    let first = catalog(20);
+    s.publish(&first, 1).await.unwrap();
+    let h2 = s.publish(&catalog(30), 1).await.unwrap();
+    let doc = doc_id_of(&t, ch, h2.snapshot.msg).await;
+    t.truncate_document(doc, 40);
+    assert_eq!(s.restore().await.unwrap(), first, "previous generation");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_failure_on_the_latest_document_does_not_fall_back() {
+    let (t, s, _) = store(None);
+    s.publish(&catalog(20), 1).await.unwrap();
+    s.publish(&catalog(30), 1).await.unwrap();
+    // the network is down: restoring an older generation would silently lose recent changes
+    t.fail_next("get_file", 1_000, TgError::Io("down".into()));
+    assert!(matches!(
+        s.restore().await,
+        Err(SnapshotError::Storage(e)) if e.transient
+    ));
+}
+
+#[tokio::test]
+async fn an_authorization_failure_on_the_latest_document_does_not_fall_back() {
+    let (t, s, _) = store(None);
+    let previous = catalog(20);
+    s.publish(&previous, 1).await.unwrap();
+    s.publish(&catalog(30), 1).await.unwrap();
+    t.fail_next(
+        "get_file",
+        1,
+        TgError::rpc(401, "AUTH_KEY_UNREGISTERED", None),
+    );
+
+    assert!(matches!(
+        s.restore().await,
+        Err(SnapshotError::Storage(error))
+            if !error.transient && error.message.contains("authorization lost")
+    ));
+}
+
 #[allow(non_snake_case)]
 fn ChannelRef_of(id: i64) -> crate::transport::ChannelRef {
     crate::transport::ChannelRef {
@@ -189,7 +672,7 @@ async fn encrypted_publish_and_restore() {
     let k = key();
     let (t, s, ch) = store(Some(k.clone()));
     let plain = catalog(200);
-    let head = s.publish(&plain).await.unwrap();
+    let head = s.publish(&plain, 1).await.unwrap();
     assert!(head.encrypted);
     let raw = t.document_bytes(ch, head.snapshot.msg).unwrap();
     assert!(!raw.windows(10).any(|w| w == b"row number"));
@@ -227,14 +710,14 @@ async fn foreign_pinned_messages_are_not_mistaken_for_a_head() {
 #[tokio::test]
 async fn restore_to_opens_the_catalog_read_only_and_cleans_up_on_failure() {
     let (_t, s, _) = store(None);
-    s.publish(&catalog(5)).await.unwrap();
+    s.publish(&catalog(5), 1).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let dest = dir.path().join("restored.db");
     assert_eq!(s.restore_to(&dest).await.unwrap(), 4);
     assert!(dest.exists());
 
     let (_t2, s2, _) = store(None);
-    s2.publish(b"this is not a database").await.unwrap();
+    s2.publish(b"this is not a database", 1).await.unwrap();
     let bad = dir.path().join("bad.db");
     assert!(matches!(
         s2.restore_to(&bad).await,
@@ -254,7 +737,7 @@ async fn periodic_snapshots_run_until_cancelled() {
         s2.run_periodic(
             Duration::from_secs(600),
             &c2,
-            || Ok(catalog(3)),
+            || Ok((catalog(3), 1)),
             move |r| {
                 r2.lock()
                     .unwrap()
@@ -273,7 +756,7 @@ async fn periodic_snapshots_run_until_cancelled() {
 async fn another_pin_does_not_hide_the_snapshot_head() {
     let (t, s, ch) = store(None);
     let plain = catalog(20);
-    s.publish(&plain).await.unwrap();
+    s.publish(&plain, 1).await.unwrap();
     let stranger = t
         .send_text(ChannelRef_of(ch), "someone pinned this later")
         .await
@@ -284,7 +767,7 @@ async fn another_pin_does_not_hide_the_snapshot_head() {
         plain,
         "restore still finds the head"
     );
-    let h = s.publish(&catalog(21)).await.unwrap();
+    let h = s.publish(&catalog(21), 1).await.unwrap();
     assert_eq!(h.seq, 2, "the generation chain continues");
     assert!(h.prev.is_some());
 }
@@ -308,4 +791,47 @@ fn decompression_never_exceeds_the_declared_length() {
     let mut doc = header(10, blake3::hash(&[0u8; 10]).as_bytes(), false).to_vec();
     doc.extend_from_slice(&bomb);
     assert!(matches!(decode(&doc, None), Err(SnapshotError::Corrupt(_))));
+}
+
+#[test]
+fn the_retention_floor_is_the_oldest_retained_snapshot() {
+    let r = |taken_ms| SnapshotRef {
+        msg: 1,
+        len: 1,
+        b3: String::new(),
+        taken_ms,
+    };
+    let head = |snapshot, prev| Head {
+        v: 1,
+        seq: 2,
+        time: 0,
+        snapshot,
+        encrypted: false,
+        prev,
+        routing: RemoteRouting::default(),
+        prev_routing: RemoteRouting::default(),
+        key_envelope: None,
+    };
+    assert_eq!(head(r(500), None).retention_floor_ms(), 500);
+    assert_eq!(head(r(500), Some((7, r(300)))).retention_floor_ms(), 300);
+    assert_eq!(
+        head(r(500), Some((7, r(0)))).retention_floor_ms(),
+        0,
+        "unknown age protects everything"
+    );
+}
+
+#[tokio::test]
+async fn published_heads_remember_when_the_catalog_was_taken() {
+    let (_t, s, _) = store(None);
+    let h1 = s.publish(&catalog(5), 1_000).await.unwrap();
+    let h2 = s.publish(&catalog(6), 2_000).await.unwrap();
+    assert_eq!((h1.snapshot.taken_ms, h2.snapshot.taken_ms), (1_000, 2_000));
+    assert_eq!(h2.retention_floor_ms(), 1_000);
+    let h3 = s.publish(&catalog(7), 3_000).await.unwrap();
+    assert_eq!(
+        h3.retention_floor_ms(),
+        2_000,
+        "the oldest generation is gone"
+    );
 }

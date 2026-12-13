@@ -7,13 +7,13 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use telefs_fs::host::parse_bye;
 use telefs_fs::winfsp_available;
 use windows_sys::Win32::Foundation::FILETIME;
@@ -512,6 +512,45 @@ fn attributes_and_listing() {
 }
 
 #[test]
+fn basic_info_stores_and_reports_file_times() {
+    let mut fx = fx!(mount(1 << 20));
+    let path = fx.p("times.txt");
+    fs::write(&path, b"timestamps").unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let created = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let accessed = UNIX_EPOCH + Duration::from_secs(1_610_000_000);
+    let modified = UNIX_EPOCH + Duration::from_secs(1_620_000_000);
+    file.set_times(
+        std::fs::FileTimes::new()
+            .set_created(created)
+            .set_accessed(accessed)
+            .set_modified(modified),
+    )
+    .unwrap();
+
+    let metadata = fs::metadata(&path).unwrap();
+    assert_eq!(metadata.created().unwrap(), created);
+    assert_eq!(metadata.accessed().unwrap(), accessed);
+    assert_eq!(metadata.modified().unwrap(), modified);
+    let listed = fs::read_dir(&fx.root)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .metadata()
+        .unwrap();
+    assert_eq!(listed.created().unwrap(), created);
+    assert_eq!(listed.accessed().unwrap(), accessed);
+    assert_eq!(listed.modified().unwrap(), modified);
+    drop(file);
+    assert!(fx.finish().0);
+}
+
+#[test]
 fn set_basic_times_are_reported_by_file_info_and_directory_listing() {
     let fx = fx!(mount(1 << 20));
     let file_path = fx.p("times.txt");
@@ -567,26 +606,27 @@ fn set_basic_times_are_reported_by_file_info_and_directory_listing() {
 #[test]
 #[allow(clippy::permissions_set_readonly_false)] // Windows clears FILE_ATTRIBUTE_READONLY here.
 fn readonly_files_deny_mutations_until_the_attribute_is_cleared() {
-    let fx = fx!(mount(1 << 20));
+    let mut fx = fx!(mount(1 << 20));
     let path = fx.p("readonly.txt");
-    fs::write(&path, b"keep").unwrap();
+    fs::write(&path, b"preserved").unwrap();
     let mut open_writer = OpenOptions::new().write(true).open(&path).unwrap();
 
     let mut permissions = fs::metadata(&path).unwrap().permissions();
     permissions.set_readonly(true);
     fs::set_permissions(&path, permissions).unwrap();
 
-    let mut listed = fs::read_dir(&fx.root).unwrap();
-    let entry = listed
-        .find(|entry| {
-            entry
-                .as_ref()
-                .is_ok_and(|entry| entry.file_name() == "readonly.txt")
-        })
-        .unwrap()
-        .unwrap();
-    assert!(entry.metadata().unwrap().permissions().readonly());
     assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    assert!(
+        fs::read_dir(&fx.root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
 
     let open_error = OpenOptions::new().write(true).open(&path).unwrap_err();
     assert_eq!(open_error.kind(), std::io::ErrorKind::PermissionDenied);
@@ -607,12 +647,17 @@ fn readonly_files_deny_mutations_until_the_attribute_is_cleared() {
     permissions.set_readonly(false);
     fs::set_permissions(&path, permissions).unwrap();
     assert!(!fs::metadata(&path).unwrap().permissions().readonly());
+    open_writer.write_all(b"changed").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"changeded");
+    open_writer.set_len(7).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"changed");
     drop(open_writer);
     let mut write_after_clear = OpenOptions::new().write(true).open(&path).unwrap();
     write_after_clear.write_all(b"ok").unwrap();
     write_after_clear.set_len(0).unwrap();
     drop(write_after_clear);
     fs::remove_file(&path).unwrap();
+    assert!(fx.finish().0);
 }
 
 #[test]

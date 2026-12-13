@@ -1,11 +1,14 @@
 //! Optional authenticated encryption of stored blocks and password wrapping of the master key.
 //!
-//! Every stored block is `nonce(24) || XChaCha20-Poly1305(ciphertext) || tag(16)` with a random
-//! nonce and AAD = (node id, version, part index, block index): a block cannot be moved to
-//! another place or version undetected. The random 256-bit master key is wrapped with a key
-//! derived from the password by Argon2id; changing the password re-wraps the key only.
+//! Every stored block is `nonce(24) || XChaCha20-Poly1305(ciphertext) || tag(16)`. Upload
+//! nonces are derived from a random, durable publication identity and the block's position, so
+//! retries reproduce the same ciphertext without reusing a nonce for changed content. AAD
+//! (node id, version, part index, block index) prevents moving blocks undetected. The random
+//! 256-bit master key is wrapped with a key derived from the password by Argon2id; changing the
+//! password re-wraps the key only.
 
 use crate::error::{CoreError, Result};
+use crate::storage::UploadId;
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -188,7 +191,7 @@ fn unwrap_key(blob: &[u8], password: &str) -> Result<MasterKey> {
 
 /// Generate a new master key and store it wrapped under `password`.
 pub fn create_key(store: &dyn KeyStore, password: &str, params: KdfParams) -> Result<MasterKey> {
-    if password.is_empty() {
+    if password.chars().count() < 6 {
         return Err(CoreError::BadPassword);
     }
     if store.load()?.is_some() {
@@ -211,7 +214,7 @@ pub fn change_password(
     new: &str,
     params: KdfParams,
 ) -> Result<()> {
-    if new.is_empty() {
+    if new.chars().count() < 6 {
         return Err(CoreError::BadPassword);
     }
     let key = unlock_key(store, old)?;
@@ -256,8 +259,28 @@ impl BlockCipher {
         Self(XChaCha20Poly1305::new(key.0.as_ref().into()))
     }
 
+    #[cfg(test)]
     pub fn seal(&self, meta: BlockMeta, plain: &[u8]) -> Result<Vec<u8>> {
         self.seal_with(&meta.aad(), plain)
+    }
+
+    /// Seal a block with a nonce derived from its durable publication identity. Retrying the
+    /// same dirty generation reproduces identical stored bytes; each content mutation gets a
+    /// new random upload identity before its cache bytes change.
+    pub fn seal_for_upload(
+        &self,
+        meta: BlockMeta,
+        upload_id: UploadId,
+        plain: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut hash = blake3::Hasher::new_derive_key("telefs encrypted upload nonce v1");
+        hash.update(upload_id.as_bytes());
+        hash.update(&meta.aad());
+        let digest = hash.finalize();
+        let nonce: [u8; NONCE_LEN] = digest.as_bytes()[..NONCE_LEN]
+            .try_into()
+            .expect("fixed digest length");
+        self.seal_with_nonce(&meta.aad(), &nonce, plain)
     }
 
     pub fn open(&self, meta: BlockMeta, stored: &[u8]) -> Result<Vec<u8>> {
@@ -266,12 +289,21 @@ impl BlockCipher {
 
     fn seal_with(&self, aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
         let nonce = random::<NONCE_LEN>()?;
+        self.seal_with_nonce(aad, &nonce, plain)
+    }
+
+    fn seal_with_nonce(
+        &self,
+        aad: &[u8],
+        nonce: &[u8; NONCE_LEN],
+        plain: &[u8],
+    ) -> Result<Vec<u8>> {
         let sealed = self
             .0
-            .encrypt(XNonce::from_slice(&nonce), Payload { msg: plain, aad })
+            .encrypt(XNonce::from_slice(nonce), Payload { msg: plain, aad })
             .map_err(|_| CoreError::Integrity("block encryption failed".into()))?;
         let mut out = Vec::with_capacity(NONCE_LEN + sealed.len());
-        out.extend_from_slice(&nonce);
+        out.extend_from_slice(nonce);
         out.extend_from_slice(&sealed);
         Ok(out)
     }
@@ -300,26 +332,30 @@ mod tests {
     #[test]
     fn key_roundtrip_wrong_password_and_password_change() {
         let store = MemoryKeyStore::new();
-        let key = create_key(&store, "pw", CHEAP).unwrap();
-        assert_eq!(unlock_key(&store, "pw").unwrap(), key);
+        let key = create_key(&store, "password", CHEAP).unwrap();
+        assert_eq!(unlock_key(&store, "password").unwrap(), key);
         assert!(matches!(
             unlock_key(&store, "nope"),
             Err(CoreError::BadPassword)
         ));
         let before = store.load().unwrap().unwrap();
-        change_password(&store, "pw", "pw2", CHEAP).unwrap();
+        change_password(&store, "password", "password2", CHEAP).unwrap();
         assert_ne!(store.load().unwrap().unwrap(), before);
-        assert_eq!(unlock_key(&store, "pw2").unwrap(), key, "same master key");
+        assert_eq!(
+            unlock_key(&store, "password2").unwrap(),
+            key,
+            "same master key"
+        );
         assert!(matches!(
-            unlock_key(&store, "pw"),
+            unlock_key(&store, "password"),
             Err(CoreError::BadPassword)
         ));
         assert!(matches!(
-            change_password(&store, "pw", "x", CHEAP),
+            change_password(&store, "password2", "x", CHEAP),
             Err(CoreError::BadPassword)
         ));
         assert!(matches!(
-            create_key(&store, "pw", CHEAP),
+            create_key(&store, "password", CHEAP),
             Err(CoreError::AlreadyExists)
         ));
     }
@@ -332,12 +368,31 @@ mod tests {
             Err(CoreError::BadPassword)
         ));
         assert_eq!(store.load().unwrap(), None);
-        create_key(&store, "pw", CHEAP).unwrap();
+        create_key(&store, "password", CHEAP).unwrap();
         assert!(matches!(
-            change_password(&store, "pw", "", CHEAP),
+            change_password(&store, "password", "", CHEAP),
             Err(CoreError::BadPassword)
         ));
-        unlock_key(&store, "pw").unwrap();
+        unlock_key(&store, "password").unwrap();
+    }
+
+    #[test]
+    fn passwords_shorter_than_six_are_rejected_without_replacing_the_key() {
+        let store = MemoryKeyStore::new();
+        assert!(matches!(
+            create_key(&store, "abcde", CHEAP),
+            Err(CoreError::BadPassword)
+        ));
+        assert_eq!(store.load().unwrap(), None);
+
+        let key = create_key(&store, "abcdef", CHEAP).unwrap();
+        assert!(matches!(
+            change_password(&store, "abcdef", "abcde", CHEAP),
+            Err(CoreError::BadPassword)
+        ));
+        assert_eq!(unlock_key(&store, "abcdef").unwrap(), key);
+        change_password(&store, "abcdef", "ghijkl", CHEAP).unwrap();
+        assert_eq!(unlock_key(&store, "ghijkl").unwrap(), key);
     }
 
     #[test]
@@ -354,21 +409,21 @@ mod tests {
         };
         let store = MemoryKeyStore::new();
         assert!(matches!(
-            create_key(&store, "pw", too_parallel),
+            create_key(&store, "password", too_parallel),
             Err(CoreError::Integrity(_))
         ));
         assert_eq!(store.load().unwrap(), None, "nothing was saved");
 
-        let key = create_key(&store, "pw", CHEAP).unwrap();
+        let key = create_key(&store, "password", CHEAP).unwrap();
         let before = store.load().unwrap();
         for bad in [too_parallel, too_slow] {
             assert!(matches!(
-                change_password(&store, "pw", "new", bad),
+                change_password(&store, "password", "newpass", bad),
                 Err(CoreError::Integrity(_))
             ));
         }
         assert_eq!(store.load().unwrap(), before, "the working blob was kept");
-        assert_eq!(unlock_key(&store, "pw").unwrap(), key);
+        assert_eq!(unlock_key(&store, "password").unwrap(), key);
     }
 
     #[test]
@@ -385,22 +440,22 @@ mod tests {
     #[test]
     fn damaged_or_unknown_blobs_are_refused() {
         let store = MemoryKeyStore::new();
-        create_key(&store, "pw", CHEAP).unwrap();
+        create_key(&store, "password", CHEAP).unwrap();
         let blob = store.load().unwrap().unwrap();
         for i in [0usize, 1, 5, 20, 50, blob.len() - 1] {
             let mut bad = blob.clone();
             bad[i] ^= 1;
-            assert!(unwrap_key(&bad, "pw").is_err(), "byte {i}");
+            assert!(unwrap_key(&bad, "password").is_err(), "byte {i}");
         }
-        assert!(unwrap_key(&blob[..blob.len() - 1], "pw").is_err());
+        assert!(unwrap_key(&blob[..blob.len() - 1], "password").is_err());
         let mut huge = blob.clone();
         huge[2..6].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
-            unwrap_key(&huge, "pw"),
+            unwrap_key(&huge, "password"),
             Err(CoreError::Integrity(_))
         ));
         assert!(matches!(
-            unlock_key(&MemoryKeyStore::new(), "pw"),
+            unlock_key(&MemoryKeyStore::new(), "password"),
             Err(CoreError::NotFound)
         ));
     }
@@ -417,7 +472,7 @@ mod tests {
     };
 
     #[test]
-    fn blocks_roundtrip_with_unique_nonces_and_fixed_overhead() {
+    fn random_block_seals_use_unique_nonces_and_fixed_overhead() {
         let c = cipher();
         let a = c.seal(META, b"hello").unwrap();
         let b = c.seal(META, b"hello").unwrap();
@@ -425,6 +480,19 @@ mod tests {
         assert_ne!(a, b, "random nonce per block");
         assert_eq!(c.open(META, &a).unwrap(), b"hello");
         assert_eq!(c.open(META, &c.seal(META, b"").unwrap()).unwrap(), b"");
+    }
+
+    #[test]
+    fn encrypted_upload_retries_reproduce_bytes_only_for_the_same_publication() {
+        let c = cipher();
+        let first = UploadId::new_random().unwrap();
+        let next = UploadId::new_random().unwrap();
+        let a = c.seal_for_upload(META, first, b"hello").unwrap();
+        let retry = c.seal_for_upload(META, first, b"hello").unwrap();
+        let changed = c.seal_for_upload(META, next, b"hello").unwrap();
+        assert_eq!(a, retry);
+        assert_ne!(a, changed);
+        assert_eq!(c.open(META, &a).unwrap(), b"hello");
     }
 
     #[test]
