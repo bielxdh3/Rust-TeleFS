@@ -20,6 +20,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v6.sql"),
     include_str!("schema_v7.sql"),
     include_str!("schema_v8.sql"),
+    include_str!("schema_v9.sql"),
 ];
 
 #[derive(Clone)]
@@ -166,6 +167,7 @@ mod tests {
                  INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime) VALUES (2, 1, 'f', 'F', 1, 0, 0), (3, 1, 'g', 'G', 1, 0, 0);
                  INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state) VALUES (2, 1, 0, 0, 5, x'00', 'r1', 'live');
                  INSERT INTO cache_entries(node, dirty, bytes, version, last_access) VALUES (2, 0, 5, 1, 0), (3, 1, 7, 0, 0);
+                 INSERT INTO upload_jobs(node, state, updated_at) VALUES (3, 'queued', 0);
                  INSERT INTO cache_parts VALUES (2, 0);",
             )
             .unwrap();
@@ -195,6 +197,12 @@ mod tests {
                 [3],
                 "clean cache entries are dropped, dirty data is kept"
             );
+            let upload_id_len: i64 = c.query_row(
+                "SELECT length(upload_id) FROM upload_jobs WHERE node = 3",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(upload_id_len, 16, "legacy jobs receive a stable identity");
             c.query_row("SELECT COUNT(*) FROM cache_blocks", [], |r| {
                 r.get::<_, i64>(0)
             })?;

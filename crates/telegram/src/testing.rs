@@ -47,6 +47,8 @@ struct Inner {
     latency: std::time::Duration,
     send_document_response_delay: std::time::Duration,
     lose_next_send_document_response: bool,
+    duplicate_reused_random_ids: bool,
+    hidden_marker_searches: u32,
     inflight: HashMap<&'static str, u64>,
     max_inflight: HashMap<&'static str, u64>,
 }
@@ -131,6 +133,17 @@ impl FakeTransport {
 
     pub fn lose_next_send_document_response(&self) {
         self.g().lose_next_send_document_response = true;
+    }
+
+    /// Model Telegram's documented response after a request was accepted but its response was
+    /// lost: retrying the same random_id returns RANDOM_ID_DUPLICATE.
+    pub fn duplicate_reused_random_ids(&self) {
+        self.g().duplicate_reused_random_ids = true;
+    }
+
+    /// Simulate delayed message search indexing for the next `count` lookups.
+    pub fn hide_next_marker_searches(&self, count: u32) {
+        self.g().hidden_marker_searches = count;
     }
 
     /// The next `n` calls to `op` fail with `err`. Ops: `save_file_part`, `send_document`,
@@ -434,6 +447,9 @@ impl Transport for FakeTransport {
                 .get(&(up.channel.id, up.random_id))
                 .copied()
             {
+                if g.duplicate_reused_random_ids {
+                    return Err(rpc(500, "RANDOM_ID_DUPLICATE"));
+                }
                 let message = Self::doc_for(&mut g, up.channel.id, id).expect("published message");
                 (message, std::time::Duration::ZERO)
             } else {
@@ -514,6 +530,29 @@ impl Transport for FakeTransport {
         let mut g = self.g();
         // a refetch hands out the *current* file reference
         Ok(Self::doc_for(&mut g, channel.id, id))
+    }
+
+    async fn find_document_by_marker(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> TgResult<Option<Message>> {
+        self.enter("find_document_by_marker").await?;
+        let mut g = self.g();
+        if g.hidden_marker_searches > 0 {
+            g.hidden_marker_searches -= 1;
+            return Ok(None);
+        }
+        let id = g.messages.iter().find_map(|((chat, id), message)| {
+            (*chat == channel.id
+                && message.doc.is_some()
+                && message
+                    .text
+                    .split_ascii_whitespace()
+                    .any(|word| word == marker))
+            .then_some(*id)
+        });
+        Ok(id.and_then(|id| Self::doc_for(&mut g, channel.id, id)))
     }
 
     async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {

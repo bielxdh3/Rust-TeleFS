@@ -7,6 +7,40 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+/// Durable identity for one dirty publication. The queue keeps this value across retries and
+/// derives a distinct value for each part of that publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UploadId([u8; 16]);
+
+impl UploadId {
+    pub fn new_random() -> std::io::Result<Self> {
+        let mut id = [0; 16];
+        getrandom::fill(&mut id).map_err(|error| std::io::Error::other(error.to_string()))?;
+        Ok(Self(id))
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Some(Self(bytes.try_into().ok()?))
+    }
+
+    /// Derive the stable identity of one part within a publication.
+    pub fn for_part(self, index: u32) -> Self {
+        let mut hash = blake3::Hasher::new_derive_key("telefs remote part identity v1");
+        hash.update(&self.0);
+        hash.update(&index.to_le_bytes());
+        let digest = hash.finalize();
+        Self(
+            digest.as_bytes()[..16]
+                .try_into()
+                .expect("fixed digest length"),
+        )
+    }
+}
+
 /// Opaque handle to one uploaded part (for Telegram: a message/file reference).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RemoteRef(pub String);
@@ -25,6 +59,18 @@ pub trait RemoteStorage: Send + Sync + 'static {
         len: u64,
         data: R,
     ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send;
+
+    /// Upload one part using a durable idempotency key. Backends without remote deduplication
+    /// retain the legacy behavior; idempotent backends should return the original reference for
+    /// repeated calls with the same ID.
+    fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        _id: UploadId,
+        len: u64,
+        data: R,
+    ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
+        self.put_part(len, data)
+    }
 
     fn get_range(
         &self,

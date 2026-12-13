@@ -257,8 +257,8 @@ impl<S: RemoteStorage> Volume<S> {
         db.tx(|c| {
             let now = now_ms();
             c.execute(
-                "INSERT OR IGNORE INTO upload_jobs(node, state, updated_at)
-                 SELECT node, 'staged', ?1 FROM cache_entries WHERE dirty = 1",
+                "INSERT OR IGNORE INTO upload_jobs(node, state, updated_at, upload_id)
+                 SELECT node, 'staged', ?1, randomblob(16) FROM cache_entries WHERE dirty = 1",
                 [now],
             )?;
             c.execute(
@@ -650,6 +650,11 @@ impl<S: RemoteStorage> Volume<S> {
     fn prepare_dirty(&self, node: &Node, discard: bool, st: &mut NodeState) -> Result<bool> {
         let (id, cache) = (node.id, &self.inner.cache);
         let dirty = cache.entry(id)?.is_some_and(|e| e.dirty);
+        if dirty {
+            // Rotate before changing bytes so a previous accepted document can never be
+            // mistaken for the new content generation.
+            self.inner.db.tx(|c| Queue::rotate_upload_id_tx(c, id))?;
+        }
         if !dirty {
             if discard {
                 cache.remove(id)?;
@@ -988,6 +993,7 @@ impl<S: RemoteStorage> Volume<S> {
             return self.drop_job(id);
         };
         self.sync_before_upload(id, epoch0)?;
+        let publication_id = self.inner.queue.upload_id(id)?;
 
         let (overhead, bs) = match self.inner.cipher {
             Some(_) => (
@@ -1028,6 +1034,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             let (offset, len) = (idx * ps, ps.min(size - idx * ps));
             let idx = idx as u32;
+            let upload_id = publication_id.for_part(idx);
             let reader = || -> Result<_> {
                 let file = self.inner.cache.open_read(id)?;
                 Ok(PartReader::new(
@@ -1042,6 +1049,7 @@ impl<S: RemoteStorage> Volume<S> {
                         node: id,
                         version: target,
                         part: idx,
+                        upload_id,
                     }),
                 ))
             };
@@ -1088,7 +1096,12 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 // Do not cancel this future once started: the remote may have committed a part
                 // or document before returning its reference. Persist that reference first.
-                match self.inner.storage.put_part(remote_len, reader).await {
+                match self
+                    .inner
+                    .storage
+                    .put_part_with_id(upload_id, remote_len, reader)
+                    .await
+                {
                     Ok(r) => r,
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e.into()),

@@ -255,6 +255,35 @@ async fn cancellation_after_document_persist_waits_for_the_message_id() {
     assert!(t.document_bytes(channel.id, message_id).is_some());
 }
 
+#[tokio::test]
+async fn random_id_duplicate_after_lost_response_reconciles_the_accepted_document() {
+    let cfg = StorageConfig {
+        max_retries: 1,
+        ..StorageConfig::default()
+    };
+    let (t, s, _) = setup_with(cfg);
+    let channel = s.channel();
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+
+    let remote = s
+        .put_part(100, &data(100)[..])
+        .await
+        .expect("RANDOM_ID_DUPLICATE must reconcile the accepted message");
+
+    let (published_channel, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(published_channel, channel);
+    assert_eq!(t.message_ids(channel.id), vec![message_id]);
+    assert_eq!(t.document_bytes(channel.id, message_id).unwrap(), data(100));
+    assert!(
+        t.message_text(channel.id, message_id)
+            .unwrap()
+            .split_ascii_whitespace()
+            .any(|word| word.starts_with("tfspub"))
+    );
+    assert_eq!(t.calls("find_document_by_marker"), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancellation_interrupts_a_pending_file_download() {
     let (t, s, cancel) = setup_with(StorageConfig::default());

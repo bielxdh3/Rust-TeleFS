@@ -4,9 +4,11 @@ use common::*;
 use std::sync::Arc;
 use std::time::Duration;
 use telefs_core::error::ErrorKind;
+use telefs_core::error::StorageError;
 use telefs_core::queue::JobState;
-use telefs_core::storage::{Fault, MemoryStorage, Op};
+use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
 use telefs_core::volume::{UploadOutcome, Volume};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 fn kind<T: std::fmt::Debug>(r: telefs_core::error::Result<T>) -> ErrorKind {
     r.unwrap_err().kind()
@@ -1116,6 +1118,90 @@ async fn encrypted_upload_retries_leave_no_orphan_parts() {
     );
     fx.vol.process_deletions(100).await.unwrap();
     assert_eq!(fx.storage.part_count(), 4);
+}
+
+#[derive(Default)]
+struct CapturedUploadAttempts {
+    attempts: std::sync::Mutex<Vec<(UploadId, Vec<u8>)>>,
+}
+
+impl RemoteStorage for CapturedUploadAttempts {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let id = UploadId::new_random().map_err(|e| StorageError::permanent(e.to_string()))?;
+        self.put_part_with_id(id, len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let mut bytes = Vec::new();
+        data.take(len)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        assert_eq!(bytes.len() as u64, len);
+        let mut attempts = self.attempts.lock().unwrap();
+        attempts.push((id, bytes));
+        if attempts.len() == 1 {
+            Err(StorageError::transient("response lost after remote accept"))
+        } else {
+            Ok(RemoteRef(format!("capture-{}", attempts.len())))
+        }
+    }
+
+    async fn get_range(
+        &self,
+        _r: &RemoteRef,
+        _offset: u64,
+        _len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        Err(StorageError::permanent("unused in upload retry test"))
+    }
+
+    async fn delete(&self, _r: &RemoteRef) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn encrypted_retries_send_identical_stored_bytes() {
+    let (_store, key) = new_key("pw");
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(CapturedUploadAttempts::default());
+    let root = dir.path().join("vol");
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(1000, 1 << 20), &key).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &secret(300)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    drop(vol);
+    let vol = Volume::open_encrypted(&root, storage.clone(), config(1000, 1 << 20), &key).unwrap();
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Confirmed
+    );
+
+    let attempts = storage.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        attempts[0].0, attempts[1].0,
+        "a queued publication must retain its ID across a restart"
+    );
+    assert_eq!(
+        attempts[0].1, attempts[1].1,
+        "one queued publication must reuse its encrypted bytes on retry"
+    );
 }
 
 // ---------- failure: nothing pending is silently discarded ----------

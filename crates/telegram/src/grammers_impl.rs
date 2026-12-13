@@ -688,6 +688,44 @@ impl Transport for GrammersTransport {
         Ok(messages_of(r).into_iter().find_map(message_from))
     }
 
+    async fn find_document_by_marker(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> TgResult<Option<Message>> {
+        let r = self
+            .client
+            .invoke(&tl::functions::messages::Search {
+                peer: input_peer(channel),
+                q: marker.to_owned(),
+                from_id: None,
+                saved_peer_id: None,
+                saved_reaction: None,
+                top_msg_id: None,
+                filter: tl::types::InputMessagesFilterDocument {}.into(),
+                min_date: 0,
+                max_date: 0,
+                offset_id: 0,
+                add_offset: 0,
+                limit: 20,
+                max_id: 0,
+                min_id: 0,
+                hash: 0,
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(messages_of(r)
+            .into_iter()
+            .filter_map(message_from)
+            .find(|message| {
+                message.doc.is_some()
+                    && message
+                        .text
+                        .split_ascii_whitespace()
+                        .any(|word| word == marker)
+            }))
+    }
+
     async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {
         self.client
             .invoke(&tl::functions::channels::DeleteMessages {

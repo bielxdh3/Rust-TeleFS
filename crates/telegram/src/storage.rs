@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use telefs_core::error::StorageError;
-use telefs_core::storage::{RemoteRef, RemoteStorage};
+use telefs_core::storage::{RemoteRef, RemoteStorage, UploadId};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -195,10 +195,10 @@ impl<T: Transport> Inner<T> {
 
     /// Once a publish request is dispatched, wait for its result and retry with the same
     /// Telegram random_id so a lost response cannot turn into a second document.
-    async fn publish<R, F, Fut>(&self, mut f: F) -> Result<R, StorageError>
+    async fn publish<F, Fut>(&self, marker: &str, mut f: F) -> Result<Message, StorageError>
     where
         F: FnMut() -> Fut,
-        Fut: Future<Output = Result<R, TgError>>,
+        Fut: Future<Output = Result<Message, TgError>>,
     {
         if self.cancel.is_cancelled() {
             return Err(transient("cancelled"));
@@ -207,6 +207,19 @@ impl<T: Transport> Inner<T> {
         loop {
             match f().await {
                 Ok(value) => return Ok(value),
+                Err(TgError::Rpc {
+                    code: 500, name, ..
+                }) if name == "RANDOM_ID_DUPLICATE" => {
+                    match self.t.find_document_by_marker(self.channel, marker).await {
+                        Ok(Some(message)) => return Ok(message),
+                        Ok(None) => {
+                            return Err(transient(format!(
+                                "Telegram reported a duplicate publication but marker {marker} is not searchable yet"
+                            )));
+                        }
+                        Err(error) => self.recover(&error, &mut st, false).await?,
+                    }
+                }
                 Err(error) => self.recover(&error, &mut st, false).await?,
             }
         }
@@ -301,6 +314,19 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+fn stable_upload_value(id: UploadId, purpose: &str) -> i64 {
+    let mut hash = blake3::Hasher::new_derive_key("telefs telegram upload value v1");
+    hash.update(purpose.as_bytes());
+    hash.update(id.as_bytes());
+    let digest = hash.finalize();
+    let value = i64::from_le_bytes(
+        digest.as_bytes()[..8]
+            .try_into()
+            .expect("fixed digest length"),
+    );
+    if value == 0 { 1 } else { value }
+}
+
 impl<T: Transport> TelegramStorage<T> {
     pub fn new(
         transport: Arc<T>,
@@ -341,7 +367,18 @@ impl<T: Transport> TelegramStorage<T> {
         &self,
         kind: &str,
         len: u64,
+        data: R,
+    ) -> Result<(Message, [u8; 32]), StorageError> {
+        let upload_id = UploadId::new_random().map_err(|e| permanent(e.to_string()))?;
+        self.put_tagged_with_id(kind, len, data, upload_id).await
+    }
+
+    async fn put_tagged_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        kind: &str,
+        len: u64,
         mut data: R,
+        upload_id: UploadId,
     ) -> Result<(Message, [u8; 32]), StorageError> {
         let inner = &self.inner;
         if len == 0 {
@@ -355,11 +392,8 @@ impl<T: Transport> TelegramStorage<T> {
             ))
         })?;
         let big = len > BIG_FILE;
-        let mut id_bytes = [0u8; 8];
-        getrandom::fill(&mut id_bytes).map_err(|e| permanent(e.to_string()))?;
-        let file_id = i64::from_le_bytes(id_bytes);
-        getrandom::fill(&mut id_bytes).map_err(|e| permanent(e.to_string()))?;
-        let random_id = i64::from_le_bytes(id_bytes);
+        let file_id = stable_upload_value(upload_id, "file");
+        let random_id = stable_upload_value(upload_id, "random");
 
         let slots = Arc::new(Semaphore::new(inner.cfg.upload_parallelism.max(1)));
         let mut tasks = JoinSet::new();
@@ -411,8 +445,9 @@ impl<T: Transport> TelegramStorage<T> {
         }
 
         let b3 = *hasher.finalize().as_bytes();
+        let marker = format!("tfspub{}", hex(upload_id.as_bytes()));
         let caption = format!(
-            "{CAPTION_TAG} kind={kind} id={} b3={}",
+            "{CAPTION_TAG} kind={kind} id={} b3={} {marker}",
             hex(&file_id.to_le_bytes()),
             hex(&b3)
         );
@@ -426,7 +461,7 @@ impl<T: Transport> TelegramStorage<T> {
             name: &name,
             caption: &caption,
         };
-        let msg = inner.publish(|| inner.t.send_document(up)).await?;
+        let msg = inner.publish(&marker, || inner.t.send_document(up)).await?;
         match &msg.doc {
             Some(doc) if doc.size == len => {
                 inner.remember(msg.id, doc.clone());
@@ -556,6 +591,16 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         data: R,
     ) -> Result<RemoteRef, StorageError> {
         let (msg, _) = self.put_tagged("part", len, data).await?;
+        Ok(encode_ref(self.inner.channel, msg.id))
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let (msg, _) = self.put_tagged_with_id("part", len, data, id).await?;
         Ok(encode_ref(self.inner.channel, msg.id))
     }
 

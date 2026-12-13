@@ -169,6 +169,12 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         id: i32,
     ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
+    /// Find a document whose caption contains the exact stable publication marker.
+    fn find_document_by_marker(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
     fn delete_messages(
         &self,
         channel: ChannelRef,
