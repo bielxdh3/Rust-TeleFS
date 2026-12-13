@@ -29,7 +29,6 @@ jobs:
         run: choco install winfsp -y --no-progress
       - run: cargo test --workspace
       - run: cargo build --release
-
   deny:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -34,6 +34,21 @@ async fn crud_roundtrip_through_handles() {
     assert_eq!(v.read(h2, 0, 5).await.unwrap(), b"hello");
 }
 
+#[test]
+fn close_unregisters_handle_even_when_cache_lookup_fails() {
+    let fx = Fx::new(1024, 1 << 20);
+    let handle = fx.vol.create("/cache-error.txt").unwrap();
+    let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    db.execute_batch("DROP TABLE cache_entries;").unwrap();
+    drop(db);
+
+    assert!(fx.vol.close(handle).is_err());
+    assert!(
+        fx.vol.fstat(handle).is_err(),
+        "the failed cache lookup must not leave the handle registered"
+    );
+}
+
 #[tokio::test]
 async fn names_collide_by_case_and_reserved_names_are_rejected() {
     let fx = Fx::new(1024, 1 << 20);

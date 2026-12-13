@@ -7,6 +7,8 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +16,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 use telefs_fs::host::parse_bye;
 use telefs_fs::winfsp_available;
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FileIdBothDirectoryRestartInfo,
+    GetFileInformationByHandleEx, SetFileTime,
+};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -171,6 +178,95 @@ macro_rules! fx {
             None => return,
         }
     };
+}
+
+fn filetime(unix_ms: u64) -> FILETIME {
+    let ticks = 116_444_736_000_000_000u64 + unix_ms * 10_000;
+    FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    }
+}
+
+fn filetime_value(time: &FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
+
+fn set_times(file: &fs::File, times: [u64; 3]) {
+    let creation = filetime(times[0]);
+    let access = filetime(times[1]);
+    let write = filetime(times[2]);
+    // SAFETY: `file` is open, and all three FILETIME inputs remain live for the call.
+    assert_ne!(
+        unsafe { SetFileTime(file.as_raw_handle(), &creation, &access, &write) },
+        0,
+        "SetFileTime"
+    );
+}
+
+fn assert_times(metadata: &fs::Metadata, times: [u64; 3]) {
+    assert_eq!(
+        metadata.creation_time(),
+        filetime_value(&filetime(times[0]))
+    );
+    assert_eq!(
+        metadata.last_access_time(),
+        filetime_value(&filetime(times[1]))
+    );
+    assert_eq!(
+        metadata.last_write_time(),
+        filetime_value(&filetime(times[2]))
+    );
+}
+
+fn directory_names(file: &fs::File) -> Vec<String> {
+    let mut buffer = vec![0u64; 8 * 1024];
+    // SAFETY: the open directory handle is valid; the aligned buffer is writable for its length.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdBothDirectoryRestartInfo,
+            buffer.as_mut_ptr().cast(),
+            (buffer.len() * std::mem::size_of::<u64>()) as u32,
+        )
+    };
+    assert_ne!(
+        ok, 0,
+        "GetFileInformationByHandleEx(FileIdBothDirectoryRestartInfo)"
+    );
+
+    let base = buffer.as_ptr().cast::<u8>();
+    let buffer_bytes = std::mem::size_of_val(buffer.as_slice());
+    let name_offset = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+    let mut offset = 0;
+    let mut names = Vec::new();
+    loop {
+        assert!(
+            offset <= buffer_bytes.saturating_sub(std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>()),
+            "directory record header exceeds buffer"
+        );
+        // SAFETY: the record header fits in `buffer`, as checked above.
+        let entry = unsafe { &*base.add(offset).cast::<FILE_ID_BOTH_DIR_INFO>() };
+        let name_len = entry.FileNameLength as usize / std::mem::size_of::<u16>();
+        assert!(
+            name_len <= (buffer_bytes - offset - name_offset) / std::mem::size_of::<u16>(),
+            "directory record name exceeds buffer"
+        );
+        // SAFETY: `FileNameLength` is bounded by the allocated buffer above.
+        let name = unsafe { std::slice::from_raw_parts(entry.FileName.as_ptr(), name_len) };
+        names.push(String::from_utf16_lossy(name));
+        let next = entry.NextEntryOffset as usize;
+        if next == 0 {
+            break;
+        }
+        assert!(next >= name_offset + name_len * std::mem::size_of::<u16>());
+        assert!(
+            next <= buffer_bytes - offset,
+            "next directory record exceeds buffer"
+        );
+        offset += next;
+    }
+    names
 }
 
 #[test]
@@ -413,6 +509,135 @@ fn attributes_and_listing() {
     let m = fs::metadata(fx.p("f")).unwrap();
     assert!(m.is_file() && m.len() == 10_000);
     assert!(fs::metadata(&fx.root).unwrap().is_dir());
+}
+
+#[test]
+fn set_basic_times_are_reported_by_file_info_and_directory_listing() {
+    let fx = fx!(mount(1 << 20));
+    let file_path = fx.p("times.txt");
+    let dir_path = fx.p("times-dir");
+    let file_times = [1_600_000_000_000, 1_650_000_000_000, 1_700_000_000_000];
+    let dir_times = [1_610_000_000_000, 1_660_000_000_000, 1_710_000_000_000];
+
+    fs::write(&file_path, b"times").unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&file_path)
+        .unwrap();
+    set_times(&file, file_times);
+    drop(file);
+
+    fs::create_dir(&dir_path).unwrap();
+    let dir = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&dir_path)
+        .unwrap();
+    set_times(&dir, dir_times);
+    drop(dir);
+
+    let file_metadata = fs::metadata(&file_path).unwrap();
+    assert!(!file_metadata.permissions().readonly());
+    assert_times(&file_metadata, file_times);
+    let dir_metadata = fs::metadata(&dir_path).unwrap();
+    assert!(!dir_metadata.permissions().readonly());
+    assert_times(&dir_metadata, dir_times);
+
+    let entries: Vec<_> = fs::read_dir(&fx.root)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (entry.file_name(), entry.metadata().unwrap())
+        })
+        .collect();
+    let file_info = entries
+        .iter()
+        .find(|(name, _)| name.to_string_lossy() == "times.txt")
+        .unwrap();
+    let dir_info = entries
+        .iter()
+        .find(|(name, _)| name.to_string_lossy() == "times-dir")
+        .unwrap();
+    assert_times(&file_info.1, file_times);
+    assert_times(&dir_info.1, dir_times);
+}
+
+#[test]
+#[allow(clippy::permissions_set_readonly_false)] // Windows clears FILE_ATTRIBUTE_READONLY here.
+fn readonly_files_deny_mutations_until_the_attribute_is_cleared() {
+    let fx = fx!(mount(1 << 20));
+    let path = fx.p("readonly.txt");
+    fs::write(&path, b"keep").unwrap();
+    let mut open_writer = OpenOptions::new().write(true).open(&path).unwrap();
+
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+
+    let mut listed = fs::read_dir(&fx.root).unwrap();
+    let entry = listed
+        .find(|entry| {
+            entry
+                .as_ref()
+                .is_ok_and(|entry| entry.file_name() == "readonly.txt")
+        })
+        .unwrap()
+        .unwrap();
+    assert!(entry.metadata().unwrap().permissions().readonly());
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+
+    let open_error = OpenOptions::new().write(true).open(&path).unwrap_err();
+    assert_eq!(open_error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(
+        open_writer.write_all(b"bad").unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        open_writer.set_len(0).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        fs::remove_file(&path).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_readonly(false);
+    fs::set_permissions(&path, permissions).unwrap();
+    assert!(!fs::metadata(&path).unwrap().permissions().readonly());
+    drop(open_writer);
+    let mut write_after_clear = OpenOptions::new().write(true).open(&path).unwrap();
+    write_after_clear.write_all(b"ok").unwrap();
+    write_after_clear.set_len(0).unwrap();
+    drop(write_after_clear);
+    fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn open_directory_handle_survives_rename() {
+    let fx = fx!(mount(1 << 20));
+    let old = fx.p("before");
+    let new = fx.p("after");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("child.txt"), b"child").unwrap();
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&old)
+        .unwrap();
+
+    fs::rename(&old, &new).unwrap();
+    std::thread::sleep(Duration::from_millis(1_100)); // expire the driver's one-second FileInfo cache
+
+    assert!(directory.metadata().unwrap().is_dir());
+    assert!(
+        directory_names(&directory)
+            .iter()
+            .any(|name| name == "child.txt")
+    );
+    assert_eq!(fs::read(new.join("child.txt")).unwrap(), b"child");
 }
 
 #[test]
