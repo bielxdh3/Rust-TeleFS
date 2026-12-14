@@ -137,7 +137,7 @@ async fn run<C: Connector>(c: Arc<C>, mut cmds: mpsc::UnboundedReceiver<Cmd>, ou
                 }
             }
             Err(e) => out.send(Incoming::Disconnected {
-                reason: e.to_string(),
+                reason: describe_connect_error(&e),
             }),
         }
         // Wait before the next attempt, failing requests right away meanwhile.
@@ -170,6 +170,16 @@ async fn cancel_requests(requests: &mut JoinSet<()>) {
 }
 
 /// An event connection (already subscribed) and a first request connection.
+/// What the window tells the person when the agent cannot be reached. A missing pipe is the normal
+/// "agent not running" case; the raw Windows text ("The system cannot find the file specified.
+/// (os error 2)") is localised and meaningless to them.
+fn describe_connect_error(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotFound => "The TeleFS agent is not running.".to_owned(),
+        _ => error.to_string(),
+    }
+}
+
 async fn open<C: Connector>(c: &C) -> io::Result<(Client<C::Stream>, Client<C::Stream>)> {
     let mut events = Client::new(c.connect().await?);
     match tokio::time::timeout(
@@ -652,5 +662,16 @@ mod tests {
                 result: Ok(ResponseBody::Ack)
             }
         ));
+    }
+
+    #[test]
+    fn a_missing_agent_pipe_is_explained_in_plain_english() {
+        let missing = io::Error::from_raw_os_error(2);
+        assert_eq!(
+            describe_connect_error(&missing),
+            "The TeleFS agent is not running."
+        );
+        let other = io::Error::other("pipe closed");
+        assert_eq!(describe_connect_error(&other), "pipe closed");
     }
 }

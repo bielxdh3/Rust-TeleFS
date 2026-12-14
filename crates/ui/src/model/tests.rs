@@ -641,7 +641,7 @@ fn the_new_drive_dialog_validates_then_sends() {
     let Some(Dialog::AddDrive(form)) = &r.m().dialog else {
         panic!("{:?}", r.m().dialog)
     };
-    assert_eq!(form.target, MountTarget::Letter('T'));
+    assert!(matches!(form.target, MountTarget::Folder(_)));
     r.act(Action::SubmitAddDrive);
     assert!(r.sent().is_empty());
     let Some(Dialog::AddDrive(form)) = &mut r.c.model.dialog else {
@@ -649,10 +649,11 @@ fn the_new_drive_dialog_validates_then_sends() {
     };
     assert!(form.error.as_deref().unwrap().contains("name"));
     form.name = "Photos".into();
+    form.target = MountTarget::Folder(r"D:\TeleFS\Photos".into());
     r.act(Action::SubmitAddDrive);
     let sent = r.take_sent();
     assert!(
-        matches!(&sent[..], [RequestBody::AddDrive(a)] if a.name == "Photos" && a.options.mount_point == "T:"),
+        matches!(&sent[..], [RequestBody::AddDrive(a)] if a.name == "Photos" && a.options.mount_point == r"D:\TeleFS\Photos"),
         "{sent:?}"
     );
     assert!(r.m().is_busy(&Busy::AddDrive));

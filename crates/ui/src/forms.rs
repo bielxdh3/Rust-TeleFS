@@ -10,7 +10,8 @@ pub const DEFAULT_CACHE_GB: u32 = 10;
 /// Allowed staging cache range, in GB.
 pub const CACHE_GB_RANGE: std::ops::RangeInclusive<u32> = 1..=500;
 /// Shortest password accepted for a new encryption key.
-pub const MIN_PASSWORD: usize = 8;
+/// Matches the minimum enforced by `telefs_core::crypto::create_key`.
+pub const MIN_PASSWORD: usize = 6;
 /// Longest accepted drive name and volume label (bytes), as the agent enforces.
 pub const MAX_NAME: usize = 128;
 pub const MAX_LABEL: usize = 32;
@@ -40,13 +41,15 @@ pub struct AddDriveForm {
 }
 
 impl AddDriveForm {
-    /// A form with sensible defaults; `free` are the drive letters not in use right now.
-    pub fn new(free: &[char]) -> Self {
+    /// A form with sensible defaults: a folder suggestion, never a pre-filled drive letter (the
+    /// letters in use are only needed once the person switches to a letter).
+    pub fn new(_free: &[char]) -> Self {
         Self {
             name: String::new(),
             label: "TeleFS".into(),
-            target: suggest_letter(free)
-                .map_or_else(|| MountTarget::Folder(String::new()), MountTarget::Letter),
+            target: MountTarget::Folder(suggest_folder(
+                std::env::var("USERPROFILE").ok().as_deref(),
+            )),
             cache_gb: DEFAULT_CACHE_GB,
             auto_mount: true,
             use_existing_channel: false,
@@ -133,6 +136,19 @@ pub fn suggest_letter(free: &[char]) -> Option<char> {
     }
 }
 
+/// Placeholder text for a new-password field.
+pub fn password_hint() -> String {
+    format!("At least {MIN_PASSWORD} characters")
+}
+
+/// Folder offered for a new drive: `TeleFS` inside the user's profile folder, if known.
+pub fn suggest_folder(profile: Option<&str>) -> String {
+    match profile {
+        Some(p) if !p.trim().is_empty() => format!(r"{}\TeleFS", p.trim_end_matches(['\\', '/'])),
+        _ => String::new(),
+    }
+}
+
 /// A new password and its confirmation.
 pub fn check_new_password(password: &str, confirm: &str) -> Result<(), String> {
     if password.chars().count() < MIN_PASSWORD {
@@ -164,8 +180,33 @@ mod tests {
 
     fn valid() -> AddDriveForm {
         let mut f = AddDriveForm::new(&['E', 'T', 'X']);
+        f.target = MountTarget::Letter('T');
         f.name = "Photos".into();
         f
+    }
+
+    #[test]
+    fn a_new_drive_is_offered_a_folder_not_a_drive_letter() {
+        let f = AddDriveForm::new(&['D', 'T', 'Z']);
+        assert!(
+            matches!(f.target, MountTarget::Folder(_)),
+            "no drive letter is pre-filled: {:?}",
+            f.target
+        );
+        assert_eq!(
+            suggest_folder(Some(r"C:\Users\ana")),
+            r"C:\Users\ana\TeleFS"
+        );
+        assert_eq!(suggest_folder(None), "");
+        assert_eq!(suggest_folder(Some("")), "");
+    }
+
+    #[test]
+    fn password_rule_matches_the_core_minimum_of_six() {
+        assert_eq!(MIN_PASSWORD, 6);
+        assert_eq!(password_hint(), "At least 6 characters");
+        assert!(check_new_password("12345", "12345").is_err());
+        assert!(check_new_password("123456", "123456").is_ok());
     }
 
     #[test]
@@ -174,18 +215,12 @@ mod tests {
         assert_eq!(suggest_letter(&['D', 'E', 'Y']), Some('Y'));
         assert_eq!(suggest_letter(&[]), None);
         let f = AddDriveForm::new(&['D', 'T']);
-        assert_eq!(f.target, MountTarget::Letter('T'));
         assert_eq!(f.cache_gb, DEFAULT_CACHE_GB);
         assert!(
             f.auto_mount,
             "new drives mount at start-up unless turned off"
         );
         assert_eq!(f.label, "TeleFS");
-        // no free letter at all: fall back to a folder the person has to pick
-        assert_eq!(
-            AddDriveForm::new(&[]).target,
-            MountTarget::Folder(String::new())
-        );
     }
 
     #[test]
