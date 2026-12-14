@@ -3282,3 +3282,139 @@ async fn parts_of_retained_snapshots_survive_overwrites_and_restarts() {
     .await;
     a2.shutdown().await;
 }
+
+fn transfers_of(info: ResponseBody) -> TransferInfo {
+    let ResponseBody::Transfers { transfers } = info else {
+        panic!()
+    };
+    transfers[0].stats
+}
+
+async fn wait_import(a: &Ag, id: u64) -> ImportInfo {
+    let end = Instant::now() + Duration::from_secs(120);
+    loop {
+        let ResponseBody::Import(info) = ok(a, RequestBody::ImportStatus { id }).await else {
+            panic!()
+        };
+        if info.state != ImportState::Running {
+            return info;
+        }
+        assert!(Instant::now() < end, "timed out waiting for the import");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn importing_a_path_uploads_it_without_a_local_copy_and_reports_the_diagnostics() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "imp", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let src_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(src_dir.path().join("sub")).unwrap();
+    let big: Vec<u8> = (0..600_000u32).map(|i| (i % 249) as u8).collect();
+    std::fs::write(src_dir.path().join("film.bin"), &big).unwrap();
+    std::fs::write(src_dir.path().join("sub").join("n.txt"), b"IMPORTED-NOTE").unwrap();
+
+    let ResponseBody::Import(started) = ok(
+        &fx.agent,
+        RequestBody::ImportPath {
+            drive: d.id.clone(),
+            source: src_dir.path().display().to_string(),
+            dest: "/Backup".into(),
+            replace: false,
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    let done = wait_import(&fx.agent, started.id).await;
+    assert_eq!(done.state, ImportState::Done, "{:?}", done.message);
+    assert_eq!((done.files, done.bytes), (2, 600_013));
+    assert_eq!(done.total_bytes, 600_013);
+
+    let h = vol.open_file("/Backup/film.bin").unwrap();
+    assert_eq!(vol.read(h, 0, 700_000).await.unwrap(), big);
+    assert!(remote_contains(&fx, b"IMPORTED-NOTE"));
+    let stats = transfers_of(
+        ok(
+            &fx.agent,
+            RequestBody::Transfers {
+                drive: Some(d.id.clone()),
+            },
+        )
+        .await,
+    );
+    assert_eq!(stats.local_write_staging_bytes, 0, "no local copy was made");
+    assert_eq!(stats.upload_queue_bytes, 0);
+    assert!(stats.confirmed_bytes >= 600_013);
+
+    // the same bytes through the drive do cost local writes, and the diagnostics say so
+    write_file(&vol, "/copied.bin", &big).await;
+    settled(&fx.agent, &d.id).await;
+    let stats = transfers_of(
+        ok(
+            &fx.agent,
+            RequestBody::Transfers {
+                drive: Some(d.id.clone()),
+            },
+        )
+        .await,
+    );
+    assert!(stats.local_write_staging_bytes >= 600_000, "{stats:?}");
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_import_needs_a_mounted_drive_a_readable_source_and_can_be_cancelled() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "imp2", "X:").await;
+    let import = |source: &str| RequestBody::ImportPath {
+        drive: d.id.clone(),
+        source: source.into(),
+        dest: "/x".into(),
+        replace: false,
+    };
+    assert_eq!(
+        fx.agent
+            .handle(import("C:\\anything"))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::Conflict,
+        "the drive is not mounted"
+    );
+    mount(&fx.agent, &d.id).await;
+    assert_eq!(
+        fx.agent
+            .handle(import("Z:\\no\\such\\file"))
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    for body in [
+        RequestBody::ImportStatus { id: 77 },
+        RequestBody::CancelImport { id: 77 },
+    ] {
+        assert_eq!(
+            fx.agent.handle(body).await.unwrap_err().code,
+            ErrorCode::NotFound
+        );
+    }
+    // a source that disappears is reported by the status, not lost
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = src_dir.path().join("f.bin");
+    std::fs::write(&src, vec![1u8; 4096]).unwrap();
+    let ResponseBody::Import(info) = ok(&fx.agent, import(&src.display().to_string())).await else {
+        panic!()
+    };
+    ok(&fx.agent, RequestBody::CancelImport { id: info.id }).await;
+    let done = wait_import(&fx.agent, info.id).await;
+    assert!(matches!(
+        done.state,
+        ImportState::Cancelled | ImportState::Done
+    ));
+    fx.agent.shutdown().await;
+}

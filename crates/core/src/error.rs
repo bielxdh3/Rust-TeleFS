@@ -62,6 +62,7 @@ pub enum ErrorKind {
     BadPassword,
     KeyUnavailable,
     TooLarge,
+    SourceChanged,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -102,6 +103,8 @@ pub enum CoreError {
     KeyUnavailable,
     #[error("the file would exceed the supported maximum size")]
     TooLarge,
+    #[error("the source changed during the import: {0}")]
+    SourceChanged(String),
     #[error("database schema version {0} is newer than this build supports")]
     UnsupportedSchema(u32),
 }
@@ -129,6 +132,7 @@ impl CoreError {
             Self::BadPassword => ErrorKind::BadPassword,
             Self::KeyUnavailable => ErrorKind::KeyUnavailable,
             Self::TooLarge => ErrorKind::TooLarge,
+            Self::SourceChanged(_) => ErrorKind::SourceChanged,
         }
     }
 }

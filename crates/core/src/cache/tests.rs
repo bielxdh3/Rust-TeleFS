@@ -7,6 +7,8 @@ struct Fx {
     db: Db,
     cat: Catalog,
     cache: Cache,
+    /// Logical length of each dirty file written through [`Fx::write`].
+    sizes: std::cell::RefCell<std::collections::HashMap<u64, u64>>,
 }
 
 fn fx(limit: u64) -> Fx {
@@ -17,6 +19,7 @@ fn fx(limit: u64) -> Fx {
         cat: Catalog::new(db.clone()),
         db,
         cache,
+        sizes: Default::default(),
         _dir: dir,
     }
 }
@@ -25,9 +28,24 @@ impl Fx {
     fn node(&self, name: &str) -> u64 {
         self.cat.create(ROOT_ID, name).unwrap().id
     }
+    /// Write through the residency API with one-byte blocks, so accounting is byte exact.
+    fn write(&self, node: u64, offset: u64, data: &[u8]) -> crate::error::Result<()> {
+        if self.cache.entry(node)?.is_none_or(|e| !e.dirty) {
+            self.cache.begin_dirty(node, 0, 0, 1)?;
+        }
+        let end = offset + data.len() as u64;
+        let size = {
+            let mut sizes = self.sizes.borrow_mut();
+            let size = sizes.entry(node).or_default();
+            *size = (*size).max(end);
+            *size
+        };
+        let blocks: Vec<u64> = (offset..end).collect();
+        self.cache.mark_resident(node, &blocks, size)?;
+        self.cache.write_bytes(node, offset, data)
+    }
     fn dirty(&self, node: u64, len: usize) {
-        self.cache.make_dirty(node, 0, 0).unwrap();
-        self.cache.write_dirty(node, 0, &vec![7u8; len]).unwrap();
+        self.write(node, 0, &vec![7u8; len]).unwrap();
     }
     fn clean(&self, node: u64, idx: u32, len: usize) -> bool {
         self.cache
@@ -40,25 +58,33 @@ impl Fx {
 fn sparse_writes_read_back_zero_filled() {
     let f = fx(1 << 20);
     let n = f.node("a");
-    f.cache.make_dirty(n, 0, 0).unwrap();
-    f.cache.write_dirty(n, 10, b"abc").unwrap();
+    f.write(n, 10, b"abc").unwrap();
     assert_eq!(
         f.cache.read(n, 0, 16).unwrap().unwrap(),
         b"\0\0\0\0\0\0\0\0\0\0abc\0\0\0"
     );
-    assert_eq!(f.cache.entry(n).unwrap().unwrap().bytes, 13);
-    f.cache.write_dirty(n, 11, b"XY").unwrap();
+    assert_eq!(
+        f.cache.entry(n).unwrap().unwrap().bytes,
+        3,
+        "only the resident bytes count, not the hole before them"
+    );
+    f.write(n, 11, b"XY").unwrap();
     assert_eq!(f.cache.read(n, 10, 3).unwrap().unwrap(), b"aXY");
 }
 
 #[test]
-fn set_len_grows_and_shrinks_accounting() {
+fn growing_adds_no_resident_bytes_and_shrinking_gives_them_back() {
     let f = fx(1000);
     let n = f.node("a");
     f.dirty(n, 100);
-    f.cache.set_len_dirty(n, 400).unwrap();
-    assert_eq!(f.cache.stats().unwrap().dirty_bytes, 400);
-    f.cache.set_len_dirty(n, 10).unwrap();
+    f.cache.recount(n, 400).unwrap();
+    assert_eq!(
+        f.cache.stats().unwrap().dirty_bytes,
+        100,
+        "extending is free: the new bytes are zeros nobody stores"
+    );
+    f.cache.truncate_resident(n, 10, 10).unwrap();
+    f.cache.shrink_file(n, 10).unwrap();
     assert_eq!(f.cache.stats().unwrap().dirty_bytes, 10);
     assert_eq!(f.cache.read(n, 0, 20).unwrap().unwrap()[10..], [0u8; 10]);
 }
@@ -68,12 +94,11 @@ fn dirty_data_over_the_limit_is_no_space_and_leaves_data_intact() {
     let f = fx(1000);
     let (a, b) = (f.node("a"), f.node("b"));
     f.dirty(a, 600);
-    f.cache.make_dirty(b, 0, 0).unwrap();
-    let e = f.cache.write_dirty(b, 0, &[0u8; 600]).unwrap_err();
+    let e = f.write(b, 0, &[0u8; 600]).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::NoSpace);
     assert_eq!(f.cache.read(a, 0, 600).unwrap().unwrap(), vec![7u8; 600]);
     assert_eq!(f.cache.stats().unwrap().used, 600);
-    f.cache.write_dirty(b, 0, &[0u8; 400]).unwrap();
+    f.write(b, 0, &[0u8; 400]).unwrap();
 }
 
 #[test]
@@ -98,9 +123,8 @@ fn dirty_entries_are_never_evicted() {
     assert!(f.clean(b, 0, 300));
     f.dirty(c, 200); // evicts clean b
     assert!(!f.cache.has_block(b, 1, 0).unwrap());
-    f.cache.make_dirty(d, 0, 0).unwrap();
     assert_eq!(
-        f.cache.write_dirty(d, 0, &[0u8; 300]).unwrap_err().kind(),
+        f.write(d, 0, &[0u8; 300]).unwrap_err().kind(),
         ErrorKind::NoSpace
     );
     assert_eq!(f.cache.read(a, 0, 600).unwrap().unwrap(), vec![7u8; 600]);
@@ -118,15 +142,20 @@ fn clean_part_that_does_not_fit_is_skipped_not_an_error() {
 }
 
 #[test]
-fn make_dirty_converts_clean_entry_and_forgets_part_map() {
+fn starting_a_dirty_entry_drops_the_clean_blocks_and_their_file() {
     let f = fx(1000);
     let a = f.node("a");
     assert!(f.clean(a, 0, 100));
-    f.cache.make_dirty(a, 1, 100).unwrap();
+    f.cache.begin_dirty(a, 1, 100, 16).unwrap();
     let e = f.cache.entry(a).unwrap().unwrap();
-    assert!((e.dirty, e.bytes, e.version) == (true, 100, 1));
+    assert!((e.dirty, e.bytes, e.version) == (true, 0, 1));
+    assert!((e.base_len, e.res_block) == (100, 16));
     assert!(!f.cache.has_block(a, 1, 0).unwrap());
-    assert_eq!(f.cache.read(a, 0, 100).unwrap().unwrap(), vec![1u8; 100]);
+    assert_eq!(
+        f.cache.read(a, 0, 100).unwrap().unwrap(),
+        vec![0u8; 100],
+        "the clean bytes are gone: a fresh sparse file"
+    );
 }
 
 #[test]
@@ -145,7 +174,7 @@ fn mark_clean_tx_publishes_dirty_entry_as_clean_blocks() {
     let f = fx(1000);
     let a = f.node("a");
     f.dirty(a, 100);
-    f.db.tx(|c| Cache::mark_clean_tx(c, a, 3, 100, [0, 50]))
+    f.db.tx(|c| Cache::mark_clean_tx(c, a, 3, &[(0, 50), (50, 50)]))
         .unwrap();
     let e = f.cache.entry(a).unwrap().unwrap();
     assert!((e.dirty, e.version, e.bytes) == (false, 3, 100));
@@ -162,8 +191,11 @@ fn state_survives_restart_and_orphan_files_are_removed() {
         let db = Db::open(&path).unwrap();
         let cache = Cache::open(db.clone(), cache_dir.clone(), 1000).unwrap();
         let n = Catalog::new(db).create(ROOT_ID, "a").unwrap().id;
-        cache.make_dirty(n, 0, 0).unwrap();
-        cache.write_dirty(n, 0, b"persist me").unwrap();
+        cache.begin_dirty(n, 0, 0, 1).unwrap();
+        cache
+            .mark_resident(n, &(0..10).collect::<Vec<_>>(), 10)
+            .unwrap();
+        cache.write_bytes(n, 0, b"persist me").unwrap();
         cache.fsync(n).unwrap();
         n
     };
@@ -200,52 +232,43 @@ fn missing_file_of_dirty_entry_is_an_integrity_error() {
 }
 
 #[test]
-fn convert_to_dirty_refuses_incomplete_or_evicted_entries() {
+fn replacing_a_clean_entry_is_durable_but_a_new_dirty_entry_is_not() {
     let f = fx(1000);
     let a = f.node("a");
-    // evicted between the completeness check and the conversion: must not invent zeros
-    assert!(!f.cache.convert_to_dirty(a, 1, 300, 3).unwrap());
-    assert!(f.cache.entry(a).unwrap().is_none());
-    // partially cached
-    assert!(f.clean(a, 0, 100) && f.clean(a, 1, 100));
-    assert!(!f.cache.convert_to_dirty(a, 1, 300, 3).unwrap());
-    assert!(!f.cache.entry(a).unwrap().unwrap().dirty);
-    // complete: converted, bytes kept
-    assert!(f.clean(a, 2, 100));
-    assert!(f.cache.convert_to_dirty(a, 1, 300, 3).unwrap());
-    assert_eq!(f.cache.read(a, 0, 300).unwrap().unwrap(), vec![1u8; 300]);
-    assert!(f.cache.entry(a).unwrap().unwrap().dirty);
-    // nothing published: a fresh empty entry is fine
-    let b = f.node("b");
-    assert!(f.cache.convert_to_dirty(b, 0, 0, 0).unwrap());
-    assert!(f.cache.entry(b).unwrap().unwrap().dirty);
+    assert!(f.clean(a, 0, 100));
+    let commits = f.db.durable_commits();
+    f.cache.begin_dirty(a, 1, 100, 16).unwrap();
+    assert_eq!(
+        f.db.durable_commits(),
+        commits + 1,
+        "after a power loss the old index must not describe the fresh file as clean"
+    );
+    assert!(f.cache.entry(a).unwrap().unwrap().unsynced);
+    f.cache.begin_dirty(f.node("b"), 0, 0, 16).unwrap();
+    assert_eq!(
+        f.db.durable_commits(),
+        commits + 1,
+        "a fresh file needs no flush"
+    );
 }
 
 #[test]
-fn reusing_a_clean_file_in_place_is_a_durable_commit_but_a_fresh_file_is_not() {
+fn legacy_whole_file_entries_become_resident_blocks() {
     let f = fx(1000);
-    let (a, b) = (f.node("a"), f.node("b"));
-    assert!(f.clean(a, 0, 100) && f.clean(b, 0, 100));
-    let commits = f.db.durable_commits();
-    assert!(f.cache.convert_to_dirty(a, 1, 100, 1).unwrap());
-    f.cache.make_dirty(b, 1, 100).unwrap();
-    assert_eq!(
-        f.db.durable_commits(),
-        commits + 2,
-        "both keep the clean bytes and are about to overwrite them"
-    );
-    assert!(f.cache.entry(a).unwrap().unwrap().unsynced);
-    assert!(f.cache.convert_to_dirty(f.node("c"), 0, 0, 0).unwrap());
-    f.cache.make_dirty(f.node("d"), 0, 0).unwrap();
-    assert!(
-        !f.cache.convert_to_dirty(f.node("e"), 1, 100, 1).unwrap(),
-        "nothing cached"
-    );
-    assert_eq!(
-        f.db.durable_commits(),
-        commits + 2,
-        "fresh files need no flush"
-    );
+    let a = f.node("a");
+    f.cat.set_size(a, 40).unwrap();
+    f.cache.begin_dirty(a, 0, 0, 16).unwrap();
+    f.db.with(|c| {
+        c.execute(
+            "UPDATE cache_entries SET res_block = 0 WHERE node = ?1",
+            [a as i64],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    f.cache.upgrade_legacy_dirty(16).unwrap();
+    assert_eq!(f.cache.resident_all(a).unwrap(), vec![0, 1, 2]);
+    assert_eq!(f.cache.entry(a).unwrap().unwrap().res_block, 16);
 }
 
 fn break_file(f: &Fx, node: u64) {
@@ -255,15 +278,13 @@ fn break_file(f: &Fx, node: u64) {
 }
 
 #[test]
-fn a_failed_growth_write_does_not_inflate_the_accounting() {
+fn a_failed_dirty_write_reports_the_error() {
     let f = fx(1000);
     let a = f.node("a");
     f.dirty(a, 100);
     break_file(&f, a);
-    assert!(f.cache.write_dirty(a, 100, &[1u8; 400]).is_err());
-    assert_eq!(f.cache.entry(a).unwrap().unwrap().bytes, 100);
-    assert!(f.cache.set_len_dirty(a, 900).is_err());
-    assert_eq!(f.cache.stats().unwrap().used, 100);
+    assert!(f.cache.write_bytes(a, 100, &[1u8; 400]).is_err());
+    assert!(f.cache.shrink_file(a, 50).is_err());
 }
 
 #[test]
@@ -323,16 +344,16 @@ fn a_missing_dirty_file_is_never_recreated_by_a_later_write() {
     f.dirty(a, 100);
     let p = f._dir.path().join("cache").join(format!("{a:016x}.dat"));
     std::fs::remove_file(&p).unwrap(); // lost file, entry still says dirty
-    let e = f.cache.write_dirty(a, 10, &[1u8; 5]).unwrap_err();
+    let e = f.cache.write_bytes(a, 10, &[1u8; 5]).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Integrity);
     assert!(!p.exists(), "no sparse replacement was created");
     assert_eq!(
-        f.cache.set_len_dirty(a, 50).unwrap_err().kind(),
+        f.cache.shrink_file(a, 50).unwrap_err().kind(),
         ErrorKind::Integrity
     );
     assert!(!p.exists());
     // discarding everything is explicit and fine
-    f.cache.set_len_dirty(a, 0).unwrap();
+    f.cache.shrink_file(a, 0).unwrap();
     assert!(p.exists());
 }
 
@@ -362,7 +383,8 @@ fn the_unsynced_flag_tracks_writes_since_the_last_fsync() {
         commits + 2,
         "marking synced and unsynced again are durable"
     );
-    f.db.tx(|c| Cache::mark_clean_tx(c, a, 1, 10, [0])).unwrap();
+    f.db.tx(|c| Cache::mark_clean_tx(c, a, 1, &[(0, 10)]))
+        .unwrap();
     assert!(
         !f.cache.entry(a).unwrap().unwrap().unsynced,
         "a published entry is clean and synced"

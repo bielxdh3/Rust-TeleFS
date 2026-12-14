@@ -34,6 +34,10 @@ struct Fx {
 
 /// Starts a host serving a fresh in-memory volume. `None` = WinFsp missing (skip).
 fn host(part_size: u64, drain_ms: u64) -> Option<Fx> {
+    host_with(part_size, drain_ms, None)
+}
+
+fn host_with(part_size: u64, drain_ms: u64, staging: Option<u64>) -> Option<Fx> {
     if !winfsp_available() {
         eprintln!("WinFsp not installed: skipping");
         return None;
@@ -60,6 +64,11 @@ fn host(part_size: u64, drain_ms: u64) -> Option<Fx> {
             "--drain-ms",
             &drain_ms.to_string(),
         ])
+        .args(
+            staging
+                .map(|s| vec!["--staging".to_owned(), s.to_string()])
+                .unwrap_or_default(),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -435,6 +444,76 @@ fn large_file_across_parts() {
     h.read_exact(&mut buf).unwrap();
     assert_eq!(buf, data[3 * 64 * 1024 - 7..3 * 64 * 1024 + 13]);
     assert_eq!(fs::read(&f).unwrap(), data);
+}
+
+/// Windows' own copy (what Explorer uses) of a file far larger than the write queue: the data
+/// streams out while it is copied in, the disk space stays near the queue size, and the copy
+/// reads back intact. The source path is never known to the drive.
+#[test]
+fn copying_a_file_larger_than_the_write_queue_keeps_the_disk_use_bounded() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+    const QUEUE: u64 = 4 << 20;
+    const SIZE: usize = 24 << 20;
+    let mut fx = fx!(host_with(64 << 20, 10_000, Some(QUEUE)));
+    let data = pattern(SIZE);
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = src_dir.path().join("source.bin");
+    fs::write(&src, &data).unwrap();
+
+    let cache_dir = fx._state.path().join("vol").join("cache");
+    let (stop, peak) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
+    let watcher = {
+        let (stop, peak, dir) = (stop.clone(), peak.clone(), cache_dir.clone());
+        std::thread::spawn(move || {
+            use telefs_core::cache::SparseFiles;
+            while !stop.load(Ordering::Relaxed) {
+                let used: u64 = fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| fs::File::open(e.path()).ok())
+                    .filter_map(|f| {
+                        telefs_sparse::PlatformFiles
+                            .allocated_size(&f)
+                            .ok()
+                            .flatten()
+                    })
+                    .sum();
+                peak.fetch_max(used, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+    let dest = fx.p("copy.bin");
+    fs::copy(&src, &dest).unwrap();
+    assert_eq!(fs::metadata(&dest).unwrap().len(), SIZE as u64);
+    stop.store(true, Ordering::Relaxed);
+    watcher.join().unwrap();
+    let peak = peak.load(Ordering::Relaxed);
+    eprintln!("copy of {SIZE} bytes through the drive: cache directory peaked at {peak} bytes");
+    assert!(
+        peak < SIZE as u64 / 2,
+        "the cache directory peaked at {peak} bytes for a {SIZE}-byte copy with a {QUEUE}-byte queue"
+    );
+    assert!(
+        fs::read(&dest).unwrap() == data,
+        "the copy differs from the source"
+    );
+    fx.send("uploads");
+    let sent: usize = fx
+        .wait_line("UPLOADS", 60)
+        .trim_start_matches("UPLOADS ")
+        .parse()
+        .unwrap();
+    assert!(sent > 0);
+    assert!(
+        fs::read(&dest).unwrap() == data,
+        "and still does after the upload"
+    );
 }
 
 #[test]

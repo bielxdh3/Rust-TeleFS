@@ -262,3 +262,71 @@ async fn a_cached_read_racing_an_eviction_and_a_refill_never_returns_invented_ze
     let t = lock(&racer).take().expect("the read was a cache hit");
     t.join().unwrap();
 }
+
+// ---------- the write queue survives a crash at every step of a spill ----------
+
+fn queue_fx(staging: u64) -> Fx {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.staging_limit = Some(staging);
+    fx.cfg.part_size = 1 << 20;
+    fx
+}
+
+/// Write a stream until the volume passes `point` (it panics there, as a crash would), reopen,
+/// finish the file and check that every byte is there.
+async fn crash_during_spill_at(point: &'static str) {
+    let fx = queue_fx(2048);
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    let data = pattern(16 * 1024);
+    let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = hit.clone();
+    once_at(&v, point, move || {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        panic!("simulated crash")
+    });
+    let writer = {
+        let (v, data) = (v.clone(), data.clone());
+        spawn_op(async move {
+            for (i, c) in data.chunks(512).enumerate() {
+                if v.write(h, (i * 512) as u64, c).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    let _ = writer.0.join(); // the panic ended the writer
+    assert!(
+        hit.load(std::sync::atomic::Ordering::SeqCst),
+        "the volume reached {point}"
+    );
+    drop(v);
+    let v = fx.open("A"); // same boot: a process restart
+    let h = v.open_file("/f").unwrap();
+    let node = v.stat("/f").unwrap();
+    let written = (node.size as usize).min(data.len());
+    assert!(written > 0, "something was accepted before the crash");
+    assert_eq!(
+        v.read(h, 0, written).await.unwrap(),
+        data[..written],
+        "{point}: nothing accepted was lost"
+    );
+    // carry on writing where it stopped, then publish
+    for (i, c) in data[written..].chunks(512).enumerate() {
+        v.write(h, (written + i * 512) as u64, c).await.unwrap();
+    }
+    v.close(h).unwrap();
+    upload_all(&v).await;
+    let h = v.open_file("/f").unwrap();
+    assert_eq!(v.read(h, 0, data.len()).await.unwrap(), data, "{point}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_after_a_part_was_sent_but_before_it_was_recorded_loses_nothing() {
+    crash_during_spill_at("spill.sent").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_after_a_part_was_recorded_but_before_its_bytes_were_released_loses_nothing() {
+    crash_during_spill_at("spill.recorded").await;
+}
