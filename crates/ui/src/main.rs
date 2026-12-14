@@ -57,13 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let pipe_name = default_pipe_name()?;
-    let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("TeleFS")
-            .with_inner_size([1160.0, 780.0])
-            .with_min_inner_size([860.0, 620.0]),
-        ..Default::default()
-    };
+    let options = telefs_ui::window::native_options();
 
     eframe::run_native(
         "TeleFS",
