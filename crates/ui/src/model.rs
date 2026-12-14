@@ -592,6 +592,13 @@ impl Model {
         std::mem::take(&mut self.effects)
     }
 
+    /// Close the desktop window for an installer update without stopping the background agent.
+    pub fn quit_for_update(&mut self) {
+        self.quitting = true;
+        self.dialog = None;
+        self.effects.push(Effect::Quit);
+    }
+
     /// The interface language: the saved choice, else the Windows display language.
     pub fn lang(&self) -> Lang {
         self.prefs.lang.unwrap_or(self.env.system_lang)

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 pub struct DesktopInstance {
     handle: windows_sys::Win32::Foundation::HANDLE,
+    shutdown_event: windows_sys::Win32::Foundation::HANDLE,
 }
 
 #[cfg(windows)]
@@ -18,27 +19,133 @@ impl DesktopInstance {
     pub fn claim() -> Result<Option<Self>, String> {
         let user = std::env::var("USERNAME").unwrap_or_else(|_| "current-user".into());
         let name = format!(r"Local\TeleFS.Desktop.{user}");
-        let instance = claim_named_instance(&name)?;
+        let shutdown_event = format!(r"Local\TeleFS.DesktopShutdown.{user}");
+        let instance = claim_named_instance(&name, &shutdown_event)?;
         if instance.is_none() {
             reveal_existing_desktop_window();
         }
         Ok(instance)
     }
+
+    /// Ask the running desktop to close for an update, then wait for it to release its instance lock.
+    pub fn request_shutdown() -> Result<(), String> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, GetLastError, WAIT_OBJECT_0},
+            System::Threading::{
+                EVENT_MODIFY_STATE, OpenEventW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+                WaitForSingleObject,
+            },
+        };
+
+        let user = std::env::var("USERNAME").unwrap_or_else(|_| "current-user".into());
+        let mutex_name = format!(r"Local\TeleFS.Desktop.{user}");
+        let event_name = format!(r"Local\TeleFS.DesktopShutdown.{user}");
+        let mutex_name: Vec<u16> = mutex_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let event_name: Vec<u16> = event_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // SAFETY: the object name is NUL-terminated and remains valid for the call.
+        let mutex = unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, mutex_name.as_ptr()) };
+        if mutex.is_null() {
+            // SAFETY: read the thread-local error immediately after OpenMutexW.
+            let code = unsafe { GetLastError() };
+            return if code == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Windows could not inspect the TeleFS desktop lock ({code})"
+                ))
+            };
+        }
+
+        // SAFETY: the event name is NUL-terminated and remains valid for the call.
+        let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr()) };
+        if event.is_null() {
+            // SAFETY: the mutex handle is valid; this zero-timeout wait handles an app that exited
+            // between opening its lock and opening its shutdown event.
+            let result = unsafe { WaitForSingleObject(mutex, 0) };
+            // SAFETY: the mutex handle was opened successfully and has not been closed yet.
+            unsafe { CloseHandle(mutex) };
+            if result == WAIT_OBJECT_0 {
+                return Ok(());
+            }
+            return Err(
+                "The running TeleFS desktop must be closed manually before updating.".into(),
+            );
+        }
+
+        // SAFETY: the event handle is open with EVENT_MODIFY_STATE access.
+        let signalled = unsafe { SetEvent(event) };
+        // SAFETY: both handles were opened successfully and are closed exactly once.
+        unsafe { CloseHandle(event) };
+        if signalled == 0 {
+            // SAFETY: the mutex handle was opened successfully and remains valid.
+            let code = unsafe { GetLastError() };
+            // SAFETY: close the remaining opened handle.
+            unsafe { CloseHandle(mutex) };
+            return Err(format!(
+                "Windows could not close the TeleFS desktop ({code})"
+            ));
+        }
+
+        // SAFETY: the mutex handle is valid; wait at most ten seconds for the UI to exit.
+        let result = unsafe { WaitForSingleObject(mutex, 10_000) };
+        // SAFETY: the mutex handle was opened successfully and is closed exactly once.
+        unsafe { CloseHandle(mutex) };
+        if result == WAIT_OBJECT_0 {
+            Ok(())
+        } else {
+            Err("The TeleFS desktop did not close in time; close it and retry.".into())
+        }
+    }
+
+    pub fn shutdown_requested(&self) -> bool {
+        use windows_sys::Win32::{
+            Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject,
+        };
+        // SAFETY: the event handle is owned by this instance and a zero timeout only polls it.
+        unsafe { WaitForSingleObject(self.shutdown_event, 0) == WAIT_OBJECT_0 }
+    }
 }
 
 #[cfg(windows)]
-fn claim_named_instance(name: &str) -> Result<Option<DesktopInstance>, String> {
+fn claim_named_instance(
+    name: &str,
+    shutdown_event_name: &str,
+) -> Result<Option<DesktopInstance>, String> {
     use windows_sys::Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
-        System::Threading::CreateMutexW,
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::{CreateEventW, CreateMutexW},
     };
 
     let name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let shutdown_event_name: Vec<u16> = shutdown_event_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: the event name is NUL-terminated and owned through the native call.
+    let shutdown_event =
+        unsafe { CreateEventW(std::ptr::null(), 1, 0, shutdown_event_name.as_ptr()) };
+    if shutdown_event.is_null() {
+        // SAFETY: read the thread-local error immediately after CreateEventW.
+        let code = unsafe { GetLastError() };
+        return Err(crate::tf!(
+            "Windows could not create the desktop shutdown signal ({})",
+            code
+        ));
+    }
     // SAFETY: the mutex name is NUL-terminated and remains alive throughout the call.
     let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
     if handle.is_null() {
         // Capture the thread-local Windows error before making another system call.
         let code = unsafe { GetLastError() };
+        // SAFETY: the event handle was created successfully and is not retained elsewhere.
+        unsafe { CloseHandle(shutdown_event) };
         return Err(crate::tf!(
             "Windows could not create the desktop instance lock ({})",
             code
@@ -47,11 +154,17 @@ fn claim_named_instance(name: &str) -> Result<Option<DesktopInstance>, String> {
     // SAFETY: GetLastError is read immediately after CreateMutexW to distinguish an existing
     // named mutex. The returned handle is valid and is closed below in the duplicate case.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        // SAFETY: CreateMutexW returned this handle and it is not retained in another object.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle) };
+        // SAFETY: both handles are valid and are not retained in another object.
+        unsafe {
+            CloseHandle(handle);
+            CloseHandle(shutdown_event);
+        }
         return Ok(None);
     }
-    Ok(Some(DesktopInstance { handle }))
+    Ok(Some(DesktopInstance {
+        handle,
+        shutdown_event,
+    }))
 }
 
 #[cfg(windows)]
@@ -86,6 +199,7 @@ impl Drop for DesktopInstance {
         unsafe {
             windows_sys::Win32::System::Threading::ReleaseMutex(self.handle);
             windows_sys::Win32::Foundation::CloseHandle(self.handle);
+            windows_sys::Win32::Foundation::CloseHandle(self.shutdown_event);
         }
     }
 }
@@ -134,6 +248,17 @@ impl PlatformRuntime {
 
     pub fn environment(&self) -> Environment {
         detect_environment()
+    }
+
+    pub fn shutdown_requested(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self._instance.shutdown_requested()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     pub fn tray_commands(&self) -> Vec<TrayCommand> {
@@ -296,10 +421,21 @@ mod instance_tests {
             .unwrap()
             .as_nanos();
         let name = format!(r"Local\TeleFS.Test.{}.{}", std::process::id(), nonce);
-        let first = claim_named_instance(&name).unwrap().unwrap();
-        assert!(claim_named_instance(&name).unwrap().is_none());
+        let shutdown_event = format!("{name}.Shutdown");
+        let first = claim_named_instance(&name, &shutdown_event)
+            .unwrap()
+            .unwrap();
+        assert!(
+            claim_named_instance(&name, &shutdown_event)
+                .unwrap()
+                .is_none()
+        );
         drop(first);
-        assert!(claim_named_instance(&name).unwrap().is_some());
+        assert!(
+            claim_named_instance(&name, &shutdown_event)
+                .unwrap()
+                .is_some()
+        );
     }
 }
 

@@ -3,7 +3,7 @@
 //! Rendering translates the model into egui controls and returns user actions. Agent work stays
 //! behind `Controller` and `Backend`; this module never talks to Telegram, WinFsp, or the pipe.
 
-use crate::i18n::tr;
+use crate::i18n::{Lang, tr};
 use crate::model::{
     Action, Busy, Connection, Controller, Dialog, LoginMethod, LoginStep, Model, Page, Screen,
     ToastKind, TrayEntry, WinFsp,
@@ -75,6 +75,24 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
     }
     cache.update_qr(&ctx, model.qr().map(|(url, _)| url));
     let mut actions = Vec::new();
+
+    // First run and Settings have their own language choices; keep the global picker available
+    // on login and the other pages for portable installs.
+    if model.prefs.setup_done && model.page != Page::Settings {
+        let mut language = model.lang();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label("Language / Idioma")
+                .selected_text(format!("{} · {}", language.native_name(), language.code()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut language, Lang::EnUs, "English (US) · en-US");
+                    ui.selectable_value(&mut language, Lang::PtBr, "Português (Brasil) · pt-BR");
+                });
+        });
+        if language != model.lang() {
+            actions.push(Action::SetLanguage(language));
+        }
+        ui.add_space(theme::space::S);
+    }
 
     match model.screen() {
         Screen::Welcome => render_welcome(ui, model, &mut actions),
@@ -1811,7 +1829,7 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             ui,
             &mut autostart,
             "Start TeleFS when I sign in to Windows",
-            Some("On by default. Turning it off removes every startup entry TeleFS uses."),
+            Some("On by default. Choose whether TeleFS starts for this Windows user at sign-in; turning it off removes every startup entry TeleFS uses."),
         )
         .changed()
         {
@@ -2581,6 +2599,9 @@ impl DesktopApp {
 
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.platform.shutdown_requested() && !self.controller.model.quitting {
+            self.controller.model.quit_for_update();
+        }
         let ctx = ui.ctx().clone();
         if ctx.input(|input| input.viewport().close_requested()) && !self.controller.model.quitting
         {
@@ -2733,6 +2754,34 @@ mod tests {
             cache: ViewCache::default(),
             actions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn portable_language_choice_is_available_before_sign_in() {
+        let mut state = logged_in_ui();
+        state.model.connection = Connection::Offline {
+            reason: "The local agent is not responding.".into(),
+        };
+        state.model.prefs.lang = Some(Lang::EnUs);
+        let mut harness = harness_for(state, vec2(860.0, 620.0));
+
+        let language = harness.get_by_label("Language / Idioma");
+        assert!(
+            language.rect().right() <= harness.ctx.content_rect().right(),
+            "language selector extends past the portable login window"
+        );
+        language.click();
+        harness.run();
+        harness.get_by_label("Português (Brasil) · pt-BR").click();
+        harness.run();
+
+        assert_eq!(harness.state().model.prefs.lang, Some(Lang::PtBr));
+        assert!(
+            harness
+                .state()
+                .actions
+                .contains(&Action::SetLanguage(Lang::PtBr))
+        );
     }
 
     fn qr_login_ui() -> TestUi {

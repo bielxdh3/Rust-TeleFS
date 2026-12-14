@@ -17,6 +17,9 @@ pub static PT_B: &[(&str, &str)] = &[
         "A escala de tela do Windows é aplicada sozinha; este controle ajusta a interface por cima dela.",
     ),
     ("Language", "Idioma"),
+    ("Language / Idioma", "Idioma / Language"),
+    ("English (US) · en-US", "English (US) · en-US"),
+    ("Português (Brasil) · pt-BR", "Português (Brasil) · pt-BR"),
     ("Startup and window", "Início e janela"),
     (
         "Keep TeleFS in the notification area",
@@ -41,6 +44,10 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "On by default. Turning it off removes every startup entry TeleFS uses.",
         "Ligado por padrão. Ao desligar, o TeleFS remove todas as entradas de inicialização que usa.",
+    ),
+    (
+        "On by default. Choose whether TeleFS starts for this Windows user at sign-in; turning it off removes every startup entry TeleFS uses.",
+        "Ativado por padrão. Escolha se o TeleFS deve iniciar quando este usuário do Windows entrar; desativar essa opção remove todas as entradas de inicialização do TeleFS.",
     ),
     (
         "Drive cache and encryption",
@@ -520,6 +527,26 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "Windows could not create the desktop instance lock ({})",
         "O Windows não conseguiu criar o bloqueio de instância única ({})",
+    ),
+    (
+        "Windows could not create the desktop shutdown signal ({})",
+        "O Windows não conseguiu criar o sinal de encerramento da janela do TeleFS ({})",
+    ),
+    (
+        "Windows could not inspect the TeleFS desktop lock ({code})",
+        "O Windows não conseguiu verificar o bloqueio da janela do TeleFS ({code})",
+    ),
+    (
+        "The running TeleFS desktop must be closed manually before updating.",
+        "Feche manualmente a janela do TeleFS em execução antes de atualizar.",
+    ),
+    (
+        "Windows could not close the TeleFS desktop ({code})",
+        "O Windows não conseguiu fechar a janela do TeleFS ({code})",
+    ),
+    (
+        "The TeleFS desktop did not close in time; close it and retry.",
+        "A janela do TeleFS não fechou a tempo; feche-a e tente novamente.",
     ),
     ("TeleFS logo", "Logo do TeleFS"),
     ("Run entry {}", "Entrada de inicialização {}"),

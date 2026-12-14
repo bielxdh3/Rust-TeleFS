@@ -11,11 +11,20 @@ Project: https://github.com/winfsp/winfsp
 See LICENSE-winfsp.txt for its license and special exception terms.
 
 The installer installs for the current Windows user under LocalAppData. Its
-sign-in autostart option is unchecked by default. Uninstall keeps user data in
-%APPDATA%\TeleFS unless you select the separate delete-data checkbox.
+“Start TeleFS with Windows” option is checked only on a first install. An
+existing choice is kept during upgrades, including an explicit opt-out. The
+installer creates one autostart entry: the current user's TeleFS value under
+HKCU\Software\Microsoft\Windows\CurrentVersion\Run. Uninstall removes it.
+Uninstall keeps user data in %APPDATA%\TeleFS unless you select the separate
+delete-data checkbox.
 
-The portable ZIP contains the current agent and filesystem-host executables.
-It does not include a desktop UI, WinFsp, credentials, sessions, or user data.
+The portable ZIP contains the desktop UI, agent, and filesystem-host
+executables. On first launch, the language selector is available on the first
+screen and works without running the installer. It defaults to the Windows UI language.
+The selected language and Windows sign-in choice are saved in
+%APPDATA%\TeleFS\ui-settings.json as `language` (`pt-BR` or `en-US`) and
+`start_with_windows` (`true` or `false`), alongside the other UI preferences.
+When `TELEFS_DATA_DIR` is set, the UI uses `ui-settings.json` in that directory.
 Run telefs-agent.exe with --data-dir to select a portable data directory.
 
 Legacy backup is an explicit, copy-only operation. Preview sanitized settings:

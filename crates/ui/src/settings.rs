@@ -116,6 +116,18 @@ impl PrefsFile {
         &self.path
     }
 
+    /// Store installer choices under the same keys as the UI while preserving other preferences.
+    pub fn set_distribution_preferences(
+        &self,
+        language: Lang,
+        start_with_windows: bool,
+    ) -> std::io::Result<()> {
+        let mut prefs = self.load();
+        prefs.lang = Some(language);
+        prefs.start_with_windows = start_with_windows;
+        self.save(&prefs)
+    }
+
     fn backup(&self) -> PathBuf {
         self.path.with_extension("json.bak")
     }
@@ -242,6 +254,30 @@ mod tests {
         .unwrap();
         assert!(json.contains(r#""language":"pt-BR""#), "{json}");
         assert!(json.contains(r#""start_with_windows":false"#), "{json}");
+    }
+
+    #[test]
+    fn installer_preferences_use_ui_json_keys_and_preserve_other_settings() {
+        let (_d, f) = file();
+        f.save(&UiPrefs {
+            theme: ThemeChoice::Dark,
+            zoom: 1.25,
+            lang: Some(Lang::PtBr),
+            start_with_windows: false,
+            setup_done: false,
+            ..UiPrefs::first_run()
+        })
+        .unwrap();
+
+        f.set_distribution_preferences(Lang::EnUs, true).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
+        assert_eq!(saved["language"], "en-US");
+        assert_eq!(saved["start_with_windows"], true);
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(saved["zoom"], 1.25);
+        assert_eq!(saved["setup_done"], false);
+        assert!(saved.get("lang").is_none());
     }
 
     #[test]

@@ -1421,10 +1421,25 @@ fn preferences_are_saved_and_autostart_goes_to_the_platform() {
         &r.effects()[..],
         [Effect::SaveSettings(p), Effect::SetAutostart(true)] if p.start_with_windows
     ));
+    assert_eq!(
+        serde_json::to_value(&r.m().prefs).unwrap()["start_with_windows"],
+        true
+    );
     r.act(Action::GetWinFsp);
     assert_eq!(r.effects(), vec![Effect::OpenUrl(WINFSP_URL.into())]);
     r.act(Action::CheckWinFsp);
     assert_eq!(r.effects(), vec![Effect::CheckEnvironment]);
+}
+
+#[test]
+fn installer_shutdown_closes_the_window_without_stopping_the_agent() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.dialog = Some(Dialog::Logout);
+    r.c.model.quit_for_update();
+
+    assert!(r.m().quitting);
+    assert!(r.m().dialog.is_none());
+    assert_eq!(r.effects(), vec![Effect::Quit]);
 }
 
 #[test]
@@ -1752,6 +1767,10 @@ fn the_language_follows_windows_until_the_person_chooses() {
         &r.effects()[..],
         [Effect::SaveSettings(p)] if p.lang == Some(crate::i18n::Lang::EnUs)
     ));
+    assert_eq!(
+        serde_json::to_value(&r.m().prefs).unwrap()["language"],
+        "en-US"
+    );
 }
 
 #[test]
