@@ -7,14 +7,22 @@
 //! leave the disk (see `spill.rs`) while the file is still being written.
 
 use super::*;
+use crate::stream::{PartHashes, Source};
 
 /// Outcome of one synchronous attempt of a content change.
 pub(super) enum Step {
     Done,
-    /// These blocks must be fetched first (taken at the given epoch of the node).
-    Fetch(Vec<u64>, u64),
+    /// These blocks must be fetched first (taken at the given epoch of the node). `keep` are
+    /// the blocks the operation is about to use: making room must not release them again.
+    Fetch {
+        blocks: Vec<u64>,
+        epoch: u64,
+        keep: Vec<u64>,
+    },
     /// The write queue is full: make room, then retry.
-    NeedSpace,
+    NeedSpace {
+        keep: Vec<u64>,
+    },
 }
 
 /// How a [`Volume::fetch_blocks`] round ended.
@@ -249,10 +257,12 @@ impl<S: RemoteStorage> Volume<S> {
             .filter(|p| p.offset < end && p.offset + p.len > offset)
             .collect();
         let mut fetch: Vec<u64> = Vec::new();
+        let mut keep: Vec<u64> = (b0..=b1).collect();
         for p in &touched {
             let (p0, p1) = (p.offset / r, (p.offset + p.len - 1) / r);
             let have = cache.resident_in(id, p0, p1)?;
             fetch.extend((p0..=p1).filter(|b| !have.contains(b)));
+            keep.extend(p0..=p1);
         }
         for b in b0..=b1 {
             if resident.contains(&b) {
@@ -267,7 +277,12 @@ impl<S: RemoteStorage> Volume<S> {
         if !fetch.is_empty() {
             fetch.sort_unstable();
             fetch.dedup();
-            return Ok(Step::Fetch(fetch, st.epoch));
+            keep.extend(fetch.iter().copied());
+            return Ok(Step::Fetch {
+                blocks: fetch,
+                epoch: st.epoch,
+                keep,
+            });
         }
 
         let new_blocks: Vec<u64> = (b0..=b1).filter(|b| !resident.contains(b)).collect();
@@ -275,7 +290,7 @@ impl<S: RemoteStorage> Volume<S> {
         match cache.mark_resident(id, &new_blocks, new_size) {
             Ok(()) => {}
             Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
-                return Ok(Step::NeedSpace);
+                return Ok(Step::NeedSpace { keep });
             }
             Err(e) => return Err(e),
         }
@@ -384,53 +399,88 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(Fetched::Done)
     }
 
-    /// Make every block of `[from, to)` whose content lives remotely resident, so that the
-    /// part can be read from the local file. `false`: the file changed (or the upload was
-    /// cancelled) meanwhile.
+    /// Reader over `[offset, offset + len)` of the file's current content: bytes the local
+    /// file holds come from it, the rest is fetched from the remote while the part streams
+    /// out, so a part that changed in a few blocks never has to be rebuilt on disk.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn materialize(
+    pub(super) fn part_reader(
         &self,
         id: NodeId,
         node: &Node,
+        ent: &CacheEntry,
+        rv: &RemoteView,
+        guard: &Arc<Mutex<NodeState>>,
+        epoch: u64,
+        (offset, len, block_size): (u64, u64, u64),
+        crypt: Option<CryptCtx>,
+    ) -> Result<(PartReader, Arc<Mutex<PartHashes>>)> {
+        let r = ent.res_block.max(1);
+        let (b0, b1) = (offset / r, (offset + len - 1) / r);
+        let resident = self.inner.cache.resident_in(id, b0, b1)?;
+        let block_span = |b: u64| rv.span(b * r, ((b + 1) * r).min(node.size).max(b * r));
+        let remote_backed = (b0..=b1).any(|b| !resident.contains(&b) && block_span(b).is_some());
+        let file = self.inner.cache.open_read(id)?;
+        let source = if remote_backed {
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            let vol = self.clone();
+            let rv = RemoteView {
+                base: rv.base.iter().map(PartRec::copy).collect(),
+                staged: rv.staged.iter().map(PartRec::copy).collect(),
+                base_len: rv.base_len,
+            };
+            let end = offset + len;
+            tokio::spawn(async move {
+                let mut pos = offset;
+                while pos < end {
+                    let n = block_size.min(end - pos);
+                    let block = vol
+                        .compose_local_remote(&file, &resident, &rv, r, pos, pos + n)
+                        .await
+                        .map_err(std::io::Error::other);
+                    let failed = block.is_err();
+                    if tx.send(block).await.is_err() || failed {
+                        break;
+                    }
+                    pos += n;
+                }
+            });
+            Source::Blocks(rx)
+        } else {
+            Source::File(file)
+        };
+        let (reader, hashes) =
+            PartReader::from_source(source, offset, len, block_size, guard.clone(), epoch, crypt);
+        Ok((reader, hashes))
+    }
+
+    /// `[from, to)` of a dirty file, taking each residency block from the local file when it
+    /// is resident and from the remote view otherwise.
+    async fn compose_local_remote(
+        &self,
+        file: &std::fs::File,
+        resident: &std::collections::HashSet<u64>,
+        rv: &RemoteView,
+        r: u64,
         from: u64,
         to: u64,
-        epoch0: u64,
-        wait: &mut Backoff,
-        token: &CancellationToken,
-    ) -> Result<bool> {
-        loop {
-            if token.is_cancelled() {
-                return Ok(false);
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity((to - from) as usize);
+        let mut pos = from;
+        while pos < to {
+            let b = pos / r;
+            let stop = ((b + 1) * r).min(to);
+            if resident.contains(&b) {
+                out.extend(crate::fsio::read_zero_filled(
+                    file,
+                    pos,
+                    (stop - pos) as usize,
+                )?);
+            } else {
+                out.extend(self.compose_remote(rv, pos, stop).await?);
             }
-            let needed = {
-                let guard = self.guard(id);
-                let st = lock(&guard);
-                if st.changed(epoch0, 0, u64::MAX) {
-                    return Ok(false);
-                }
-                let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
-                    return Ok(false);
-                };
-                let r = ent.res_block;
-                let size = self.inner.catalog.get(id)?.size;
-                let rv = self.remote_view(node, ent.base_len)?;
-                let have = self.inner.cache.resident_in(id, from / r, (to - 1) / r)?;
-                (from / r..=(to - 1) / r)
-                    .filter(|b| {
-                        !have.contains(b)
-                            && rv.span(b * r, ((b + 1) * r).min(size).max(b * r)).is_some()
-                    })
-                    .collect::<Vec<u64>>()
-            };
-            if needed.is_empty() {
-                return Ok(true);
-            }
-            match self.fetch_blocks(id, &needed, epoch0).await? {
-                Fetched::Done => {}
-                Fetched::Stale => return Ok(false),
-                Fetched::NoRoom => self.make_room(id, wait).await?,
-            }
+            pos = stop;
         }
+        Ok(out)
     }
 
     /// The published part `b` is still exactly right for the next version: publish the same
@@ -534,7 +584,7 @@ impl<S: RemoteStorage> Volume<S> {
             match cache.recount(id, len) {
                 Ok(()) => {}
                 Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
-                    return Ok(Step::NeedSpace);
+                    return Ok(Step::NeedSpace { keep: Vec::new() });
                 }
                 Err(e) => return Err(e),
             }
@@ -544,6 +594,7 @@ impl<S: RemoteStorage> Volume<S> {
         let rv = self.remote_view(&node, ent.base_len)?;
         let tail = len / r;
         let mut fetch: Vec<u64> = Vec::new();
+        let mut keep: Vec<u64> = Vec::new();
         // staged parts reaching past `len` are dropped; the part of them below it must be local
         for p in rv
             .staged
@@ -553,6 +604,7 @@ impl<S: RemoteStorage> Volume<S> {
             let (p0, p1) = (p.offset / r, (len - 1) / r);
             let have = cache.resident_in(id, p0, p1)?;
             fetch.extend((p0..=p1).filter(|b| !have.contains(b)));
+            keep.extend(p0..=p1);
         }
         if len % r != 0 && cache.resident_in(id, tail, tail)?.is_empty() {
             let (bs, be) = (tail * r, (tail + 1) * r);
@@ -563,7 +615,12 @@ impl<S: RemoteStorage> Volume<S> {
         if !fetch.is_empty() {
             fetch.sort_unstable();
             fetch.dedup();
-            return Ok(Step::Fetch(fetch, st.epoch));
+            keep.extend(fetch.iter().copied());
+            return Ok(Step::Fetch {
+                blocks: fetch,
+                epoch: st.epoch,
+                keep,
+            });
         }
         st.bump_all();
         self.note_unsynced(id, &mut st)?;

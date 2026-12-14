@@ -8,6 +8,7 @@
 //! the file's whole content local ("hydrated") and dirty; the uploader later publishes
 //! version N+1 atomically after every part is confirmed remotely.
 
+use crate::cache::CacheEntry;
 use crate::cache::{Cache, CacheStats};
 use crate::catalog::{Catalog, Node, NodeId, NodeKind, ROOT_ID};
 use crate::crypto::{BLOCK_OVERHEAD, BlockCipher, BlockMeta, MasterKey};
@@ -126,16 +127,38 @@ pub struct SyncCounters {
     pub file_fsyncs: u64,
 }
 
+/// Where the bytes are, and what this app wrote to the local disk. Written-byte counters are
+/// an application-side estimate of local writes (data and zero fills the app asked the OS to
+/// write), not a measure of NAND wear: the OS, file system and drive add their own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageDiagnostics {
+    /// Bytes of downloaded blocks kept for later reads.
+    pub read_cache_bytes: u64,
+    /// Bytes of unconfirmed data held locally, waiting for upload.
+    pub upload_queue_bytes: u64,
+    /// Bytes of parts being sent right now (not yet confirmed by the remote).
+    pub pending_confirmation_bytes: u64,
+    /// Bytes of parts the remote confirmed whose file version is not published yet.
+    pub staged_remote_bytes: u64,
+    /// Bytes confirmed remotely and published, since the volume was created.
+    pub confirmed_bytes: u64,
+    /// Cumulative bytes written locally for the read cache.
+    pub local_write_read_cache_bytes: u64,
+    /// Cumulative bytes written locally for the upload queue (staging).
+    pub local_write_staging_bytes: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VolumeStats {
     pub queue: QueueStats,
     pub cache: CacheStats,
+    pub storage: StorageDiagnostics,
 }
 
 mod dirty;
 mod spill;
 
-use dirty::{Backoff, Step};
+use dirty::{Backoff, Fetched, Step};
 
 struct PartRec {
     idx: u32,
@@ -167,6 +190,21 @@ struct PendingUploadAttempt {
 }
 
 impl PartRec {
+    fn copy(&self) -> PartRec {
+        PartRec {
+            idx: self.idx,
+            offset: self.offset,
+            len: self.len,
+            hash: self.hash,
+            remote: self.remote.clone(),
+            block_size: self.block_size,
+            block_hashes: self.block_hashes.clone(),
+            node: self.node,
+            overhead: self.overhead,
+            seal: self.seal,
+        }
+    }
+
     fn nblocks(&self) -> u64 {
         self.len.div_ceil(self.block_size)
     }
@@ -228,7 +266,7 @@ fn parts_in(
 }
 
 /// Most blocks fetched by one remote request.
-const MAX_RUN_BLOCKS: u64 = 16;
+pub(crate) const MAX_RUN_BLOCKS: u64 = 16;
 
 struct Inner<S> {
     db: Db,
@@ -241,6 +279,8 @@ struct Inner<S> {
     handles: Mutex<HashMap<u64, NodeId>>,
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
+    /// Held while a node's parts are being uploaded (by the uploader or by a spilling writer).
+    upload_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
     remote: Semaphore,
     /// Last journal row looked at by `reconcile_pending_attempts`; the next batch starts
     /// after it, so rows whose lookup keeps failing cannot starve the ones behind them.
@@ -251,6 +291,12 @@ struct Inner<S> {
     /// Test-only callback run at named points (see [`Volume::hook`]).
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
+}
+
+impl<S> Drop for Inner<S> {
+    fn drop(&mut self) {
+        let _ = self.cache.flush_counters();
+    }
 }
 
 /// Return the root-level directory identity and current name for a node, if it lives below one.
@@ -374,6 +420,7 @@ impl<S: RemoteStorage> Volume<S> {
                 handles: Mutex::default(),
                 next_handle: AtomicU64::new(1),
                 guards: Mutex::default(),
+                upload_locks: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
                 reconcile_sweep_end: AtomicI64::new(0),
                 #[cfg(test)]
@@ -623,13 +670,21 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(()); // nothing to change: no download, no dirty data
         }
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout);
-        for _ in 0..4096 {
+        for _ in 0..512 {
             match self.write_step(id, offset, end, data)? {
                 Step::Done => return Ok(()),
-                Step::Fetch(blocks, epoch) => {
-                    self.fetch_blocks(id, &blocks, epoch).await?;
+                Step::Fetch {
+                    blocks,
+                    epoch,
+                    keep,
+                } => {
+                    if self.fetch_blocks(id, &blocks, epoch).await? == Fetched::NoRoom {
+                        self.make_room(id, &mut wait, &keep).await?;
+                    }
                 }
-                Step::NeedSpace => self.make_room(id, &mut wait).await?,
+                Step::NeedSpace { keep } => {
+                    self.make_room(id, &mut wait, &keep).await?;
+                }
             }
         }
         Err(CoreError::NoSpace)
@@ -642,13 +697,21 @@ impl<S: RemoteStorage> Volume<S> {
             return Err(CoreError::TooLarge);
         }
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout);
-        for _ in 0..4096 {
+        for _ in 0..512 {
             match self.truncate_step(id, len)? {
                 Step::Done => return Ok(()),
-                Step::Fetch(blocks, epoch) => {
-                    self.fetch_blocks(id, &blocks, epoch).await?;
+                Step::Fetch {
+                    blocks,
+                    epoch,
+                    keep,
+                } => {
+                    if self.fetch_blocks(id, &blocks, epoch).await? == Fetched::NoRoom {
+                        self.make_room(id, &mut wait, &keep).await?;
+                    }
                 }
-                Step::NeedSpace => self.make_room(id, &mut wait).await?,
+                Step::NeedSpace { keep } => {
+                    self.make_room(id, &mut wait, &keep).await?;
+                }
             }
         }
         Err(CoreError::NoSpace)
@@ -680,6 +743,14 @@ impl<S: RemoteStorage> Volume<S> {
         } else {
             Ok(node)
         }
+    }
+
+    fn upload_lock(&self, id: NodeId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = lock(&self.inner.upload_locks);
+        if map.len() > 4096 {
+            map.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        map.entry(id).or_default().clone()
     }
 
     fn guard(&self, id: NodeId) -> Arc<Mutex<NodeState>> {
@@ -906,6 +977,7 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
         };
+        let _ = self.inner.cache.flush_counters();
         Ok(Some(UploadReport { node, outcome }))
     }
 
@@ -941,6 +1013,9 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     async fn upload(&self, id: NodeId, token: &CancellationToken) -> Result<UploadOutcome> {
+        // one uploader per node: a writer spilling a part of this file waits for it
+        let upload_lock = self.upload_lock(id);
+        let _uploading = upload_lock.lock().await;
         if token.is_cancelled() {
             self.inner.queue.requeue(id)?;
             return Ok(UploadOutcome::Cancelled);
@@ -961,25 +1036,13 @@ impl<S: RemoteStorage> Volume<S> {
         };
         self.sync_before_upload(id, epoch0)?;
         let publication_id = self.inner.queue.upload_id(id)?;
+        let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
+            return self.superseded(id);
+        };
+        let rv = self.remote_view(&node, ent.base_len)?;
+        let r = ent.res_block.max(1);
 
-        let (overhead, bs) = match self.inner.cipher {
-            Some(_) => (
-                BLOCK_OVERHEAD,
-                self.inner
-                    .cfg
-                    .block_size
-                    .saturating_sub(BLOCK_OVERHEAD)
-                    .max(1),
-            ),
-            None => (0, self.inner.cfg.block_size),
-        };
-        let max_remote = self.inner.storage.max_part_size();
-        let fit = match max_remote / (bs + overhead) {
-            0 => max_remote.saturating_sub(overhead).max(1),
-            blocks if overhead > 0 => blocks * bs,
-            _ => max_remote,
-        };
-        let ps = self.inner.cfg.part_size.min(fit).max(1);
+        let (overhead, bs, ps) = self.part_geometry();
         let size = node.size;
         let nparts = size.div_ceil(ps);
         if nparts > u64::from(u32::MAX) {
@@ -1093,15 +1156,15 @@ impl<S: RemoteStorage> Volume<S> {
                 self.inner.queue.requeue(id)?;
                 return Ok(UploadOutcome::Cancelled);
             }
-            let reader = || -> Result<_> {
-                let file = self.inner.cache.open_read(id)?;
-                Ok(PartReader::new(
-                    file,
-                    attempt.offset,
-                    attempt.len,
-                    attempt.block_size,
-                    guard.clone(),
+            let reader = || {
+                self.part_reader(
+                    id,
+                    &node,
+                    &ent,
+                    &rv,
+                    &guard,
                     epoch0,
+                    (attempt.offset, attempt.len, attempt.block_size),
                     self.inner.cipher.as_ref().map(|cipher| CryptCtx {
                         cipher: cipher.clone(),
                         node: id,
@@ -1109,7 +1172,7 @@ impl<S: RemoteStorage> Volume<S> {
                         part: attempt.idx,
                         upload_id: attempt.upload_id,
                     }),
-                ))
+                )
             };
             let (reader, hashes) = match reader() {
                 Ok(r) => r,
@@ -1200,13 +1263,6 @@ impl<S: RemoteStorage> Volume<S> {
             .into_iter()
             .map(|p| (p.idx, p))
             .collect();
-        let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
-            return self.superseded(id);
-        };
-        let rv = self.remote_view(&node, ent.base_len)?;
-        let r = ent.res_block.max(1);
-        let mut wait = Backoff::new(self.inner.cfg.stall_timeout);
-
         for idx in 0..nparts {
             if token.is_cancelled() {
                 self.inner.queue.requeue(id)?;
@@ -1234,30 +1290,19 @@ impl<S: RemoteStorage> Volume<S> {
                     continue; // the published part is still exactly right
                 }
             }
-            if !self
-                .materialize(id, &node, offset, offset + len, epoch0, &mut wait, token)
-                .await?
-            {
-                return if token.is_cancelled() {
-                    self.inner.queue.requeue(id)?;
-                    Ok(UploadOutcome::Cancelled)
-                } else {
-                    self.superseded(id)
-                };
-            }
             let upload_id = retry_attempts.get(&idx).map_or_else(
                 || publication_id.for_part(idx, offset, len, bs, overhead, target),
                 |attempt| attempt.upload_id,
             );
-            let reader = || -> Result<_> {
-                let file = self.inner.cache.open_read(id)?;
-                Ok(PartReader::new(
-                    file,
-                    offset,
-                    len,
-                    bs,
-                    guard.clone(),
+            let reader = || {
+                self.part_reader(
+                    id,
+                    &node,
+                    &ent,
+                    &rv,
+                    &guard,
                     epoch0,
+                    (offset, len, bs),
                     self.inner.cipher.as_ref().map(|cipher| CryptCtx {
                         cipher: cipher.clone(),
                         node: id,
@@ -1265,13 +1310,19 @@ impl<S: RemoteStorage> Volume<S> {
                         part: idx,
                         upload_id,
                     }),
-                ))
+                )
             };
             // Re-send encrypted staged parts so the remote adapter confirms the message under
             // this geometry-bound publication identity before the catalog reuses its reference.
             if let Some(p) = staged.get(&idx)
                 && overhead == 0
                 && (p.offset, p.len, p.block_size, p.overhead) == (offset, len, bs, 0)
+                && self
+                    .inner
+                    .cache
+                    .resident_in(id, offset / r, (offset + len - 1) / r)?
+                    .len() as u64
+                    == (offset + len - 1) / r - offset / r + 1
             {
                 // confirmed by an earlier attempt: reuse it if the local bytes still match
                 let (r, _) = match reader() {
@@ -1780,10 +1831,37 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     pub fn stats(&self) -> Result<VolumeStats> {
+        let queue = self.inner.queue.stats()?;
+        let cache = self.inner.cache.stats()?;
+        let (in_flight, staged_remote) = self.inner.db.with(|c| {
+            let sum = |sql: &str| -> Result<u64> {
+                Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))? as u64)
+            };
+            Ok((
+                sum("SELECT COALESCE(SUM(len), 0) FROM upload_attempts WHERE dispatched = 1")?,
+                sum("SELECT COALESCE(SUM(len), 0) FROM parts WHERE state = 'staged'")?,
+            ))
+        })?;
+        let (wrote_cache, wrote_staging) = self.inner.cache.written_bytes()?;
         Ok(VolumeStats {
-            queue: self.inner.queue.stats()?,
-            cache: self.inner.cache.stats()?,
+            storage: StorageDiagnostics {
+                read_cache_bytes: cache.clean_bytes,
+                upload_queue_bytes: cache.dirty_bytes,
+                pending_confirmation_bytes: in_flight,
+                staged_remote_bytes: staged_remote,
+                confirmed_bytes: queue.confirmed_bytes,
+                local_write_read_cache_bytes: wrote_cache,
+                local_write_staging_bytes: wrote_staging,
+            },
+            queue,
+            cache,
         })
+    }
+
+    /// Persist the local-write counters now (they are also saved when the volume is dropped
+    /// and whenever an upload finishes).
+    pub fn flush_counters(&self) -> Result<()> {
+        self.inner.cache.flush_counters()
     }
 }
 

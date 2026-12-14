@@ -1,16 +1,321 @@
 //! Progressive upload while a file is still being written, and the release of local bytes
 //! the remote already confirmed. Backpressure: a writer waits while the queue drains.
+//!
+//! A block leaves the disk only after (1) the remote confirmed the part holding it, and (2)
+//! the journal recorded that part (a durable transaction that also forgets the block's
+//! residency). A crash in between leaves the block resident, never missing.
 
 use super::dirty::Backoff;
 use super::*;
 
+/// What one attempt to upload a part early did.
+enum Spilled {
+    Uploaded,
+    /// A write touched the part meanwhile: its upload is void, try again.
+    Superseded,
+    Nothing,
+}
+
 impl<S: RemoteStorage> Volume<S> {
-    /// The write queue is full: make room or wait for the uploads to do so. Fails with
-    /// `NoSpace` when nothing can free space (or the wait ran out).
-    pub(super) async fn make_room(&self, _id: NodeId, wait: &mut Backoff) -> Result<()> {
-        if self.inner.cfg.staging_limit.is_none() || !wait.wait().await {
+    /// `(encryption overhead per block, plaintext block size, part size)` of new parts. With a
+    /// staging limit the part size is capped at half of it and aligned to the residency block,
+    /// so a part is a whole number of blocks and one part uploads while the next fills.
+    pub(super) fn part_geometry(&self) -> (u64, u64, u64) {
+        let (overhead, bs) = match self.inner.cipher {
+            Some(_) => (
+                BLOCK_OVERHEAD,
+                self.inner
+                    .cfg
+                    .block_size
+                    .saturating_sub(BLOCK_OVERHEAD)
+                    .max(1),
+            ),
+            None => (0, self.inner.cfg.block_size),
+        };
+        let max_remote = self.inner.storage.max_part_size();
+        let fit = match max_remote / (bs + overhead) {
+            0 => max_remote.saturating_sub(overhead).max(1),
+            blocks if overhead > 0 => blocks * bs,
+            _ => max_remote,
+        };
+        let mut ps = self.inner.cfg.part_size.min(fit).max(1);
+        if let Some(limit) = self.inner.cfg.staging_limit {
+            let r = self.inner.cfg.block_size.max(1);
+            ps = ps.min(limit / 2);
+            ps = (ps / r).max(1) * r;
+        }
+        (overhead, bs, ps)
+    }
+
+    /// The write queue is full: make room, or wait for the uploads to do so. Fails with
+    /// `NoSpace` when nothing can free space (or the wait ran out); a network that stays down
+    /// past the wait surfaces as its own transient error. `keep`: blocks the caller is about
+    /// to use, which must stay on disk.
+    pub(super) async fn make_room(
+        &self,
+        id: NodeId,
+        wait: &mut Backoff,
+        keep: &[u64],
+    ) -> Result<()> {
+        if self.inner.cfg.staging_limit.is_none() {
             return Err(CoreError::NoSpace);
         }
-        Ok(())
+        // 1. bytes the remote already holds can simply leave the disk
+        if self.release_confirmed(id, keep)? > 0 {
+            return Ok(());
+        }
+        // 2. send a complete part
+        match self.spill_one(id, keep).await {
+            Ok(Spilled::Uploaded | Spilled::Superseded) => return Ok(()),
+            Ok(Spilled::Nothing) => {}
+            Err(CoreError::Storage(e)) if e.transient => {
+                // the network lags: the writer waits instead of failing
+                return if wait.wait().await {
+                    Ok(())
+                } else {
+                    Err(CoreError::Storage(e))
+                };
+            }
+            Err(e) => return Err(e),
+        }
+        // 3. other files may hold confirmed bytes too
+        let others: Vec<NodeId> = self.inner.db.with(|c| {
+            let mut st =
+                c.prepare("SELECT node FROM cache_entries WHERE dirty = 1 AND node <> ?1")?;
+            let rows = st.query_map([id as i64], |r| r.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|n| n as u64)
+                .collect())
+        })?;
+        for other in others {
+            if self.release_confirmed(other, &[])? > 0 {
+                return Ok(());
+            }
+        }
+        // 4. uploads under way (here or elsewhere) will free space
+        let q = self.inner.queue.stats()?;
+        if q.queued + q.uploading > 0 && wait.wait().await {
+            return Ok(());
+        }
+        Err(CoreError::NoSpace)
+    }
+
+    /// Drop the local copy of resident blocks that parts uploaded for this publication already
+    /// hold. Returns how many blocks were released.
+    pub(super) fn release_confirmed(&self, id: NodeId, keep: &[u64]) -> Result<usize> {
+        let guard = self.guard(id);
+        let _st = lock(&guard);
+        let Ok(node) = self.file(id) else {
+            return Ok(0);
+        };
+        let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
+            return Ok(0);
+        };
+        let rv = self.remote_view(&node, ent.base_len)?;
+        if rv.staged.is_empty() {
+            return Ok(0);
+        }
+        let r = ent.res_block;
+        let keep: std::collections::HashSet<u64> = keep.iter().copied().collect();
+        let covered = |a: u64, b: u64| {
+            rv.staged
+                .iter()
+                .any(|p| p.offset <= a && p.offset + p.len >= b)
+        };
+        let blocks: Vec<u64> = self
+            .inner
+            .cache
+            .resident_all(id)?
+            .into_iter()
+            .filter(|b| {
+                let (a, z) = (b * r, ((b + 1) * r).min(node.size));
+                !keep.contains(b) && (z <= a || covered(a, z))
+            })
+            .collect();
+        self.release_blocks(id, &blocks, node.size)?;
+        Ok(blocks.len())
+    }
+
+    /// Upload the oldest complete, fully resident part of the file and release its blocks.
+    async fn spill_one(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
+        let upload_lock = self.upload_lock(id);
+        let _uploading = upload_lock.lock().await;
+        let (overhead, bs, ps) = self.part_geometry();
+        let guard = self.guard(id);
+        let plan = {
+            let st = lock(&guard);
+            let Ok(node) = self.file(id) else {
+                return Ok(Spilled::Nothing);
+            };
+            let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
+                return Ok(Spilled::Nothing);
+            };
+            let r = ent.res_block;
+            if ps % r != 0 {
+                return Ok(Spilled::Nothing); // the block size changed since this entry began
+            }
+            let resident: std::collections::HashSet<u64> =
+                self.inner.cache.resident_all(id)?.into_iter().collect();
+            let rv = self.remote_view(&node, ent.base_len)?;
+            let done = |idx: u64| {
+                rv.staged
+                    .iter()
+                    .any(|p| (p.offset, p.len) == (idx * ps, ps))
+            };
+            let mut parts: Vec<u64> = resident.iter().map(|b| b * r / ps).collect();
+            parts.sort_unstable();
+            parts.dedup();
+            let found = parts.into_iter().find(|&idx| {
+                (idx + 1) * ps <= node.size
+                    && !done(idx)
+                    && !(idx * ps / r..=((idx + 1) * ps - 1) / r).any(|b| keep.contains(&b))
+                    && (idx * ps / r..=((idx + 1) * ps - 1) / r).all(|b| resident.contains(&b))
+            });
+            let Some(idx) = found else {
+                return Ok(Spilled::Nothing);
+            };
+            (node, idx, st.epoch, self.inner.queue.upload_id(id)?)
+        };
+        let (node, idx, epoch, publication_id) = plan;
+        let (offset, len) = (idx * ps, ps);
+        let (end, target) = (offset + len, node.version + 1);
+        let idx = u32::try_from(idx).map_err(|_| CoreError::TooLarge)?;
+        let upload_id = publication_id.for_part(idx, offset, len, bs, overhead, target);
+        let file = self.inner.cache.open_read(id)?;
+        let (reader, hashes) = PartReader::new(
+            file,
+            offset,
+            len,
+            bs,
+            guard.clone(),
+            epoch,
+            self.inner.cipher.as_ref().map(|cipher| CryptCtx {
+                cipher: cipher.clone(),
+                node: id,
+                version: target,
+                part: idx,
+                upload_id,
+            }),
+        );
+        let reader = reader.watch_range(offset, end);
+        let remote_len = len + len.div_ceil(bs) * overhead;
+        let _permit = self
+            .inner
+            .remote
+            .acquire()
+            .await
+            .map_err(|_| CoreError::Cancelled)?;
+        self.inner.db.tx_durable(|c| {
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+                 ON CONFLICT(upload_id) DO UPDATE SET dispatched = 1",
+                (
+                    upload_id.as_bytes().as_slice(),
+                    publication_id.as_bytes().as_slice(),
+                    id as i64,
+                    target as i64,
+                    idx,
+                    offset as i64,
+                    len as i64,
+                    bs as i64,
+                    overhead as i64,
+                ),
+            )?;
+            Ok(())
+        })?;
+        let put = self
+            .inner
+            .storage
+            .put_part_with_id_to(
+                upload_namespace(&self.inner.catalog, &node)?,
+                upload_id,
+                remote_len,
+                reader,
+            )
+            .await;
+        let remote = match put {
+            Ok(r) => r,
+            Err(e) => {
+                let changed = lock(&guard).changed(epoch, offset, end);
+                if changed {
+                    // nothing was accepted for the stale content; a later attempt starts over
+                    self.inner.db.tx(|c| {
+                        c.execute(
+                            "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                            [upload_id.as_bytes().as_slice()],
+                        )?;
+                        Ok(())
+                    })?;
+                    return Ok(Spilled::Superseded);
+                }
+                return Err(e.into());
+            }
+        };
+        let h = hashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if h.read != remote_len {
+            return Err(CoreError::Integrity("the part stream ended early".into()));
+        }
+        // Record the part and, only if nothing changed it meanwhile, forget its blocks'
+        // residency in one durable transaction; the bytes go afterwards.
+        let st = lock(&guard);
+        let stale = st.changed(epoch, offset, end)
+            || !self.inner.cache.entry(id)?.is_some_and(|e| e.dirty)
+            || self.inner.catalog.get(id).map(|n| n.version).ok() != Some(node.version);
+        let size = self.inner.catalog.get(id).map_or(0, |n| n.size);
+        let r = self
+            .inner
+            .cache
+            .entry(id)?
+            .map_or(self.inner.cfg.block_size, |e| e.res_block.max(1));
+        let blocks: Vec<u64> = (offset / r..=(end - 1) / r).collect();
+        self.inner.db.tx_durable(|c| {
+            c.execute(
+                "UPDATE parts SET state = 'obsolete', obsolete_at = ?4
+                 WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
+                (id as i64, target as i64, idx, next_retention_timestamp_tx(c)?),
+            )?;
+            let state = if stale { "obsolete" } else { "staged" };
+            let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
+            c.execute(
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                (
+                    id as i64,
+                    target as i64,
+                    idx,
+                    offset as i64,
+                    len as i64,
+                    h.whole.as_slice(),
+                    &remote.0,
+                    state,
+                    bs as i64,
+                    h.block_bytes(),
+                    overhead as i64,
+                    at,
+                ),
+            )?;
+            c.execute(
+                "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                [upload_id.as_bytes().as_slice()],
+            )?;
+            if !stale {
+                self.inner.cache.release_tx(c, id, &blocks, size)?;
+            }
+            Ok(())
+        })?;
+        drop(st);
+        if stale {
+            return Ok(Spilled::Superseded);
+        }
+        for b in blocks {
+            self.inner.cache.punch(id, b * r, r);
+        }
+        Ok(Spilled::Uploaded)
     }
 }

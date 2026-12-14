@@ -6,6 +6,7 @@ mod common;
 
 use common::*;
 use telefs_core::crypto::{KdfParams, MasterKey, MemoryKeyStore, create_key};
+use telefs_core::error::ErrorKind;
 use telefs_core::storage::Op;
 
 fn new_key() -> MasterKey {
@@ -52,11 +53,15 @@ async fn check(fx: &Fx, path: &str, model: &[u8], what: &str) {
 }
 
 /// Random operations on one file against a `Vec<u8>` model.
-async fn model_run(seed: u64, part_size: u64, key: Option<MasterKey>) {
-    let mut fx = match key {
-        Some(k) => Fx::encrypted(part_size, 1 << 20, k),
-        None => Fx::new(part_size, 1 << 20),
-    };
+async fn model_run(seed: u64, part_size: u64, key: Option<MasterKey>, staging: Option<u64>) {
+    let mut cfg = config(part_size, 1 << 20);
+    cfg.staging_limit = staging;
+    cfg.stall_timeout = Duration::from_millis(30);
+    let mut fx = Fx::with_config(cfg);
+    if let Some(k) = key {
+        fx.key = Some(k);
+        fx.reopen();
+    }
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut model: Vec<u8> = Vec::new();
     let mut h = fx.vol.create("/f").unwrap();
@@ -67,13 +72,20 @@ async fn model_run(seed: u64, part_size: u64, key: Option<MasterKey>) {
                 let offset = rng.below(model.len() as u64 + 300) as usize;
                 let len = 1 + rng.below(700) as usize;
                 let data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
-                fx.vol.write(h, offset as u64, &data).await.unwrap();
-                apply_write(&mut model, offset, &data);
+                match fx.vol.write(h, offset as u64, &data).await {
+                    Ok(()) => apply_write(&mut model, offset, &data),
+                    // a full write queue refuses a write whole: nothing changed
+                    Err(e) if staging.is_some() && e.kind() == ErrorKind::NoSpace => {}
+                    Err(e) => panic!("{what}: {e}"),
+                }
             }
             5 | 6 => {
                 let len = rng.below(model.len() as u64 + 400) as usize;
-                fx.vol.truncate(h, len as u64).await.unwrap();
-                model.resize(len, 0);
+                match fx.vol.truncate(h, len as u64).await {
+                    Ok(()) => model.resize(len, 0),
+                    Err(e) if staging.is_some() && e.kind() == ErrorKind::NoSpace => {}
+                    Err(e) => panic!("{what}: {e}"),
+                }
             }
             7 => {
                 fx.vol.flush(h).unwrap();
@@ -115,7 +127,7 @@ async fn model_run(seed: u64, part_size: u64, key: Option<MasterKey>) {
 #[tokio::test]
 async fn random_edits_match_a_plain_model_plaintext() {
     for seed in 1..=12 {
-        model_run(seed, [300, 1024, 700][seed as usize % 3], None).await;
+        model_run(seed, [300, 1024, 700][seed as usize % 3], None, None).await;
     }
 }
 
@@ -123,7 +135,7 @@ async fn random_edits_match_a_plain_model_plaintext() {
 async fn random_edits_match_a_plain_model_encrypted() {
     for seed in 100..=105 {
         let key = new_key();
-        model_run(seed, [512, 1000][seed as usize % 2], Some(key)).await;
+        model_run(seed, [512, 1000][seed as usize % 2], Some(key), None).await;
     }
 }
 
@@ -195,4 +207,210 @@ async fn a_reused_encrypted_part_still_opens_after_the_file_was_republished() {
     fx.vol.close(h).unwrap();
     fx.reopen_with_cold_cache();
     check(&fx, "/e", &want, "encrypted reuse").await;
+}
+
+#[tokio::test]
+async fn random_edits_match_a_plain_model_with_a_small_write_queue() {
+    for seed in 200..=211 {
+        model_run(seed, 4096, None, Some([1024, 2048][seed as usize % 2])).await;
+    }
+}
+
+#[tokio::test]
+async fn random_edits_match_a_plain_model_with_a_small_write_queue_encrypted() {
+    for seed in 300..=305 {
+        model_run(seed, 4096, Some(new_key()), Some(2048)).await;
+    }
+}
+
+// ---------- the write queue is bounded, whatever the file size ----------
+
+fn queue_config(staging: u64) -> telefs_core::volume::VolumeConfig {
+    let mut cfg = config(1 << 20, 1 << 20);
+    cfg.staging_limit = Some(staging);
+    cfg
+}
+
+/// `len` bytes of a pattern that depends on the absolute position `at` only.
+fn chunk(at: u64, len: usize) -> Vec<u8> {
+    (at..at + len as u64)
+        .map(|p| ((p * 31 + p / 251) % 251) as u8)
+        .collect()
+}
+
+/// Write `total` bytes in odd-sized chunks; returns the most unconfirmed bytes held locally.
+async fn write_stream(fx: &Fx, path: &str, total: u64) -> u64 {
+    let h = fx.vol.create(path).unwrap();
+    let (mut at, mut peak, mut i) = (0u64, 0u64, 0u64);
+    while at < total {
+        let len = (700 + (i * 37) % 300).min(total - at) as usize;
+        let data = chunk(at, len);
+        fx.vol.write(h, at, &data).await.unwrap();
+        at += len as u64;
+        i += 1;
+        peak = peak.max(fx.vol.stats().unwrap().storage.upload_queue_bytes);
+    }
+    fx.vol.flush(h).unwrap();
+    fx.vol.close(h).unwrap();
+    peak
+}
+
+async fn verify_stream(fx: &Fx, path: &str, total: u64) {
+    let h = fx.vol.open_file(path).unwrap();
+    let mut at = 0u64;
+    while at < total {
+        let len = 5000.min(total - at) as usize;
+        let got = fx.vol.read(h, at, len).await.unwrap();
+        assert!(got == chunk(at, len), "stream differs at {at}");
+        at += len as u64;
+    }
+}
+
+#[tokio::test]
+async fn a_file_far_larger_than_the_write_queue_uploads_with_bounded_local_bytes() {
+    let limit = 4096;
+    let mut peaks = Vec::new();
+    for total in [64 << 10, 512 << 10] {
+        let mut fx = Fx::with_config(queue_config(limit));
+        let peak = write_stream(&fx, "/big", total).await;
+        assert!(
+            fx.storage.calls(Op::Put) > 0,
+            "parts left while the file was still being written"
+        );
+        fx.upload_all().await;
+        assert_eq!(fx.vol.stat("/big").unwrap().size, total);
+        fx.reopen_with_cold_cache();
+        verify_stream(&fx, "/big", total).await;
+        assert!(
+            peak <= limit,
+            "{total}: peak {peak} over the queue of {limit}"
+        );
+        peaks.push(peak);
+    }
+    assert!(
+        peaks[1] <= peaks[0] + 1024,
+        "eight times the data, the same bounded peak: {peaks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_network_blocks_the_writer_instead_of_failing_it() {
+    let fx = Fx::with_config(queue_config(2048));
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let writer = tokio::spawn(async move {
+        let h = vol.create("/slow").unwrap();
+        for i in 0..40u64 {
+            vol.write(h, i * 512, &chunk(i * 512, 512)).await?;
+        }
+        vol.close(h)
+    });
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !writer.is_finished(),
+        "the writer waits for the queue to drain"
+    );
+    assert!(
+        fx.vol.stats().unwrap().storage.upload_queue_bytes <= 2048,
+        "and holds no more than the queue allows"
+    );
+    fx.storage.open_gate(Op::Put);
+    writer.await.unwrap().unwrap();
+    fx.upload_all().await;
+    verify_stream_with(&fx, "/slow", 40, 512).await;
+}
+
+async fn verify_stream_with(fx: &Fx, path: &str, n: u64, len: usize) {
+    let h = fx.vol.open_file(path).unwrap();
+    for i in 0..n {
+        assert!(
+            fx.vol.read(h, i * len as u64, len).await.unwrap() == chunk(i * len as u64, len),
+            "chunk {i}"
+        );
+    }
+}
+
+use std::time::Duration;
+use telefs_core::storage::Fault;
+
+#[tokio::test]
+async fn network_failures_while_writing_delay_the_writer_but_lose_nothing() {
+    let fx = Fx::with_config(queue_config(2048));
+    fx.storage.fail_next(Op::Put, 3, Fault::Transient);
+    let h = fx.vol.create("/flaky").unwrap();
+    for i in 0..40u64 {
+        fx.vol
+            .write(h, i * 512, &chunk(i * 512, 512))
+            .await
+            .unwrap();
+    }
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    verify_stream_with(&fx, "/flaky", 40, 512).await;
+}
+
+#[tokio::test]
+async fn a_permanent_failure_fails_the_write_and_keeps_what_was_accepted() {
+    let fx = Fx::with_config(queue_config(2048));
+    fx.storage.fail_always(Op::Put, Fault::Permanent);
+    let h = fx.vol.create("/doomed").unwrap();
+    let mut accepted = 0u64;
+    let mut failed = None;
+    for i in 0..40u64 {
+        match fx.vol.write(h, i * 512, &chunk(i * 512, 512)).await {
+            Ok(()) => accepted += 1,
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
+    }
+    let e = failed.expect("the queue fills up and the upload cannot drain it");
+    assert_eq!(e.kind(), ErrorKind::StoragePermanent, "{e}");
+    assert!(accepted >= 4, "the queue took what fit first: {accepted}");
+    verify_stream_with(&fx, "/doomed", accepted, 512).await; // nothing accepted was lost
+}
+
+#[tokio::test]
+async fn with_nothing_in_flight_a_full_queue_refuses_at_once() {
+    let fx = Fx::with_config(queue_config(1024));
+    let h = fx.vol.create("/scattered").unwrap();
+    // one block in each of many parts: no part ever completes, so nothing can leave
+    let started = std::time::Instant::now();
+    let mut refused = None;
+    for i in 0..20u64 {
+        if let Err(e) = fx.vol.write(h, i * 4096, b"x").await {
+            refused = Some(e);
+            break;
+        }
+    }
+    assert_eq!(refused.expect("full").kind(), ErrorKind::NoSpace);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "no waiting for nothing"
+    );
+}
+
+#[tokio::test]
+async fn rewriting_a_part_that_already_left_the_disk_brings_it_back_first() {
+    let mut fx = Fx::with_config(queue_config(2048));
+    let total = 20 * 1024u64;
+    let h = fx.vol.create("/f").unwrap();
+    let mut model = vec![0u8; total as usize];
+    for i in 0..(total / 512) {
+        let d = chunk(i * 512, 512);
+        fx.vol.write(h, i * 512, &d).await.unwrap();
+        model[(i * 512) as usize..][..512].copy_from_slice(&d);
+    }
+    assert!(fx.storage.calls(Op::Put) > 0);
+    // overwrite the very beginning, long since uploaded and released
+    fx.vol.write(h, 100, b"REWRITTEN").await.unwrap();
+    model[100..109].copy_from_slice(b"REWRITTEN");
+    assert!(fx.vol.read(h, 0, total as usize).await.unwrap() == model);
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    fx.vol.close(h).unwrap();
+    fx.reopen_with_cold_cache();
+    check(&fx, "/f", &model, "rewrite of a released part").await;
 }
