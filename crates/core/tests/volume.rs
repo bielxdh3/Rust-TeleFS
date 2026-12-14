@@ -725,7 +725,8 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
     fx.reopen_with_cold_cache();
 
     let read_handle = fx.vol.open_file("/read").unwrap();
-    fx.storage.set_latency(Duration::from_secs(2));
+    // The read holds the only remote slot until the gate opens: no timer to race.
+    fx.storage.close_gate(Op::Get);
     let read_vol = fx.vol.clone();
     let read_task = tokio::spawn(async move { read_vol.read(read_handle, 0, 100).await });
     wait_until(|| fx.storage.max_in_flight(Op::Get) > 0).await;
@@ -745,12 +746,17 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     token.cancel();
-    let report = tokio::time::timeout(Duration::from_millis(100), worker)
+    // The worker must return while the read still holds the slot; the bound is only a hang guard.
+    let report = tokio::time::timeout(Duration::from_secs(60), worker)
         .await
         .expect("cancellation must interrupt waiting for the remote slot")
         .unwrap()
         .unwrap()
         .unwrap();
+    assert!(
+        !read_task.is_finished(),
+        "the cancelled upload returned without waiting for the slot holder"
+    );
     assert_eq!(report.outcome, UploadOutcome::Cancelled);
     let job = fx.vol.upload_state("/pending").unwrap().unwrap();
     assert_eq!((job.state, job.attempts), (JobState::Queued, 0));
@@ -760,8 +766,8 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
         "no remote upload starts before the semaphore is acquired"
     );
 
+    fx.storage.open_gate(Op::Get);
     read_task.await.unwrap().unwrap();
-    fx.storage.set_latency(Duration::ZERO);
     fx.upload_all().await;
     assert_eq!(fx.vol.stat("/pending").unwrap().version, 1);
 }

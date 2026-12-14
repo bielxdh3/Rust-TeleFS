@@ -203,7 +203,8 @@ async fn mount(a: &Ag, id: &str) -> DriveInfo {
 }
 
 async fn eventually<F: Fn() -> Fut, Fut: std::future::Future<Output = bool>>(what: &str, f: F) {
-    let end = Instant::now() + Duration::from_secs(20);
+    // Events end these waits; the bound only stops a real hang from blocking the suite.
+    let end = Instant::now() + Duration::from_secs(120);
     while Instant::now() < end {
         if f().await {
             return;
@@ -1504,6 +1505,93 @@ async fn a_telegram_channel_cannot_back_two_local_drives() {
     fx.agent.shutdown().await;
 }
 
+/// The id shown by Telegram clients for a channel: `-100` followed by the raw channel id.
+fn bot_api_id(raw: i64) -> i64 {
+    -(1_000_000_000_000 + raw)
+}
+
+#[tokio::test]
+async fn an_existing_channel_is_adopted_by_either_id_form() {
+    let fx = fixture(fast(), true).await;
+    add(&fx.agent, "first", "X:").await;
+    let raw = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
+
+    let adopter_paths = Paths::new(fx._dir.path().join("adopter"));
+    let (adopter, _) = build(&adopter_paths, &fx.transport, fast());
+    adopter.start().await;
+    ok(
+        &adopter,
+        RequestBody::AddDrive(AddDrive {
+            name: "by bot api id".into(),
+            channel: Some(bot_api_id(raw)),
+            options: opts("Y:"),
+        }),
+    )
+    .await;
+    let stored = telefs_agent::drive::load_drives(&adopter_paths.drives_file()).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(
+        stored[0].channel_id, raw,
+        "the registry always keeps the raw channel id"
+    );
+    adopter.shutdown().await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn impossible_channel_ids_are_refused_without_panicking() {
+    let fx = fixture(fast(), true).await;
+    for id in [
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MAX,
+        0,
+        -1,
+        -999_999_999_999,
+        -1_000_000_000_000,
+    ] {
+        let error = fx
+            .agent
+            .handle(RequestBody::AddDrive(AddDrive {
+                name: "bad id".into(),
+                channel: Some(id),
+                options: opts("Y:"),
+            }))
+            .await
+            .expect_err("an impossible channel id must be refused");
+        assert!(
+            matches!(error.code, ErrorCode::BadRequest | ErrorCode::NotFound),
+            "id {id}: {error:?}"
+        );
+    }
+    assert!(
+        telefs_agent::drive::load_drives(&fx.paths.drives_file())
+            .unwrap()
+            .is_empty()
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_bot_api_form_of_a_registered_channel_is_a_duplicate() {
+    let fx = fixture(fast(), true).await;
+    add(&fx.agent, "first", "X:").await;
+    let raw = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
+
+    let error = fx
+        .agent
+        .handle(RequestBody::AddDrive(AddDrive {
+            name: "duplicate".into(),
+            channel: Some(bot_api_id(raw)),
+            options: opts("Y:"),
+        }))
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Conflict);
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn failed_drive_removal_persistence_keeps_the_drive_registered() {
     let fx = fixture(fast(), true).await;
@@ -1592,7 +1680,8 @@ async fn unmount_waits_for_a_manual_snapshot_to_finish() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
     mount(&fx.agent, &d.id).await;
-    fx.transport.set_latency(Duration::from_millis(300));
+    // The snapshot upload stays in flight until the gate opens, so nothing races a timer.
+    fx.transport.close_gate("send_document");
 
     let agent = fx.agent.clone();
     let id = d.id.clone();
@@ -1607,11 +1696,17 @@ async fn unmount_waits_for_a_manual_snapshot_to_finish() {
     let id = d.id.clone();
     let mut unmount =
         tokio::spawn(async move { agent.handle(RequestBody::Unmount { drive: id }).await });
-    let (returned_before_snapshot, unmount_result) =
-        match tokio::time::timeout(Duration::from_millis(50), &mut unmount).await {
-            Ok(result) => (true, result.unwrap()),
-            Err(_) => (false, unmount.await.unwrap()),
-        };
+    // The snapshot cannot finish while the gate is closed, so an unmount that answers now has
+    // not waited for it.
+    let returned_before_snapshot = tokio::time::timeout(Duration::from_millis(500), &mut unmount)
+        .await
+        .is_ok();
+    fx.transport.open_gate("send_document");
+    let unmount_result = if returned_before_snapshot {
+        Ok(ResponseBody::Ack)
+    } else {
+        unmount.await.unwrap()
+    };
     let snapshot_result = snapshot.await.unwrap();
     fx.agent.shutdown().await;
 
@@ -2779,13 +2874,14 @@ async fn shutdown_waits_for_snapshot_publication_and_unmount() {
     let mount_point = fx._dir.path().join("mount");
     std::fs::create_dir(&mount_point).unwrap();
     let d = add(&fx.agent, "v", mount_point.to_str().unwrap()).await;
+    // Snapshot uploads stay in flight until the gate opens, so nothing races a timer.
+    fx.transport.close_gate("send_document");
     mount(&fx.agent, &d.id).await;
-    fx.transport.set_latency(Duration::from_millis(700));
     *fx.mounter.unmount_delay.lock().unwrap() = Duration::from_millis(10);
     let unmounted = fx.mounter.mounted.lock().unwrap()[0].2.clone();
 
     eventually("the snapshot upload to start", || async {
-        fx.transport.calls("send_document") > 0
+        fx.transport.in_flight("send_document") > 0
     })
     .await;
 
@@ -2808,7 +2904,18 @@ async fn shutdown_waits_for_snapshot_publication_and_unmount() {
         };
         assert_eq!(drives[0].state, DriveState::Mounted);
     }
-    fx.agent.shutdown().await;
+    let agent = fx.agent.clone();
+    let mut shutdown = tokio::spawn(async move { agent.shutdown().await });
+    // The snapshot cannot finish while the gate is closed, so a shutdown that returns now has
+    // not waited for it.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut shutdown)
+            .await
+            .is_err(),
+        "shutdown must not return while a snapshot publication is in progress"
+    );
+    fx.transport.open_gate("send_document");
+    shutdown.await.unwrap();
     assert!(
         unmounted.load(Ordering::SeqCst),
         "shutdown must not return while an unmount or snapshot task is still in progress"
