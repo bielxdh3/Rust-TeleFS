@@ -85,6 +85,16 @@ fn pt_table() -> &'static HashMap<&'static str, &'static str> {
     })
 }
 
+fn en_table() -> &'static HashMap<&'static str, &'static str> {
+    static TABLE: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    TABLE.get_or_init(|| pt_entries().map(|(en, _)| (en, en)).collect())
+}
+
+/// English uses each source string as its own translation.
+pub fn en_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
+    pt_entries().map(|(en, _)| (en, en))
+}
+
 /// Every (English, Portuguese) pair, for the completeness tests.
 pub fn pt_entries() -> impl Iterator<Item = (&'static str, &'static str)> {
     pt_a::PT_A.iter().chain(pt_b::PT_B.iter()).copied()
@@ -98,7 +108,9 @@ pub fn tr(key: &str) -> Cow<'_, str> {
 
 pub fn tr_in(lang: Lang, key: &str) -> Cow<'_, str> {
     match lang {
-        Lang::EnUs => Cow::Borrowed(key),
+        Lang::EnUs => en_table()
+            .get(key)
+            .map_or(Cow::Borrowed(key), |en| Cow::Borrowed(*en)),
         Lang::PtBr => pt_table()
             .get(key)
             .map_or(Cow::Borrowed(key), |pt| Cow::Borrowed(*pt)),
@@ -248,6 +260,7 @@ mod tests {
         for (en, pt) in pt_entries() {
             assert!(seen.insert(en), "duplicate key {en:?}");
             assert!(!pt.trim().is_empty(), "empty translation for {en:?}");
+            assert_eq!(tr_in(Lang::EnUs, en), en, "missing en-US entry for {en:?}");
             assert_eq!(
                 placeholders(en),
                 placeholders(pt),
@@ -275,7 +288,7 @@ mod tests {
 
     /// Every static user-visible string and fixed backend error must have a Portuguese entry.
     #[test]
-    fn no_visible_string_is_missing_from_the_portuguese_table() {
+    fn no_visible_string_is_missing_from_either_locale() {
         const NOT_TEXT: &[&str] = &[
             "TeleFS",
             "WinFsp",
@@ -287,11 +300,13 @@ mod tests {
             "QR login: ",
             "remote snapshot head ",
         ];
-        let known: HashSet<&str> = pt_entries().map(|(en, _)| en).collect();
+        let known_en: HashSet<&str> = en_entries().map(|(en, _)| en).collect();
+        let known_pt: HashSet<&str> = pt_entries().map(|(en, _)| en).collect();
         let sources = [
             ("view.rs", include_str!("view.rs")),
             ("model.rs", include_str!("model.rs")),
             ("forms.rs", include_str!("forms.rs")),
+            ("i18n.rs", include_str!("i18n.rs")),
             ("platform.rs", include_str!("platform.rs")),
             ("widgets.rs", include_str!("widgets.rs")),
             ("phone.rs", include_str!("phone.rs")),
@@ -329,8 +344,11 @@ mod tests {
                         .any(|p| literal.starts_with(p));
                 if reads_like_text && !NOT_TEXT.contains(&literal) {
                     visible.push((file, literal.to_owned()));
-                    if !known.contains(literal) {
-                        missing.push(format!("{file}: {literal}"));
+                    if !known_en.contains(literal) {
+                        missing.push(format!("{file}: en-US {literal}"));
+                    }
+                    if !known_pt.contains(literal) {
+                        missing.push(format!("{file}: pt-BR {literal}"));
                     }
                 }
             }
@@ -358,14 +376,17 @@ mod tests {
         ] {
             for literal in error_literals(source, call, error_code_first) {
                 visible.push((file, literal.clone()));
-                if !known.contains(literal.as_str()) {
-                    missing.push(format!("{file}: {literal}"));
+                if !known_en.contains(literal.as_str()) {
+                    missing.push(format!("{file}: en-US {}", literal));
+                }
+                if !known_pt.contains(literal.as_str()) {
+                    missing.push(format!("{file}: pt-BR {}", literal));
                 }
             }
         }
         assert!(
             missing.is_empty(),
-            "strings without a pt-BR entry:\n{}",
+            "strings missing from one or more locale tables:\n{}",
             missing.join("\n")
         );
         for (file, english) in visible {

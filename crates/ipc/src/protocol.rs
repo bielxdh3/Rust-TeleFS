@@ -14,6 +14,8 @@ pub const MAX_SECRET: usize = 256;
 pub const MAX_LIST: usize = 512;
 /// Most log lines a client may ask for.
 pub const MAX_LOG_LINES: u32 = 1000;
+pub const MIN_CACHE_LIMIT_BYTES: u64 = 1_000_000_000;
+pub const MAX_CACHE_LIMIT_BYTES: u64 = 500_000_000_000;
 pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
 pub const MAX_SNAPSHOT_INTERVAL_SECS: u64 = 86_400;
 pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 900;
@@ -85,14 +87,24 @@ pub struct Request {
 }
 
 /// Mount options of a drive (a drive = volume + mount point + options).
+fn default_read_cache() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriveOptions {
     /// `"X:"` or an empty directory path.
     pub mount_point: String,
     pub label: String,
-    /// Staging cache limit in bytes.
+    /// Local cache limit in bytes.
     pub cache_limit: u64,
+    /// Keep downloaded blocks for later reads.
+    #[serde(default = "default_read_cache")]
+    pub read_cache: bool,
+    /// Optional base folder for this drive's local cache; the agent uses a drive-specific child.
+    #[serde(default)]
+    pub cache_dir: Option<String>,
     /// Mount automatically when the agent starts.
     pub auto_mount: bool,
 }
@@ -191,6 +203,12 @@ pub enum RequestBody {
     SetCacheOptions {
         drive: DriveId,
         cache_limit: u64,
+    },
+    SetStorageOptions {
+        drive: DriveId,
+        cache_limit: u64,
+        read_cache: bool,
+        cache_dir: Option<String>,
     },
     /// Turn block encryption on (creates the key under `password`) or off for new uploads.
     SetEncryption {
@@ -291,6 +309,16 @@ impl RequestBody {
                 s("name", &a.name, 128)?;
                 s("mount_point", &a.options.mount_point, MAX_STRING)?;
                 s("label", &a.options.label, 32)?;
+                if !(MIN_CACHE_LIMIT_BYTES..=MAX_CACHE_LIMIT_BYTES).contains(&a.options.cache_limit)
+                {
+                    return Err("Cache limit must be between 1 and 500 GB.".into());
+                }
+                if let Some(path) = &a.options.cache_dir {
+                    s("cache folder", path, MAX_STRING)?;
+                    if path.trim().is_empty() {
+                        return Err("cache folder is empty".into());
+                    }
+                }
                 if a.name.trim().is_empty() {
                     return Err("name is empty".into());
                 }
@@ -346,7 +374,31 @@ impl RequestBody {
                     Ok(())
                 }
             }
-            SetCacheOptions { drive, .. } => d(drive),
+            SetCacheOptions { drive, cache_limit } => {
+                d(drive)?;
+                if !(MIN_CACHE_LIMIT_BYTES..=MAX_CACHE_LIMIT_BYTES).contains(cache_limit) {
+                    return Err("Cache limit must be between 1 and 500 GB.".into());
+                }
+                Ok(())
+            }
+            SetStorageOptions {
+                drive,
+                cache_limit,
+                cache_dir,
+                ..
+            } => {
+                d(drive)?;
+                if !(MIN_CACHE_LIMIT_BYTES..=MAX_CACHE_LIMIT_BYTES).contains(cache_limit) {
+                    return Err("Cache limit must be between 1 and 500 GB.".into());
+                }
+                if let Some(path) = cache_dir {
+                    s("cache folder", path, MAX_STRING)?;
+                    if path.trim().is_empty() {
+                        return Err("cache folder is empty".into());
+                    }
+                }
+                Ok(())
+            }
             Transfers { drive } => drive.as_deref().map_or(Ok(()), d),
             ResolveUnverified { drive, path, .. } => {
                 d(drive)?;
@@ -759,7 +811,9 @@ mod tests {
                 options: DriveOptions {
                     mount_point: mp.into(),
                     label: "TeleFS".into(),
-                    cache_limit: 1,
+                    cache_limit: MIN_CACHE_LIMIT_BYTES,
+                    read_cache: true,
+                    cache_dir: None,
                     auto_mount: false,
                 },
             })
@@ -923,6 +977,8 @@ mod wire_tests {
                 mount_point: "X:".into(),
                 label: "L".into(),
                 cache_limit: 1,
+                read_cache: true,
+                cache_dir: None,
                 auto_mount: true,
             },
             encrypted: true,
@@ -930,6 +986,28 @@ mod wire_tests {
             mounted_at: Some("X:".into()),
             last_error: None,
         }
+    }
+
+    #[test]
+    fn drive_read_cache_options_are_accepted() {
+        let options = serde_json::from_str::<DriveOptions>(
+            r#"{"mount_point":"T:","label":"TeleFS","cache_limit":10000000000,"auto_mount":true,"read_cache":false,"cache_dir":"D:\\TeleFS\\Cache"}"#,
+        );
+        assert!(
+            options.is_ok(),
+            "read-cache settings must deserialize: {options:?}"
+        );
+    }
+
+    #[test]
+    fn old_drive_records_default_to_read_cache_enabled() {
+        let old: DriveOptions = serde_json::from_str(
+            r#"{"mount_point":"T:","label":"TeleFS","cache_limit":10000000000,"auto_mount":true}"#,
+        )
+        .unwrap();
+        let saved = serde_json::to_value(old).unwrap();
+        assert_eq!(saved["read_cache"], true);
+        assert!(saved["cache_dir"].is_null());
     }
 
     /// Regression: serde cannot serialise a sequence inside an internally tagged newtype variant,

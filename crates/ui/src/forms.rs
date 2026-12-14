@@ -129,6 +129,8 @@ impl AddDriveForm {
                 mount_point,
                 label: label.to_owned(),
                 cache_limit: u64::from(self.cache_gb) * GB,
+                read_cache: true,
+                cache_dir: None,
                 auto_mount: self.auto_mount,
             },
         })
@@ -180,6 +182,18 @@ pub fn suggest_folder(profile: Option<&str>) -> String {
         Some(p) if !p.trim().is_empty() => format!(r"{}\TeleFS", p.trim_end_matches(['\\', '/'])),
         _ => String::new(),
     }
+}
+
+/// An empty field keeps the default per-drive cache folder; a custom location must be absolute.
+pub fn cache_dir(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !std::path::Path::new(value).is_absolute() && !is_windows_absolute(value) {
+        return Err(crate::i18n::tr("Use a full path for the cache folder.").into_owned());
+    }
+    Ok(Some(value.to_owned()))
 }
 
 /// A new password and its confirmation.
@@ -280,6 +294,8 @@ mod tests {
                 mount_point: "T:".into(),
                 label: "TeleFS".into(),
                 cache_limit: 10 * GB,
+                read_cache: true,
+                cache_dir: None,
                 auto_mount: true,
             }
         );
@@ -364,5 +380,15 @@ mod tests {
             MountTarget::Letter('U')
         );
         assert_eq!(AddDriveForm::new(&['T']).target, MountTarget::Letter('T'));
+    }
+
+    #[test]
+    fn cache_folder_is_optional_and_custom_paths_must_be_absolute() {
+        assert_eq!(cache_dir("  ").unwrap(), None);
+        assert_eq!(
+            cache_dir(r" D:\TeleFS Cache ").unwrap(),
+            Some(r"D:\TeleFS Cache".into())
+        );
+        assert!(cache_dir("relative\\cache").is_err());
     }
 }

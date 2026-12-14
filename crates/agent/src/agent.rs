@@ -5,7 +5,8 @@
 
 use crate::config::Paths;
 use crate::drive::{
-    DriveRecord, FileKeyStore, load_drives, new_drive_id, save_drives, volume_config,
+    DriveRecord, FileKeyStore, cache_dirty_bytes, load_drives, new_drive_id, save_drives,
+    volume_config,
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
@@ -19,7 +20,7 @@ use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
-use telefs_core::volume::{ImportOptions, Volume, VolumeConfig, VolumeStats};
+use telefs_core::volume::{ImportOptions, Volume, VolumeStats};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthState};
@@ -884,6 +885,36 @@ fn tree_size(path: &Path) -> u64 {
     })
 }
 
+fn validate_cache_location(path: Option<&str>) -> Result<(), ErrorBody> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let folder = Path::new(path);
+    if path.trim().is_empty() || path.contains('\0') || !folder.is_absolute() {
+        return Err(err(
+            ErrorCode::BadRequest,
+            "Use a full path for the cache folder.",
+        ));
+    }
+    if folder.exists() && !folder.is_dir() {
+        return Err(err(
+            ErrorCode::BadRequest,
+            "The cache location must be a folder.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_cache_limit(limit: u64) -> Result<(), ErrorBody> {
+    if !(MIN_CACHE_LIMIT_BYTES..=MAX_CACHE_LIMIT_BYTES).contains(&limit) {
+        return Err(err(
+            ErrorCode::BadRequest,
+            "Cache limit must be between 1 and 500 GB.",
+        ));
+    }
+    Ok(())
+}
+
 fn transfer_info(s: &VolumeStats) -> TransferInfo {
     TransferInfo {
         staged: s.queue.staged,
@@ -1481,7 +1512,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         );
         storage.configure_routes(&rec.folder_channels, &rec.known_channels);
         let _ = storage.detect_premium().await; // best effort: only raises the size limit
-        let cfg = volume_config(rec.options.cache_limit);
+        let cfg = volume_config(&rec.options, &root, &rec.id);
         if !root.join("catalog.db").exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
@@ -1816,6 +1847,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn add_drive(&self, mut a: AddDrive) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
+        validate_cache_limit(a.options.cache_limit)?;
+        validate_cache_location(a.options.cache_dir.as_deref())?;
         // One place decides which id form a request used; everything below sees the raw id.
         a.channel = a.channel.map(raw_channel_id).transpose()?;
         if Self::mount_point_taken(&lock(&self.drives), &a.options.mount_point) {
@@ -2241,10 +2274,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // Never replace a catalog that describes data not yet confirmed remotely.
         if root.join("catalog.db").exists() {
             let r2 = root.clone();
-            let cfg = VolumeConfig {
-                cache_limit: rec.options.cache_limit,
-                ..Default::default()
-            };
+            let cfg = volume_config(&rec.options, &root, &rec.id);
             let storage = TelegramStorage::new(
                 self.transport.clone(),
                 Self::channel_of(&rec),
@@ -2657,9 +2687,57 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Ack)
             }
             SetCacheOptions { drive, cache_limit } => {
+                validate_cache_limit(cache_limit)?;
                 let d = self.need_drive(&drive)?;
                 lock(&d.rec).options.cache_limit = cache_limit; // takes effect when the drive is mounted next
                 self.save()?;
+                Ok(ResponseBody::Ack)
+            }
+            SetStorageOptions {
+                drive,
+                cache_limit,
+                read_cache,
+                cache_dir,
+            } => {
+                validate_cache_limit(cache_limit)?;
+                validate_cache_location(cache_dir.as_deref())?;
+                let d = self.need_drive(&drive)?;
+                let run = d.run.lock().await;
+                let old_options = lock(&d.rec).options.clone();
+                let location_changed = old_options.cache_dir != cache_dir;
+                if run.active() && (location_changed || old_options.read_cache != read_cache) {
+                    return Err(err(
+                        ErrorCode::Conflict,
+                        "Unmount the drive before changing read-cache settings.",
+                    ));
+                }
+                if location_changed {
+                    let root = self.paths.drive_dir(&drive).join("vol");
+                    let options = old_options.clone();
+                    let id = drive.clone();
+                    let dirty = tokio::task::spawn_blocking(move || {
+                        cache_dirty_bytes(&options, &root, &id)
+                    })
+                    .await
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+                    .map_err(core_err)?;
+                    if dirty > 0 {
+                        return Err(err(
+                            ErrorCode::Conflict,
+                            "The cache has unconfirmed data. Let uploads finish before changing its location.",
+                        ));
+                    }
+                }
+                {
+                    let mut rec = lock(&d.rec);
+                    rec.options.cache_limit = cache_limit;
+                    rec.options.read_cache = read_cache;
+                    rec.options.cache_dir = cache_dir;
+                }
+                if let Err(error) = self.save() {
+                    lock(&d.rec).options = old_options;
+                    return Err(error);
+                }
                 Ok(ResponseBody::Ack)
             }
             SetEncryption {

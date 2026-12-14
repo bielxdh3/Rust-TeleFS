@@ -57,10 +57,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Not encrypted", "Sem criptografia"),
     ("Configure cache", "Configurar o cache"),
     (
-        "The current agent controls cache size and usage. Cache location, direct upload mode, and preview generation are not exposed in this protocol version.",
-        "O agente atual controla o tamanho e o uso do cache. Local do cache, envio direto e geração de miniaturas não existem nesta versão do protocolo.",
-    ),
-    (
         "Windows file-system driver",
         "Driver de sistema de arquivos do Windows",
     ),
@@ -129,7 +125,6 @@ pub static PT_B: &[(&str, &str)] = &[
         "Choose the maximum local staging cache for this drive.",
         "Escolha o tamanho máximo do cache local deste drive.",
     ),
-    ("Staging cache limit", "Limite do cache de envio"),
     (
         "Dirty data waiting for remote confirmation is never evicted silently.",
         "Dados que aguardam confirmação remota nunca são descartados em silêncio.",
@@ -251,7 +246,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("{} drive{}", "{} drive{}"),
     ("Empty folder path", "Caminho da pasta vazia"),
-    ("Staging cache", "Cache de envio"),
     (
         "Mount automatically when the agent starts",
         "Montar automaticamente quando o agente iniciar",
@@ -461,10 +455,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ("{} is mounted.", "{} está montado."),
     ("{} was unmounted.", "{} foi desmontado."),
     ("{} was removed from this PC.", "{} foi removido deste PC."),
-    (
-        "Cache limit saved. It applies the next time the drive is mounted.",
-        "Limite do cache salvo. Vale na próxima vez que o drive for montado.",
-    ),
     ("{} is unlocked.", "{} está desbloqueado."),
     (
         "New files on {} will be encrypted.",
@@ -743,4 +733,68 @@ pub static PT_B: &[(&str, &str)] = &[
         "response exceeds the IPC frame limit; request less data",
         "A resposta excede o limite do canal IPC; solicite menos dados",
     ),
+    (
+        "too many imports are running",
+        "Muitas importações estão em andamento",
+    ),
+    ("no such import", "Essa importação não existe"),
+    (
+        "an import needs a source path and a destination starting with /",
+        "A importação precisa de um caminho de origem e um destino iniciado por /",
+    ),
+    ("Enable read cache", "Ativar cache de leitura"),
+    ("Local cache size", "Tamanho do cache local"),
+    ("Cache folder", "Pasta do cache"),
+    ("English (US)", "English (US)"),
+    ("Português (Brasil)", "Português (Brasil)"),
+    (
+        "Cache limit must be between 1 and 500 GB.",
+        "O limite do cache deve ficar entre 1 e 500 GB.",
+    ),
+    (
+        "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
+        "Defina o cache de leitura, o tamanho e o local de cada drive, além da criptografia, nas configurações do drive.",
+    ),
+    (
+        "Add a drive to configure its read cache, cache location and encryption key.",
+        "Adicione um drive para configurar o cache de leitura, o local do cache e a chave de criptografia.",
+    ),
+    (
+        "Choose the maximum local cache size for this drive.",
+        "Escolha o tamanho máximo do cache local deste drive.",
+    ),
+    ("Save cache settings", "Salvar configurações do cache"),
+    (
+        "Each drive keeps its cache in a separate subfolder here.",
+        "Cada drive guarda o próprio cache em uma subpasta separada deste local.",
+    ),
+    (
+        "Leave blank to use this drive's default cache folder.",
+        "Deixe em branco para usar a pasta de cache padrão deste drive.",
+    ),
+    (
+        "The drive must be unmounted before changing read-cache settings.",
+        "Desmonte o drive antes de alterar as configurações do cache de leitura.",
+    ),
+    (
+        "The cache settings apply the next time the drive is mounted.",
+        "As configurações do cache serão aplicadas quando o drive for montado novamente.",
+    ),
+    (
+        "Use a full path for the cache folder.",
+        "Informe o caminho completo da pasta do cache.",
+    ),
+    (
+        "The cache location must be a folder.",
+        "O local do cache precisa ser uma pasta.",
+    ),
+    (
+        "Unmount the drive before changing read-cache settings.",
+        "Desmonte o drive antes de alterar as configurações do cache de leitura.",
+    ),
+    (
+        "The cache has unconfirmed data. Let uploads finish before changing its location.",
+        "O cache contém dados sem confirmação remota. Aguarde o envio terminar antes de mudar o local.",
+    ),
+    ("cache folder is empty", "a pasta do cache está vazia"),
 ];

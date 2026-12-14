@@ -1826,13 +1826,13 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         widgets::title(ui, "Drive cache and encryption", 18.0);
         widgets::muted(
             ui,
-            "Set a staging-cache limit and encryption separately for each drive from the Drives page.",
+            "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
         );
         ui.add_space(theme::space::S);
         if model.drives.is_empty() {
             widgets::small_muted(
                 ui,
-                "Add a drive to configure its cache limit and encryption key.",
+                "Add a drive to configure its read cache, cache location and encryption key.",
             );
         } else {
             for drive in &model.drives {
@@ -1868,7 +1868,7 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         ui.add_space(theme::space::S);
         widgets::small_muted(
             ui,
-            "The current agent controls cache size and usage. Cache location, direct upload mode, and preview generation are not exposed in this protocol version.",
+            "The cache settings apply the next time the drive is mounted.",
         );
     });
     ui.add_space(theme::space::M);
@@ -2083,6 +2083,15 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
 
 fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Action>) {
     let free_letters = model.env.free_letters.clone();
+    let drive_settings_mounted = model.dialog.as_ref().is_some_and(|dialog| {
+        let Dialog::DriveSettings { drive, .. } = dialog else {
+            return false;
+        };
+        model
+            .drives
+            .iter()
+            .any(|d| d.id == *drive && d.state == DriveState::Mounted)
+    });
     let available_channels: Vec<_> = model
         .available_chats
         .iter()
@@ -2123,13 +2132,45 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::small_muted(ui, "Only the local drive registration is removed. Cached or unconfirmed files are preserved, and remote Telegram messages are not deleted.");
                         dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
                     }
-                    Dialog::DriveSettings { cache_gb, error, .. } => {
-                        widgets::muted(ui, "Choose the maximum local staging cache for this drive.");
+                    Dialog::DriveSettings {
+                        cache_gb,
+                        read_cache,
+                        cache_dir,
+                        error,
+                        ..
+                    } => {
+                        widgets::muted(ui, "Choose the maximum local cache size for this drive.");
                         ui.add_space(theme::space::M);
-                        ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text(tr("Staging cache limit")).suffix(" GB"));
+                        ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text(tr("Local cache size")).suffix(" GB"));
                         widgets::small_muted(ui, "Dirty data waiting for remote confirmation is never evicted silently.");
+                        ui.add_space(theme::space::S);
+                        ui.add_enabled_ui(!drive_settings_mounted, |ui| {
+                            ui.checkbox(read_cache, tr("Enable read cache"));
+                            widgets::field(
+                                ui,
+                                "Cache folder",
+                                cache_dir,
+                                r"D:\TeleFS\Cache",
+                                false,
+                                4096,
+                            );
+                        });
+                        widgets::small_muted(
+                            ui,
+                            if cache_dir.trim().is_empty() {
+                                "Leave blank to use this drive's default cache folder."
+                            } else {
+                                "Each drive keeps its cache in a separate subfolder here."
+                            },
+                        );
+                        if drive_settings_mounted {
+                            widgets::small_muted(
+                                ui,
+                                "The drive must be unmounted before changing read-cache settings.",
+                            );
+                        }
                         if let Some(error) = error { error_message(ui, error); }
-                        dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save cache limit", busy, false);
+                        dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save cache settings", busy, false);
                     }
                     Dialog::Unlock { password, error, .. } => {
                         widgets::muted(ui, "Enter the password for this drive's encryption key.");
@@ -2358,13 +2399,13 @@ fn add_drive_dialog(
     }
     ui.add_space(theme::space::S);
     ui.horizontal(|ui| {
-        ui.label(tr("Staging cache"));
+        ui.label(tr("Local cache size"));
         ui.add(
             egui::Slider::new(
                 &mut form.cache_gb,
                 *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
             )
-            .text(tr("Staging cache limit"))
+            .text(tr("Local cache size"))
             .suffix(" GB"),
         );
     });
@@ -3150,6 +3191,8 @@ mod tests {
                 mount_point: "X:".into(),
                 label: "TeleFS".into(),
                 cache_limit: 1_000_000_000,
+                read_cache: true,
+                cache_dir: None,
                 auto_mount: false,
             },
             encrypted: false,
@@ -3246,6 +3289,8 @@ mod tests {
                 mount_point: "X:".into(),
                 label: "TeleFS".into(),
                 cache_limit: 1_000_000_000,
+                read_cache: true,
+                cache_dir: None,
                 auto_mount: false,
             },
             encrypted: false,
@@ -3448,6 +3493,8 @@ mod tests {
                 mount_point: "X:".into(),
                 label: "TeleFS".into(),
                 cache_limit: 10_000_000_000,
+                read_cache: true,
+                cache_dir: None,
                 auto_mount: true,
             },
             encrypted: false,
@@ -3709,6 +3756,22 @@ mod tests {
                 .count()
                 >= 1
         );
+    }
+
+    #[test]
+    fn drive_settings_expose_read_cache_toggle_size_and_location() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_label("Enable read cache");
+        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size");
+        harness.get_by_label("Cache folder");
     }
 
     #[test]

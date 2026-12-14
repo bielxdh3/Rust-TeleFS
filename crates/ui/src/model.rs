@@ -231,6 +231,8 @@ pub enum Dialog {
     DriveSettings {
         drive: DriveId,
         cache_gb: u32,
+        read_cache: bool,
+        cache_dir: String,
         error: Option<String>,
     },
     Unlock {
@@ -421,7 +423,7 @@ enum Pending {
     Mount(DriveId),
     Unmount(DriveId),
     Remove(DriveId),
-    SetCache(DriveId, u64),
+    SetStorage(DriveId, u64, bool, Option<String>),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
@@ -450,7 +452,7 @@ impl Pending {
                 | Self::Mount(_)
                 | Self::Unmount(_)
                 | Self::Remove(_)
-                | Self::SetCache(_, _)
+                | Self::SetStorage(..)
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
                 | Self::ChangePassword(_)
@@ -945,6 +947,8 @@ impl Model {
                     self.dialog = Some(Dialog::DriveSettings {
                         drive: id,
                         cache_gb: gb,
+                        read_cache: d.options.read_cache,
+                        cache_dir: d.options.cache_dir.clone().unwrap_or_default(),
                         error: None,
                     });
                 }
@@ -953,6 +957,8 @@ impl Model {
                 if let Some(Dialog::DriveSettings {
                     drive,
                     cache_gb,
+                    read_cache,
+                    cache_dir,
                     error,
                 }) = &mut self.dialog
                 {
@@ -964,15 +970,25 @@ impl Model {
                         ));
                         return;
                     }
+                    let cache_dir = match forms::cache_dir(cache_dir) {
+                        Ok(path) => path,
+                        Err(message) => {
+                            *error = Some(message);
+                            return;
+                        }
+                    };
                     *error = None;
-                    let (id, limit) = (drive.clone(), u64::from(*cache_gb) * forms::GB);
+                    let (id, limit, enabled) =
+                        (drive.clone(), u64::from(*cache_gb) * forms::GB, *read_cache);
                     self.drive_request(
                         &id,
-                        RequestBody::SetCacheOptions {
+                        RequestBody::SetStorageOptions {
                             drive: id.clone(),
                             cache_limit: limit,
+                            read_cache: enabled,
+                            cache_dir: cache_dir.clone(),
                         },
-                        Pending::SetCache(id.clone(), limit),
+                        Pending::SetStorage(id.clone(), limit, enabled, cache_dir),
                     );
                 }
             }
@@ -1735,7 +1751,7 @@ impl Model {
                 p @ (Pending::Mount(_)
                 | Pending::Unmount(_)
                 | Pending::Remove(_)
-                | Pending::SetCache(..)
+                | Pending::SetStorage(..)
                 | Pending::Unlock(_)
                 | Pending::SetEncryption(..)
                 | Pending::ChangePassword(_)),
@@ -1962,7 +1978,7 @@ impl Model {
             Pending::Mount(id)
             | Pending::Unmount(id)
             | Pending::Remove(id)
-            | Pending::SetCache(id, _)
+            | Pending::SetStorage(id, ..)
             | Pending::Unlock(id)
             | Pending::SetEncryption(id, _)
             | Pending::ChangePassword(id) => id.clone(),
@@ -1988,11 +2004,13 @@ impl Model {
                         self.unverified.remove(&id);
                         tf!("{} was removed from this PC.", name)
                     }
-                    Pending::SetCache(_, limit) => {
+                    Pending::SetStorage(_, limit, read_cache, cache_dir) => {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
                             d.options.cache_limit = limit;
+                            d.options.read_cache = read_cache;
+                            d.options.cache_dir = cache_dir;
                         }
-                        tr("Cache limit saved. It applies the next time the drive is mounted.")
+                        tr("The cache settings apply the next time the drive is mounted.")
                             .into_owned()
                     }
                     Pending::Unlock(_) => tf!("{} is unlocked.", name),
@@ -2029,7 +2047,7 @@ impl Model {
                 *error = Some(locked_or(&err, "The current password is not right."));
                 true
             }
-            (Pending::SetCache(..), Some(Dialog::DriveSettings { error, .. })) => {
+            (Pending::SetStorage(..), Some(Dialog::DriveSettings { error, .. })) => {
                 *error = Some(err.message().to_owned());
                 true
             }

@@ -56,6 +56,8 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
             mount_point: mount_point.into(),
             label: name.into(),
             cache_limit: 10 * GB,
+            read_cache: true,
+            cache_dir: None,
             auto_mount: true,
         },
         encrypted,
@@ -391,6 +393,18 @@ impl FakeAgent {
             SetCacheOptions { drive, cache_limit } => {
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].options.cache_limit = cache_limit;
+                Ok(ResponseBody::Ack)
+            }
+            SetStorageOptions {
+                drive,
+                cache_limit,
+                read_cache,
+                cache_dir,
+            } => {
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].options.cache_limit = cache_limit;
+                s.drives[i].options.read_cache = read_cache;
+                s.drives[i].options.cache_dir = cache_dir;
                 Ok(ResponseBody::Ack)
             }
             SetEncryption {

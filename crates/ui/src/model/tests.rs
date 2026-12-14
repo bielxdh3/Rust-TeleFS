@@ -37,6 +37,8 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
             mount_point: "X:".into(),
             label: "TeleFS".into(),
             cache_limit: 10 * GB,
+            read_cache: true,
+            cache_dir: None,
             auto_mount: true,
         },
         encrypted: false,
@@ -708,25 +710,40 @@ fn a_failed_new_drive_keeps_the_dialog_with_the_reason() {
 fn drive_settings_change_the_cache_limit() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     r.act(Action::OpenDriveSettings("d1".into()));
-    let Some(Dialog::DriveSettings { cache_gb, .. }) = &mut r.c.model.dialog else {
+    let Some(Dialog::DriveSettings {
+        cache_gb,
+        read_cache,
+        cache_dir,
+        ..
+    }) = &mut r.c.model.dialog
+    else {
         panic!()
     };
     assert_eq!(*cache_gb, 10);
     *cache_gb = 25;
+    *read_cache = false;
+    *cache_dir = r"D:\TeleFS\cache".into();
     r.act(Action::SubmitDriveSettings);
     assert_eq!(
         r.sent(),
-        vec![RequestBody::SetCacheOptions {
+        vec![RequestBody::SetStorageOptions {
             drive: "d1".into(),
-            cache_limit: 25 * GB
+            cache_limit: 25 * GB,
+            read_cache: false,
+            cache_dir: Some(r"D:\TeleFS\cache".into()),
         }]
     );
     r.reply(
-        |b| matches!(b, RequestBody::SetCacheOptions { .. }),
+        |b| matches!(b, RequestBody::SetStorageOptions { .. }),
         Ok(ResponseBody::Ack),
     );
     assert_eq!(r.m().dialog, None);
     assert_eq!(r.m().drives[0].options.cache_limit, 25 * GB);
+    assert!(!r.m().drives[0].options.read_cache);
+    assert_eq!(
+        r.m().drives[0].options.cache_dir.as_deref(),
+        Some(r"D:\TeleFS\cache")
+    );
     // out of range is refused locally
     r.act(Action::OpenDriveSettings("d1".into()));
     let Some(Dialog::DriveSettings { cache_gb, .. }) = &mut r.c.model.dialog else {
@@ -745,6 +762,23 @@ fn drive_settings_change_the_cache_limit() {
         cache_used: 0,
         dirty_bytes: 0,
     };
+}
+
+#[test]
+fn a_relative_cache_folder_is_rejected_before_sending() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings { cache_dir, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    *cache_dir = "relative\\cache".into();
+    r.mark();
+    r.act(Action::SubmitDriveSettings);
+    assert!(r.sent().is_empty());
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::DriveSettings { error: Some(_), .. })
+    ));
 }
 
 #[test]
