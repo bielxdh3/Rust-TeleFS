@@ -41,15 +41,20 @@ pub struct AddDriveForm {
 }
 
 impl AddDriveForm {
-    /// A form with sensible defaults: a folder suggestion, never a pre-filled drive letter (the
-    /// letters in use are only needed once the person switches to a letter).
-    pub fn new(_free: &[char]) -> Self {
+    /// A form with sensible defaults: drive letter `T:` (or the next free letter, see
+    /// [`letter_note`]); a folder suggestion only when no letter is free at all.
+    pub fn new(free: &[char]) -> Self {
         Self {
             name: String::new(),
             label: "TeleFS".into(),
-            target: MountTarget::Folder(suggest_folder(
-                std::env::var("USERPROFILE").ok().as_deref(),
-            )),
+            target: suggest_letter(free).map_or_else(
+                || {
+                    MountTarget::Folder(suggest_folder(
+                        std::env::var("USERPROFILE").ok().as_deref(),
+                    ))
+                },
+                MountTarget::Letter,
+            ),
             cache_gb: DEFAULT_CACHE_GB,
             auto_mount: true,
             use_existing_channel: false,
@@ -62,35 +67,46 @@ impl AddDriveForm {
     pub fn to_request(&self) -> Result<AddDrive, String> {
         let name = self.name.trim();
         if name.is_empty() {
-            return Err("Give the drive a name.".into());
+            return Err(crate::i18n::tr("Give the drive a name.").into_owned());
         }
         if name.len() > MAX_NAME {
-            return Err(format!("The name can use at most {MAX_NAME} UTF-8 bytes."));
+            return Err(crate::tf!(
+                "The name can use at most {} UTF-8 bytes.",
+                MAX_NAME
+            ));
         }
         let label = self.label.trim();
         if label.len() > MAX_LABEL {
-            return Err(format!(
-                "The volume label can have at most {MAX_LABEL} characters."
+            return Err(crate::tf!(
+                "The volume label can have at most {} characters.",
+                MAX_LABEL
             ));
         }
         let mount_point = match &self.target {
             MountTarget::Letter(c) if c.is_ascii_alphabetic() => {
                 format!("{}:", c.to_ascii_uppercase())
             }
-            MountTarget::Letter(_) => return Err("Pick a drive letter.".into()),
+            MountTarget::Letter(_) => {
+                return Err(crate::i18n::tr("Pick a drive letter.").into_owned());
+            }
             MountTarget::Folder(p) => {
                 let p = p.trim();
                 if p.is_empty() {
-                    return Err("Pick an empty folder to show the drive in.".into());
+                    return Err(
+                        crate::i18n::tr("Pick an empty folder to show the drive in.").into_owned(),
+                    );
                 }
                 if !std::path::Path::new(p).is_absolute() && !is_windows_absolute(p) {
-                    return Err("Use the folder's full path, like D:\\TeleFS.".into());
+                    return Err(
+                        crate::i18n::tr("Use the folder's full path, like D:\\TeleFS.")
+                            .into_owned(),
+                    );
                 }
                 p.to_owned()
             }
         };
         if !CACHE_GB_RANGE.contains(&self.cache_gb) {
-            return Err(format!(
+            return Err(crate::tf!(
                 "The local cache must be between {} and {} GB.",
                 CACHE_GB_RANGE.start(),
                 CACHE_GB_RANGE.end()
@@ -126,22 +142,39 @@ fn is_windows_absolute(p: &str) -> bool {
         || p.starts_with("\\\\")
 }
 
-/// The drive letter offered by default: `T` when free (the letter people know from the old app),
-/// otherwise the last free one, so the common low letters stay free for USB sticks.
+/// The drive letter offered by default: `T`, the letter people know from the old app; when it is
+/// taken, the next free letter after it (U to Z), then the lowest free one.
 pub fn suggest_letter(free: &[char]) -> Option<char> {
+    let mut free: Vec<char> = free.iter().map(char::to_ascii_uppercase).collect();
+    free.sort_unstable();
     if free.contains(&'T') {
-        Some('T')
-    } else {
-        free.iter().copied().max()
+        return Some('T');
     }
+    free.iter()
+        .copied()
+        .find(|c| *c > 'T')
+        .or_else(|| free.first().copied())
+}
+
+/// Why the suggested letter is not `T`, or `None` when it is (or when there is nothing to say).
+pub fn letter_note(free: &[char], chosen: char) -> Option<String> {
+    let t_is_free = free.iter().any(|c| c.eq_ignore_ascii_case(&'T'));
+    if chosen.eq_ignore_ascii_case(&'T') || t_is_free {
+        return None;
+    }
+    Some(crate::tf!(
+        "{}: is already in use by another drive or device, so {}: is suggested instead.",
+        'T',
+        chosen.to_ascii_uppercase()
+    ))
 }
 
 /// Placeholder text for a new-password field.
 pub fn password_hint() -> String {
-    format!("At least {MIN_PASSWORD} characters")
+    crate::tf!("At least {} characters", MIN_PASSWORD)
 }
 
-/// Folder offered for a new drive: `TeleFS` inside the user's profile folder, if known.
+/// Folder offered when no drive letter is free: `TeleFS` inside the user's profile folder.
 pub fn suggest_folder(profile: Option<&str>) -> String {
     match profile {
         Some(p) if !p.trim().is_empty() => format!(r"{}\TeleFS", p.trim_end_matches(['\\', '/'])),
@@ -152,15 +185,16 @@ pub fn suggest_folder(profile: Option<&str>) -> String {
 /// A new password and its confirmation.
 pub fn check_new_password(password: &str, confirm: &str) -> Result<(), String> {
     if password.chars().count() < MIN_PASSWORD {
-        return Err(format!(
-            "Use at least {MIN_PASSWORD} characters for the password."
+        return Err(crate::tf!(
+            "Use at least {} characters for the password.",
+            MIN_PASSWORD
         ));
     }
     if password.len() > telefs_ipc::protocol::MAX_SECRET {
-        return Err("That password is too long.".into());
+        return Err(crate::i18n::tr("That password is too long.").into_owned());
     }
     if password != confirm {
-        return Err("The two passwords do not match.".into());
+        return Err(crate::i18n::tr("The two passwords do not match.").into_owned());
     }
     Ok(())
 }
@@ -186,12 +220,14 @@ mod tests {
     }
 
     #[test]
-    fn a_new_drive_is_offered_a_folder_not_a_drive_letter() {
-        let f = AddDriveForm::new(&['D', 'T', 'Z']);
+    fn a_new_drive_defaults_to_t_and_falls_back_to_a_folder_only_without_free_letters() {
+        assert_eq!(
+            AddDriveForm::new(&['D', 'T', 'Z']).target,
+            MountTarget::Letter('T')
+        );
         assert!(
-            matches!(f.target, MountTarget::Folder(_)),
-            "no drive letter is pre-filled: {:?}",
-            f.target
+            matches!(AddDriveForm::new(&[]).target, MountTarget::Folder(_)),
+            "no free letter at all: a folder"
         );
         assert_eq!(
             suggest_folder(Some(r"C:\Users\ana")),
@@ -210,9 +246,19 @@ mod tests {
     }
 
     #[test]
-    fn defaults_prefer_t_then_the_last_free_letter() {
+    fn defaults_prefer_t_then_the_next_free_letter() {
         assert_eq!(suggest_letter(&['D', 'T', 'Z']), Some('T'));
         assert_eq!(suggest_letter(&['D', 'E', 'Y']), Some('Y'));
+        assert_eq!(
+            suggest_letter(&['D', 'U', 'Z']),
+            Some('U'),
+            "next free after T"
+        );
+        assert_eq!(
+            suggest_letter(&['E', 'D']),
+            Some('D'),
+            "none after T: lowest free"
+        );
         assert_eq!(suggest_letter(&[]), None);
         let f = AddDriveForm::new(&['D', 'T']);
         assert_eq!(f.cache_gb, DEFAULT_CACHE_GB);
@@ -304,5 +350,19 @@ mod tests {
         assert_eq!(clean_code(" 12-34 5"), "12345");
         assert_eq!(clean_code("123456789012"), "12345678");
         assert_eq!(clean_code("abc"), "");
+    }
+
+    #[test]
+    fn a_taken_t_is_explained_when_another_letter_is_suggested() {
+        assert_eq!(letter_note(&['D', 'T'], 'T'), None);
+        assert_eq!(letter_note(&['D', 'T'], 'D'), None, "T is free: no note");
+        let note = letter_note(&['D', 'U'], 'U').unwrap();
+        assert!(note.starts_with("T: is already in use"), "{note}");
+        assert!(note.contains("U: is suggested"), "{note}");
+        assert_eq!(
+            AddDriveForm::new(&['D', 'U']).target,
+            MountTarget::Letter('U')
+        );
+        assert_eq!(AddDriveForm::new(&['T']).target, MountTarget::Letter('T'));
     }
 }

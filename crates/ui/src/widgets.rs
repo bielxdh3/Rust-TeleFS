@@ -93,6 +93,8 @@ fn focus_ring(ui: &Ui, resp: &Response, radius: u8) {
 
 /// A button with an optional leading icon. `label` is also its accessible name.
 pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str, enabled: bool) -> Response {
+    let label = crate::i18n::tr(label);
+    let label: &str = &label;
     let enabled = enabled && ui.is_enabled();
     let p = Palette::current(ui.ctx());
     let font = TextStyle::Button.resolve(ui.style());
@@ -206,6 +208,8 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str, enabled:
 
 /// A square icon-only button; `label` is its tooltip and accessible name.
 pub fn icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bool) -> Response {
+    let label = crate::i18n::tr(label);
+    let label: &str = &label;
     let enabled = enabled && ui.is_enabled();
     let p = Palette::current(ui.ctx());
     let side = ui.spacing().interact_size.y;
@@ -237,6 +241,8 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, label: &str, enabled: bool) -> Resp
 
 /// A text link that runs an action (URLs are opened by the platform layer).
 pub fn link(ui: &mut Ui, label: &str) -> Response {
+    let label = crate::i18n::tr(label);
+    let label: &str = &label;
     let p = Palette::current(ui.ctx());
     let font = TextStyle::Body.resolve(ui.style());
     let galley = ui
@@ -276,6 +282,8 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 /// A coloured status pill with a dot; announced as a label.
 pub fn badge(ui: &mut Ui, text: &str, tone: Tone) -> Response {
+    let text = crate::i18n::tr(text);
+    let text: &str = &text;
     let p = Palette::current(ui.ctx());
     let (fg, bg) = tone.colors(p);
     let font = FontId::new(12.5, FontFamily::Name(SEMIBOLD.into()));
@@ -300,6 +308,8 @@ pub fn badge(ui: &mut Ui, text: &str, tone: Tone) -> Response {
 
 /// A horizontal meter; `label` and the percentage are announced.
 pub fn meter(ui: &mut Ui, fraction: f32, tone: Tone, width: f32, label: &str) -> Response {
+    let label = crate::i18n::tr(label);
+    let label: &str = &label;
     let p = Palette::current(ui.ctx());
     let (fg, _) = tone.colors(p);
     let fraction = fraction.clamp(0.0, 1.0);
@@ -322,6 +332,8 @@ pub fn meter(ui: &mut Ui, fraction: f32, tone: Tone, width: f32, label: &str) ->
 
 /// An on/off switch with its label (and optional description) on the left.
 pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str, description: Option<&str>) -> Response {
+    let label = crate::i18n::tr(label);
+    let label: &str = &label;
     let p = Palette::current(ui.ctx());
     let mut out = None;
     ui.horizontal(|ui| {
@@ -331,7 +343,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str, description: Option<&str>
             ui.set_width(text_w);
             ui.label(RichText::new(label).color(p.text));
             if let Some(d) = description {
-                ui.label(RichText::new(d).small().color(p.muted));
+                ui.label(RichText::new(crate::i18n::tr(d)).small().color(p.muted));
             }
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -382,6 +394,10 @@ pub fn field(
     password: bool,
     max_chars: usize,
 ) -> Response {
+    let label = crate::i18n::tr(label);
+    let label: &str = &label;
+    let hint = crate::i18n::tr(hint);
+    let hint: &str = &hint;
     let p = Palette::current(ui.ctx());
     let l = ui.label(RichText::new(label).color(p.muted).small());
     let edit = egui::TextEdit::singleline(value)
@@ -395,15 +411,19 @@ pub fn field(
 
 pub fn muted(ui: &mut Ui, text: impl Into<String>) -> Response {
     let p = Palette::current(ui.ctx());
-    ui.label(RichText::new(text.into()).color(p.muted))
+    let text = text.into();
+    ui.label(RichText::new(crate::i18n::tr(&text)).color(p.muted))
 }
 
 pub fn small_muted(ui: &mut Ui, text: impl Into<String>) -> Response {
     let p = Palette::current(ui.ctx());
-    ui.label(RichText::new(text.into()).small().color(p.muted))
+    let text = text.into();
+    ui.label(RichText::new(crate::i18n::tr(&text)).small().color(p.muted))
 }
 
 pub fn title(ui: &mut Ui, text: &str, size: f32) -> Response {
+    let text = crate::i18n::tr(text);
+    let text: &str = &text;
     let p = Palette::current(ui.ctx());
     ui.label(RichText::new(text).font(semibold(size)).color(p.text))
 }
@@ -417,6 +437,10 @@ pub fn banner(
     body: &str,
     actions: impl FnOnce(&mut Ui),
 ) {
+    let heading = crate::i18n::tr(heading);
+    let heading: &str = &heading;
+    let body = crate::i18n::tr(body);
+    let body: &str = &body;
     let p = Palette::current(ui.ctx());
     let (fg, bg) = tone.colors(p);
     let response = Frame::new()
@@ -445,7 +469,7 @@ pub fn banner(
 pub fn brand_mark(ui: &mut Ui, side: f32) -> Response {
     let p = Palette::current(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, "TeleFS logo"));
+    resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, crate::i18n::tr("TeleFS logo")));
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same((side / 4.0) as u8), p.accent);
     painter.text(

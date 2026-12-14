@@ -39,8 +39,9 @@ fn claim_named_instance(name: &str) -> Result<Option<DesktopInstance>, String> {
     if handle.is_null() {
         // Capture the thread-local Windows error before making another system call.
         let code = unsafe { GetLastError() };
-        return Err(format!(
-            "Windows could not create the desktop instance lock ({code})"
+        return Err(crate::tf!(
+            "Windows could not create the desktop instance lock ({})",
+            code
         ));
     }
     // SAFETY: GetLastError is read immediately after CreateMutexW to distinguish an existing
@@ -119,9 +120,16 @@ impl PlatformRuntime {
     }
 
     pub fn load_prefs(&self) -> UiPrefs {
-        self.prefs_file
+        let prefs = self
+            .prefs_file
             .as_ref()
-            .map_or_else(UiPrefs::default, PrefsFile::load)
+            .map_or_else(UiPrefs::default, PrefsFile::load);
+        #[cfg(windows)]
+        let prefs = {
+            let startup = startup();
+            prefs.seeded_from_installer(startup.stored_language().as_deref(), startup.opted_out())
+        };
+        prefs
     }
 
     pub fn environment(&self) -> Environment {
@@ -160,8 +168,17 @@ impl PlatformRuntime {
                 self.ctx.copy_text(text);
                 Ok(None)
             }
-            Effect::SetAutostart(enabled) => set_autostart(enabled).map(|()| None),
-            Effect::SaveSettings(prefs) => self.save_prefs(&prefs).map(|()| None),
+            Effect::SetAutostart(enabled) => self.autostart_effect(enabled),
+            Effect::DisableAutostart => self.autostart_effect(false),
+            Effect::EnableAutostartByDefault => self.autostart_by_default(),
+            Effect::SaveSettings(prefs) => {
+                #[cfg(windows)]
+                if let Some(lang) = prefs.lang {
+                    // The installer reads it to pre-select the language on updates.
+                    let _ = startup().store_language(lang.code());
+                }
+                self.save_prefs(&prefs).map(|()| None)
+            }
             Effect::StartAgent => start_agent().map(|()| None),
             Effect::Reconnect => Ok(None),
             Effect::CheckEnvironment => Ok(Some(detect_environment())),
@@ -180,6 +197,42 @@ impl PlatformRuntime {
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 Ok(None)
             }
+        }
+    }
+
+    /// Turn start-with-Windows on or off, then read Windows again so the window shows the truth.
+    fn autostart_effect(&mut self, enabled: bool) -> Result<Option<Environment>, String> {
+        #[cfg(windows)]
+        {
+            let mut startup = startup();
+            let result = if enabled {
+                autostart_command().and_then(|command| startup.enable(&command))
+            } else {
+                startup.disable().map(|_| ())
+            };
+            result.map(|()| Some(detect_environment()))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = enabled;
+            Err(crate::tf!(
+                "Windows sign-in startup is supported on Windows"
+            ))
+        }
+    }
+
+    fn autostart_by_default(&mut self) -> Result<Option<Environment>, String> {
+        #[cfg(windows)]
+        {
+            autostart_command()
+                .and_then(|command| startup().enable_unless_opted_out(&command))
+                .map(|_| Some(detect_environment()))
+        }
+        #[cfg(not(windows))]
+        {
+            Err(crate::tf!(
+                "Windows sign-in startup is supported on Windows"
+            ))
         }
     }
 
@@ -205,7 +258,8 @@ fn detect_environment() -> Environment {
                 dir: dir.display().to_string(),
             }),
             free_letters: unused_drive_letters(),
-            autostart: autostart_enabled(exe.as_deref()),
+            autostart: startup().is_enabled(),
+            system_lang: system_language(),
             can_start_agent,
         }
     }
@@ -295,7 +349,7 @@ fn open_item(item: &str) -> Result<(), String> {
     if result as isize > 32 {
         Ok(())
     } else {
-        Err(format!("Windows could not open {item}"))
+        Err(crate::tf!("Windows could not open {}", item))
     }
 }
 
@@ -305,150 +359,25 @@ fn open_item(item: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn set_autostart(enabled: bool) -> Result<(), String> {
-    use std::{mem, os::windows::ffi::OsStrExt, ptr};
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-        RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
-    };
-    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
-    const VALUE: &str = "TeleFS\0";
-    let command = if enabled {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        Some(format!("\"{}\"", exe.display()))
-    } else {
-        None
-    };
-    let key_path: Vec<u16> = RUN_KEY.encode_utf16().collect();
-    let value_name: Vec<u16> = VALUE.encode_utf16().collect();
-    let mut key: HKEY = ptr::null_mut();
-    // SAFETY: registry buffers are nul-terminated and the output key is valid for the call.
-    let status = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            key_path.as_ptr(),
-            0,
-            ptr::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            ptr::null(),
-            &mut key,
-            ptr::null_mut(),
-        )
-    };
-    if status != 0 {
-        return Err(format!("Windows registry error {status}"));
-    }
-    let result = if enabled {
-        let wide: Vec<u16> = std::ffi::OsStr::new(command.as_deref().unwrap_or_default())
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: the key is open for value writes; wide is a nul-terminated UTF-16 string and
-        // its byte length is correct for REG_SZ.
-        let status = unsafe {
-            RegSetValueExW(
-                key,
-                value_name.as_ptr(),
-                0,
-                REG_SZ,
-                wide.as_ptr().cast(),
-                (wide.len() * mem::size_of::<u16>()) as u32,
-            )
-        };
-        registry_result(status)
-    } else {
-        // SAFETY: key is open and the value name is nul-terminated; deleting a missing value is
-        // treated as a successful opt-out.
-        let status = unsafe { RegDeleteValueW(key, value_name.as_ptr()) };
-        if status == 0 || status == 2 {
-            Ok(())
-        } else {
-            registry_result(status)
-        }
-    };
-    // SAFETY: key was returned successfully by RegCreateKeyExW and is closed exactly once.
-    unsafe { RegCloseKey(key) };
-    result
+fn startup() -> crate::startup::Startup<crate::startup::WindowsStore> {
+    crate::startup::Startup::new(
+        crate::startup::WindowsStore,
+        crate::startup::Paths::default(),
+    )
 }
 
-#[cfg(not(windows))]
-fn set_autostart(_enabled: bool) -> Result<(), String> {
-    Err("Windows sign-in startup is supported on Windows".into())
+/// Command Windows runs at sign-in: this window, started in the background tray.
+#[cfg(windows)]
+fn autostart_command() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!("\"{}\"", exe.display()))
 }
 
 #[cfg(windows)]
-fn registry_result(status: u32) -> Result<(), String> {
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(format!("Windows registry error {status}"))
-    }
-}
-
-#[cfg(windows)]
-fn autostart_enabled(exe: Option<&std::path::Path>) -> bool {
-    use std::ptr;
-    use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW,
-        RegQueryValueExW,
-    };
-    let Some(exe) = exe else { return false };
-    const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0";
-    const VALUE: &str = "TeleFS\0";
-    let path: Vec<u16> = RUN_KEY.encode_utf16().collect();
-    let name: Vec<u16> = VALUE.encode_utf16().collect();
-    let mut key: HKEY = ptr::null_mut();
-    // SAFETY: input path is nul-terminated UTF-16; the output handle is written on success.
-    if unsafe {
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            path.as_ptr(),
-            0,
-            KEY_QUERY_VALUE,
-            &mut key,
-        )
-    } != 0
-    {
-        return false;
-    }
-    let mut kind = 0;
-    let mut len = 0;
-    // SAFETY: null data asks Windows for the required buffer length.
-    let first = unsafe {
-        RegQueryValueExW(
-            key,
-            name.as_ptr(),
-            ptr::null(),
-            &mut kind,
-            ptr::null_mut(),
-            &mut len,
-        )
-    };
-    let mut data = vec![0_u16; len as usize / 2 + 1];
-    // SAFETY: the allocated buffer is large enough for the byte length reported above.
-    let second = if first == 0 && kind == REG_SZ && len >= 2 {
-        unsafe {
-            RegQueryValueExW(
-                key,
-                name.as_ptr(),
-                ptr::null(),
-                &mut kind,
-                data.as_mut_ptr().cast(),
-                &mut len,
-            )
-        }
-    } else {
-        1
-    };
-    // SAFETY: key is open and is closed once here.
-    unsafe { RegCloseKey(key) };
-    if second != 0 || kind != REG_SZ {
-        return false;
-    }
-    let value = String::from_utf16_lossy(&data[..len as usize / 2]);
-    let stored = value.trim_end_matches('\0').trim_matches('"');
-    stored.eq_ignore_ascii_case(&exe.to_string_lossy())
+fn system_language() -> crate::i18n::Lang {
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    // SAFETY: no arguments; reads the current user's display language.
+    crate::i18n::Lang::for_windows_langid(unsafe { GetUserDefaultUILanguage() })
 }
 
 #[cfg(windows)]

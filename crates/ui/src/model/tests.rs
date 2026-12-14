@@ -23,6 +23,7 @@ fn env() -> Environment {
         },
         free_letters: vec!['E', 'T', 'X'],
         autostart: false,
+        system_lang: crate::i18n::Lang::EnUs,
         can_start_agent: true,
     }
 }
@@ -641,7 +642,7 @@ fn the_new_drive_dialog_validates_then_sends() {
     let Some(Dialog::AddDrive(form)) = &r.m().dialog else {
         panic!("{:?}", r.m().dialog)
     };
-    assert!(matches!(form.target, MountTarget::Folder(_)));
+    assert_eq!(form.target, MountTarget::Letter('T'));
     r.act(Action::SubmitAddDrive);
     assert!(r.sent().is_empty());
     let Some(Dialog::AddDrive(form)) = &mut r.c.model.dialog else {
@@ -1337,7 +1338,10 @@ fn preferences_are_saved_and_autostart_goes_to_the_platform() {
         [Effect::SaveSettings(prefs)] if prefs.zoom == 2.0
     ));
     r.act(Action::SetAutostart(true));
-    assert_eq!(r.effects(), vec![Effect::SetAutostart(true)]);
+    assert!(matches!(
+        &r.effects()[..],
+        [Effect::SaveSettings(p), Effect::SetAutostart(true)] if p.start_with_windows
+    ));
     r.act(Action::GetWinFsp);
     assert_eq!(r.effects(), vec![Effect::OpenUrl(WINFSP_URL.into())]);
     r.act(Action::CheckWinFsp);
@@ -1635,4 +1639,90 @@ fn navigation_changes_the_page() {
     let mut r = Rig::logged_in(vec![]);
     r.act(Action::Navigate(Page::Transfers));
     assert_eq!(r.m().page, Page::Transfers);
+}
+
+// --- first run, language, start with Windows ----------------------------------------------------
+
+fn first_run_rig() -> Rig {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.prefs = UiPrefs::first_run();
+    r
+}
+
+#[test]
+fn a_first_run_shows_the_welcome_screen_before_anything_else() {
+    let r = first_run_rig();
+    assert_eq!(r.m().screen(), Screen::Welcome);
+    let r = Rig::logged_in(vec![]);
+    assert_ne!(r.m().screen(), Screen::Welcome, "later runs skip it");
+}
+
+#[test]
+fn the_language_follows_windows_until_the_person_chooses() {
+    let mut r = first_run_rig();
+    assert_eq!(r.m().lang(), crate::i18n::Lang::EnUs);
+    r.c.model.env.system_lang = crate::i18n::Lang::PtBr;
+    assert_eq!(
+        r.m().lang(),
+        crate::i18n::Lang::PtBr,
+        "Windows in Portuguese"
+    );
+    r.act(Action::SetLanguage(crate::i18n::Lang::EnUs));
+    assert_eq!(r.m().lang(), crate::i18n::Lang::EnUs);
+    assert!(matches!(
+        &r.effects()[..],
+        [Effect::SaveSettings(p)] if p.lang == Some(crate::i18n::Lang::EnUs)
+    ));
+}
+
+#[test]
+fn finishing_setup_starts_with_windows_by_default() {
+    let mut r = first_run_rig();
+    r.act(Action::FinishSetup);
+    assert!(r.m().prefs.setup_done);
+    assert_ne!(r.m().screen(), Screen::Welcome);
+    let effects = r.effects();
+    assert!(matches!(&effects[0], Effect::SaveSettings(p) if p.setup_done));
+    assert_eq!(effects[1], Effect::EnableAutostartByDefault);
+}
+
+#[test]
+fn declining_is_saved_first_and_blocks_the_default() {
+    let mut r = first_run_rig();
+    r.act(Action::DeclineAutostart);
+    assert!(!r.m().prefs.start_with_windows);
+    let effects = r.effects();
+    assert!(matches!(&effects[0], Effect::SaveSettings(p) if !p.start_with_windows));
+    assert_eq!(effects[1], Effect::DisableAutostart);
+    r.act(Action::FinishSetup);
+    assert_eq!(
+        r.effects()
+            .iter()
+            .filter(|e| **e == Effect::EnableAutostartByDefault)
+            .count(),
+        0,
+        "an opt-out is never switched back on by finishing setup"
+    );
+}
+
+#[test]
+fn the_settings_switch_off_is_the_same_opt_out_and_on_is_an_explicit_yes() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::SetAutostart(false));
+    assert!(!r.m().prefs.start_with_windows);
+    assert!(r.effects().contains(&Effect::DisableAutostart));
+    r.act(Action::SetAutostart(true));
+    assert!(
+        r.m().prefs.start_with_windows,
+        "an explicit yes clears the opt-out"
+    );
+}
+
+#[test]
+fn turning_it_off_reports_what_windows_says_afterwards() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.autostart_off_checked(false);
+    assert_eq!(r.toast_texts()[0].0, ToastKind::Success);
+    r.c.model.autostart_off_checked(true);
+    assert!(r.toast_texts().iter().any(|(k, _)| *k == ToastKind::Error));
 }

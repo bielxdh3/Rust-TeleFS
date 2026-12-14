@@ -6,7 +6,9 @@
 
 use crate::backend::{Backend, Incoming, ReplyError, Tag};
 use crate::forms::{self, AddDriveForm};
+use crate::i18n::{Lang, tr};
 use crate::settings::{ThemeChoice, UiPrefs};
+use crate::tf;
 use crate::{format, phone};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -122,6 +124,8 @@ pub struct LoginForm {
 /// What the window shows as a whole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Screen {
+    /// First run: language and start-with-Windows, before anything else.
+    Welcome,
     /// First connection attempt in progress.
     Connecting,
     /// The agent cannot be reached.
@@ -211,6 +215,8 @@ pub struct Environment {
     pub winfsp: WinFsp,
     pub free_letters: Vec<char>,
     pub autostart: bool,
+    /// The Windows display language mapped to a supported one; the default interface language.
+    pub system_lang: Lang,
     /// `telefs-agent.exe` sits next to the window and may be started by it.
     pub can_start_agent: bool,
 }
@@ -356,7 +362,13 @@ pub enum Action {
     SetZoom(f32),
     SetCloseToTray(bool),
     SetStartAgent(bool),
+    /// Turn start-with-Windows on (an explicit yes) or off (an opt-out that is remembered).
     SetAutostart(bool),
+    /// "Don't start with Windows": same as `SetAutostart(false)`.
+    DeclineAutostart,
+    SetLanguage(Lang),
+    /// First-run screen done: remember it, and start with Windows unless the person opted out.
+    FinishSetup,
     AskLogout,
     ConfirmLogout,
     AskStopAgent,
@@ -381,6 +393,10 @@ pub enum Effect {
     OpenUrl(String),
     CopyText(String),
     SetAutostart(bool),
+    /// Remove every start-with-Windows mechanism, remember the opt-out and read the state again.
+    DisableAutostart,
+    /// Switch start-with-Windows on by default, unless an opt-out is stored.
+    EnableAutostartByDefault,
     SaveSettings(UiPrefs),
     StartAgent,
     /// Try to reach the agent now instead of waiting for the next retry.
@@ -546,7 +562,15 @@ impl Model {
         std::mem::take(&mut self.effects)
     }
 
+    /// The interface language: the saved choice, else the Windows display language.
+    pub fn lang(&self) -> Lang {
+        self.prefs.lang.unwrap_or(self.env.system_lang)
+    }
+
     pub fn screen(&self) -> Screen {
+        if !self.prefs.setup_done {
+            return Screen::Welcome;
+        }
         match &self.connection {
             Connection::Connecting => Screen::Connecting,
             Connection::Offline { .. } => Screen::Offline,
@@ -647,34 +671,34 @@ impl Model {
 
     pub fn tray_menu(&self) -> Vec<TrayEntry> {
         let entry = |label: String, command| TrayEntry { label, command };
-        let mut out = vec![entry("Open TeleFS".into(), TrayCommand::Show)];
+        let mut out = vec![entry(tr("Open TeleFS").into_owned(), TrayCommand::Show)];
         if self.connection == Connection::Online && self.logged_in() {
             for d in &self.drives {
                 match d.state {
                     DriveState::Mounted => {
                         if let Some(at) = &d.mounted_at {
                             out.push(entry(
-                                format!("Open {at} ({})", d.name),
+                                tf!("Open {} ({})", at, d.name),
                                 TrayCommand::OpenDrive(d.id.clone()),
                             ));
                         }
                         out.push(entry(
-                            format!("Unmount {}", d.name),
+                            tf!("Unmount {}", d.name),
                             TrayCommand::Unmount(d.id.clone()),
                         ));
                     }
                     DriveState::Stopped | DriveState::Error => out.push(entry(
-                        format!("Mount {}", d.name),
+                        tf!("Mount {}", d.name),
                         TrayCommand::Mount(d.id.clone()),
                     )),
                     DriveState::Locked => out.push(entry(
-                        format!("Unlock {}\u{2026}", d.name),
+                        tf!("Unlock {}\u{2026}", d.name),
                         TrayCommand::Unlock(d.id.clone()),
                     )),
                 }
             }
         }
-        out.push(entry("Quit TeleFS".into(), TrayCommand::Quit));
+        out.push(entry(tr("Quit TeleFS").into_owned(), TrayCommand::Quit));
         out
     }
 
@@ -749,7 +773,7 @@ impl Model {
                 }
                 Event::Notice { drive, message } => {
                     let text = match drive.as_deref().and_then(|id| self.drive(id)) {
-                        Some(d) => format!("{}: {message}", d.name),
+                        Some(d) => tf!("{}: {}", d.name, message),
                         None => message.clone(),
                     };
                     if let Some(id) = drive {
@@ -798,7 +822,7 @@ impl Model {
                 let code = forms::clean_code(&self.login.code.0);
                 self.login.code.clear();
                 if code.is_empty() {
-                    self.login.error = Some("Enter the code Telegram sent you.".into());
+                    self.login.error = Some(tr("Enter the code Telegram sent you.").into_owned());
                     return;
                 }
                 self.login.error = None;
@@ -815,7 +839,8 @@ impl Model {
                     return;
                 }
                 if self.login.password.is_empty() {
-                    self.login.error = Some("Enter your two-step verification password.".into());
+                    self.login.error =
+                        Some(tr("Enter your two-step verification password.").into_owned());
                     return;
                 }
                 self.login.error = None;
@@ -862,7 +887,7 @@ impl Model {
                     self.effects.push(Effect::OpenPath(path));
                 }
                 Some(d) => {
-                    let text = format!("Mount {} before opening it.", d.name);
+                    let text = tf!("Mount {} before opening it.", d.name);
                     self.toast(ToastKind::Error, text);
                 }
                 None => {}
@@ -903,7 +928,7 @@ impl Model {
                 }) = &mut self.dialog
                 {
                     if !forms::CACHE_GB_RANGE.contains(cache_gb) {
-                        *error = Some(format!(
+                        *error = Some(tf!(
                             "The local cache must be between {} and {} GB.",
                             forms::CACHE_GB_RANGE.start(),
                             forms::CACHE_GB_RANGE.end()
@@ -939,7 +964,7 @@ impl Model {
                 }) = &mut self.dialog
                 {
                     if password.is_empty() {
-                        *error = Some("Enter the drive's password.".into());
+                        *error = Some(tr("Enter the drive's password.").into_owned());
                         return;
                     }
                     *error = None;
@@ -983,9 +1008,8 @@ impl Model {
                     }
                     if !*understood {
                         *error = Some(
-                            "If you forget this password, encrypted files cannot be recovered. \
-                             Tick the box to confirm."
-                                .into(),
+                            tr("If you forget this password, encrypted files cannot be recovered. Tick the box to confirm.")
+                                .into_owned(),
                         );
                         return;
                     }
@@ -1046,7 +1070,7 @@ impl Model {
                 }) = &mut self.dialog
                 {
                     if old.is_empty() {
-                        *error = Some("Enter the current password.".into());
+                        *error = Some(tr("Enter the current password.").into_owned());
                         return;
                     }
                     if let Err(e) = forms::check_new_password(&new.0, &confirm.0) {
@@ -1291,9 +1315,28 @@ impl Model {
                 self.prefs.start_agent = b;
                 self.save_prefs();
             }
-            Action::SetAutostart(b) => {
-                self.env.autostart = b;
-                self.effects.push(Effect::SetAutostart(b));
+            Action::SetAutostart(true) => {
+                self.prefs.start_with_windows = true;
+                self.save_prefs();
+                self.env.autostart = true;
+                self.effects.push(Effect::SetAutostart(true));
+            }
+            Action::SetAutostart(false) | Action::DeclineAutostart => {
+                // The opt-out is saved first: whatever happens next, nothing turns it back on.
+                self.prefs.start_with_windows = false;
+                self.save_prefs();
+                self.effects.push(Effect::DisableAutostart);
+            }
+            Action::SetLanguage(lang) => {
+                self.prefs.lang = Some(lang);
+                self.save_prefs();
+            }
+            Action::FinishSetup => {
+                self.prefs.setup_done = true;
+                self.save_prefs();
+                if self.prefs.start_with_windows {
+                    self.effects.push(Effect::EnableAutostartByDefault);
+                }
             }
             Action::AskLogout => self.dialog = Some(Dialog::Logout),
             Action::ConfirmLogout => {
@@ -1373,7 +1416,7 @@ impl Model {
 
     /// The platform could not carry out an effect.
     pub fn effect_failed(&mut self, what: &str, why: &str) {
-        self.toast(ToastKind::Error, format!("Could not {what}: {why}"));
+        self.toast(ToastKind::Error, tf!("Could not {}: {}", tr(what), why));
     }
 
     /// New measurements from the platform.
@@ -1391,7 +1434,25 @@ impl Model {
         tag
     }
 
+    /// The platform read Windows again after "turn off start with Windows".
+    pub fn autostart_off_checked(&mut self, still_on: bool) {
+        if still_on {
+            let text = tf!(
+                "Starting with Windows is still on: {}",
+                tr("a startup entry is still present")
+            );
+            self.toast(ToastKind::Error, text);
+        } else {
+            self.toast(
+                ToastKind::Success,
+                "TeleFS will not start with Windows. Every startup entry it used was removed.",
+            );
+        }
+    }
+
     fn toast(&mut self, kind: ToastKind, text: impl Into<String>) {
+        let text = text.into();
+        let text = tr(&text).into_owned();
         let life = match kind {
             ToastKind::Success => TOAST_SUCCESS,
             ToastKind::Info | ToastKind::Error => TOAST_ERROR,
@@ -1401,7 +1462,7 @@ impl Model {
         self.toasts.push(Toast {
             id,
             kind,
-            text: text.into(),
+            text,
             until: self.now + life,
         });
         if self.toasts.len() > MAX_TOASTS {
@@ -1458,7 +1519,7 @@ impl Model {
     fn stopped_drive_name(&mut self, id: &str, what: &str) -> Option<String> {
         let d = self.drive(id)?;
         if d.state == DriveState::Mounted {
-            let text = format!("Unmount {} before {what}.", d.name);
+            let text = tf!("Unmount {} before {}.", d.name, tr(what));
             self.toast(ToastKind::Error, text);
             return None;
         }
@@ -1627,7 +1688,7 @@ impl Model {
                 self.busy.remove(&Busy::AddDrive);
                 match r {
                     Ok(ResponseBody::Drive(d)) => {
-                        let text = format!("{} is ready. Mount it to use it.", d.name);
+                        let text = tf!("{} is ready. Mount it to use it.", d.name);
                         self.upsert(d);
                         if matches!(self.dialog, Some(Dialog::AddDrive(_))) {
                             self.dialog = None;
@@ -1667,9 +1728,9 @@ impl Model {
                         list.retain(|p| *p != path);
                     }
                     let text = if keep {
-                        format!("{path} will be uploaded.")
+                        tf!("{} will be uploaded.", path)
                     } else {
-                        format!("{path} went back to its last uploaded version.")
+                        tf!("{} went back to its last uploaded version.", path)
                     };
                     self.toast(ToastKind::Success, text);
                 }
@@ -1747,7 +1808,7 @@ impl Model {
                         self.upsert(drive);
                         self.toast(
                             ToastKind::Success,
-                            format!(
+                            tf!(
                                 "Snapshot schedule set to {}.",
                                 format::duration_secs(interval_secs)
                             ),
@@ -1786,7 +1847,7 @@ impl Model {
                 self.busy.remove(&Busy::Snapshot(id.clone()));
                 match r {
                     Ok(ResponseBody::Snapshot(s)) => {
-                        let text = format!(
+                        let text = tf!(
                             "Catalog of {} saved to Telegram ({}).",
                             self.drive_name(&id),
                             format::bytes(s.size)
@@ -1813,7 +1874,7 @@ impl Model {
                 }
                 match r {
                     Ok(_) => {
-                        let text = format!(
+                        let text = tf!(
                             "{} was restored from its latest snapshot.",
                             self.drive_name(&id)
                         );
@@ -1821,7 +1882,7 @@ impl Model {
                     }
                     Err(ReplyError::Transport(_)) => self.toast(
                         ToastKind::Error,
-                        format!(
+                        tf!(
                             "The result of restoring {} is unknown. Check the drive before trying again.",
                             self.drive_name(&id)
                         ),
@@ -1859,7 +1920,7 @@ impl Model {
                 }
             }
             (_, Err(ReplyError::Transport(m))) => {
-                self.toast(ToastKind::Error, format!("The agent did not answer: {m}"))
+                self.toast(ToastKind::Error, tf!("The agent did not answer: {}", m))
             }
             // Other errors of background refreshes are not worth a popup.
             (_, _) => {}
@@ -1887,30 +1948,32 @@ impl Model {
                 self.card_errors.remove(&id);
                 let text = match p {
                     Pending::Mount(_) => match self.drive(&id).and_then(|d| d.mounted_at.clone()) {
-                        Some(at) => format!("{name} is mounted at {at}."),
-                        None => format!("{name} is mounted."),
+                        Some(at) => tf!("{} is mounted at {}.", name, at),
+                        None => tf!("{} is mounted.", name),
                     },
-                    Pending::Unmount(_) => format!("{name} was unmounted."),
+                    Pending::Unmount(_) => tf!("{} was unmounted.", name),
                     Pending::Remove(_) => {
                         self.drives.retain(|d| d.id != id);
                         self.transfers.remove(&id);
                         self.unverified.remove(&id);
-                        format!("{name} was removed from this PC.")
+                        tf!("{} was removed from this PC.", name)
                     }
                     Pending::SetCache(_, limit) => {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
                             d.options.cache_limit = limit;
                         }
-                        "Cache limit saved. It applies the next time the drive is mounted.".into()
+                        tr("Cache limit saved. It applies the next time the drive is mounted.")
+                            .into_owned()
                     }
-                    Pending::Unlock(_) => format!("{name} is unlocked."),
+                    Pending::Unlock(_) => tf!("{} is unlocked.", name),
                     Pending::SetEncryption(_, true) => {
-                        format!("New files on {name} will be encrypted.")
+                        tf!("New files on {} will be encrypted.", name)
                     }
-                    Pending::SetEncryption(_, false) => format!(
-                        "New files on {name} will not be encrypted. Encrypted files stay readable."
+                    Pending::SetEncryption(_, false) => tf!(
+                        "New files on {} will not be encrypted. Encrypted files stay readable.",
+                        name
                     ),
-                    Pending::ChangePassword(_) => format!("The password of {name} was changed."),
+                    Pending::ChangePassword(_) => tf!("The password of {} was changed.", name),
                     _ => String::new(),
                 };
                 self.close_drive_dialog(&id);
@@ -1972,9 +2035,9 @@ impl Model {
     fn fail(&mut self, id: &str, e: &ReplyError) {
         let msg = match e {
             ReplyError::Server(b) => b.message.clone(),
-            ReplyError::Transport(m) => format!("The agent did not answer: {m}"),
+            ReplyError::Transport(m) => tf!("The agent did not answer: {}", m),
         };
-        let text = format!("{}: {msg}", self.drive_name(id));
+        let text = tf!("{}: {}", self.drive_name(id), msg);
         self.card_errors.insert(id.to_owned(), msg);
         self.toast(ToastKind::Error, text);
     }
@@ -1983,7 +2046,7 @@ impl Model {
 /// `Locked` means a wrong password: say it plainly. Other errors keep the agent's words.
 fn locked_or(e: &ReplyError, wrong_password: &str) -> String {
     match e {
-        ReplyError::Server(b) if b.code == ErrorCode::Locked => wrong_password.to_owned(),
+        ReplyError::Server(b) if b.code == ErrorCode::Locked => tr(wrong_password).into_owned(),
         _ => e.message().to_owned(),
     }
 }
@@ -2025,7 +2088,7 @@ fn login_error(e: &ReplyError) -> String {
     known
         .iter()
         .find(|(k, _)| raw.contains(k))
-        .map_or_else(|| raw.to_owned(), |(_, v)| (*v).to_owned())
+        .map_or_else(|| raw.to_owned(), |(_, v)| tr(v).into_owned())
 }
 
 fn chat_kind_name(kind: telefs_ipc::protocol::ChatKind) -> &'static str {
