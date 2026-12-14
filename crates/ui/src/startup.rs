@@ -37,10 +37,20 @@ impl Default for Paths {
 
 /// Run value written by TeleFS.
 pub const RUN_NAME: &str = "TeleFS";
-/// Names the previous app used; only removed when their command mentions a TeleFS program.
-pub const LEGACY_NAMES: &[&str] = &["TeleFS", "telefs"];
+/// The previous app's name. Windows treats startup names without case distinctions.
+pub const LEGACY_NAMES: &[&str] = &["TeleFS"];
 pub const OPT_OUT_VALUE: &str = "AutostartOptOut";
 pub const LANGUAGE_VALUE: &str = "Language";
+
+const TASK_NOT_FOUND_HRESULT: u32 = 0x8007_0002;
+
+fn task_query_result(code: Option<i32>, name: &str) -> Result<bool, String> {
+    match code {
+        Some(0) => Ok(true),
+        Some(code) if code as u32 == TASK_NOT_FOUND_HRESULT => Ok(false),
+        Some(_) | None => Err(crate::tf!("Could not query the scheduled task {}", name)),
+    }
+}
 
 /// One way TeleFS would start with Windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,9 +76,9 @@ pub trait StartupStore {
     fn reg_set(&mut self, key: &str, name: &str, value: &str) -> Result<(), String>;
     /// Deleting something that is not there is not an error.
     fn reg_delete(&mut self, key: &str, name: &str) -> Result<(), String>;
-    fn startup_shortcut_exists(&self, file: &str) -> bool;
+    fn startup_shortcut_exists(&self, file: &str) -> Result<bool, String>;
     fn startup_shortcut_remove(&mut self, file: &str) -> Result<(), String>;
-    fn task_exists(&self, name: &str) -> bool;
+    fn task_exists(&self, name: &str) -> Result<bool, String>;
     fn task_delete(&mut self, name: &str) -> Result<(), String>;
 }
 
@@ -100,10 +110,10 @@ impl<S: StartupStore> Startup<S> {
                 found.push(Mechanism::RunValue(name.to_owned()));
             }
             let shortcut = format!("{name}.lnk");
-            if self.store.startup_shortcut_exists(&shortcut) {
+            if self.store.startup_shortcut_exists(&shortcut)? {
                 found.push(Mechanism::StartupShortcut(shortcut));
             }
-            if self.store.task_exists(name) {
+            if self.store.task_exists(name)? {
                 found.push(Mechanism::ScheduledTask(name.to_owned()));
             }
         }
@@ -375,14 +385,21 @@ mod real {
             }
         }
 
-        fn startup_shortcut_exists(&self, file: &str) -> bool {
-            Self::startup_dir().is_some_and(|d| d.join(file).is_file())
+        fn startup_shortcut_exists(&self, file: &str) -> Result<bool, String> {
+            let dir = Self::startup_dir().ok_or_else(|| {
+                crate::i18n::tr("The Windows Startup folder is unavailable.").into_owned()
+            })?;
+            match std::fs::metadata(dir.join(file)) {
+                Ok(metadata) => Ok(metadata.is_file()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e.to_string()),
+            }
         }
 
         fn startup_shortcut_remove(&mut self, file: &str) -> Result<(), String> {
-            let Some(dir) = Self::startup_dir() else {
-                return Ok(());
-            };
+            let dir = Self::startup_dir().ok_or_else(|| {
+                crate::i18n::tr("The Windows Startup folder is unavailable.").into_owned()
+            })?;
             match std::fs::remove_file(dir.join(file)) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -390,8 +407,10 @@ mod real {
             }
         }
 
-        fn task_exists(&self, name: &str) -> bool {
-            Self::schtasks(&["/Query", "/TN", name]).is_some_and(|s| s.success())
+        fn task_exists(&self, name: &str) -> Result<bool, String> {
+            let status = Self::schtasks(&["/Query", "/TN", name, "/HRESULT"])
+                .ok_or_else(|| crate::tf!("Could not query the scheduled task {}", name))?;
+            super::task_query_result(status.code(), name)
         }
 
         fn task_delete(&mut self, name: &str) -> Result<(), String> {
@@ -417,6 +436,8 @@ mod tests {
         tasks: BTreeSet<String>,
         stubborn: BTreeSet<String>,
         stuck_task: bool,
+        task_query_fails: bool,
+        shortcut_query_fails: bool,
     }
 
     impl StartupStore for Fake {
@@ -434,15 +455,23 @@ mod tests {
             self.reg.remove(&(key.into(), name.into()));
             Ok(())
         }
-        fn startup_shortcut_exists(&self, file: &str) -> bool {
-            self.shortcuts.contains(file)
+        fn startup_shortcut_exists(&self, file: &str) -> Result<bool, String> {
+            if self.shortcut_query_fails {
+                Err("Could not read the Windows Startup folder.".into())
+            } else {
+                Ok(self.shortcuts.contains(file))
+            }
         }
         fn startup_shortcut_remove(&mut self, file: &str) -> Result<(), String> {
             self.shortcuts.remove(file);
             Ok(())
         }
-        fn task_exists(&self, name: &str) -> bool {
-            self.tasks.contains(name)
+        fn task_exists(&self, name: &str) -> Result<bool, String> {
+            if self.task_query_fails {
+                Err(format!("Could not query the scheduled task {name}"))
+            } else {
+                Ok(self.tasks.contains(name))
+            }
         }
         fn task_delete(&mut self, name: &str) -> Result<(), String> {
             if !self.stuck_task {
@@ -454,6 +483,19 @@ mod tests {
 
     fn logic(fake: Fake) -> Startup<Fake> {
         Startup::new(fake, Paths::default())
+    }
+
+    #[test]
+    fn startup_names_are_unique_under_windows_case_folding() {
+        let names = Startup::<Fake>::names()
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>();
+        let unique = names.iter().collect::<BTreeSet<_>>();
+        assert_eq!(
+            unique.len(),
+            names.len(),
+            "Windows treats startup mechanism names without case distinctions"
+        );
     }
 
     #[test]
@@ -517,6 +559,34 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_startup_scan_never_confirms_the_opt_out() {
+        let mut fake = Fake {
+            task_query_fails: true,
+            ..Fake::default()
+        };
+        fake.tasks.insert("TeleFS".into());
+        let err = logic(fake).disable().unwrap_err();
+        assert!(err.to_lowercase().contains("scheduled task"), "{err}");
+
+        let mut fake = Fake {
+            shortcut_query_fails: true,
+            ..Fake::default()
+        };
+        fake.shortcuts.insert("TeleFS.lnk".into());
+        let err = logic(fake).disable().unwrap_err();
+        assert!(err.to_lowercase().contains("startup folder"), "{err}");
+    }
+
+    #[test]
+    fn unknown_scheduled_task_query_errors_are_not_treated_as_absence() {
+        assert!(task_query_result(Some(0), "TeleFS").unwrap());
+        assert!(!task_query_result(Some(0x8007_0002_u32 as i32), "TeleFS").unwrap());
+        assert!(task_query_result(Some(0x8007_0005_u32 as i32), "TeleFS").is_err());
+        assert!(task_query_result(Some(1), "TeleFS").is_err());
+        assert!(task_query_result(None, "TeleFS").is_err());
+    }
+
+    #[test]
     fn after_an_opt_out_nothing_switches_it_back_on_by_default() {
         let mut startup = logic(Fake::default());
         assert!(startup.enable_unless_opted_out("cmd").unwrap());
@@ -554,13 +624,13 @@ mod tests {
             fn reg_delete(&mut self, k: &str, n: &str) -> Result<(), String> {
                 self.0.reg_delete(k, n)
             }
-            fn startup_shortcut_exists(&self, f: &str) -> bool {
+            fn startup_shortcut_exists(&self, f: &str) -> Result<bool, String> {
                 self.1.startup_shortcut_exists(f)
             }
             fn startup_shortcut_remove(&mut self, f: &str) -> Result<(), String> {
                 self.1.startup_shortcut_remove(f)
             }
-            fn task_exists(&self, n: &str) -> bool {
+            fn task_exists(&self, n: &str) -> Result<bool, String> {
                 self.1.task_exists(n)
             }
             fn task_delete(&mut self, n: &str) -> Result<(), String> {

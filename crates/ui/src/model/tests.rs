@@ -571,6 +571,21 @@ fn mount_disables_the_card_and_reports_errors_on_it() {
 }
 
 #[test]
+fn drive_error_details_inside_toasts_follow_the_selected_language() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::Mount("d1".into()));
+    r.reply(
+        |body| matches!(body, RequestBody::Mount { .. }),
+        server(ErrorCode::NotFound, "no such drive"),
+    );
+    let toast = r.toast_texts()[0].1.clone();
+    assert!(toast.contains("Esse drive não existe"), "{toast}");
+    assert!(!toast.contains("no such drive"), "{toast}");
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+#[test]
 fn toasts_last_three_and_a_half_or_seven_seconds() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     r.act(Action::Mount("d1".into()));
@@ -939,6 +954,36 @@ fn notices_are_shown_and_stick_to_their_drive() {
         message: "QR login: timed out".into(),
     });
     assert_eq!(r.toast_texts().len(), 2);
+}
+
+#[test]
+fn agent_notice_templates_are_localized_before_they_reach_toasts() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    let notices = [
+        (
+            "snapshot failed: disk full",
+            "Falha ao criar o instantâneo: disk full",
+        ),
+        ("QR login: timed out", "Falha no login por QR: timed out"),
+        (
+            "remote snapshot head 7 changed; the local catalog was kept as a conflict copy at D:\\TeleFS\\drive",
+            "O cabeçalho remoto do instantâneo 7 mudou; o catálogo local foi preservado como cópia de conflito em D:\\TeleFS\\drive",
+        ),
+        (
+            "3 events were dropped because this client was too slow",
+            "3 eventos foram descartados porque este cliente estava lento",
+        ),
+    ];
+
+    for (message, expected) in notices {
+        let mut r = Rig::logged_in(vec![]);
+        r.event(Event::Notice {
+            drive: None,
+            message: message.into(),
+        });
+        assert_eq!(r.toast_texts()[0].1, expected, "{message}");
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
 }
 
 // --- transfers and backup ---------------------------------------------------------------------

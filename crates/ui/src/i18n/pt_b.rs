@@ -542,4 +542,205 @@ pub static PT_B: &[(&str, &str)] = &[
     ("{}  ·  {}", "{}  ·  {}"),
     ("{} → {}", "{} → {}"),
     ("{} ({})", "{} ({})"),
+    ("e.g. Archive", "Ex.: Arquivo"),
+    ("open the selected path", "abrir o caminho selecionado"),
+    ("open the link", "abrir o link"),
+    ("copy the diagnostics", "copiar os diagnósticos"),
+    (
+        "change Windows sign-in startup",
+        "alterar a inicialização com o Windows",
+    ),
+    ("save window settings", "salvar as configurações da janela"),
+    (
+        "start the background agent",
+        "iniciar o agente em segundo plano",
+    ),
+    ("reconnect to the agent", "reconectar ao agente"),
+    (
+        "check Windows components",
+        "verificar os componentes do Windows",
+    ),
+    ("hide the window", "ocultar a janela"),
+    ("show the window", "mostrar a janela"),
+    ("close TeleFS", "fechar o TeleFS"),
+    (
+        "turn off start with Windows",
+        "desativar a inicialização com o Windows",
+    ),
+    ("saved messages", "mensagens salvas"),
+    ("group", "grupo"),
+    ("channel", "canal"),
+    (
+        "The per-user settings directory is unavailable",
+        "A pasta de configurações do usuário não está disponível",
+    ),
+    (
+        "The application directory is unavailable",
+        "A pasta do aplicativo não está disponível",
+    ),
+    (
+        "Agent executable was not found at {}",
+        "O executável do agente não foi encontrado em {}",
+    ),
+    (
+        "Starting the agent is supported on Windows",
+        "Iniciar o agente só é compatível com o Windows",
+    ),
+    (
+        "Opening {} is supported on Windows",
+        "Abrir {} só é compatível com o Windows",
+    ),
+    (
+        "The agent request timed out.",
+        "A solicitação ao agente excedeu o tempo limite.",
+    ),
+    (
+        "The Windows Startup folder is unavailable.",
+        "A pasta Inicializar do Windows não está disponível.",
+    ),
+    (
+        "Could not read the Windows Startup folder.",
+        "Não foi possível ler a pasta Inicializar do Windows.",
+    ),
+    (
+        "Could not query the scheduled task {}",
+        "Não foi possível consultar a tarefa agendada {}",
+    ),
+    ("Snapshot failed: {}", "Falha ao criar o instantâneo: {}"),
+    ("QR sign-in failed: {}", "Falha no login por QR: {}"),
+    (
+        "Remote snapshot head {} changed; the local catalog was kept as a conflict copy at {}",
+        "O cabeçalho remoto do instantâneo {} mudou; o catálogo local foi preservado como cópia de conflito em {}",
+    ),
+    (
+        "{} events were dropped because this client was too slow",
+        "{} eventos foram descartados porque este cliente estava lento",
+    ),
+    ("no such drive", "Esse drive não existe"),
+    (
+        "selected chat is not accessible",
+        "O chat selecionado não está acessível",
+    ),
+    (
+        "import the chat before listing its documents",
+        "Importe o chat antes de listar os documentos",
+    ),
+    (
+        "snapshot interval is outside allowed bounds",
+        "O intervalo do instantâneo está fora dos limites permitidos",
+    ),
+    (
+        "another drive already uses that mount point",
+        "Outro drive já usa esse ponto de montagem",
+    ),
+    (
+        "another drive already uses that Telegram channel",
+        "Outro drive já usa esse canal do Telegram",
+    ),
+    (
+        "that Telegram channel is being created by another request",
+        "Esse canal do Telegram está sendo criado por outra solicitação",
+    ),
+    (
+        "folder must be a top-level directory",
+        "A pasta precisa ser um diretório de primeiro nível",
+    ),
+    (
+        "mount the drive before mapping a folder",
+        "Monte o drive antes de associar uma pasta",
+    ),
+    (
+        "folder must be an existing top-level directory",
+        "A pasta precisa ser um diretório de primeiro nível existente",
+    ),
+    (
+        "selected channel is not accessible",
+        "O canal selecionado não está acessível",
+    ),
+    (
+        "folder mappings require an existing Telegram channel",
+        "O mapeamento de pastas exige um canal existente do Telegram",
+    ),
+    (
+        "selected channel has no usable access reference",
+        "O canal selecionado não tem uma referência de acesso válida",
+    ),
+    ("log in to Telegram first", "Entre no Telegram primeiro"),
+    (
+        "the previous unmount is still in progress; unmount again to wait for it",
+        "A desmontagem anterior ainda está em andamento; solicite outra desmontagem e aguarde",
+    ),
+    (
+        "unlock the drive with its password first",
+        "Desbloqueie o drive com a senha antes de continuar",
+    ),
+    (
+        "an interrupted catalog restore must be recovered before mounting; restart the agent",
+        "Uma restauração de catálogo interrompida precisa ser recuperada antes da montagem; reinicie o agente",
+    ),
+    (
+        "the local volume has incomplete state; it was kept untouched",
+        "O volume local está incompleto e foi mantido sem alterações",
+    ),
+    (
+        "that channel is not a TeleFS volume of this account",
+        "Esse canal não é um volume TeleFS desta conta",
+    ),
+    (
+        "that volume was written by a newer version",
+        "Esse volume foi gravado por uma versão mais recente",
+    ),
+    ("unmount the drive first", "Desmonte o drive primeiro"),
+    ("the drive is not mounted", "O drive não está montado"),
+    (
+        "unmount the drive before changing encryption",
+        "Desmonte o drive antes de alterar a criptografia",
+    ),
+    ("a password is required", "É necessária uma senha"),
+    (
+        "the encrypted snapshot has no recoverable master key; use the original device to publish a recovery envelope",
+        "O instantâneo criptografado não tem uma chave mestra recuperável; use o dispositivo original para publicar um envelope de recuperação",
+    ),
+    (
+        "the drive already holds encrypted data that only its key can read; encryption cannot be turned off",
+        "O drive já contém dados criptografados que só a chave dele pode abrir; não é possível desativar a criptografia",
+    ),
+    (
+        "unmount the drive before restoring",
+        "Desmonte o drive antes de restaurar",
+    ),
+    ("unlock the drive first", "Desbloqueie o drive primeiro"),
+    (
+        "an interrupted catalog restore must be recovered by restarting the agent",
+        "Uma restauração de catálogo interrompida precisa ser recuperada reiniciando o agente",
+    ),
+    (
+        "the drive has changes that were not uploaded yet; let them finish first",
+        "O drive tem alterações que ainda não foram enviadas; aguarde o envio antes de continuar",
+    ),
+    (
+        "that is not a Telegram channel id; use the number or the -100... form",
+        "Esse não é um ID de canal do Telegram; use o número ou o formato -100...",
+    ),
+    ("agent is shutting down", "O agente está sendo encerrado"),
+    (
+        "the unmount is still in progress (files may be open); unmount again to wait for it",
+        "A desmontagem ainda está em andamento (talvez haja arquivos abertos); solicite outra desmontagem e aguarde",
+    ),
+    (
+        "the drive is not encrypted",
+        "O drive não está criptografado",
+    ),
+    ("invalid drive id", "O ID do drive é inválido"),
+    ("name is empty", "O nome está vazio"),
+    ("mount_point is empty", "O ponto de montagem está vazio"),
+    ("chat_id is zero", "O ID do chat não pode ser zero"),
+    (
+        "folder must be one top-level directory outside /Telegram",
+        "A pasta deve ser um único diretório de primeiro nível fora de /Telegram",
+    ),
+    (
+        "response exceeds the IPC frame limit; request less data",
+        "A resposta excede o limite do canal IPC; solicite menos dados",
+    ),
 ];

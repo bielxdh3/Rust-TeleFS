@@ -181,6 +181,48 @@ mod tests {
         out
     }
 
+    /// Static messages passed directly to the app's error protocol are visible in the UI too.
+    fn error_literals(source: &str, call: &str, error_code_first: bool) -> Vec<String> {
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let mut found = Vec::new();
+        let mut cursor = 0;
+        while let Some(at) = source[cursor..].find(call) {
+            let args_at = cursor + at + call.len();
+            let args = &source[args_at..];
+            let value_at = if error_code_first {
+                if !args.trim_start().starts_with("ErrorCode::") {
+                    cursor = args_at;
+                    continue;
+                }
+                let Some(comma) = args.find(',') else {
+                    break;
+                };
+                comma + 1
+            } else {
+                0
+            };
+            let value = args[value_at..].trim_start();
+            let value = value
+                .strip_prefix("format!(")
+                .map_or(value, |format| format.trim_start());
+            if let Some(raw) = value.strip_prefix('"') {
+                let mut end = 0;
+                let bytes = raw.as_bytes();
+                while end < bytes.len() && bytes[end] != b'"' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                if end < raw.len() {
+                    let key = unescape(&raw[..end]);
+                    if !key.contains(['{', '}']) {
+                        found.push(key);
+                    }
+                }
+            }
+            cursor = args_at;
+        }
+        found
+    }
+
     #[test]
     fn english_is_the_key_and_portuguese_looks_it_up() {
         assert_eq!(tr_in(Lang::EnUs, "Settings"), "Settings");
@@ -231,12 +273,20 @@ mod tests {
         assert_eq!(Lang::from_code("de-DE"), None);
     }
 
-    /// Every user-visible literal in the window's sources must have a Portuguese entry. The scan
-    /// looks at string literals that read like text (a capital letter, then lower-case letters)
-    /// outside the test modules; the few that are not shown to people are listed here.
+    /// Every static user-visible string and fixed backend error must have a Portuguese entry.
     #[test]
     fn no_visible_string_is_missing_from_the_portuguese_table() {
-        const NOT_TEXT: &[&str] = &["TeleFS", "WinFsp", "TeleFS", "AutostartOptOut"];
+        const NOT_TEXT: &[&str] = &[
+            "TeleFS",
+            "WinFsp",
+            "TeleFS",
+            "AutostartOptOut",
+            "test dll marker",
+            "the switch is always drawn",
+            "snapshot failed: ",
+            "QR login: ",
+            "remote snapshot head ",
+        ];
         let known: HashSet<&str> = pt_entries().map(|(en, _)| en).collect();
         let sources = [
             ("view.rs", include_str!("view.rs")),
@@ -246,8 +296,10 @@ mod tests {
             ("widgets.rs", include_str!("widgets.rs")),
             ("phone.rs", include_str!("phone.rs")),
             ("startup.rs", include_str!("startup.rs")),
+            ("worker.rs", include_str!("worker.rs")),
         ];
         let mut missing = Vec::new();
+        let mut visible = Vec::new();
         for (file, source) in sources {
             let source = source.split("#[cfg(test)]").next().unwrap_or(source);
             let mut rest = source;
@@ -263,13 +315,50 @@ mod tests {
                 let unescaped = unescape(raw);
                 let literal = unescaped.as_str();
                 let mut chars = literal.chars();
-                let reads_like_text = chars.next().is_some_and(char::is_uppercase)
+                let first = chars.next();
+                let starts_like_ui_text = first.is_some_and(char::is_uppercase)
+                    || (first.is_some_and(char::is_lowercase)
+                        && (literal.chars().any(char::is_whitespace)
+                            || (file == "model.rs" && matches!(literal, "channel" | "group"))
+                            || (file == "view.rs" && literal == "starting")));
+                let reads_like_text = starts_like_ui_text
                     && literal.chars().filter(|c| c.is_lowercase()).count() >= 3
                     && !literal.contains("::")
                     && !["Local", "Software", "Microsoft", "D:", "C:"]
                         .iter()
                         .any(|p| literal.starts_with(p));
-                if reads_like_text && !known.contains(literal) && !NOT_TEXT.contains(&literal) {
+                if reads_like_text && !NOT_TEXT.contains(&literal) {
+                    visible.push((file, literal.to_owned()));
+                    if !known.contains(literal) {
+                        missing.push(format!("{file}: {literal}"));
+                    }
+                }
+            }
+        }
+
+        for (file, source, call, error_code_first) in [
+            (
+                "agent.rs",
+                include_str!("../../agent/src/agent.rs"),
+                "err(",
+                true,
+            ),
+            (
+                "protocol.rs",
+                include_str!("../../ipc/src/protocol.rs"),
+                "Err(",
+                false,
+            ),
+            (
+                "conn.rs",
+                include_str!("../../ipc/src/conn.rs"),
+                "ErrorBody::new(",
+                true,
+            ),
+        ] {
+            for literal in error_literals(source, call, error_code_first) {
+                visible.push((file, literal.clone()));
+                if !known.contains(literal.as_str()) {
                     missing.push(format!("{file}: {literal}"));
                 }
             }
@@ -279,5 +368,12 @@ mod tests {
             "strings without a pt-BR entry:\n{}",
             missing.join("\n")
         );
+        for (file, english) in visible {
+            assert_eq!(
+                tr_in(Lang::EnUs, &english),
+                english,
+                "missing en-US source text in {file}"
+            );
+        }
     }
 }

@@ -511,6 +511,34 @@ pub struct Model {
     imported_chats_loaded: bool,
 }
 
+fn localized_notice(message: &str) -> String {
+    if let Some(detail) = message.strip_prefix("snapshot failed: ") {
+        return tf!("Snapshot failed: {}", detail);
+    }
+    if let Some(detail) = message.strip_prefix("QR login: ") {
+        return tf!("QR sign-in failed: {}", detail);
+    }
+    if let Some(rest) = message.strip_prefix("remote snapshot head ")
+        && let Some((head, path)) =
+            rest.split_once(" changed; the local catalog was kept as a conflict copy at ")
+    {
+        return tf!(
+            "Remote snapshot head {} changed; the local catalog was kept as a conflict copy at {}",
+            head,
+            path
+        );
+    }
+    if let Some(count) =
+        message.strip_suffix(" events were dropped because this client was too slow")
+    {
+        return tf!(
+            "{} events were dropped because this client was too slow",
+            count
+        );
+    }
+    tr(message).into_owned()
+}
+
 impl Model {
     pub fn new(prefs: UiPrefs, env: Environment, now: Instant, unix_now: i64) -> Self {
         Self {
@@ -772,6 +800,7 @@ impl Model {
                     self.transfers.insert(t.drive, t.stats);
                 }
                 Event::Notice { drive, message } => {
+                    let message = localized_notice(&message);
                     let text = match drive.as_deref().and_then(|id| self.drive(id)) {
                         Some(d) => tf!("{}: {}", d.name, message),
                         None => message.clone(),
@@ -1919,9 +1948,10 @@ impl Model {
                     Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
                 }
             }
-            (_, Err(ReplyError::Transport(m))) => {
-                self.toast(ToastKind::Error, tf!("The agent did not answer: {}", m))
-            }
+            (_, Err(ReplyError::Transport(m))) => self.toast(
+                ToastKind::Error,
+                tf!("The agent did not answer: {}", tr(&m)),
+            ),
             // Other errors of background refreshes are not worth a popup.
             (_, _) => {}
         }
@@ -2034,8 +2064,8 @@ impl Model {
     /// An action on a drive failed: keep the reason on its card and show it.
     fn fail(&mut self, id: &str, e: &ReplyError) {
         let msg = match e {
-            ReplyError::Server(b) => b.message.clone(),
-            ReplyError::Transport(m) => tf!("The agent did not answer: {}", m),
+            ReplyError::Server(b) => tr(&b.message).into_owned(),
+            ReplyError::Transport(m) => tf!("The agent did not answer: {}", tr(m)),
         };
         let text = tf!("{}: {}", self.drive_name(id), msg);
         self.card_errors.insert(id.to_owned(), msg);
@@ -2088,7 +2118,7 @@ fn login_error(e: &ReplyError) -> String {
     known
         .iter()
         .find(|(k, _)| raw.contains(k))
-        .map_or_else(|| raw.to_owned(), |(_, v)| tr(v).into_owned())
+        .map_or_else(|| tr(raw).into_owned(), |(_, v)| tr(v).into_owned())
 }
 
 fn chat_kind_name(kind: telefs_ipc::protocol::ChatKind) -> &'static str {

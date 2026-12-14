@@ -239,7 +239,9 @@ impl PlatformRuntime {
     fn save_prefs(&self, prefs: &UiPrefs) -> Result<(), String> {
         match &self.prefs_file {
             Some(file) => file.save(prefs).map_err(|e| e.to_string()),
-            None => Err("the per-user settings directory is unavailable".into()),
+            None => {
+                Err(crate::i18n::tr("The per-user settings directory is unavailable").into_owned())
+            }
         }
     }
 }
@@ -306,11 +308,11 @@ fn start_agent() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let agent = exe
         .parent()
-        .ok_or_else(|| "the application directory is unavailable".to_owned())?
+        .ok_or_else(|| crate::i18n::tr("The application directory is unavailable").into_owned())?
         .join("telefs-agent.exe");
     if !agent.is_file() {
-        return Err(format!(
-            "agent executable was not found at {}",
+        return Err(crate::tf!(
+            "Agent executable was not found at {}",
             agent.display()
         ));
     }
@@ -322,7 +324,7 @@ fn start_agent() -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn start_agent() -> Result<(), String> {
-    Err("starting the agent is supported on Windows".into())
+    Err(crate::i18n::tr("Starting the agent is supported on Windows").into_owned())
 }
 
 #[cfg(windows)]
@@ -355,7 +357,7 @@ fn open_item(item: &str) -> Result<(), String> {
 
 #[cfg(not(windows))]
 fn open_item(item: &str) -> Result<(), String> {
-    Err(format!("opening {item} is supported on Windows"))
+    Err(crate::tf!("Opening {} is supported on Windows", item))
 }
 
 #[cfg(windows)]
