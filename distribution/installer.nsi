@@ -129,6 +129,15 @@ SectionEnd
 
 Section -ApplyPreferences
   SetShellVarContext current
+  Call SaveInstallerPreferences
+SectionEnd
+
+Section "$(SEC_AUTOSTART)" SecAutostart
+  SetRegView 64
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS" '"$INSTDIR\telefs.exe"'
+SectionEnd
+
+Function SaveInstallerPreferences
   SectionGetFlags ${SecAutostart} $0
   IntOp $0 $0 & ${SF_SELECTED}
   StrCpy $2 "false"
@@ -147,12 +156,7 @@ installer_preferences_failed:
   MessageBox MB_ICONSTOP|MB_OK "$(MSG_PREFS_SAVE_FAILED)"
   Abort
 installer_preferences_saved:
-SectionEnd
-
-Section "$(SEC_AUTOSTART)" SecAutostart
-  SetRegView 64
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS" '"$INSTDIR\telefs.exe"'
-SectionEnd
+FunctionEnd
 
 Section -ClearAutostartIfUnchecked
   SetShellVarContext current

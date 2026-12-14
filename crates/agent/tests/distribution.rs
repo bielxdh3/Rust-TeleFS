@@ -225,6 +225,48 @@ fn confirmed_legacy_backup_requires_confirmation_of_the_current_preview() {
 }
 
 #[test]
+fn installer_section_flag_references_follow_their_declarations() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let section_declarations: Vec<_> = installer
+        .lines()
+        .enumerate()
+        .filter_map(|(line_number, line)| {
+            let declaration = line.trim_start().strip_prefix("Section ")?;
+            let identifier = declaration.split_whitespace().last()?;
+            if identifier.starts_with(['"', '-', '$']) || identifier.ends_with('"') {
+                return None;
+            }
+            Some((identifier, line_number))
+        })
+        .collect();
+
+    for (line_number, line) in installer.lines().enumerate() {
+        let line = line.trim_start();
+        if !line.starts_with("SectionGetFlags ") && !line.starts_with("SectionSetFlags ") {
+            continue;
+        }
+        let Some(section_id) = line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|argument| argument.strip_prefix("${"))
+            .and_then(|argument| argument.strip_suffix('}'))
+        else {
+            continue;
+        };
+        let declaration_line = section_declarations
+            .iter()
+            .find_map(|(identifier, declaration_line)| {
+                (*identifier == section_id).then_some(*declaration_line)
+            })
+            .unwrap_or_else(|| panic!("NSIS section id {section_id} is not declared"));
+        assert!(
+            declaration_line < line_number,
+            "NSIS section id {section_id} is used before its declaration"
+        );
+    }
+}
+
+#[test]
 fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let on_init = installer
