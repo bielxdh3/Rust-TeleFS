@@ -17,6 +17,35 @@ use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
+/// Platform help for sparse cache files, supplied by the application (the core calls no OS
+/// API). Without it files are plain: gaps cost disk space on some file systems and released
+/// blocks keep their bytes on disk until the file goes away.
+pub trait SparseFiles: Send + Sync + std::fmt::Debug {
+    /// Make a new file sparse, so that gaps reserve nothing.
+    fn mark_sparse(&self, file: &File) -> std::io::Result<()>;
+    /// Give the disk space of `[off, off + len)` back; the range reads as zeros afterwards.
+    /// `false` when that is not possible.
+    fn punch_hole(&self, file: &File, off: u64, len: u64) -> std::io::Result<bool>;
+    /// Disk space the file really occupies (diagnostics and tests).
+    fn allocated_size(&self, file: &File) -> std::io::Result<Option<u64>>;
+}
+
+/// The portable fallback: nothing is marked and nothing is released.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlainFiles;
+
+impl SparseFiles for PlainFiles {
+    fn mark_sparse(&self, _file: &File) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn punch_hole(&self, _file: &File, _off: u64, _len: u64) -> std::io::Result<bool> {
+        Ok(false)
+    }
+    fn allocated_size(&self, _file: &File) -> std::io::Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
 const QUARANTINE: &str = "quarantine";
 const QUARANTINE_DAYS: u64 = 7;
 
@@ -25,9 +54,15 @@ pub struct CacheEntry {
     /// Written since the last fsync (see `Cache::mark_unsynced`).
     pub unsynced: bool,
     pub dirty: bool,
-    /// Logical length when dirty, sum of cached block lengths when clean.
+    /// Resident bytes when dirty (see [`Cache::mark_resident`]), sum of cached block lengths
+    /// when clean.
     pub bytes: u64,
     pub version: u64,
+    /// Dirty only: the published content stays visible below this length until it is
+    /// overwritten (a truncate lowers it, so cut-off data never reappears).
+    pub base_len: u64,
+    /// Dirty only: residency block size (0 = the whole file is resident, older builds).
+    pub res_block: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,18 +70,28 @@ pub struct CacheStats {
     pub limit: u64,
     pub used: u64,
     pub dirty_bytes: u64,
+    /// Bytes of clean (read cache) blocks.
+    pub clean_bytes: u64,
 }
 
 pub struct Cache {
     db: Db,
     dir: PathBuf,
     limit: u64,
+    /// Cap on resident dirty bytes (the write queue), apart from the shared `limit`.
+    staging_limit: u64,
+    /// Clean blocks are only stored while the read cache is enabled.
+    read_cache: bool,
+    sparse: std::sync::Arc<dyn SparseFiles>,
     fsyncs: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Bytes written locally since the last [`Cache::flush_counters`].
+    wrote_read_cache: std::sync::atomic::AtomicU64,
+    wrote_staging: std::sync::atomic::AtomicU64,
 }
 
 fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
     Ok(c.query_row(
-        "SELECT dirty, bytes, version, unsynced FROM cache_entries WHERE node = ?1",
+        "SELECT dirty, bytes, version, unsynced, base_len, res_block FROM cache_entries WHERE node = ?1",
         [node as i64],
         |r| {
             Ok(CacheEntry {
@@ -54,6 +99,8 @@ fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
                 bytes: r.get::<_, i64>(1)? as u64,
                 version: r.get::<_, i64>(2)? as u64,
                 unsynced: r.get::<_, i64>(3)? != 0,
+                base_len: r.get::<_, i64>(4)? as u64,
+                res_block: r.get::<_, i64>(5)? as u64,
             })
         },
     )
@@ -68,7 +115,12 @@ impl Cache {
             db,
             dir,
             limit,
+            staging_limit: u64::MAX,
+            read_cache: true,
+            sparse: std::sync::Arc::new(PlainFiles),
             fsyncs: Default::default(),
+            wrote_read_cache: Default::default(),
+            wrote_staging: Default::default(),
         };
         cache.purge_quarantine();
         let on_disk: HashSet<String> = std::fs::read_dir(&cache.dir)?
@@ -131,6 +183,79 @@ impl Cache {
         self.limit
     }
 
+    /// Cap the resident dirty bytes, independently of the shared limit.
+    pub fn with_staging_limit(mut self, limit: u64) -> Self {
+        self.staging_limit = limit;
+        self
+    }
+
+    /// With `false` no clean block is ever stored: every read goes to the remote.
+    pub fn with_read_cache(mut self, enabled: bool) -> Self {
+        self.read_cache = enabled;
+        self
+    }
+
+    pub fn with_sparse_files(mut self, sparse: std::sync::Arc<dyn SparseFiles>) -> Self {
+        self.sparse = sparse;
+        self
+    }
+
+    pub fn staging_limit(&self) -> u64 {
+        self.staging_limit
+    }
+
+    pub fn read_cache_enabled(&self) -> bool {
+        self.read_cache
+    }
+
+    /// Persist the byte counters accumulated since the last call (cumulative, kept in `meta`).
+    /// An application-side estimate: a crash loses at most what was written since.
+    pub fn flush_counters(&self) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let rc = self.wrote_read_cache.swap(0, Relaxed);
+        let st = self.wrote_staging.swap(0, Relaxed);
+        if rc == 0 && st == 0 {
+            return Ok(());
+        }
+        self.db.with(|c| {
+            for (key, v) in [
+                ("local_write_read_cache_bytes", rc),
+                ("local_write_staging_bytes", st),
+            ] {
+                c.execute(
+                    "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = value + ?2",
+                    (key, v as i64),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Cumulative bytes written locally: `(read cache, upload staging)`, flushed counters plus
+    /// the ones still in memory.
+    pub fn written_bytes(&self) -> Result<(u64, u64)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (rc, st) = self.db.with(|c| {
+            let get = |k: &str| -> Result<u64> {
+                Ok(
+                    c.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()?
+                    .unwrap_or(0) as u64,
+                )
+            };
+            Ok((
+                get("local_write_read_cache_bytes")?,
+                get("local_write_staging_bytes")?,
+            ))
+        })?;
+        Ok((
+            rc + self.wrote_read_cache.load(Relaxed),
+            st + self.wrote_staging.load(Relaxed),
+        ))
+    }
+
     fn file_name(&self, node: NodeId) -> String {
         format!("{node:016x}.dat")
     }
@@ -170,7 +295,12 @@ impl Cache {
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            Ok(CacheStats { limit: self.limit, used: used as u64, dirty_bytes: dirty as u64 })
+            Ok(CacheStats {
+                limit: self.limit,
+                used: used as u64,
+                dirty_bytes: dirty as u64,
+                clean_bytes: (used - dirty) as u64,
+            })
         })
     }
 
@@ -184,6 +314,7 @@ impl Cache {
 
     fn drop_entry(&self, c: &Connection, node: NodeId) -> Result<()> {
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
+        c.execute("DELETE FROM dirty_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM cache_entries WHERE node = ?1", [node as i64])?;
         match std::fs::remove_file(self.dir.join(self.file_name(node))) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
@@ -206,6 +337,16 @@ impl Cache {
             [node as i64],
             |r| r.get(0),
         )?;
+        if dirty && self.staging_limit != u64::MAX {
+            let others_dirty: i64 = c.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE dirty = 1 AND node <> ?1",
+                [node as i64],
+                |r| r.get(0),
+            )?;
+            if others_dirty as u64 + bytes > self.staging_limit {
+                return Err(CoreError::NoSpace);
+            }
+        }
         let total = others as u64 + bytes;
         if total > self.limit {
             let mut need = total - self.limit;
@@ -343,6 +484,9 @@ impl Cache {
             Done(bool),
             Write,
         }
+        if !self.read_cache {
+            return Ok(false);
+        }
         let plan = self.db.tx(|c| {
             let mut bytes = 0;
             match entry(c, node)? {
@@ -387,6 +531,8 @@ impl Cache {
             })?;
             return Err(e.into());
         }
+        self.wrote_read_cache
+            .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
         // The block becomes visible only after its bytes are in the file.
         self.db.with(|c| {
             let n = c.execute(
@@ -398,138 +544,219 @@ impl Cache {
         })
     }
 
-    /// Make the node's cache entry dirty with logical length `len`. A complete clean entry of
-    /// the same `version` keeps its bytes; otherwise a fresh zero-filled file is created.
-    pub fn make_dirty(&self, node: NodeId, version: u64, len: u64) -> Result<()> {
-        let in_place = self
-            .entry(node)?
-            .is_some_and(|e| !e.dirty && e.version == version);
-        let created = self.tx_for(in_place, |c| {
-            let existing = entry(c, node)?;
-            if let Some(e) = existing {
-                if e.dirty {
-                    return Ok(false);
-                }
-                if e.version == version {
-                    c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
-                    self.account(c, node, version, true, len)?;
-                    return Ok(false);
-                }
+    /// Start a dirty entry for `node`, replacing whatever the cache held for it (clean blocks
+    /// of the published `version` are dropped: a write fetches only the blocks it needs).
+    /// Nothing is resident yet; the published content stays visible below `base_len`.
+    /// `res_block` is the residency block size.
+    pub fn begin_dirty(
+        &self,
+        node: NodeId,
+        version: u64,
+        base_len: u64,
+        res_block: u64,
+    ) -> Result<()> {
+        // Replacing a clean entry must be durable first: after a power loss the old index must
+        // not describe the fresh file as holding the clean blocks it used to.
+        let replaces = self.entry(node)?.is_some();
+        let start = |c: &Connection| -> Result<()> {
+            if entry(c, node)?.is_some() {
                 self.drop_entry(c, node)?;
             }
-            self.account(c, node, version, true, len)?;
-            Ok(true)
-        })?;
+            self.account(c, node, version, true, 0)?;
+            c.execute(
+                "UPDATE cache_entries SET base_len = ?1, res_block = ?2 WHERE node = ?3",
+                (base_len as i64, res_block.max(1) as i64, node as i64),
+            )?;
+            Ok(())
+        };
+        if replaces {
+            self.db.tx_durable(start)?;
+        } else {
+            self.db.tx(start)?;
+        }
         let f = self.open_file(node, true)?;
-        if created {
+        self.sparse.mark_sparse(&f)?;
+        Ok(())
+    }
+
+    /// Residency of the node's blocks `b0..=b1`: the resident ones.
+    pub fn resident_in(&self, node: NodeId, b0: u64, b1: u64) -> Result<HashSet<u64>> {
+        self.db.with(|c| {
+            let mut st = c.prepare(
+                "SELECT blk FROM dirty_blocks WHERE node = ?1 AND blk >= ?2 AND blk <= ?3",
+            )?;
+            let rows = st.query_map((node as i64, b0 as i64, b1 as i64), |r| r.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|b| b as u64)
+                .collect())
+        })
+    }
+
+    /// All resident blocks of the node, ascending.
+    pub fn resident_all(&self, node: NodeId) -> Result<Vec<u64>> {
+        self.db.with(|c| {
+            let mut st = c.prepare("SELECT blk FROM dirty_blocks WHERE node = ?1 ORDER BY blk")?;
+            let rows = st.query_map([node as i64], |r| r.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|b| b as u64)
+                .collect())
+        })
+    }
+
+    /// Resident bytes of a node whose logical length is `size`.
+    fn resident_bytes(c: &Connection, node: NodeId, res_block: u64, size: u64) -> Result<u64> {
+        let r = res_block.max(1) as i64;
+        Ok(c.query_row(
+            "SELECT COALESCE(SUM(MIN(?2, MAX(0, ?3 - blk * ?2))), 0) FROM dirty_blocks WHERE node = ?1",
+            (node as i64, r, size.min(i64::MAX as u64) as i64),
+            |row| row.get::<_, i64>(0),
+        )? as u64)
+    }
+
+    /// Mark blocks resident once their bytes are in the file (or are known to be zero) and
+    /// re-account the entry for a logical length of `size`. Fails with `NoSpace`, changing
+    /// nothing, when the shared limit or the staging limit would be exceeded.
+    pub fn mark_resident(&self, node: NodeId, blocks: &[u64], size: u64) -> Result<()> {
+        self.db.tx(|c| {
+            let e = entry(c, node)?
+                .filter(|e| e.dirty)
+                .ok_or_else(|| CoreError::Integrity(format!("node {node} has no dirty entry")))?;
+            let mut st =
+                c.prepare("INSERT OR IGNORE INTO dirty_blocks(node, blk) VALUES (?1, ?2)")?;
+            for b in blocks {
+                st.execute((node as i64, *b as i64))?;
+            }
+            drop(st);
+            let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
+            self.account(c, node, e.version, true, bytes)
+        })
+    }
+
+    /// Re-account a dirty entry after its logical length changed.
+    pub fn recount(&self, node: NodeId, size: u64) -> Result<()> {
+        self.db.tx(|c| {
+            let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
+                return Ok(());
+            };
+            let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
+            self.account(c, node, e.version, true, bytes)
+        })
+    }
+
+    /// Inside a caller's transaction: the blocks are no longer resident (their content is
+    /// safe elsewhere). The local bytes go with [`Cache::punch`] once the transaction is durable.
+    pub(crate) fn release_tx(
+        &self,
+        c: &Connection,
+        node: NodeId,
+        blocks: &[u64],
+        size: u64,
+    ) -> Result<()> {
+        let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
+            return Ok(());
+        };
+        let mut st = c.prepare("DELETE FROM dirty_blocks WHERE node = ?1 AND blk = ?2")?;
+        for b in blocks {
+            st.execute((node as i64, *b as i64))?;
+        }
+        drop(st);
+        let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
+        self.account(c, node, e.version, true, bytes)
+    }
+
+    /// The file got shorter: blocks starting at or after block `first_gone` are no longer
+    /// resident (and their bytes are not wanted any more); re-account for length `size`.
+    pub fn truncate_resident(&self, node: NodeId, first_gone: u64, size: u64) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "DELETE FROM dirty_blocks WHERE node = ?1 AND blk >= ?2",
+                (node as i64, first_gone as i64),
+            )?;
+            let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
+                return Ok(());
+            };
+            let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
+            self.account(c, node, e.version, true, bytes)
+        })
+    }
+
+    /// Dirty entries written by an older build had every byte of the file resident: turn them
+    /// into per-block entries.
+    pub fn upgrade_legacy_dirty(&self, res_block: u64) -> Result<()> {
+        let res_block = res_block.max(1);
+        self.db.tx(|c| {
+            let nodes: Vec<(i64, i64)> = c
+                .prepare(
+                    "SELECT e.node, n.size FROM cache_entries e JOIN nodes n ON n.id = e.node
+                     WHERE e.dirty = 1 AND e.res_block = 0",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (node, size) in nodes {
+                let last = (size as u64).div_ceil(res_block);
+                let mut st =
+                    c.prepare("INSERT OR IGNORE INTO dirty_blocks(node, blk) VALUES (?1, ?2)")?;
+                for b in 0..last {
+                    st.execute((node, b as i64))?;
+                }
+                c.execute(
+                    "UPDATE cache_entries SET res_block = ?1, base_len = 0 WHERE node = ?2",
+                    (res_block as i64, node),
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Lower the length up to which the published content stays visible.
+    pub fn set_base_len(&self, node: NodeId, base_len: u64) -> Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "UPDATE cache_entries SET base_len = ?1 WHERE node = ?2 AND dirty = 1",
+                (base_len as i64, node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Give the disk space of `[off, off + len)` of the node's file back. Best effort: the
+    /// bytes are no longer referenced, so a platform that cannot do it only loses the saving.
+    pub fn punch(&self, node: NodeId, off: u64, len: u64) {
+        if let Ok(f) = self.open_file(node, false) {
+            let _ = self.sparse.punch_hole(&f, off, len);
+        }
+    }
+
+    /// Cut the node's file at `len` (bytes past it are discarded). Only `len == 0`, which
+    /// discards everything anyway, may recreate a missing file; otherwise a lost file is an
+    /// integrity error.
+    pub fn shrink_file(&self, node: NodeId, len: u64) -> Result<()> {
+        let f = if len == 0 {
+            let f = self.open_file(node, true)?;
+            self.sparse.mark_sparse(&f)?;
+            f
+        } else {
+            self.open_read(node)?
+        };
+        if f.metadata()?.len() > len {
             f.set_len(len)?;
         }
         Ok(())
     }
 
-    /// Atomically turn the node's *complete* clean entry (all `nblocks` blocks of `version`
-    /// cached) into a dirty one of logical length `len`. With `nblocks == 0` (nothing
-    /// published) a fresh empty dirty entry is created. Returns `false`, changing nothing, if
-    /// the entry is partial or was evicted: the caller must hydrate again.
-    pub fn convert_to_dirty(
-        &self,
-        node: NodeId,
-        version: u64,
-        len: u64,
-        nblocks: u64,
-    ) -> Result<bool> {
-        if nblocks > 0 && !self.is_complete(node, version, nblocks)? {
-            return Ok(false); // cheap early answer; the transaction below checks again
-        }
-        let created = self.tx_for(nblocks > 0, |c| {
-            match entry(c, node)? {
-                Some(e) if e.dirty => return Ok(Some(false)),
-                _ if nblocks > 0 => {
-                    let ok = entry(c, node)?.is_some_and(|e| e.version == version)
-                        && c.query_row(
-                            "SELECT COUNT(*) FROM cache_blocks WHERE node = ?1",
-                            [node as i64],
-                            |r| r.get::<_, i64>(0),
-                        )? as u64
-                            == nblocks;
-                    if !ok {
-                        return Ok(None);
-                    }
-                    c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
-                    self.account(c, node, version, true, len)?;
-                    return Ok(Some(false));
-                }
-                Some(_) => self.drop_entry(c, node)?,
-                None => {}
-            }
-            self.account(c, node, version, true, 0)?;
-            Ok(Some(true))
-        })?;
-        match created {
-            None => return Ok(false),
-            Some(true) => {
-                self.open_file(node, true)?.set_len(len)?;
-            }
-            Some(false) => {}
-        }
-        Ok(true)
-    }
-
-    /// Are all `nblocks` blocks of the published `version` cached in a clean entry?
-    fn is_complete(&self, node: NodeId, version: u64, nblocks: u64) -> Result<bool> {
-        Ok(self
-            .entry(node)?
-            .is_some_and(|e| !e.dirty && e.version == version)
-            && self.cached_block_count(node, version)? == nblocks)
-    }
-
-    /// The transaction for a clean -> dirty conversion. Reusing the clean file `in_place`
-    /// means its bytes are about to be overwritten, so the transition (which also flags the
-    /// entry unsynced) must be durable first: otherwise a power loss could keep overwritten
-    /// bytes under a clean entry, later served as published data without verification. A
-    /// fresh file needs no flush: if its entry is lost, the file is quarantined as a stray.
-    fn tx_for<R>(&self, in_place: bool, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
-        if in_place {
-            self.db.tx_durable(f)
-        } else {
-            self.db.tx(f)
-        }
-    }
-
-    pub fn write_dirty(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<()> {
-        let e = self.dirty_entry(node)?;
-        // A lost file must not be replaced by a sparse one: that would invent zeros.
+    /// Write dirty bytes at `offset`. The caller made the covering blocks resident (or marks
+    /// them right after) and owns the accounting. A lost file is an integrity error: it must
+    /// never be replaced by a sparse one, which would invent zeros.
+    pub fn write_bytes(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<()> {
+        self.dirty_entry(node)?;
         let file = self.open_read(node)?;
-        let end = offset + data.len() as u64;
-        if end > e.bytes {
-            self.db
-                .tx(|c| self.account(c, node, e.version, true, end))?;
-        }
-        if let Err(err) = write_all_at(&file, data, offset) {
-            // never claim bytes that were not written (clean data evicted for them stays evicted)
-            self.db
-                .tx(|c| self.account(c, node, e.version, true, e.bytes))?;
-            return Err(err.into());
-        }
-        Ok(())
-    }
-
-    /// Resize the dirty file. Only `len == 0`, which discards everything anyway, may create
-    /// a missing file; otherwise a lost file is an integrity error.
-    pub fn set_len_dirty(&self, node: NodeId, len: u64) -> Result<()> {
-        let e = self.dirty_entry(node)?;
-        let file = if len == 0 {
-            self.open_file(node, true)?
-        } else {
-            self.open_read(node)?
-        };
-        self.db
-            .tx(|c| self.account(c, node, e.version, true, len))?;
-        if let Err(err) = file.set_len(len) {
-            self.db
-                .tx(|c| self.account(c, node, e.version, true, e.bytes))?;
-            return Err(err.into());
-        }
+        write_all_at(&file, data, offset)?;
+        self.wrote_staging
+            .fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -591,6 +818,7 @@ impl Cache {
     /// the transaction is committed, delete the file with [`Cache::discard_file`].
     pub(crate) fn forget_tx(c: &Connection, node: NodeId) -> Result<()> {
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
+        c.execute("DELETE FROM dirty_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM cache_entries WHERE node = ?1", [node as i64])?;
         Ok(())
     }
@@ -606,23 +834,26 @@ impl Cache {
         }
     }
 
-    /// Inside the publish transaction: the dirty entry now mirrors the confirmed parts, whose
-    /// blocks start at the file offsets `blocks`.
+    /// Inside the publish transaction: the dirty entry becomes a clean one holding the
+    /// published `version`. `blocks` lists `(file offset, length)` of the part blocks whose
+    /// bytes the local file really holds; everything else is fetched from the remote on demand.
     pub(crate) fn mark_clean_tx(
         c: &Connection,
         node: NodeId,
         version: u64,
-        size: u64,
-        blocks: impl IntoIterator<Item = u64>,
+        blocks: &[(u64, u64)],
     ) -> Result<()> {
+        let bytes: u64 = blocks.iter().map(|b| b.1).sum();
         c.execute(
-            "UPDATE cache_entries SET dirty = 0, unsynced = 0, version = ?1, bytes = ?2, last_access = ?3 WHERE node = ?4",
-            (version as i64, size as i64, now_ms(), node as i64),
+            "UPDATE cache_entries SET dirty = 0, unsynced = 0, version = ?1, bytes = ?2, last_access = ?3,
+                 base_len = 0, res_block = 0 WHERE node = ?4",
+            (version as i64, bytes as i64, now_ms(), node as i64),
         )?;
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
+        c.execute("DELETE FROM dirty_blocks WHERE node = ?1", [node as i64])?;
         let mut st = c.prepare("INSERT INTO cache_blocks(node, off) VALUES (?1, ?2)")?;
-        for off in blocks {
-            st.execute((node as i64, off as i64))?;
+        for (off, _) in blocks {
+            st.execute((node as i64, *off as i64))?;
         }
         Ok(())
     }

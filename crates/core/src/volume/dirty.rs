@@ -1,0 +1,588 @@
+//! Dirty (not yet published) content, kept per block.
+//!
+//! A block is *resident* when the local cache file is the authority for its bytes. Every
+//! other byte of a dirty file lives remotely: in a part already uploaded for the publication
+//! in progress (staged), else in the published version below `base_len`, else it is zero. So a
+//! write fetches only the blocks it must merge with, and bytes already confirmed remotely can
+//! leave the disk (see `spill.rs`) while the file is still being written.
+
+use super::*;
+
+/// Outcome of one synchronous attempt of a content change.
+pub(super) enum Step {
+    Done,
+    /// These blocks must be fetched first (taken at the given epoch of the node).
+    Fetch(Vec<u64>, u64),
+    /// The write queue is full: make room, then retry.
+    NeedSpace,
+}
+
+/// How a [`Volume::fetch_blocks`] round ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fetched {
+    Done,
+    /// The file changed meanwhile: plan again.
+    Stale,
+    /// The write queue has no room for the blocks.
+    NoRoom,
+}
+
+/// Waits between retries of a stalled writer, up to a deadline.
+pub(super) struct Backoff {
+    deadline: std::time::Instant,
+    step: Duration,
+}
+
+impl Backoff {
+    pub(super) fn new(limit: Duration) -> Self {
+        Self {
+            deadline: std::time::Instant::now() + limit,
+            step: Duration::from_millis(1),
+        }
+    }
+
+    /// Sleep before the next try; `false` once the deadline passed.
+    pub(super) async fn wait(&mut self) -> bool {
+        if std::time::Instant::now() >= self.deadline {
+            return false;
+        }
+        tokio::time::sleep(self.step).await;
+        self.step = (self.step * 2).min(Duration::from_millis(200));
+        true
+    }
+}
+
+/// Where the content of a dirty file lives besides the local file.
+pub(super) struct RemoteView {
+    pub base: Vec<PartRec>,
+    pub staged: Vec<PartRec>,
+    pub base_len: u64,
+}
+
+impl RemoteView {
+    /// The span (first byte, end) of `[from, to)` whose content exists remotely, if any.
+    pub fn span(&self, from: u64, to: u64) -> Option<(u64, u64)> {
+        let mut lo = u64::MAX;
+        let mut hi = 0;
+        for p in &self.staged {
+            let (a, b) = (from.max(p.offset), to.min(p.offset + p.len));
+            if a < b {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+        }
+        let b_end = to.min(self.base_len);
+        for p in &self.base {
+            let (a, b) = (from.max(p.offset), b_end.min(p.offset + p.len));
+            if a < b {
+                lo = lo.min(a);
+                hi = hi.max(b);
+            }
+        }
+        (lo < hi).then_some((lo, hi))
+    }
+}
+
+/// `[a, b)` minus the sorted, disjoint `cut` ranges.
+fn subtract(range: (u64, u64), cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let (mut a, b) = range;
+    let mut out = Vec::new();
+    for &(c0, c1) in cut {
+        if c1 <= a || c0 >= b {
+            continue;
+        }
+        if c0 > a {
+            out.push((a, c0));
+        }
+        a = a.max(c1);
+        if a >= b {
+            break;
+        }
+    }
+    if a < b {
+        out.push((a, b));
+    }
+    out
+}
+
+impl<S: RemoteStorage> Volume<S> {
+    /// Make sure the node has a dirty entry and an upload job. Returns `true` when the entry
+    /// was already dirty (an earlier mutation of this publication exists).
+    pub(super) fn ensure_dirty(&self, node: &Node, st: &mut NodeState) -> Result<bool> {
+        let cache = &self.inner.cache;
+        let was_dirty = cache.entry(node.id)?.is_some_and(|e| e.dirty);
+        if was_dirty {
+            // Rotate before changing bytes so a previous accepted document can never be
+            // mistaken for the new content generation.
+            self.inner
+                .db
+                .tx(|c| Queue::rotate_upload_id_tx(c, node.id))?;
+        } else {
+            cache.begin_dirty(node.id, node.version, node.size, self.inner.cfg.block_size)?;
+            st.staged = false;
+        }
+        if !st.staged {
+            // also revives jobs that already failed or were confirmed for older content
+            self.inner.db.tx(|c| Queue::stage_tx(c, node.id))?;
+            st.staged = true;
+        }
+        Ok(was_dirty)
+    }
+
+    pub(super) fn remote_view(&self, node: &Node, base_len: u64) -> Result<RemoteView> {
+        let id = node.id;
+        let (base, staged) = self.inner.db.with(|c| {
+            let base = if node.version > 0 && base_len > 0 {
+                parts_in(c, id, node.version, "live", 0, u64::MAX)?
+            } else {
+                Vec::new()
+            };
+            let staged = parts_in(c, id, node.version + 1, "staged", 0, u64::MAX)?;
+            Ok((base, staged))
+        })?;
+        Ok(RemoteView {
+            base,
+            staged,
+            base_len,
+        })
+    }
+
+    /// Verified plaintext of `[from, to)` taken from `parts` (which must cover it), without
+    /// touching the read cache.
+    pub(super) async fn fetch_plain(
+        &self,
+        parts: &[PartRec],
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<u8>> {
+        let mut out = Vec::with_capacity((to - from) as usize);
+        for p in parts
+            .iter()
+            .filter(|p| p.offset < to && p.offset + p.len > from)
+        {
+            let (f, t) = (from.max(p.offset), to.min(p.offset + p.len));
+            let (b0, b1) = (
+                (f - p.offset) / p.block_size,
+                (t - 1 - p.offset) / p.block_size,
+            );
+            let mut k = b0;
+            while k <= b1 {
+                let k1 = (k + MAX_RUN_BLOCKS - 1).min(b1);
+                let data = self.fetch_run(p, k, k1).await?;
+                for j in k..=k1 {
+                    let blk = &data[((j - k) * p.block_size) as usize..][..p.block_len(j) as usize];
+                    let jstart = p.offset + j * p.block_size;
+                    let (a, b) = (f.max(jstart), t.min(jstart + blk.len() as u64));
+                    out.extend_from_slice(&blk[(a - jstart) as usize..(b - jstart) as usize]);
+                }
+                k = k1 + 1;
+            }
+        }
+        if out.len() as u64 != to - from {
+            return Err(CoreError::Integrity(
+                "remote parts do not cover the requested range".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Content of `[from, to)` of a dirty file as far as it lives remotely: staged parts win
+    /// over the published version, and anything else is zero.
+    pub(super) async fn compose_remote(
+        &self,
+        rv: &RemoteView,
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; (to - from) as usize];
+        let mut staged: Vec<(u64, u64)> = rv
+            .staged
+            .iter()
+            .map(|p| (p.offset, p.offset + p.len))
+            .collect();
+        staged.sort_unstable();
+        for (a, b) in subtract((from, to.min(rv.base_len)), &staged) {
+            if a < b {
+                let bytes = self.fetch_plain(&rv.base, a, b).await?;
+                out[(a - from) as usize..(b - from) as usize].copy_from_slice(&bytes);
+            }
+        }
+        for p in rv
+            .staged
+            .iter()
+            .filter(|p| p.offset < to && p.offset + p.len > from)
+        {
+            let (a, b) = (from.max(p.offset), to.min(p.offset + p.len));
+            let bytes = self.fetch_plain(std::slice::from_ref(p), a, b).await?;
+            out[(a - from) as usize..(b - from) as usize].copy_from_slice(&bytes);
+        }
+        Ok(out)
+    }
+
+    /// One synchronous attempt to apply a write to a dirty file.
+    pub(super) fn write_step(
+        &self,
+        id: NodeId,
+        offset: u64,
+        end: u64,
+        data: &[u8],
+    ) -> Result<Step> {
+        let guard = self.guard(id);
+        let mut st = lock(&guard);
+        let node = self.file(id)?;
+        let cache = &self.inner.cache;
+        self.ensure_dirty(&node, &mut st)?;
+        let ent = cache
+            .entry(id)?
+            .filter(|e| e.dirty)
+            .ok_or_else(|| CoreError::Integrity("dirty entry vanished".into()))?;
+        let r = ent.res_block;
+        let (b0, b1) = (offset / r, (end - 1) / r);
+        let resident = cache.resident_in(id, b0, b1)?;
+        let rv = self.remote_view(&node, ent.base_len)?;
+
+        // A part already uploaded for this publication is rewritten, so it must come back to
+        // disk whole before its remote copy is dropped.
+        let touched: Vec<&PartRec> = rv
+            .staged
+            .iter()
+            .filter(|p| p.offset < end && p.offset + p.len > offset)
+            .collect();
+        let mut fetch: Vec<u64> = Vec::new();
+        for p in &touched {
+            let (p0, p1) = (p.offset / r, (p.offset + p.len - 1) / r);
+            let have = cache.resident_in(id, p0, p1)?;
+            fetch.extend((p0..=p1).filter(|b| !have.contains(b)));
+        }
+        for b in b0..=b1 {
+            if resident.contains(&b) {
+                continue;
+            }
+            if let Some((a, z)) = rv.span(b * r, ((b + 1) * r).min(node.size).max(b * r))
+                && !(offset <= a && end >= z)
+            {
+                fetch.push(b);
+            }
+        }
+        if !fetch.is_empty() {
+            fetch.sort_unstable();
+            fetch.dedup();
+            return Ok(Step::Fetch(fetch, st.epoch));
+        }
+
+        let new_blocks: Vec<u64> = (b0..=b1).filter(|b| !resident.contains(b)).collect();
+        let new_size = node.size.max(end);
+        match cache.mark_resident(id, &new_blocks, new_size) {
+            Ok(()) => {}
+            Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
+                return Ok(Step::NeedSpace);
+            }
+            Err(e) => return Err(e),
+        }
+        let mut apply = || -> Result<()> {
+            st.bump(offset, end);
+            self.note_unsynced(id, &mut st)?;
+            self.hook("dirty.bytes");
+            for p in &touched {
+                self.obsolete_staged(id, p.idx)?;
+            }
+            cache.write_bytes(id, offset, data)?;
+            self.inner.catalog.set_size(id, new_size)
+        };
+        if let Err(e) = apply() {
+            // the bytes may be missing: those blocks go back to their remote content
+            let _ = self.release_blocks(id, &new_blocks, node.size);
+            return Err(e);
+        }
+        Ok(Step::Done)
+    }
+
+    /// The staged part `idx` of the publication in progress is no longer valid.
+    pub(super) fn obsolete_staged(&self, id: NodeId, idx: u32) -> Result<()> {
+        let node = self.inner.catalog.get(id)?;
+        self.inner.db.tx(|c| {
+            let at = next_retention_timestamp_tx(c)?;
+            c.execute(
+                "UPDATE parts SET state = 'obsolete', obsolete_at = ?4
+                 WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
+                (id as i64, (node.version + 1) as i64, idx, at),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Forget blocks' residency (durably) and give their disk space back.
+    pub(super) fn release_blocks(&self, id: NodeId, blocks: &[u64], size: u64) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let cache = &self.inner.cache;
+        let Some(ent) = cache.entry(id)?.filter(|e| e.dirty) else {
+            return Ok(());
+        };
+        self.inner
+            .db
+            .tx_durable(|c| cache.release_tx(c, id, blocks, size))?;
+        let r = ent.res_block;
+        for &b in blocks {
+            cache.punch(id, b * r, r);
+        }
+        Ok(())
+    }
+
+    /// Fetch whole blocks of a dirty file and make them resident, then retry the caller's
+    /// step. Anything that changed meanwhile is dropped and planned again.
+    pub(super) async fn fetch_blocks(
+        &self,
+        id: NodeId,
+        blocks: &[u64],
+        epoch: u64,
+    ) -> Result<Fetched> {
+        let (node, ent, rv) = {
+            let guard = self.guard(id);
+            let _st = lock(&guard);
+            let node = self.file(id)?;
+            let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
+                return Ok(Fetched::Stale);
+            };
+            let rv = self.remote_view(&node, ent.base_len)?;
+            (node, ent, rv)
+        };
+        let r = ent.res_block;
+        for &b in blocks {
+            let (bs, be) = (b * r, (b + 1) * r);
+            let Some((a, z)) = rv.span(bs, be.min(node.size.max(bs))) else {
+                continue;
+            };
+            let bytes = self.compose_remote(&rv, a, z).await?;
+            let guard = self.guard(id);
+            let st = lock(&guard);
+            let still = self
+                .inner
+                .catalog
+                .get(id)
+                .is_ok_and(|n| n.version == node.version)
+                && self.inner.cache.entry(id)?.is_some_and(|e| e.dirty)
+                && !st.changed(epoch, bs, be)
+                && self.inner.cache.resident_in(id, b, b)?.is_empty();
+            if !still {
+                return Ok(Fetched::Stale); // the caller plans again
+            }
+            let size = self.inner.catalog.get(id)?.size;
+            match self.inner.cache.mark_resident(id, &[b], size) {
+                Ok(()) => {}
+                Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
+                    return Ok(Fetched::NoRoom);
+                }
+                Err(e) => return Err(e),
+            }
+            if let Err(e) = self.inner.cache.write_bytes(id, a, &bytes) {
+                let _ = self.release_blocks(id, &[b], size);
+                return Err(e);
+            }
+        }
+        Ok(Fetched::Done)
+    }
+
+    /// Make every block of `[from, to)` whose content lives remotely resident, so that the
+    /// part can be read from the local file. `false`: the file changed (or the upload was
+    /// cancelled) meanwhile.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn materialize(
+        &self,
+        id: NodeId,
+        node: &Node,
+        from: u64,
+        to: u64,
+        epoch0: u64,
+        wait: &mut Backoff,
+        token: &CancellationToken,
+    ) -> Result<bool> {
+        loop {
+            if token.is_cancelled() {
+                return Ok(false);
+            }
+            let needed = {
+                let guard = self.guard(id);
+                let st = lock(&guard);
+                if st.changed(epoch0, 0, u64::MAX) {
+                    return Ok(false);
+                }
+                let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
+                    return Ok(false);
+                };
+                let r = ent.res_block;
+                let size = self.inner.catalog.get(id)?.size;
+                let rv = self.remote_view(node, ent.base_len)?;
+                let have = self.inner.cache.resident_in(id, from / r, (to - 1) / r)?;
+                (from / r..=(to - 1) / r)
+                    .filter(|b| {
+                        !have.contains(b)
+                            && rv.span(b * r, ((b + 1) * r).min(size).max(b * r)).is_some()
+                    })
+                    .collect::<Vec<u64>>()
+            };
+            if needed.is_empty() {
+                return Ok(true);
+            }
+            match self.fetch_blocks(id, &needed, epoch0).await? {
+                Fetched::Done => {}
+                Fetched::Stale => return Ok(false),
+                Fetched::NoRoom => self.make_room(id, wait).await?,
+            }
+        }
+    }
+
+    /// The published part `b` is still exactly right for the next version: publish the same
+    /// remote document again instead of uploading it.
+    pub(super) fn reuse_base_part(&self, id: NodeId, target: u64, b: &PartRec) -> Result<()> {
+        self.inner.db.tx(|c| {
+            c.execute(
+                "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
+                (id as i64, target as i64, b.idx),
+            )?;
+            c.execute(
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, seal_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged', ?8, ?9, ?10, ?11)",
+                (
+                    id as i64,
+                    target as i64,
+                    b.idx,
+                    b.offset as i64,
+                    b.len as i64,
+                    b.hash.as_slice(),
+                    &b.remote.0,
+                    b.block_size as i64,
+                    &b.block_hashes,
+                    b.overhead as i64,
+                    b.seal as i64,
+                ),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Read from a dirty file: resident blocks from the local file, the rest from the remote.
+    pub(super) async fn read_dirty(&self, id: NodeId, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let end = offset + len as u64;
+        let (mut out, segments, rv) = {
+            let guard = self.guard(id);
+            let _st = lock(&guard);
+            let node = self.file(id)?;
+            let cache = &self.inner.cache;
+            let Some(ent) = cache.entry(id)?.filter(|e| e.dirty) else {
+                // published meanwhile: read it as such
+                drop(_st);
+                return self.read_published(id, &node, offset, len).await;
+            };
+            let r = ent.res_block;
+            let resident = cache.resident_in(id, offset / r, (end - 1) / r)?;
+            let mut out = vec![0u8; len];
+            let mut segments: Vec<(u64, u64)> = Vec::new();
+            let mut pos = offset;
+            while pos < end {
+                let b = pos / r;
+                let stop = ((b + 1) * r).min(end);
+                if resident.contains(&b) {
+                    let data = cache.read(id, pos, (stop - pos) as usize)?.ok_or_else(|| {
+                        CoreError::Integrity("dirty cache data is missing".into())
+                    })?;
+                    out[(pos - offset) as usize..(stop - offset) as usize].copy_from_slice(&data);
+                } else if let Some(last) = segments.last_mut()
+                    && last.1 == pos
+                {
+                    last.1 = stop;
+                } else {
+                    segments.push((pos, stop));
+                }
+                pos = stop;
+            }
+            let rv = if segments.is_empty() {
+                None
+            } else {
+                Some(self.remote_view(&node, ent.base_len)?)
+            };
+            (out, segments, rv)
+        };
+        if let Some(rv) = rv {
+            for (a, b) in segments {
+                let bytes = self.compose_remote(&rv, a, b).await?;
+                out[(a - offset) as usize..(b - offset) as usize].copy_from_slice(&bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    /// One synchronous attempt to change the length of a file.
+    pub(super) fn truncate_step(&self, id: NodeId, len: u64) -> Result<Step> {
+        let guard = self.guard(id);
+        let mut st = lock(&guard);
+        let node = self.file(id)?;
+        if len == node.size {
+            return Ok(Step::Done); // already that long
+        }
+        let cache = &self.inner.cache;
+        self.ensure_dirty(&node, &mut st)?;
+        let ent = cache
+            .entry(id)?
+            .filter(|e| e.dirty)
+            .ok_or_else(|| CoreError::Integrity("dirty entry vanished".into()))?;
+        if len > node.size {
+            st.bump(node.size, len);
+            self.note_unsynced(id, &mut st)?;
+            self.hook("dirty.bytes");
+            match cache.recount(id, len) {
+                Ok(()) => {}
+                Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
+                    return Ok(Step::NeedSpace);
+                }
+                Err(e) => return Err(e),
+            }
+            return self.inner.catalog.set_size(id, len).map(|()| Step::Done);
+        }
+        let r = ent.res_block;
+        let rv = self.remote_view(&node, ent.base_len)?;
+        let tail = len / r;
+        let mut fetch: Vec<u64> = Vec::new();
+        // staged parts reaching past `len` are dropped; the part of them below it must be local
+        for p in rv
+            .staged
+            .iter()
+            .filter(|p| p.offset + p.len > len && p.offset < len)
+        {
+            let (p0, p1) = (p.offset / r, (len - 1) / r);
+            let have = cache.resident_in(id, p0, p1)?;
+            fetch.extend((p0..=p1).filter(|b| !have.contains(b)));
+        }
+        if len % r != 0 && cache.resident_in(id, tail, tail)?.is_empty() {
+            let (bs, be) = (tail * r, (tail + 1) * r);
+            if rv.span(bs, be.min(len)).is_some() {
+                fetch.push(tail);
+            }
+        }
+        if !fetch.is_empty() {
+            fetch.sort_unstable();
+            fetch.dedup();
+            return Ok(Step::Fetch(fetch, st.epoch));
+        }
+        st.bump_all();
+        self.note_unsynced(id, &mut st)?;
+        self.hook("dirty.bytes");
+        for p in rv.staged.iter().filter(|p| p.offset + p.len > len) {
+            self.obsolete_staged(id, p.idx)?;
+        }
+        let first_gone = len.div_ceil(r);
+        cache.truncate_resident(id, first_gone, len)?;
+        if len % r != 0 && !cache.resident_in(id, tail, tail)?.is_empty() {
+            // the part of the boundary block past the new end must read as zeros again
+            let upto = node.size.min((tail + 1) * r);
+            if upto > len {
+                cache.write_bytes(id, len, &vec![0u8; (upto - len) as usize])?;
+            }
+        }
+        cache.shrink_file(id, len)?;
+        cache.set_base_len(id, ent.base_len.min(len))?;
+        self.inner.catalog.set_size(id, len)?;
+        Ok(Step::Done)
+    }
+}

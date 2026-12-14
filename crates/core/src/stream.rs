@@ -20,6 +20,39 @@ pub(crate) struct NodeState {
     pub staged: bool,
     /// The dirty cache file has bytes written since its last fsync (mirrors the durable flag).
     pub unsynced: bool,
+    /// Recent mutations as `(epoch after it, first byte, end)`, oldest first.
+    writes: Vec<(u64, u64, u64)>,
+}
+
+/// Most mutations remembered before they collapse into "everything changed".
+const WRITE_LOG: usize = 1024;
+
+impl NodeState {
+    /// A content mutation of `[from, to)`.
+    pub fn bump(&mut self, from: u64, to: u64) {
+        self.epoch += 1;
+        self.writes.push((self.epoch, from, to));
+        if self.writes.len() > WRITE_LOG {
+            self.writes.clear();
+            self.writes.push((self.epoch, 0, u64::MAX));
+        }
+    }
+
+    /// A mutation that may touch anything (delete, truncate, discard).
+    pub fn bump_all(&mut self) {
+        self.bump(0, u64::MAX);
+    }
+
+    /// Did a mutation after epoch `since` touch `[start, end)`?
+    pub fn changed(&self, since: u64, start: u64, end: u64) -> bool {
+        self.epoch != since
+            && self
+                .writes
+                .iter()
+                .rev()
+                .take_while(|w| w.0 > since)
+                .any(|w| w.1 < end && w.2 > start)
+    }
 }
 
 /// Hashes of a fully read range.
@@ -59,6 +92,8 @@ pub(crate) struct PartReader {
     blocks: Vec<[u8; 32]>,
     state: Arc<Mutex<NodeState>>,
     epoch: u64,
+    /// Only mutations inside this range of the file abort the stream.
+    watch: (u64, u64),
     out: Arc<Mutex<PartHashes>>,
     crypt: Option<CryptCtx>,
     /// Encrypted block currently being handed out, and how much of it was consumed.
@@ -94,6 +129,7 @@ impl PartReader {
             blocks: Vec::new(),
             state,
             epoch,
+            watch: (0, u64::MAX),
             out: out.clone(),
             crypt,
             sealed: Vec::new(),
@@ -104,13 +140,20 @@ impl PartReader {
         (r, out)
     }
 
+    /// Abort only for mutations of the part's own range, so that writers working elsewhere in
+    /// the file do not restart an upload in progress.
+    #[allow(dead_code)] // used by the progressive upload (next commit)
+    pub fn watch_range(mut self, start: u64, end: u64) -> Self {
+        self.watch = (start, end);
+        self
+    }
+
     fn pump(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .epoch
-            != self.epoch
+            .changed(self.epoch, self.watch.0, self.watch.1)
         {
             return Err(io::Error::other("content changed during the upload"));
         }
@@ -254,7 +297,7 @@ mod tests {
         let (mut r, _) = PartReader::new(f, 0, 600, 256, st.clone(), 0, None);
         let mut buf = [0u8; 100];
         r.read_exact(&mut buf).await.unwrap();
-        st.lock().unwrap().epoch += 1;
+        st.lock().unwrap().bump_all();
         assert!(r.read_exact(&mut buf).await.is_err());
     }
 }
