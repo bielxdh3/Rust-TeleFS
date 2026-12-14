@@ -345,6 +345,7 @@ fn installer_language_and_portable_package_share_ui_preferences() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let package = include_str!("../../../distribution/package-release.ps1");
     let settings = include_str!("../../ui/src/settings.rs");
+    let i18n = include_str!("../../ui/src/i18n.rs");
     let main = include_str!("../../ui/src/main.rs");
     let view = include_str!("../../ui/src/view.rs");
     let readme = include_str!("../../../distribution/README.txt");
@@ -358,13 +359,17 @@ fn installer_language_and_portable_package_share_ui_preferences() {
     assert!(installer.contains(r#"File "${PAYLOAD_DIR}\telefs.exe""#));
     assert!(package.contains("target/release/telefs.exe"));
     assert!(settings.contains("ui-settings.json"));
+    assert!(settings.contains(r#"#[serde(rename = "language")]"#));
     assert!(settings.contains("language"));
     assert!(settings.contains("start_with_windows"));
-    assert!(settings.contains("GetUserDefaultUILanguage"));
+    assert!(i18n.contains("for_windows_langid"));
+    assert!(i18n.contains("pt-BR"));
+    assert!(i18n.contains("en-US"));
     assert!(view.contains("Action::SetLanguage"));
     assert!(view.contains("pt-BR"));
     assert!(view.contains("en-US"));
     assert!(main.contains("--set-installer-preferences"));
+    assert!(main.contains("Lang::from_code"));
     assert!(readme.contains("%APPDATA%\\TeleFS\\ui-settings.json"));
     assert!(readme.contains("first launch"));
 
@@ -391,6 +396,41 @@ fn installer_language_and_portable_package_share_ui_preferences() {
             assert!(line.contains("$("), "untranslated installer string: {line}");
         }
     }
+}
+
+#[test]
+fn installer_reads_the_ui_language_before_showing_the_language_picker() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let on_init = installer
+        .split_once("Function .onInit")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+
+    let read_language = on_init.find("Call ReadLanguagePreference");
+    assert!(
+        read_language.is_some(),
+        "updates must read the language saved by the UI before choosing the installer language"
+    );
+    assert!(
+        read_language.unwrap() < on_init.find("MUI_LANGDLL_DISPLAY").unwrap(),
+        "the stored UI language must be available before the language picker opens"
+    );
+
+    let reader = installer
+        .split_once("Function ReadLanguagePreference")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    assert!(reader.contains("language"));
+    assert!(reader.contains(r#"$\"language$\": $\"pt-BR$\""#));
+    assert!(reader.contains(r#"$\"language$\":$\"pt-BR$\""#));
+    assert!(reader.contains(r#"$\"language$\": $\"en-US$\""#));
+    assert!(reader.contains(r#"$\"language$\":$\"en-US$\""#));
 }
 
 #[test]

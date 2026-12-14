@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use telefs_core::cache::Cache;
 use telefs_core::crypto::KeyStore;
+use telefs_core::db::Db;
 use telefs_core::error::{CoreError, Result as CoreResult};
 use telefs_ipc::protocol::{DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute};
@@ -69,10 +71,38 @@ pub fn save_drives(path: &Path, drives: &[DriveRecord]) -> Result<(), String> {
 
 /// Config every mounted volume is opened with. `boot_id` lets core notice a reboot and mark
 /// unflushed data `unverified` instead of uploading possibly damaged bytes.
-pub fn volume_config(cache_limit: u64) -> telefs_core::volume::VolumeConfig {
+pub fn cache_dir_for_drive(options: &DriveOptions, root: &Path, drive_id: &str) -> PathBuf {
+    options
+        .cache_dir
+        .as_deref()
+        .map(|base| PathBuf::from(base).join(drive_id))
+        .unwrap_or_else(|| root.join("cache"))
+}
+
+pub fn cache_dirty_bytes(options: &DriveOptions, root: &Path, drive_id: &str) -> CoreResult<u64> {
+    let db_path = root.join("catalog.db");
+    if !db_path.is_file() {
+        return Ok(0);
+    }
+    let db = Db::open(&db_path)?;
+    let cache = Cache::open(
+        db,
+        cache_dir_for_drive(options, root, drive_id),
+        options.cache_limit,
+    )?;
+    Ok(cache.stats()?.dirty_bytes)
+}
+
+pub fn volume_config(
+    options: &DriveOptions,
+    root: &Path,
+    drive_id: &str,
+) -> telefs_core::volume::VolumeConfig {
     telefs_core::volume::VolumeConfig {
-        cache_limit,
-        staging_limit: Some(staging_limit(cache_limit)),
+        cache_limit: options.cache_limit,
+        staging_limit: Some(staging_limit(options.cache_limit)),
+        read_cache: options.read_cache,
+        cache_dir: Some(cache_dir_for_drive(options, root, drive_id)),
         sparse: Some(telefs_sparse::platform()),
         boot_id: telefs_boot::current_boot_id(),
         ..Default::default()
@@ -131,6 +161,8 @@ mod tests {
                 mount_point: "X:".into(),
                 label: "L".into(),
                 cache_limit: 10,
+                read_cache: true,
+                cache_dir: None,
                 auto_mount: true,
             },
             encrypted: false,
@@ -176,8 +208,13 @@ mod tests {
     /// passes the boot id; without it the check silently never runs.
     #[test]
     fn volumes_are_opened_with_the_current_boot_id() {
-        let cfg = volume_config(5);
+        let mut drive = rec("volume-config");
+        drive.options.cache_limit = 5;
+        let root = Path::new("volume-config-root");
+        let cfg = volume_config(&drive.options, root, &drive.id);
         assert_eq!(cfg.cache_limit, 5);
+        assert!(cfg.read_cache);
+        assert_eq!(cfg.cache_dir, Some(root.join("cache")));
         match (cfg.boot_id.as_deref(), telefs_boot::current_boot_id()) {
             (Some(configured), Some(current)) => {
                 assert!(telefs_core::boot::same_boot(configured, &current));
@@ -189,6 +226,45 @@ mod tests {
         }
         #[cfg(windows)]
         assert!(cfg.boot_id.is_some(), "Windows always has a boot id");
+    }
+
+    #[test]
+    fn custom_read_cache_uses_a_drive_specific_folder_and_can_be_disabled() {
+        let drive = DriveOptions {
+            mount_point: "T:".into(),
+            label: "TeleFS".into(),
+            cache_limit: 20,
+            read_cache: false,
+            cache_dir: Some(r"E:\TeleFS-cache".into()),
+            auto_mount: true,
+        };
+        let cfg = volume_config(&drive, Path::new("volume"), "drive-1");
+        assert!(!cfg.read_cache);
+        assert_eq!(
+            cfg.cache_dir,
+            Some(PathBuf::from(r"E:\TeleFS-cache\drive-1"))
+        );
+    }
+
+    #[test]
+    fn dirty_cache_data_is_counted_before_a_location_change() {
+        use telefs_core::catalog::{Catalog, ROOT_ID};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("volume");
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Db::open(&root.join("catalog.db")).unwrap();
+        let node = Catalog::new(db.clone()).create(ROOT_ID, "file").unwrap().id;
+        let cache = Cache::open(db, root.join("cache"), 10).unwrap();
+        cache.begin_dirty(node, 0, 0, 1).unwrap();
+        cache.mark_resident(node, &[0], 1).unwrap();
+        cache.write_bytes(node, 0, b"x").unwrap();
+
+        let drive = rec("dirty-cache");
+        assert_eq!(
+            cache_dirty_bytes(&drive.options, &root, &drive.id).unwrap(),
+            1
+        );
     }
 
     #[test]

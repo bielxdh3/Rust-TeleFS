@@ -20,6 +20,7 @@ Name "TeleFS"
 OutFile "${OUTPUT_DIR}\TeleFS-Setup-x64-${VERSION}-unsigned.exe"
 InstallDir ""
 RequestExecutionLevel user
+Var UiSettingsFile
 
 !define MUI_ABORTWARNING
 !define MUI_LANGDLL_ALWAYSSHOW
@@ -170,6 +171,15 @@ SectionEnd
 
 Function .onInit
   SetShellVarContext current
+  ReadEnvStr $UiSettingsFile "TELEFS_DATA_DIR"
+  StrCmp $UiSettingsFile "" read_ui_settings_appdata
+  StrCpy $UiSettingsFile "$UiSettingsFile\ui-settings.json"
+  Goto ui_settings_path_ready
+read_ui_settings_appdata:
+  StrCpy $UiSettingsFile "$APPDATA\TeleFS\ui-settings.json"
+ui_settings_path_ready:
+  Push $UiSettingsFile
+  Call ReadLanguagePreference
   !insertmacro MUI_LANGDLL_DISPLAY
   SetRegView 32
   ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
@@ -196,14 +206,7 @@ winfsp_missing:
   MessageBox MB_ICONINFORMATION|MB_OK "$(MSG_WINFSP)"
 winfsp_done:
   ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
-  ReadEnvStr $5 "TELEFS_DATA_DIR"
-  StrCmp $5 "" read_startup_preferences_appdata
-  StrCpy $5 "$5\ui-settings.json"
-  Goto read_startup_preferences
-read_startup_preferences_appdata:
-  StrCpy $5 "$APPDATA\TeleFS\ui-settings.json"
-read_startup_preferences:
-  Push $5
+  Push $UiSettingsFile
   Call ReadStartupPreference
   Pop $4
   ${If} $4 == "false"
@@ -229,6 +232,42 @@ autostart_disable:
     SectionSetFlags ${SecAutostart} $2
   ${EndIf}
 autostart_done:
+FunctionEnd
+
+Function ReadLanguagePreference
+  Pop $R0
+  IfFileExists "$R0" 0 read_ui_language_done
+  FileOpen $R1 "$R0" r
+  IfErrors read_ui_language_done
+  StrCpy $R4 "$\"language$\": $\"pt-BR$\""
+  StrCpy $R5 "$\"language$\":$\"pt-BR$\""
+  StrCpy $R6 "$\"language$\": $\"en-US$\""
+  StrCpy $R7 "$\"language$\":$\"en-US$\""
+read_ui_language_loop:
+  ClearErrors
+  FileRead $R1 $R2
+  IfErrors read_ui_language_close
+  ${StrStr} $R8 $R2 $R4
+  StrCmp $R8 "" read_ui_language_pt_compact
+  WriteRegStr HKCU "${MUI_LANGDLL_REGISTRY_KEY}" "${MUI_LANGDLL_REGISTRY_VALUENAME}" "${LANG_PORTUGUESEBR}"
+  Goto read_ui_language_close
+read_ui_language_pt_compact:
+  ${StrStr} $R8 $R2 $R5
+  StrCmp $R8 "" read_ui_language_en
+  WriteRegStr HKCU "${MUI_LANGDLL_REGISTRY_KEY}" "${MUI_LANGDLL_REGISTRY_VALUENAME}" "${LANG_PORTUGUESEBR}"
+  Goto read_ui_language_close
+read_ui_language_en:
+  ${StrStr} $R8 $R2 $R6
+  StrCmp $R8 "" read_ui_language_en_compact
+  WriteRegStr HKCU "${MUI_LANGDLL_REGISTRY_KEY}" "${MUI_LANGDLL_REGISTRY_VALUENAME}" "${LANG_ENGLISH}"
+  Goto read_ui_language_close
+read_ui_language_en_compact:
+  ${StrStr} $R8 $R2 $R7
+  StrCmp $R8 "" read_ui_language_loop
+  WriteRegStr HKCU "${MUI_LANGDLL_REGISTRY_KEY}" "${MUI_LANGDLL_REGISTRY_VALUENAME}" "${LANG_ENGLISH}"
+read_ui_language_close:
+  FileClose $R1
+read_ui_language_done:
 FunctionEnd
 
 Function ReadStartupPreference

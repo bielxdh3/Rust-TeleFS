@@ -3,15 +3,14 @@
 //! Rendering translates the model into egui controls and returns user actions. Agent work stays
 //! behind `Controller` and `Backend`; this module never talks to Telegram, WinFsp, or the pipe.
 
+use crate::i18n::{Lang, tr};
 use crate::model::{
     Action, Busy, Connection, Controller, Dialog, LoginMethod, LoginStep, Model, Page, Screen,
     ToastKind, TrayEntry, WinFsp,
 };
+use crate::tf;
 use crate::{
-    format, forms,
-    platform::PlatformRuntime,
-    settings::{LanguageChoice, ThemeChoice},
-    theme, widgets,
+    format, forms, platform::PlatformRuntime, settings::ThemeChoice, theme, widgets,
     worker::WorkerBackend,
 };
 use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, vec2};
@@ -68,6 +67,7 @@ impl ViewCache {
 /// Render one frame and return the actions the controller should dispatch after rendering.
 pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Vec<Action> {
     let ctx = ui.ctx().clone();
+    crate::i18n::set_lang(model.lang());
     if cache.theme != Some(model.prefs.theme) || cache.zoom != Some(model.prefs.zoom) {
         theme::apply(&ctx, model.prefs.theme, model.prefs.zoom);
         cache.theme = Some(model.prefs.theme);
@@ -76,29 +76,26 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
     cache.update_qr(&ctx, model.qr().map(|(url, _)| url));
     let mut actions = Vec::new();
 
-    let mut language = model.prefs.language;
-    ui.horizontal(|ui| {
-        egui::ComboBox::from_label("Language / Idioma")
-            .selected_text(language.display_name())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut language,
-                    LanguageChoice::EnglishUnitedStates,
-                    "English (United States) · en-US",
-                );
-                ui.selectable_value(
-                    &mut language,
-                    LanguageChoice::PortugueseBrazil,
-                    "Português (Brasil) · pt-BR",
-                );
-            });
-    });
-    if language != model.prefs.language {
-        actions.push(Action::SetLanguage(language));
+    // First run and Settings have their own language choices; keep the global picker available
+    // on login and the other pages for portable installs.
+    if model.prefs.setup_done && model.page != Page::Settings {
+        let mut language = model.lang();
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_label("Language / Idioma")
+                .selected_text(format!("{} · {}", language.native_name(), language.code()))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut language, Lang::EnUs, "English (US) · en-US");
+                    ui.selectable_value(&mut language, Lang::PtBr, "Português (Brasil) · pt-BR");
+                });
+        });
+        if language != model.lang() {
+            actions.push(Action::SetLanguage(language));
+        }
+        ui.add_space(theme::space::S);
     }
-    ui.add_space(theme::space::S);
 
     match model.screen() {
+        Screen::Welcome => render_welcome(ui, model, &mut actions),
         Screen::Connecting => render_connection(ui, model, &mut actions, false),
         Screen::Offline => render_connection(ui, model, &mut actions, true),
         Screen::Loading => render_loading(ui),
@@ -109,6 +106,100 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
     render_dialog(&ctx, model, &mut actions);
     render_toasts(&ctx, model, &mut actions);
     actions
+}
+
+/// A language picker: one button per language, each named in its own language.
+fn language_buttons(ui: &mut egui::Ui, current: crate::i18n::Lang, actions: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        for lang in crate::i18n::Lang::ALL {
+            let response = ui.selectable_label(lang == current, lang.native_name());
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::accesskit::Role::RadioButton,
+                    true,
+                    lang == current,
+                    lang.native_name(),
+                )
+            });
+            if response.clicked() && lang != current {
+                actions.push(Action::SetLanguage(lang));
+            }
+        }
+    });
+}
+
+/// The button that turns start-with-Windows off for good (or back on, after an opt-out).
+fn autostart_choice(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    if !model.prefs.start_with_windows {
+        widgets::small_muted(
+            ui,
+            "Starting with Windows is off. TeleFS will not turn it on again by itself.",
+        );
+        if widgets::button(
+            ui,
+            widgets::Kind::Secondary,
+            None,
+            "Start with Windows",
+            true,
+        )
+        .clicked()
+        {
+            actions.push(Action::SetAutostart(true));
+        }
+    } else if widgets::button(
+        ui,
+        widgets::Kind::Secondary,
+        None,
+        "Don't start with Windows",
+        true,
+    )
+    .clicked()
+    {
+        actions.push(Action::DeclineAutostart);
+    }
+}
+
+fn render_welcome(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+    ui.vertical_centered(|ui| {
+        ui.add_space((ui.available_height() * 0.08).max(20.0));
+        widgets::brand_mark(ui, 56.0);
+        ui.add_space(theme::space::M);
+        widgets::title(ui, "Welcome to TeleFS", 26.0);
+        ui.add_space(theme::space::L);
+        ui.scope(|ui| {
+            ui.set_max_width(560.0);
+            widgets::card(ui, |ui| {
+                widgets::title(ui, "Choose your language", 18.0);
+                ui.add_space(theme::space::S);
+                language_buttons(ui, model.lang(), actions);
+                ui.add_space(theme::space::XS);
+                widgets::small_muted(ui, "You can change this later in Settings.");
+            });
+            ui.add_space(theme::space::M);
+            widgets::card(ui, |ui| {
+                widgets::title(ui, "Start with Windows", 18.0);
+                ui.add_space(theme::space::XS);
+                widgets::muted(
+                    ui,
+                    "TeleFS starts with Windows by default, so your drives are ready when you sign in.",
+                );
+                ui.add_space(theme::space::M);
+                autostart_choice(ui, model, actions);
+            });
+        });
+        ui.add_space(theme::space::L);
+        if widgets::button(
+            ui,
+            widgets::Kind::Primary,
+            None,
+            "Get started",
+            true,
+        )
+        .clicked()
+        {
+            actions.push(Action::FinishSetup);
+        }
+    });
 }
 
 fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>, offline: bool) {
@@ -236,9 +327,10 @@ fn render_login(
 }
 
 fn login_method_button(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
-    let response = ui.selectable_label(selected, label);
+    let label = tr(label);
+    let response = ui.selectable_label(selected, label.as_ref());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::accesskit::Role::Tab, true, selected, label)
+        egui::WidgetInfo::selected(egui::accesskit::Role::Tab, true, selected, label.as_ref())
     });
     response.clicked()
 }
@@ -256,7 +348,7 @@ fn render_qr_step(ui: &mut egui::Ui, model: &Model, cache: &ViewCache, actions: 
             if let Some((_, seconds)) = model.qr() {
                 widgets::badge(
                     ui,
-                    &format!("Expires in {}", format::duration_secs(seconds as u64)),
+                    &tf!("Expires in {}", format::duration_secs(seconds as u64)),
                     widgets::Tone::Warning,
                 );
                 if seconds == 0 || model.qr_stale() {
@@ -358,7 +450,7 @@ fn render_phone_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Act
 fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
     widgets::title(ui, "Enter the Telegram code", 18.0);
     if let Some(phone) = model.login.code_sent_to.as_ref() {
-        widgets::muted(ui, format!("We sent a code to {}.", mask_phone(&phone.0)));
+        widgets::muted(ui, tf!("We sent a code to {}.", mask_phone(&phone.0)));
     } else {
         widgets::muted(ui, "Enter the latest code Telegram sent to your account.");
     }
@@ -408,10 +500,7 @@ fn render_password_step(
     );
     if let Some(hint) = hint.filter(|h| !h.trim().is_empty()) {
         ui.add_space(theme::space::XS);
-        widgets::small_muted(
-            ui,
-            format!("Telegram password hint: {}", short_error(&hint)),
-        );
+        widgets::small_muted(ui, tf!("Telegram password hint: {}", short_error(&hint)));
     }
     ui.add_space(theme::space::M);
     widgets::field(
@@ -451,7 +540,7 @@ fn mask_phone(phone: &str) -> String {
     if digits.len() < 5 {
         return "your phone".into();
     }
-    format!("phone ending in {}", &digits[digits.len() - 4..])
+    tf!("phone ending in {}", &digits[digits.len() - 4..])
 }
 
 fn short_error(message: &str) -> String {
@@ -617,7 +706,7 @@ fn render_sidebar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>, h
                             ui.add_space(theme::space::S);
                             widgets::small_muted(
                                 ui,
-                                format!(
+                                tf!(
                                     "Agent {}",
                                     model
                                         .agent
@@ -629,7 +718,7 @@ fn render_sidebar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>, h
                                 widgets::badge(ui, "Online", widgets::Tone::Success);
                                 widgets::small_muted(
                                     ui,
-                                    format!(
+                                    tf!(
                                         "{} drive{}",
                                         model.drives.len(),
                                         if model.drives.len() == 1 { "" } else { "s" }
@@ -862,7 +951,7 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                     .mounted_at
                     .as_deref()
                     .unwrap_or(&drive.options.mount_point);
-                widgets::small_muted(ui, format!("{}  ·  {}", mount, drive.options.label));
+                widgets::small_muted(ui, tf!("{}  ·  {}", mount, drive.options.label));
                 if let Some(error) = drive
                     .last_error
                     .as_deref()
@@ -901,7 +990,7 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
             ui.vertical(|ui| {
                 widgets::muted(
                     ui,
-                    format!(
+                    tf!(
                         "{} of {} used",
                         format::bytes(transfer.cache_used),
                         format::bytes(cache_limit)
@@ -910,7 +999,7 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 if transfer.cache_dirty_bytes > 0 {
                     widgets::small_muted(
                         ui,
-                        format!(
+                        tf!(
                             "{} awaiting remote confirmation",
                             format::bytes(transfer.cache_dirty_bytes)
                         ),
@@ -1064,7 +1153,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 card_width,
                 "FAILED",
                 total.failed.to_string(),
-                format!("{} failed", format::bytes(total.failed_bytes)),
+                tf!("{} failed", format::bytes(total.failed_bytes)),
                 if total.failed > 0 {
                     widgets::Tone::Danger
                 } else {
@@ -1091,7 +1180,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 widgets::title(ui, &drive.name, 18.0);
                 widgets::badge(
                     ui,
-                    format!("{} pending", stats.staged + stats.queued + stats.uploading).as_str(),
+                    tf!("{} pending", stats.staged + stats.queued + stats.uploading).as_str(),
                     if stats.uploading > 0 {
                         widgets::Tone::Accent
                     } else {
@@ -1119,7 +1208,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         ui.add(egui::Spinner::new());
                         widgets::muted(
                             ui,
-                            format!(
+                            tf!(
                                 "Uploading {} file{}",
                                 stats.uploading,
                                 if stats.uploading == 1 { "" } else { "s" }
@@ -1130,7 +1219,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     }
                     widgets::small_muted(
                         ui,
-                        format!(
+                        tf!(
                             "{} pending · {} dirty cache data",
                             format::bytes(stats.pending_bytes),
                             format::bytes(stats.cache_dirty_bytes)
@@ -1315,10 +1404,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 {
                     actions.push(Action::ClearSelectedChats);
                 }
-                widgets::small_muted(
-                    ui,
-                    format!("{} selected", model.selected_import_chats.len()),
-                );
+                widgets::small_muted(ui, tf!("{} selected", model.selected_import_chats.len()));
             });
             egui::ScrollArea::vertical()
                 .max_height(220.0)
@@ -1328,7 +1414,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                             model.imported_chats.iter().any(|saved| saved.id == chat.id);
                         let busy = model.is_busy(&Busy::ChatImport(chat.id));
                         let mut selected = model.selected_import_chats.contains(&chat.id);
-                        let label = format!("{} ({})", chat.title, chat_kind_label(chat.kind));
+                        let label = tf!("{} ({})", chat.title, tr(chat_kind_label(chat.kind)));
                         ui.add_enabled_ui(!already_imported && !busy, |ui| {
                             if ui.checkbox(&mut selected, label).changed() {
                                 actions.push(Action::SetImportChatSelected {
@@ -1466,7 +1552,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                             MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS,
                         )
                         .step_by(1.0)
-                        .text("Snapshot interval"),
+                        .text(tr("Snapshot interval")),
                     );
                     if response.changed() {
                         ui.data_mut(|data| data.insert_temp(pending_id, interval));
@@ -1508,7 +1594,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             if let Some(snapshot) = snapshot {
                 widgets::muted(
                     ui,
-                    format!(
+                    tf!(
                         "Latest snapshot: {} · remote catalog",
                         format::bytes(snapshot.size)
                     ),
@@ -1552,7 +1638,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                 .iter()
                                 .find(|chat| chat.id == route.chat_id)
                                 .map(|chat| chat.title.clone())
-                                .unwrap_or_else(|| format!("Channel {}", route.channel_id));
+                                .unwrap_or_else(|| tf!("Channel {}", route.channel_id));
                             widgets::muted(ui, format!("{} → {}", route.folder, channel_name));
                             if widgets::button(
                                 ui,
@@ -1641,7 +1727,7 @@ fn snapshot_interval_label(seconds: u64) -> String {
         900 => "Every 15 minutes".into(),
         3_600 => "Every hour".into(),
         86_400 => "Every 24 hours".into(),
-        _ => format!("Every {}", format::duration_secs(seconds)),
+        _ => tf!("Every {}", format::duration_secs(seconds)),
     }
 }
 
@@ -1675,17 +1761,21 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         ui.add_space(theme::space::M);
         ui.horizontal(|ui| {
             let mut selected = model.prefs.theme;
-            egui::ComboBox::from_label("Theme")
-                .selected_text(theme_label(selected))
+            egui::ComboBox::from_label(tr("Theme"))
+                .selected_text(tr(theme_label(selected)))
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut selected, ThemeChoice::System, "System");
-                    ui.selectable_value(&mut selected, ThemeChoice::Light, "Light");
-                    ui.selectable_value(&mut selected, ThemeChoice::Dark, "Dark");
+                    ui.selectable_value(&mut selected, ThemeChoice::System, tr("System"));
+                    ui.selectable_value(&mut selected, ThemeChoice::Light, tr("Light"));
+                    ui.selectable_value(&mut selected, ThemeChoice::Dark, tr("Dark"));
                 });
             if selected != model.prefs.theme {
                 actions.push(Action::SetTheme(selected));
             }
         });
+        ui.add_space(theme::space::S);
+        widgets::small_muted(ui, "Language");
+        language_buttons(ui, model.lang(), actions);
+        ui.add_space(theme::space::S);
         let mut zoom = model.prefs.zoom;
         ui.horizontal(|ui| {
             let response = ui.add(
@@ -1693,7 +1783,7 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     &mut zoom,
                     *crate::settings::ZOOM_RANGE.start()..=*crate::settings::ZOOM_RANGE.end(),
                 )
-                .text("Interface size")
+                .text(tr("Interface size"))
                 .suffix("×"),
             );
             if response.changed() {
@@ -1739,12 +1829,14 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             ui,
             &mut autostart,
             "Start TeleFS when I sign in to Windows",
-            Some("Choose whether TeleFS starts for this Windows user when they sign in."),
+            Some("On by default. Choose whether TeleFS starts for this Windows user at sign-in; turning it off removes every startup entry TeleFS uses."),
         )
         .changed()
         {
             actions.push(Action::SetAutostart(autostart));
         }
+        ui.add_space(theme::space::S);
+        autostart_choice(ui, model, actions);
     });
     ui.add_space(theme::space::M);
 
@@ -1752,13 +1844,13 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         widgets::title(ui, "Drive cache and encryption", 18.0);
         widgets::muted(
             ui,
-            "Set a staging-cache limit and encryption separately for each drive from the Drives page.",
+            "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
         );
         ui.add_space(theme::space::S);
         if model.drives.is_empty() {
             widgets::small_muted(
                 ui,
-                "Add a drive to configure its cache limit and encryption key.",
+                "Add a drive to configure its read cache, cache location and encryption key.",
             );
         } else {
             for drive in &model.drives {
@@ -1794,7 +1886,7 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         ui.add_space(theme::space::S);
         widgets::small_muted(
             ui,
-            "The current agent controls cache size and usage. Cache location, direct upload mode, and preview generation are not exposed in this protocol version.",
+            "The cache settings apply the next time the drive is mounted.",
         );
     });
     ui.add_space(theme::space::M);
@@ -1904,7 +1996,7 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             .agent
             .as_ref()
             .map_or("Waiting for agent".to_owned(), |a| {
-                format!("{} · protocol {}", a.agent_version, a.protocol)
+                tf!("{} · protocol {}", a.agent_version, a.protocol)
             });
         metric_inline(ui, "Agent", version);
         if let Some(agent) = &model.agent {
@@ -1912,7 +2004,7 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             metric_inline(
                 ui,
                 "Mounts",
-                format!("{} of {} drives", agent.mounted, agent.drives),
+                tf!("{} of {} drives", agent.mounted, agent.drives),
             );
         }
         ui.horizontal(|ui| {
@@ -2009,6 +2101,15 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
 
 fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Action>) {
     let free_letters = model.env.free_letters.clone();
+    let drive_settings_mounted = model.dialog.as_ref().is_some_and(|dialog| {
+        let Dialog::DriveSettings { drive, .. } = dialog else {
+            return false;
+        };
+        model
+            .drives
+            .iter()
+            .any(|d| d.id == *drive && d.state == DriveState::Mounted)
+    });
     let available_channels: Vec<_> = model
         .available_chats
         .iter()
@@ -2044,18 +2145,50 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                 match dialog {
                     Dialog::AddDrive(form) => add_drive_dialog(ui, form, &free_letters, busy, actions),
                     Dialog::RemoveDrive { name, .. } => {
-                        widgets::muted(ui, format!("Remove {name} from this computer?"));
+                        widgets::muted(ui, tf!("Remove {} from this computer?", name));
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "Only the local drive registration is removed. Cached or unconfirmed files are preserved, and remote Telegram messages are not deleted.");
                         dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
                     }
-                    Dialog::DriveSettings { cache_gb, error, .. } => {
-                        widgets::muted(ui, "Choose the maximum local staging cache for this drive.");
+                    Dialog::DriveSettings {
+                        cache_gb,
+                        read_cache,
+                        cache_dir,
+                        error,
+                        ..
+                    } => {
+                        widgets::muted(ui, "Choose the maximum local cache size for this drive.");
                         ui.add_space(theme::space::M);
-                        ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text("Staging cache limit").suffix(" GB"));
+                        ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text(tr("Local cache size")).suffix(" GB"));
                         widgets::small_muted(ui, "Dirty data waiting for remote confirmation is never evicted silently.");
+                        ui.add_space(theme::space::S);
+                        ui.add_enabled_ui(!drive_settings_mounted, |ui| {
+                            ui.checkbox(read_cache, tr("Enable read cache"));
+                            widgets::field(
+                                ui,
+                                "Cache folder",
+                                cache_dir,
+                                r"D:\TeleFS\Cache",
+                                false,
+                                4096,
+                            );
+                        });
+                        widgets::small_muted(
+                            ui,
+                            if cache_dir.trim().is_empty() {
+                                "Leave blank to use this drive's default cache folder."
+                            } else {
+                                "Each drive keeps its cache in a separate subfolder here."
+                            },
+                        );
+                        if drive_settings_mounted {
+                            widgets::small_muted(
+                                ui,
+                                "The drive must be unmounted before changing read-cache settings.",
+                            );
+                        }
                         if let Some(error) = error { error_message(ui, error); }
-                        dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save cache limit", busy, false);
+                        dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save cache settings", busy, false);
                     }
                     Dialog::Unlock { password, error, .. } => {
                         widgets::muted(ui, "Enter the password for this drive's encryption key.");
@@ -2071,7 +2204,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::M);
                         widgets::field(ui, "New encryption password", &mut password.0, &forms::password_hint(), true, 256);
                         widgets::field(ui, "Confirm password", &mut confirm.0, "Enter it again", true, 256);
-                        ui.checkbox(understood, "I understand that losing this password can make encrypted files unreadable.");
+                        ui.checkbox(understood, tr("I understand that losing this password can make encrypted files unreadable."));
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitEnableEncryption, "Enable encryption", busy, false);
                     }
@@ -2090,7 +2223,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
                     }
                     Dialog::Restore { drive, name } => {
-                        widgets::muted(ui, format!("Restore the newest remote catalog snapshot into {name}?"));
+                        widgets::muted(ui, tf!("Restore the newest remote catalog snapshot into {}?", name));
                         ui.add_space(theme::space::S);
                         widgets::small_muted(ui, "The drive must be stopped. This replaces the local catalog state; unconfirmed local files are preserved for recovery.");
                         let uncertain = model.restore_uncertain.contains(drive.as_str());
@@ -2134,13 +2267,13 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                     .iter()
                                     .find(|chat| chat.id == id)
                                     .map(|chat| chat.title.clone())
-                                    .unwrap_or_else(|| format!("Unavailable channel {id}"))
+                                    .unwrap_or_else(|| tf!("Unavailable channel {}", id))
                             })
-                            .unwrap_or_else(|| "Drive primary channel".into());
-                        egui::ComboBox::new(("folder-route-channel", drive.clone()), "Upload channel")
+                            .unwrap_or_else(|| tr("Drive primary channel").into_owned());
+                        egui::ComboBox::new(("folder-route-channel", drive.clone()), tr("Upload channel"))
                             .selected_text(selected_channel)
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(chat_id, None, "Drive primary channel");
+                                ui.selectable_value(chat_id, None, tr("Drive primary channel"));
                                 for chat in &available_channels {
                                     ui.selectable_value(chat_id, Some(chat.id), &chat.title);
                                 }
@@ -2176,7 +2309,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, "Stop the background agent? The desktop window will close after the request completes.");
                         if *pending_files > 0 {
                             ui.add_space(theme::space::S);
-                            widgets::banner(ui, widgets::Tone::Danger, widgets::icon::WARNING, "Uploads are still pending", &format!("{} files · {} not yet confirmed remotely", pending_files, format::bytes(*pending_bytes)), |_| {});
+                            widgets::banner(ui, widgets::Tone::Danger, widgets::icon::WARNING, "Uploads are still pending", &tf!("{} files · {} not yet confirmed", pending_files, format::bytes(*pending_bytes)), |_| {});
                         }
                         dialog_buttons(ui, actions, Action::ConfirmStopAgent, "Stop agent", busy, true);
                     }
@@ -2212,7 +2345,7 @@ fn add_drive_dialog(
     );
     widgets::small_muted(
         ui,
-        format!("Drive names may use up to {} UTF-8 bytes.", forms::MAX_NAME),
+        tf!("Drive names may use up to {} UTF-8 bytes.", forms::MAX_NAME),
     );
     widgets::field(
         ui,
@@ -2227,7 +2360,7 @@ fn add_drive_dialog(
     ui.horizontal(|ui| {
         let letter_selected = matches!(form.target, forms::MountTarget::Letter(_));
         if ui
-            .selectable_label(letter_selected, "Drive letter")
+            .selectable_label(letter_selected, tr("Drive letter"))
             .clicked()
             && let Some(letter) =
                 forms::suggest_letter(free_letters).or_else(|| form_letter(&form.target))
@@ -2236,7 +2369,7 @@ fn add_drive_dialog(
         }
         let folder_selected = matches!(form.target, forms::MountTarget::Folder(_));
         if ui
-            .selectable_label(folder_selected, "Empty folder")
+            .selectable_label(folder_selected, tr("Empty folder"))
             .clicked()
         {
             form.target = forms::MountTarget::Folder(String::new());
@@ -2245,7 +2378,7 @@ fn add_drive_dialog(
     match &mut form.target {
         forms::MountTarget::Letter(letter) => {
             ui.horizontal(|ui| {
-                egui::ComboBox::new("drive-letter", "Available drive letter")
+                egui::ComboBox::new("drive-letter", tr("Available drive letter"))
                     .selected_text(format!("{letter}:", letter = *letter))
                     .show_ui(ui, |ui| {
                         let current = *letter;
@@ -2259,6 +2392,9 @@ fn add_drive_dialog(
                         }
                     });
             });
+            if let Some(note) = forms::letter_note(free_letters, *letter) {
+                widgets::small_muted(ui, note);
+            }
             if free_letters.is_empty() {
                 widgets::small_muted(
                     ui,
@@ -2281,23 +2417,33 @@ fn add_drive_dialog(
     }
     ui.add_space(theme::space::S);
     ui.horizontal(|ui| {
-        ui.label("Staging cache");
+        ui.label(tr("Local cache size"));
         ui.add(
             egui::Slider::new(
                 &mut form.cache_gb,
                 *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
             )
-            .text("Staging cache limit")
+            .text(tr("Local cache size"))
             .suffix(" GB"),
         );
     });
     ui.checkbox(
         &mut form.auto_mount,
-        "Mount automatically when the agent starts",
+        tr("Mount automatically when the agent starts"),
     );
+    if !form.auto_mount {
+        widgets::banner(
+            ui,
+            widgets::Tone::Danger,
+            widgets::icon::WARNING,
+            "Automatic mounting is off",
+            "Automatic mounting is off. After every restart your drive stays disconnected until you mount it by hand.",
+            |_| {},
+        );
+    }
     ui.checkbox(
         &mut form.use_existing_channel,
-        "Advanced: use an existing marked channel",
+        tr("Advanced: use an existing marked channel"),
     );
     if form.use_existing_channel {
         widgets::field(ui, "Channel ID", &mut form.channel_id, "-100…", false, 32);
@@ -2501,9 +2647,21 @@ impl eframe::App for DesktopApp {
                 continue;
             }
             let what = effect_name(&effect);
-            let autostart_changed = matches!(effect, crate::model::Effect::SetAutostart(_));
+            let turned_off = effect == crate::model::Effect::DisableAutostart;
+            let autostart_changed = turned_off
+                || matches!(
+                    effect,
+                    crate::model::Effect::SetAutostart(_)
+                        | crate::model::Effect::EnableAutostartByDefault
+                );
             match self.platform.perform(effect) {
-                Ok(Some(env)) => self.controller.model.set_environment(env),
+                Ok(Some(env)) => {
+                    let still_on = env.autostart;
+                    self.controller.model.set_environment(env);
+                    if turned_off {
+                        self.controller.model.autostart_off_checked(still_on);
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => {
                     if autostart_changed {
@@ -2526,6 +2684,8 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         crate::model::Effect::OpenUrl(_) => "open the link",
         crate::model::Effect::CopyText(_) => "copy the diagnostics",
         crate::model::Effect::SetAutostart(_) => "change Windows sign-in startup",
+        crate::model::Effect::DisableAutostart => "turn off starting with Windows",
+        crate::model::Effect::EnableAutostartByDefault => "change Windows sign-in startup",
         crate::model::Effect::SaveSettings(_) => "save window settings",
         crate::model::Effect::StartAgent => "start the background agent",
         crate::model::Effect::Reconnect => "reconnect to the agent",
@@ -2602,28 +2762,25 @@ mod tests {
         state.model.connection = Connection::Offline {
             reason: "The local agent is not responding.".into(),
         };
+        state.model.prefs.lang = Some(Lang::EnUs);
         let mut harness = harness_for(state, vec2(860.0, 620.0));
 
         let language = harness.get_by_label("Language / Idioma");
-        let chosen_language = match harness.state().model.prefs.language {
-            LanguageChoice::EnglishUnitedStates => LanguageChoice::PortugueseBrazil,
-            LanguageChoice::PortugueseBrazil => LanguageChoice::EnglishUnitedStates,
-        };
         assert!(
             language.rect().right() <= harness.ctx.content_rect().right(),
-            "language selector extends past the first-run window"
+            "language selector extends past the portable login window"
         );
         language.click();
         harness.run();
-        harness.get_by_label(chosen_language.display_name()).click();
+        harness.get_by_label("Português (Brasil) · pt-BR").click();
         harness.run();
 
-        assert_eq!(harness.state().model.prefs.language, chosen_language);
+        assert_eq!(harness.state().model.prefs.lang, Some(Lang::PtBr));
         assert!(
             harness
                 .state()
                 .actions
-                .contains(&Action::SetLanguage(chosen_language))
+                .contains(&Action::SetLanguage(Lang::PtBr))
         );
     }
 
@@ -3083,6 +3240,8 @@ mod tests {
                 mount_point: "X:".into(),
                 label: "TeleFS".into(),
                 cache_limit: 1_000_000_000,
+                read_cache: true,
+                cache_dir: None,
                 auto_mount: false,
             },
             encrypted: false,
@@ -3179,6 +3338,8 @@ mod tests {
                 mount_point: "X:".into(),
                 label: "TeleFS".into(),
                 cache_limit: 1_000_000_000,
+                read_cache: true,
+                cache_dir: None,
                 auto_mount: false,
             },
             encrypted: false,
@@ -3381,6 +3542,8 @@ mod tests {
                 mount_point: "X:".into(),
                 label: "TeleFS".into(),
                 cache_limit: 10_000_000_000,
+                read_cache: true,
+                cache_dir: None,
                 auto_mount: true,
             },
             encrypted: false,
@@ -3551,5 +3714,128 @@ mod tests {
             field.accesskit_node().placeholder(),
             Some("At least 6 characters")
         );
+    }
+
+    fn pt(mut state: TestUi) -> TestUi {
+        state.model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+        state
+    }
+
+    #[test]
+    fn the_first_run_screen_offers_language_and_a_normal_size_opt_out_button() {
+        let mut state = logged_in_ui();
+        state.model.prefs = crate::settings::UiPrefs::first_run();
+        let mut harness = harness_for(state, vec2(1_080.0, 800.0));
+        harness.get_by_label("Welcome to TeleFS");
+        let optout = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Don't start with Windows");
+        assert!(optout.rect().height() >= 28.0, "{:?}", optout.rect());
+        harness.get_by_label("English (US)");
+        harness.get_by_label("Português (Brasil)").click();
+        harness.run_steps(4);
+        assert_eq!(
+            harness.state().model.prefs.lang,
+            Some(crate::i18n::Lang::PtBr)
+        );
+        // the screen is now in Portuguese
+        harness.get_by_label("Bem-vindo ao TeleFS");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Não quero iniciar com o Windows",
+        );
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Começar")
+            .click();
+        harness.run_steps(4);
+        assert!(harness.state().model.prefs.setup_done);
+    }
+
+    #[test]
+    fn settings_show_the_opt_out_button_in_both_languages_and_it_declines() {
+        for (lang, label) in [
+            (crate::i18n::Lang::EnUs, "Don't start with Windows"),
+            (crate::i18n::Lang::PtBr, "Não quero iniciar com o Windows"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Settings;
+            state.model.prefs.lang = Some(lang);
+            let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, label)
+                .click();
+            harness.run_steps(4);
+            assert!(!harness.state().model.prefs.start_with_windows, "{label}");
+        }
+    }
+
+    #[test]
+    fn the_whole_main_window_speaks_portuguese() {
+        let mut state = pt(logged_in_ui());
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        let harness = harness_for(state, vec2(1_080.0, 900.0));
+        harness.get_by_label("Adicionar drive");
+        harness.get_by_label("Transferências");
+        harness.get_by_label("Abrir no Explorer");
+        assert_eq!(harness.query_all_by_label("Add drive").count(), 0);
+    }
+
+    #[test]
+    fn the_new_drive_form_defaults_to_t_explains_a_taken_t_and_warns_when_auto_mount_is_off() {
+        let mut state = pt(logged_in_ui());
+        state.model.env.free_letters = vec!['D', 'U'];
+        state.model.dialog = Some(Dialog::AddDrive(crate::forms::AddDriveForm::new(&[
+            'D', 'U',
+        ])));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("T: já está em uso");
+        harness.get_by_label_contains("sugerimos U:");
+        assert_eq!(
+            harness
+                .query_all_by_label_contains("montagem automática está desligada")
+                .count(),
+            0
+        );
+        if let Some(Dialog::AddDrive(form)) = &mut harness.state_mut().model.dialog {
+            form.auto_mount = false;
+        }
+        harness.run_steps(4);
+        assert!(
+            harness
+                .query_all_by_label_contains("montagem automática está desligada")
+                .count()
+                >= 1
+        );
+    }
+
+    #[test]
+    fn drive_settings_expose_read_cache_toggle_size_and_location() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_label("Enable read cache");
+        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size");
+        harness.get_by_label("Cache folder");
+    }
+
+    #[test]
+    fn every_page_title_and_tray_entry_changes_language() {
+        let mut state = pt(logged_in_ui());
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let menu = {
+            crate::i18n::set_lang(state.model.lang());
+            let m = state.model.tray_menu();
+            crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+            m
+        };
+        let labels: Vec<_> = menu.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels.first(), Some(&"Abrir o TeleFS"));
+        assert!(labels.contains(&"Montar Drive a"), "{labels:?}");
+        assert_eq!(labels.last(), Some(&"Sair do TeleFS"));
     }
 }

@@ -1,11 +1,11 @@
-//! Desktop preferences (theme, zoom, tray behaviour, and language) plus the persisted choice for
-//! Windows sign-in startup. Drive settings live in the agent; startup is applied through the
-//! current user's Run key.
+//! Preferences that belong to the window only (theme, zoom, tray behaviour). Drive settings live
+//! in the agent; start-with-Windows lives in the registry.
 //!
 //! Stored as JSON next to the agent's files (`%APPDATA%\TeleFS\ui-settings.json`), written to a
 //! temporary file and renamed, with the previous version kept as `.bak` so a torn write or a
 //! corrupted file never loses the preferences.
 
+use crate::i18n::Lang;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -18,55 +18,12 @@ pub enum ThemeChoice {
     Dark,
 }
 
-/// Language selected for the desktop UI and stored in `ui-settings.json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LanguageChoice {
-    #[serde(rename = "en-US")]
-    EnglishUnitedStates,
-    #[serde(rename = "pt-BR")]
-    PortugueseBrazil,
-}
-
-impl LanguageChoice {
-    /// Choose Brazilian Portuguese for Portuguese Windows UI languages; use English otherwise.
-    fn from_windows_ui_language(language: u16) -> Self {
-        if language & 0x03ff == 0x16 {
-            Self::PortugueseBrazil
-        } else {
-            Self::EnglishUnitedStates
-        }
-    }
-
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::EnglishUnitedStates => "English (United States) · en-US",
-            Self::PortugueseBrazil => "Português (Brasil) · pt-BR",
-        }
-    }
-}
-
-impl Default for LanguageChoice {
-    fn default() -> Self {
-        #[cfg(windows)]
-        {
-            // SAFETY: this Windows API has no arguments and returns the current user's UI LANGID.
-            let language = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
-            Self::from_windows_ui_language(language)
-        }
-        #[cfg(not(windows))]
-        {
-            Self::EnglishUnitedStates
-        }
-    }
-}
-
 /// Interface zoom on top of the monitor's own scale factor.
 pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.8..=2.0;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
-    pub language: LanguageChoice,
     pub theme: ThemeChoice,
     pub zoom: f32,
     /// Closing the window keeps TeleFS in the notification area.
@@ -75,25 +32,56 @@ pub struct UiPrefs {
     pub tray_hint_shown: bool,
     /// Start the agent when the window cannot reach it.
     pub start_agent: bool,
-    /// Whether TeleFS should start at Windows sign-in; persisted alongside other UI preferences.
+    /// Interface language; `None` follows the Windows display language.
+    #[serde(rename = "language")]
+    pub lang: Option<Lang>,
+    /// Start TeleFS with Windows (on by default). `false` is the person's opt-out, which nothing
+    /// switches back on by itself; the installer reads it too.
     pub start_with_windows: bool,
+    /// The first-run screen (language, start with Windows) was completed. Files written by
+    /// earlier versions have no such field and count as done.
+    pub setup_done: bool,
 }
 
 impl Default for UiPrefs {
     fn default() -> Self {
         Self {
-            language: LanguageChoice::default(),
             theme: ThemeChoice::System,
             zoom: 1.0,
             close_to_tray: true,
             tray_hint_shown: false,
             start_agent: true,
-            start_with_windows: false,
+            lang: None,
+            start_with_windows: true,
+            setup_done: true,
         }
     }
 }
 
 impl UiPrefs {
+    /// What a PC that never ran TeleFS starts with: the first-run screen comes first.
+    pub fn first_run() -> Self {
+        Self {
+            setup_done: false,
+            ..Self::default()
+        }
+    }
+
+    /// On a first run, what the installer stored (its language page, an unchecked start-with-
+    /// Windows box) counts as the person's choice. Later runs ignore it: the settings file wins.
+    pub fn seeded_from_installer(mut self, language: Option<&str>, opted_out: bool) -> Self {
+        if self.setup_done {
+            return self;
+        }
+        if self.lang.is_none() {
+            self.lang = language.and_then(Lang::from_code);
+        }
+        if opted_out {
+            self.start_with_windows = false;
+        }
+        self
+    }
+
     /// Values a hand-edited file could put out of range are brought back into it.
     pub fn sanitized(mut self) -> Self {
         self.zoom = if self.zoom.is_finite() {
@@ -128,14 +116,14 @@ impl PrefsFile {
         &self.path
     }
 
-    /// Store installer choices while preserving the user's other UI preferences.
+    /// Store installer choices under the same keys as the UI while preserving other preferences.
     pub fn set_distribution_preferences(
         &self,
-        language: LanguageChoice,
+        language: Lang,
         start_with_windows: bool,
     ) -> std::io::Result<()> {
         let mut prefs = self.load();
-        prefs.language = language;
+        prefs.lang = Some(language);
         prefs.start_with_windows = start_with_windows;
         self.save(&prefs)
     }
@@ -144,7 +132,8 @@ impl PrefsFile {
         self.path.with_extension("json.bak")
     }
 
-    /// The saved preferences; the backup if the main file is unreadable; defaults otherwise.
+    /// The saved preferences; the backup if the main file is unreadable; the first-run state if
+    /// there is none.
     pub fn load(&self) -> UiPrefs {
         [self.path.clone(), self.backup()]
             .iter()
@@ -152,7 +141,7 @@ impl PrefsFile {
                 let bytes = std::fs::read(p).ok()?;
                 serde_json::from_slice::<UiPrefs>(&bytes).ok()
             })
-            .unwrap_or_default()
+            .unwrap_or_else(UiPrefs::first_run)
             .sanitized()
     }
 
@@ -191,15 +180,17 @@ mod tests {
     #[test]
     fn missing_file_gives_defaults_and_a_save_round_trips() {
         let (_d, f) = file();
-        assert_eq!(f.load(), UiPrefs::default());
+        assert_eq!(f.load(), UiPrefs::first_run());
+        assert!(!f.load().setup_done);
         let p = UiPrefs {
-            language: LanguageChoice::PortugueseBrazil,
             theme: ThemeChoice::Dark,
             zoom: 1.25,
             close_to_tray: false,
             tray_hint_shown: true,
             start_agent: false,
-            start_with_windows: true,
+            lang: Some(Lang::PtBr),
+            start_with_windows: false,
+            setup_done: true,
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);
@@ -243,83 +234,65 @@ mod tests {
     }
 
     #[test]
-    fn distribution_preferences_survive_a_settings_round_trip() {
+    fn files_from_earlier_versions_skip_the_first_run_screen() {
         let (_d, f) = file();
         std::fs::create_dir_all(f.path().parent().unwrap()).unwrap();
-        std::fs::write(
-            f.path(),
-            br#"{"theme":"dark","zoom":1.25,"language":"pt-BR","start_with_windows":false}"#,
-        )
+        std::fs::write(f.path(), br#"{"theme":"light"}"#).unwrap();
+        let p = f.load();
+        assert!(p.setup_done);
+        assert_eq!(p.lang, None);
+        assert!(p.start_with_windows);
+    }
+
+    #[test]
+    fn language_and_opt_out_are_stored_with_stable_names() {
+        let json = serde_json::to_string(&UiPrefs {
+            lang: Some(Lang::PtBr),
+            start_with_windows: false,
+            ..UiPrefs::default()
+        })
+        .unwrap();
+        assert!(json.contains(r#""language":"pt-BR""#), "{json}");
+        assert!(json.contains(r#""start_with_windows":false"#), "{json}");
+    }
+
+    #[test]
+    fn installer_preferences_use_ui_json_keys_and_preserve_other_settings() {
+        let (_d, f) = file();
+        f.save(&UiPrefs {
+            theme: ThemeChoice::Dark,
+            zoom: 1.25,
+            lang: Some(Lang::PtBr),
+            start_with_windows: false,
+            setup_done: false,
+            ..UiPrefs::first_run()
+        })
         .unwrap();
 
-        let prefs = f.load();
-        f.save(&prefs).unwrap();
+        f.set_distribution_preferences(Lang::EnUs, true).unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
-
-        assert_eq!(saved["language"], "pt-BR");
-        assert_eq!(saved["start_with_windows"], false);
+        assert_eq!(saved["language"], "en-US");
+        assert_eq!(saved["start_with_windows"], true);
         assert_eq!(saved["theme"], "dark");
-
-        f.set_distribution_preferences(LanguageChoice::EnglishUnitedStates, true)
-            .unwrap();
-        let updated: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
-        assert_eq!(updated["language"], "en-US");
-        assert_eq!(updated["start_with_windows"], true);
-        assert_eq!(updated["theme"], "dark");
+        assert_eq!(saved["zoom"], 1.25);
+        assert_eq!(saved["setup_done"], false);
+        assert!(saved.get("lang").is_none());
     }
 
     #[test]
-    fn supported_language_codes_round_trip_without_losing_other_preferences() {
-        let (_d, f) = file();
-        std::fs::create_dir_all(f.path().parent().unwrap()).unwrap();
-        for language in ["en-US", "pt-BR"] {
-            std::fs::write(
-                f.path(),
-                format!(r#"{{"theme":"dark","language":"{language}","start_with_windows":false}}"#),
-            )
-            .unwrap();
-            let prefs = f.load();
-            f.save(&prefs).unwrap();
-            let saved: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
-            assert_eq!(saved["language"], language);
-            assert_eq!(saved["start_with_windows"], false);
-            assert_eq!(saved["theme"], "dark");
-        }
-    }
-
-    #[test]
-    fn windows_language_id_maps_to_one_of_the_supported_choices() {
+    fn the_installers_choices_seed_only_the_first_run() {
+        let first = UiPrefs::first_run().seeded_from_installer(Some("pt-BR"), true);
+        assert_eq!(first.lang, Some(Lang::PtBr));
+        assert!(!first.start_with_windows);
+        let junk = UiPrefs::first_run().seeded_from_installer(Some("xx"), false);
+        assert_eq!(junk.lang, None);
+        assert!(junk.start_with_windows);
+        let later = UiPrefs::default().seeded_from_installer(Some("pt-BR"), true);
         assert_eq!(
-            LanguageChoice::from_windows_ui_language(0x0416),
-            LanguageChoice::PortugueseBrazil
+            later.lang, None,
+            "an existing settings file is never overridden"
         );
-        assert_eq!(
-            LanguageChoice::from_windows_ui_language(0x0816),
-            LanguageChoice::PortugueseBrazil
-        );
-        assert_eq!(
-            LanguageChoice::from_windows_ui_language(0x0409),
-            LanguageChoice::EnglishUnitedStates
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn default_language_follows_the_windows_ui_language() {
-        // SAFETY: this Windows API takes no arguments and returns the current user's UI LANGID.
-        let ui_language = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
-        let expected = if ui_language & 0x03ff == 0x16 {
-            "pt-BR"
-        } else {
-            "en-US"
-        };
-
-        assert_eq!(
-            serde_json::to_value(UiPrefs::default()).unwrap()["language"],
-            expected
-        );
+        assert!(later.start_with_windows);
     }
 }

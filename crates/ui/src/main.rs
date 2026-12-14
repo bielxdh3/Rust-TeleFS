@@ -6,9 +6,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use telefs_ipc::pipe::default_pipe_name;
     use telefs_ui::{
         fonts,
+        i18n::Lang,
         model::Model,
         platform::{DesktopInstance, PlatformRuntime},
-        settings::{LanguageChoice, PrefsFile},
+        settings::PrefsFile,
         view::DesktopApp,
         worker::{PipeConnector, WorkerBackend},
     };
@@ -21,16 +22,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             }
             "--set-installer-preferences" if args.len() == 3 => {
-                let language = match args[1].to_str() {
-                    Some("en-US") => LanguageChoice::EnglishUnitedStates,
-                    Some("pt-BR") => LanguageChoice::PortugueseBrazil,
-                    _ => {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "language must be en-US or pt-BR",
-                        )
-                        .into());
-                    }
+                let Some(language) = args[1].to_str().and_then(Lang::from_code) else {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "language must be en-US or pt-BR",
+                    )
+                    .into());
                 };
                 let start_with_windows = match args[2].to_str() {
                     Some("true") => true,
