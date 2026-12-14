@@ -27,7 +27,7 @@ pub const WRONG_PASSWORD: NtStatus = 0xC000_006Au32 as i32;
 pub const FILE_TOO_LARGE: NtStatus = 0xC000_0904u32 as i32;
 
 /// Every `ErrorKind`, so tests can prove the table is total.
-pub const ALL_KINDS: [ErrorKind; 20] = [
+pub const ALL_KINDS: [ErrorKind; 21] = [
     ErrorKind::NotFound,
     ErrorKind::AlreadyExists,
     ErrorKind::InvalidName,
@@ -48,6 +48,7 @@ pub const ALL_KINDS: [ErrorKind; 20] = [
     ErrorKind::BadPassword,
     ErrorKind::KeyUnavailable,
     ErrorKind::TooLarge,
+    ErrorKind::SourceChanged,
 ];
 
 pub fn status_of(kind: ErrorKind) -> NtStatus {
@@ -76,6 +77,8 @@ pub fn status_of(kind: ErrorKind) -> NtStatus {
         ErrorKind::KeyUnavailable => ACCESS_DENIED,
         // File or part bigger than the remote allows.
         ErrorKind::TooLarge => FILE_TOO_LARGE,
+        // Only a direct import can see it; a mounted drive never reports it.
+        ErrorKind::SourceChanged => UNSUCCESSFUL,
     }
 }
 

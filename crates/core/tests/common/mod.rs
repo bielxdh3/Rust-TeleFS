@@ -24,6 +24,11 @@ pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
         direct_mode: false,
         boot_id: None,
         cache_limit,
+        staging_limit: None,
+        stall_timeout: Duration::from_secs(5),
+        read_cache: true,
+        cache_dir: None,
+        sparse: None,
         part_size,
         block_size: 256,
         queue: QueueConfig {

@@ -246,6 +246,24 @@ pub enum RequestBody {
     Diagnostics {
         max_lines: u32,
     },
+    /// Upload a file or folder of this PC straight into a drive, without copying it to the
+    /// local cache first. Returns at once; follow it with `ImportStatus`.
+    ImportPath {
+        drive: DriveId,
+        /// A file or folder on this PC.
+        source: String,
+        /// Where it goes in the drive, e.g. `/Backups/film.mkv`.
+        dest: String,
+        /// Replace a file of the same name that has no unconfirmed changes.
+        replace: bool,
+    },
+    ImportStatus {
+        id: u64,
+    },
+    /// Stop an import between parts; nothing of it is published.
+    CancelImport {
+        id: u64,
+    },
     Subscribe,
     Shutdown,
 }
@@ -352,6 +370,22 @@ impl RequestBody {
             Diagnostics { max_lines } if *max_lines > MAX_LOG_LINES => {
                 Err(format!("max_lines is above {MAX_LOG_LINES}"))
             }
+            ImportPath {
+                drive,
+                source,
+                dest,
+                ..
+            } => {
+                d(drive)?;
+                s("source", source, MAX_STRING)?;
+                s("dest", dest, MAX_STRING)?;
+                if source.is_empty() || !dest.starts_with('/') {
+                    Err("an import needs a source path and a destination starting with /".into())
+                } else {
+                    Ok(())
+                }
+            }
+            ImportStatus { .. } | CancelImport { .. } => Ok(()),
             Status
             | ListDrives
             | AuthStatus
@@ -468,6 +502,49 @@ pub struct TransferInfo {
     pub cache_used: u64,
     pub cache_limit: u64,
     pub cache_dirty_bytes: u64,
+    /// Bytes of downloaded blocks kept for later reads.
+    #[serde(default)]
+    pub read_cache_bytes: u64,
+    /// Unconfirmed bytes held locally, waiting for upload.
+    #[serde(default)]
+    pub upload_queue_bytes: u64,
+    /// Bytes of parts being sent right now.
+    #[serde(default)]
+    pub pending_confirmation_bytes: u64,
+    /// Bytes the remote confirmed whose file version is not published yet.
+    #[serde(default)]
+    pub staged_remote_bytes: u64,
+    /// Cumulative bytes TeleFS wrote locally for the read cache. An estimate made by the app
+    /// (data it asked the OS to write), not a measure of NAND wear.
+    #[serde(default)]
+    pub local_write_read_cache_bytes: u64,
+    /// Cumulative bytes TeleFS wrote locally for the upload queue (same caveat).
+    #[serde(default)]
+    pub local_write_staging_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportState {
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// Progress of a direct import (see `RequestBody::ImportPath`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportInfo {
+    pub id: u64,
+    pub state: ImportState,
+    /// Files fully uploaded so far.
+    pub files: u64,
+    /// Bytes uploaded and confirmed so far.
+    pub bytes: u64,
+    /// Total bytes to upload.
+    pub total_bytes: u64,
+    /// Why it failed (a source that changed or went away is said so), or a note.
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,6 +583,7 @@ pub enum ResponseBody {
         paths: Vec<String>,
     },
     Cache(CacheInfo),
+    Import(ImportInfo),
     Snapshot(SnapshotInfo),
     AvailableChats {
         chats: Vec<ChatInfo>,
@@ -693,6 +771,50 @@ mod tests {
     }
 
     #[test]
+    fn import_requests_parse_and_validate() {
+        let ok: RequestBody = serde_json::from_str(
+            r#"{"type":"import_path","drive":"d1","source":"C:\\Videos\\film.mkv","dest":"/Backups/film.mkv","replace":false}"#,
+        )
+        .unwrap();
+        assert!(ok.validate().is_ok());
+        let import = |source: &str, dest: &str| RequestBody::ImportPath {
+            drive: "d1".into(),
+            source: source.into(),
+            dest: dest.into(),
+            replace: false,
+        };
+        assert!(import("", "/x").validate().is_err());
+        assert!(
+            import("C:\\a", "x").validate().is_err(),
+            "the destination is absolute"
+        );
+        assert!(
+            import(&"s".repeat(MAX_STRING + 1), "/x")
+                .validate()
+                .is_err()
+        );
+        for body in [
+            r#"{"type":"import_status","id":3}"#,
+            r#"{"type":"cancel_import","id":3}"#,
+        ] {
+            serde_json::from_str::<RequestBody>(body)
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn transfer_info_from_an_older_agent_still_parses() {
+        let old = r#"{"staged":0,"queued":0,"uploading":0,"failed":0,"unverified":0,"pending_bytes":0,"failed_bytes":0,"confirmed_bytes":5,"retries":0,"obsolete_parts":0,"cache_used":0,"cache_limit":9,"cache_dirty_bytes":0}"#;
+        let info: TransferInfo = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            (info.confirmed_bytes, info.local_write_staging_bytes),
+            (5, 0)
+        );
+    }
+
+    #[test]
     fn selected_chat_drive_requests_are_supported_and_validate_ids() {
         for body in [
             r#"{"type":"list_available_chats"}"#,
@@ -851,6 +973,14 @@ mod wire_tests {
                 cache_limit: 1,
                 cache_used: 2,
                 dirty_bytes: 3,
+            }),
+            ResponseBody::Import(ImportInfo {
+                id: 9,
+                state: ImportState::Failed,
+                files: 1,
+                bytes: 2,
+                total_bytes: 3,
+                message: Some("the file was modified while it was being copied".into()),
             }),
             ResponseBody::Snapshot(SnapshotInfo {
                 message_id: 4,

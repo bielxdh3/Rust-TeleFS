@@ -20,6 +20,39 @@ pub(crate) struct NodeState {
     pub staged: bool,
     /// The dirty cache file has bytes written since its last fsync (mirrors the durable flag).
     pub unsynced: bool,
+    /// Recent mutations as `(epoch after it, first byte, end)`, oldest first.
+    writes: Vec<(u64, u64, u64)>,
+}
+
+/// Most mutations remembered before they collapse into "everything changed".
+const WRITE_LOG: usize = 1024;
+
+impl NodeState {
+    /// A content mutation of `[from, to)`.
+    pub fn bump(&mut self, from: u64, to: u64) {
+        self.epoch += 1;
+        self.writes.push((self.epoch, from, to));
+        if self.writes.len() > WRITE_LOG {
+            self.writes.clear();
+            self.writes.push((self.epoch, 0, u64::MAX));
+        }
+    }
+
+    /// A mutation that may touch anything (delete, truncate, discard).
+    pub fn bump_all(&mut self) {
+        self.bump(0, u64::MAX);
+    }
+
+    /// Did a mutation after epoch `since` touch `[start, end)`?
+    pub fn changed(&self, since: u64, start: u64, end: u64) -> bool {
+        self.epoch != since
+            && self
+                .writes
+                .iter()
+                .rev()
+                .take_while(|w| w.0 > since)
+                .any(|w| w.1 < end && w.2 > start)
+    }
 }
 
 /// Hashes of a fully read range.
@@ -47,31 +80,39 @@ pub(crate) struct CryptCtx {
     pub upload_id: UploadId,
 }
 
+/// Where the plaintext of a part comes from.
+pub(crate) enum Source {
+    /// Positional reads of a local file (holes read as zeros).
+    File(File),
+    /// Whole blocks produced by another task, in order (parts that live partly on the remote).
+    Blocks(tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>),
+}
+
 pub(crate) struct PartReader {
-    file: File,
-    start: u64,
+    source: Source,
     pos: u64,
     end: u64,
     block_size: u64,
-    in_block: u64,
-    block: blake3::Hasher,
     whole: blake3::Hasher,
     blocks: Vec<[u8; 32]>,
     state: Arc<Mutex<NodeState>>,
     epoch: u64,
+    /// Only mutations inside this range of the file abort the stream.
+    watch: (u64, u64),
     out: Arc<Mutex<PartHashes>>,
     crypt: Option<CryptCtx>,
-    /// Encrypted block currently being handed out, and how much of it was consumed.
-    sealed: Vec<u8>,
-    sealed_pos: usize,
+    /// The block being handed out (as stored remotely) and how much of it was consumed.
+    cur: Vec<u8>,
+    cur_pos: usize,
     next_block: u64,
     produced: u64,
 }
 
 impl PartReader {
-    /// Reader over the plaintext `[start, start + len)` in blocks of `block_size`, failing once
-    /// `state.epoch` differs from `epoch`. With `crypt`, the stream is the encrypted blocks
-    /// and the hashes cover the stored (encrypted) bytes.
+    /// Reader over the plaintext `[start, start + len)` of a local file in blocks of
+    /// `block_size`, failing once a change of `state` after `epoch` touches the range. With
+    /// `crypt`, the stream is the encrypted blocks and the hashes cover the stored (encrypted)
+    /// bytes.
     pub fn new(
         file: File,
         start: u64,
@@ -81,110 +122,118 @@ impl PartReader {
         epoch: u64,
         crypt: Option<CryptCtx>,
     ) -> (Self, Arc<Mutex<PartHashes>>) {
+        Self::from_source(
+            Source::File(file),
+            start,
+            len,
+            block_size,
+            state,
+            epoch,
+            crypt,
+        )
+    }
+
+    pub fn from_source(
+        source: Source,
+        start: u64,
+        len: u64,
+        block_size: u64,
+        state: Arc<Mutex<NodeState>>,
+        epoch: u64,
+        crypt: Option<CryptCtx>,
+    ) -> (Self, Arc<Mutex<PartHashes>>) {
         let out = Arc::new(Mutex::new(PartHashes::default()));
         let r = Self {
-            file,
-            start,
+            source,
             pos: start,
             end: start + len,
             block_size,
-            in_block: 0,
-            block: blake3::Hasher::new(),
             whole: blake3::Hasher::new(),
             blocks: Vec::new(),
             state,
             epoch,
+            watch: (0, u64::MAX),
             out: out.clone(),
             crypt,
-            sealed: Vec::new(),
-            sealed_pos: 0,
+            cur: Vec::new(),
+            cur_pos: 0,
             next_block: 0,
             produced: 0,
         };
         (r, out)
     }
 
-    fn pump(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .epoch
-            != self.epoch
-        {
-            return Err(io::Error::other("content changed during the upload"));
-        }
-        if self.crypt.is_some() {
-            return self.pump_sealed(buf);
-        }
-        let n = (buf.len() as u64)
-            .min(self.end - self.pos)
-            .min(self.block_size - self.in_block) as usize;
-        if n == 0 {
-            return Ok(0);
-        }
-        read_into_zero_filled(&self.file, &mut buf[..n], self.pos)?;
-        self.block.update(&buf[..n]);
-        self.whole.update(&buf[..n]);
+    /// Abort only for mutations of the part's own range, so that writers working elsewhere in
+    /// the file do not restart an upload in progress.
+    pub fn watch_range(mut self, start: u64, end: u64) -> Self {
+        self.watch = (start, end);
+        self
+    }
+
+    /// Take the next plaintext block, hash it and make it the current output block.
+    fn next_block(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let n = self.block_size.min(self.end - self.pos) as usize;
+        let plain = match &mut self.source {
+            Source::File(f) => {
+                let mut buf = vec![0u8; n];
+                read_into_zero_filled(f, &mut buf, self.pos)?;
+                buf
+            }
+            Source::Blocks(rx) => match rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Some(Ok(b))) if b.len() == n => b,
+                Poll::Ready(Some(Ok(_))) => {
+                    return Poll::Ready(Err(io::Error::other("block of the wrong size")));
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
+                Poll::Ready(None) => {
+                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                }
+            },
+        };
         self.pos += n as u64;
-        self.in_block += n as u64;
-        if self.in_block == self.block_size || self.pos == self.end {
-            self.blocks.push(*self.block.finalize().as_bytes());
-            self.block.reset();
-            self.in_block = 0;
-        }
+        let stored = match &self.crypt {
+            Some(c) => {
+                let meta = BlockMeta {
+                    node: c.node,
+                    version: c.version,
+                    part: c.part,
+                    block: self.next_block,
+                };
+                c.cipher
+                    .seal_for_upload(meta, c.upload_id, &plain)
+                    .map_err(io::Error::other)?
+            }
+            None => plain,
+        };
+        self.next_block += 1;
+        self.blocks.push(*blake3::hash(&stored).as_bytes());
+        self.whole.update(&stored);
+        self.produced += stored.len() as u64;
+        self.cur = stored;
+        self.cur_pos = 0;
         if self.pos == self.end {
             let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
             out.blocks = std::mem::take(&mut self.blocks);
             out.whole = *self.whole.finalize().as_bytes();
-            out.read = self.pos - self.start;
+            out.read = self.produced;
         }
-        Ok(n)
+        Poll::Ready(Ok(()))
     }
 
-    fn pump_sealed(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.sealed_pos == self.sealed.len() {
-            if self.pos == self.end {
-                return Ok(0);
-            }
-            let n = self.block_size.min(self.end - self.pos) as usize;
-            let mut plain = vec![0u8; n];
-            read_into_zero_filled(&self.file, &mut plain, self.pos)?;
-            self.pos += n as u64;
-            let c = self.crypt.as_ref().expect("checked by the caller");
-            let meta = BlockMeta {
-                node: c.node,
-                version: c.version,
-                part: c.part,
-                block: self.next_block,
-            };
-            let sealed = c
-                .cipher
-                .seal_for_upload(meta, c.upload_id, &plain)
-                .map_err(io::Error::other)?;
-            self.next_block += 1;
-            self.blocks.push(*blake3::hash(&sealed).as_bytes());
-            self.whole.update(&sealed);
-            self.produced += sealed.len() as u64;
-            self.sealed = sealed;
-            self.sealed_pos = 0;
-            if self.pos == self.end {
-                let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
-                out.blocks = std::mem::take(&mut self.blocks);
-                out.whole = *self.whole.finalize().as_bytes();
-                out.read = self.produced;
-            }
-        }
-        let m = buf.len().min(self.sealed.len() - self.sealed_pos);
-        buf[..m].copy_from_slice(&self.sealed[self.sealed_pos..self.sealed_pos + m]);
-        self.sealed_pos += m;
-        Ok(m)
-    }
-
-    /// Read everything, only to compute the hashes.
+    /// Read everything (from a local file), only to compute the hashes.
     pub fn drain(mut self) -> io::Result<PartHashes> {
-        let mut buf = vec![0u8; CHUNK];
-        while self.pump(&mut buf)? > 0 {}
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut tmp = vec![0u8; CHUNK];
+        loop {
+            let mut buf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut self).poll_read(&mut cx, &mut buf) {
+                Poll::Ready(Ok(())) if buf.filled().is_empty() => break,
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Pending => return Err(io::Error::other("a local file cannot block")),
+            }
+        }
         let out = self
             .out
             .lock()
@@ -197,12 +246,34 @@ impl PartReader {
 impl AsyncRead for PartReader {
     fn poll_read(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let n = buf.remaining().min(CHUNK);
-        let slice = buf.initialize_unfilled_to(n);
-        Poll::Ready(self.pump(slice).map(|n| buf.advance(n)))
+        let this = &mut *self;
+        if this
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .changed(this.epoch, this.watch.0, this.watch.1)
+        {
+            return Poll::Ready(Err(io::Error::other("content changed during the upload")));
+        }
+        if this.cur_pos == this.cur.len() {
+            if this.pos == this.end {
+                return Poll::Ready(Ok(())); // end of the part
+            }
+            match this.next_block(cx) {
+                Poll::Ready(Ok(())) => {}
+                other => return other,
+            }
+        }
+        let m = buf
+            .remaining()
+            .min(CHUNK)
+            .min(this.cur.len() - this.cur_pos);
+        buf.put_slice(&this.cur[this.cur_pos..this.cur_pos + m]);
+        this.cur_pos += m;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -254,7 +325,7 @@ mod tests {
         let (mut r, _) = PartReader::new(f, 0, 600, 256, st.clone(), 0, None);
         let mut buf = [0u8; 100];
         r.read_exact(&mut buf).await.unwrap();
-        st.lock().unwrap().epoch += 1;
+        st.lock().unwrap().bump_all();
         assert!(r.read_exact(&mut buf).await.is_err());
     }
 }
