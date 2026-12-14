@@ -100,40 +100,42 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
                 restore_outcome_banner(ui);
             }
             ui.add_space(theme::space::L);
-            widgets::card(ui, |ui| {
+            ui.scope(|ui| {
                 ui.set_max_width(500.0);
-                widgets::title(ui, "Your drives stay with the agent", 18.0);
-                ui.add_space(theme::space::XS);
-                let reason = match &model.connection {
-                    Connection::Offline { reason } => short_error(reason),
-                    _ => "The local agent is not responding.".to_owned(),
-                };
-                widgets::muted(ui, reason);
-                ui.add_space(theme::space::M);
-                ui.horizontal(|ui| {
-                    if widgets::button(
-                        ui,
-                        widgets::Kind::Primary,
-                        Some(widgets::icon::REFRESH),
-                        "Try again",
-                        true,
-                    )
-                    .clicked()
-                    {
-                        actions.push(Action::Reconnect);
-                    }
-                    if model.env.can_start_agent
-                        && widgets::button(
+                widgets::card(ui, |ui| {
+                    widgets::title(ui, "Your drives stay with the agent", 18.0);
+                    ui.add_space(theme::space::XS);
+                    let reason = match &model.connection {
+                        Connection::Offline { reason } => short_error(reason),
+                        _ => "The local agent is not responding.".to_owned(),
+                    };
+                    widgets::muted(ui, reason);
+                    ui.add_space(theme::space::M);
+                    ui.vertical_centered(|ui| {
+                        if widgets::button(
                             ui,
-                            widgets::Kind::Secondary,
-                            Some(widgets::icon::PLAY),
-                            "Start agent",
+                            widgets::Kind::Primary,
+                            Some(widgets::icon::REFRESH),
+                            "Try again",
                             true,
                         )
                         .clicked()
-                    {
-                        actions.push(Action::StartAgent);
-                    }
+                        {
+                            actions.push(Action::Reconnect);
+                        }
+                        if model.env.can_start_agent
+                            && widgets::button(
+                                ui,
+                                widgets::Kind::Secondary,
+                                Some(widgets::icon::PLAY),
+                                "Start agent",
+                                true,
+                            )
+                            .clicked()
+                        {
+                            actions.push(Action::StartAgent);
+                        }
+                    });
                 });
             });
         } else {
@@ -178,25 +180,27 @@ fn render_login(
         );
         ui.add_space(theme::space::XL);
 
-        widgets::card(ui, |ui| {
+        ui.scope(|ui| {
             ui.set_max_width(640.0);
-            ui.horizontal(|ui| {
-                let qr_selected = model.login.method == LoginMethod::Qr;
-                if login_method_button(ui, "Scan a QR code", qr_selected) {
-                    actions.push(Action::SetLoginMethod(LoginMethod::Qr));
-                }
-                let phone_selected = model.login.method == LoginMethod::Phone;
-                if login_method_button(ui, "Use phone number", phone_selected) {
-                    actions.push(Action::SetLoginMethod(LoginMethod::Phone));
+            widgets::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let qr_selected = model.login.method == LoginMethod::Qr;
+                    if login_method_button(ui, "Scan a QR code", qr_selected) {
+                        actions.push(Action::SetLoginMethod(LoginMethod::Qr));
+                    }
+                    let phone_selected = model.login.method == LoginMethod::Phone;
+                    if login_method_button(ui, "Use phone number", phone_selected) {
+                        actions.push(Action::SetLoginMethod(LoginMethod::Phone));
+                    }
+                });
+                ui.add_space(theme::space::M);
+                match step {
+                    LoginStep::Qr => render_qr_step(ui, model, cache, actions),
+                    LoginStep::Phone => render_phone_step(ui, model, actions),
+                    LoginStep::Code => render_code_step(ui, model, actions),
+                    LoginStep::Password { hint } => render_password_step(ui, model, hint, actions),
                 }
             });
-            ui.add_space(theme::space::M);
-            match step {
-                LoginStep::Qr => render_qr_step(ui, model, cache, actions),
-                LoginStep::Phone => render_phone_step(ui, model, actions),
-                LoginStep::Code => render_code_step(ui, model, actions),
-                LoginStep::Password { hint } => render_password_step(ui, model, hint, actions),
-            }
         });
         ui.add_space(theme::space::L);
         widgets::small_muted(
@@ -460,7 +464,7 @@ fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             ui.add_space(theme::space::S);
             let content_height = ui.available_height();
             ui.horizontal(|ui| {
-                render_sidebar(ui, model, actions);
+                render_sidebar(ui, model, actions, content_height);
                 ui.add_space(theme::space::M);
                 ui.allocate_ui_with_layout(
                     vec2(content_width, content_height),
@@ -546,72 +550,81 @@ fn render_topbar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         });
 }
 
-fn render_sidebar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
-    let size = vec2(220.0, ui.available_height());
+fn render_sidebar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>, height: f32) {
+    let size = vec2(220.0, height);
     ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
         egui::Frame::new()
             .fill(theme::Palette::current(ui.ctx()).surface)
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
-                ui.add_space(theme::space::S);
-                widgets::small_muted(ui, "WORKSPACE");
-                ui.add_space(theme::space::S);
-                for page in Page::ALL {
-                    let selected = model.page == page;
-                    if widgets::button(
-                        ui,
-                        if selected {
-                            widgets::Kind::Secondary
-                        } else {
-                            widgets::Kind::Ghost
-                        },
-                        Some(page_icon(page)),
-                        page.title(),
-                        true,
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar")
+                    .scroll_source(
+                        egui::scroll_area::ScrollSource::MOUSE_WHEEL
+                            | egui::scroll_area::ScrollSource::SCROLL_BAR,
                     )
-                    .clicked()
-                    {
-                        actions.push(Action::Navigate(page));
-                    }
-                    ui.add_space(2.0);
-                }
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.add_space(theme::space::S);
-                    widgets::small_muted(
-                        ui,
-                        format!(
-                            "Agent {}",
-                            model
-                                .agent
-                                .as_ref()
-                                .map_or("starting".to_owned(), |a| a.agent_version.clone())
-                        ),
-                    );
-                    ui.horizontal(|ui| {
-                        widgets::badge(ui, "Online", widgets::Tone::Success);
-                        widgets::small_muted(
-                            ui,
-                            format!(
-                                "{} drive{}",
-                                model.drives.len(),
-                                if model.drives.len() == 1 { "" } else { "s" }
-                            ),
-                        );
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "WORKSPACE");
+                        ui.add_space(theme::space::S);
+                        for page in Page::ALL {
+                            let selected = model.page == page;
+                            if widgets::button(
+                                ui,
+                                if selected {
+                                    widgets::Kind::Secondary
+                                } else {
+                                    widgets::Kind::Ghost
+                                },
+                                Some(page_icon(page)),
+                                page.title(),
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::Navigate(page));
+                            }
+                            ui.add_space(2.0);
+                        }
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.add_space(theme::space::S);
+                            widgets::small_muted(
+                                ui,
+                                format!(
+                                    "Agent {}",
+                                    model
+                                        .agent
+                                        .as_ref()
+                                        .map_or("starting".to_owned(), |a| a.agent_version.clone())
+                                ),
+                            );
+                            ui.horizontal(|ui| {
+                                widgets::badge(ui, "Online", widgets::Tone::Success);
+                                widgets::small_muted(
+                                    ui,
+                                    format!(
+                                        "{} drive{}",
+                                        model.drives.len(),
+                                        if model.drives.len() == 1 { "" } else { "s" }
+                                    ),
+                                );
+                            });
+                            ui.separator();
+                            if widgets::button(
+                                ui,
+                                widgets::Kind::Ghost,
+                                Some(widgets::icon::ACCOUNT),
+                                "Sign out…",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                actions.push(Action::AskLogout);
+                            }
+                        });
                     });
-                    ui.separator();
-                    if widgets::button(
-                        ui,
-                        widgets::Kind::Ghost,
-                        Some(widgets::icon::ACCOUNT),
-                        "Sign out…",
-                        true,
-                    )
-                    .clicked()
-                    {
-                        actions.push(Action::AskLogout);
-                    }
-                });
             });
     });
 }
@@ -633,21 +646,31 @@ fn page_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
     ui.add_space(theme::space::L);
 }
 
+/// Width of one of `count` summary cards sharing a row; never narrower than a readable card.
+fn summary_card_width(ui: &egui::Ui, count: usize) -> f32 {
+    let gap = ui.spacing().item_spacing.x;
+    let share = (ui.available_width() - gap * (count as f32 - 1.0)) / count as f32;
+    // One pixel of slack: rounding must not push the last card onto a new row.
+    (share - 1.0).max(170.0)
+}
+
 fn summary_card(
     ui: &mut egui::Ui,
+    width: f32,
     label: &str,
     value: impl Into<String>,
     detail: impl Into<String>,
     tone: widgets::Tone,
 ) {
     let detail = detail.into();
-    widgets::card(ui, |ui| {
-        ui.set_min_width(170.0);
-        widgets::small_muted(ui, label);
-        ui.add_space(theme::space::XS);
-        widgets::title(ui, &value.into(), 22.0);
-        ui.add_space(theme::space::XS);
-        widgets::badge(ui, &detail, tone);
+    ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+        widgets::card(ui, |ui| {
+            widgets::small_muted(ui, label);
+            ui.add_space(theme::space::XS);
+            widgets::title(ui, &value.into(), 22.0);
+            ui.add_space(theme::space::XS);
+            widgets::badge(ui, &detail, tone);
+        });
     });
 }
 
@@ -711,38 +734,45 @@ fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 
     let total = model.total_transfers();
-    ui.horizontal_wrapped(|ui| {
-        summary_card(
-            ui,
-            "DRIVES",
-            model.drives.len().to_string(),
-            "Configured",
-            widgets::Tone::Accent,
-        );
-        summary_card(
-            ui,
-            "MOUNTED",
-            model
-                .drives
-                .iter()
-                .filter(|d| d.state == DriveState::Mounted)
-                .count()
-                .to_string(),
-            "In Explorer",
-            widgets::Tone::Success,
-        );
-        summary_card(
-            ui,
-            "PENDING UPLOAD",
-            format::bytes(total.pending_bytes),
-            "Bytes to confirm",
-            if total.pending_bytes > 0 {
-                widgets::Tone::Warning
-            } else {
-                widgets::Tone::Neutral
-            },
-        );
-    });
+    let card_width = summary_card_width(ui, 3);
+    ui.with_layout(
+        Layout::left_to_right(Align::Min).with_main_wrap(true),
+        |ui| {
+            summary_card(
+                ui,
+                card_width,
+                "DRIVES",
+                model.drives.len().to_string(),
+                "Configured",
+                widgets::Tone::Accent,
+            );
+            summary_card(
+                ui,
+                card_width,
+                "MOUNTED",
+                model
+                    .drives
+                    .iter()
+                    .filter(|d| d.state == DriveState::Mounted)
+                    .count()
+                    .to_string(),
+                "In Explorer",
+                widgets::Tone::Success,
+            );
+            summary_card(
+                ui,
+                card_width,
+                "PENDING UPLOAD",
+                format::bytes(total.pending_bytes),
+                "Bytes to confirm",
+                if total.pending_bytes > 0 {
+                    widgets::Tone::Warning
+                } else {
+                    widgets::Tone::Neutral
+                },
+            );
+        },
+    );
     ui.add_space(theme::space::L);
 
     if model.drives.is_empty() {
@@ -976,41 +1006,48 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         "See staged changes, remote confirmations, retries, and recovered files.",
     );
     let total = model.total_transfers();
-    ui.horizontal_wrapped(|ui| {
-        summary_card(
-            ui,
-            "ACTIVE",
-            (total.staged + total.queued + total.uploading).to_string(),
-            "Files in queue",
-            if total.uploading > 0 {
-                widgets::Tone::Accent
-            } else {
-                widgets::Tone::Neutral
-            },
-        );
-        summary_card(
-            ui,
-            "TO CONFIRM",
-            format::bytes(total.pending_bytes),
-            "Local staging is not remote backup",
-            if total.pending_bytes > 0 {
-                widgets::Tone::Warning
-            } else {
-                widgets::Tone::Success
-            },
-        );
-        summary_card(
-            ui,
-            "FAILED",
-            total.failed.to_string(),
-            format!("{} bytes", format::bytes(total.failed_bytes)),
-            if total.failed > 0 {
-                widgets::Tone::Danger
-            } else {
-                widgets::Tone::Neutral
-            },
-        );
-    });
+    let card_width = summary_card_width(ui, 3);
+    ui.with_layout(
+        Layout::left_to_right(Align::Min).with_main_wrap(true),
+        |ui| {
+            summary_card(
+                ui,
+                card_width,
+                "ACTIVE",
+                (total.staged + total.queued + total.uploading).to_string(),
+                "Files in queue",
+                if total.uploading > 0 {
+                    widgets::Tone::Accent
+                } else {
+                    widgets::Tone::Neutral
+                },
+            );
+            summary_card(
+                ui,
+                card_width,
+                "TO CONFIRM",
+                format::bytes(total.pending_bytes),
+                "Local staging is not remote backup",
+                if total.pending_bytes > 0 {
+                    widgets::Tone::Warning
+                } else {
+                    widgets::Tone::Success
+                },
+            );
+            summary_card(
+                ui,
+                card_width,
+                "FAILED",
+                total.failed.to_string(),
+                format!("{} failed", format::bytes(total.failed_bytes)),
+                if total.failed > 0 {
+                    widgets::Tone::Danger
+                } else {
+                    widgets::Tone::Neutral
+                },
+            );
+        },
+    );
     ui.add_space(theme::space::L);
     widgets::banner(
         ui,
@@ -1626,7 +1663,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         });
         let mut zoom = model.prefs.zoom;
         ui.horizontal(|ui| {
-            ui.label("Interface size");
             let response = ui.add(
                 egui::Slider::new(
                     &mut zoom,
@@ -2008,7 +2044,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add_space(theme::space::S);
                         widgets::banner(ui, widgets::Tone::Warning, widgets::icon::WARNING, "Keep this password safe", "The agent cannot recover an encryption password. Existing uploaded blocks will not be converted by this setting.", |_| {});
                         ui.add_space(theme::space::M);
-                        widgets::field(ui, "New encryption password", &mut password.0, "At least 8 characters", true, 256);
+                        widgets::field(ui, "New encryption password", &mut password.0, &forms::password_hint(), true, 256);
                         widgets::field(ui, "Confirm password", &mut confirm.0, "Enter it again", true, 256);
                         ui.checkbox(understood, "I understand that losing this password can make encrypted files unreadable.");
                         if let Some(error) = error { error_message(ui, error); }
@@ -2023,7 +2059,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, "Change the password that unlocks this drive's encryption key.");
                         ui.add_space(theme::space::M);
                         widgets::field(ui, "Current password", &mut old.0, "Current password", true, 256);
-                        widgets::field(ui, "New password", &mut new.0, "At least 8 characters", true, 256);
+                        widgets::field(ui, "New password", &mut new.0, &forms::password_hint(), true, 256);
                         widgets::field(ui, "Confirm new password", &mut confirm.0, "Enter it again", true, 256);
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
@@ -3255,5 +3291,206 @@ mod tests {
         harness.run();
         assert!(harness.state().actions.contains(&Action::RefreshSyncData));
         assert!(harness.state().model.is_busy(&Busy::AvailableChats));
+    }
+
+    fn harness_for(state: TestUi, size: egui::Vec2) -> Harness<'static, TestUi> {
+        let mut harness = Harness::builder()
+            .with_size(size)
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run_steps(10);
+        harness
+    }
+
+    fn sample_drive(id: &str, state: DriveState) -> DriveInfo {
+        DriveInfo {
+            id: id.into(),
+            name: format!("Drive {id}"),
+            state,
+            options: DriveOptions {
+                mount_point: "X:".into(),
+                label: "TeleFS".into(),
+                cache_limit: 10_000_000_000,
+                auto_mount: true,
+            },
+            encrypted: false,
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
+            last_error: None,
+        }
+    }
+
+    /// Visual validation (docs/rust/VALIDACAO-UI.md): the agent-unavailable card ignored its
+    /// 500 px cap and stretched across the whole window, leaving its buttons at the far left.
+    #[test]
+    fn offline_card_keeps_its_maximum_width_and_stays_centered() {
+        let mut state = logged_in_ui();
+        state.model.connection = Connection::Offline {
+            reason: "The TeleFS agent is not running.".into(),
+        };
+        let harness = harness_for(state, vec2(1_280.0, 800.0));
+        let retry = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Try again");
+        let title = harness.get_by_label("Your drives stay with the agent");
+        assert!(
+            retry.rect().left() > 1_280.0 / 2.0 - 280.0,
+            "card stretched: Try again starts at {:?}",
+            retry.rect()
+        );
+        assert!((title.rect().center().x - 640.0).abs() < 2.0);
+    }
+
+    /// The sign-in card has the same 640 px cap.
+    #[test]
+    fn login_card_keeps_its_maximum_width() {
+        let mut state = logged_in_ui();
+        state.model.auth = Some(AuthInfo::LoggedOut);
+        let harness = harness_for(state, vec2(1_280.0, 800.0));
+        let qr = harness.get_by_label("Scan a QR code");
+        assert!(
+            qr.rect().left() > 1_280.0 / 2.0 - 340.0,
+            "login card stretched: tab starts at {:?}",
+            qr.rect()
+        );
+    }
+
+    /// The three summary cards were laid out inside a wrapped row where the first card took the
+    /// whole row, so the others were pushed far below as empty space.
+    #[test]
+    fn drive_summary_cards_sit_together_without_a_gap() {
+        let mut state = logged_in_ui();
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        let harness = harness_for(state, vec2(1_280.0, 800.0));
+        let drives = harness.get_by_label("DRIVES").rect();
+        let mounted = harness.get_by_label("MOUNTED").rect();
+        let pending = harness.get_by_label("PENDING UPLOAD").rect();
+        assert!(
+            mounted.top() - drives.top() < 100.0,
+            "{drives:?} vs {mounted:?}"
+        );
+        assert!(
+            pending.top() - drives.top() < 100.0,
+            "{drives:?} vs {pending:?}"
+        );
+        assert!(pending.right() <= 1_280.0);
+    }
+
+    /// At the minimum window width nothing on a drive card may run past the window edge.
+    #[test]
+    fn drive_card_actions_stay_inside_a_narrow_window() {
+        for width in [860.0, 1_280.0] {
+            let mut state = logged_in_ui();
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            let harness = harness_for(state, vec2(width, 700.0));
+            for name in ["Drive settings", "Remove"] {
+                let button = harness.get_by_role_and_label(egui::accesskit::Role::Button, name);
+                assert!(
+                    button.rect().right() <= width - 8.0,
+                    "{name} is cut off at {width}: {:?}",
+                    button.rect()
+                );
+            }
+        }
+    }
+
+    /// The slider's name was drawn twice: a label before it and the slider's own text.
+    #[test]
+    fn interface_size_is_labelled_once() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        let harness = harness_for(state, vec2(1_080.0, 900.0));
+        let texts = harness
+            .query_all_by_label("Interface size")
+            .filter(|node| node.accesskit_node().role() != egui::accesskit::Role::Slider)
+            .count();
+        assert_eq!(texts, 1, "the slider name is shown twice");
+    }
+
+    /// The failed-bytes badge read "12.0 MB bytes" (the size already carries its unit).
+    #[test]
+    fn transfer_summary_does_not_repeat_the_byte_unit() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Transfers;
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.transfers.insert(
+            "a".into(),
+            telefs_ipc::protocol::TransferInfo {
+                failed: 1,
+                failed_bytes: 12_000_000,
+                ..Default::default()
+            },
+        );
+        let harness = harness_for(state, vec2(1_280.0, 800.0));
+        assert_eq!(
+            harness.query_all_by_label_contains("B bytes").count(),
+            0,
+            "unit repeated"
+        );
+        harness.get_by_label_contains("failed");
+    }
+
+    /// Zoomed in or in a short window the sidebar ran off the bottom and "Sign out" could not be
+    /// reached at all.
+    #[test]
+    fn sidebar_sign_out_is_reachable_in_a_short_window() {
+        let mut harness = harness_for(logged_in_ui(), vec2(860.0, 420.0));
+        let sign_out = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Sign out…");
+        sign_out.scroll_to_me();
+        harness.run_steps(4);
+        let sign_out = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Sign out…");
+        assert!(
+            sign_out.rect().bottom() <= 420.0,
+            "Sign out stays off screen: {:?}",
+            sign_out.rect()
+        );
+    }
+
+    /// The offline card is centered, so its buttons are too (they sat at the far left).
+    #[test]
+    fn offline_card_buttons_are_centered() {
+        let mut state = logged_in_ui();
+        state.model.connection = Connection::Offline {
+            reason: "The TeleFS agent is not running.".into(),
+        };
+        let harness = harness_for(state, vec2(1_280.0, 800.0));
+        let retry = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Try again");
+        assert!(
+            (retry.rect().center().x - 640.0).abs() < 4.0,
+            "Try again is off center: {:?}",
+            retry.rect()
+        );
+    }
+
+    /// The dialogs promised "At least 8 characters" while the core accepts 6.
+    #[test]
+    fn encryption_dialog_hint_states_the_real_minimum() {
+        let mut state = logged_in_ui();
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        state.model.dialog = Some(Dialog::EnableEncryption {
+            drive: "a".into(),
+            password: Default::default(),
+            confirm: Default::default(),
+            understood: false,
+            error: None,
+        });
+        let harness = harness_for(state, vec2(1_080.0, 900.0));
+        let field = harness.get_by_role_and_label(
+            egui::accesskit::Role::PasswordInput,
+            "New encryption password",
+        );
+        assert_eq!(
+            field.accesskit_node().placeholder(),
+            Some("At least 6 characters")
+        );
     }
 }
