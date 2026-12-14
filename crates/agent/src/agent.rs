@@ -19,7 +19,7 @@ use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
-use telefs_core::volume::{Volume, VolumeConfig, VolumeStats};
+use telefs_core::volume::{ImportOptions, Volume, VolumeConfig, VolumeStats};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthState};
@@ -813,7 +813,20 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     /// Ensures an older QR task has stopped before another auth flow changes the state.
     auth_transition: AsyncMutex<()>,
     qr: Mutex<Option<QrRun>>,
+    /// Direct imports started through IPC (the newest few are kept for status queries).
+    imports: Mutex<BTreeMap<u64, Arc<ImportJob>>>,
+    next_import: std::sync::atomic::AtomicU64,
 }
+
+/// One direct import running (or finished) in the background.
+struct ImportJob {
+    drive: String,
+    info: Mutex<ImportInfo>,
+    cancel: CancellationToken,
+}
+
+/// Finished imports kept for `ImportStatus`.
+const KEPT_IMPORTS: usize = 32;
 
 struct QrRun {
     cancel: CancellationToken,
@@ -835,6 +848,7 @@ fn core_err(e: CoreError) -> ErrorBody {
         ErrorKind::BadPassword | ErrorKind::KeyUnavailable => ErrorCode::Locked,
         ErrorKind::InvalidName => ErrorCode::BadRequest,
         ErrorKind::TooLarge => ErrorCode::TooLarge,
+        ErrorKind::SourceChanged => ErrorCode::Conflict,
         _ => ErrorCode::Internal,
     };
     err(code, e.to_string())
@@ -853,6 +867,23 @@ fn map_auth(s: &AuthState) -> AuthInfo {
     }
 }
 
+/// Bytes of a file, or of every regular file below a folder.
+fn tree_size(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    std::fs::read_dir(path).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
+            .map(|e| tree_size(&e.path()))
+            .sum()
+    })
+}
+
 fn transfer_info(s: &VolumeStats) -> TransferInfo {
     TransferInfo {
         staged: s.queue.staged,
@@ -868,6 +899,12 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
         cache_used: s.cache.used,
         cache_limit: s.cache.limit,
         cache_dirty_bytes: s.cache.dirty_bytes,
+        read_cache_bytes: s.storage.read_cache_bytes,
+        upload_queue_bytes: s.storage.upload_queue_bytes,
+        pending_confirmation_bytes: s.storage.pending_confirmation_bytes,
+        staged_remote_bytes: s.storage.staged_remote_bytes,
+        local_write_read_cache_bytes: s.storage.local_write_read_cache_bytes,
+        local_write_staging_bytes: s.storage.local_write_staging_bytes,
     }
 }
 
@@ -956,6 +993,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             request_gate: Arc::new(RequestGate::new()),
             auth_transition: AsyncMutex::new(()),
             qr: Mutex::new(None),
+            imports: Mutex::new(BTreeMap::new()),
+            next_import: std::sync::atomic::AtomicU64::new(1),
         });
         // Forward login state changes to subscribers.
         let mut rx = agent.auth.subscribe();
@@ -1936,6 +1975,125 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::Transfers { transfers: out })
     }
 
+    /// Start uploading a file or folder of this PC straight into a drive. Returns at once.
+    async fn import_path(
+        &self,
+        drive: String,
+        source: String,
+        dest: String,
+        replace: bool,
+    ) -> Result<ResponseBody, ErrorBody> {
+        let (_, vol) = self.volume_of(&drive).await?;
+        let src = PathBuf::from(&source);
+        let meta = std::fs::metadata(&src)
+            .map_err(|e| err(ErrorCode::NotFound, format!("cannot read the source: {e}")))?;
+        let id = self
+            .next_import
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let job = Arc::new(ImportJob {
+            drive: drive.clone(),
+            info: Mutex::new(ImportInfo {
+                id,
+                state: ImportState::Running,
+                files: 0,
+                bytes: 0,
+                total_bytes: 0,
+                message: None,
+            }),
+            cancel: self.shutting_down.child_token(),
+        });
+        {
+            let mut jobs = lock(&self.imports);
+            while jobs.len() >= KEPT_IMPORTS {
+                let finished = jobs
+                    .iter()
+                    .find(|(_, j)| lock(&j.info).state != ImportState::Running)
+                    .map(|(k, _)| *k);
+                match finished {
+                    Some(k) => jobs.remove(&k),
+                    None => {
+                        return Err(err(ErrorCode::Conflict, "too many imports are running"));
+                    }
+                };
+            }
+            jobs.insert(id, job.clone());
+        }
+        let events = self.events.clone();
+        let task_job = job.clone();
+        tokio::spawn(async move {
+            let job = task_job;
+            let total = {
+                let src = src.clone();
+                tokio::task::spawn_blocking(move || tree_size(&src))
+                    .await
+                    .unwrap_or(0)
+            };
+            lock(&job.info).total_bytes = total;
+            // progress is reported per file: sum the finished ones
+            let finished = Arc::new(Mutex::new(0u64));
+            let progress: Arc<dyn Fn(u64, u64) + Send + Sync> = {
+                let (job, finished) = (job.clone(), finished.clone());
+                Arc::new(move |sent, size| {
+                    let mut done = lock(&finished);
+                    let mut info = lock(&job.info);
+                    if sent >= size {
+                        *done += size;
+                        info.files += 1;
+                        info.bytes = *done;
+                    } else {
+                        info.bytes = *done + sent;
+                    }
+                })
+            };
+            let opts = ImportOptions {
+                cancel: job.cancel.clone(),
+                replace,
+                progress: Some(progress),
+            };
+            let result = if meta.is_dir() {
+                vol.import_dir(&src, &dest, &opts).await
+            } else {
+                vol.import_file(&src, &dest, &opts).await
+            };
+            let mut info = lock(&job.info);
+            match result {
+                Ok(report) => {
+                    info.state = ImportState::Done;
+                    info.files = report.files;
+                    info.bytes = report.bytes;
+                }
+                Err(CoreError::Cancelled) => {
+                    info.state = ImportState::Cancelled;
+                    info.message = Some("cancelled; nothing of it was published".into());
+                }
+                Err(e) => {
+                    info.state = ImportState::Failed;
+                    info.message = Some(e.to_string());
+                    let _ = events.send(Event::Notice {
+                        drive: Some(job.drive.clone()),
+                        message: format!("import failed: {e}"),
+                    });
+                }
+            }
+        });
+        let info = lock(&job.info).clone();
+        Ok(ResponseBody::Import(info))
+    }
+
+    fn import_job(&self, id: u64) -> Result<Arc<ImportJob>, ErrorBody> {
+        lock(&self.imports)
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| err(ErrorCode::NotFound, "no such import"))
+    }
+
+    /// Stop the imports of a drive that is about to go away.
+    fn cancel_imports_of(&self, drive: &str) {
+        for job in lock(&self.imports).values().filter(|j| j.drive == drive) {
+            job.cancel.cancel();
+        }
+    }
+
     async fn volume_of(&self, id: &str) -> Result<(Arc<Drive<T>>, Vol<T>), ErrorBody> {
         let d = self.need_drive(id)?;
         let vol = d
@@ -2394,6 +2552,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             Unmount { drive } => {
                 let d = self.need_drive(&drive)?;
+                self.cancel_imports_of(&drive);
                 let stop = Self::stop_drive(&d, self.timings.shutdown_timeout).await;
                 self.emit_drive(&d).await;
                 if stop == Stop::InProgress {
@@ -2481,6 +2640,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     cache_used: stats.as_ref().map_or(0, |s| s.cache.used),
                     dirty_bytes: stats.as_ref().map_or(0, |s| s.cache.dirty_bytes),
                 }))
+            }
+            ImportPath {
+                drive,
+                source,
+                dest,
+                replace,
+            } => self.import_path(drive, source, dest, replace).await,
+            ImportStatus { id } => {
+                let job = self.import_job(id)?;
+                let info = lock(&job.info).clone();
+                Ok(ResponseBody::Import(info))
+            }
+            CancelImport { id } => {
+                self.import_job(id)?.cancel.cancel();
+                Ok(ResponseBody::Ack)
             }
             SetCacheOptions { drive, cache_limit } => {
                 let d = self.need_drive(&drive)?;

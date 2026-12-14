@@ -72,9 +72,18 @@ pub fn save_drives(path: &Path, drives: &[DriveRecord]) -> Result<(), String> {
 pub fn volume_config(cache_limit: u64) -> telefs_core::volume::VolumeConfig {
     telefs_core::volume::VolumeConfig {
         cache_limit,
+        staging_limit: Some(staging_limit(cache_limit)),
+        sparse: Some(telefs_sparse::platform()),
         boot_id: telefs_boot::current_boot_id(),
         ..Default::default()
     }
+}
+
+/// Share of the cache the durable write queue may use: half of it, between 4 MiB and 2 GiB. A
+/// file of any size goes through a queue of this size: complete parts are uploaded while the
+/// file is still being written and their local bytes are released once confirmed.
+pub fn staging_limit(cache_limit: u64) -> u64 {
+    (cache_limit / 2).clamp(4 << 20, 2 << 30)
 }
 
 /// New drive id: 16 random bytes in lowercase hex (valid per `valid_drive_id`).

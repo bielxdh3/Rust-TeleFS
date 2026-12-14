@@ -138,6 +138,7 @@ impl FakeAgent {
                     cache_used: 6_400_000_000,
                     cache_limit: 10 * GB,
                     cache_dirty_bytes: 1_840_000_000,
+                    ..TransferInfo::default()
                 },
             );
             s.transfers.insert(
@@ -584,6 +585,10 @@ impl FakeAgent {
                     lines: s.logs[n..].to_vec(),
                 })
             }
+            ImportPath { .. } | ImportStatus { .. } | CancelImport { .. } => Err(err(
+                ErrorCode::Unsupported,
+                "direct import is not simulated by the fake agent",
+            )),
             Subscribe => Ok(ResponseBody::Subscribed),
             Shutdown => Ok(ResponseBody::Ack),
         }

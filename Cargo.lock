@@ -3664,6 +3664,7 @@ dependencies = [
  "telefs-core",
  "telefs-fs",
  "telefs-ipc",
+ "telefs-sparse",
  "telefs-telegram",
  "tempfile",
  "thiserror 2.0.21",
