@@ -1338,10 +1338,36 @@ fn preferences_are_saved_and_autostart_goes_to_the_platform() {
     ));
     r.act(Action::SetAutostart(true));
     assert_eq!(r.effects(), vec![Effect::SetAutostart(true)]);
+    assert_eq!(
+        serde_json::to_value(&r.m().prefs).unwrap()["start_with_windows"],
+        true
+    );
     r.act(Action::GetWinFsp);
     assert_eq!(r.effects(), vec![Effect::OpenUrl(WINFSP_URL.into())]);
     r.act(Action::CheckWinFsp);
     assert_eq!(r.effects(), vec![Effect::CheckEnvironment]);
+}
+
+#[test]
+fn choosing_a_language_saves_the_shared_preference() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::SetLanguage(LanguageChoice::PortugueseBrazil));
+
+    assert_eq!(r.m().prefs.language, LanguageChoice::PortugueseBrazil);
+    assert!(matches!(
+        r.effects().as_slice(),
+        [Effect::SaveSettings(prefs)] if prefs.language == LanguageChoice::PortugueseBrazil
+    ));
+}
+
+#[test]
+fn installer_shutdown_closes_the_window_without_stopping_the_agent() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.quit_for_update();
+
+    assert!(r.m().quitting);
+    assert!(r.m().dialog.is_none());
+    assert_eq!(r.effects(), vec![Effect::Quit]);
 }
 
 #[test]

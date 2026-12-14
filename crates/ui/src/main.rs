@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
@@ -6,9 +8,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fonts,
         model::Model,
         platform::{DesktopInstance, PlatformRuntime},
+        settings::{LanguageChoice, PrefsFile},
         view::DesktopApp,
         worker::{PipeConnector, WorkerBackend},
     };
+
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(command) = args.first().and_then(|arg| arg.to_str()) {
+        match command {
+            "--shutdown" if args.len() == 1 => {
+                DesktopInstance::request_shutdown().map_err(std::io::Error::other)?;
+                return Ok(());
+            }
+            "--set-installer-preferences" if args.len() == 3 => {
+                let language = match args[1].to_str() {
+                    Some("en-US") => LanguageChoice::EnglishUnitedStates,
+                    Some("pt-BR") => LanguageChoice::PortugueseBrazil,
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "language must be en-US or pt-BR",
+                        )
+                        .into());
+                    }
+                };
+                let start_with_windows = match args[2].to_str() {
+                    Some("true") => true,
+                    Some("false") => false,
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "startup preference must be true or false",
+                        )
+                        .into());
+                    }
+                };
+                let prefs = PrefsFile::default_location().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "the per-user settings directory is unavailable",
+                    )
+                })?;
+                prefs.set_distribution_preferences(language, start_with_windows)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
 
     let Some(instance) = DesktopInstance::claim().map_err(std::io::Error::other)? else {
         return Ok(());

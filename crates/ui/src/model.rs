@@ -6,7 +6,7 @@
 
 use crate::backend::{Backend, Incoming, ReplyError, Tag};
 use crate::forms::{self, AddDriveForm};
-use crate::settings::{ThemeChoice, UiPrefs};
+use crate::settings::{LanguageChoice, ThemeChoice, UiPrefs};
 use crate::{format, phone};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -352,6 +352,7 @@ pub enum Action {
     AskRestore(DriveId),
     ConfirmRestore,
     // settings
+    SetLanguage(LanguageChoice),
     SetTheme(ThemeChoice),
     SetZoom(f32),
     SetCloseToTray(bool),
@@ -544,6 +545,13 @@ impl Model {
 
     pub fn take_effects(&mut self) -> Vec<Effect> {
         std::mem::take(&mut self.effects)
+    }
+
+    /// Close the desktop window for an installer update without stopping the background agent.
+    pub fn quit_for_update(&mut self) {
+        self.quitting = true;
+        self.dialog = None;
+        self.effects.push(Effect::Quit);
     }
 
     pub fn screen(&self) -> Screen {
@@ -1274,6 +1282,10 @@ impl Model {
                     }
                 }
             }
+            Action::SetLanguage(language) => {
+                self.prefs.language = language;
+                self.save_prefs();
+            }
             Action::SetTheme(t) => {
                 self.prefs.theme = t;
                 self.save_prefs();
@@ -1292,6 +1304,7 @@ impl Model {
                 self.save_prefs();
             }
             Action::SetAutostart(b) => {
+                self.prefs.start_with_windows = b;
                 self.env.autostart = b;
                 self.effects.push(Effect::SetAutostart(b));
             }

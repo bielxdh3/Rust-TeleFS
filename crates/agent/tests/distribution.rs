@@ -237,17 +237,26 @@ fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
     assert!(on_init.contains(
         "ReadRegStr $1 HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Run\" \"TeleFS\""
     ));
-    assert!(on_init.contains("${If} $1 != \"\""));
-    assert!(on_init.contains("SectionSetFlags ${SecAutostart} $2"));
+    assert!(installer.contains("ui-settings.json"));
+    assert!(installer.contains("start_with_windows"));
+    assert!(on_init.contains("MUI_LANGDLL_DISPLAY"));
+    assert!(on_init.contains("SectionSetFlags ${SecAutostart}"));
+    let opt_out_precedence = on_init.find(r#"${If} $4 == "false""#).unwrap();
+    let upgrade_without_run_entry = on_init
+        .find(r#"${ElseIf} $IsExistingInstall == 1"#)
+        .unwrap();
+    assert!(opt_out_precedence < upgrade_without_run_entry);
 
     let autostart = installer
-        .split_once("Section /o \"Start the TeleFS agent when I sign in (optional)\" SecAutostart")
+        .split_once("Section \"$(SEC_AUTOSTART)\" SecAutostart")
         .unwrap()
         .1
         .split_once("SectionEnd")
         .unwrap()
         .0;
     assert!(autostart.contains("WriteRegStr HKCU"));
+    assert!(autostart.contains("telefs.exe"));
+    assert!(!autostart.contains("Section /o"));
 
     let clear_unchecked = installer
         .split_once("Section -ClearAutostartIfUnchecked")
@@ -261,11 +270,85 @@ fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
     assert!(clear_unchecked.contains("${If} $0 == 0"));
     assert!(clear_unchecked.contains("DeleteRegValue HKCU"));
     assert!(
-        installer.find("Section /o").unwrap()
+        installer
+            .find("Section \"$(SEC_AUTOSTART)\" SecAutostart")
+            .unwrap()
             < installer
                 .find("Section -ClearAutostartIfUnchecked")
                 .unwrap()
     );
+
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    assert!(uninstall.contains(
+        "DeleteRegValue HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Run\" \"TeleFS\""
+    ));
+    assert!(uninstall.contains("telefs.exe"));
+    assert!(
+        uninstall.contains("telefs-agent.exe"),
+        "legacy Run entries are removed too"
+    );
+    assert!(!installer.contains("CreateShortCut"));
+    assert!(!installer.contains("schtasks"));
+    assert!(!installer.contains("$SMSTARTUP"));
+}
+
+#[test]
+fn installer_language_and_portable_package_share_ui_preferences() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let package = include_str!("../../../distribution/package-release.ps1");
+    let settings = include_str!("../../ui/src/settings.rs");
+    let main = include_str!("../../ui/src/main.rs");
+    let view = include_str!("../../ui/src/view.rs");
+    let readme = include_str!("../../../distribution/README.txt");
+
+    assert!(installer.contains("MUI_LANGDLL_DISPLAY"));
+    assert!(installer.contains("MUI_LANGUAGE \"English\""));
+    assert!(installer.contains("MUI_LANGUAGE \"PortugueseBR\""));
+    assert!(installer.contains("pt-BR"));
+    assert!(installer.contains("en-US"));
+    assert!(installer.contains("Iniciar com o Windows"));
+    assert!(installer.contains(r#"File "${PAYLOAD_DIR}\telefs.exe""#));
+    assert!(package.contains("target/release/telefs.exe"));
+    assert!(settings.contains("ui-settings.json"));
+    assert!(settings.contains("language"));
+    assert!(settings.contains("start_with_windows"));
+    assert!(settings.contains("GetUserDefaultUILanguage"));
+    assert!(view.contains("Action::SetLanguage"));
+    assert!(view.contains("pt-BR"));
+    assert!(view.contains("en-US"));
+    assert!(main.contains("--set-installer-preferences"));
+    assert!(readme.contains("%APPDATA%\\TeleFS\\ui-settings.json"));
+    assert!(readme.contains("first launch"));
+
+    let english_strings = installer
+        .lines()
+        .filter(|line| {
+            line.trim_start().starts_with("LangString ") && line.contains("${LANG_ENGLISH}")
+        })
+        .count();
+    let portuguese_strings = installer
+        .lines()
+        .filter(|line| {
+            line.trim_start().starts_with("LangString ") && line.contains("${LANG_PORTUGUESEBR}")
+        })
+        .count();
+    assert!(english_strings > 0);
+    assert_eq!(english_strings, portuguese_strings);
+    for line in installer.lines().map(str::trim_start) {
+        if line.starts_with("MessageBox ")
+            || line.starts_with("${NSD_CreateLabel}")
+            || line.starts_with("${NSD_CreateCheckbox}")
+            || line.starts_with("Section \"$(SEC_")
+        {
+            assert!(line.contains("$("), "untranslated installer string: {line}");
+        }
+    }
 }
 
 #[test]
@@ -321,7 +404,7 @@ fn installer_update_preserves_explicit_default_destination_and_uses_registered_f
 fn installer_stops_the_registered_agent_before_replacing_binaries() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let install = installer
-        .split_once("Section \"TeleFS agent and filesystem host (required)\" SecCore")
+        .split_once("Section \"$(SEC_CORE)\" SecCore")
         .unwrap()
         .1
         .split_once("SectionEnd")
@@ -332,14 +415,21 @@ fn installer_stops_the_registered_agent_before_replacing_binaries() {
             "ReadRegStr $3 HKCU \"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TeleFS\" \"InstallLocation\"",
         )
         .unwrap();
+    let stop_desktop = install.find(r#"ExecWait '"$5" --shutdown' $0"#).unwrap();
     let stop_agent = install.find(r#"ExecWait '"$4" --shutdown' $0"#).unwrap();
     let replace_files = install.find("SetOutPath \"$INSTDIR\"").unwrap();
+    let copy_desktop = install
+        .find(r#"File "${PAYLOAD_DIR}\telefs.exe""#)
+        .unwrap();
     let copy_agent = install
         .find(r#"File "${PAYLOAD_DIR}\telefs-agent.exe""#)
         .unwrap();
     let abort = install.find("Abort").unwrap();
 
-    assert!(read_location < stop_agent && stop_agent < replace_files && replace_files < copy_agent);
+    assert!(read_location < stop_desktop && stop_desktop < stop_agent);
+    assert!(
+        stop_agent < replace_files && replace_files < copy_desktop && copy_desktop < copy_agent
+    );
     assert!(install.contains("IfFileExists \"$3\\telefs-agent.exe\""));
     assert!(install.contains("StrCmp $0 0 install_agent_stopped install_stop_failed"));
     assert!(
@@ -362,8 +452,11 @@ fn release_package_includes_the_required_winfsp_license_notice() {
         .0;
 
     assert!(package.contains("vendor/LICENSE-winfsp.txt"));
+    assert!(package.contains("target/release/telefs.exe"));
     assert!(installer.contains(r#"File "${PAYLOAD_DIR}\LICENSE-winfsp.txt""#));
+    assert!(installer.contains(r#"File "${PAYLOAD_DIR}\telefs.exe""#));
     assert!(uninstall.contains(r#"Delete "$INSTDIR\LICENSE-winfsp.txt""#));
+    assert!(uninstall.contains(r#"Delete "$INSTDIR\telefs.exe""#));
     assert!(
         readme.contains("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos")
     );
@@ -385,9 +478,7 @@ fn an_old_uninstaller_preserves_registry_entries_owned_by_a_new_install() {
         .find(r#"ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS""#)
         .unwrap();
     let run_guard = cleanup
-        .find(
-            r#"StrCmp $3 '"$INSTDIR\telefs-agent.exe"' un_remove_run_entry un_check_install_owner"#,
-        )
+        .find(r#"StrCmp $3 '"$INSTDIR\telefs.exe"' un_remove_run_entry un_check_legacy_run"#)
         .unwrap();
     let run_delete = cleanup
         .find(r#"DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS""#)
@@ -503,7 +594,8 @@ fn the_delete_data_option_is_disabled_with_an_explanation_when_another_install_o
     let owner_check = page.find(r#"StrCmp $3 "$INSTDIR""#);
     let checkbox = page.find("${NSD_CreateCheckbox}").unwrap();
     let disable = page.find("EnableWindow $DeleteDataCheckbox 0");
-    let explanation = page.find("Another TeleFS installation");
+    let explanation = page.contains("$(UN_DATA_OTHER_OWNER)")
+        && installer.contains("Another TeleFS installation");
 
     assert!(
         owner_read.is_some_and(|read| owner_check.is_some_and(|check| read < check)),
@@ -514,7 +606,7 @@ fn the_delete_data_option_is_disabled_with_an_explanation_when_another_install_o
         "the delete option must be disabled when another install owns the shared data"
     );
     assert!(
-        explanation.is_some(),
+        explanation,
         "the page must explain why the option is disabled"
     );
     let leave = installer
@@ -540,10 +632,16 @@ fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
         .split_once("SectionEnd")
         .unwrap()
         .0;
+    let stop_desktop = uninstall
+        .find(r#"ExecWait '"$INSTDIR\telefs.exe" --shutdown' $0"#)
+        .unwrap();
     let stop_agent = uninstall
         .find(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0"#)
         .unwrap();
     assert!(!uninstall.contains("--shutdown --data-dir \"$APPDATA\\TeleFS\""));
+    let desktop = uninstall
+        .find("Delete \"$INSTDIR\\telefs.exe\"")
+        .unwrap();
     let host = uninstall
         .find("Delete \"$INSTDIR\\telefs-fs-host.exe\"")
         .unwrap();
@@ -566,7 +664,8 @@ fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
         )
         .unwrap();
 
-    assert!(stop_agent < host && host < agent && agent < readme && readme < uninstaller);
+    assert!(stop_desktop < stop_agent && stop_agent < desktop);
+    assert!(desktop < host && host < agent && agent < readme && readme < uninstaller);
     assert!(
         uninstaller < files_removed && files_removed < run_entry && run_entry < uninstall_entry
     );

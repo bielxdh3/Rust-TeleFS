@@ -1,8 +1,10 @@
-Unicode true
+﻿Unicode true
 !include "LogicLib.nsh"
 !include "MUI2.nsh"
 !include "Sections.nsh"
+!include "StrFunc.nsh"
 !include "nsDialogs.nsh"
+${StrStr}
 
 !ifndef VERSION
   !define VERSION "0.1.0"
@@ -20,6 +22,13 @@ InstallDir ""
 RequestExecutionLevel user
 
 !define MUI_ABORTWARNING
+!define MUI_LANGDLL_ALWAYSSHOW
+!define MUI_LANGDLL_ALLLANGUAGES
+!define MUI_LANGDLL_REGISTRY_ROOT HKCU
+!define MUI_LANGDLL_REGISTRY_KEY "Software\TeleFS\Installer"
+!define MUI_LANGDLL_REGISTRY_VALUENAME "Language"
+!define MUI_LANGDLL_WINDOWTITLE "TeleFS Setup / Instalação do TeleFS"
+!define MUI_LANGDLL_INFO "Select the installer language / Selecione o idioma do instalador:"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
@@ -29,15 +38,66 @@ UninstPage custom un.DeleteDataPageCreate un.DeleteDataPageLeave
 UninstPage uninstConfirm
 UninstPage instfiles
 
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "PortugueseBR"
+!insertmacro MUI_RESERVEFILE_LANGDLL
+
+LangString SEC_CORE ${LANG_ENGLISH} "TeleFS desktop, agent, and filesystem host (required)"
+LangString SEC_CORE ${LANG_PORTUGUESEBR} "Aplicativo TeleFS, agente e host do sistema de arquivos (obrigatório)"
+LangString SEC_AUTOSTART ${LANG_ENGLISH} "Start TeleFS with Windows"
+LangString SEC_AUTOSTART ${LANG_PORTUGUESEBR} "Iniciar com o Windows"
+LangString MSG_WINFSP ${LANG_ENGLISH} "WinFsp is required to mount a filesystem. Install the official MSI from https://winfsp.dev/rel/. TeleFS does not bundle or install WinFsp."
+LangString MSG_WINFSP ${LANG_PORTUGUESEBR} "O WinFsp é necessário para montar um sistema de arquivos. Instale o MSI oficial em https://winfsp.dev/rel/. O TeleFS não inclui nem instala o WinFsp."
+LangString MSG_INSTALL_UI_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not close its desktop window. Close it and retry the update; no files were replaced."
+LangString MSG_INSTALL_UI_STOP_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu fechar a janela do aplicativo. Feche-a e tente atualizar novamente; nenhum arquivo foi substituído."
+LangString MSG_INSTALL_AGENT_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not stop its running agent. No files were replaced; close TeleFS and retry the update."
+LangString MSG_INSTALL_AGENT_STOP_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu parar o agente em execução. Nenhum arquivo foi substituído; feche o TeleFS e tente atualizar novamente."
+LangString MSG_PREFS_SAVE_FAILED ${LANG_ENGLISH} "TeleFS could not save the selected language and startup preference. Setup stopped; run it again to retry."
+LangString MSG_PREFS_SAVE_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu salvar o idioma e a preferência de inicialização. A instalação foi interrompida; execute-a novamente para tentar outra vez."
+LangString UN_PAGE_TITLE ${LANG_ENGLISH} "User data"
+LangString UN_PAGE_TITLE ${LANG_PORTUGUESEBR} "Dados do usuário"
+LangString UN_PAGE_SUBTITLE ${LANG_ENGLISH} "Choose whether to keep the shared TeleFS user data."
+LangString UN_PAGE_SUBTITLE ${LANG_PORTUGUESEBR} "Escolha se deseja manter os dados compartilhados do TeleFS."
+LangString UN_DATA_KEEP ${LANG_ENGLISH} "User data is kept by default. Select the checkbox only if you want to delete the default data directory."
+LangString UN_DATA_KEEP ${LANG_PORTUGUESEBR} "Os dados do usuário são mantidos por padrão. Marque a caixa somente se quiser excluir o diretório padrão de dados."
+LangString UN_DATA_OTHER_OWNER ${LANG_ENGLISH} "User data is kept. Another TeleFS installation owns the shared data, so this uninstaller cannot delete it."
+LangString UN_DATA_OTHER_OWNER ${LANG_PORTUGUESEBR} "Os dados do usuário serão mantidos. Outra instalação do TeleFS é responsável pelos dados compartilhados, então este desinstalador não pode excluí-los."
+LangString UN_DATA_CHECKBOX ${LANG_ENGLISH} "Also delete %APPDATA%\TeleFS user data (cannot be undone)"
+LangString UN_DATA_CHECKBOX ${LANG_PORTUGUESEBR} "Também excluir os dados do usuário em %APPDATA%\TeleFS (não é possível desfazer)"
+LangString MSG_UNINSTALL_UI_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not close its desktop window. No files or registry entries were removed; close it and retry the uninstall."
+LangString MSG_UNINSTALL_UI_STOP_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu fechar a janela do aplicativo. Nenhum arquivo ou entrada do Registro foi removido; feche-o e tente desinstalar novamente."
+LangString MSG_UNINSTALL_AGENT_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not stop its agent. No files or registry entries were removed; close TeleFS and retry the uninstall."
+LangString MSG_UNINSTALL_AGENT_STOP_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu parar o agente. Nenhum arquivo ou entrada do Registro foi removido; feche o TeleFS e tente desinstalar novamente."
+LangString MSG_UNINSTALL_FILES_LOCKED ${LANG_ENGLISH} "TeleFS could not remove one or more files. The uninstall entry and uninstaller are still available; close TeleFS and retry."
+LangString MSG_UNINSTALL_FILES_LOCKED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu remover um ou mais arquivos. A entrada e o desinstalador continuam disponíveis; feche o TeleFS e tente novamente."
+
 Var DeleteUserData
 Var DeleteDataCheckbox
 Var IsInstallOwner
+Var IsExistingInstall
 
-Section "TeleFS agent and filesystem host (required)" SecCore
+Section "$(SEC_CORE)" SecCore
   SectionIn RO
   SetShellVarContext current
   SetRegView 64
   ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation"
+
+  StrCpy $5 "$INSTDIR\telefs.exe"
+  StrCmp $3 "" install_ui_check_current
+  IfFileExists "$3\telefs.exe" 0 install_ui_check_current
+  StrCpy $5 "$3\telefs.exe"
+  Goto install_stop_ui
+install_ui_check_current:
+  IfFileExists "$INSTDIR\telefs.exe" 0 install_ui_stopped
+install_stop_ui:
+  ClearErrors
+  ExecWait '"$5" --shutdown' $0
+  IfErrors install_ui_stop_failed
+  StrCmp $0 0 install_ui_stopped install_ui_stop_failed
+install_ui_stop_failed:
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_INSTALL_UI_STOP_FAILED)"
+  Abort
+install_ui_stopped:
   StrCmp $3 "" install_check_current_agent
   IfFileExists "$3\telefs-agent.exe" 0 install_check_current_agent
   StrCpy $4 "$3\telefs-agent.exe"
@@ -51,10 +111,11 @@ install_stop_agent:
   IfErrors install_stop_failed
   StrCmp $0 0 install_agent_stopped install_stop_failed
 install_stop_failed:
-  MessageBox MB_ICONSTOP|MB_OK "TeleFS could not stop its running agent. No files were replaced; close TeleFS and retry the update."
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_INSTALL_AGENT_STOP_FAILED)"
   Abort
 install_agent_stopped:
   SetOutPath "$INSTDIR"
+  File "${PAYLOAD_DIR}\telefs.exe"
   File "${PAYLOAD_DIR}\telefs-agent.exe"
   File "${PAYLOAD_DIR}\telefs-fs-host.exe"
   File "${PAYLOAD_DIR}\README.txt"
@@ -66,9 +127,31 @@ install_agent_stopped:
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 SectionEnd
 
-Section /o "Start the TeleFS agent when I sign in (optional)" SecAutostart
+Section -ApplyPreferences
+  SetShellVarContext current
+  SectionGetFlags ${SecAutostart} $0
+  IntOp $0 $0 & ${SF_SELECTED}
+  StrCpy $2 "false"
+  ${If} $0 != 0
+    StrCpy $2 "true"
+  ${EndIf}
+  StrCpy $1 "en-US"
+  ${If} $LANGUAGE == ${LANG_PORTUGUESEBR}
+    StrCpy $1 "pt-BR"
+  ${EndIf}
+  ClearErrors
+  ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2"' $3
+  IfErrors installer_preferences_failed
+  StrCmp $3 0 installer_preferences_saved installer_preferences_failed
+installer_preferences_failed:
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_PREFS_SAVE_FAILED)"
+  Abort
+installer_preferences_saved:
+SectionEnd
+
+Section "$(SEC_AUTOSTART)" SecAutostart
   SetRegView 64
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS" '"$INSTDIR\telefs-agent.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS" '"$INSTDIR\telefs.exe"'
 SectionEnd
 
 Section -ClearAutostartIfUnchecked
@@ -83,29 +166,108 @@ SectionEnd
 
 Function .onInit
   SetShellVarContext current
+  !insertmacro MUI_LANGDLL_DISPLAY
   SetRegView 32
   ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
   SetRegView 64
+
+  StrCpy $IsExistingInstall 0
   StrCmp $INSTDIR "" 0 install_dir_done
   ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation"
   StrCmp $3 "" install_dir_default
   IfFileExists "$3\Uninstall.exe" 0 install_dir_default
   StrCpy $INSTDIR $3
+  StrCpy $IsExistingInstall 1
   Goto install_dir_done
 install_dir_default:
   StrCpy $INSTDIR "$LOCALAPPDATA\Programs\TeleFS"
 install_dir_done:
+  StrCmp $IsExistingInstall 1 install_path_ready
+  IfFileExists "$INSTDIR\Uninstall.exe" 0 install_path_ready
+  StrCpy $IsExistingInstall 1
+install_path_ready:
   StrCmp $0 "" winfsp_missing
   IfFileExists "$0\bin\winfsp-x64.dll" winfsp_done winfsp_missing
 winfsp_missing:
-  MessageBox MB_ICONINFORMATION|MB_OK "WinFsp is required to mount a filesystem. Install the official MSI from https://winfsp.dev/rel/. TeleFS does not bundle or install WinFsp."
+  MessageBox MB_ICONINFORMATION|MB_OK "$(MSG_WINFSP)"
 winfsp_done:
   ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
-  ${If} $1 != ""
-    SectionGetFlags ${SecAutostart} $2
-    IntOp $2 $2 | ${SF_SELECTED}
+  ReadEnvStr $5 "TELEFS_DATA_DIR"
+  StrCmp $5 "" read_startup_preferences_appdata
+  StrCpy $5 "$5\ui-settings.json"
+  Goto read_startup_preferences
+read_startup_preferences_appdata:
+  StrCpy $5 "$APPDATA\TeleFS\ui-settings.json"
+read_startup_preferences:
+  Push $5
+  Call ReadStartupPreference
+  Pop $4
+  ${If} $4 == "false"
+    Goto autostart_disable
+  ${ElseIf} $4 == "true"
+    Goto autostart_enable
+  ${ElseIf} $1 != ""
+    Goto autostart_enable
+  ${ElseIf} $IsExistingInstall == 1
+    Goto autostart_disable
+  ${EndIf}
+  Goto autostart_done
+autostart_enable:
+  SectionGetFlags ${SecAutostart} $2
+  IntOp $2 $2 | ${SF_SELECTED}
+  SectionSetFlags ${SecAutostart} $2
+  Goto autostart_done
+autostart_disable:
+  SectionGetFlags ${SecAutostart} $2
+  IntOp $9 $2 & ${SF_SELECTED}
+  ${If} $9 != 0
+    IntOp $2 $2 ^ ${SF_SELECTED}
     SectionSetFlags ${SecAutostart} $2
   ${EndIf}
+autostart_done:
+FunctionEnd
+
+Function ReadStartupPreference
+  Pop $R0
+  StrCpy $R1 ""
+  IfFileExists "$R0" 0 read_startup_preference_done
+  FileOpen $R2 "$R0" r
+  IfErrors read_startup_preference_done
+  StrCpy $R5 "$\"start_with_windows$\": false"
+  StrCpy $R6 "$\"start_with_windows$\":false"
+  StrCpy $R7 "$\"start_with_windows$\": true"
+  StrCpy $R8 "$\"start_with_windows$\":true"
+read_startup_preference_loop:
+  ClearErrors
+  FileRead $R2 $R3
+  IfErrors read_startup_preference_close
+  ${StrStr} $R4 $R3 $R5
+  StrCmp $R4 "" read_startup_preference_false_compact
+  StrCpy $R1 "false"
+  Goto read_startup_preference_close
+read_startup_preference_false_compact:
+  ${StrStr} $R4 $R3 $R6
+  StrCmp $R4 "" read_startup_preference_true
+  StrCpy $R1 "false"
+  Goto read_startup_preference_close
+read_startup_preference_true:
+  ${StrStr} $R4 $R3 $R7
+  StrCmp $R4 "" read_startup_preference_true_compact
+  StrCpy $R1 "true"
+  Goto read_startup_preference_close
+read_startup_preference_true_compact:
+  ${StrStr} $R4 $R3 $R8
+  StrCmp $R4 "" read_startup_preference_loop
+  StrCpy $R1 "true"
+  Goto read_startup_preference_close
+read_startup_preference_close:
+  FileClose $R2
+read_startup_preference_done:
+  Push $R1
+FunctionEnd
+
+Function un.onInit
+  !insertmacro MUI_UNGETLANGUAGE
 FunctionEnd
 
 Function un.DeleteDataPageCreate
@@ -123,13 +285,17 @@ Function un.DeleteDataPageCreate
   StrCmp $3 "$INSTDIR" delete_page_owner 0
   StrCpy $4 0
 delete_page_owner:
+  ${NSD_CreateLabel} 0 0 100% 18u "$(UN_PAGE_TITLE)"
+  Pop $0
+  ${NSD_CreateLabel} 0 22u 100% 18u "$(UN_PAGE_SUBTITLE)"
+  Pop $0
   ${If} $4 == 1
-    ${NSD_CreateLabel} 0 0 100% 28u "User data is kept by default. Select the checkbox only if you want to delete the default data directory."
+    ${NSD_CreateLabel} 0 44u 100% 28u "$(UN_DATA_KEEP)"
   ${Else}
-    ${NSD_CreateLabel} 0 0 100% 28u "User data is kept. Another TeleFS installation is registered as the owner of the shared data, so this uninstaller cannot delete it."
+    ${NSD_CreateLabel} 0 44u 100% 28u "$(UN_DATA_OTHER_OWNER)"
   ${EndIf}
   Pop $0
-  ${NSD_CreateCheckbox} 0 36u 100% 18u "Also delete %APPDATA%\TeleFS user data (cannot be undone)"
+  ${NSD_CreateCheckbox} 0 78u 100% 18u "$(UN_DATA_CHECKBOX)"
   Pop $DeleteDataCheckbox
   ${NSD_SetState} $DeleteDataCheckbox 0
   ${If} $4 == 0
@@ -147,6 +313,17 @@ Section "Uninstall"
   SetRegView 64
   StrCpy $IsInstallOwner 0
 
+  ; Close the window before file removal; its shutdown command never stops the agent.
+  IfFileExists "$INSTDIR\telefs.exe" 0 un_ui_stopped
+  ClearErrors
+  ExecWait '"$INSTDIR\telefs.exe" --shutdown' $0
+  IfErrors un_ui_stop_failed
+  StrCmp $0 0 un_ui_stopped un_ui_stop_failed
+un_ui_stop_failed:
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_UI_STOP_FAILED)"
+  Abort
+
+un_ui_stopped:
   ; Shutdown uses the user's shared pipe, so only the registered install may request it.
   ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation"
   StrCmp $3 "" un_current_install_owner
@@ -161,6 +338,12 @@ un_current_install_owner:
   StrCmp $0 0 un_agent_stopped un_stop_failed
 
 un_agent_stopped:
+  IfFileExists "$INSTDIR\telefs.exe" 0 un_desktop_removed
+  ClearErrors
+  Delete "$INSTDIR\telefs.exe"
+  IfErrors un_files_locked
+  IfFileExists "$INSTDIR\telefs.exe" un_files_locked
+un_desktop_removed:
   ClearErrors
   Delete "$INSTDIR\telefs-fs-host.exe"
   IfErrors un_files_locked
@@ -200,15 +383,17 @@ un_data_removed:
   Goto un_files_removed
 
 un_stop_failed:
-  MessageBox MB_ICONSTOP|MB_OK "TeleFS could not stop its agent. No files or registry entries were removed; close TeleFS and retry the uninstall."
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_AGENT_STOP_FAILED)"
   Abort
 
 un_files_locked:
-  MessageBox MB_ICONSTOP|MB_OK "TeleFS could not remove one or more files. The uninstall entry and uninstaller are still available; close TeleFS and retry."
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_FILES_LOCKED)"
   Abort
 
 un_files_removed:
   ReadRegStr $3 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
+  StrCmp $3 '"$INSTDIR\telefs.exe"' un_remove_run_entry un_check_legacy_run
+un_check_legacy_run:
   StrCmp $3 '"$INSTDIR\telefs-agent.exe"' un_remove_run_entry un_check_install_owner
 un_remove_run_entry:
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
@@ -217,6 +402,7 @@ un_check_install_owner:
   StrCmp $3 "$INSTDIR" un_remove_uninstall_entry un_registry_entries_preserved
 un_remove_uninstall_entry:
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS"
+  DeleteRegKey HKCU "Software\TeleFS\Installer"
 un_registry_entries_preserved:
   RMDir "$INSTDIR"
 SectionEnd
