@@ -169,6 +169,8 @@ fn opts(mp: &str) -> DriveOptions {
         mount_point: mp.into(),
         label: "TeleFS".into(),
         cache_limit: 1 << 30,
+        read_cache: true,
+        cache_dir: None,
         auto_mount: false,
     }
 }
@@ -983,6 +985,10 @@ async fn a_newer_remote_snapshot_keeps_the_local_edit_as_a_conflict_copy() {
     first_volume
         .rename("/local-edit.txt", "/renamed-local-edit.txt", false)
         .unwrap();
+    let conflict_options = DriveOptions {
+        cache_limit: 1 << 20,
+        ..opts("X:")
+    };
     let conflict_catalog = |path: &std::path::Path| {
         Volume::open(
             path,
@@ -995,7 +1001,7 @@ async fn a_newer_remote_snapshot_keeps_the_local_edit_as_a_conflict_copy() {
                 telefs_telegram::storage::StorageConfig::default(),
                 tokio_util::sync::CancellationToken::new(),
             )),
-            telefs_agent::drive::volume_config(1 << 20),
+            telefs_agent::drive::volume_config(&conflict_options, path, "conflict"),
         )
         .unwrap()
     };
@@ -2753,7 +2759,7 @@ async fn unverified_list_is_empty_on_a_fresh_drive_and_cache_options_round_trip(
         &fx.agent,
         RequestBody::SetCacheOptions {
             drive: d.id.clone(),
-            cache_limit: 12345,
+            cache_limit: 1_234_000_000,
         },
     )
     .await;
@@ -2767,7 +2773,92 @@ async fn unverified_list_is_empty_on_a_fresh_drive_and_cache_options_round_trip(
     else {
         panic!()
     };
-    assert_eq!(c.cache_limit, 12345);
+    assert_eq!(c.cache_limit, 1_234_000_000);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_cache_settings_are_saved_for_each_drive() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    let cache_dir = fx._dir.path().join("custom-cache");
+    let body = serde_json::from_value::<RequestBody>(serde_json::json!({
+        "type": "set_storage_options",
+        "drive": d.id,
+        "cache_limit": 20_000_000_000_u64,
+        "read_cache": false,
+        "cache_dir": cache_dir.to_string_lossy(),
+    }))
+    .expect("the UI can send read-cache settings");
+    assert_eq!(ok(&fx.agent, body).await, ResponseBody::Ack);
+
+    let saved = serde_json::to_value(ok(&fx.agent, RequestBody::ListDrives).await).unwrap();
+    assert_eq!(saved["drives"][0]["options"]["read_cache"], false);
+    assert_eq!(
+        saved["drives"][0]["options"]["cache_dir"],
+        cache_dir.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        saved["drives"][0]["options"]["cache_limit"],
+        20_000_000_000_u64
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mounted_drive_rejects_read_cache_changes() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let cache_dir = fx._dir.path().join("custom-cache");
+    let error = fx
+        .agent
+        .handle(RequestBody::SetStorageOptions {
+            drive: d.id.clone(),
+            cache_limit: d.options.cache_limit,
+            read_cache: false,
+            cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error.message.to_lowercase().contains("unmount"),
+        "{error:?}"
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cache_folder_cannot_change_while_dirty_data_is_local() {
+    use telefs_core::cache::Cache;
+    use telefs_core::catalog::{Catalog, ROOT_ID};
+    use telefs_core::db::Db;
+
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    let root = fx.paths.drive_dir(&d.id).join("vol");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = Db::open(&root.join("catalog.db")).unwrap();
+    let node = Catalog::new(db.clone()).create(ROOT_ID, "file").unwrap().id;
+    let cache = Cache::open(db, root.join("cache"), d.options.cache_limit).unwrap();
+    cache.begin_dirty(node, 0, 0, 1).unwrap();
+    cache.mark_resident(node, &[0], 1).unwrap();
+    cache.write_bytes(node, 0, b"x").unwrap();
+
+    let cache_dir = fx._dir.path().join("custom-cache");
+    let error = fx
+        .agent
+        .handle(RequestBody::SetStorageOptions {
+            drive: d.id.clone(),
+            cache_limit: d.options.cache_limit,
+            read_cache: d.options.read_cache,
+            cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("unconfirmed data"), "{error:?}");
     fx.agent.shutdown().await;
 }
 

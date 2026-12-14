@@ -155,7 +155,9 @@ async fn run<C: Connector>(c: Arc<C>, mut cmds: mpsc::UnboundedReceiver<Cmd>, ou
                     Some(Cmd::RetryNow) => break,
                     Some(Cmd::Request(tag, _)) => out.send(Incoming::Reply {
                         tag,
-                        result: Err(ReplyError::Transport("the agent is not running".into())),
+                        result: Err(ReplyError::Transport(
+                            "The TeleFS agent is not running.".into(),
+                        )),
                     }),
                 },
             }
@@ -287,9 +289,7 @@ async fn call<C: Connector>(
             }
             // Framing, transport, or timeout broke the request: do not reuse the connection.
             Ok(Err(e)) => Err(ReplyError::Transport(e.to_string())),
-            Err(_) => Err(ReplyError::Transport(format!(
-                "agent request timed out after {REQUEST_TIMEOUT:?}"
-            ))),
+            Err(_) => Err(ReplyError::Transport("The agent request timed out.".into())),
         },
     };
     out.send(Incoming::Reply { tag, result });

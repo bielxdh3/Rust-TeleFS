@@ -23,6 +23,7 @@ fn env() -> Environment {
         },
         free_letters: vec!['E', 'T', 'X'],
         autostart: false,
+        system_lang: crate::i18n::Lang::EnUs,
         can_start_agent: true,
     }
 }
@@ -36,6 +37,8 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
             mount_point: "X:".into(),
             label: "TeleFS".into(),
             cache_limit: 10 * GB,
+            read_cache: true,
+            cache_dir: None,
             auto_mount: true,
         },
         encrypted: false,
@@ -570,6 +573,21 @@ fn mount_disables_the_card_and_reports_errors_on_it() {
 }
 
 #[test]
+fn drive_error_details_inside_toasts_follow_the_selected_language() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::Mount("d1".into()));
+    r.reply(
+        |body| matches!(body, RequestBody::Mount { .. }),
+        server(ErrorCode::NotFound, "no such drive"),
+    );
+    let toast = r.toast_texts()[0].1.clone();
+    assert!(toast.contains("Esse drive não existe"), "{toast}");
+    assert!(!toast.contains("no such drive"), "{toast}");
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+#[test]
 fn toasts_last_three_and_a_half_or_seven_seconds() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     r.act(Action::Mount("d1".into()));
@@ -641,7 +659,7 @@ fn the_new_drive_dialog_validates_then_sends() {
     let Some(Dialog::AddDrive(form)) = &r.m().dialog else {
         panic!("{:?}", r.m().dialog)
     };
-    assert!(matches!(form.target, MountTarget::Folder(_)));
+    assert_eq!(form.target, MountTarget::Letter('T'));
     r.act(Action::SubmitAddDrive);
     assert!(r.sent().is_empty());
     let Some(Dialog::AddDrive(form)) = &mut r.c.model.dialog else {
@@ -692,25 +710,40 @@ fn a_failed_new_drive_keeps_the_dialog_with_the_reason() {
 fn drive_settings_change_the_cache_limit() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     r.act(Action::OpenDriveSettings("d1".into()));
-    let Some(Dialog::DriveSettings { cache_gb, .. }) = &mut r.c.model.dialog else {
+    let Some(Dialog::DriveSettings {
+        cache_gb,
+        read_cache,
+        cache_dir,
+        ..
+    }) = &mut r.c.model.dialog
+    else {
         panic!()
     };
     assert_eq!(*cache_gb, 10);
     *cache_gb = 25;
+    *read_cache = false;
+    *cache_dir = r"D:\TeleFS\cache".into();
     r.act(Action::SubmitDriveSettings);
     assert_eq!(
         r.sent(),
-        vec![RequestBody::SetCacheOptions {
+        vec![RequestBody::SetStorageOptions {
             drive: "d1".into(),
-            cache_limit: 25 * GB
+            cache_limit: 25 * GB,
+            read_cache: false,
+            cache_dir: Some(r"D:\TeleFS\cache".into()),
         }]
     );
     r.reply(
-        |b| matches!(b, RequestBody::SetCacheOptions { .. }),
+        |b| matches!(b, RequestBody::SetStorageOptions { .. }),
         Ok(ResponseBody::Ack),
     );
     assert_eq!(r.m().dialog, None);
     assert_eq!(r.m().drives[0].options.cache_limit, 25 * GB);
+    assert!(!r.m().drives[0].options.read_cache);
+    assert_eq!(
+        r.m().drives[0].options.cache_dir.as_deref(),
+        Some(r"D:\TeleFS\cache")
+    );
     // out of range is refused locally
     r.act(Action::OpenDriveSettings("d1".into()));
     let Some(Dialog::DriveSettings { cache_gb, .. }) = &mut r.c.model.dialog else {
@@ -729,6 +762,23 @@ fn drive_settings_change_the_cache_limit() {
         cache_used: 0,
         dirty_bytes: 0,
     };
+}
+
+#[test]
+fn a_relative_cache_folder_is_rejected_before_sending() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings { cache_dir, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    *cache_dir = "relative\\cache".into();
+    r.mark();
+    r.act(Action::SubmitDriveSettings);
+    assert!(r.sent().is_empty());
+    assert!(matches!(
+        &r.m().dialog,
+        Some(Dialog::DriveSettings { error: Some(_), .. })
+    ));
 }
 
 #[test]
@@ -938,6 +988,36 @@ fn notices_are_shown_and_stick_to_their_drive() {
         message: "QR login: timed out".into(),
     });
     assert_eq!(r.toast_texts().len(), 2);
+}
+
+#[test]
+fn agent_notice_templates_are_localized_before_they_reach_toasts() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    let notices = [
+        (
+            "snapshot failed: disk full",
+            "Falha ao criar o instantâneo: disk full",
+        ),
+        ("QR login: timed out", "Falha no login por QR: timed out"),
+        (
+            "remote snapshot head 7 changed; the local catalog was kept as a conflict copy at D:\\TeleFS\\drive",
+            "O cabeçalho remoto do instantâneo 7 mudou; o catálogo local foi preservado como cópia de conflito em D:\\TeleFS\\drive",
+        ),
+        (
+            "3 events were dropped because this client was too slow",
+            "3 eventos foram descartados porque este cliente estava lento",
+        ),
+    ];
+
+    for (message, expected) in notices {
+        let mut r = Rig::logged_in(vec![]);
+        r.event(Event::Notice {
+            drive: None,
+            message: message.into(),
+        });
+        assert_eq!(r.toast_texts()[0].1, expected, "{message}");
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
 }
 
 // --- transfers and backup ---------------------------------------------------------------------
@@ -1337,7 +1417,10 @@ fn preferences_are_saved_and_autostart_goes_to_the_platform() {
         [Effect::SaveSettings(prefs)] if prefs.zoom == 2.0
     ));
     r.act(Action::SetAutostart(true));
-    assert_eq!(r.effects(), vec![Effect::SetAutostart(true)]);
+    assert!(matches!(
+        &r.effects()[..],
+        [Effect::SaveSettings(p), Effect::SetAutostart(true)] if p.start_with_windows
+    ));
     r.act(Action::GetWinFsp);
     assert_eq!(r.effects(), vec![Effect::OpenUrl(WINFSP_URL.into())]);
     r.act(Action::CheckWinFsp);
@@ -1635,4 +1718,90 @@ fn navigation_changes_the_page() {
     let mut r = Rig::logged_in(vec![]);
     r.act(Action::Navigate(Page::Transfers));
     assert_eq!(r.m().page, Page::Transfers);
+}
+
+// --- first run, language, start with Windows ----------------------------------------------------
+
+fn first_run_rig() -> Rig {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.prefs = UiPrefs::first_run();
+    r
+}
+
+#[test]
+fn a_first_run_shows_the_welcome_screen_before_anything_else() {
+    let r = first_run_rig();
+    assert_eq!(r.m().screen(), Screen::Welcome);
+    let r = Rig::logged_in(vec![]);
+    assert_ne!(r.m().screen(), Screen::Welcome, "later runs skip it");
+}
+
+#[test]
+fn the_language_follows_windows_until_the_person_chooses() {
+    let mut r = first_run_rig();
+    assert_eq!(r.m().lang(), crate::i18n::Lang::EnUs);
+    r.c.model.env.system_lang = crate::i18n::Lang::PtBr;
+    assert_eq!(
+        r.m().lang(),
+        crate::i18n::Lang::PtBr,
+        "Windows in Portuguese"
+    );
+    r.act(Action::SetLanguage(crate::i18n::Lang::EnUs));
+    assert_eq!(r.m().lang(), crate::i18n::Lang::EnUs);
+    assert!(matches!(
+        &r.effects()[..],
+        [Effect::SaveSettings(p)] if p.lang == Some(crate::i18n::Lang::EnUs)
+    ));
+}
+
+#[test]
+fn finishing_setup_starts_with_windows_by_default() {
+    let mut r = first_run_rig();
+    r.act(Action::FinishSetup);
+    assert!(r.m().prefs.setup_done);
+    assert_ne!(r.m().screen(), Screen::Welcome);
+    let effects = r.effects();
+    assert!(matches!(&effects[0], Effect::SaveSettings(p) if p.setup_done));
+    assert_eq!(effects[1], Effect::EnableAutostartByDefault);
+}
+
+#[test]
+fn declining_is_saved_first_and_blocks_the_default() {
+    let mut r = first_run_rig();
+    r.act(Action::DeclineAutostart);
+    assert!(!r.m().prefs.start_with_windows);
+    let effects = r.effects();
+    assert!(matches!(&effects[0], Effect::SaveSettings(p) if !p.start_with_windows));
+    assert_eq!(effects[1], Effect::DisableAutostart);
+    r.act(Action::FinishSetup);
+    assert_eq!(
+        r.effects()
+            .iter()
+            .filter(|e| **e == Effect::EnableAutostartByDefault)
+            .count(),
+        0,
+        "an opt-out is never switched back on by finishing setup"
+    );
+}
+
+#[test]
+fn the_settings_switch_off_is_the_same_opt_out_and_on_is_an_explicit_yes() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::SetAutostart(false));
+    assert!(!r.m().prefs.start_with_windows);
+    assert!(r.effects().contains(&Effect::DisableAutostart));
+    r.act(Action::SetAutostart(true));
+    assert!(
+        r.m().prefs.start_with_windows,
+        "an explicit yes clears the opt-out"
+    );
+}
+
+#[test]
+fn turning_it_off_reports_what_windows_says_afterwards() {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.autostart_off_checked(false);
+    assert_eq!(r.toast_texts()[0].0, ToastKind::Success);
+    r.c.model.autostart_off_checked(true);
+    assert!(r.toast_texts().iter().any(|(k, _)| *k == ToastKind::Error));
 }
