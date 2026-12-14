@@ -156,9 +156,12 @@ pub struct VolumeStats {
 }
 
 mod dirty;
+mod import;
 mod spill;
 
+use crate::stream::PartHashes;
 use dirty::{Backoff, Fetched, Step};
+pub use import::{ImportOptions, ImportReport};
 
 struct PartRec {
     idx: u32,
@@ -407,6 +410,17 @@ impl<S: RemoteStorage> Volume<S> {
             Ok(matches!((&prev, &boot), (Some(p), Some(n)) if !crate::boot::same_boot(p, n)))
         })?;
         queue.recover(rebooted)?;
+        // parts staged for a publication nobody is working on any more (an import that was
+        // interrupted) are garbage
+        db.tx(|c| {
+            let at = next_retention_timestamp_tx(c)?;
+            c.execute(
+                "UPDATE parts SET state = 'obsolete', obsolete_at = ?1 WHERE state = 'staged'
+                   AND node NOT IN (SELECT node FROM cache_entries WHERE dirty = 1)",
+                [at],
+            )?;
+            Ok(())
+        })?;
         Ok(Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::new(db.clone()),

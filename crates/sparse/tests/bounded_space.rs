@@ -91,8 +91,14 @@ async fn disk_space_follows_the_queue_not_the_file() {
     let big = run(32 << 20).await.unwrap();
     eprintln!("peak space on disk: 4 MiB file {small} bytes, 32 MiB file {big} bytes");
     let bound = QUEUE + 2 * BLOCK;
-    assert!(small <= bound, "4 MiB file peaked at {small} bytes on disk (bound {bound})");
-    assert!(big <= bound, "32 MiB file peaked at {big} bytes on disk (bound {bound})");
+    assert!(
+        small <= bound,
+        "4 MiB file peaked at {small} bytes on disk (bound {bound})"
+    );
+    assert!(
+        big <= bound,
+        "32 MiB file peaked at {big} bytes on disk (bound {bound})"
+    );
     assert!(
         big < (32 << 20) / 8,
         "a 32 MiB file used {big} bytes: that is proportional to the file"

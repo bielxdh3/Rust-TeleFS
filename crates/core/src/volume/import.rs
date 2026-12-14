@@ -1,0 +1,448 @@
+//! Direct import: upload a file (or a folder) straight from where it lives.
+//!
+//! The source is read part by part and streamed to the remote, so nothing is copied to the
+//! local disk beyond the catalog journal. Because the source is not ours, every part is
+//! checked against the file changing underneath the transfer: the size and modification time
+//! are compared before and after each part, and the part is read once more and its hashes are
+//! compared with what was sent. A part that does not match is sent again; a source that keeps
+//! changing, moves or disappears fails the import with [`CoreError::SourceChanged`]. Nothing
+//! is published (the catalog still shows the previous content) unless every part matched.
+
+use super::*;
+use crate::queue::JobState;
+use std::fs::File;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+/// How many times one part is sent again after the source changed or the network failed.
+const PART_ATTEMPTS: u32 = 4;
+
+#[derive(Clone, Default)]
+pub struct ImportOptions {
+    /// Stops the import between parts (a part in flight finishes so its reference is recorded).
+    pub cancel: CancellationToken,
+    /// Replace an existing file of the same name that has no unconfirmed changes.
+    pub replace: bool,
+    /// Called after every confirmed part with `(bytes of this file sent, size of the file)`.
+    pub progress: Option<Arc<dyn Fn(u64, u64) + Send + Sync>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub files: u64,
+    pub bytes: u64,
+    pub parts: u64,
+    /// Parts sent again because the source changed or the network failed.
+    pub resent_parts: u64,
+}
+
+/// What the source looked like when the import began.
+struct Stamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    /// The open handle and the path must still describe the file we began with.
+    fn check(&self, file: &File) -> Result<()> {
+        let changed = |why: &str| {
+            Err(CoreError::SourceChanged(format!(
+                "{}: {why}",
+                self.path.display()
+            )))
+        };
+        let open = file.metadata()?;
+        if open.len() != self.len || open.modified().ok() != self.modified {
+            return changed("the file was modified while it was being copied");
+        }
+        match std::fs::metadata(&self.path) {
+            Ok(now) if now.len() == self.len && now.modified().ok() == self.modified => Ok(()),
+            Ok(_) => changed("the file was replaced while it was being copied"),
+            Err(_) => changed("the file was moved or deleted while it was being copied"),
+        }
+    }
+}
+
+impl<S: RemoteStorage> Volume<S> {
+    /// Upload the file at `src` as the volume file `dest` without a second local copy.
+    pub async fn import_file(
+        &self,
+        src: &Path,
+        dest: &str,
+        opts: &ImportOptions,
+    ) -> Result<ImportReport> {
+        let file = File::open(src)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(CoreError::IsADirectory);
+        }
+        if meta.len() > MAX_FILE_SIZE {
+            return Err(CoreError::TooLarge);
+        }
+        let stamp = Stamp {
+            path: src.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(dest)?)?;
+        let (node, created) = match self.resolve(dest) {
+            Ok(n) if n.kind == NodeKind::Dir => return Err(CoreError::IsADirectory),
+            Ok(n) if !opts.replace => {
+                let _ = n;
+                return Err(CoreError::AlreadyExists);
+            }
+            Ok(n) => (n, false),
+            Err(CoreError::NotFound) => (self.inner.catalog.create(parent.id, &name)?, true),
+            Err(e) => return Err(e),
+        };
+        let id = node.id;
+        let result = self.import_into(id, &file, &stamp, opts).await;
+        if result.is_err() {
+            self.abandon_import(id);
+            if created {
+                // the placeholder was ours: do not leave an empty file behind
+                let _ = self.inner.catalog.delete(id);
+            }
+        }
+        result
+    }
+
+    /// Upload a folder tree. Symbolic links and other special files are skipped.
+    pub async fn import_dir(
+        &self,
+        src: &Path,
+        dest: &str,
+        opts: &ImportOptions,
+    ) -> Result<ImportReport> {
+        let mut total = ImportReport::default();
+        match self.mkdir(dest) {
+            Ok(_) | Err(CoreError::AlreadyExists) => {}
+            Err(e) => return Err(e),
+        }
+        let mut entries: Vec<_> = std::fs::read_dir(src)?.collect::<std::io::Result<_>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if opts.cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| CoreError::InvalidName("non-UTF-8 file name".into()))?;
+            let target = format!("{}/{name}", dest.trim_end_matches('/'));
+            let kind = entry.file_type()?;
+            let part = if kind.is_dir() {
+                Box::pin(self.import_dir(&entry.path(), &target, opts)).await?
+            } else if kind.is_file() {
+                self.import_file(&entry.path(), &target, opts).await?
+            } else {
+                continue;
+            };
+            total.files += part.files;
+            total.bytes += part.bytes;
+            total.parts += part.parts;
+            total.resent_parts += part.resent_parts;
+        }
+        Ok(total)
+    }
+
+    /// Whatever an import left staged for `id` is garbage: nothing was published.
+    fn abandon_import(&self, id: NodeId) {
+        let _ = self.inner.db.tx(|c| {
+            let at = next_retention_timestamp_tx(c)?;
+            c.execute(
+                "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'staged'
+                   AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = ?1 AND e.dirty = 1)",
+                (id as i64, at),
+            )?;
+            Ok(())
+        });
+    }
+
+    async fn import_into(
+        &self,
+        id: NodeId,
+        file: &File,
+        stamp: &Stamp,
+        opts: &ImportOptions,
+    ) -> Result<ImportReport> {
+        let upload_lock = self.upload_lock(id);
+        let _uploading = upload_lock.lock().await;
+        let guard = self.guard(id);
+        let node = self.file(id)?;
+        let busy = self.inner.cache.entry(id)?.is_some_and(|e| e.dirty)
+            || self
+                .inner
+                .queue
+                .job(id)?
+                .is_some_and(|j| !matches!(j.state, JobState::RemoteConfirmed));
+        if busy {
+            return Err(CoreError::AlreadyExists); // unconfirmed changes must not be replaced
+        }
+        let size = stamp.len;
+        let mut report = ImportReport {
+            files: 1,
+            bytes: size,
+            ..ImportReport::default()
+        };
+        if size == 0 {
+            if node.size > 0 {
+                let h = self.new_handle(id);
+                let cut = self.truncate(h, 0).await;
+                let _ = self.close(h);
+                cut?;
+            }
+            return Ok(report);
+        }
+        let (overhead, bs, ps) = self.part_geometry();
+        let nparts = size.div_ceil(ps);
+        if nparts > u64::from(u32::MAX) {
+            return Err(CoreError::TooLarge);
+        }
+        let target = node.version + 1;
+        let publication_id = UploadId::new_random()?;
+        let namespace = upload_namespace(&self.inner.catalog, &node)?;
+        // nothing may write to the file through the volume while it is being replaced
+        let epoch = lock(&guard).epoch;
+        let state: Arc<Mutex<NodeState>> = Arc::default();
+        for idx in 0..nparts {
+            let (offset, len) = (idx * ps, ps.min(size - idx * ps));
+            let idx = idx as u32;
+            // a resend after the source changed carries other bytes: it needs another identity
+            let mut upload_id = publication_id.for_part(idx, offset, len, bs, overhead, target);
+            let remote_len = len + len.div_ceil(bs) * overhead;
+            let crypt = |upload_id: UploadId| {
+                self.inner.cipher.as_ref().map(|cipher| CryptCtx {
+                    cipher: cipher.clone(),
+                    node: id,
+                    version: target,
+                    part: idx,
+                    upload_id,
+                })
+            };
+            let mut attempt = 0;
+            let (remote, hashes) = loop {
+                if opts.cancel.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                attempt += 1;
+                stamp.check(file)?;
+                let (reader, sent) = PartReader::new(
+                    file.try_clone()?,
+                    offset,
+                    len,
+                    bs,
+                    state.clone(),
+                    0,
+                    crypt(upload_id),
+                );
+                self.journal_attempt(
+                    id,
+                    publication_id,
+                    upload_id,
+                    target,
+                    idx,
+                    (offset, len, bs, overhead),
+                )?;
+                let put = {
+                    let _permit = self
+                        .inner
+                        .remote
+                        .acquire()
+                        .await
+                        .map_err(|_| CoreError::Cancelled)?;
+                    self.inner
+                        .storage
+                        .put_part_with_id_to(namespace.clone(), upload_id, remote_len, reader)
+                        .await
+                };
+                let remote = match put {
+                    Ok(r) => r,
+                    Err(e) if e.transient && attempt < PART_ATTEMPTS => {
+                        report.resent_parts += 1;
+                        // a changed source is reported as such, not as a network problem
+                        stamp.check(file)?;
+                        let wait = self.inner.cfg.queue.retry_base * (1 << attempt.min(6));
+                        tokio::time::sleep(wait.min(Duration::from_secs(30))).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        stamp.check(file)?;
+                        return Err(e.into());
+                    }
+                };
+                let sent = sent.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                if sent.read != remote_len {
+                    return Err(CoreError::Integrity("the part stream ended early".into()));
+                }
+                // the source is read once more: what was sent must be what is there now
+                let (again, _) = PartReader::new(
+                    file.try_clone()?,
+                    offset,
+                    len,
+                    bs,
+                    state.clone(),
+                    0,
+                    crypt(upload_id),
+                );
+                let verify = again.drain()?;
+                let unchanged = verify.whole == sent.whole
+                    && verify.blocks == sent.blocks
+                    && stamp.check(file).is_ok();
+                if unchanged {
+                    break (remote, sent);
+                }
+                // the remote holds bytes the source no longer has: keep the reference only to
+                // delete it, and send the part again
+                self.record_part(
+                    id,
+                    target,
+                    idx,
+                    (offset, len, bs, overhead),
+                    &remote,
+                    &sent,
+                    "obsolete",
+                    upload_id,
+                )?;
+                report.resent_parts += 1;
+                upload_id =
+                    UploadId::new_random()?.for_part(idx, offset, len, bs, overhead, target);
+                if attempt >= PART_ATTEMPTS {
+                    stamp.check(file)?;
+                    return Err(CoreError::SourceChanged(format!(
+                        "{}: the file kept changing while it was being copied",
+                        stamp.path.display()
+                    )));
+                }
+            };
+            self.record_part(
+                id,
+                target,
+                idx,
+                (offset, len, bs, overhead),
+                &remote,
+                &hashes,
+                "staged",
+                upload_id,
+            )?;
+            report.parts += 1;
+            if let Some(progress) = &opts.progress {
+                progress(offset + len, size);
+            }
+        }
+        if opts.cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        stamp.check(file)?;
+        // publish: only if the file was not touched through the volume meanwhile
+        let st = lock(&guard);
+        let now = self.inner.catalog.get(id)?;
+        if st.epoch != epoch
+            || now.version != node.version
+            || self.inner.cache.entry(id)?.is_some_and(|e| e.dirty)
+        {
+            return Err(CoreError::AlreadyExists);
+        }
+        self.inner.db.tx(|c| {
+            c.execute(
+                "UPDATE parts SET state = 'obsolete', obsolete_at = ?4
+                 WHERE node = ?1 AND version = ?2 AND state = 'staged' AND idx >= ?3",
+                (
+                    id as i64,
+                    target as i64,
+                    nparts as i64,
+                    next_retention_timestamp_tx(c)?,
+                ),
+            )?;
+            crate::catalog::set_size_tx(c, id, size)?;
+            publish(c, id, node.version, size, nparts as u32)
+        })?;
+        drop(st);
+        let _ = self.inner.cache.flush_counters();
+        Ok(report)
+    }
+
+    fn journal_attempt(
+        &self,
+        id: NodeId,
+        publication_id: UploadId,
+        upload_id: UploadId,
+        target: u64,
+        idx: u32,
+        (offset, len, bs, overhead): (u64, u64, u64, u64),
+    ) -> Result<()> {
+        // durable before the bytes leave: a crash while the remote may have accepted them is
+        // reconciled later, so no part is orphaned
+        self.inner.db.tx_durable(|c| {
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+                 ON CONFLICT(upload_id) DO UPDATE SET dispatched = 1",
+                (
+                    upload_id.as_bytes().as_slice(),
+                    publication_id.as_bytes().as_slice(),
+                    id as i64,
+                    target as i64,
+                    idx,
+                    offset as i64,
+                    len as i64,
+                    bs as i64,
+                    overhead as i64,
+                ),
+            )?;
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_part(
+        &self,
+        id: NodeId,
+        target: u64,
+        idx: u32,
+        (offset, len, bs, overhead): (u64, u64, u64, u64),
+        remote: &RemoteRef,
+        h: &PartHashes,
+        state: &str,
+        upload_id: UploadId,
+    ) -> Result<()> {
+        self.inner.db.tx_durable(|c| {
+            if state == "staged" {
+                c.execute(
+                    "UPDATE parts SET state = 'obsolete', obsolete_at = ?4
+                     WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
+                    (id as i64, target as i64, idx, next_retention_timestamp_tx(c)?),
+                )?;
+            }
+            let at = if state == "obsolete" {
+                next_retention_timestamp_tx(c)?
+            } else {
+                0
+            };
+            c.execute(
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                (
+                    id as i64,
+                    target as i64,
+                    idx,
+                    offset as i64,
+                    len as i64,
+                    h.whole.as_slice(),
+                    &remote.0,
+                    state,
+                    bs as i64,
+                    h.block_bytes(),
+                    overhead as i64,
+                    at,
+                ),
+            )?;
+            c.execute(
+                "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                [upload_id.as_bytes().as_slice()],
+            )?;
+            Ok(())
+        })
+    }
+}

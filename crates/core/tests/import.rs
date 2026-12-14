@@ -1,0 +1,400 @@
+//! Direct import: upload a file from where it lives, without a second copy on the local disk,
+//! and notice when the source changes underneath the transfer.
+
+mod common;
+
+use common::*;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
+use telefs_core::error::{ErrorKind, StorageError};
+use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
+use telefs_core::volume::{ImportOptions, Volume};
+use tokio::io::AsyncRead;
+use tokio_util::sync::CancellationToken;
+
+fn source(dir: &Path, name: &str, data: &[u8]) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, data).unwrap();
+    p
+}
+
+async fn read_back(fx: &Fx, path: &str, len: usize) -> Vec<u8> {
+    let h = fx.vol.open_file(path).unwrap();
+    let data = fx.vol.read(h, 0, len + 10).await.unwrap();
+    fx.vol.close(h).unwrap();
+    data
+}
+
+#[tokio::test]
+async fn an_imported_file_costs_no_local_copy_and_reads_back() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let src_dir = tempfile::tempdir().unwrap();
+    let data = pattern(5500);
+    let src = source(src_dir.path(), "movie.bin", &data);
+    let report = fx
+        .vol
+        .import_file(&src, "/movie.bin", &ImportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((report.files, report.bytes, report.parts), (1, 5500, 6));
+    let s = fx.vol.stats().unwrap();
+    assert_eq!(
+        s.storage.local_write_staging_bytes, 0,
+        "nothing was copied to the disk"
+    );
+    assert_eq!(s.storage.local_write_read_cache_bytes, 0);
+    assert_eq!((s.cache.used, s.queue.pending_bytes), (0, 0));
+    assert_eq!(s.storage.confirmed_bytes, 5500);
+    assert_eq!(fx.vol.stat("/movie.bin").unwrap().size, 5500);
+    fx.reopen_with_cold_cache();
+    assert_eq!(read_back(&fx, "/movie.bin", 5500).await, data);
+
+    // the same file written through the drive is copied to the disk first
+    let h = fx.put_file("/copied.bin", &data).await;
+    fx.upload_all().await;
+    fx.vol.close(h).unwrap();
+    let copied = fx.vol.stats().unwrap().storage.local_write_staging_bytes;
+    assert!(
+        copied >= 5500,
+        "a staged copy writes the whole file locally: {copied}"
+    );
+}
+
+#[tokio::test]
+async fn a_file_larger_than_the_whole_cache_imports_fine() {
+    let fx = Fx::new(1000, 600);
+    let src_dir = tempfile::tempdir().unwrap();
+    let data = pattern(9000);
+    let src = source(src_dir.path(), "big.bin", &data);
+    fx.vol
+        .import_file(&src, "/big.bin", &ImportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(read_back(&fx, "/big.bin", 9000).await, data);
+}
+
+#[tokio::test]
+async fn an_encrypted_import_is_unreadable_to_the_remote() {
+    let key = create_key(
+        &MemoryKeyStore::new(),
+        "password1",
+        KdfParams {
+            memory_kib: 8,
+            iterations: 1,
+            parallelism: 1,
+        },
+    )
+    .unwrap();
+    let mut fx = Fx::encrypted(1000, 1 << 20, key);
+    let src_dir = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = b"TOP-SECRET-PAYLOAD-"
+        .iter()
+        .copied()
+        .cycle()
+        .take(3000)
+        .collect();
+    let src = source(src_dir.path(), "s.bin", &data);
+    fx.vol
+        .import_file(&src, "/s.bin", &ImportOptions::default())
+        .await
+        .unwrap();
+    for part in fx.storage.all_parts() {
+        assert!(!part.windows(10).any(|w| w == b"TOP-SECRET"));
+    }
+    fx.reopen_with_cold_cache();
+    assert_eq!(read_back(&fx, "/s.bin", 3000).await, data);
+}
+
+#[tokio::test]
+async fn a_source_that_changes_while_it_is_sent_fails_loudly_and_publishes_nothing() {
+    let fx = Fx::new(1000, 1 << 20);
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = source(src_dir.path(), "live.bin", &pattern(4000));
+    fx.storage.close_gate(Op::Put);
+    let (vol, s2) = (fx.vol.clone(), src.clone());
+    let task = tokio::spawn(async move {
+        vol.import_file(&s2, "/live.bin", &ImportOptions::default())
+            .await
+    });
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&src)
+        .unwrap()
+        .set_len(4100)
+        .unwrap(); // somebody keeps writing to it
+    fx.storage.open_gate(Op::Put);
+    let e = task.await.unwrap().unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::SourceChanged, "{e}");
+    assert!(
+        fx.vol.stat("/live.bin").is_err(),
+        "no half-imported file is left"
+    );
+    fx.vol.process_deletions(100).await.unwrap();
+    assert_eq!(
+        fx.storage.part_count(),
+        0,
+        "parts already sent are removed again"
+    );
+}
+
+#[tokio::test]
+async fn a_source_that_is_moved_or_deleted_during_the_transfer_fails_loudly() {
+    for delete in [true, false] {
+        let fx = Fx::new(1000, 1 << 20);
+        let src_dir = tempfile::tempdir().unwrap();
+        let src = source(src_dir.path(), "gone.bin", &pattern(3000));
+        fx.storage.close_gate(Op::Put);
+        let (vol, s2) = (fx.vol.clone(), src.clone());
+        let task = tokio::spawn(async move {
+            vol.import_file(&s2, "/gone.bin", &ImportOptions::default())
+                .await
+        });
+        wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
+        if delete {
+            std::fs::remove_file(&src).unwrap();
+        } else {
+            std::fs::rename(&src, src_dir.path().join("moved.bin")).unwrap();
+        }
+        fx.storage.open_gate(Op::Put);
+        let e = task.await.unwrap().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::SourceChanged, "delete={delete}: {e}");
+        assert!(fx.vol.stat("/gone.bin").is_err());
+    }
+}
+
+/// A storage that runs a callback right after a part was accepted, to change the source at
+/// the one moment a size and time check cannot see.
+struct Tamper {
+    inner: MemoryStorage,
+    after_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl RemoteStorage for Tamper {
+    fn max_part_size(&self) -> u64 {
+        self.inner.max_part_size()
+    }
+
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.inner.put_part(len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let r = self.inner.put_part_with_id(id, len, data).await;
+        let hook = self.after_put.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        r
+    }
+
+    async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        self.inner.resolve_part_upload(id).await
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.inner.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        self.inner.delete(r).await
+    }
+}
+
+#[tokio::test]
+async fn a_part_whose_bytes_change_after_they_were_read_is_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_dir = tempfile::tempdir().unwrap();
+    let original = pattern(3000);
+    let src = source(src_dir.path(), "tricky.bin", &original);
+    let mtime = std::fs::metadata(&src).unwrap().modified().unwrap();
+    let storage = Arc::new(Tamper {
+        inner: MemoryStorage::new(),
+        after_put: Mutex::new(Some(Box::new({
+            let src = src.clone();
+            move || {
+                // same length, same modification time: only the bytes differ
+                use std::io::{Seek, SeekFrom, Write};
+                let mut f = std::fs::OpenOptions::new().write(true).open(&src).unwrap();
+                f.seek(SeekFrom::Start(10)).unwrap();
+                f.write_all(b"CHANGED!").unwrap();
+                f.set_modified(mtime).unwrap();
+            }
+        }))),
+    });
+    let vol = Volume::open(
+        &dir.path().join("vol"),
+        storage.clone(),
+        config(1000, 1 << 20),
+    )
+    .unwrap();
+    let report = vol
+        .import_file(&src, "/tricky.bin", &ImportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        report.resent_parts, 1,
+        "the part the change landed in went out again"
+    );
+    let mut want = original;
+    want[10..18].copy_from_slice(b"CHANGED!");
+    let h = vol.open_file("/tricky.bin").unwrap();
+    assert_eq!(
+        vol.read(h, 0, 3010).await.unwrap(),
+        want,
+        "the file is as the source is now"
+    );
+    vol.process_deletions(100).await.unwrap();
+    assert_eq!(
+        storage.inner.part_count(),
+        3,
+        "the discarded copy of that part was deleted"
+    );
+}
+
+#[tokio::test]
+async fn cancelling_stops_between_parts_and_publishes_nothing() {
+    let fx = Fx::new(1000, 1 << 20);
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = source(src_dir.path(), "c.bin", &pattern(6000));
+    let cancel = CancellationToken::new();
+    let opts = ImportOptions {
+        cancel: cancel.clone(),
+        progress: Some(Arc::new(move |sent, _| {
+            if sent >= 2000 {
+                cancel.cancel();
+            }
+        })),
+        ..ImportOptions::default()
+    };
+    let e = fx.vol.import_file(&src, "/c.bin", &opts).await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Cancelled);
+    assert!(fx.vol.stat("/c.bin").is_err());
+    fx.vol.process_deletions(100).await.unwrap();
+    assert_eq!(fx.storage.part_count(), 0);
+}
+
+#[tokio::test]
+async fn a_flaky_network_is_retried_and_a_dead_one_fails_loudly() {
+    let fx = Fx::new(1000, 1 << 20);
+    let src_dir = tempfile::tempdir().unwrap();
+    let data = pattern(3500);
+    let src = source(src_dir.path(), "n.bin", &data);
+    fx.storage.fail_next(Op::Put, 2, Fault::Transient);
+    let report = fx
+        .vol
+        .import_file(&src, "/n.bin", &ImportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.resent_parts, 2);
+    assert_eq!(read_back(&fx, "/n.bin", 3500).await, data);
+
+    fx.storage.fail_always(Op::Put, Fault::Permanent);
+    let e = fx
+        .vol
+        .import_file(&src, "/m.bin", &ImportOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::StoragePermanent);
+    assert!(fx.vol.stat("/m.bin").is_err());
+}
+
+#[tokio::test]
+async fn importing_a_folder_brings_the_whole_tree() {
+    let fx = Fx::new(1000, 1 << 20);
+    let src_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(src_dir.path().join("sub/deeper")).unwrap();
+    source(src_dir.path(), "a.txt", b"alpha");
+    source(&src_dir.path().join("sub"), "b.bin", &pattern(2500));
+    source(&src_dir.path().join("sub/deeper"), "empty", b"");
+    let report = fx
+        .vol
+        .import_dir(src_dir.path(), "/tree", &ImportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!((report.files, report.bytes), (3, 2505));
+    assert_eq!(read_back(&fx, "/tree/a.txt", 5).await, b"alpha");
+    assert_eq!(read_back(&fx, "/tree/sub/b.bin", 2500).await, pattern(2500));
+    assert_eq!(fx.vol.stat("/tree/sub/deeper/empty").unwrap().size, 0);
+}
+
+#[tokio::test]
+async fn an_existing_file_is_only_replaced_when_asked_and_never_over_unconfirmed_changes() {
+    let fx = Fx::new(1000, 1 << 20);
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = source(src_dir.path(), "new.bin", &pattern(1500));
+    let h = fx.put_file("/f", b"old content").await;
+    let e = fx
+        .vol
+        .import_file(&src, "/f", &ImportOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+    let replace = ImportOptions {
+        replace: true,
+        ..ImportOptions::default()
+    };
+    let e = fx.vol.import_file(&src, "/f", &replace).await.unwrap_err();
+    assert_eq!(
+        e.kind(),
+        ErrorKind::AlreadyExists,
+        "unconfirmed changes are not replaced"
+    );
+    fx.upload_all().await;
+    fx.vol.close(h).unwrap();
+    fx.vol.import_file(&src, "/f", &replace).await.unwrap();
+    assert_eq!(read_back(&fx, "/f", 1500).await, pattern(1500));
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 2);
+}
+
+#[tokio::test]
+async fn an_import_that_dies_with_the_process_leaves_nothing_published_and_nothing_orphaned() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = source(src_dir.path(), "x.bin", &pattern(4000));
+    fx.storage.close_gate(Op::Put);
+    let (vol, s2) = (fx.vol.clone(), src.clone());
+    let task = tokio::spawn(async move {
+        vol.import_file(&s2, "/x.bin", &ImportOptions::default())
+            .await
+    });
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
+    task.abort(); // the process goes away mid-part
+    let _ = task.await;
+    fx.storage.open_gate(Op::Put);
+    fx.reopen();
+    let node = fx.vol.stat("/x.bin").unwrap();
+    assert_eq!((node.size, node.version), (0, 0), "nothing was published");
+    // the journal reconciles whatever the remote accepted, then everything is deleted
+    for _ in 0..3 {
+        fx.vol.process_deletions(100).await.unwrap();
+    }
+    assert_eq!(fx.storage.part_count(), 0);
+    fx.vol
+        .import_file(
+            &src,
+            "/x.bin",
+            &ImportOptions {
+                replace: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_back(&fx, "/x.bin", 4000).await, pattern(4000));
+}
