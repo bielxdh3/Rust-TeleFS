@@ -1539,6 +1539,40 @@ async fn an_existing_channel_is_adopted_by_either_id_form() {
 }
 
 #[tokio::test]
+async fn impossible_channel_ids_are_refused_without_panicking() {
+    let fx = fixture(fast(), true).await;
+    for id in [
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MAX,
+        0,
+        -1,
+        -999_999_999_999,
+        -1_000_000_000_000,
+    ] {
+        let error = fx
+            .agent
+            .handle(RequestBody::AddDrive(AddDrive {
+                name: "bad id".into(),
+                channel: Some(id),
+                options: opts("Y:"),
+            }))
+            .await
+            .expect_err("an impossible channel id must be refused");
+        assert!(
+            matches!(error.code, ErrorCode::BadRequest | ErrorCode::NotFound),
+            "id {id}: {error:?}"
+        );
+    }
+    assert!(
+        telefs_agent::drive::load_drives(&fx.paths.drives_file())
+            .unwrap()
+            .is_empty()
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_bot_api_form_of_a_registered_channel_is_a_duplicate() {
     let fx = fixture(fast(), true).await;
     add(&fx.agent, "first", "X:").await;
