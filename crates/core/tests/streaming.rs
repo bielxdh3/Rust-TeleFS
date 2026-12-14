@@ -414,3 +414,30 @@ async fn rewriting_a_part_that_already_left_the_disk_brings_it_back_first() {
     fx.reopen_with_cold_cache();
     check(&fx, "/f", &model, "rewrite of a released part").await;
 }
+
+#[tokio::test]
+async fn a_failed_local_write_changes_nothing_and_the_file_stays_usable() {
+    let fx = Fx::new(1000, 1 << 20);
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, &pattern(100)).await.unwrap();
+    let before = fx.vol.stats().unwrap();
+    let id = fx.vol.node_id(h).unwrap();
+    let file = fx.root().join("cache").join(format!("{id:016x}.dat"));
+    let mut perm = std::fs::metadata(&file).unwrap().permissions();
+    perm.set_readonly(true); // the disk refuses the write, as a full one would
+    std::fs::set_permissions(&file, perm.clone()).unwrap();
+    let e = fx.vol.write(h, 1000, b"more").await.unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Io, "{e}");
+    #[allow(clippy::permissions_set_readonly_false)] // Windows only: the test mounts nothing
+    perm.set_readonly(false);
+    std::fs::set_permissions(&file, perm).unwrap();
+    let after = fx.vol.stats().unwrap();
+    assert_eq!(
+        after.cache.dirty_bytes, before.cache.dirty_bytes,
+        "no phantom bytes"
+    );
+    assert_eq!(fx.vol.fstat(h).unwrap().size, 100, "the file did not grow");
+    assert_eq!(fx.vol.read(h, 0, 200).await.unwrap(), pattern(100));
+    fx.vol.write(h, 1000, b"more").await.unwrap(); // and works again
+    assert_eq!(fx.vol.read(h, 1000, 10).await.unwrap(), b"more");
+}

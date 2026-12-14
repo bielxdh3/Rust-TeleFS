@@ -3705,6 +3705,7 @@ name = "telefs-fs"
 version = "0.1.0"
 dependencies = [
  "telefs-core",
+ "telefs-sparse",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

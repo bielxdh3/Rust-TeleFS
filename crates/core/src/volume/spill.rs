@@ -261,6 +261,7 @@ impl<S: RemoteStorage> Volume<S> {
         if h.read != remote_len {
             return Err(CoreError::Integrity("the part stream ended early".into()));
         }
+        self.hook("spill.sent");
         // Record the part and, only if nothing changed it meanwhile, forget its blocks'
         // residency in one durable transaction; the bytes go afterwards.
         let st = lock(&guard);
@@ -313,6 +314,7 @@ impl<S: RemoteStorage> Volume<S> {
         if stale {
             return Ok(Spilled::Superseded);
         }
+        self.hook("spill.recorded");
         for b in blocks {
             self.inner.cache.punch(id, b * r, r);
         }
