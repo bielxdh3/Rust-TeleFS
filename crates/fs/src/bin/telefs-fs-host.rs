@@ -1,6 +1,7 @@
 //! Serves an in-memory volume at a DIRECTORY mount point for integration tests.
 //!
-//! Usage: `telefs-fs-host --mount <dir> --state <dir> [--part-size N] [--drain-ms N]`
+//! Usage: `telefs-fs-host --mount <dir> --state <dir> [--part-size N] [--drain-ms N] [--staging N]`
+//! (`--staging` caps the write queue, so files larger than it stream out while they are copied in.)
 //! Stdout: `READY`, `UPLOADS <n>`, `BYE drained=<bool> left=<n>`. Stdin: `uploads`, `quit`
 //! (EOF counts as `quit`). The process always exits within `host::WATCHDOG`.
 //! This process never touches its own mount point.
@@ -34,11 +35,12 @@ mod host {
         state: PathBuf,
         part_size: u64,
         drain: Duration,
+        staging: Option<u64>,
     }
 
     fn parse_args() -> Result<Args, String> {
-        let (mut mount, mut state, mut part_size, mut drain_ms) =
-            (None, None, 1u64 << 20, 10_000u64);
+        let (mut mount, mut state, mut part_size, mut drain_ms, mut staging) =
+            (None, None, 1u64 << 20, 10_000u64, None);
         let mut it = std::env::args().skip(1);
         while let Some(k) = it.next() {
             let v = it.next().ok_or(format!("missing value for {k}"))?;
@@ -47,6 +49,7 @@ mod host {
                 "--state" => state = Some(PathBuf::from(v)),
                 "--part-size" => part_size = v.parse().map_err(|_| "bad --part-size")?,
                 "--drain-ms" => drain_ms = v.parse().map_err(|_| "bad --drain-ms")?,
+                "--staging" => staging = Some(v.parse().map_err(|_| "bad --staging")?),
                 _ => return Err(format!("unknown argument {k}")),
             }
         }
@@ -55,6 +58,7 @@ mod host {
             state: state.ok_or("--state is required")?,
             part_size,
             drain: Duration::from_millis(drain_ms),
+            staging,
         })
     }
 
@@ -88,6 +92,8 @@ mod host {
             .expect("runtime");
         let cfg = VolumeConfig {
             cache_limit: 1 << 30,
+            staging_limit: args.staging,
+            sparse: Some(telefs_sparse::platform()),
             part_size: args.part_size,
             queue: QueueConfig {
                 retry_base: Duration::ZERO,

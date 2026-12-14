@@ -23,6 +23,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v9.sql"),
     include_str!("schema_v10.sql"),
     include_str!("schema_v11.sql"),
+    include_str!("schema_v12.sql"),
 ];
 
 pub const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -124,7 +125,7 @@ impl Db {
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
-            "DELETE FROM cache_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts;
+            "DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts;
              UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
              UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
                  WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)
@@ -239,7 +240,7 @@ fn catalog_fingerprint(connection: &Connection) -> Result<[u8; 32]> {
     {
         let mut statement = connection.prepare(
             "SELECT id, node, version, idx, offset, len, hash, remote_ref,
-                    block_size, block_hashes, overhead
+                    block_size, block_hashes, overhead, seal_version
              FROM parts WHERE state = 'live' ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -256,6 +257,13 @@ fn catalog_fingerprint(connection: &Connection) -> Result<[u8; 32]> {
             hash_i64(&mut hasher, row.get(8)?);
             hash_blob(&mut hasher, &row.get::<_, Vec<u8>>(9)?);
             hash_i64(&mut hasher, row.get(10)?);
+            // a part reused under a later version keeps the identity it was sealed under;
+            // ordinary parts hash exactly as before
+            let seal: i64 = row.get(11)?;
+            if seal >= 0 {
+                hasher.update(b"S");
+                hash_i64(&mut hasher, seal);
+            }
         }
     }
     Ok(*hasher.finalize().as_bytes())

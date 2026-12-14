@@ -326,7 +326,7 @@ async fn old_version_stays_intact_while_the_new_one_fails() {
 
 #[tokio::test]
 async fn successful_rewrite_queues_old_parts_for_deletion_after_publish() {
-    let fx = Fx::new(1024, 1 << 20);
+    let mut fx = Fx::new(1024, 1 << 20);
     let h = fx.put_file("/f", &pattern(2000)).await;
     fx.upload_all().await;
     assert_eq!(fx.storage.part_count(), 2);
@@ -335,13 +335,22 @@ async fn successful_rewrite_queues_old_parts_for_deletion_after_publish() {
     fx.upload_all().await;
     assert_eq!(
         fx.storage.part_count(),
-        4,
-        "old parts still exist until deletion runs"
+        3,
+        "only the part that changed is uploaded again; the old first part exists until deletion runs"
     );
     assert_eq!(fx.vol.stats().unwrap().queue.obsolete_parts, 2);
-    assert_eq!(fx.vol.process_deletions(10).await.unwrap(), 2);
+    assert_eq!(
+        fx.vol.process_deletions(10).await.unwrap(),
+        1,
+        "the untouched second part is still referenced by the new version"
+    );
     assert_eq!(fx.storage.part_count(), 2);
     assert_eq!(fx.vol.stats().unwrap().queue.obsolete_parts, 0);
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    let mut want = pattern(2000);
+    want[..7].copy_from_slice(b"changed");
+    assert_eq!(fx.vol.read(h, 0, 2000).await.unwrap(), want);
 }
 
 #[tokio::test]
@@ -926,32 +935,32 @@ async fn direct_mode_takes_sequential_writes_and_keeps_no_clean_cache() {
 }
 
 #[tokio::test]
-async fn direct_mode_rejects_random_writes_with_a_clear_error() {
+async fn direct_mode_edits_in_place_by_part_and_keeps_no_clean_cache() {
     let fx = direct();
     let h = fx.vol.create("/f").unwrap();
     fx.vol.write(h, 0, &[1u8; 100]).await.unwrap();
-    for (off, len) in [(50u64, 10usize), (200, 10), (0, 10)] {
-        let e = fx.vol.write(h, off, &vec![2u8; len]).await.unwrap_err();
-        assert_eq!(e.kind(), ErrorKind::NeedsStaging);
-        assert!(e.to_string().contains("staging"), "{e}");
-    }
-    assert_eq!(kind(fx.vol.truncate(h, 500).await), ErrorKind::NeedsStaging);
-    assert_eq!(
-        fx.vol.read(h, 0, 200).await.unwrap(),
-        vec![1u8; 100],
-        "rejected writes change nothing"
-    );
+    // random writes are fine now: they only touch the blocks they need
+    fx.vol.write(h, 50, &[2u8; 10]).await.unwrap();
+    fx.vol.write(h, 200, &[3u8; 10]).await.unwrap();
+    fx.vol.truncate(h, 500).await.unwrap();
+    let mut want = vec![0u8; 500];
+    want[..100].fill(1);
+    want[50..60].fill(2);
+    want[200..210].fill(3);
+    assert_eq!(fx.vol.read(h, 0, 600).await.unwrap(), want);
     fx.vol.flush(h).unwrap();
     fx.upload_all().await;
-    // a published file cannot be patched or appended to; it can be rewritten from scratch
-    assert_eq!(
-        kind(fx.vol.write(h, 100, b"more").await),
-        ErrorKind::NeedsStaging
-    );
-    assert_eq!(
-        kind(fx.vol.write(h, 0, b"patch").await),
-        ErrorKind::NeedsStaging
-    );
+    assert_eq!(fx.vol.stats().unwrap().cache.used, 0);
+    // a published file can be patched and appended to
+    fx.vol.write(h, 100, b"more").await.unwrap();
+    fx.vol.write(h, 0, b"patch").await.unwrap();
+    want[100..104].copy_from_slice(b"more");
+    want[..5].copy_from_slice(b"patch");
+    assert_eq!(fx.vol.read(h, 0, 600).await.unwrap(), want);
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(fx.vol.stats().unwrap().cache.used, 0);
+    assert_eq!(fx.vol.read(h, 0, 600).await.unwrap(), want);
     fx.vol.truncate(h, 0).await.unwrap();
     fx.vol.write(h, 0, b"rewritten").await.unwrap();
     fx.vol.flush(h).unwrap();
@@ -1789,7 +1798,11 @@ async fn overwriting_a_file_larger_than_the_cache_fails_clearly_and_keeps_the_pu
     fx.put_file("/other", &pattern(1500)).await; // dirty data fills most of the cache
     fx.reopen_with_cold_cache();
     let h = fx.vol.open_file("/big").unwrap();
-    assert_eq!(kind(fx.vol.write(h, 0, b"x").await), ErrorKind::NoSpace);
+    // a small edit needs one block only and fits; rewriting everything does not
+    assert_eq!(
+        kind(fx.vol.write(h, 0, &[9u8; 1800]).await),
+        ErrorKind::NoSpace
+    );
     assert_eq!(fx.vol.read(h, 0, 1800).await.unwrap(), pattern(1800));
     assert_eq!(fx.vol.stat("/big").unwrap().version, 1);
 }
