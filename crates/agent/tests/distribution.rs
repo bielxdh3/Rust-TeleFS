@@ -1129,3 +1129,16 @@ fn installer_and_app_executable_use_the_telefs_logo() {
         "several icon sizes"
     );
 }
+
+#[test]
+fn icon_generator_reads_the_logo_from_the_svg_instead_of_copying_its_shapes() {
+    let generator = include_str!("../../../distribution/make-icons.py");
+    assert!(generator.contains("ET.parse(SVG)"));
+    assert!(generator.contains("unsupported SVG element"));
+    for copied in ["(41, 64)", "(85, 46)", "0x2A, 0xAB, 0xEE", "rotate(45"] {
+        assert!(
+            !generator.contains(copied),
+            "the generator must not keep its own copy of the logo: {copied}"
+        );
+    }
+}

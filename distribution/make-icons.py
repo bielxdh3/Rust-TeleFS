@@ -1,48 +1,93 @@
 """Rasterize distribution/icons/telefs.svg into PNG and ICO files (needs Pillow).
 
-The logo is simple geometry, so it is drawn directly at 8x and downsampled.
+Reads the shapes from the SVG itself: <rect> (with rx and an optional rotate()
+transform), <circle> and <path> made of M/L/Z commands, each with a hex fill or
+the fill of its parent <g>. Anything else stops with an error, so a change to
+the SVG can never be silently skipped. Shapes are drawn at 8x and downsampled.
 Run: python distribution/make-icons.py
 """
 import math
+import re
+import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-DARK = (0x0E, 0x0F, 0x14, 255)
-WHITE = (255, 255, 255, 255)
-LIGHT_BLUE = (0x2A, 0xAB, 0xEE, 255)
-DEEP_BLUE = (0x00, 0x77, 0xCC, 255)
-OUT = Path(__file__).resolve().parent / "icons"
+HERE = Path(__file__).resolve().parent / "icons"
+SVG = HERE / "telefs.svg"
+NS = "{http://www.w3.org/2000/svg}"
 
 
-def render(side: int) -> Image.Image:
-    k = side * 8 / 128
+def color(value: str) -> tuple:
+    value = value.lstrip("#")
+    return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
+
+
+def rotate(points, transform: str):
+    if not transform:
+        return points
+    match = re.fullmatch(r"rotate\(([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\)", transform.strip())
+    if not match:
+        sys.exit(f"unsupported transform: {transform}")
+    a, cx, cy = (float(v) for v in match.groups())
+    s, c = math.sin(math.radians(a)), math.cos(math.radians(a))
+    return [(cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c) for x, y in points]
+
+
+def shapes(element, fill=None):
+    fill = element.get("fill", fill)
+    tag = element.tag.replace(NS, "")
+    if tag in ("svg", "g"):
+        for child in element:
+            yield from shapes(child, fill)
+    elif tag == "rect":
+        x, y = float(element.get("x", 0)), float(element.get("y", 0))
+        w, h = float(element.get("width")), float(element.get("height"))
+        rx = float(element.get("rx", 0))
+        transform = element.get("transform", "")
+        if transform:
+            corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+            yield ("polygon", rotate(corners, transform), fill)
+        else:
+            yield ("rounded", (x, y, x + w, y + h, rx), fill)
+    elif tag == "circle":
+        cx, cy, r = (float(element.get(k)) for k in ("cx", "cy", "r"))
+        yield ("ellipse", (cx - r, cy - r, cx + r, cy + r), fill)
+    elif tag == "path":
+        d = element.get("d")
+        if not re.fullmatch(r"\s*M[\d\s.LZ-]*Z\s*", d):
+            sys.exit(f"unsupported path: {d}")
+        numbers = [float(v) for v in re.findall(r"-?[\d.]+", d)]
+        yield ("polygon", list(zip(numbers[::2], numbers[1::2])), fill)
+    else:
+        sys.exit(f"unsupported SVG element: {tag}")
+
+
+def render(root, side: int) -> Image.Image:
+    view = [float(v) for v in root.get("viewBox").split()]
+    k = side * 8 / view[2]
     big = Image.new("RGBA", (side * 8, side * 8), (0, 0, 0, 0))
-    d = ImageDraw.Draw(big)
-    d.rounded_rectangle([0, 0, 128 * k - 1, 128 * k - 1], radius=28 * k, fill=DARK)
-    for angle in (0, 45, 90, 135):
-        a = math.radians(angle)
-        pts = []
-        for x, y in ((56, 16), (72, 16), (72, 112), (56, 112)):
-            dx, dy = x - 64, y - 64
-            pts.append(((64 + dx * math.cos(a) - dy * math.sin(a)) * k,
-                        (64 + dx * math.sin(a) + dy * math.cos(a)) * k))
-        d.polygon(pts, fill=WHITE)
-    d.ellipse([(64 - 39) * k, (64 - 39) * k, (64 + 39) * k, (64 + 39) * k], fill=WHITE)
-    d.ellipse([(64 - 27) * k, (64 - 27) * k, (64 + 27) * k, (64 + 27) * k], fill=DARK)
-    plane = [(41, 64), (85, 46), (72, 84), (59, 74), (76, 55), (52, 69)]
-    d.polygon([(x * k, y * k) for x, y in plane], fill=LIGHT_BLUE)
-    fold = [(52, 69), (76, 55), (59, 74), (55, 81)]
-    d.polygon([(x * k, y * k) for x, y in fold], fill=DEEP_BLUE)
+    draw = ImageDraw.Draw(big)
+    for kind, data, fill in shapes(root):
+        rgba = color(fill)
+        if kind == "rounded":
+            x0, y0, x1, y1, rx = data
+            draw.rounded_rectangle([x0 * k, y0 * k, x1 * k - 1, y1 * k - 1], radius=rx * k, fill=rgba)
+        elif kind == "ellipse":
+            draw.ellipse([v * k for v in data], fill=rgba)
+        else:
+            draw.polygon([(x * k, y * k) for x, y in data], fill=rgba)
     return big.resize((side, side), Image.LANCZOS)
 
 
 def main() -> None:
+    root = ET.parse(SVG).getroot()
     sizes = (16, 24, 32, 48, 64, 128, 256)
-    images = {s: render(s) for s in sizes}
+    images = {s: render(root, s) for s in sizes}
     for s in (32, 256):
-        images[s].save(OUT / f"telefs-{s}.png")
-    images[256].save(OUT / "telefs.ico", sizes=[(s, s) for s in sizes])
+        images[s].save(HERE / f"telefs-{s}.png")
+    images[256].save(HERE / "telefs.ico", sizes=[(s, s) for s in sizes])
 
 
 if __name__ == "__main__":

@@ -530,6 +530,29 @@ mod brand_mark_tests {
     use super::*;
 
     #[test]
+    fn brand_mark_matches_the_logo_svg() {
+        let svg = include_str!("../../../distribution/icons/telefs.svg");
+        for fragment in [
+            r#"viewBox="0 0 128 128""#,
+            r##"rx="28" fill="#0E0F14""##,
+            r#"x="56" y="16" width="16" height="96""#,
+            r#"r="39""#,
+            r##"r="27" fill="#0E0F14""##,
+            r##"d="M41 64 L85 46 L72 84 L59 74 L76 55 L52 69 Z" fill="#2AABEE""##,
+            r##"d="M52 69 L76 55 L59 74 L55 81 Z" fill="#0077CC""##,
+        ] {
+            assert!(
+                svg.contains(fragment),
+                "the SVG changed; update logo_shapes: {fragment}"
+            );
+        }
+        let hex = |c: egui::Color32| format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
+        for color in [LOGO_DARK, LOGO_LIGHT_BLUE, LOGO_DEEP_BLUE] {
+            assert!(svg.contains(&hex(color)), "{} not in the SVG", hex(color));
+        }
+    }
+
+    #[test]
     fn brand_mark_draws_the_gear_and_paper_plane_logo() {
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::splat(128.0));
         let shapes = logo_shapes(rect);
