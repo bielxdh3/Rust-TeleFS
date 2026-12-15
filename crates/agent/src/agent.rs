@@ -1792,7 +1792,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Some((point, mut task)) = pending {
             let left = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(left, &mut task).await {
-                Ok(r) => drained = matches!(r, Ok(true)),
+                Ok(r) => {
+                    drained = matches!(r, Ok(true));
+                    if !drained {
+                        tracing::warn!(
+                            "unmount of {point} left files open; their unsaved writes are kept only if the files still exist"
+                        );
+                    }
+                }
                 Err(_) => {
                     tracing::warn!("unmount of {point} did not finish in time; still in progress");
                     run.unmounting = Some((point, task));

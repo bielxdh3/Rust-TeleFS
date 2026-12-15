@@ -42,6 +42,16 @@ fn host_with(part_size: u64, drain_ms: u64, staging: Option<u64>) -> Option<Fx> 
 }
 
 fn host_full(part_size: u64, drain_ms: u64, staging: Option<u64>, ram: bool) -> Option<Fx> {
+    host_args(part_size, drain_ms, staging, ram, &[])
+}
+
+fn host_args(
+    part_size: u64,
+    drain_ms: u64,
+    staging: Option<u64>,
+    ram: bool,
+    extra: &[&str],
+) -> Option<Fx> {
     if !winfsp_available() {
         eprintln!("WinFsp not installed: skipping");
         return None;
@@ -78,6 +88,7 @@ fn host_full(part_size: u64, drain_ms: u64, staging: Option<u64>, ram: bool) -> 
         } else {
             vec![]
         })
+        .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -1009,6 +1020,96 @@ fn ten_host_cycles() {
 #[test]
 fn a_cancelled_copy_leaves_no_partial_file() {
     cancelled_copy(fx!(mount(1 << 20)));
+}
+
+/// Cancelling a copy larger than the RAM buffer over a slow network must not wait for a whole
+/// part to upload, and must not send anything more afterwards.
+#[test]
+fn cancelling_a_copy_over_a_slow_upload_returns_soon_and_sends_nothing_more() {
+    use std::sync::atomic::AtomicBool;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    };
+    static CANCEL: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn cancel_when_asked(
+        _total: i64,
+        _transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _src: windows_sys::Win32::Foundation::HANDLE,
+        _dst: windows_sys::Win32::Foundation::HANDLE,
+        _data: *const core::ffi::c_void,
+    ) -> u32 {
+        u32::from(CANCEL.load(Ordering::SeqCst))
+    }
+    // 64 MiB parts, a 128 MiB RAM buffer, uploads paced to 16 MiB/s.
+    let mut fx = fx!(host_args(
+        64 << 20,
+        10_000,
+        Some(128 << 20),
+        true,
+        &["--upload-rate", &(16u64 << 20).to_string()],
+    ));
+    let source = fx._state.path().join("big-source.bin");
+    let file = fs::File::create(&source).unwrap();
+    file.set_len(256 << 20).unwrap();
+    drop(file);
+    let wide = |p: &std::path::Path| {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>()
+    };
+    let target = fx.p("copy.bin");
+    let (src, dst) = (wide(&source), wide(&target));
+    let copy = std::thread::spawn(move || {
+        // SAFETY: both paths are NUL-terminated and outlive the call.
+        let ok = unsafe {
+            CopyFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                Some(cancel_when_asked),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (ok, Instant::now())
+    });
+    // The RAM buffer fills and the first part starts uploading: the writer is now blocked.
+    let puts = |fx: &mut Fx| -> u64 {
+        fx.send("puts");
+        fx.wait_line("PUTS", 10)
+            .trim_start_matches("PUTS ")
+            .parse()
+            .unwrap()
+    };
+    let end = Instant::now() + Duration::from_secs(15);
+    while puts(&mut fx) == 0 {
+        assert!(Instant::now() < end, "the copy never reached the remote");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let asked = Instant::now();
+    CANCEL.store(true, Ordering::SeqCst);
+    let (ok, returned) = copy.join().unwrap();
+    let latency = returned.duration_since(asked);
+    eprintln!("cancel latency over a slow upload: {latency:?}");
+    assert_eq!(ok, 0, "the copy must report the cancellation");
+    assert!(
+        latency < Duration::from_millis(2_500),
+        "the cancel waited {latency:?} for a part to upload"
+    );
+    assert!(!target.exists(), "the cancelled copy left a partial file");
+    let after_cancel = puts(&mut fx);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        puts(&mut fx),
+        after_cancel,
+        "parts were sent after the cancel"
+    );
 }
 
 /// The same with the RAM write buffer (the "save SSD" mode) smaller than the copy.
