@@ -135,8 +135,35 @@ pub static PT_B: &[(&str, &str)] = &[
         "Remover {} deste computador?",
     ),
     (
-        "Only the local drive registration is removed. Cached or unconfirmed files are preserved, and remote Telegram messages are not deleted.",
-        "Só o registro local do drive é removido. Arquivos em cache ou não confirmados são preservados e as mensagens remotas do Telegram não são apagadas.",
+        "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.",
+        "Só este computador é afetado: o disco sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o disco de novo.",
+    ),
+    ("Clear cache", "Limpar cache"),
+    ("Clear the cache of {}?", "Limpar o cache de {}?"),
+    (
+        "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.",
+        "Os arquivos que já estão no Telegram saem deste computador e são baixados de novo quando abertos. Os arquivos que ainda vão subir ficam guardados.",
+    ),
+    (
+        "Frees the files kept for reading. Files still waiting to upload are kept.",
+        "Libera os arquivos guardados para leitura. Os arquivos que ainda vão subir ficam guardados.",
+    ),
+    ("Freed {}", "Liberado {}"),
+    (
+        "files are still waiting to upload; mount the drive and let them finish first",
+        "Ainda há arquivos esperando para subir. Monte o disco e deixe terminar primeiro.",
+    ),
+    (
+        "the drive's latest file list is not saved on Telegram yet; mount the drive and save a snapshot first",
+        "A lista mais recente de arquivos do disco ainda não está salva no Telegram. Monte o disco e salve um snapshot primeiro.",
+    ),
+    (
+        "mount the drive first to clear its cache",
+        "Monte o disco primeiro para limpar o cache dele.",
+    ),
+    (
+        "Mount {} before clearing its cache.",
+        "Monte {} antes de limpar o cache dele.",
     ),
     ("Remove drive", "Remover o drive"),
     (

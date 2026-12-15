@@ -1936,6 +1936,12 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.db.export_to_with_fingerprint(dest)
     }
 
+    /// [`Volume::export_catalog_with_fingerprint`] plus the saved-content identity, which
+    /// ignores access times (see [`catalog_identity`]).
+    pub fn export_catalog_with_identities(&self, dest: &Path) -> Result<(i64, [u8; 32], [u8; 32])> {
+        self.inner.db.export_to_with_identities(dest)
+    }
+
     /// Tell the volume when the oldest remote catalog snapshot that is still retained was
     /// taken (the value `export_catalog` returned for it), or `None` if there is none. A part
     /// that became obsolete at or after that time may still be referenced by a snapshot, so it
@@ -1990,11 +1996,60 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    /// Free the local read cache and return the bytes freed. Only clean blocks (already
+    /// confirmed on the remote) are dropped; dirty, RAM-staged and queued data stays, and
+    /// dropped files are downloaded again on the next read.
+    pub fn clear_read_cache(&self) -> Result<u64> {
+        self.inner.cache.clear_clean()
+    }
+
     /// Persist the local-write counters now (they are also saved when the volume is dropped
     /// and whenever an upload finishes).
     pub fn flush_counters(&self) -> Result<()> {
         self.inner.cache.flush_counters()
     }
+}
+
+/// Does the volume stored in `root` still hold data that is not confirmed remotely: an upload
+/// job that has not finished (queued, failed or unverified) or dirty cache data? Reads the
+/// catalog only, so it works while the volume is not open. No catalog means nothing pending.
+pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
+    let db_path = root.join("catalog.db");
+    if !db_path.is_file() {
+        return Ok(false);
+    }
+    let db = Db::open(&db_path)?;
+    db.with(|c| {
+        let pending: i64 = c.query_row(
+            "SELECT (SELECT COUNT(*) FROM upload_jobs WHERE state <> 'remote_confirmed')
+                  + (SELECT COUNT(*) FROM cache_entries WHERE dirty = 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(pending > 0)
+    })
+}
+
+/// Identity of the catalog stored in `root`, as a snapshot of it would carry (see
+/// [`Volume::export_catalog_with_identities`]), computed while the volume is not open. Access
+/// times are left out: reading files is not a change worth saving.
+/// `None` when there is nothing to save: no catalog, or no file or folder was ever created.
+pub fn catalog_identity(root: &Path) -> Result<Option<[u8; 32]>> {
+    let db_path = root.join("catalog.db");
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let db = Db::open(&db_path)?;
+    let nodes: i64 = db
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM nodes WHERE id <> 1", [], |r| r.get(0))?))?;
+    if nodes == 0 {
+        return Ok(None);
+    }
+    let copy = root.join("identity-check.db");
+    let _ = std::fs::remove_file(&copy);
+    let out = db.export_to_with_identities(&copy);
+    let _ = std::fs::remove_file(&copy);
+    Ok(Some(out?.2))
 }
 
 /// One transaction: staged parts become the live version, old live parts become obsolete

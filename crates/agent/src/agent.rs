@@ -6,7 +6,7 @@
 use crate::config::Paths;
 use crate::drive::{
     DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes, load_drives,
-    load_write_settings, new_drive_id, save_drives, volume_config,
+    load_write_settings, local_data_dirs, new_drive_id, save_drives, volume_config,
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
@@ -21,6 +21,7 @@ use telefs_core::crypto::{
 };
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::volume::{ImportOptions, Volume, VolumeStats};
+use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthState};
@@ -601,7 +602,7 @@ impl<T: Transport> SnapCtx<T> {
             .map_err(|e| e.to_string())?;
         let stats = self.volume.stats().map_err(|e| e.to_string())?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
-        let (_, bytes, fingerprint) =
+        let (_, bytes, fingerprint, _) =
             tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
                 .await
                 .map_err(|e| e.to_string())??;
@@ -673,9 +674,10 @@ impl<T: Transport> SnapCtx<T> {
             .set_snapshot_floor(ledger.floor())
             .map_err(|e| e.to_string())?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
-        let (export_ms, bytes, _) = tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
-            .await
-            .map_err(|e| e.to_string())??;
+        let (export_ms, bytes, _, saved) =
+            tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
+                .await
+                .map_err(|e| e.to_string())??;
         let routing = lock(&self.routing).clone();
         let expected_head = latest.as_ref().map(|(id, _)| *id);
         save_pending_publish(
@@ -714,11 +716,13 @@ impl<T: Transport> SnapCtx<T> {
                 .ok_or_else(|| "remote snapshot changed during publication".to_owned())?;
             return Ok(SnapshotPublish::Conflict(conflict));
         }
-        let next = ledger.published(
-            export_ms,
-            head.snapshot.msg,
-            head.prev.as_ref().map(|(_, s)| s.msg),
-        );
+        let next = ledger
+            .published(
+                export_ms,
+                head.snapshot.msg,
+                head.prev.as_ref().map(|(_, s)| s.msg),
+            )
+            .with_published_fingerprint(&saved);
         next.save(&self.ledger)?;
         self.volume
             .set_snapshot_floor(next.floor())
@@ -776,20 +780,23 @@ fn save_conflict_copy(
     Ok(path)
 }
 
+/// Export time, catalog bytes, full fingerprint and saved-content identity of an export.
+type CatalogExport = (i64, Vec<u8>, [u8; 32], [u8; 32]);
+
 /// Export the published catalog state to a temporary file in `tmp` and read it back, with the
 /// time the copy was taken.
 fn export_catalog<S: telefs_core::storage::RemoteStorage>(
     vol: &Volume<S>,
     tmp: &Path,
-) -> Result<(i64, Vec<u8>, [u8; 32]), String> {
+) -> Result<CatalogExport, String> {
     std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     let path = tmp.join(format!("snapshot-{}.db", new_drive_id()));
-    let (taken, fingerprint) = vol
-        .export_catalog_with_fingerprint(&path)
+    let (taken, fingerprint, saved) = vol
+        .export_catalog_with_identities(&path)
         .map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&path);
-    Ok((taken, bytes?, fingerprint))
+    Ok((taken, bytes?, fingerprint, saved))
 }
 
 pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
@@ -2042,9 +2049,39 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "pending writes are still in memory; save them to disk before removing the drive",
             ));
         }
+        // The local folders are deleted only when nothing is waiting to upload; the check and
+        // the folder list come before anything changes, so a refusal leaves everything as it was.
+        let options = lock(&d.rec).options.clone();
+        let folders = local_data_dirs(&self.paths.root().join("drives"), &options, id)
+            .map_err(|m| err(ErrorCode::Internal, m))?;
+        let root = self.paths.drive_dir(id).join("vol");
+        let ledger = self.ledger_path(id);
+        let (pending, saved) = tokio::task::spawn_blocking(move || {
+            let pending = has_unconfirmed_local_data(&root)?;
+            // The catalog is the only copy of every change after the newest published snapshot.
+            let saved = match catalog_identity(&root)? {
+                None => true,
+                Some(identity) => Ledger::load(&ledger).is_published(&identity),
+            };
+            Ok::<_, telefs_core::error::CoreError>((pending, saved))
+        })
+        .await
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        .map_err(core_err)?;
+        if pending {
+            return Err(err(
+                ErrorCode::Conflict,
+                "files are still waiting to upload; mount the drive and let them finish first",
+            ));
+        }
+        if !saved {
+            return Err(err(
+                ErrorCode::Conflict,
+                "the drive's latest file list is not saved on Telegram yet; mount the drive and save a snapshot first",
+            ));
+        }
         // Marked and unregistered under the lifecycle lock, so a Mount that already holds this
         // drive sees `removed` instead of mounting a drive nobody can list or shut down.
-        // Only the registration goes away. Local files stay: they may hold data that was never confirmed remotely.
         run.removed = true;
         let removed = lock(&self.drives).remove(id);
         if let Err(e) = self.save() {
@@ -2053,6 +2090,32 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 lock(&self.drives).insert(id.to_owned(), removed);
             }
             return Err(e);
+        }
+        // Telegram is never touched: only this PC's own copy of the drive goes away.
+        let failures = tokio::task::spawn_blocking(move || {
+            let mut failures = Vec::new();
+            for dir in folders {
+                match std::fs::remove_dir_all(&dir) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        failures.push(format!("{}: {e}", dir.display()));
+                    }
+                    _ => {}
+                }
+            }
+            failures
+        })
+        .await
+        .unwrap_or_default();
+        if !failures.is_empty() {
+            let message = format!(
+                "could not delete the local files of the removed drive: {}",
+                failures.join("; ")
+            );
+            tracing::warn!("{message}");
+            self.emit(Event::Notice {
+                drive: None,
+                message,
+            });
         }
         Ok(ResponseBody::Ack)
     }
@@ -2754,6 +2817,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let (_, vol) = self.volume_of(&drive).await?;
                 vol.resolve_unverified(&path, keep).map_err(core_err)?;
                 Ok(ResponseBody::Ack)
+            }
+            ClearCache { drive } => {
+                let d = self.need_drive(&drive)?;
+                let vol = d.run.lock().await.volume.clone().ok_or_else(|| {
+                    err(
+                        ErrorCode::Conflict,
+                        "mount the drive first to clear its cache",
+                    )
+                })?;
+                let freed_bytes = tokio::task::spawn_blocking(move || vol.clear_read_cache())
+                    .await
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+                    .map_err(core_err)?;
+                Ok(ResponseBody::CacheCleared { freed_bytes })
             }
             GetCacheOptions { drive } => {
                 let d = self.need_drive(&drive)?;

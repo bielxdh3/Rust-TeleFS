@@ -214,6 +214,10 @@ pub enum RequestBody {
     GetCacheOptions {
         drive: DriveId,
     },
+    /// Drop the drive's clean read cache (mounted drives only). Pending uploads are kept.
+    ClearCache {
+        drive: DriveId,
+    },
     SetCacheOptions {
         drive: DriveId,
         cache_limit: u64,
@@ -350,6 +354,7 @@ impl RequestBody {
             | Unmount { drive }
             | ListUnverified { drive }
             | GetCacheOptions { drive }
+            | ClearCache { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
             ImportChat { chat_id } | ListImportedChatDocuments { chat_id } => {
@@ -664,6 +669,9 @@ pub enum ResponseBody {
         paths: Vec<String>,
     },
     Cache(CacheInfo),
+    CacheCleared {
+        freed_bytes: u64,
+    },
     Import(ImportInfo),
     Snapshot(SnapshotInfo),
     AvailableChats {
@@ -1044,6 +1052,20 @@ mod wire_tests {
             mounted_at: Some("X:".into()),
             last_error: None,
         }
+    }
+
+    #[test]
+    fn clear_cache_request_and_response_round_trip() {
+        let request: RequestBody =
+            serde_json::from_str(r#"{"type":"clear_cache","drive":"d1"}"#).unwrap();
+        assert_eq!(request, RequestBody::ClearCache { drive: "d1".into() });
+        assert!(request.validate().is_ok());
+        let bad = RequestBody::ClearCache { drive: "".into() };
+        assert!(bad.validate().is_err());
+        let body = ResponseBody::CacheCleared { freed_bytes: 42 };
+        let json = serde_json::to_string(&body).unwrap();
+        assert_eq!(json, r#"{"type":"cache_cleared","freed_bytes":42}"#);
+        assert_eq!(serde_json::from_str::<ResponseBody>(&json).unwrap(), body);
     }
 
     #[test]

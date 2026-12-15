@@ -229,6 +229,10 @@ pub enum Dialog {
         drive: DriveId,
         name: String,
     },
+    ClearCache {
+        drive: DriveId,
+        name: String,
+    },
     DriveSettings {
         drive: DriveId,
         cache_gb: u32,
@@ -314,6 +318,8 @@ pub enum Action {
     OpenDrive(DriveId),
     AskRemove(DriveId),
     ConfirmRemove,
+    AskClearCache(DriveId),
+    ConfirmClearCache,
     OpenDriveSettings(DriveId),
     SubmitDriveSettings,
     AskUnlock(DriveId),
@@ -426,6 +432,7 @@ enum Pending {
     Mount(DriveId),
     Unmount(DriveId),
     Remove(DriveId),
+    ClearCache(DriveId),
     SetStorage(DriveId, u64, bool, Option<String>),
     WriteMode(WriteMode, u16),
     Unlock(DriveId),
@@ -456,6 +463,7 @@ impl Pending {
                 | Self::Mount(_)
                 | Self::Unmount(_)
                 | Self::Remove(_)
+                | Self::ClearCache(_)
                 | Self::SetStorage(..)
                 | Self::WriteMode(..)
                 | Self::Unlock(_)
@@ -966,6 +974,27 @@ impl Model {
                         &id,
                         RequestBody::RemoveDrive { drive: id.clone() },
                         Pending::Remove(id.clone()),
+                    );
+                }
+            }
+            Action::AskClearCache(id) => match self.drive(&id) {
+                Some(d) if d.state == DriveState::Mounted => {
+                    let name = d.name.clone();
+                    self.dialog = Some(Dialog::ClearCache { drive: id, name });
+                }
+                Some(d) => {
+                    let text = tf!("Mount {} before clearing its cache.", d.name);
+                    self.toast(ToastKind::Error, text);
+                }
+                None => {}
+            },
+            Action::ConfirmClearCache => {
+                if let Some(Dialog::ClearCache { drive, .. }) = &self.dialog {
+                    let id = drive.clone();
+                    self.drive_request(
+                        &id,
+                        RequestBody::ClearCache { drive: id.clone() },
+                        Pending::ClearCache(id.clone()),
                     );
                 }
             }
@@ -1645,6 +1674,7 @@ impl Model {
             Some(Dialog::AddDrive(_)) => self.is_busy(&Busy::AddDrive),
             Some(
                 Dialog::RemoveDrive { drive, .. }
+                | Dialog::ClearCache { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }
@@ -1823,6 +1853,7 @@ impl Model {
                 p @ (Pending::Mount(_)
                 | Pending::Unmount(_)
                 | Pending::Remove(_)
+                | Pending::ClearCache(_)
                 | Pending::SetStorage(..)
                 | Pending::Unlock(_)
                 | Pending::SetEncryption(..)
@@ -2050,6 +2081,7 @@ impl Model {
             Pending::Mount(id)
             | Pending::Unmount(id)
             | Pending::Remove(id)
+            | Pending::ClearCache(id)
             | Pending::SetStorage(id, ..)
             | Pending::Unlock(id)
             | Pending::SetEncryption(id, _)
@@ -2060,8 +2092,11 @@ impl Model {
         let name = self.drive_name(&id);
         let err = match r {
             Ok(body) => {
-                if let ResponseBody::Drive(d) = body {
-                    self.upsert(d);
+                let mut freed = 0;
+                match body {
+                    ResponseBody::Drive(d) => self.upsert(d),
+                    ResponseBody::CacheCleared { freed_bytes } => freed = freed_bytes,
+                    _ => {}
                 }
                 self.card_errors.remove(&id);
                 let text = match p {
@@ -2085,6 +2120,7 @@ impl Model {
                         tr("The cache settings apply the next time the drive is mounted.")
                             .into_owned()
                     }
+                    Pending::ClearCache(_) => tf!("Freed {}", crate::format::bytes(freed)),
                     Pending::Unlock(_) => tf!("{} is unlocked.", name),
                     Pending::SetEncryption(_, true) => {
                         tf!("New files on {} will be encrypted.", name)
@@ -2138,6 +2174,7 @@ impl Model {
         let matches = match &self.dialog {
             Some(
                 Dialog::RemoveDrive { drive, .. }
+                | Dialog::ClearCache { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }

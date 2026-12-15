@@ -82,6 +82,41 @@ pub fn cache_dir_for_drive(options: &DriveOptions, root: &Path, drive_id: &str) 
         .unwrap_or_else(|| root.join("cache"))
 }
 
+/// The folders that hold only this drive's local data: its own folder under `drives_root`
+/// and, with a custom cache location, that location's subfolder named after the drive.
+/// Refuses ids that are not one plain folder name, and a cache folder that would contain the
+/// agent's own drives folder, so nothing outside the drive's own folders can be listed.
+pub fn local_data_dirs(
+    drives_root: &Path,
+    options: &DriveOptions,
+    drive_id: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut parts = Path::new(drive_id).components();
+    let plain = matches!(
+        (parts.next(), parts.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == drive_id
+    );
+    if !plain || drive_id.contains(['/', '\\', ':']) {
+        return Err("the drive has an invalid folder name".into());
+    }
+    let own = drives_root.join(drive_id);
+    let mut dirs = vec![own.clone()];
+    if let Some(base) = options
+        .cache_dir
+        .as_deref()
+        .filter(|b| !b.trim().is_empty())
+    {
+        let cache = PathBuf::from(base).join(drive_id);
+        if !cache.is_absolute() || drives_root.starts_with(&cache) {
+            return Err("the cache folder is not a safe place to delete from".into());
+        }
+        if cache != own {
+            dirs.push(cache);
+        }
+    }
+    Ok(dirs)
+}
+
 pub fn cache_dirty_bytes(options: &DriveOptions, root: &Path, drive_id: &str) -> CoreResult<u64> {
     let db_path = root.join("catalog.db");
     if !db_path.is_file() {
@@ -229,6 +264,38 @@ mod tests {
             folder_channels: Default::default(),
             known_channels: Vec::new(),
         }
+    }
+
+    #[test]
+    fn local_data_folders_are_only_the_drives_own_folders() {
+        let root = tempfile::tempdir().unwrap();
+        let drives = root.path().join("drives");
+        let mut options = rec("d1").options;
+        assert_eq!(
+            local_data_dirs(&drives, &options, "d1").unwrap(),
+            vec![drives.join("d1")]
+        );
+        let custom = root.path().join("custom");
+        options.cache_dir = Some(custom.to_string_lossy().into_owned());
+        assert_eq!(
+            local_data_dirs(&drives, &options, "d1").unwrap(),
+            vec![drives.join("d1"), custom.join("d1")]
+        );
+        for bad in ["", ".", "..", "../x", "a/b", "a\\b", "C:\\x", "d1/.."] {
+            assert!(
+                local_data_dirs(&drives, &options, bad).is_err(),
+                "{bad:?} must be refused"
+            );
+        }
+        // a cache folder that would swallow the agent's own data is refused
+        options.cache_dir = Some(root.path().to_string_lossy().into_owned());
+        assert!(local_data_dirs(&drives, &options, "drives").is_err());
+        options.cache_dir = Some(drives.to_string_lossy().into_owned());
+        assert_eq!(
+            local_data_dirs(&drives, &options, "d1").unwrap().len(),
+            1,
+            "the same folder is not listed twice"
+        );
     }
 
     #[test]

@@ -545,3 +545,29 @@ fn the_unsynced_flag_tracks_writes_since_the_last_fsync() {
         "a published entry is clean and synced"
     );
 }
+
+#[test]
+fn clear_clean_frees_only_clean_entries_and_keeps_dirty_data() {
+    let f = fx(10_000);
+    let (a, b, c) = (f.node("a"), f.node("b"), f.node("c"));
+    assert!(f.clean(a, 0, 400));
+    assert!(f.clean(a, 1, 400));
+    assert!(f.clean(b, 0, 300));
+    f.dirty(c, 500);
+    let before = f.cache.stats().unwrap();
+    assert_eq!((before.clean_bytes, before.dirty_bytes), (1100, 500));
+
+    assert_eq!(f.cache.clear_clean().unwrap(), 1100);
+
+    let after = f.cache.stats().unwrap();
+    assert_eq!(
+        (after.clean_bytes, after.dirty_bytes, after.used),
+        (0, 500, 500)
+    );
+    assert!(!f.cache.has_block(a, 1, 0).unwrap());
+    assert!(f.cache.read(b, 0, 1).unwrap().is_none());
+    assert_eq!(f.cache.read(c, 0, 500).unwrap().unwrap(), vec![7u8; 500]);
+    assert!(f.cache.entry(c).unwrap().unwrap().dirty);
+    // nothing left to free
+    assert_eq!(f.cache.clear_clean().unwrap(), 0);
+}
