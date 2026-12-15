@@ -8,9 +8,10 @@
 //! guarantees that accounting and eviction across nodes are consistent.
 
 use crate::catalog::NodeId;
-use crate::db::{Db, now_ms};
+use crate::db::{Db, next_retention_timestamp_tx, now_ms};
 use crate::error::{CoreError, Result};
 use crate::fsio::{read_zero_filled, write_all_at};
+use crate::stream::WriteBufferStats;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -56,6 +57,8 @@ pub struct CacheEntry {
     /// Written since the last fsync (see `Cache::mark_unsynced`).
     pub unsynced: bool,
     pub dirty: bool,
+    /// Dirty bytes are held only in the process RAM staging buffer.
+    pub volatile: bool,
     /// Resident bytes when dirty (see [`Cache::mark_resident`]), sum of cached block lengths
     /// when clean.
     pub bytes: u64,
@@ -63,6 +66,8 @@ pub struct CacheEntry {
     /// Dirty only: the published content stays visible below this length until it is
     /// overwritten (a truncate lowers it, so cut-off data never reappears).
     pub base_len: u64,
+    /// Dirty only: modification time of the last published version.
+    pub base_mtime: i64,
     /// Dirty only: residency block size (0 = the whole file is resident, older builds).
     pub res_block: u64,
 }
@@ -76,17 +81,30 @@ pub struct CacheStats {
     pub clean_bytes: u64,
 }
 
-#[derive(Default)]
 struct MemoryStaging {
     blocks: HashMap<(NodeId, u64), Vec<u8>>,
     bytes: u64,
+    stats: Arc<WriteBufferStats>,
 }
 
 impl MemoryStaging {
-    fn set_block(&mut self, key: (NodeId, u64), len: usize, initial: Option<Vec<u8>>) -> Result<()> {
+    fn new(stats: Arc<WriteBufferStats>) -> Self {
+        Self {
+            blocks: HashMap::new(),
+            bytes: 0,
+            stats,
+        }
+    }
+
+    fn set_block(
+        &mut self,
+        key: (NodeId, u64),
+        len: usize,
+        initial: Option<Vec<u8>>,
+    ) -> Result<()> {
         if let Some(block) = self.blocks.get_mut(&key) {
+            let old_capacity = block.capacity() as u64;
             if len < block.len() {
-                self.bytes -= (block.len() - len) as u64;
                 block.truncate(len);
                 block.shrink_to_fit();
             } else if len > block.len() {
@@ -95,8 +113,9 @@ impl MemoryStaging {
                     .try_reserve_exact(len - old_len)
                     .map_err(|_| CoreError::NoSpace)?;
                 block.resize(len, 0);
-                self.bytes += (len - old_len) as u64;
             }
+            self.bytes = self.bytes - old_capacity + block.capacity() as u64;
+            self.stats.set_staging_bytes(self.bytes);
             return Ok(());
         }
 
@@ -109,8 +128,9 @@ impl MemoryStaging {
             let n = len.min(initial.len());
             block[..n].copy_from_slice(&initial[..n]);
         }
-        self.bytes += len as u64;
+        self.bytes += block.capacity() as u64;
         self.blocks.insert(key, block);
+        self.stats.set_staging_bytes(self.bytes);
         Ok(())
     }
 
@@ -128,7 +148,8 @@ impl MemoryStaging {
 
     fn remove_block(&mut self, key: (NodeId, u64)) {
         if let Some(block) = self.blocks.remove(&key) {
-            self.bytes -= block.len() as u64;
+            self.bytes -= block.capacity() as u64;
+            self.stats.set_staging_bytes(self.bytes);
         }
     }
 }
@@ -146,10 +167,7 @@ impl MemoryReader {
     pub(crate) fn read_range(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
         let mut out = vec![0; len];
         let end = offset + len as u64;
-        let staging = self
-            .staging
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let staging = self.staging.lock().unwrap_or_else(PoisonError::into_inner);
         let mut file = None;
         let mut pos = offset;
         while pos < end {
@@ -199,16 +217,18 @@ pub struct Cache {
 
 fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
     Ok(c.query_row(
-        "SELECT dirty, bytes, version, unsynced, base_len, res_block FROM cache_entries WHERE node = ?1",
+        "SELECT dirty, bytes, version, unsynced, base_len, res_block, volatile, base_mtime FROM cache_entries WHERE node = ?1",
         [node as i64],
         |r| {
             Ok(CacheEntry {
                 dirty: r.get::<_, i64>(0)? != 0,
+                volatile: r.get::<_, i64>(6)? != 0,
                 bytes: r.get::<_, i64>(1)? as u64,
                 version: r.get::<_, i64>(2)? as u64,
                 unsynced: r.get::<_, i64>(3)? != 0,
                 base_len: r.get::<_, i64>(4)? as u64,
                 res_block: r.get::<_, i64>(5)? as u64,
+                base_mtime: r.get(7)?,
             })
         },
     )
@@ -300,8 +320,8 @@ impl Cache {
     }
 
     /// Keep dirty write blocks in a bounded RAM store instead of the cache file.
-    pub fn with_memory_staging(mut self) -> Self {
-        self.memory_staging = Some(Arc::new(Mutex::new(MemoryStaging::default())));
+    pub(crate) fn with_memory_staging(mut self, stats: Arc<WriteBufferStats>) -> Self {
+        self.memory_staging = Some(Arc::new(Mutex::new(MemoryStaging::new(stats))));
         self
     }
 
@@ -311,10 +331,7 @@ impl Cache {
 
     pub fn memory_staging_stats(&self) -> (u64, u64) {
         let bytes = self.memory_staging.as_ref().map_or(0, |staging| {
-            staging
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .bytes
+            staging.lock().unwrap_or_else(PoisonError::into_inner).bytes
         });
         (bytes, self.memory_peak_bytes.load(Ordering::Relaxed))
     }
@@ -323,11 +340,13 @@ impl Cache {
         let staging = self.memory_staging.clone().ok_or_else(|| {
             CoreError::Integrity("RAM staging was not enabled for this volume".into())
         })?;
-        let block_size = self
+        let entry = self
             .entry(node)?
-            .filter(|entry| entry.dirty)
-            .map(|entry| entry.res_block.max(1))
-            .ok_or_else(|| CoreError::Integrity(format!("node {node} has no dirty entry")))?;
+            .filter(|entry| entry.dirty && entry.volatile)
+            .ok_or_else(|| {
+                CoreError::Integrity(format!("node {node} has no volatile dirty entry"))
+            })?;
+        let block_size = entry.res_block.max(1);
         Ok(MemoryReader {
             node,
             block_size,
@@ -522,13 +541,18 @@ impl Cache {
                 self.drop_entry(c, v)?;
             }
         }
+        let existing_volatile = entry(c, node)?
+            .filter(|entry| entry.dirty)
+            .map(|entry| entry.volatile);
+        let volatile = dirty && existing_volatile.unwrap_or(self.memory_staging.is_some());
         c.execute(
             // New dirty data starts out unsynced (its bytes have not been fsynced yet).
-            "INSERT INTO cache_entries(node, dirty, bytes, version, last_access, unsynced)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?2)
+            "INSERT INTO cache_entries(node, dirty, bytes, version, last_access, unsynced, volatile)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?2, ?6)
              ON CONFLICT(node) DO UPDATE SET dirty = ?2, bytes = ?3, version = ?4, last_access = ?5,
-                 unsynced = CASE WHEN ?2 = 1 AND cache_entries.dirty = 0 THEN 1 ELSE cache_entries.unsynced END",
-            (node as i64, dirty, bytes as i64, version as i64, now_ms()),
+                 unsynced = CASE WHEN ?2 = 1 AND cache_entries.dirty = 0 THEN 1 ELSE cache_entries.unsynced END,
+                 volatile = ?6",
+            (node as i64, dirty, bytes as i64, version as i64, now_ms(), volatile),
         )?;
         Ok(())
     }
@@ -610,7 +634,7 @@ impl Cache {
         let Some(e) = self.entry(node)? else {
             return Ok(None);
         };
-        if e.dirty && self.memory_staging.is_some() {
+        if e.dirty && e.volatile {
             return match self.memory_reader(node)?.read_range(offset, len) {
                 Ok(data) => Ok(Some(data)),
                 Err(err) if err.kind() == ErrorKind::NotFound => Err(CoreError::Integrity(
@@ -721,13 +745,18 @@ impl Cache {
         // not describe the fresh file as holding the clean blocks it used to.
         let replaces = self.entry(node)?.is_some();
         let start = |c: &Connection| -> Result<()> {
+            let base_mtime: i64 = c.query_row(
+                "SELECT mtime FROM nodes WHERE id = ?1",
+                [node as i64],
+                |row| row.get(0),
+            )?;
             if entry(c, node)?.is_some() {
                 self.drop_entry(c, node)?;
             }
             self.account(c, node, version, true, 0)?;
             c.execute(
-                "UPDATE cache_entries SET base_len = ?1, res_block = ?2 WHERE node = ?3",
-                (base_len as i64, res_block.max(1) as i64, node as i64),
+                "UPDATE cache_entries SET base_len = ?1, res_block = ?2, base_mtime = ?3 WHERE node = ?4",
+                (base_len as i64, res_block.max(1) as i64, base_mtime, node as i64),
             )?;
             Ok(())
         };
@@ -736,7 +765,10 @@ impl Cache {
         } else {
             self.db.tx(start)?;
         }
-        if self.memory_staging.is_some() {
+        if self
+            .entry(node)?
+            .is_some_and(|entry| entry.dirty && entry.volatile)
+        {
             return Ok(());
         }
         let f = self.open_file(node, true)?;
@@ -792,36 +824,41 @@ impl Cache {
             .copied()
             .filter(|block| !was_resident.contains(block))
             .collect();
-        self.db.tx(|c| {
-            let e = entry(c, node)?
-                .filter(|e| e.dirty)
-                .ok_or_else(|| CoreError::Integrity(format!("node {node} has no dirty entry")))?;
-            let mut st =
-                c.prepare("INSERT OR IGNORE INTO dirty_blocks(node, blk) VALUES (?1, ?2)")?;
-            for b in blocks {
-                st.execute((node as i64, *b as i64))?;
-            }
-            drop(st);
-            let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
-            self.account(c, node, e.version, true, bytes)
-        })
-        .and_then(|()| {
-            if self.memory_staging.is_none() {
-                return Ok(());
-            }
-            if let Err(error) = self.sync_memory_blocks(node, size, &added.iter().copied().collect())
-            {
-                self.db.tx(|c| self.release_tx(c, node, &added, size))?;
-                if let Some(staging) = &self.memory_staging {
-                    let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
-                    for block in &added {
-                        staging.remove_block((node, *block));
-                    }
+        self.db
+            .tx(|c| {
+                let e = entry(c, node)?.filter(|e| e.dirty).ok_or_else(|| {
+                    CoreError::Integrity(format!("node {node} has no dirty entry"))
+                })?;
+                let mut st =
+                    c.prepare("INSERT OR IGNORE INTO dirty_blocks(node, blk) VALUES (?1, ?2)")?;
+                for b in blocks {
+                    st.execute((node as i64, *b as i64))?;
                 }
-                return Err(error);
-            }
-            Ok(())
-        })
+                drop(st);
+                let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
+                self.account(c, node, e.version, true, bytes)
+            })
+            .and_then(|()| {
+                if self
+                    .entry(node)?
+                    .is_none_or(|entry| !entry.dirty || !entry.volatile)
+                {
+                    return Ok(());
+                }
+                if let Err(error) =
+                    self.sync_memory_blocks(node, size, &added.iter().copied().collect())
+                {
+                    self.db.tx(|c| self.release_tx(c, node, &added, size))?;
+                    if let Some(staging) = &self.memory_staging {
+                        let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+                        for block in &added {
+                            staging.remove_block((node, *block));
+                        }
+                    }
+                    return Err(error);
+                }
+                Ok(())
+            })
     }
 
     /// Re-account a dirty entry after its logical length changed.
@@ -833,7 +870,10 @@ impl Cache {
             let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
             self.account(c, node, e.version, true, bytes)
         })?;
-        if self.memory_staging.is_some() {
+        if self
+            .entry(node)?
+            .is_some_and(|entry| entry.dirty && entry.volatile)
+        {
             self.sync_memory_blocks(node, size, &HashSet::new())?;
         }
         Ok(())
@@ -850,7 +890,10 @@ impl Cache {
         let Some(staging) = &self.memory_staging else {
             return Ok(());
         };
-        let Some(entry) = self.entry(node)?.filter(|entry| entry.dirty) else {
+        let Some(entry) = self
+            .entry(node)?
+            .filter(|entry| entry.dirty && entry.volatile)
+        else {
             return Ok(());
         };
         let block_size = entry.res_block.max(1);
@@ -871,15 +914,14 @@ impl Cache {
                 continue;
             }
             let key = (node, block);
-            if staging.blocks.contains_key(&key) {
-                staging.set_block(key, len, None)?;
-            } else if newly_resident.contains(&block) {
+            if staging.blocks.contains_key(&key) || newly_resident.contains(&block) {
                 staging.set_block(key, len, None)?;
             } else if let Some(file) = &file {
                 staging.set_block(key, len, Some(read_zero_filled(file, start, len)?))?;
             }
         }
-        self.memory_peak_bytes.fetch_max(staging.bytes, Ordering::Relaxed);
+        self.memory_peak_bytes
+            .fetch_max(staging.bytes, Ordering::Relaxed);
         Ok(())
     }
 
@@ -948,6 +990,163 @@ impl Cache {
         })
     }
 
+    /// Roll back dirty RAM-only edits after a restart. The old live parts remain the
+    /// authority until `publish` switches versions atomically; unreferenced uploaded parts
+    /// are retained as obsolete data for the normal deletion path.
+    pub(crate) fn recover_volatile_entries(&self) -> Result<Vec<NodeId>> {
+        let recovered = self.db.tx_durable(|c| {
+            let entries: Vec<(i64, i64)> = c
+                .prepare(
+                    "SELECT node, base_mtime FROM cache_entries WHERE dirty = 1 AND volatile = 1",
+                )?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut recovered = Vec::with_capacity(entries.len());
+            for (node, base_mtime) in entries {
+                let (version, deleted): (i64, bool) = c.query_row(
+                    "SELECT version, deleted FROM nodes WHERE id = ?1",
+                    [node],
+                    |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+                )?;
+                if !deleted {
+                    let size: i64 = c.query_row(
+                        "SELECT COALESCE(SUM(len), 0) FROM parts
+                         WHERE node = ?1 AND version = ?2 AND state = 'live'",
+                        (node, version),
+                        |row| row.get(0),
+                    )?;
+                    let changed = c.execute(
+                        "UPDATE nodes SET size = ?1, mtime = ?2 WHERE id = ?3 AND deleted = 0",
+                        (size, base_mtime, node),
+                    )?;
+                    if changed == 0 {
+                        return Err(CoreError::NotFound);
+                    }
+                }
+                let obsolete_at = next_retention_timestamp_tx(c)?;
+                c.execute(
+                    "UPDATE parts SET state = 'obsolete', obsolete_at = ?1
+                     WHERE node = ?2 AND state = 'staged'",
+                    (obsolete_at, node),
+                )?;
+                c.execute("DELETE FROM upload_jobs WHERE node = ?1", [node])?;
+                Self::forget_tx(c, node as u64)?;
+                recovered.push(node as u64);
+            }
+            Ok(recovered)
+        })?;
+        for node in &recovered {
+            self.discard_file(*node)?;
+        }
+        Ok(recovered)
+    }
+
+    /// Persist RAM-only dirty blocks before a normal unmount or shutdown. Each cache file is
+    /// synced before its durable index flips `volatile` off, so a failure leaves the RAM copy
+    /// authoritative and safe to retry.
+    pub(crate) fn spill_volatile_entries_to_disk(&self) -> Result<u64> {
+        let nodes: Vec<NodeId> = self.db.with(|c| {
+            let mut rows = c.prepare(
+                "SELECT e.node FROM cache_entries e JOIN nodes n ON n.id = e.node
+                 WHERE e.dirty = 1 AND e.volatile = 1 AND n.deleted = 0 ORDER BY e.node",
+            )?;
+            Ok(rows
+                .query_map([], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|node| node as u64)
+                .collect())
+        })?;
+        let mut spilled = 0;
+        for node in nodes {
+            let Some(entry) = self
+                .entry(node)?
+                .filter(|entry| entry.dirty && entry.volatile)
+            else {
+                continue;
+            };
+            let size = self.db.with(|c| {
+                Ok(c.query_row(
+                    "SELECT size FROM nodes WHERE id = ?1 AND deleted = 0",
+                    [node as i64],
+                    |row| row.get::<_, i64>(0),
+                )? as u64)
+            })?;
+            let file = self.open_file(node, true)?;
+            self.sparse.mark_sparse(&file)?;
+            let residents = self.resident_all(node)?;
+            let staging = self.memory_staging.as_ref().ok_or_else(|| {
+                CoreError::Integrity("RAM staging is unavailable for volatile dirty data".into())
+            })?;
+            {
+                let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+                for block in residents {
+                    let bytes = staging.blocks.get(&(node, block)).ok_or_else(|| {
+                        CoreError::Integrity(format!(
+                            "RAM staging block {block} of node {node} is missing"
+                        ))
+                    })?;
+                    write_all_at(&file, bytes, block * entry.res_block.max(1))?;
+                    let count = bytes.len() as u64;
+                    spilled += count;
+                    self.wrote_staging.fetch_add(count, Ordering::Relaxed);
+                }
+            }
+            file.set_len(size)?;
+            file.sync_all()?;
+            self.fsyncs.fetch_add(1, Ordering::Relaxed);
+            self.db.tx_durable(|c| {
+                let changed = c.execute(
+                    "UPDATE cache_entries SET volatile = 0, unsynced = 0
+                     WHERE node = ?1 AND dirty = 1 AND volatile = 1",
+                    [node as i64],
+                )?;
+                if changed != 1 {
+                    return Err(CoreError::Integrity(format!(
+                        "volatile dirty entry of node {node} changed during disk spill"
+                    )));
+                }
+                Ok(())
+            })?;
+            if let Some(staging) = &self.memory_staging {
+                staging
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove_node(node);
+            }
+        }
+        Ok(spilled)
+    }
+
+    /// Fsync dirty entries already backed by disk and durably clear their unsynced marker.
+    pub(crate) fn sync_unsynced_dirty_files(&self) -> Result<()> {
+        let nodes: Vec<NodeId> = self.db.with(|c| {
+            let mut st = c.prepare(
+                "SELECT node FROM cache_entries
+                 WHERE dirty = 1 AND volatile = 0 AND unsynced = 1 ORDER BY node",
+            )?;
+            Ok(st
+                .query_map([], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|node| node as u64)
+                .collect())
+        })?;
+        for node in nodes {
+            let file = self.open_read(node)?;
+            file.sync_all()?;
+            self.fsyncs.fetch_add(1, Ordering::Relaxed);
+        }
+        self.db.tx_durable(|c| {
+            c.execute(
+                "UPDATE cache_entries SET unsynced = 0
+                 WHERE dirty = 1 AND volatile = 0 AND unsynced = 1",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Lower the length up to which the published content stays visible.
     pub fn set_base_len(&self, node: NodeId, base_len: u64) -> Result<()> {
         self.db.with(|c| {
@@ -965,6 +1164,8 @@ impl Cache {
         if len > 0
             && let Some(staging) = &self.memory_staging
             && let Ok(Some(entry)) = self.entry(node)
+            && entry.dirty
+            && entry.volatile
         {
             let block_size = entry.res_block.max(1);
             let resident: HashSet<_> = self
@@ -990,8 +1191,12 @@ impl Cache {
     /// discards everything anyway, may recreate a missing file; otherwise a lost file is an
     /// integrity error.
     pub fn shrink_file(&self, node: NodeId, len: u64) -> Result<()> {
-        if let Some(staging) = &self.memory_staging {
-            if let Some(entry) = self.entry(node)?.filter(|entry| entry.dirty) {
+        if self
+            .entry(node)?
+            .is_some_and(|entry| entry.dirty && entry.volatile)
+        {
+            if let Some(staging) = &self.memory_staging {
+                let entry = self.entry(node)?.expect("volatile entry checked above");
                 let block_size = entry.res_block.max(1);
                 let keep = len.div_ceil(block_size);
                 let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1011,9 +1216,11 @@ impl Cache {
                     let old_len = block.len();
                     let new_len = (len % block_size) as usize;
                     if new_len < old_len {
+                        let old_capacity = block.capacity() as u64;
                         block.truncate(new_len);
                         block.shrink_to_fit();
-                        staging.bytes -= (old_len - new_len) as u64;
+                        staging.bytes -= old_capacity - block.capacity() as u64;
+                        staging.stats.set_staging_bytes(staging.bytes);
                     }
                 }
             }
@@ -1046,7 +1253,10 @@ impl Cache {
     /// never be replaced by a sparse one, which would invent zeros.
     pub fn write_bytes(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<()> {
         let entry = self.dirty_entry(node)?;
-        if let Some(staging) = &self.memory_staging {
+        if entry.volatile {
+            let staging = self.memory_staging.as_ref().ok_or_else(|| {
+                CoreError::Integrity("RAM staging is unavailable for a volatile dirty entry".into())
+            })?;
             let block_size = entry.res_block.max(1);
             let end = offset
                 .checked_add(data.len() as u64)
@@ -1059,14 +1269,11 @@ impl Cache {
                 let stop = end.min(block_start + block_size);
                 let within = (pos - block_start) as usize;
                 let n = (stop - pos) as usize;
-                let bytes = staging
-                    .blocks
-                    .get_mut(&(node, block))
-                    .ok_or_else(|| {
-                        CoreError::Integrity(format!(
-                            "RAM staging block {block} of node {node} is missing"
-                        ))
-                    })?;
+                let bytes = staging.blocks.get_mut(&(node, block)).ok_or_else(|| {
+                    CoreError::Integrity(format!(
+                        "RAM staging block {block} of node {node} is missing"
+                    ))
+                })?;
                 if within + n > bytes.len() {
                     return Err(CoreError::Integrity(format!(
                         "RAM staging block {block} of node {node} is shorter than its write"
@@ -1104,14 +1311,10 @@ impl Cache {
 
     /// The file was fsynced after the last write.
     pub fn mark_synced(&self, node: NodeId) -> Result<()> {
-        if self.memory_staging.as_ref().is_some_and(|staging| {
-            staging
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .blocks
-                .keys()
-                .any(|(id, _)| *id == node)
-        }) {
+        if self
+            .entry(node)?
+            .is_some_and(|entry| entry.dirty && entry.volatile)
+        {
             return Ok(());
         }
         if self.entry(node)?.is_some_and(|e| e.unsynced) {
@@ -1181,7 +1384,7 @@ impl Cache {
         let bytes: u64 = blocks.iter().map(|b| b.1).sum();
         c.execute(
             "UPDATE cache_entries SET dirty = 0, unsynced = 0, version = ?1, bytes = ?2, last_access = ?3,
-                 base_len = 0, res_block = 0 WHERE node = ?4",
+                 base_len = 0, res_block = 0, volatile = 0, base_mtime = 0 WHERE node = ?4",
             (version as i64, bytes as i64, now_ms(), node as i64),
         )?;
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;

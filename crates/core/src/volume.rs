@@ -17,7 +17,7 @@ use crate::error::{CoreError, Result, StorageError};
 use crate::path::VPath;
 use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
 use crate::storage::{RemoteRef, RemoteStorage, UploadId};
-use crate::stream::{CryptCtx, NodeState, PartReader};
+use crate::stream::{CryptCtx, NodeState, PartReader, WriteBufferStats};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 use std::path::Path;
@@ -294,6 +294,7 @@ struct Inner<S> {
     db: Db,
     catalog: Catalog,
     cache: Cache,
+    write_buffer_stats: Arc<WriteBufferStats>,
     queue: Queue,
     storage: Arc<S>,
     cfg: VolumeConfig,
@@ -395,6 +396,7 @@ impl<S: RemoteStorage> Volume<S> {
         }
         std::fs::create_dir_all(root)?;
         let db = Db::open(&root.join("catalog.db"))?;
+        let write_buffer_stats = Arc::new(WriteBufferStats::default());
         let cache_dir = cfg.cache_dir.clone().unwrap_or_else(|| root.join("cache"));
         let mut cache = Cache::open(db.clone(), cache_dir, cfg.cache_limit)?
             .with_read_cache(cfg.read_cache && !cfg.direct_mode);
@@ -402,12 +404,13 @@ impl<S: RemoteStorage> Volume<S> {
             cache = cache.with_staging_limit(limit);
         }
         if cfg.memory_staging {
-            cache = cache.with_memory_staging();
+            cache = cache.with_memory_staging(write_buffer_stats.clone());
         }
         if let Some(sparse) = &cfg.sparse {
             cache = cache.with_sparse_files(sparse.clone());
         }
         cache.upgrade_legacy_dirty(cfg.block_size)?;
+        cache.recover_volatile_entries()?;
         let queue = Queue::new(db.clone(), cfg.queue);
         // Every dirty cache entry must have a job (a crash may have hit between the two steps).
         db.tx(|c| {
@@ -459,6 +462,7 @@ impl<S: RemoteStorage> Volume<S> {
                 catalog: Catalog::new(db.clone()),
                 db,
                 cache,
+                write_buffer_stats,
                 queue,
                 storage,
                 remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
@@ -666,6 +670,19 @@ impl<S: RemoteStorage> Volume<S> {
     /// Current and peak bytes held in the bounded RAM write queue.
     pub fn memory_staging_stats(&self) -> (u64, u64) {
         self.inner.cache.memory_staging_stats()
+    }
+
+    /// Current and peak app-managed write buffers (RAM staging plus active upload blocks).
+    pub fn write_buffer_stats(&self) -> (u64, u64) {
+        self.inner.write_buffer_stats.snapshot()
+    }
+
+    /// Persist pending writes before a normal unmount or shutdown. RAM-only writes are copied
+    /// to disk; disk-backed writes since their last fsync are synced in place.
+    pub fn persist_pending_writes_to_disk(&self) -> Result<u64> {
+        let spilled = self.inner.cache.spill_volatile_entries_to_disk()?;
+        self.inner.cache.sync_unsynced_dirty_files()?;
+        Ok(spilled)
     }
 
     /// Before dirty bytes are written: durably record that the file now has data newer than

@@ -444,14 +444,17 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             });
             Source::Blocks(rx)
-        } else if self.inner.cache.memory_staging_enabled() {
+        } else if ent.volatile {
             Source::Memory(self.inner.cache.memory_reader(id)?)
         } else {
             Source::File(self.inner.cache.open_read(id)?)
         };
         let (reader, hashes) =
             PartReader::from_source(source, offset, len, block_size, guard.clone(), epoch, crypt);
-        Ok((reader, hashes))
+        Ok((
+            reader.with_buffer_stats(self.inner.write_buffer_stats.clone()),
+            hashes,
+        ))
     }
 
     /// `[from, to)` of a dirty file, taking each residency block from the local file when it
