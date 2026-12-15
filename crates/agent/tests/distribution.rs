@@ -1142,3 +1142,40 @@ fn icon_generator_reads_the_logo_from_the_svg_instead_of_copying_its_shapes() {
         );
     }
 }
+
+#[test]
+fn icon_generator_rejects_svg_features_it_cannot_draw() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let script = format!("{root}/distribution/make-icons.py");
+    let dir = std::env::temp_dir().join(format!("telefs-icons-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let validate = |name: &str, svg: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, svg).unwrap();
+        let out = std::process::Command::new("python")
+            .arg(&script)
+            .arg("--validate")
+            .arg(&path)
+            .output()
+            .expect("python runs the icon generator");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let real = std::fs::read_to_string(format!("{root}/distribution/icons/telefs.svg")).unwrap();
+    assert_eq!(validate("real.svg", &real), (true, String::new()));
+    let moved = real.replacen(
+        r##"<g fill="#FFFFFF">"##,
+        r##"<g fill="#FFFFFF" transform="translate(10 0)">"##,
+        1,
+    );
+    assert_ne!(moved, real);
+    let (ok, err) = validate("moved.svg", &moved);
+    assert!(!ok, "a group transform must stop the generator");
+    assert!(
+        err.contains("unsupported attribute on <g>: transform"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

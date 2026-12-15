@@ -5,6 +5,7 @@ transform), <circle> and <path> made of M/L/Z commands, each with a hex fill or
 the fill of its parent <g>. Anything else stops with an error, so a change to
 the SVG can never be silently skipped. Shapes are drawn at 8x and downsampled.
 Run: python distribution/make-icons.py
+Check an SVG without writing files: python distribution/make-icons.py --validate FILE
 """
 import math
 import re
@@ -12,7 +13,6 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from PIL import Image, ImageDraw
 
 HERE = Path(__file__).resolve().parent / "icons"
 SVG = HERE / "telefs.svg"
@@ -35,9 +35,23 @@ def rotate(points, transform: str):
     return [(cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c) for x, y in points]
 
 
+ALLOWED = {
+    "svg": {"viewBox", "width", "height"},
+    "g": {"fill"},
+    "rect": {"x", "y", "width", "height", "rx", "fill", "transform"},
+    "circle": {"cx", "cy", "r", "fill"},
+    "path": {"d", "fill"},
+}
+
+
 def shapes(element, fill=None):
-    fill = element.get("fill", fill)
     tag = element.tag.replace(NS, "")
+    if tag not in ALLOWED:
+        sys.exit(f"unsupported SVG element: {tag}")
+    unknown = set(element.attrib) - ALLOWED[tag]
+    if unknown:
+        sys.exit(f"unsupported attribute on <{tag}>: {', '.join(sorted(unknown))}")
+    fill = element.get("fill", fill)
     if tag in ("svg", "g"):
         for child in element:
             yield from shapes(child, fill)
@@ -64,7 +78,9 @@ def shapes(element, fill=None):
         sys.exit(f"unsupported SVG element: {tag}")
 
 
-def render(root, side: int) -> Image.Image:
+def render(root, side: int):
+    from PIL import Image, ImageDraw  # only drawing needs Pillow; --validate does not
+
     view = [float(v) for v in root.get("viewBox").split()]
     k = side * 8 / view[2]
     big = Image.new("RGBA", (side * 8, side * 8), (0, 0, 0, 0))
@@ -82,6 +98,9 @@ def render(root, side: int) -> Image.Image:
 
 
 def main() -> None:
+    if len(sys.argv) == 3 and sys.argv[1] == "--validate":
+        list(shapes(ET.parse(sys.argv[2]).getroot()))
+        return
     root = ET.parse(SVG).getroot()
     sizes = (16, 24, 32, 48, 64, 128, 256)
     images = {s: render(root, s) for s in sizes}
