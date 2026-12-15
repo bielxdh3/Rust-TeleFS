@@ -2299,6 +2299,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, "Choose the maximum local cache size for this drive.");
                         ui.add_space(theme::space::M);
                         ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text(tr("Local cache size")).suffix(" GB"));
+                        widgets::small_muted(ui, CACHE_EXPLAINED);
                         widgets::small_muted(ui, "Dirty data waiting for remote confirmation is never evicted silently.");
                         ui.add_space(theme::space::S);
                         ui.add_enabled_ui(!drive_settings_mounted, |ui| {
@@ -2462,6 +2463,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         });
 }
 
+/// What the local cache is and what it costs, shown wherever its size is chosen.
+const CACHE_EXPLAINED: &str = "The cache keeps the files you have already opened on this disk, so opening them again does not download them. It only grows as you open files, up to this size. It writes to the disk: to spare an SSD, choose a folder on a hard drive or turn the read cache off in the drive's cache settings.";
+
 fn add_drive_dialog(
     ui: &mut egui::Ui,
     form: &mut forms::AddDriveForm,
@@ -2566,6 +2570,7 @@ fn add_drive_dialog(
         )
         .labelled_by(label.id);
     });
+    widgets::small_muted(ui, CACHE_EXPLAINED);
     ui.checkbox(
         &mut form.auto_mount,
         tr("Mount automatically when the agent starts"),
@@ -3972,6 +3977,28 @@ mod tests {
         harness.get_by_label("Transferências");
         harness.get_by_label("Abrir no Explorer");
         assert_eq!(harness.query_all_by_label("Add drive").count(), 0);
+    }
+
+    #[test]
+    fn the_cache_size_is_explained_where_it_is_chosen() {
+        let mut state = pt(logged_in_ui());
+        state.model.env.free_letters = vec!['D', 'U'];
+        state.model.dialog = Some(Dialog::AddDrive(crate::forms::AddDriveForm::new(&[
+            'D', 'U',
+        ])));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("O cache guarda no disco os arquivos que você já abriu");
+        harness.get_by_label_contains("para poupar um SSD");
+
+        let mut state = pt(logged_in_ui());
+        state.model.page = Page::Settings;
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configurar o cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_label_contains("O cache guarda no disco os arquivos que você já abriu");
     }
 
     #[test]
