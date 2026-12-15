@@ -39,3 +39,35 @@ fn a_report_is_appended_with_a_timestamp() {
     assert!(text.contains("1800000060 second"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_graphics_failure_switches_to_opengl_once() {
+    let wgpu = "panicked at wgpu-30.0.2/src/backend/wgpu_core.rs: wgpu error: Validation Error";
+    assert!(should_fall_back_to_opengl(wgpu, false));
+    assert!(should_fall_back_to_opengl(
+        "Wgpu(NoSuitableAdapterFound)",
+        false
+    ));
+    assert!(
+        !should_fall_back_to_opengl(wgpu, true),
+        "already on OpenGL: report instead of looping"
+    );
+    assert!(!should_fall_back_to_opengl(
+        "the pipe name is invalid",
+        false
+    ));
+}
+
+#[test]
+fn the_opengl_choice_is_remembered_in_the_data_dir() {
+    let dir = std::env::temp_dir().join(format!("telefs-gl-{}", std::process::id()));
+    assert_eq!(
+        opengl_marker_in(Some(dir.clone()), None),
+        Some(dir.join("use-opengl"))
+    );
+    let marker = dir.join("use-opengl");
+    assert!(!marker.exists());
+    remember_opengl(&marker).unwrap();
+    assert!(marker.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}

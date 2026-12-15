@@ -13,10 +13,63 @@ pub fn log_path() -> Option<PathBuf> {
 }
 
 fn log_path_in(data_dir: Option<PathBuf>, appdata: Option<PathBuf>) -> Option<PathBuf> {
-    data_dir
-        .or_else(|| appdata.map(|a| a.join("TeleFS")))
-        .map(|d| d.join("logs").join("ui-error.log"))
+    data_dir_in(data_dir, appdata).map(|d| d.join("logs").join("ui-error.log"))
 }
+
+fn data_dir_in(data_dir: Option<PathBuf>, appdata: Option<PathBuf>) -> Option<PathBuf> {
+    data_dir.or_else(|| appdata.map(|a| a.join("TeleFS")))
+}
+
+/// Set when the window could not draw with Direct3D 12 / Vulkan (e.g. an old integrated GPU
+/// with no driver for them); later starts draw with OpenGL instead.
+pub fn opengl_marker() -> Option<PathBuf> {
+    opengl_marker_in(
+        std::env::var_os("TELEFS_DATA_DIR").map(PathBuf::from),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+    )
+}
+
+fn opengl_marker_in(data_dir: Option<PathBuf>, appdata: Option<PathBuf>) -> Option<PathBuf> {
+    data_dir_in(data_dir, appdata).map(|d| d.join("use-opengl"))
+}
+
+/// Whether this PC should draw with OpenGL.
+pub fn use_opengl() -> bool {
+    opengl_marker().is_some_and(|marker| marker.exists())
+}
+
+pub fn remember_opengl(marker: &Path) -> std::io::Result<()> {
+    if let Some(dir) = marker.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(marker, b"wgpu failed on this PC\n")
+}
+
+/// A failure of the Direct3D 12 / Vulkan path, while not on OpenGL yet.
+pub fn should_fall_back_to_opengl(error: &str, on_opengl: bool) -> bool {
+    !on_opengl && error.to_ascii_lowercase().contains("wgpu")
+}
+
+/// Remembers OpenGL and starts a new copy of the app, which waits for this one to exit.
+/// Returns false when that was not possible (the caller then reports the error).
+pub fn restart_with_opengl() -> bool {
+    let Some(marker) = opengl_marker() else {
+        return false;
+    };
+    if remember_opengl(&marker).is_err() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    std::process::Command::new(exe)
+        .env(RESTARTED_ENV, "1")
+        .spawn()
+        .is_ok()
+}
+
+/// Set on the copy started by [`restart_with_opengl`].
+pub const RESTARTED_ENV: &str = "TELEFS_UI_RESTARTED";
 
 /// Appends one line: Unix time, then the error.
 pub fn write_report(log: &Path, unix_time: i64, error: &str) -> std::io::Result<()> {

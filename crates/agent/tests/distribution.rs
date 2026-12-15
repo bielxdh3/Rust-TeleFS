@@ -1192,10 +1192,25 @@ fn release_build_embeds_the_project_telegram_credentials() {
 #[test]
 fn the_desktop_app_reports_start_failures_instead_of_closing_silently() {
     let main = include_str!("../../ui/src/main.rs");
-    assert!(main.contains("std::panic::set_hook(Box::new(|info| telefs_ui::crash::report("));
-    assert!(main.contains("telefs_ui::crash::report(&error.to_string());"));
+    // Panics and start errors both go through `fail`, which reports unless it restarts on OpenGL.
+    assert!(main.contains("std::panic::set_hook(Box::new(move |info| fail(&info.to_string())));"));
+    assert!(main.contains("fail(&error.to_string());"));
+    assert!(main.contains("telefs_ui::crash::report(error);"));
     assert!(
         !main.contains("between 8 and 256 MB"),
         "the limit text follows the 1024 MB maximum"
     );
+}
+
+#[test]
+fn the_desktop_app_falls_back_to_opengl_when_the_gpu_path_fails() {
+    let main = include_str!("../../ui/src/main.rs");
+    let cargo = include_str!("../../ui/Cargo.toml");
+    assert!(
+        cargo.contains(r#""wgpu", "glow""#),
+        "both renderers are built in"
+    );
+    assert!(main.contains("options.renderer = eframe::Renderer::Glow;"));
+    assert!(main.contains("telefs_ui::crash::should_fall_back_to_opengl("));
+    assert!(main.contains("telefs_ui::crash::restart_with_opengl()"));
 }
