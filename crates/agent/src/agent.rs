@@ -2697,10 +2697,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let ev = self.events.clone();
                 let task_token = token.clone();
                 let task = tokio::spawn(async move {
-                    if let Err(e) = auth.run_qr(&task_token).await {
+                    if let Err(e) = auth.run_qr(&task_token).await
+                        && let Some(message) = qr_failure_notice(&e)
+                    {
                         let _ = ev.send(Event::Notice {
                             drive: None,
-                            message: format!("QR login: {e}"),
+                            message,
                         });
                     }
                 });
@@ -2916,3 +2918,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
         self.events.subscribe()
     }
 }
+
+/// The notice for a QR sign-in that ended with an error. A run stopped on purpose (the user
+/// switched to the phone number, or signed in another way) is not a failure.
+fn qr_failure_notice(e: &telefs_telegram::auth::AuthError) -> Option<String> {
+    match e {
+        telefs_telegram::auth::AuthError::Cancelled => None,
+        e => Some(format!("QR login: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests;
