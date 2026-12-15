@@ -15,6 +15,43 @@ pub static PT_A: &[(&str, &str)] = &[
         "The TeleFS agent is not running.",
         "O agente do TeleFS não está em execução.",
     ),
+    (
+        "TeleFS does not have the Telegram access data it needs to start.",
+        "O TeleFS não tem os dados de acesso ao Telegram de que precisa para iniciar.",
+    ),
+    (
+        "TeleFS could not create its log files. Check that its data folder can be written to.",
+        "O TeleFS não conseguiu criar seus arquivos de registro. Confira se a pasta de dados dele permite gravação.",
+    ),
+    (
+        "TeleFS could not open the protected storage for your Telegram login.",
+        "O TeleFS não conseguiu abrir o armazenamento protegido do seu login do Telegram.",
+    ),
+    (
+        "TeleFS could not read your saved Telegram login.",
+        "O TeleFS não conseguiu ler o seu login salvo do Telegram.",
+    ),
+    (
+        "TeleFS could not set up the channel the window uses to talk to the agent.",
+        "O TeleFS não conseguiu preparar o canal que a janela usa para falar com o agente.",
+    ),
+    (
+        "TeleFS could not open the channel the window uses to talk to the agent. Another copy may be using it.",
+        "O TeleFS não conseguiu abrir o canal que a janela usa para falar com o agente. Outra cópia pode estar usando.",
+    ),
+    (
+        "TeleFS could not start its background engine.",
+        "O TeleFS não conseguiu iniciar o motor em segundo plano.",
+    ),
+    (
+        "TeleFS could not start its drive service.",
+        "O TeleFS não conseguiu iniciar o serviço dos drives.",
+    ),
+    (
+        "Why the agent could not start",
+        "Por que o agente não iniciou",
+    ),
+    ("Details", "Detalhes"),
     ("Try again", "Tentar de novo"),
     ("Start agent", "Iniciar o agente"),
     (

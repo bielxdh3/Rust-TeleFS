@@ -514,6 +514,7 @@ pub struct Model {
     last_refresh: Instant,
     zoom_save_at: Option<Instant>,
     agent_start_tried: bool,
+    start_error: Option<telefs_ipc::start_error::StartError>,
     available_chats_loaded: bool,
     imported_chats_loaded: bool,
 }
@@ -584,6 +585,7 @@ impl Model {
             last_refresh: now,
             zoom_save_at: None,
             agent_start_tried: false,
+            start_error: None,
             available_chats_loaded: false,
             imported_chats_loaded: false,
         }
@@ -770,10 +772,17 @@ impl Model {
         }
     }
 
+    /// Why the agent last failed to start, if it said.
+    pub fn start_error(&self) -> Option<&telefs_ipc::start_error::StartError> {
+        self.start_error.as_ref()
+    }
+
     pub fn handle(&mut self, msg: Incoming) {
         match msg {
+            Incoming::AgentStartError(error) => self.start_error = error,
             Incoming::Connected => {
                 self.connection = Connection::Online;
+                self.start_error = None;
                 self.pending
                     .retain(|_, pending| pending.keep_after_disconnect());
                 self.busy.retain(Busy::keep_after_disconnect);
@@ -2237,5 +2246,7 @@ impl<B: Backend> Controller<B> {
     }
 }
 
+#[cfg(test)]
+mod start_error_tests;
 #[cfg(test)]
 mod tests;

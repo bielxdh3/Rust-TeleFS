@@ -36,6 +36,8 @@ pub enum Incoming {
     Disconnected {
         reason: String,
     },
+    /// Why the agent is not running, when it left a reason (`None` clears an old one).
+    AgentStartError(Option<telefs_ipc::start_error::StartError>),
     Reply {
         tag: Tag,
         result: Result<ResponseBody, ReplyError>,

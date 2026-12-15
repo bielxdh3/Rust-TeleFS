@@ -8,6 +8,7 @@
 pub mod conn;
 pub mod frame;
 pub mod protocol;
+pub mod start_error;
 
 #[cfg(windows)]
 pub mod pipe;

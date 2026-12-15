@@ -243,6 +243,24 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
                         _ => "The local agent is not responding.".to_owned(),
                     };
                     widgets::muted(ui, reason);
+                    if let Some(error) = model.start_error() {
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "Why the agent could not start");
+                        match crate::start_error::friendly(&error.code) {
+                            Some(text) => {
+                                widgets::muted(ui, text);
+                                if !error.detail.is_empty() {
+                                    widgets::small_muted(
+                                        ui,
+                                        format!("{}: {}", crate::i18n::tr("Details"), error.detail),
+                                    );
+                                }
+                            }
+                            None => {
+                                widgets::muted(ui, short_error(&error.detail));
+                            }
+                        }
+                    }
                     ui.add_space(theme::space::M);
                     ui.vertical_centered(|ui| {
                         if widgets::button(
