@@ -161,7 +161,14 @@ fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
         uninstall.contains("telefs-agent.exe"),
         "legacy Run entries are removed too"
     );
-    assert!(!installer.contains("CreateShortCut"));
+    // Autostart uses only the Run value: shortcuts go to the Start menu and desktop, never Startup.
+    for line in installer.lines().filter(|l| l.contains("CreateShortCut")) {
+        assert!(
+            line.contains("\"$SMPROGRAMS\\TeleFS.lnk\"")
+                || line.contains("\"$DESKTOP\\TeleFS.lnk\""),
+            "unexpected shortcut: {line}"
+        );
+    }
     assert!(!installer.contains("schtasks"));
     assert!(!installer.contains("$SMSTARTUP"));
 }
@@ -1110,5 +1117,50 @@ fn installer_readers_clear_the_error_flag_before_opening_the_settings_file() {
             "ClearErrors",
             "{name} must clear the error flag right before FileOpen, or IfErrors leaks the handle"
         );
+    }
+}
+
+#[test]
+fn installer_finish_page_opens_telefs() {
+    let installer = include_str!("../../../distribution/installer.nsi").replace('\r', "");
+    assert!(installer.contains(
+        "!define MUI_FINISHPAGE_RUN \"$INSTDIR\\telefs.exe\"\n!define MUI_FINISHPAGE_RUN_TEXT \"$(FINISH_RUN)\"\n!insertmacro MUI_PAGE_FINISH"
+    ));
+    assert!(installer.contains("LangString FINISH_RUN ${LANG_ENGLISH} \"Open TeleFS\""));
+    assert!(installer.contains("LangString FINISH_RUN ${LANG_PORTUGUESEBR} \"Abrir o TeleFS\""));
+    assert!(
+        !installer.contains("MUI_FINISHPAGE_RUN_NOTCHECKED"),
+        "opening TeleFS is checked by default"
+    );
+}
+
+#[test]
+fn installer_has_the_usual_installer_features() {
+    let installer = include_str!("../../../distribution/installer.nsi").replace('\r', "");
+    for expected in [
+        // license page, branding and file properties
+        "!insertmacro MUI_PAGE_LICENSE \"${__FILEDIR__}\\..\\LICENSE\"",
+        "BrandingText \"TeleFS ${VERSION}\"",
+        "VIProductVersion \"${VERSION}.0\"",
+        "VIAddVersionKey /LANG=${LANG_ENGLISH} \"ProductName\" \"TeleFS\"",
+        "VIAddVersionKey /LANG=${LANG_ENGLISH} \"FileVersion\" \"${VERSION}\"",
+        "VIAddVersionKey /LANG=${LANG_ENGLISH} \"LegalCopyright\" \"Copyright (c) 2026 GabrielM\"",
+        // shortcuts
+        "CreateShortCut \"$SMPROGRAMS\\TeleFS.lnk\" \"$INSTDIR\\telefs.exe\"",
+        "Section \"$(SEC_DESKTOP)\" SecDesktop",
+        "CreateShortCut \"$DESKTOP\\TeleFS.lnk\" \"$INSTDIR\\telefs.exe\"",
+        "LangString SEC_DESKTOP ${LANG_ENGLISH} \"Desktop shortcut\"",
+        "LangString SEC_DESKTOP ${LANG_PORTUGUESEBR} \"Atalho na área de trabalho\"",
+        "Delete \"$SMPROGRAMS\\TeleFS.lnk\"",
+        "Delete \"$DESKTOP\\TeleFS.lnk\"",
+        // Installed apps entry
+        "\"DisplayIcon\" '\"$INSTDIR\\telefs.exe\",0'",
+        "\"Publisher\" \"GabrielM\"",
+        "\"URLInfoAbout\" \"https://github.com/bielxdh3/Rust-TeleFS\"",
+        "\"EstimatedSize\" $0",
+        "\"NoModify\" 1",
+        "\"NoRepair\" 1",
+    ] {
+        assert!(installer.contains(expected), "missing: {expected}");
     }
 }
