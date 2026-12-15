@@ -17,7 +17,6 @@ pub static PT_B: &[(&str, &str)] = &[
         "A escala de tela do Windows é aplicada sozinha; este controle ajusta a interface por cima dela.",
     ),
     ("Language", "Idioma"),
-    ("Language / Idioma", "Idioma / Language"),
     ("English (US) · en-US", "English (US) · en-US"),
     ("Português (Brasil) · pt-BR", "Português (Brasil) · pt-BR"),
     ("Startup and window", "Início e janela"),
