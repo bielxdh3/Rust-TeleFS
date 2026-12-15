@@ -939,21 +939,20 @@ impl Cache {
         if self
             .entry(node)?
             .is_some_and(|entry| entry.dirty && entry.volatile)
+            && let Err(error) = self.sync_memory_blocks(node, size, &HashSet::new())
         {
-            if let Err(error) = self.sync_memory_blocks(node, size, &HashSet::new()) {
-                if matches!(&error, CoreError::NoSpace)
-                    && let Some(bytes) = old_bytes
-                {
-                    self.db.tx(|c| {
-                        c.execute(
-                            "UPDATE cache_entries SET bytes = ?1 WHERE node = ?2 AND dirty = 1",
-                            (bytes as i64, node as i64),
-                        )?;
-                        Ok(())
-                    })?;
-                }
-                return Err(error);
+            if matches!(&error, CoreError::NoSpace)
+                && let Some(bytes) = old_bytes
+            {
+                self.db.tx(|c| {
+                    c.execute(
+                        "UPDATE cache_entries SET bytes = ?1 WHERE node = ?2 AND dirty = 1",
+                        (bytes as i64, node as i64),
+                    )?;
+                    Ok(())
+                })?;
             }
+            return Err(error);
         }
         Ok(())
     }
@@ -1318,7 +1317,7 @@ impl Cache {
                     staging.remove_block(key);
                 }
                 if len > 0
-                    && len % block_size != 0
+                    && !len.is_multiple_of(block_size)
                     && let Some(block) = staging.blocks.get_mut(&(node, len / block_size))
                 {
                     let old_len = block.len();

@@ -1112,3 +1112,39 @@ fn installer_readers_clear_the_error_flag_before_opening_the_settings_file() {
         );
     }
 }
+
+#[test]
+fn security_scan_fixes_stay_in_place() {
+    let rust_ci = include_str!("../../../.github/workflows/rust.yml").replace('\r', "");
+    assert!(
+        rust_ci.contains("permissions:\n  contents: read"),
+        "the Rust workflow token is read-only"
+    );
+    let codeql = include_str!("../../../.github/workflows/codeql.yml");
+    assert!(codeql.contains("config-file: ./.github/codeql/codeql-config.yml"));
+    let config = include_str!("../../../.github/codeql/codeql-config.yml");
+    assert!(config.contains("\"**/tests/**\"") && config.contains("\"**/tests.rs\""));
+    for source in [
+        include_str!("../../core/src/crypto.rs"),
+        include_str!("../src/drive.rs"),
+        include_str!("../../ui/src/forms.rs"),
+    ] {
+        assert!(
+            !source.contains("mod tests {"),
+            "test passwords live in a tests.rs file, outside production sources"
+        );
+    }
+    let lock = include_str!("../../../Cargo.lock").replace('\r', "");
+    let version = |name: &str| -> Vec<u32> {
+        let at = lock
+            .find(&format!("name = \"{name}\"\nversion = \""))
+            .expect(name);
+        let rest = &lock[at + name.len() + 21..];
+        rest[..rest.find('"').unwrap()]
+            .split('.')
+            .map(|part| part.split('+').next().unwrap().parse().unwrap())
+            .collect()
+    };
+    assert!(version("time") >= vec![0, 3, 47], "time RUSTSEC fix");
+    assert!(version("serde_with") >= vec![3, 21, 0], "serde_with fix");
+}

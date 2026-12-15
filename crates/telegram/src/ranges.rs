@@ -33,9 +33,9 @@ pub fn upload_parts(size: u64, premium: bool) -> Option<u32> {
 /// Validity of one non-precise `upload.getFile` request.
 pub fn valid_get_file(offset: u64, limit: u64) -> bool {
     limit > 0
-        && offset % (4 * KIB) == 0
-        && limit % (4 * KIB) == 0
-        && MIB % limit == 0
+        && offset.is_multiple_of(4 * KIB)
+        && limit.is_multiple_of(4 * KIB)
+        && MIB.is_multiple_of(limit)
         && offset / MIB == (offset + limit - 1) / MIB
 }
 

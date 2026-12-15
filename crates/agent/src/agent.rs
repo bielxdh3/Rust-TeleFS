@@ -1066,11 +1066,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let r = lock(&d.rec);
                 (r.options.auto_mount, r.encrypted)
             };
-            if auto && !enc && self.auth.state() == AuthState::LoggedIn {
-                if let Err(e) = self.do_mount(&d).await {
-                    tracing::warn!("auto-mount of {id} failed: {}", e.message);
-                    d.run.lock().await.last_error = Some(e.message);
-                }
+            if auto
+                && !enc
+                && self.auth.state() == AuthState::LoggedIn
+                && let Err(e) = self.do_mount(&d).await
+            {
+                tracing::warn!("auto-mount of {id} failed: {}", e.message);
+                d.run.lock().await.last_error = Some(e.message);
             }
         }
     }
@@ -2481,15 +2483,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     ),
                 ));
             }
-            if root.join("catalog.db").exists() {
-                if let Err(cleanup) = discard_pending_restore(&root) {
-                    return Err(err(
-                        ErrorCode::Internal,
-                        format!(
-                            "could not install the restored catalog ({e}); could not clear its recovery journal ({cleanup})"
-                        ),
-                    ));
-                }
+            if root.join("catalog.db").exists()
+                && let Err(cleanup) = discard_pending_restore(&root)
+            {
+                return Err(err(
+                    ErrorCode::Internal,
+                    format!(
+                        "could not install the restored catalog ({e}); could not clear its recovery journal ({cleanup})"
+                    ),
+                ));
             }
             let _ = std::fs::remove_file(&staged);
             return Err(err(

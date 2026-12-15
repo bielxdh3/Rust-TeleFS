@@ -341,11 +341,12 @@ impl MemoryStorage {
                 }
             }
             let mut hold = None;
-            if let Some((rop, n, remaining)) = &mut i.rendezvous {
-                if *rop == op && *remaining > 0 {
-                    *remaining -= 1;
-                    hold = Some(*n);
-                }
+            if let Some((rop, n, remaining)) = &mut i.rendezvous
+                && *rop == op
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                hold = Some(*n);
             }
             let gate = i.gates[op as usize].as_ref().map(|g| g.subscribe());
             (i.latency, hit, hold, gate)
