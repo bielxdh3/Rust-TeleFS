@@ -13,6 +13,7 @@ use telefs_core::storage::MemoryStorage;
 use telefs_core::volume::{Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
+use telefs_telegram::error::TgError;
 use telefs_telegram::secrets::{ApiCreds, MemorySecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotRef, SnapshotStore, encode};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
@@ -164,6 +165,24 @@ async fn fixture(timings: Timings, logged_in: bool) -> Fx {
     }
 }
 
+async fn fixture_with_write_settings(timings: Timings, settings: &str) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    std::fs::create_dir_all(paths.ui_settings_file().parent().unwrap()).unwrap();
+    std::fs::write(paths.ui_settings_file(), settings).unwrap();
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let (agent, mounter) = build(&paths, &transport, timings);
+    agent.start().await;
+    Fx {
+        _dir: dir,
+        paths,
+        transport,
+        mounter,
+        agent,
+    }
+}
+
 fn opts(mp: &str) -> DriveOptions {
     DriveOptions {
         mount_point: mp.into(),
@@ -259,6 +278,167 @@ fn remote_contains(fx: &Fx, needle: &[u8]) -> bool {
                     .is_some_and(|d| d.windows(needle.len()).any(|w| w == needle))
             })
         })
+}
+
+#[tokio::test]
+async fn write_mode_request_configures_the_next_mounted_volume() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "RAM writes", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 8,
+        },
+    )
+    .await;
+    mount(&fx.agent, &drive.id).await;
+
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let handle = volume.create("/copy.bin").unwrap();
+    volume.write(handle, 0, b"in memory").await.unwrap();
+    assert_eq!(volume.memory_staging_stats().0, 9);
+    assert_eq!(volume.stats().unwrap().storage.local_write_staging_bytes, 0);
+    volume.close(handle).unwrap();
+}
+
+#[tokio::test]
+async fn manual_unmount_keeps_queued_ram_writes_when_telegram_is_unavailable() {
+    let fx =
+        fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
+            .await;
+    let drive = add(&fx.agent, "RAM writes offline", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    fx.transport
+        .fail_next("save_file_part", 100, TgError::Io("offline".into()));
+    fx.transport
+        .fail_next("send_document", 100, TgError::Io("offline".into()));
+
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let data = vec![0x6d; 128 << 10];
+    write_file(&volume, "/pending.bin", &data).await;
+    assert!(volume.memory_staging_stats().0 > 0);
+
+    let unmounted = ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(unmounted, ResponseBody::Drive(_)));
+
+    mount(&fx.agent, &drive.id).await;
+    let remounted = fx.mounter.mounted.lock().unwrap().last().unwrap().1.clone();
+    let handle = remounted.open_file("/pending.bin").unwrap();
+    assert!(
+        remounted.read(handle, 0, data.len()).await.unwrap() == data,
+        "normal unmount must preserve queued RAM writes when Telegram is unavailable"
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn graceful_shutdown_spills_pending_ram_writes_before_the_process_exits() {
+    let fx =
+        fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
+            .await;
+    let drive = add(&fx.agent, "RAM writes on shutdown", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    fx.transport
+        .fail_next("save_file_part", 100, TgError::Io("offline".into()));
+    fx.transport
+        .fail_next("send_document", 100, TgError::Io("offline".into()));
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let data = vec![0x3c; 64 << 10];
+    write_file(&volume, "/shutdown-pending.bin", &data).await;
+
+    assert!(matches!(
+        fx.agent.handle(RequestBody::Shutdown).await,
+        Ok(ResponseBody::Ack)
+    ));
+    fx.agent.shutdown().await;
+    let (restarted, mounter) = build(&fx.paths, &fx.transport, fast());
+    restarted.start().await;
+    mount(&restarted, &drive.id).await;
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    let handle = volume.open_file("/shutdown-pending.bin").unwrap();
+    assert!(
+        volume.read(handle, 0, data.len()).await.unwrap() == data,
+        "graceful shutdown must preserve queued RAM writes on disk when Telegram is unavailable"
+    );
+    restarted.shutdown().await;
+}
+
+#[tokio::test]
+async fn manual_unmount_reports_and_keeps_ram_if_disk_fallback_fails() {
+    let fx =
+        fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
+            .await;
+    let drive = add(&fx.agent, "RAM writes fallback error", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    fx.transport
+        .fail_next("save_file_part", 100, TgError::Io("offline".into()));
+    fx.transport
+        .fail_next("send_document", 100, TgError::Io("offline".into()));
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let data = vec![0x7e; 4 << 10];
+    write_file(&volume, "/fallback.bin", &data).await;
+
+    let cache_dir = fx.paths.drive_dir(&drive.id).join("vol").join("cache");
+    std::fs::remove_dir_all(&cache_dir).unwrap();
+    std::fs::write(&cache_dir, b"block the disk fallback").unwrap();
+    match fx
+        .agent
+        .handle(RequestBody::Unmount {
+            drive: drive.id.clone(),
+        })
+        .await
+    {
+        Err(error) => {
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(error.message.contains("remain only in memory"));
+        }
+        other => panic!("unmount must report that pending RAM writes were not saved: {other:?}"),
+    }
+    assert!(matches!(
+        fx.agent
+            .handle(RequestBody::Mount {
+                drive: drive.id.clone(),
+            })
+            .await,
+        Err(ErrorBody {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+    assert!(matches!(
+        fx.agent
+            .handle(RequestBody::RemoveDrive {
+                drive: drive.id.clone(),
+            })
+            .await,
+        Err(ErrorBody {
+            code: ErrorCode::Conflict,
+            ..
+        })
+    ));
+
+    std::fs::remove_file(&cache_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let unmounted = ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(unmounted, ResponseBody::Drive(_)));
+    mount(&fx.agent, &drive.id).await;
+    let remounted = fx.mounter.mounted.lock().unwrap().last().unwrap().1.clone();
+    let handle = remounted.open_file("/fallback.bin").unwrap();
+    assert!(remounted.read(handle, 0, data.len()).await.unwrap() == data);
+    fx.agent.shutdown().await;
 }
 
 #[tokio::test]

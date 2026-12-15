@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use telefs_ipc::protocol::{
     AuthInfo, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState, ErrorCode, Event,
     FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
-    RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo,
+    RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, WriteMode,
 };
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
@@ -176,6 +176,7 @@ pub enum Busy {
     Restore(DriveId),
     Unverified(DriveId),
     Logs,
+    WriteMode,
     Logout,
     Shutdown,
     Refresh,
@@ -371,6 +372,8 @@ pub enum Action {
     SetLanguage(Lang),
     /// First-run screen done: remember it, and start with Windows unless the person opted out.
     FinishSetup,
+    SetWriteMode(WriteMode),
+    SetWriteBufferMb(u16),
     AskLogout,
     ConfirmLogout,
     AskStopAgent,
@@ -424,6 +427,7 @@ enum Pending {
     Unmount(DriveId),
     Remove(DriveId),
     SetStorage(DriveId, u64, bool, Option<String>),
+    WriteMode(WriteMode, u16),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
@@ -453,6 +457,7 @@ impl Pending {
                 | Self::Unmount(_)
                 | Self::Remove(_)
                 | Self::SetStorage(..)
+                | Self::WriteMode(..)
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
                 | Self::ChangePassword(_)
@@ -1400,6 +1405,12 @@ impl Model {
                     self.effects.push(Effect::EnableAutostartByDefault);
                 }
             }
+            Action::SetWriteMode(mode) => {
+                self.set_write_settings(mode, self.prefs.write_buffer_mb);
+            }
+            Action::SetWriteBufferMb(buffer_limit_mb) => {
+                self.set_write_settings(self.prefs.write_mode, buffer_limit_mb);
+            }
             Action::AskLogout => self.dialog = Some(Dialog::Logout),
             Action::ConfirmLogout => {
                 if self.busy.insert(Busy::Logout) {
@@ -1535,6 +1546,29 @@ impl Model {
     fn save_prefs(&mut self) {
         self.zoom_save_at = None;
         self.effects.push(Effect::SaveSettings(self.prefs.clone()));
+    }
+
+    fn set_write_settings(&mut self, mode: WriteMode, buffer_limit_mb: u16) {
+        if self.is_busy(&Busy::WriteMode) {
+            return;
+        }
+        let mut prefs = self.prefs.clone();
+        prefs.write_mode = mode;
+        prefs.write_buffer_mb = buffer_limit_mb;
+        let prefs = prefs.sanitized();
+        if prefs.write_mode == self.prefs.write_mode
+            && prefs.write_buffer_mb == self.prefs.write_buffer_mb
+        {
+            return;
+        }
+        self.busy.insert(Busy::WriteMode);
+        self.request(
+            RequestBody::SetWriteMode {
+                mode: prefs.write_mode,
+                buffer_limit_mb: prefs.write_buffer_mb,
+            },
+            Pending::WriteMode(prefs.write_mode, prefs.write_buffer_mb),
+        );
     }
 
     fn load_sync_data(&mut self, refresh: bool) {
@@ -1728,6 +1762,18 @@ impl Model {
                 self.busy.remove(&Busy::Refresh);
                 if let Ok(ResponseBody::Transfers { transfers }) = r {
                     self.transfers = transfers.into_iter().map(|t| (t.drive, t.stats)).collect();
+                }
+            }
+            (Pending::WriteMode(mode, buffer_limit_mb), r) => {
+                self.busy.remove(&Busy::WriteMode);
+                match r {
+                    Ok(ResponseBody::Ack) => {
+                        self.prefs.write_mode = mode;
+                        self.prefs.write_buffer_mb = buffer_limit_mb;
+                        self.save_prefs();
+                    }
+                    Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
+                    Ok(_) => {}
                 }
             }
             (Pending::AuthStatus | Pending::StartQr, Ok(ResponseBody::Auth(a))) => self.set_auth(a),

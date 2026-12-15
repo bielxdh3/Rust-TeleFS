@@ -8,6 +8,7 @@
 use crate::i18n::Lang;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use telefs_ipc::protocol::WriteMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +21,8 @@ pub enum ThemeChoice {
 
 /// Interface zoom on top of the monitor's own scale factor.
 pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.8..=2.0;
+/// RAM available for the bounded SSD-saving write queue.
+pub const WRITE_BUFFER_MB_RANGE: std::ops::RangeInclusive<u16> = 8..=256;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,6 +44,10 @@ pub struct UiPrefs {
     /// The first-run screen (language, start with Windows) was completed. Files written by
     /// earlier versions have no such field and count as done.
     pub setup_done: bool,
+    /// How Explorer writes stay local until the agent confirms their upload.
+    pub write_mode: WriteMode,
+    /// RAM limit for `SaveSsd`; clamped so the staging buffer never exceeds 256 MiB.
+    pub write_buffer_mb: u16,
 }
 
 impl Default for UiPrefs {
@@ -54,6 +61,8 @@ impl Default for UiPrefs {
             lang: None,
             start_with_windows: true,
             setup_done: true,
+            write_mode: WriteMode::SaferPowerLoss,
+            write_buffer_mb: 64,
         }
     }
 }
@@ -89,6 +98,9 @@ impl UiPrefs {
         } else {
             1.0
         };
+        self.write_buffer_mb = self
+            .write_buffer_mb
+            .clamp(*WRITE_BUFFER_MB_RANGE.start(), *WRITE_BUFFER_MB_RANGE.end());
         self
     }
 }
@@ -126,6 +138,21 @@ impl PrefsFile {
         prefs.lang = Some(language);
         prefs.start_with_windows = start_with_windows;
         self.save(&prefs)
+    }
+
+    pub fn set_installer_preferences(
+        &self,
+        language: Lang,
+        start_with_windows: bool,
+        write_mode: WriteMode,
+        write_buffer_mb: u16,
+    ) -> std::io::Result<()> {
+        let mut prefs = self.load();
+        prefs.lang = Some(language);
+        prefs.start_with_windows = start_with_windows;
+        prefs.write_mode = write_mode;
+        prefs.write_buffer_mb = write_buffer_mb;
+        self.save(&prefs.sanitized())
     }
 
     fn backup(&self) -> PathBuf {
@@ -191,6 +218,8 @@ mod tests {
             lang: Some(Lang::PtBr),
             start_with_windows: false,
             setup_done: true,
+            write_mode: WriteMode::SaferPowerLoss,
+            write_buffer_mb: 64,
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);
@@ -278,6 +307,44 @@ mod tests {
         assert_eq!(saved["zoom"], 1.25);
         assert_eq!(saved["setup_done"], false);
         assert!(saved.get("lang").is_none());
+    }
+
+    #[test]
+    fn installer_write_choice_and_ram_limit_share_the_ui_settings_file() {
+        let (_d, f) = file();
+        f.save(&UiPrefs {
+            theme: ThemeChoice::Dark,
+            ..UiPrefs::default()
+        })
+        .unwrap();
+
+        f.set_installer_preferences(Lang::PtBr, false, WriteMode::SaveSsd, 96)
+            .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
+        assert_eq!(saved["language"], "pt-BR");
+        assert_eq!(saved["write_mode"], "save_ssd");
+        assert_eq!(saved["write_buffer_mb"], 96);
+        assert_eq!(saved["theme"], "dark");
+        assert!(!saved["start_with_windows"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn selected_write_mode_and_buffer_limit_survive_a_settings_save() {
+        let (_d, f) = file();
+        std::fs::create_dir_all(f.path().parent().unwrap()).unwrap();
+        std::fs::write(
+            f.path(),
+            br#"{"theme":"dark","write_mode":"save_ssd","write_buffer_mb":64}"#,
+        )
+        .unwrap();
+
+        f.save(&f.load()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(f.path()).unwrap()).unwrap();
+        assert_eq!(saved["write_mode"], "save_ssd");
+        assert_eq!(saved["write_buffer_mb"], 64);
+        assert_eq!(saved["theme"], "dark");
     }
 
     #[test]

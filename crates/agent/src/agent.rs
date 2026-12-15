@@ -5,8 +5,8 @@
 
 use crate::config::Paths;
 use crate::drive::{
-    DriveRecord, FileKeyStore, cache_dirty_bytes, load_drives, new_drive_id, save_drives,
-    volume_config,
+    DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes, load_drives,
+    load_write_settings, new_drive_id, save_drives, volume_config,
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
@@ -798,6 +798,7 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     mounter: Arc<M>,
     paths: Paths,
     timings: Timings,
+    write_settings: Mutex<WriteSettings>,
     events: broadcast::Sender<Event>,
     drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
     imported_chats: Mutex<BTreeMap<i64, ImportedChatInfo>>,
@@ -970,12 +971,15 @@ impl<T: Transport> Running<T> {
 }
 
 /// How [`Agent::stop_drive`] ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Stop {
-    /// Unmounted (if it was mounted) and flushed; `drained` is false if open handles were cut.
+    /// Unmounted (if it was mounted), with any unfinished RAM writes made durable on disk.
+    /// `drained` is false if open handles were cut.
     Done { drained: bool },
     /// The unmount did not finish before the deadline and is still running.
     InProgress,
+    /// Pending RAM writes could not be saved, so the volume remains alive in the agent.
+    Blocked(String),
 }
 
 impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
@@ -995,6 +999,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             secrets,
             telefs_telegram::auth::system_clock(),
         ));
+        let write_settings = load_write_settings(&paths.ui_settings_file());
         let mut records = load_drives(&paths.drives_file())?;
         let restore_errors = recover_pending_restores(&paths, &mut records);
         let mut map = BTreeMap::new();
@@ -1014,6 +1019,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             mounter: Arc::new(mounter),
             paths,
             timings,
+            write_settings: Mutex::new(write_settings),
             events,
             drives: Mutex::new(map),
             imported_chats: Mutex::new(imported_chats),
@@ -1475,6 +1481,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if run.mount.is_some() {
             return Ok(());
         }
+        if run.volume.is_some() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "Pending writes remain in memory after an unsuccessful unmount. Keep TeleFS open and retry unmount before mounting again.",
+            ));
+        }
         if let Some(error) = lock(&d.restore_error).clone() {
             return Err(err(
                 ErrorCode::Conflict,
@@ -1512,7 +1524,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         );
         storage.configure_routes(&rec.folder_channels, &rec.known_channels);
         let _ = storage.detect_premium().await; // best effort: only raises the size limit
-        let cfg = volume_config(&rec.options, &root, &rec.id);
+        let mut cfg = volume_config(&rec.options, &root, &rec.id);
+        apply_write_settings(&mut cfg, *lock(&self.write_settings));
         if !root.join("catalog.db").exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
@@ -1748,9 +1761,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         vec![work, snapshot_task, remote_watch]
     }
 
-    /// Stop background work, unmount, then try one last upload pass within `budget`. If background
-    /// work or the unmount does not finish in time, it keeps running and is waited for by the next
-    /// call; the volume stays in place meanwhile (the mount still serves it).
+    /// Stop background work, unmount, try a short upload pass, then save any remaining RAM writes
+    /// to the cache file before dropping the volume. If that local save fails, the volume stays in
+    /// the agent and the caller receives an error instead of a successful unmount.
     async fn stop_drive(d: &Arc<Drive<T>>, budget: Duration) -> Stop {
         let deadline = Instant::now() + budget;
         let mut run = d.run.lock().await;
@@ -1787,19 +1800,69 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
         }
-        if let Some(vol) = run.volume.take() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let _ = tokio::time::timeout(left, async {
-                let _ = vol.run_uploads(2).await;
-                let _ = vol.process_deletions(16).await;
-            })
-            .await;
+        if let Some(vol) = run.volume.as_ref() {
+            let upload_budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500));
+            let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
+            let volume = vol.clone();
+            let spill =
+                tokio::task::spawn_blocking(move || volume.persist_pending_writes_to_disk()).await;
+            match spill {
+                Ok(Ok(bytes)) => {
+                    if bytes > 0 {
+                        tracing::info!("saved {bytes} pending RAM bytes to disk before unmount");
+                    }
+                    run.last_error = None;
+                }
+                Ok(Err(error)) => {
+                    tracing::error!("could not save pending RAM writes before unmount: {error}");
+                    let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
+                    run.last_error = Some(message.clone());
+                    return Stop::Blocked(message);
+                }
+                Err(error) => {
+                    tracing::error!(
+                        "could not finish saving pending RAM writes before unmount: {error}"
+                    );
+                    let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
+                    run.last_error = Some(message.clone());
+                    return Stop::Blocked(message);
+                }
+            }
+            run.volume = None;
         }
         run.storage = None;
         if let Some(c) = run.storage_cancel.take() {
             c.cancel();
         }
         Stop::Done { drained }
+    }
+
+    /// Prepare every mounted drive before acknowledging a normal agent shutdown. If a local
+    /// fallback cannot be written, the caller sees an error and the process stays available.
+    async fn prepare_shutdown(&self) -> Result<(), ErrorBody> {
+        let all: Vec<_> = lock(&self.drives).values().cloned().collect();
+        for drive in all {
+            match Self::stop_drive(&drive, self.timings.shutdown_timeout).await {
+                Stop::Done { .. } => {}
+                Stop::InProgress => {
+                    return Err(err(
+                        ErrorCode::Conflict,
+                        "a drive is still unmounting; retry shutdown after it finishes",
+                    ));
+                }
+                Stop::Blocked(message) => {
+                    let id = lock(&drive.rec).id.clone();
+                    self.emit(Event::Notice {
+                        drive: Some(id),
+                        message: message.clone(),
+                    });
+                    return Err(err(ErrorCode::Conflict, message));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Graceful shutdown: stop background work and wait until every drive is unmounted.
@@ -1820,6 +1883,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     match Self::stop_drive(&d, budget).await {
                         Stop::Done { .. } => break,
                         Stop::InProgress => tokio::time::sleep(Duration::from_millis(10)).await,
+                        Stop::Blocked(message) => {
+                            tracing::error!("{message}; keeping the agent alive and retrying");
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        }
                     }
                 }
             });
@@ -1968,6 +2035,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         if run.active() {
             return Err(err(ErrorCode::Conflict, "unmount the drive first"));
+        }
+        if run.volume.is_some() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "pending writes are still in memory; save them to disk before removing the drive",
+            ));
         }
         // Marked and unregistered under the lifecycle lock, so a Mount that already holds this
         // drive sees `removed` instead of mounting a drive nobody can list or shut down.
@@ -2167,6 +2240,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "unmount the drive before changing encryption",
             ));
         }
+        if run.volume.is_some() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "save pending writes to disk before changing encryption",
+            ));
+        }
         let ks = FileKeyStore(self.paths.drive_dir(id).join("key.bin"));
         if enabled {
             if password.expose().is_empty() {
@@ -2259,6 +2338,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             return Err(err(
                 ErrorCode::Conflict,
                 "unmount the drive before restoring",
+            ));
+        }
+        if run.volume.is_some() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "save pending writes to disk before restoring the catalog",
             ));
         }
         if rec.encrypted && run.key.is_none() {
@@ -2585,11 +2670,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 self.cancel_imports_of(&drive);
                 let stop = Self::stop_drive(&d, self.timings.shutdown_timeout).await;
                 self.emit_drive(&d).await;
-                if stop == Stop::InProgress {
-                    return Err(err(
-                        ErrorCode::Conflict,
-                        "the unmount is still in progress (files may be open); unmount again to wait for it",
-                    ));
+                match stop {
+                    Stop::InProgress => {
+                        return Err(err(
+                            ErrorCode::Conflict,
+                            "the unmount is still in progress (files may be open); unmount again to wait for it",
+                        ));
+                    }
+                    Stop::Blocked(message) => {
+                        self.emit(Event::Notice {
+                            drive: Some(drive.clone()),
+                            message: message.clone(),
+                        });
+                        return Err(err(ErrorCode::Conflict, message));
+                    }
+                    Stop::Done { .. } => {}
                 }
                 Ok(ResponseBody::Drive(self.info(&d).await))
             }
@@ -2740,6 +2835,24 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
                 Ok(ResponseBody::Ack)
             }
+            SetWriteMode {
+                mode,
+                buffer_limit_mb,
+            } => {
+                if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(&buffer_limit_mb) {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB."
+                        ),
+                    ));
+                }
+                *lock(&self.write_settings) = WriteSettings {
+                    mode,
+                    buffer_limit_mb,
+                };
+                Ok(ResponseBody::Ack)
+            }
             SetEncryption {
                 drive,
                 enabled,
@@ -2788,7 +2901,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 lines: logging::tail(&self.paths.logs_dir(), max_lines as usize),
             }),
             Subscribe => Ok(ResponseBody::Subscribed), // answered by the server loop itself
-            Shutdown => Ok(ResponseBody::Ack),
+            Shutdown => {
+                self.prepare_shutdown().await?;
+                Ok(ResponseBody::Ack)
+            }
         }
     }
 

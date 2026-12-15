@@ -19,6 +19,20 @@ pub const MAX_CACHE_LIMIT_BYTES: u64 = 500_000_000_000;
 pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
 pub const MAX_SNAPSHOT_INTERVAL_SECS: u64 = 86_400;
 pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 900;
+pub const MIN_WRITE_BUFFER_MB: u16 = 8;
+pub const MAX_WRITE_BUFFER_MB: u16 = 256;
+pub const DEFAULT_WRITE_BUFFER_MB: u16 = 64;
+
+/// How writes from the mounted filesystem are held until the remote confirms them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteMode {
+    /// Keep the current disk-backed staging queue so a power loss can be recovered.
+    #[default]
+    SaferPowerLoss,
+    /// Keep staged write blocks in a bounded RAM queue and stream them to storage.
+    SaveSsd,
+}
 
 /// A value that must never be printed: `Debug` hides it. It serialises as a plain string.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -210,6 +224,10 @@ pub enum RequestBody {
         read_cache: bool,
         cache_dir: Option<String>,
     },
+    SetWriteMode {
+        mode: WriteMode,
+        buffer_limit_mb: u16,
+    },
     /// Turn block encryption on (creates the key under `password`) or off for new uploads.
     SetEncryption {
         drive: DriveId,
@@ -398,6 +416,17 @@ impl RequestBody {
                     }
                 }
                 Ok(())
+            }
+            SetWriteMode {
+                buffer_limit_mb, ..
+            } => {
+                if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(buffer_limit_mb) {
+                    Err(format!(
+                        "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB."
+                    ))
+                } else {
+                    Ok(())
+                }
             }
             Transfers { drive } => drive.as_deref().map_or(Ok(()), d),
             ResolveUnverified { drive, path, .. } => {
@@ -897,6 +926,26 @@ mod tests {
         for seconds in [0, 299, 86_401] {
             let request: RequestBody = serde_json::from_str(&format!(
                 r#"{{"type":"set_snapshot_interval","drive":"d1","interval_secs":{seconds}}}"#
+            ))
+            .unwrap();
+            assert!(request.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn write_mode_settings_accept_only_the_supported_ram_bounds() {
+        for (mode, buffer_limit_mb) in
+            [("save_ssd", 8), ("save_ssd", 64), ("safer_power_loss", 256)]
+        {
+            let request: RequestBody = serde_json::from_str(&format!(
+                r#"{{"type":"set_write_mode","mode":"{mode}","buffer_limit_mb":{buffer_limit_mb}}}"#
+            ))
+            .unwrap();
+            assert!(request.validate().is_ok());
+        }
+        for buffer_limit_mb in [7, 257] {
+            let request: RequestBody = serde_json::from_str(&format!(
+                r#"{{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":{buffer_limit_mb}}}"#
             ))
             .unwrap();
             assert!(request.validate().is_err());

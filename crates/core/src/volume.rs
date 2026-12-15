@@ -17,7 +17,7 @@ use crate::error::{CoreError, Result, StorageError};
 use crate::path::VPath;
 use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
 use crate::storage::{RemoteRef, RemoteStorage, UploadId};
-use crate::stream::{CryptCtx, NodeState, PartReader};
+use crate::stream::{CryptCtx, NodeState, PartReader, WriteBufferStats};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 use std::path::Path;
@@ -30,6 +30,9 @@ use tokio_util::sync::CancellationToken;
 
 /// Largest supported file (1 PiB); keeps offsets, sizes and part counts far from overflow.
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
+/// RAM staging is capped at 256 MiB even when an internal caller supplies a larger limit.
+pub const MAX_MEMORY_STAGING_BYTES: u64 = 256 << 20;
+pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone)]
 pub struct VolumeConfig {
@@ -44,6 +47,9 @@ pub struct VolumeConfig {
     /// keeps the older behavior: dirty data may use the whole `cache_limit` and nothing is
     /// uploaded before the file is closed.
     pub staging_limit: Option<u64>,
+    /// Keep dirty write blocks in RAM instead of the cache files. `staging_limit` is the RAM
+    /// cap; confirmed parts leave the buffer and a full buffer applies writer backpressure.
+    pub memory_staging: bool,
     /// How long a writer waits for the write queue to drain before failing with `NoSpace`.
     pub stall_timeout: Duration,
     /// Keep downloaded blocks for later reads. `false` stores nothing: every read goes to the
@@ -80,6 +86,7 @@ impl Default for VolumeConfig {
         Self {
             cache_limit: 10 << 30,
             staging_limit: None,
+            memory_staging: false,
             stall_timeout: Duration::from_secs(600),
             read_cache: true,
             cache_dir: None,
@@ -287,6 +294,7 @@ struct Inner<S> {
     db: Db,
     catalog: Catalog,
     cache: Cache,
+    write_buffer_stats: Arc<WriteBufferStats>,
     queue: Queue,
     storage: Arc<S>,
     cfg: VolumeConfig,
@@ -379,18 +387,30 @@ impl<S: RemoteStorage> Volume<S> {
     ) -> Result<Self> {
         cfg.part_size = cfg.part_size.max(1);
         cfg.block_size = cfg.block_size.max(1);
+        if cfg.memory_staging {
+            cfg.staging_limit = Some(
+                cfg.staging_limit
+                    .unwrap_or(DEFAULT_MEMORY_STAGING_BYTES)
+                    .min(MAX_MEMORY_STAGING_BYTES),
+            );
+        }
         std::fs::create_dir_all(root)?;
         let db = Db::open(&root.join("catalog.db"))?;
+        let write_buffer_stats = Arc::new(WriteBufferStats::default());
         let cache_dir = cfg.cache_dir.clone().unwrap_or_else(|| root.join("cache"));
         let mut cache = Cache::open(db.clone(), cache_dir, cfg.cache_limit)?
             .with_read_cache(cfg.read_cache && !cfg.direct_mode);
         if let Some(limit) = cfg.staging_limit {
             cache = cache.with_staging_limit(limit);
         }
+        if cfg.memory_staging {
+            cache = cache.with_memory_staging(write_buffer_stats.clone());
+        }
         if let Some(sparse) = &cfg.sparse {
             cache = cache.with_sparse_files(sparse.clone());
         }
         cache.upgrade_legacy_dirty(cfg.block_size)?;
+        cache.recover_volatile_entries()?;
         let queue = Queue::new(db.clone(), cfg.queue);
         // Every dirty cache entry must have a job (a crash may have hit between the two steps).
         db.tx(|c| {
@@ -442,6 +462,7 @@ impl<S: RemoteStorage> Volume<S> {
                 catalog: Catalog::new(db.clone()),
                 db,
                 cache,
+                write_buffer_stats,
                 queue,
                 storage,
                 remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
@@ -547,14 +568,43 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.catalog.get(self.node_of(h)?)
     }
 
-    /// Move/rename; see [`Catalog::rename`] for the `replace` semantics.
+    /// Move/rename. A RAM-staged source is persisted before it replaces an existing file, so a
+    /// local persistence failure leaves the old destination untouched.
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<Node> {
         let node = self.resolve(from)?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
-        let (moved, replaced) = self
-            .inner
-            .catalog
-            .rename_replacing(node.id, parent.id, &name, replace)?;
+        let replacing_file = if replace && node.kind == NodeKind::File {
+            match self.inner.catalog.lookup(parent.id, &name) {
+                Ok(target) => {
+                    target.id != node.id && target.kind == NodeKind::File && !target.readonly
+                }
+                Err(CoreError::NotFound) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        let source_is_ram_staged = replacing_file
+            && self
+                .inner
+                .cache
+                .entry(node.id)?
+                .is_some_and(|entry| entry.dirty && entry.volatile);
+        let (moved, replaced) = if source_is_ram_staged {
+            let guard = self.guard(node.id);
+            let mut st = lock(&guard);
+            self.inner.cache.spill_volatile_entry_to_disk(node.id)?;
+            let result = self
+                .inner
+                .catalog
+                .rename_replacing(node.id, parent.id, &name, replace)?;
+            st.bump_all();
+            result
+        } else {
+            self.inner
+                .catalog
+                .rename_replacing(node.id, parent.id, &name, replace)?
+        };
         if let Some(old) = replaced {
             self.forget(old)?;
         }
@@ -644,6 +694,24 @@ impl<S: RemoteStorage> Volume<S> {
             durable_commits: self.inner.db.durable_commits(),
             file_fsyncs: self.inner.cache.fsync_count(),
         }
+    }
+
+    /// Current and peak bytes held in the bounded RAM write queue.
+    pub fn memory_staging_stats(&self) -> (u64, u64) {
+        self.inner.cache.memory_staging_stats()
+    }
+
+    /// Current and peak app-managed write buffers (RAM staging plus active upload blocks).
+    pub fn write_buffer_stats(&self) -> (u64, u64) {
+        self.inner.write_buffer_stats.snapshot()
+    }
+
+    /// Persist pending writes before a normal unmount or shutdown. RAM-only writes are copied
+    /// to disk; disk-backed writes since their last fsync are synced in place.
+    pub fn persist_pending_writes_to_disk(&self) -> Result<u64> {
+        let spilled = self.inner.cache.spill_volatile_entries_to_disk()?;
+        self.inner.cache.sync_unsynced_dirty_files()?;
+        Ok(spilled)
     }
 
     /// Before dirty bytes are written: durably record that the file now has data newer than
@@ -1538,7 +1606,7 @@ impl<S: RemoteStorage> Volume<S> {
         })?;
         st.staged = false;
         st.unsynced = false;
-        if !self.inner.cache.read_cache_enabled() {
+        if !self.inner.cache.read_cache_enabled() || self.inner.cache.memory_staging_enabled() {
             self.inner.cache.remove(id)?; // no clean data is kept; the guard blocks writers meanwhile
         }
         Ok(UploadOutcome::Confirmed)

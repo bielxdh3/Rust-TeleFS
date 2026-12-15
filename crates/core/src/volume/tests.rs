@@ -2,8 +2,12 @@
 //! instead of hoped for, and a panic at a hook point stands in for a crash of the process.
 
 use super::*;
+use crate::error::ErrorKind;
 use crate::storage::MemoryStorage;
 use std::sync::mpsc;
+
+type RamCapacityObservation = Arc<Mutex<Option<(std::result::Result<(), ErrorKind>, (u64, u64))>>>;
+type SpillRacer = Arc<Mutex<Option<(std::thread::JoinHandle<()>, mpsc::Receiver<()>)>>>;
 
 type Vol = Volume<MemoryStorage>;
 
@@ -329,4 +333,82 @@ async fn a_crash_after_a_part_was_sent_but_before_it_was_recorded_loses_nothing(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crash_after_a_part_was_recorded_but_before_its_bytes_were_released_loses_nothing() {
     crash_during_spill_at("spill.recorded").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spill_holds_the_node_guard_until_released_ram_is_punched() {
+    let mut fx = queue_fx(2048);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    let data = pattern(16 * 1024);
+    let racer: SpillRacer = Arc::new(Mutex::new(None));
+    let r = racer.clone();
+    let v2 = v.clone();
+    once_at(&v, "spill.recorded", move || {
+        let (t, done) = spawn_op(async move {
+            v2.write(h, 0, &[0xA5]).await.unwrap();
+        });
+        match done.recv_timeout(BLOCKED) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            other => panic!("same-node writer passed the spill guard before punching: {other:?}"),
+        }
+        *lock(&r) = Some((t, done));
+    });
+
+    for (i, chunk) in data.chunks(512).enumerate() {
+        v.write(h, (i * 512) as u64, chunk).await.unwrap();
+    }
+    let (racer, done) = lock(&racer)
+        .take()
+        .expect("the write queue should have spilled a confirmed part");
+    done.recv_timeout(Duration::from_secs(20))
+        .expect("the same-node writer proceeds after punching completes");
+    racer.join().unwrap();
+
+    let mut expected = data;
+    expected[0] = 0xA5;
+    let h = v.open_file("/f").unwrap();
+    assert_eq!(v.read(h, 0, expected.len()).await.unwrap(), expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ram_staging_cap_includes_released_blocks_until_punch_across_nodes() {
+    let mut fx = queue_fx(2048);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("A");
+    let other = v.create("/other").unwrap();
+    let other = v.fstat(other).unwrap();
+    v.inner
+        .cache
+        .begin_dirty(other.id, other.version, other.size, v.inner.cfg.block_size)
+        .unwrap();
+
+    let observed: RamCapacityObservation = Arc::new(Mutex::new(None));
+    let o = observed.clone();
+    let v2 = v.clone();
+    once_at(&v, "spill.recorded", move || {
+        let result = v2
+            .inner
+            .cache
+            .mark_resident(other.id, &[0, 1, 2, 3], 1024)
+            .map_err(|error| error.kind());
+        *lock(&o) = Some((result, v2.memory_staging_stats()));
+    });
+
+    let h = v.create("/f").unwrap();
+    for (i, chunk) in pattern(5 * 512).chunks(512).enumerate() {
+        v.write(h, (i * 512) as u64, chunk).await.unwrap();
+    }
+
+    let (result, (buffered, peak)) = lock(&observed)
+        .take()
+        .expect("the write queue should have released a part before punching it");
+    assert_eq!(
+        result,
+        Err(ErrorKind::NoSpace),
+        "another node cannot allocate against database space until the old RAM is reclaimed"
+    );
+    assert!(buffered <= 2048, "allocated RAM reached {buffered} bytes");
+    assert!(peak <= 2048, "peak allocated RAM reached {peak} bytes");
 }

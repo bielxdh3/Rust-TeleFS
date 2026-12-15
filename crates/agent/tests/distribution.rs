@@ -399,6 +399,333 @@ fn installer_language_and_portable_package_share_ui_preferences() {
 }
 
 #[test]
+fn interactive_write_mode_page_requires_an_explicit_choice() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    assert!(installer.contains("Page custom WriteModePageCreate WriteModePageLeave"));
+
+    let create = installer
+        .split_once("Function WriteModePageCreate")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    let leave = installer
+        .split_once("Function WriteModePageLeave")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    let save_click = installer
+        .split_once("Function WriteModeSelectSaveSsd")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    let safe_click = installer
+        .split_once("Function WriteModeSelectSafer")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+
+    assert_eq!(create.matches("${NSD_CreateFirstRadioButton}").count(), 1);
+    assert_eq!(
+        create.matches("${NSD_CreateAdditionalRadioButton}").count(),
+        1
+    );
+    assert!(create.contains("${NSD_Uncheck} $WriteModeSaveRadio"));
+    assert!(create.contains("${NSD_Uncheck} $WriteModeSaferRadio"));
+    assert!(create.contains("${NSD_SetFocus} $WriteModeSaveRadio"));
+    assert!(create.contains("GetDlgItem $WriteModeNextButton $HWNDPARENT 1"));
+    assert!(create.contains("EnableWindow $WriteModeNextButton 0"));
+    assert!(leave.contains("StrCmp $WriteMode \"\" 0 write_mode_page_leave_done"));
+    assert!(leave.contains("Abort"));
+    assert!(save_click.contains("StrCpy $WriteMode \"save_ssd\""));
+    assert!(safe_click.contains("StrCpy $WriteMode \"safer_power_loss\""));
+    assert!(save_click.trim_start().starts_with("Pop $0"));
+    assert!(safe_click.trim_start().starts_with("Pop $0"));
+    assert!(save_click.contains("EnableWindow $WriteModeNextButton 1"));
+    assert!(safe_click.contains("EnableWindow $WriteModeNextButton 1"));
+    assert!(!create.contains("NSD_Check"));
+    assert!(!create.contains("BM_SETCHECK"));
+    assert!(create.contains("$(WM_SAVE_POWER_WARNING)"));
+    // Red warnings keep WCAG AA contrast (B83228 is about 6:1 on white) and follow the dialog background.
+    assert!(create.contains("SetCtlColors $WriteModeWarning \"B83228\" \"transparent\""));
+    assert!(create.contains("SendMessage $WriteModeWarning ${WM_SETFONT}"));
+    assert!(create.contains("$(WM_SAFE_DETAILS)"));
+    assert!(create.contains("SetCtlColors $WriteModeSafeDetails \"B83228\" \"transparent\""));
+    assert!(!create.contains("\"FF0000\""));
+    assert!(!create.contains("\"FFFFFF\""));
+    assert!(installer.contains("!define MUI_ABORTWARNING"));
+}
+
+fn nsis_dialog_units(value: &str) -> u16 {
+    if value == "0" {
+        0
+    } else {
+        value
+            .strip_suffix('u')
+            .expect("write-mode page coordinates must use dialog units")
+            .parse()
+            .unwrap()
+    }
+}
+
+#[test]
+fn write_mode_page_fits_mui_area_and_starts_with_keyboard_focus_on_unselected_choice() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let create = installer
+        .split_once("Function WriteModePageCreate")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+
+    for line in create
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("${NSD_Create"))
+    {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        assert!(fields.len() >= 6, "unexpected nsDialogs control: {line}");
+        let y = nsis_dialog_units(fields[2]);
+        let height = nsis_dialog_units(fields[4]);
+        assert!(
+            y + height <= 140,
+            "control extends beyond the 140u MUI page: {line}"
+        );
+    }
+
+    assert!(create.contains("${NSD_Uncheck} $WriteModeSaveRadio"));
+    assert!(create.contains("${NSD_Uncheck} $WriteModeSaferRadio"));
+    assert!(create.contains("${NSD_SetFocus} $WriteModeSaveRadio"));
+    assert!(create.contains("${NSD_OnClick} $WriteModeSaveRadio WriteModeSelectSaveSsd"));
+    assert!(create.contains("${NSD_OnClick} $WriteModeSaferRadio WriteModeSelectSafer"));
+}
+
+#[test]
+fn silent_install_defaults_to_ssd_saving_and_accepts_a_mode_override() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let on_init = installer
+        .split_once("Function .onInit")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    assert!(on_init.contains("IfSilent silent_write_mode_setup interactive_write_mode_setup"));
+    assert!(on_init.contains("${GetOptions} $R0 \"/MODE=\" $WriteMode"));
+    assert!(on_init.contains("StrCpy $WriteMode \"save_ssd\""));
+    assert!(on_init.contains("StrCmp $WriteMode \"safer_power_loss\" write_mode_ready"));
+    assert!(installer.contains(
+        r#"ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2" "$WriteMode" "$WriteBufferMb"' $3"#
+    ));
+}
+
+fn nsis_intcmp_target(line: &str, left: u32, right: u32) -> &str {
+    let fields: Vec<_> = line.split_whitespace().collect();
+    assert_eq!(fields.len(), 6, "unexpected NSIS IntCmp: {line}");
+    assert_eq!(fields[0], "IntCmp");
+    if left == right {
+        fields[3]
+    } else if left < right {
+        fields[4]
+    } else {
+        fields[5]
+    }
+}
+
+fn simulate_installer_buffer_clamp(installer: &str, raw: Option<&str>) -> u32 {
+    let read_buffer = installer
+        .split_once("Function ReadWriteBufferPreference")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    let Some(raw) = raw else {
+        return 64;
+    };
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return 64;
+    }
+    let Ok(value) = raw.parse::<u32>() else {
+        return 64;
+    };
+    let lower = read_buffer
+        .lines()
+        .find(|line| line.trim_start().starts_with("IntCmp $R8 8 "))
+        .unwrap()
+        .trim();
+    match nsis_intcmp_target(lower, value, 8) {
+        "read_write_buffer_min" => 8,
+        "read_write_buffer_compare_max" => {
+            let upper = read_buffer
+                .lines()
+                .find(|line| line.trim_start().starts_with("IntCmp $R8 256 "))
+                .unwrap()
+                .trim();
+            match nsis_intcmp_target(upper, value, 256) {
+                "read_write_buffer_max" => 256,
+                "read_write_buffer_set" => value,
+                target => panic!("unexpected upper RAM clamp target {target}"),
+            }
+        }
+        target => panic!("unexpected lower RAM clamp target {target}"),
+    }
+}
+
+#[test]
+fn installer_preserves_silent_mode_and_bounds_ram_preferences() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let on_init = installer
+        .split_once("Function .onInit")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    assert!(on_init.contains("Call ReadWriteModePreference"));
+    assert!(on_init.contains("StrCmp $WriteMode \"\" write_mode_default"));
+    assert!(on_init.contains("StrCpy $WriteMode \"save_ssd\""));
+
+    let read_buffer = installer
+        .split_once("Function ReadWriteBufferPreference")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    assert!(read_buffer.contains("StrCpy $R5 $R4 \"\" 18"));
+    assert!(read_buffer.contains(
+        "IntCmp $R8 8 read_write_buffer_min read_write_buffer_min read_write_buffer_compare_max"
+    ));
+    assert!(read_buffer.contains(
+        "IntCmp $R8 256 read_write_buffer_set read_write_buffer_set read_write_buffer_max"
+    ));
+    assert!(read_buffer.contains("Goto read_write_buffer_invalid"));
+    assert!(read_buffer.contains("StrCpy $R1 \"64\""));
+
+    for (raw, expected) in [
+        (None, 64),
+        (Some("64"), 64),
+        (Some("96"), 96),
+        (Some("4"), 8),
+        (Some("512"), 256),
+        (Some("65535"), 256),
+        (Some("invalid"), 64),
+    ] {
+        assert_eq!(
+            simulate_installer_buffer_clamp(installer, raw),
+            expected,
+            "input {raw:?}"
+        );
+    }
+}
+
+fn compact_rust_formatting(source: &str) -> String {
+    let mut compact = String::with_capacity(source.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in source.chars() {
+        if in_string {
+            compact.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+            compact.push(ch);
+        } else if !ch.is_whitespace() {
+            compact.push(ch);
+        }
+    }
+    compact
+}
+
+#[test]
+fn write_mode_text_is_localized_in_settings_and_installer() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let settings = include_str!("../../ui/src/i18n/pt_b.rs");
+    let compact_settings = compact_rust_formatting(settings);
+    for (key, english, portuguese) in [
+        (
+            "WM_SAVE_TITLE",
+            "Save my SSD: your drive lasts longer.",
+            "Poupar meu SSD: seu disco dura mais.",
+        ),
+        (
+            "WM_SAVE_POWER_WARNING",
+            "If power goes out during a copy, you must copy it again.",
+            "Se faltar luz durante uma cópia, você precisa copiá-la de novo.",
+        ),
+        (
+            "WM_SAFE_TITLE",
+            "Safer if power fails",
+            "Mais seguro contra queda de luz",
+        ),
+        (
+            "WM_SAFE_DETAILS",
+            "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
+            "As alterações vão primeiro para o disco e gastam mais o SSD. Após um desligamento repentino, talvez você precise manter ou refazer a cópia.",
+        ),
+        (
+            "WM_SAFE_RAM",
+            "Uses up to 1 MB of memory per active upload.",
+            "Usa até 1 MB de memória por envio ativo.",
+        ),
+        (
+            "WM_APPLIES",
+            "Takes effect the next time you mount a drive. Pending uploads keep their current mode.",
+            "Vale quando você montar o drive novamente. Envios pendentes mantêm o modo atual.",
+        ),
+    ] {
+        assert!(installer.contains(&format!("LangString {key} ${{LANG_ENGLISH}} \"{english}\"")));
+        assert!(installer.contains(&format!(
+            "LangString {key} ${{LANG_PORTUGUESEBR}} \"{portuguese}\""
+        )));
+        let expected_pair = compact_rust_formatting(&format!("(\"{english}\", \"{portuguese}\")"));
+        // rustfmt keeps a trailing tuple comma on multi-line pairs and omits it on one-line pairs.
+        let expected_pair_with_comma =
+            compact_rust_formatting(&format!("(\"{english}\", \"{portuguese}\",)"));
+        assert!(
+            compact_settings.contains(&expected_pair)
+                || compact_settings.contains(&expected_pair_with_comma),
+            "the Settings translation must keep this exact ordered pair: {english} / {portuguese}"
+        );
+    }
+
+    let english_ram_copy =
+        "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.";
+    let portuguese_ram_copy = "Usa até {} MB de memória para a cópia, mais 1 MB por envio ativo.";
+    let ram_copy_pair = compact_rust_formatting(&format!(
+        "(\"{english_ram_copy}\", \"{portuguese_ram_copy}\")"
+    ));
+    let ram_copy_pair_with_comma = compact_rust_formatting(&format!(
+        "(\"{english_ram_copy}\", \"{portuguese_ram_copy}\",)"
+    ));
+    assert!(
+        compact_settings.contains(&ram_copy_pair)
+            || compact_settings.contains(&ram_copy_pair_with_comma)
+    );
+    assert!(installer.contains(
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory for the copy buffer, plus 1 MB per active upload.\""
+    ));
+    assert!(installer.contains(
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória para a cópia, mais 1 MB por envio ativo.\""
+    ));
+}
+
+#[test]
 fn installer_reads_the_ui_language_before_showing_the_language_picker() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let on_init = installer

@@ -1,12 +1,14 @@
 //! Streaming reader over a range of a cache file. It hashes the data per block (and as a
 //! whole) while it flows to the remote, and aborts if the file changed meanwhile.
 
+use crate::cache::MemoryReader;
 use crate::crypto::{BlockCipher, BlockMeta};
 use crate::fsio::read_into_zero_filled;
 use crate::storage::UploadId;
 use std::fs::File;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, ReadBuf};
@@ -71,6 +73,48 @@ impl PartHashes {
 
 const CHUNK: usize = 64 * 1024;
 
+/// Tracks the current and peak memory held by the copy staging buffer and active upload blocks.
+#[derive(Default)]
+pub(crate) struct WriteBufferStats {
+    staging_bytes: AtomicU64,
+    streaming_bytes: AtomicU64,
+    peak_bytes: AtomicU64,
+}
+
+impl WriteBufferStats {
+    fn update_peak(&self) {
+        let current = self.staging_bytes.load(Ordering::Relaxed)
+            + self.streaming_bytes.load(Ordering::Relaxed);
+        self.peak_bytes.fetch_max(current, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_staging_bytes(&self, bytes: u64) {
+        self.staging_bytes.store(bytes, Ordering::Relaxed);
+        self.update_peak();
+    }
+
+    fn add_streaming_bytes(&self, bytes: u64) {
+        if bytes > 0 {
+            self.streaming_bytes.fetch_add(bytes, Ordering::Relaxed);
+            self.update_peak();
+        }
+    }
+
+    fn remove_streaming_bytes(&self, bytes: u64) {
+        if bytes > 0 {
+            self.streaming_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        (
+            self.staging_bytes.load(Ordering::Relaxed)
+                + self.streaming_bytes.load(Ordering::Relaxed),
+            self.peak_bytes.load(Ordering::Relaxed),
+        )
+    }
+}
+
 /// Encrypt every plaintext block of the part before it leaves the reader.
 pub(crate) struct CryptCtx {
     pub cipher: Arc<BlockCipher>,
@@ -84,6 +128,8 @@ pub(crate) struct CryptCtx {
 pub(crate) enum Source {
     /// Positional reads of a local file (holes read as zeros).
     File(File),
+    /// Bounded RAM staging blocks, with reads of older disk-staged blocks as a fallback.
+    Memory(MemoryReader),
     /// Whole blocks produced by another task, in order (parts that live partly on the remote).
     Blocks(tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>),
 }
@@ -106,6 +152,8 @@ pub(crate) struct PartReader {
     cur_pos: usize,
     next_block: u64,
     produced: u64,
+    buffer_stats: Option<Arc<WriteBufferStats>>,
+    current_buffer_bytes: u64,
 }
 
 impl PartReader {
@@ -159,8 +207,24 @@ impl PartReader {
             cur_pos: 0,
             next_block: 0,
             produced: 0,
+            buffer_stats: None,
+            current_buffer_bytes: 0,
         };
         (r, out)
+    }
+
+    pub(crate) fn with_buffer_stats(mut self, stats: Arc<WriteBufferStats>) -> Self {
+        self.buffer_stats = Some(stats);
+        self
+    }
+
+    fn clear_current_buffer(&mut self) {
+        if let Some(stats) = &self.buffer_stats {
+            stats.remove_streaming_bytes(self.current_buffer_bytes);
+        }
+        self.cur = Vec::new();
+        self.cur_pos = 0;
+        self.current_buffer_bytes = 0;
     }
 
     /// Abort only for mutations of the part's own range, so that writers working elsewhere in
@@ -179,6 +243,7 @@ impl PartReader {
                 read_into_zero_filled(f, &mut buf, self.pos)?;
                 buf
             }
+            Source::Memory(reader) => reader.read_range(self.pos, n)?,
             Source::Blocks(rx) => match rx.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(b))) if b.len() == n => b,
@@ -211,6 +276,10 @@ impl PartReader {
         self.whole.update(&stored);
         self.produced += stored.len() as u64;
         self.cur = stored;
+        self.current_buffer_bytes = self.cur.capacity() as u64;
+        if let Some(stats) = &self.buffer_stats {
+            stats.add_streaming_bytes(self.current_buffer_bytes);
+        }
         self.cur_pos = 0;
         if self.pos == self.end {
             let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
@@ -243,6 +312,14 @@ impl PartReader {
     }
 }
 
+impl Drop for PartReader {
+    fn drop(&mut self) {
+        if let Some(stats) = &self.buffer_stats {
+            stats.remove_streaming_bytes(self.current_buffer_bytes);
+        }
+    }
+}
+
 impl AsyncRead for PartReader {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -259,6 +336,7 @@ impl AsyncRead for PartReader {
             return Poll::Ready(Err(io::Error::other("content changed during the upload")));
         }
         if this.cur_pos == this.cur.len() {
+            this.clear_current_buffer();
             if this.pos == this.end {
                 return Poll::Ready(Ok(())); // end of the part
             }

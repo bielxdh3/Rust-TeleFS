@@ -1909,6 +1909,75 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     ui.add_space(theme::space::M);
 
     widgets::card(ui, |ui| {
+        widgets::title(ui, "How file copies are saved", 18.0);
+        ui.add_space(theme::space::M);
+        let mut mode = model.prefs.write_mode;
+        let mut buffer_limit_mb = model.prefs.write_buffer_mb;
+        let enabled = !model.is_busy(&Busy::WriteMode);
+        let palette = theme::Palette::current(ui.ctx());
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.radio_value(
+                &mut mode,
+                telefs_ipc::protocol::WriteMode::SaveSsd,
+                tr("Save my SSD: your drive lasts longer."),
+            );
+            ui.indent("save-ssd-details", |ui| {
+                ui.label(
+                    egui::RichText::new(tr(
+                        "If power goes out during a copy, you must copy it again.",
+                    ))
+                    .color(palette.danger)
+                    .strong(),
+                );
+                ui.label(tf!(
+                    "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.",
+                    model.prefs.write_buffer_mb
+                ));
+            });
+            ui.add_space(theme::space::S);
+            ui.radio_value(
+                &mut mode,
+                telefs_ipc::protocol::WriteMode::SaferPowerLoss,
+                tr("Safer if power fails"),
+            );
+            ui.indent("safer-write-details", |ui| {
+                ui.label(
+                    egui::RichText::new(tr(
+                        "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
+                    ))
+                    .color(palette.danger),
+                );
+                ui.label(tr("Uses up to 1 MB of memory per active upload."));
+            });
+            ui.add_space(theme::space::S);
+            ui.label(tr(
+                "Takes effect the next time you mount a drive. Pending uploads keep their current mode.",
+            ));
+            ui.add_space(theme::space::S);
+            if mode == telefs_ipc::protocol::WriteMode::SaveSsd {
+                egui::ComboBox::from_label(tr("RAM buffer limit"))
+                    .selected_text(format!("{buffer_limit_mb} MB"))
+                    .show_ui(ui, |ui| {
+                        for mb in [8, 16, 32, 64, 96, 128, 192, 256] {
+                            ui.selectable_value(
+                                &mut buffer_limit_mb,
+                                mb,
+                                format!("{mb} MB"),
+                            );
+                        }
+                    });
+            }
+        });
+        if mode != model.prefs.write_mode {
+            actions.push(Action::SetWriteMode(mode));
+        }
+        if buffer_limit_mb != model.prefs.write_buffer_mb {
+            actions.push(Action::SetWriteBufferMb(buffer_limit_mb));
+        }
+    });
+    ui.add_space(theme::space::M);
+
+    widgets::card(ui, |ui| {
         widgets::title(ui, "Windows file-system driver", 18.0);
         match &model.env.winfsp {
             WinFsp::Installed { dir } => {
@@ -3856,6 +3925,119 @@ mod tests {
         harness.get_by_label("Enable read cache");
         harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size");
         harness.get_by_label("Cache folder");
+    }
+
+    #[test]
+    fn write_mode_settings_explain_both_choices_and_the_ram_limit() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+        state.model.prefs.write_buffer_mb = 96;
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+
+        harness.get_by_label("Save my SSD: your drive lasts longer.");
+        harness.get_by_label("If power goes out during a copy, you must copy it again.");
+        harness.get_by_label(
+            "Uses up to 96 MB of memory for the copy buffer, plus 1 MB per active upload.",
+        );
+        harness.get_by_label("Safer if power fails");
+        harness.get_by_label(
+            "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
+        );
+        harness.get_by_label("Uses up to 1 MB of memory per active upload.");
+
+        harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+        harness.run_steps(4);
+        harness.get_by_label("Usa até 96 MB de memória para a cópia, mais 1 MB por envio ativo.");
+    }
+
+    #[test]
+    fn write_mode_radios_are_reachable_and_operable_with_the_keyboard() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaferPowerLoss;
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+
+        let save_label = "Save my SSD: your drive lasts longer.";
+        let safe_label = "Safer if power fails";
+        let save = harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, save_label);
+        let safe = harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, safe_label);
+        assert_eq!(
+            save.accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::False)
+        );
+        assert_eq!(
+            safe.accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+
+        let mut reached_save = false;
+        for _ in 0..40 {
+            if harness
+                .get_by_role_and_label(egui::accesskit::Role::RadioButton, save_label)
+                .is_focused()
+            {
+                reached_save = true;
+                break;
+            }
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+        assert!(reached_save, "Tab must reach the SSD-saving radio choice");
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(4);
+
+        assert_eq!(
+            harness.state().model.prefs.write_mode,
+            telefs_ipc::protocol::WriteMode::SaferPowerLoss,
+            "the displayed choice stays on the applied mode until the agent acknowledges the change"
+        );
+        assert!(harness.state().actions.contains(&Action::SetWriteMode(
+            telefs_ipc::protocol::WriteMode::SaveSsd
+        )));
+        assert_eq!(
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::RadioButton, save_label)
+                .accesskit_node()
+                .toggled(),
+            Some(egui::accesskit::Toggled::False)
+        );
+        assert!(harness.state().model.is_busy(&Busy::WriteMode));
+        assert_eq!(harness.query_all_by_label("RAM buffer limit").count(), 0);
+    }
+
+    #[test]
+    fn ram_buffer_limit_change_uses_keyboard_and_waits_for_ack() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+        state.model.prefs.write_buffer_mb = 64;
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::ComboBox, "RAM buffer limit")
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "96 MB")
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(4);
+
+        assert_eq!(harness.state().model.prefs.write_buffer_mb, 64);
+        assert!(
+            harness
+                .state()
+                .actions
+                .contains(&Action::SetWriteBufferMb(96))
+        );
+        assert!(harness.state().model.is_busy(&Busy::WriteMode));
     }
 
     #[test]

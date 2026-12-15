@@ -183,14 +183,21 @@ impl<S: RemoteStorage> Volume<S> {
         let (end, target) = (offset + len, node.version + 1);
         let idx = u32::try_from(idx).map_err(|_| CoreError::TooLarge)?;
         let upload_id = publication_id.for_part(idx, offset, len, bs, overhead, target);
-        let file = self.inner.cache.open_read(id)?;
-        let (reader, hashes) = PartReader::new(
-            file,
-            offset,
-            len,
-            bs,
-            guard.clone(),
+        let ent = self
+            .inner
+            .cache
+            .entry(id)?
+            .filter(|entry| entry.dirty)
+            .ok_or_else(|| CoreError::Integrity("dirty cache entry vanished".into()))?;
+        let rv = self.remote_view(&node, ent.base_len)?;
+        let (reader, hashes) = self.part_reader(
+            id,
+            &node,
+            &ent,
+            &rv,
+            &guard,
             epoch,
+            (offset, len, bs),
             self.inner.cipher.as_ref().map(|cipher| CryptCtx {
                 cipher: cipher.clone(),
                 node: id,
@@ -198,7 +205,7 @@ impl<S: RemoteStorage> Volume<S> {
                 part: idx,
                 upload_id,
             }),
-        );
+        )?;
         let reader = reader.watch_range(offset, end);
         let remote_len = len + len.div_ceil(bs) * overhead;
         let _permit = self
@@ -310,10 +317,11 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Ok(())
         })?;
-        drop(st);
         if stale {
             return Ok(Spilled::Superseded);
         }
+        // Keep this node's guard through the RAM punch so a writer cannot re-reserve a
+        // released block between the database update and the staging removal.
         self.hook("spill.recorded");
         for b in blocks {
             self.inner.cache.punch(id, b * r, r);

@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::{Catalog, ROOT_ID};
 use crate::error::ErrorKind;
+use std::sync::mpsc;
 
 struct Fx {
     _dir: tempfile::TempDir,
@@ -21,6 +22,101 @@ fn fx(limit: u64) -> Fx {
         cache,
         sizes: Default::default(),
         _dir: dir,
+    }
+}
+
+fn lock_order_cache() -> (tempfile::TempDir, Arc<Cache>, u64, u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("c.db")).unwrap();
+    let cat = Catalog::new(db.clone());
+    let cache = Cache::open(db, dir.path().join("cache"), 64)
+        .unwrap()
+        .with_staging_limit(64)
+        .with_memory_staging(Arc::new(Default::default()));
+    let (a, b) = (
+        cat.create(ROOT_ID, "a").unwrap().id,
+        cat.create(ROOT_ID, "b").unwrap().id,
+    );
+    cache.begin_dirty(a, 0, 0, 1).unwrap();
+    cache.begin_dirty(b, 0, 0, 1).unwrap();
+    (dir, Arc::new(cache), a, b)
+}
+
+#[test]
+fn memory_reclamation_uses_one_database_and_staging_lock_order() {
+    for operation in ["sync.staging_locked", "punch.staging_locked"] {
+        let (_dir, cache, a, b) = lock_order_cache();
+        if operation == "punch.staging_locked" {
+            cache.mark_resident(a, &[0], 1).unwrap();
+            cache.write_bytes(a, 0, b"x").unwrap();
+        }
+
+        let (operation_tx, operation_rx) = mpsc::channel();
+        let (operation_release_tx, operation_release_rx) = mpsc::channel();
+        let (drop_tx, drop_rx) = mpsc::channel();
+        let (drop_release_tx, drop_release_rx) = mpsc::channel();
+        let operation_release_rx = Arc::new(Mutex::new(operation_release_rx));
+        let drop_release_rx = Arc::new(Mutex::new(drop_release_rx));
+        let operation_wait = operation_release_rx.clone();
+        let drop_wait = drop_release_rx.clone();
+        cache.set_test_hook(move |point| {
+            if point == operation {
+                operation_tx.send(()).unwrap();
+                operation_wait
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .recv()
+                    .unwrap();
+            } else if point == "drop.database_locked" {
+                drop_tx.send(()).unwrap();
+                drop_wait
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .recv()
+                    .unwrap();
+            }
+        });
+
+        let (a_tx, a_rx) = mpsc::channel();
+        let cache_a = cache.clone();
+        let a_thread = std::thread::spawn(move || {
+            let result = if operation == "sync.staging_locked" {
+                cache_a
+                    .mark_resident(a, &[0], 1)
+                    .map_err(|error| error.kind())
+            } else {
+                cache_a.punch(a, 0, 1);
+                Ok(())
+            };
+            let _ = a_tx.send(result);
+        });
+
+        operation_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("RAM operation should reach its staging lock");
+
+        let (b_tx, b_rx) = mpsc::channel();
+        let cache_b = cache.clone();
+        let b_thread = std::thread::spawn(move || {
+            let _ = b_tx.send(cache_b.remove(b).map_err(|error| error.kind()));
+        });
+        drop_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("entry removal should hold the database before staging");
+        operation_release_tx.send(()).unwrap();
+        drop_release_tx.send(()).unwrap();
+        assert_eq!(
+            a_rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("RAM work must not wait for the database while holding staging"),
+            Ok(())
+        );
+        assert_eq!(
+            b_rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("entry removal must finish after RAM work releases staging"),
+            Ok(())
+        );
+        a_thread.join().unwrap();
+        b_thread.join().unwrap();
     }
 }
 
@@ -269,6 +365,65 @@ fn legacy_whole_file_entries_become_resident_blocks() {
     f.cache.upgrade_legacy_dirty(16).unwrap();
     assert_eq!(f.cache.resident_all(a).unwrap(), vec![0, 1, 2]);
     assert_eq!(f.cache.entry(a).unwrap().unwrap().res_block, 16);
+}
+
+#[test]
+fn failed_ram_recount_restores_database_accounting_before_punch() {
+    let mut f = fx(64);
+    f.cache = f
+        .cache
+        .with_staging_limit(4)
+        .with_memory_staging(Arc::new(Default::default()));
+    let (a, b) = (f.node("a"), f.node("b"));
+    f.cache.begin_dirty(a, 0, 0, 4).unwrap();
+    f.cache.begin_dirty(b, 0, 0, 4).unwrap();
+    f.cache.mark_resident(a, &[0], 2).unwrap();
+    f.cache.mark_resident(b, &[0], 2).unwrap();
+    assert_eq!(f.cache.memory_staging_stats().0, 4);
+
+    f.db.tx(|connection| f.cache.release_tx(connection, a, &[0], 2))
+        .unwrap();
+
+    assert_eq!(
+        f.cache.recount(b, 4).unwrap_err().kind(),
+        ErrorKind::NoSpace
+    );
+    assert_eq!(
+        f.cache.entry(b).unwrap().unwrap().bytes,
+        2,
+        "a rejected RAM resize must restore the prior database accounting"
+    );
+    assert_eq!(f.cache.memory_staging_stats().0, 4);
+    assert_eq!(f.cache.stats().unwrap().dirty_bytes, 2);
+}
+
+#[test]
+fn failed_ram_residency_restores_database_accounting_before_punch() {
+    let mut f = fx(64);
+    f.cache = f
+        .cache
+        .with_staging_limit(4)
+        .with_memory_staging(Arc::new(Default::default()));
+    let (a, b) = (f.node("a"), f.node("b"));
+    f.cache.begin_dirty(a, 0, 0, 4).unwrap();
+    f.cache.begin_dirty(b, 0, 0, 4).unwrap();
+    f.cache.mark_resident(a, &[0], 2).unwrap();
+    f.cache.mark_resident(b, &[0], 2).unwrap();
+
+    f.db.tx(|connection| f.cache.release_tx(connection, a, &[0], 2))
+        .unwrap();
+
+    assert_eq!(
+        f.cache.mark_resident(b, &[0], 4).unwrap_err().kind(),
+        ErrorKind::NoSpace
+    );
+    assert_eq!(
+        f.cache.entry(b).unwrap().unwrap().bytes,
+        2,
+        "a rejected block resize must restore the prior database accounting"
+    );
+    assert_eq!(f.cache.memory_staging_stats().0, 4);
+    assert_eq!(f.cache.stats().unwrap().dirty_bytes, 2);
 }
 
 fn break_file(f: &Fx, node: u64) {

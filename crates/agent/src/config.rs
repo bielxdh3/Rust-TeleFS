@@ -32,6 +32,10 @@ impl Paths {
         self.root.join("drives.json")
     }
 
+    pub fn ui_settings_file(&self) -> PathBuf {
+        self.root.join("ui-settings.json")
+    }
+
     pub fn imported_chats_file(&self) -> PathBuf {
         self.root.join("imported-chats.json")
     }
@@ -66,5 +70,9 @@ mod tests {
             Path::new("X/agent").join("drives").join("d1")
         );
         assert_eq!(p.drives_file(), Path::new("X/agent").join("drives.json"));
+        assert_eq!(
+            p.ui_settings_file(),
+            Path::new("X/agent").join("ui-settings.json")
+        );
     }
 }

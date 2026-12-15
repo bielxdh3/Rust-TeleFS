@@ -419,7 +419,6 @@ impl<S: RemoteStorage> Volume<S> {
         let resident = self.inner.cache.resident_in(id, b0, b1)?;
         let block_span = |b: u64| rv.span(b * r, ((b + 1) * r).min(node.size).max(b * r));
         let remote_backed = (b0..=b1).any(|b| !resident.contains(&b) && block_span(b).is_some());
-        let file = self.inner.cache.open_read(id)?;
         let source = if remote_backed {
             let (tx, rx) = tokio::sync::mpsc::channel(2);
             let vol = self.clone();
@@ -434,7 +433,7 @@ impl<S: RemoteStorage> Volume<S> {
                 while pos < end {
                     let n = block_size.min(end - pos);
                     let block = vol
-                        .compose_local_remote(&file, &resident, &rv, r, pos, pos + n)
+                        .compose_local_remote(id, &resident, &rv, r, pos, pos + n)
                         .await
                         .map_err(std::io::Error::other);
                     let failed = block.is_err();
@@ -445,19 +444,24 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             });
             Source::Blocks(rx)
+        } else if ent.volatile {
+            Source::Memory(self.inner.cache.memory_reader(id)?)
         } else {
-            Source::File(file)
+            Source::File(self.inner.cache.open_read(id)?)
         };
         let (reader, hashes) =
             PartReader::from_source(source, offset, len, block_size, guard.clone(), epoch, crypt);
-        Ok((reader, hashes))
+        Ok((
+            reader.with_buffer_stats(self.inner.write_buffer_stats.clone()),
+            hashes,
+        ))
     }
 
     /// `[from, to)` of a dirty file, taking each residency block from the local file when it
     /// is resident and from the remote view otherwise.
     async fn compose_local_remote(
         &self,
-        file: &std::fs::File,
+        id: NodeId,
         resident: &std::collections::HashSet<u64>,
         rv: &RemoteView,
         r: u64,
@@ -470,11 +474,14 @@ impl<S: RemoteStorage> Volume<S> {
             let b = pos / r;
             let stop = ((b + 1) * r).min(to);
             if resident.contains(&b) {
-                out.extend(crate::fsio::read_zero_filled(
-                    file,
-                    pos,
-                    (stop - pos) as usize,
-                )?);
+                out.extend(
+                    self.inner
+                        .cache
+                        .read(id, pos, (stop - pos) as usize)?
+                        .ok_or_else(|| {
+                            CoreError::Integrity("dirty cache block is missing".into())
+                        })?,
+                );
             } else {
                 out.extend(self.compose_remote(rv, pos, stop).await?);
             }
