@@ -230,6 +230,8 @@ pub static PT_A: &[(&str, &str)] = &[
         "Keep TeleFS online until pending files finish uploading. Failed and unverified items remain visible for a deliberate recovery choice.",
         "Mantenha o TeleFS ligado até os arquivos pendentes terminarem de subir. Itens com falha e não verificados continuam visíveis para você decidir como recuperar.",
     ),
+    ("Uploads", "Envios"),
+    ("Disk writes", "Gravação no disco"),
     ("Staged", "Em espera"),
     ("Queued", "Na fila"),
     ("Uploading", "Enviando"),
