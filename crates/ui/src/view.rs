@@ -1243,7 +1243,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     },
                 );
             });
-            ui.add_space(theme::space::S);
+            group_heading(ui, "Uploads");
             ui.horizontal_wrapped(|ui| {
                 metric_inline(ui, "Staged", stats.staged.to_string());
                 metric_inline(ui, "Queued", stats.queued.to_string());
@@ -1256,7 +1256,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes)),
                 );
             });
-            ui.add_space(theme::space::S);
+            group_heading(ui, "Disk writes");
             ui.horizontal_wrapped(|ui| {
                 metric_inline(
                     ui,
@@ -1299,7 +1299,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     );
                 });
             }
-            ui.add_space(theme::space::M);
+            group_separator(ui);
             let paths = model.unverified.get(&id);
             if let Some(paths) = paths {
                 if paths.is_empty() {
@@ -1365,6 +1365,22 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             widgets::muted(ui, "Create a drive to see its transfer activity here.")
         });
     }
+}
+
+/// A thin separator in the card border colour, then a small muted heading for the group below.
+fn group_heading(ui: &mut egui::Ui, text: &str) {
+    group_separator(ui);
+    widgets::small_muted(ui, text);
+    ui.add_space(theme::space::XS);
+}
+
+fn group_separator(ui: &mut egui::Ui) {
+    ui.add_space(theme::space::S);
+    let border = theme::Palette::current(ui.ctx()).border;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, border));
+    ui.add_space(theme::space::S);
 }
 
 fn metric_inline(ui: &mut egui::Ui, label: &str, value: String) {
@@ -3902,6 +3918,64 @@ mod tests {
         harness.get_by_label_contains("Gravado no disco (estimativa)");
         harness.get_by_label_contains("2.5 GB");
         harness.get_by_label_contains("700.0 MB");
+    }
+
+    /// The per-drive transfer card groups uploads and disk writes, each under its own heading and
+    /// a thin separator.
+    #[test]
+    fn the_transfer_card_separates_uploads_from_disk_writes() {
+        let mut state = pt(logged_in_ui());
+        state.model.page = Page::Transfers;
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        let harness = harness_for(state, vec2(1_280.0, 900.0));
+        let uploads = harness.get_by_label("Envios").rect();
+        let queued = harness.get_by_label_contains("Na fila").rect();
+        let disk = harness.get_by_label("Gravação no disco").rect();
+        let written = harness
+            .get_by_label_contains("Gravado no disco (estimativa)")
+            .rect();
+        assert!(uploads.bottom() <= queued.top(), "{uploads:?} {queued:?}");
+        assert!(queued.bottom() <= disk.top(), "{queued:?} {disk:?}");
+        assert!(disk.bottom() <= written.top(), "{disk:?} {written:?}");
+        let border = theme::Palette::current(&harness.ctx).border;
+        let mut lines = Vec::new();
+        for clipped in &harness.output().shapes {
+            collect_separators(&clipped.shape, border, &mut lines);
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|y| *y > queued.bottom() && *y < disk.top()),
+            "no separator between the uploads and the disk writes: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|y| *y < uploads.top() && *y > uploads.top() - 24.0),
+            "no separator above the uploads: {lines:?}"
+        );
+    }
+
+    fn collect_separators(shape: &egui::epaint::Shape, border: Color32, out: &mut Vec<f32>) {
+        use egui::epaint::Shape;
+        match shape {
+            Shape::Vec(shapes) => shapes
+                .iter()
+                .for_each(|s| collect_separators(s, border, out)),
+            Shape::LineSegment { points, stroke } if stroke.color == border => {
+                if (points[0].y - points[1].y).abs() < 0.5
+                    && (points[0].x - points[1].x).abs() > 100.0
+                {
+                    out.push(points[0].y);
+                }
+            }
+            Shape::Rect(r)
+                if r.fill == border && r.rect.height() <= 1.5 && r.rect.width() > 100.0 =>
+            {
+                out.push(r.rect.center().y);
+            }
+            _ => {}
+        }
     }
 
     /// Zoomed in or in a short window the sidebar ran off the bottom and "Sign out" could not be
