@@ -2,6 +2,24 @@
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let command_line = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg.to_str().is_some_and(|arg| arg.starts_with("--")));
+    if command_line {
+        // Installer commands: errors go to the exit code, never to a window.
+        return run();
+    }
+    // The window has no console: a failure to start is logged and shown, not swallowed.
+    std::panic::set_hook(Box::new(|info| telefs_ui::crash::report(&info.to_string())));
+    if let Err(error) = run() {
+        telefs_ui::crash::report(&error.to_string());
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
     use telefs_ipc::pipe::default_pipe_name;
     use telefs_ipc::protocol::{MAX_WRITE_BUFFER_MB, MIN_WRITE_BUFFER_MB, WriteMode};
@@ -66,7 +84,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or_else(|| {
                             std::io::Error::new(
                                 std::io::ErrorKind::InvalidInput,
-                                "RAM write buffer must be between 8 and 256 MB",
+                                format!(
+                                    "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB"
+                                ),
                             )
                         })?;
                     prefs.set_installer_preferences(

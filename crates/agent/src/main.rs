@@ -161,7 +161,7 @@ mod app {
                 return 2;
             }
         };
-        let creds = match ApiCreds::load(&*secrets) {
+        let creds = match ApiCreds::resolve(&*secrets) {
             Ok(Some(c)) => c,
             _ => {
                 eprintln!("no Telegram api credentials: run `telefs-agent --set-creds` first");

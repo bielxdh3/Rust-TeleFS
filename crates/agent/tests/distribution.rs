@@ -199,8 +199,7 @@ fn installer_language_and_portable_package_share_ui_preferences() {
     assert!(i18n.contains("pt-BR"));
     assert!(i18n.contains("en-US"));
     assert!(view.contains("Action::SetLanguage"));
-    assert!(view.contains("pt-BR"));
-    assert!(view.contains("en-US"));
+    assert!(view.contains("for lang in crate::i18n::Lang::ALL"));
     assert!(main.contains("--set-installer-preferences"));
     assert!(main.contains("Lang::from_code"));
     assert!(readme.contains("%APPDATA%\\TeleFS\\ui-settings.json"));
@@ -1178,4 +1177,25 @@ fn installer_version_info_comes_after_the_languages_it_names() {
             "a language constant is used before MUI_LANGUAGE"
         );
     }
+}
+
+#[test]
+fn release_build_embeds_the_project_telegram_credentials() {
+    let workflow =
+        include_str!("../../../.github/workflows/release-artifacts.yml").replace('\r', "");
+    assert!(workflow.contains("TELEFS_API_ID: ${{ secrets.TELEFS_API_ID }}"));
+    assert!(workflow.contains("TELEFS_API_HASH: ${{ secrets.TELEFS_API_HASH }}"));
+    let agent = include_str!("../src/main.rs");
+    assert!(agent.contains("ApiCreds::resolve(&*secrets)"));
+}
+
+#[test]
+fn the_desktop_app_reports_start_failures_instead_of_closing_silently() {
+    let main = include_str!("../../ui/src/main.rs");
+    assert!(main.contains("std::panic::set_hook(Box::new(|info| telefs_ui::crash::report("));
+    assert!(main.contains("telefs_ui::crash::report(&error.to_string());"));
+    assert!(
+        !main.contains("between 8 and 256 MB"),
+        "the limit text follows the 1024 MB maximum"
+    );
 }
