@@ -320,6 +320,18 @@ fn render_login(
     step: LoginStep,
     actions: &mut Vec<Action>,
 ) {
+    egui::Panel::bottom("login_privacy_note")
+        .frame(egui::Frame::NONE)
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                widgets::small_muted(
+                    ui,
+                    "TeleFS will never ask you to share your Telegram code or password.",
+                );
+                ui.add_space(theme::space::M);
+            });
+        });
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.08).max(20.0));
         widgets::brand_mark(ui, 56.0);
@@ -353,11 +365,6 @@ fn render_login(
                 }
             });
         });
-        ui.add_space(theme::space::L);
-        widgets::small_muted(
-            ui,
-            "TeleFS will never ask you to share your Telegram code or password.",
-        );
     });
 }
 
@@ -3694,6 +3701,25 @@ mod tests {
             qr.rect().left() > 1_280.0 / 2.0 - 340.0,
             "login card stretched: tab starts at {:?}",
             qr.rect()
+        );
+    }
+
+    /// The privacy note is a footer: pinned to the bottom of the window and centered.
+    #[test]
+    fn the_sign_in_privacy_note_is_pinned_to_the_bottom_and_centered() {
+        let mut state = logged_in_ui();
+        state.model.auth = Some(AuthInfo::LoggedOut);
+        let harness = harness_for(state, vec2(860.0, 620.0));
+        let note = harness
+            .get_by_label("TeleFS will never ask you to share your Telegram code or password.");
+        let rect = note.rect();
+        assert!(
+            620.0 - rect.bottom() < 40.0,
+            "the note floats above the bottom: {rect:?}"
+        );
+        assert!(
+            (rect.center().x - 430.0).abs() < 2.0,
+            "not centered: {rect:?}"
         );
     }
 
