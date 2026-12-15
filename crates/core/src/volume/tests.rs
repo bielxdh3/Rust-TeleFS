@@ -412,3 +412,25 @@ async fn ram_staging_cap_includes_released_blocks_until_punch_across_nodes() {
     assert!(buffered <= 2048, "allocated RAM reached {buffered} bytes");
     assert!(peak <= 2048, "peak allocated RAM reached {peak} bytes");
 }
+
+/// Settings offer up to 1024 MB of RAM buffer (default 256 MB); the volume must honor that
+/// range instead of silently capping it lower.
+#[tokio::test(flavor = "multi_thread")]
+async fn ram_staging_limit_honors_up_to_1024_mib_and_defaults_to_256_mib() {
+    for (requested, effective) in [
+        (None, 256u64 << 20),
+        (Some(512u64 << 20), 512 << 20),
+        (Some(1024u64 << 20), 1024 << 20),
+        (Some(4096u64 << 20), 1024 << 20),
+    ] {
+        let mut fx = queue_fx(2048);
+        fx.cfg.memory_staging = true;
+        fx.cfg.staging_limit = requested;
+        let v = fx.open("A");
+        assert_eq!(
+            v.inner.cfg.staging_limit,
+            Some(effective),
+            "requested {requested:?}"
+        );
+    }
+}

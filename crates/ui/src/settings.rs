@@ -47,7 +47,7 @@ pub struct UiPrefs {
     pub setup_done: bool,
     /// How Explorer writes stay local until the agent confirms their upload.
     pub write_mode: WriteMode,
-    /// RAM limit for `SaveSsd`; clamped so the staging buffer never exceeds 256 MiB.
+    /// RAM limit for `SaveSsd`; clamped so the staging buffer never exceeds 1024 MiB.
     pub write_buffer_mb: u16,
 }
 
