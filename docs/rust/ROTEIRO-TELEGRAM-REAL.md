@@ -7,7 +7,7 @@ Tempo: cerca de 1 hora. Use só arquivos que você pode perder.
 ## Regras de segurança (leia antes)
 
 - **Nunca use a letra `T:`** nem outra letra de unidade. Monte sempre em uma **pasta**. A tela de nova unidade sugere a letra `T:` quando ela está livre: **não aceite**, apague a letra e digite o caminho da pasta.
-- **Não mexa nos dados do app antigo** (TeleFS). O teste usa uma pasta de dados só dele: `E:\TeleFS-Teste`.
+- O teste usa uma pasta de dados só dele: `E:\TeleFS-Teste`.
 - Se puder, use uma **conta de teste do Telegram**. Se for a sua conta, saiba que o app cria **um canal privado** por unidade e não lê nem mexe nas suas outras conversas.
 - **Não cole em chat, e-mail ou GitHub**: `api_hash`, código de login, senha 2FA, número de telefone, arquivos da pasta `secrets` ou da pasta de sessão. Quando eu pedir material, é só o que está na seção "O que me mandar".
 

@@ -4,11 +4,9 @@
 //! and report what Windows really says afterwards:
 //!
 //! - the per-user `Run` registry value `TeleFS` (written by this window and by the installer);
-//! - the same value under the old names of the previous Electron app (`TeleFS`), when it
-//!   points at a TeleFS program;
-//! - shortcuts with those names in the user's Startup folder;
-//! - a scheduled task named `TeleFS`/`TeleFS` (TeleFS creates none today; one made by hand or
-//!   by an older build is removed too).
+//! - a shortcut with that name in the user's Startup folder;
+//! - a scheduled task named `TeleFS` (TeleFS creates none today; one made by hand or by an older
+//!   build is removed too).
 //!
 //! The opt-out is stored in two places that must agree: the window's settings file and the
 //! registry value `HKCU\Software\TeleFS\AutostartOptOut` that the installer reads, so an update or
@@ -37,8 +35,6 @@ impl Default for Paths {
 
 /// Run value written by TeleFS.
 pub const RUN_NAME: &str = "TeleFS";
-/// The previous app's name. Windows treats startup names without case distinctions.
-pub const LEGACY_NAMES: &[&str] = &["TeleFS"];
 pub const OPT_OUT_VALUE: &str = "AutostartOptOut";
 pub const LANGUAGE_VALUE: &str = "Language";
 
@@ -87,26 +83,20 @@ pub struct Startup<S> {
     pub paths: Paths,
 }
 
-fn mentions_telefs(command: &str) -> bool {
-    command.to_ascii_lowercase().contains("telefs")
-}
-
 impl<S: StartupStore> Startup<S> {
     pub fn new(store: S, paths: Paths) -> Self {
         Self { store, paths }
     }
 
     fn names() -> impl Iterator<Item = &'static str> {
-        std::iter::once(RUN_NAME).chain(LEGACY_NAMES.iter().copied())
+        std::iter::once(RUN_NAME)
     }
 
     /// Everything that would start TeleFS at sign-in right now (read from Windows, not cached).
     pub fn active(&self) -> Result<Vec<Mechanism>, String> {
         let mut found = Vec::new();
         for name in Self::names() {
-            if let Some(command) = self.store.reg_get(&self.paths.run_key, name)?
-                && (name == RUN_NAME || mentions_telefs(&command))
-            {
+            if self.store.reg_get(&self.paths.run_key, name)?.is_some() {
                 found.push(Mechanism::RunValue(name.to_owned()));
             }
             let shortcut = format!("{name}.lnk");
@@ -506,34 +496,16 @@ mod tests {
             (run.clone(), "TeleFS".into()),
             r#""C:\TeleFS\telefs.exe""#.into(),
         );
-        fake.reg.insert(
-            (run.clone(), "TeleFS".into()),
-            r#""C:\Old\TeleFS.exe" --oculto"#.into(),
-        );
         fake.shortcuts.insert("TeleFS.lnk".into());
         fake.tasks.insert("TeleFS".into());
         let mut startup = logic(fake);
-        assert_eq!(startup.active().unwrap().len(), 4);
+        assert_eq!(startup.active().unwrap().len(), 3);
 
         let removed = startup.disable().unwrap();
-        assert_eq!(removed.len(), 4);
+        assert_eq!(removed.len(), 3);
         assert!(startup.active().unwrap().is_empty());
         assert!(!startup.is_enabled());
         assert!(startup.opted_out());
-    }
-
-    #[test]
-    fn an_unrelated_run_value_with_a_legacy_name_is_left_alone() {
-        let mut fake = Fake::default();
-        let run = Paths::default().run_key;
-        fake.reg.insert(
-            (run.clone(), "telefs".into()),
-            r"C:\Other\tool.exe".into(),
-        );
-        let mut startup = logic(fake);
-        assert!(startup.active().unwrap().is_empty());
-        startup.disable().unwrap();
-        assert!(startup.store.reg_get(&run, "telefs").unwrap().is_some());
     }
 
     #[test]

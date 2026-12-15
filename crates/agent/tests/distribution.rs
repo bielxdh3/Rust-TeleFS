@@ -827,9 +827,7 @@ fn installer_stops_the_registered_agent_before_replacing_binaries() {
     let stop_desktop = install.find(r#"ExecWait '"$5" --shutdown' $0"#).unwrap();
     let stop_agent = install.find(r#"ExecWait '"$4" --shutdown' $0"#).unwrap();
     let replace_files = install.find("SetOutPath \"$INSTDIR\"").unwrap();
-    let copy_desktop = install
-        .find(r#"File "${PAYLOAD_DIR}\telefs.exe""#)
-        .unwrap();
+    let copy_desktop = install.find(r#"File "${PAYLOAD_DIR}\telefs.exe""#).unwrap();
     let copy_agent = install
         .find(r#"File "${PAYLOAD_DIR}\telefs-agent.exe""#)
         .unwrap();
@@ -1048,9 +1046,7 @@ fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
         .find(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0"#)
         .unwrap();
     assert!(!uninstall.contains("--shutdown --data-dir \"$APPDATA\\TeleFS\""));
-    let desktop = uninstall
-        .find("Delete \"$INSTDIR\\telefs.exe\"")
-        .unwrap();
+    let desktop = uninstall.find("Delete \"$INSTDIR\\telefs.exe\"").unwrap();
     let host = uninstall
         .find("Delete \"$INSTDIR\\telefs-fs-host.exe\"")
         .unwrap();

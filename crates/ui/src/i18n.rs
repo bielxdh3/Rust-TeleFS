@@ -292,7 +292,6 @@ mod tests {
         const NOT_TEXT: &[&str] = &[
             "TeleFS",
             "WinFsp",
-            "TeleFS",
             "AutostartOptOut",
             "test dll marker",
             "the switch is always drawn",

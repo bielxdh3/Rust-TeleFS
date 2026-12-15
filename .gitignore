@@ -1,23 +1,5 @@
-# gerados pelo build.bat (os .exe vão para a página de Releases)
-node_modules/
-dist/
 *.log
-
-# chave do app no Telegram (cada um grava a sua: node build/definir-chave.js)
-src/chave-api.dat
-src/chave-api.dat.tmp
 dados/
-TeleFS-dados/
-
-# binários de apoio (baixar: veja "Compilar a partir do código" no README)
-vendor/rclone.exe
-vendor/winfsp.msi
-vendor/telefs-dpapi.exe
-vendor/electron/
-build/telefs-tray.exe
-
-# material do artigo do site (imagens grandes e prints de trabalho)
-artigo/
 
 # configurações locais
 .claude/
