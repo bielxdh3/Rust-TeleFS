@@ -769,6 +769,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("agent is shutting down", "O agente está sendo encerrado"),
     (
+        "a drive is still unmounting; retry shutdown after it finishes",
+        "Um drive ainda está sendo desmontado; tente encerrar novamente depois que terminar",
+    ),
+    (
         "the unmount is still in progress (files may be open); unmount again to wait for it",
         "A desmontagem ainda está em andamento (talvez haja arquivos abertos); solicite outra desmontagem e aguarde",
     ),

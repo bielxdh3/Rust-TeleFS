@@ -681,9 +681,13 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
         assert!(installer.contains(&format!(
             "LangString {key} ${{LANG_PORTUGUESEBR}} \"{portuguese}\""
         )));
-        let expected_pair = compact_rust_formatting(&format!("(\"{english}\", \"{portuguese}\",)"));
+        let expected_pair = compact_rust_formatting(&format!("(\"{english}\", \"{portuguese}\")"));
+        // rustfmt keeps a trailing tuple comma on multi-line pairs and omits it on one-line pairs.
+        let expected_pair_with_comma =
+            compact_rust_formatting(&format!("(\"{english}\", \"{portuguese}\",)"));
         assert!(
-            compact_settings.contains(&expected_pair),
+            compact_settings.contains(&expected_pair)
+                || compact_settings.contains(&expected_pair_with_comma),
             "the Settings translation must keep this exact ordered pair: {english} / {portuguese}"
         );
     }

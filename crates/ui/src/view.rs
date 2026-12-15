@@ -1858,6 +1858,57 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     ui.add_space(theme::space::M);
 
     widgets::card(ui, |ui| {
+        widgets::title(ui, "Drive cache and encryption", 18.0);
+        widgets::muted(
+            ui,
+            "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
+        );
+        ui.add_space(theme::space::S);
+        if model.drives.is_empty() {
+            widgets::small_muted(
+                ui,
+                "Add a drive to configure its read cache, cache location and encryption key.",
+            );
+        } else {
+            for drive in &model.drives {
+                ui.horizontal(|ui| {
+                    ui.label(&drive.name);
+                    widgets::badge(
+                        ui,
+                        if drive.encrypted {
+                            "Encrypted"
+                        } else {
+                            "Not encrypted"
+                        },
+                        if drive.encrypted {
+                            widgets::Tone::Accent
+                        } else {
+                            widgets::Tone::Neutral
+                        },
+                    );
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Ghost,
+                        Some(widgets::icon::SETTINGS),
+                        "Configure cache",
+                        !model.is_busy(&Busy::Drive(drive.id.clone())),
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::OpenDriveSettings(drive.id.clone()));
+                    }
+                });
+            }
+        }
+        ui.add_space(theme::space::S);
+        widgets::small_muted(
+            ui,
+            "The cache settings apply the next time the drive is mounted.",
+        );
+    });
+    ui.add_space(theme::space::M);
+
+    widgets::card(ui, |ui| {
         widgets::title(ui, "How file copies are saved", 18.0);
         ui.add_space(theme::space::M);
         let mut mode = model.prefs.write_mode;
@@ -1923,62 +1974,6 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         if buffer_limit_mb != model.prefs.write_buffer_mb {
             actions.push(Action::SetWriteBufferMb(buffer_limit_mb));
         }
-        ui.add_space(theme::space::S);
-        widgets::small_muted(
-            ui,
-            "The write-mode setting applies the next time a drive is mounted.",
-        );
-    });
-    ui.add_space(theme::space::M);
-
-    widgets::card(ui, |ui| {
-        widgets::title(ui, "Drive cache and encryption", 18.0);
-        widgets::muted(
-            ui,
-            "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
-        );
-        ui.add_space(theme::space::S);
-        if model.drives.is_empty() {
-            widgets::small_muted(
-                ui,
-                "Add a drive to configure its read cache, cache location and encryption key.",
-            );
-        } else {
-            for drive in &model.drives {
-                ui.horizontal(|ui| {
-                    ui.label(&drive.name);
-                    widgets::badge(
-                        ui,
-                        if drive.encrypted {
-                            "Encrypted"
-                        } else {
-                            "Not encrypted"
-                        },
-                        if drive.encrypted {
-                            widgets::Tone::Accent
-                        } else {
-                            widgets::Tone::Neutral
-                        },
-                    );
-                    if widgets::button(
-                        ui,
-                        widgets::Kind::Ghost,
-                        Some(widgets::icon::SETTINGS),
-                        "Configure cache",
-                        !model.is_busy(&Busy::Drive(drive.id.clone())),
-                    )
-                    .clicked()
-                    {
-                        actions.push(Action::OpenDriveSettings(drive.id.clone()));
-                    }
-                });
-            }
-        }
-        ui.add_space(theme::space::S);
-        widgets::small_muted(
-            ui,
-            "The cache settings apply the next time the drive is mounted.",
-        );
     });
     ui.add_space(theme::space::M);
 
