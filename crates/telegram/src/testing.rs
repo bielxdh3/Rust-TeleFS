@@ -733,7 +733,7 @@ impl Transport for FakeTransport {
         if !ranges::valid_get_file(offset, u64::from(limit)) {
             return Err(rpc(
                 400,
-                if offset % 4096 != 0 {
+                if !offset.is_multiple_of(4096) {
                     "OFFSET_INVALID"
                 } else {
                     "LIMIT_INVALID"

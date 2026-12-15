@@ -613,7 +613,7 @@ impl<S: RemoteStorage> Volume<S> {
             fetch.extend((p0..=p1).filter(|b| !have.contains(b)));
             keep.extend(p0..=p1);
         }
-        if len % r != 0 && cache.resident_in(id, tail, tail)?.is_empty() {
+        if !len.is_multiple_of(r) && cache.resident_in(id, tail, tail)?.is_empty() {
             let (bs, be) = (tail * r, (tail + 1) * r);
             if rv.span(bs, be.min(len)).is_some() {
                 fetch.push(tail);
@@ -637,7 +637,7 @@ impl<S: RemoteStorage> Volume<S> {
         }
         let first_gone = len.div_ceil(r);
         cache.truncate_resident(id, first_gone, len)?;
-        if len % r != 0 && !cache.resident_in(id, tail, tail)?.is_empty() {
+        if !len.is_multiple_of(r) && !cache.resident_in(id, tail, tail)?.is_empty() {
             // the part of the boundary block past the new end must read as zeros again
             let upto = node.size.min((tail + 1) * r);
             if upto > len {

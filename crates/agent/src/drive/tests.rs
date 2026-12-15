@@ -1,0 +1,184 @@
+use super::*;
+use telefs_core::crypto::{KdfParams, change_password, create_key, unlock_key};
+
+fn rec(id: &str) -> DriveRecord {
+    DriveRecord {
+        id: id.into(),
+        name: "n".into(),
+        channel_id: 5,
+        access_hash: 6,
+        options: DriveOptions {
+            mount_point: "X:".into(),
+            label: "L".into(),
+            cache_limit: 10,
+            read_cache: true,
+            cache_dir: None,
+            auto_mount: true,
+        },
+        encrypted: false,
+        snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+        encrypted_data: false,
+        folder_channels: Default::default(),
+        known_channels: Vec::new(),
+    }
+}
+
+#[test]
+fn drives_round_trip_and_missing_file_is_empty() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("sub").join("drives.json");
+    assert!(load_drives(&p).unwrap().is_empty());
+    save_drives(&p, &[rec("a"), rec("b")]).unwrap();
+    assert_eq!(load_drives(&p).unwrap(), vec![rec("a"), rec("b")]);
+    std::fs::write(&p, b"{not json").unwrap();
+    assert!(load_drives(&p).is_err());
+    std::fs::write(&p, br#"{"version":9,"drives":[]}"#).unwrap();
+    assert!(load_drives(&p).unwrap_err().contains("unsupported"));
+}
+
+#[test]
+fn older_drive_records_default_to_no_folder_routes() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("drives.json");
+    let mut file = serde_json::to_value(DrivesFile {
+        version: 1,
+        drives: vec![rec("legacy")],
+    })
+    .unwrap();
+    let drive = file["drives"][0].as_object_mut().unwrap();
+    drive.remove("folder_channels");
+    drive.remove("known_channels");
+    std::fs::write(&p, serde_json::to_vec(&file).unwrap()).unwrap();
+
+    let loaded = load_drives(&p).unwrap();
+    assert_eq!(loaded, vec![rec("legacy")]);
+}
+
+/// Regression: core only detects a reboot (and marks unflushed data `unverified`) when the caller
+/// passes the boot id; without it the check silently never runs.
+#[test]
+fn volumes_are_opened_with_the_current_boot_id() {
+    let mut drive = rec("volume-config");
+    drive.options.cache_limit = 5;
+    let root = Path::new("volume-config-root");
+    let cfg = volume_config(&drive.options, root, &drive.id);
+    assert_eq!(cfg.cache_limit, 5);
+    assert!(cfg.read_cache);
+    assert_eq!(cfg.cache_dir, Some(root.join("cache")));
+    match (cfg.boot_id.as_deref(), telefs_boot::current_boot_id()) {
+        (Some(configured), Some(current)) => {
+            assert!(telefs_core::boot::same_boot(configured, &current));
+        }
+        (None, None) => {}
+        (configured, current) => {
+            panic!("boot id availability changed: {configured:?} / {current:?}")
+        }
+    }
+    #[cfg(windows)]
+    assert!(cfg.boot_id.is_some(), "Windows always has a boot id");
+}
+
+#[test]
+fn the_ui_write_mode_and_buffer_configure_new_volumes() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("ui-settings.json");
+    std::fs::write(
+        &settings_path,
+        br#"{"write_mode":"save_ssd","write_buffer_mb":96}"#,
+    )
+    .unwrap();
+    let settings = load_write_settings(&settings_path);
+    assert_eq!(settings.mode, WriteMode::SaveSsd);
+    assert_eq!(settings.buffer_limit_mb, 96);
+
+    let drive = rec("write-mode");
+    let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
+    apply_write_settings(&mut cfg, settings);
+    assert!(cfg.memory_staging);
+    assert_eq!(cfg.staging_limit, Some(96 << 20));
+}
+
+#[test]
+fn old_settings_keep_disk_staging_and_invalid_ram_limits_are_clamped() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("ui-settings.json");
+    std::fs::write(
+        &settings_path,
+        br#"{"theme":"dark","write_buffer_mb":9999}"#,
+    )
+    .unwrap();
+    let settings = load_write_settings(&settings_path);
+    assert_eq!(settings.mode, WriteMode::SaferPowerLoss);
+    assert_eq!(settings.buffer_limit_mb, MAX_WRITE_BUFFER_MB);
+
+    let drive = rec("safe-mode");
+    let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
+    apply_write_settings(&mut cfg, settings);
+    assert!(!cfg.memory_staging);
+    assert_eq!(
+        cfg.staging_limit,
+        Some(staging_limit(drive.options.cache_limit))
+    );
+}
+
+#[test]
+fn custom_read_cache_uses_a_drive_specific_folder_and_can_be_disabled() {
+    let drive = DriveOptions {
+        mount_point: "T:".into(),
+        label: "TeleFS".into(),
+        cache_limit: 20,
+        read_cache: false,
+        cache_dir: Some(r"E:\TeleFS-cache".into()),
+        auto_mount: true,
+    };
+    let cfg = volume_config(&drive, Path::new("volume"), "drive-1");
+    assert!(!cfg.read_cache);
+    assert_eq!(
+        cfg.cache_dir,
+        Some(PathBuf::from(r"E:\TeleFS-cache\drive-1"))
+    );
+}
+
+#[test]
+fn dirty_cache_data_is_counted_before_a_location_change() {
+    use telefs_core::catalog::{Catalog, ROOT_ID};
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("volume");
+    std::fs::create_dir_all(&root).unwrap();
+    let db = Db::open(&root.join("catalog.db")).unwrap();
+    let node = Catalog::new(db.clone()).create(ROOT_ID, "file").unwrap().id;
+    let cache = Cache::open(db, root.join("cache"), 10).unwrap();
+    cache.begin_dirty(node, 0, 0, 1).unwrap();
+    cache.mark_resident(node, &[0], 1).unwrap();
+    cache.write_bytes(node, 0, b"x").unwrap();
+
+    let drive = rec("dirty-cache");
+    assert_eq!(
+        cache_dirty_bytes(&drive.options, &root, &drive.id).unwrap(),
+        1
+    );
+}
+
+#[test]
+fn ids_are_valid_and_unique() {
+    let a = new_drive_id();
+    assert!(telefs_ipc::protocol::valid_drive_id(&a));
+    assert_ne!(a, new_drive_id());
+}
+
+#[test]
+fn key_file_works_with_core_password_flow() {
+    let d = tempfile::tempdir().unwrap();
+    let ks = FileKeyStore(d.path().join("k").join("key.bin"));
+    let fast = KdfParams {
+        memory_kib: 8,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let k = create_key(&ks, "password", fast).unwrap();
+    assert!(unlock_key(&ks, "bad").is_err());
+    change_password(&ks, "password", "password2", fast).unwrap();
+    assert!(unlock_key(&ks, "password").is_err());
+    assert!(unlock_key(&ks, "password2").unwrap() == k);
+}

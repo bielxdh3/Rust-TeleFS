@@ -391,7 +391,7 @@ pub fn field(
     label: &str,
     value: &mut String,
     hint: &str,
-    password: bool,
+    masked: bool,
     max_chars: usize,
 ) -> Response {
     let label = crate::i18n::tr(label);
@@ -402,7 +402,7 @@ pub fn field(
     let l = ui.label(RichText::new(label).color(p.muted).small());
     let edit = egui::TextEdit::singleline(value)
         .hint_text(hint)
-        .password(password)
+        .password(masked)
         .char_limit(max_chars)
         .desired_width(f32::INFINITY)
         .margin(Margin::symmetric(10, 7));
