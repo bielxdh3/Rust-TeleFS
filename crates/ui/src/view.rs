@@ -632,7 +632,7 @@ fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     Layout::top_down(Align::Min),
                     |ui| {
                         egui::ScrollArea::vertical()
-                            .id_salt("main-content")
+                            .id_salt(("main-content", model.page))
                             .max_width(content_width)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -3696,6 +3696,53 @@ mod tests {
             visible.len() >= 5,
             "only {} rows fit between the buttons: {visible:?}",
             visible.len()
+        );
+    }
+
+    /// Each sidebar page keeps its own scroll position.
+    #[test]
+    fn every_page_keeps_its_own_scroll_position() {
+        const SETTINGS: &str = "Choose how TeleFS starts and how the window looks and behaves.";
+        const BACKUP: &str = "Keep a restorable catalog, import selected conversations, and route folders to channels.";
+        fn top(h: &Harness<'static, TestUi>, label: &str) -> f32 {
+            h.get_by_label(label).rect().top()
+        }
+        fn scroll(h: &mut Harness<'static, TestUi>, dy: f32) {
+            h.hover_at(egui::pos2(600.0, 300.0));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(5);
+        }
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        let mut harness = harness_for(state, vec2(860.0, 420.0));
+        let settings_top = top(&harness, SETTINGS);
+        scroll(&mut harness, 150.0);
+        let settings_scrolled = top(&harness, SETTINGS);
+        assert!(
+            settings_scrolled < settings_top - 50.0,
+            "Settings did not scroll"
+        );
+
+        harness.state_mut().model.page = Page::Backup;
+        harness.run_steps(5);
+        let backup_top = top(&harness, BACKUP);
+        assert!(
+            (backup_top - settings_top).abs() < 2.0,
+            "Backup opened scrolled: {backup_top} vs {settings_top}"
+        );
+        scroll(&mut harness, 60.0);
+
+        harness.state_mut().model.page = Page::Settings;
+        harness.run_steps(5);
+        assert!(
+            (top(&harness, SETTINGS) - settings_scrolled).abs() < 2.0,
+            "Settings lost its scroll position"
         );
     }
 
