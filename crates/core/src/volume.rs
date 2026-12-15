@@ -278,6 +278,18 @@ fn parts_in(
 /// Most blocks fetched by one remote request.
 pub(crate) const MAX_RUN_BLOCKS: u64 = 16;
 
+/// Plain bytes of one downloaded run of blocks of a published file version.
+struct RecentRun {
+    node: NodeId,
+    version: u64,
+    /// File offset of `data[0]`.
+    start: u64,
+    data: Vec<u8>,
+}
+
+/// How many downloaded runs are kept in memory (each is at most `MAX_RUN_BLOCKS` blocks).
+const RECENT_RUNS: usize = 4;
+
 struct Inner<S> {
     db: Db,
     catalog: Catalog,
@@ -292,6 +304,10 @@ struct Inner<S> {
     /// Held while a node's parts are being uploaded (by the uploader or by a spilling writer).
     upload_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
     remote: Semaphore,
+    /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
+    /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
+    /// again for every read.
+    recent_runs: Mutex<Vec<RecentRun>>,
     /// Last journal row looked at by `reconcile_pending_attempts`; the next batch starts
     /// after it, so rows whose lookup keeps failing cannot starve the ones behind them.
     reconcile_cursor: AtomicI64,
@@ -446,6 +462,7 @@ impl<S: RemoteStorage> Volume<S> {
                 queue,
                 storage,
                 remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
+                recent_runs: Mutex::default(),
                 cfg,
                 cipher,
                 handles: Mutex::default(),
@@ -921,6 +938,33 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(Some(buf))
     }
 
+    /// Bytes `[from, to)` of `version` if a recently downloaded run covers them.
+    fn recent_run_bytes(&self, node: NodeId, version: u64, from: u64, to: u64) -> Option<Vec<u8>> {
+        let runs = lock(&self.inner.recent_runs);
+        runs.iter()
+            .find(|r| {
+                r.node == node
+                    && r.version == version
+                    && r.start <= from
+                    && to <= r.start + r.data.len() as u64
+            })
+            .map(|r| r.data[(from - r.start) as usize..(to - r.start) as usize].to_vec())
+    }
+
+    fn remember_run(&self, node: NodeId, version: u64, start: u64, data: &[u8]) {
+        let mut runs = lock(&self.inner.recent_runs);
+        runs.retain(|r| !(r.node == node && r.version == version && r.start == start));
+        if runs.len() >= RECENT_RUNS {
+            runs.remove(0);
+        }
+        runs.push(RecentRun {
+            node,
+            version,
+            start,
+            data: data.to_vec(),
+        });
+    }
+
     /// Read from the published version, from cache when possible, else verified from remote.
     async fn read_published(
         &self,
@@ -951,8 +995,14 @@ impl<S: RemoteStorage> Volume<S> {
                     k += 1;
                     continue;
                 }
+                if let Some(d) = self.recent_run_bytes(id, node.version, f, t) {
+                    out.extend_from_slice(&d);
+                    k += 1;
+                    continue;
+                }
                 let k1 = self.missing_run(id, node.version, &p, k, b1)?;
                 let data = self.fetch_run(&p, k, k1).await?;
+                self.remember_run(id, node.version, p.offset + k * p.block_size, &data);
                 for j in k..=k1 {
                     let blk = &data[((j - k) * p.block_size) as usize..][..p.block_len(j) as usize];
                     let jstart = p.offset + j * p.block_size;

@@ -1858,3 +1858,20 @@ fn turning_it_off_reports_what_windows_says_afterwards() {
     r.c.model.autostart_off_checked(true);
     assert!(r.toast_texts().iter().any(|(k, _)| *k == ToastKind::Error));
 }
+
+/// Regression (real PC): Diagnostics said "0 of 1 drives" while the drive was mounted, because
+/// the counts came from the status asked once at connection time. They come from the live
+/// drive list now.
+#[test]
+fn drive_counts_follow_the_live_drive_list_not_the_old_status() {
+    let r = Rig::online(
+        AuthInfo::LoggedIn,
+        vec![
+            drive("a", DriveState::Mounted),
+            drive("b", DriveState::Stopped),
+        ],
+    );
+    // the status answered at connection time still says 0 of 0
+    assert_eq!(r.m().agent.as_ref().unwrap().mounted, 0);
+    assert_eq!(r.m().drive_counts(), (1, 2));
+}

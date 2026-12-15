@@ -542,3 +542,32 @@ async fn a_failed_local_write_changes_nothing_and_the_file_stays_usable() {
     fx.vol.write(h, 1000, b"more").await.unwrap(); // and works again
     assert_eq!(fx.vol.read(h, 1000, 10).await.unwrap(), b"more");
 }
+
+/// Regression (real Telegram, 2 GB file, 1 GB cache): once the cache is full of this one file,
+/// blocks cannot be cached any more, so every small sequential read downloaded the whole
+/// block again and a read-back crawled at a fraction of the line speed. A sequential read must
+/// download every remote byte at most once even when nothing more can be cached.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sequential_read_of_a_file_bigger_than_the_cache_downloads_each_byte_once() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let data = pattern(4000);
+    let h = fx.put_file("/big", &data).await;
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    fx.cfg.cache_limit = 600; // two blocks: the file cannot be cached
+    fx.reopen_with_cold_cache();
+    let before = fx.storage.get_bytes();
+    let h = fx.vol.open_file("/big").unwrap();
+    let mut got = Vec::new();
+    for off in (0..data.len()).step_by(16) {
+        let n = 16.min(data.len() - off);
+        got.extend(fx.vol.read(h, off as u64, n).await.unwrap());
+    }
+    assert!(got == data, "content differs");
+    let downloaded = fx.storage.get_bytes() - before;
+    assert!(
+        downloaded <= data.len() as u64,
+        "downloaded {downloaded} bytes to read a {} byte file",
+        data.len()
+    );
+}
