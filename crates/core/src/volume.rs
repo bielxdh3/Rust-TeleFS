@@ -304,6 +304,9 @@ struct Inner<S> {
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
     /// Held while a node's parts are being uploaded (by the uploader or by a spilling writer).
     upload_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Cancelled when the node is deleted or replaced, so an upload of its parts that is in
+    /// flight stops at once instead of finishing a part nobody wants.
+    node_cancels: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
     remote: Semaphore,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
@@ -473,6 +476,7 @@ impl<S: RemoteStorage> Volume<S> {
                 next_handle: AtomicU64::new(1),
                 guards: Mutex::default(),
                 upload_locks: Mutex::default(),
+                node_cancels: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
                 reconcile_sweep_end: AtomicI64::new(0),
                 #[cfg(test)]
@@ -618,14 +622,34 @@ impl<S: RemoteStorage> Volume<S> {
         let mut st = lock(&guard);
         self.inner.catalog.delete(node.id)?;
         st.bump_all();
-        self.inner.cache.remove(node.id)
+        let removed = self.inner.cache.remove(node.id);
+        self.cancel_node(node.id);
+        removed
     }
 
     fn forget(&self, id: NodeId) -> Result<()> {
         let guard = self.guard(id);
         let mut st = lock(&guard);
         st.bump_all();
-        self.inner.cache.remove(id)
+        let removed = self.inner.cache.remove(id);
+        self.cancel_node(id);
+        removed
+    }
+
+    /// The token cancelled when this node is deleted or replaced.
+    fn node_cancel(&self, id: NodeId) -> Arc<CancellationToken> {
+        let mut map = lock(&self.inner.node_cancels);
+        if map.len() > 4096 {
+            map.retain(|_, t| Arc::strong_count(t) > 1);
+        }
+        map.entry(id).or_default().clone()
+    }
+
+    /// Stop every upload of this node that is in flight (it was deleted or replaced).
+    fn cancel_node(&self, id: NodeId) {
+        if let Some(token) = lock(&self.inner.node_cancels).remove(&id) {
+            token.cancel();
+        }
     }
 
     // ----- handles -----
@@ -1152,6 +1176,7 @@ impl<S: RemoteStorage> Volume<S> {
             self.inner.queue.requeue(id)?;
             return Ok(UploadOutcome::Cancelled);
         }
+        let node_cancel = self.node_cancel(id);
         let guard = self.guard(id);
         let snapshot = {
             let st = lock(&guard);
@@ -1329,10 +1354,18 @@ impl<S: RemoteStorage> Volume<S> {
                     self.inner.queue.requeue(id)?;
                     return Ok(UploadOutcome::Cancelled);
                 }
-                self.inner
-                    .storage
-                    .put_part_with_id(attempt.upload_id, remote_len, reader)
-                    .await?
+                let put =
+                    self.inner
+                        .storage
+                        .put_part_with_id(attempt.upload_id, remote_len, reader);
+                tokio::select! {
+                    biased;
+                    () = node_cancel.cancelled() => {
+                        drop(permit);
+                        return self.superseded(id);
+                    }
+                    put = put => put?,
+                }
             };
             let h = hashes
                 .lock()
@@ -1522,19 +1555,24 @@ impl<S: RemoteStorage> Volume<S> {
                     )?;
                     Ok(())
                 })?;
-                // Do not cancel this future once started: the remote may have committed a part
-                // or document before returning its reference. Persist that reference first.
-                match self
-                    .inner
-                    .storage
-                    .put_part_with_id_to(
-                        upload_namespace(&self.inner.catalog, &node)?,
-                        upload_id,
-                        remote_len,
-                        reader,
-                    )
-                    .await
-                {
+                // Only a deleted or replaced node cancels this future once started: the journal
+                // row (dispatched) stays, so a part the remote committed anyway is settled as
+                // obsolete by the reconciliation pass.
+                let put = self.inner.storage.put_part_with_id_to(
+                    upload_namespace(&self.inner.catalog, &node)?,
+                    upload_id,
+                    remote_len,
+                    reader,
+                );
+                let put = tokio::select! {
+                    biased;
+                    () = node_cancel.cancelled() => {
+                        drop(permit);
+                        return self.superseded(id);
+                    }
+                    put = put => put,
+                };
+                match put {
                     Ok(r) => r,
                     Err(e) if !e.transient && !was_pending => {
                         self.inner.db.tx_durable(|c| {

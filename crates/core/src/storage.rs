@@ -171,6 +171,8 @@ struct Inner {
     rules: Vec<Rule>,
     corrupt_gets: u32,
     latency: Duration,
+    /// Bytes per second an upload is paced to (0 = unlimited).
+    throughput: u64,
     max_part_size: Option<u64>,
     get_bytes: u64,
     inflight: [u64; 3],
@@ -263,6 +265,18 @@ impl MemoryStorage {
 
     pub fn set_latency(&self, d: Duration) {
         self.inner().latency = d;
+    }
+
+    /// Pace every upload to `bytes_per_sec` (a slow network); the wait is cancel-safe.
+    pub fn set_throughput(&self, bytes_per_sec: u64) {
+        self.inner().throughput = bytes_per_sec;
+    }
+
+    async fn pace(&self, bytes: u64) {
+        let rate = self.inner().throughput;
+        if rate > 0 {
+            tokio::time::sleep(Duration::from_secs_f64(bytes as f64 / rate as f64)).await;
+        }
     }
 
     /// Most simultaneous calls of `op` seen (meaningful with a latency set).
@@ -393,6 +407,7 @@ impl RemoteStorage for MemoryStorage {
                 "stream shorter than announced length",
             ));
         }
+        self.pace(n as u64).await;
         let mut i = self.inner();
         i.next_id += 1;
         let id = format!("mem-{}", i.next_id);
@@ -418,6 +433,7 @@ impl RemoteStorage for MemoryStorage {
                 "stream shorter than announced length",
             ));
         }
+        self.pace(n as u64).await;
         let mut i = self.inner();
         if let Some(remote) = i.upload_ids.get(&upload_id) {
             return match i.parts.get(&remote.0) {

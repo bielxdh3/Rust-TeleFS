@@ -27,6 +27,8 @@ pub fn is_drive_letter_mount(mount_point: &str) -> bool {
 pub enum Command {
     /// Run the volume's upload queue and answer `UPLOADS <n>`.
     Uploads,
+    /// Answer `PUTS <n>`: how many part uploads the remote has seen so far.
+    Puts,
     /// Unmount and exit; answer `BYE drained=<bool> left=<n>`.
     Quit,
     Unknown(String),
@@ -35,6 +37,7 @@ pub enum Command {
 pub fn parse_command(line: &str) -> Command {
     match line.trim() {
         "uploads" => Command::Uploads,
+        "puts" => Command::Puts,
         "quit" => Command::Quit,
         other => Command::Unknown(other.to_owned()),
     }
@@ -94,6 +97,7 @@ mod tests {
     fn commands_and_bye_round_trip() {
         assert_eq!(parse_command("uploads\r\n"), Command::Uploads);
         assert_eq!(parse_command(" quit "), Command::Quit);
+        assert_eq!(parse_command("puts"), Command::Puts);
         assert_eq!(parse_command("rm -rf"), Command::Unknown("rm -rf".into()));
         assert_eq!(parse_bye(&format_bye(true, 0)), Some((true, 0)));
         assert_eq!(parse_bye(&format_bye(false, 3)), Some((false, 3)));

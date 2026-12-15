@@ -8,6 +8,9 @@
 use super::dirty::Backoff;
 use super::*;
 
+/// Largest part uploaded while its blocks live in RAM.
+const MEMORY_STAGING_PART_CAP: u64 = 32 << 20;
+
 /// What one attempt to upload a part early did.
 enum Spilled {
     Uploaded,
@@ -42,6 +45,11 @@ impl<S: RemoteStorage> Volume<S> {
         if let Some(limit) = self.inner.cfg.staging_limit {
             let r = self.inner.cfg.block_size.max(1);
             ps = ps.min(limit / 2);
+            if self.inner.cfg.memory_staging {
+                // A writer blocked on a full RAM buffer waits for a whole part to be confirmed;
+                // small parts keep that wait (and so the latency of a cancelled copy) short.
+                ps = ps.min(MEMORY_STAGING_PART_CAP);
+            }
             ps = (ps / r).max(1) * r;
         }
         (overhead, bs, ps)
@@ -142,6 +150,8 @@ impl<S: RemoteStorage> Volume<S> {
     async fn spill_one(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
         let upload_lock = self.upload_lock(id);
         let _uploading = upload_lock.lock().await;
+        // taken before the plan, so a delete from here on cannot slip past the upload
+        let node_cancel = self.node_cancel(id);
         let (overhead, bs, ps) = self.part_geometry();
         let guard = self.guard(id);
         let plan = {
@@ -233,16 +243,19 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        let put = self
-            .inner
-            .storage
-            .put_part_with_id_to(
-                upload_namespace(&self.inner.catalog, &node)?,
-                upload_id,
-                remote_len,
-                reader,
-            )
-            .await;
+        // A deleted or replaced file stops its in-flight part at once; the journal row stays so
+        // a part the remote committed anyway is settled by the reconciliation pass.
+        let put = self.inner.storage.put_part_with_id_to(
+            upload_namespace(&self.inner.catalog, &node)?,
+            upload_id,
+            remote_len,
+            reader,
+        );
+        let put = tokio::select! {
+            biased;
+            () = node_cancel.cancelled() => return Ok(Spilled::Superseded),
+            put = put => put,
+        };
         let remote = match put {
             Ok(r) => r,
             Err(e) => {
