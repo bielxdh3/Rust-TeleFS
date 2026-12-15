@@ -26,11 +26,3 @@ The selected language and Windows sign-in choice are saved in
 `start_with_windows` (`true` or `false`), alongside the other UI preferences.
 When `TELEFS_DATA_DIR` is set, the UI uses `ui-settings.json` in that directory.
 Run telefs-agent.exe with --data-dir to select a portable data directory.
-
-Legacy backup is an explicit, copy-only operation. Preview sanitized settings:
-  telefs-agent.exe --backup-legacy-from <legacy-data-dir> --backup-legacy-to <new-backup-dir>
-Copy only after reviewing the preview:
-  telefs-agent.exe --backup-legacy-from <legacy-data-dir> --backup-legacy-to <new-backup-dir> --confirm-copy
-The confirmed run prints its current plan again and waits for `COPY` before writing.
-The backup filters credentials, sessions, channels, indexes, caches, and remote
-state. It never imports the backup or changes the legacy source.

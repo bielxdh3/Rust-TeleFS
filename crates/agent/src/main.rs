@@ -1,8 +1,7 @@
 //! `telefs-agent.exe`: the per-user background process.
 //!
 //! Usage: `telefs-agent [--data-dir DIR] [--pipe-name NAME]`, `--shutdown`, `--set-creds` (reads api_id and
-//! api_hash from two stdin lines and stores them with DPAPI), or
-//! `--backup-legacy-from DIR --backup-legacy-to DIR [--confirm-copy]` (sanitized copy only).
+//! api_hash from two stdin lines and stores them with DPAPI).
 
 #[cfg(not(windows))]
 fn main() {
@@ -17,7 +16,7 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
-    use std::io::{self, Write};
+    use std::io;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
@@ -41,7 +40,6 @@ mod app {
         pipe_name: Option<String>,
         shutdown: bool,
         set_creds: bool,
-        legacy_backup: Option<(PathBuf, PathBuf, bool)>,
     }
 
     fn parse() -> Result<Args, String> {
@@ -54,11 +52,7 @@ mod app {
             pipe_name: None,
             shutdown: false,
             set_creds: false,
-            legacy_backup: None,
         };
-        let mut backup_from = None;
-        let mut backup_to = None;
-        let mut confirm_copy = false;
         let mut it = args;
         while let Some(k) = it.next() {
             match k.as_str() {
@@ -68,35 +62,11 @@ mod app {
                 "--pipe-name" => a.pipe_name = Some(it.next().ok_or("--pipe-name needs a value")?),
                 "--shutdown" => a.shutdown = true,
                 "--set-creds" => a.set_creds = true,
-                "--backup-legacy-from" => {
-                    backup_from = Some(PathBuf::from(
-                        it.next().ok_or("--backup-legacy-from needs a value")?,
-                    ))
-                }
-                "--backup-legacy-to" => {
-                    backup_to = Some(PathBuf::from(
-                        it.next().ok_or("--backup-legacy-to needs a value")?,
-                    ))
-                }
-                "--confirm-copy" => confirm_copy = true,
                 other => return Err(format!("unknown argument {other}")),
             }
         }
-        if a.shutdown
-            && (a.set_creds || backup_from.is_some() || backup_to.is_some() || confirm_copy)
-        {
+        if a.shutdown && a.set_creds {
             return Err("--shutdown cannot be combined with other commands".into());
-        }
-        if backup_from.is_some() || backup_to.is_some() || confirm_copy {
-            if a.data_dir.is_some() || a.pipe_name.is_some() || a.set_creds {
-                return Err("legacy backup cannot be combined with other commands".into());
-            }
-            let (Some(from), Some(to)) = (backup_from, backup_to) else {
-                return Err(
-                    "legacy backup needs both --backup-legacy-from and --backup-legacy-to".into(),
-                );
-            };
-            a.legacy_backup = Some((from, to, confirm_copy));
         }
         Ok(a)
     }
@@ -145,43 +115,6 @@ mod app {
         };
         if args.shutdown {
             return run_shutdown(args);
-        }
-        if let Some((source, destination, confirm_copy)) = args.legacy_backup {
-            let plan = match telefs_agent::distribution::preview_legacy_backup(&source) {
-                Ok(plan) => plan,
-                Err(e) => {
-                    eprintln!("cannot preview legacy data: {e}");
-                    return 1;
-                }
-            };
-            println!("Sanitized legacy settings selected for a copy-only backup:");
-            for file in &plan.files {
-                println!("{}  {}", file.blake3, file.relative_path.display());
-            }
-            println!("The source will not be changed and this backup will not be imported.");
-            if !confirm_copy {
-                println!("Preview only. Add --confirm-copy to write the backup.");
-                return 0;
-            }
-            print!("Type COPY to confirm this exact preview: ");
-            let _ = std::io::stdout().flush();
-            let mut confirmation = String::new();
-            if std::io::stdin().read_line(&mut confirmation).is_err()
-                || confirmation.trim() != "COPY"
-            {
-                eprintln!("legacy backup cancelled; no files were copied");
-                return 2;
-            }
-            return match telefs_agent::distribution::copy_legacy_backup(&plan, &destination, true) {
-                Ok(report) => {
-                    println!("Copied {} sanitized settings files.", report.files.len());
-                    0
-                }
-                Err(e) => {
-                    eprintln!("cannot create legacy backup: {e}");
-                    1
-                }
-            };
         }
         let Some(paths) = Paths::resolve(args.data_dir) else {
             eprintln!("cannot determine the data directory (set --data-dir or APPDATA)");
