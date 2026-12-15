@@ -720,6 +720,18 @@ pub static PT_B: &[(&str, &str)] = &[
         "Esse volume foi gravado por uma versão mais recente",
     ),
     ("unmount the drive first", "Desmonte o drive primeiro"),
+    (
+        "pending writes are still in memory; save them to disk before removing the drive",
+        "Ainda há gravações na memória; salve-as no disco antes de remover o drive",
+    ),
+    (
+        "Pending writes remain in memory after an unsuccessful unmount. Keep TeleFS open and retry unmount before mounting again.",
+        "As gravações pendentes continuam na memória após uma desmontagem sem sucesso. Mantenha o TeleFS aberto e tente desmontar novamente antes de montar o drive.",
+    ),
+    (
+        "save pending writes to disk before changing encryption",
+        "Salve as gravações pendentes no disco antes de alterar a criptografia",
+    ),
     ("the drive is not mounted", "O drive não está montado"),
     (
         "unmount the drive before changing encryption",
@@ -738,6 +750,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "unmount the drive before restoring",
         "Desmonte o drive antes de restaurar",
     ),
+    (
+        "save pending writes to disk before restoring the catalog",
+        "Salve as gravações pendentes no disco antes de restaurar o catálogo",
+    ),
     ("unlock the drive first", "Desbloqueie o drive primeiro"),
     (
         "an interrupted catalog restore must be recovered by restarting the agent",
@@ -755,6 +771,10 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "the unmount is still in progress (files may be open); unmount again to wait for it",
         "A desmontagem ainda está em andamento (talvez haja arquivos abertos); solicite outra desmontagem e aguarde",
+    ),
+    (
+        "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.",
+        "Não foi possível salvar no disco as gravações pendentes da memória. As alterações continuam apenas na memória; mantenha o TeleFS aberto, resolva o problema no disco e tente desmontar novamente.",
     ),
     (
         "the drive is not encrypted",
@@ -803,14 +823,22 @@ pub static PT_B: &[(&str, &str)] = &[
         "Se faltar luz durante uma cópia, você precisa copiá-la de novo.",
     ),
     (
-        "Uses up to {} MB of memory.",
-        "Usa até {} MB de memória.",
+        "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.",
+        "Usa até {} MB de memória no buffer da cópia, mais 1 MB por envio ativo.",
+    ),
+    ("Safer if power fails", "Mais seguro contra queda de luz"),
+    (
+        "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
+        "As alterações vão primeiro para o disco e gastam mais o SSD. Após um desligamento repentino, talvez você precise manter ou refazer a cópia.",
     ),
     (
-        "Safer if power fails: your copy is not lost, but uses more SSD storage.",
-        "Mais seguro contra queda de luz: a cópia não se perde, mas gasta mais espaço do SSD.",
+        "Uses up to 1 MB of memory per active upload.",
+        "Usa até 1 MB de memória por envio ativo.",
     ),
-    ("Uses up to 1 MB of memory.", "Usa até 1 MB de memória."),
+    (
+        "Takes effect the next time you mount a drive. Pending uploads keep their current mode.",
+        "Vale quando você montar o drive novamente. Envios pendentes mantêm o modo atual.",
+    ),
     ("RAM buffer limit", "Limite de memória"),
     (
         "The write-mode setting applies the next time a drive is mounted.",

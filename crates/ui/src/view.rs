@@ -1879,7 +1879,7 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     .strong(),
                 );
                 ui.label(tf!(
-                    "Uses up to {} MB of memory.",
+                    "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.",
                     model.prefs.write_buffer_mb
                 ));
             });
@@ -1887,11 +1887,21 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             ui.radio_value(
                 &mut mode,
                 telefs_ipc::protocol::WriteMode::SaferPowerLoss,
-                tr("Safer if power fails: your copy is not lost, but uses more SSD storage."),
+                tr("Safer if power fails"),
             );
             ui.indent("safer-write-details", |ui| {
-                ui.label(tr("Uses up to 1 MB of memory."));
+                ui.label(
+                    egui::RichText::new(tr(
+                        "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
+                    ))
+                    .color(palette.danger),
+                );
+                ui.label(tr("Uses up to 1 MB of memory per active upload."));
             });
+            ui.add_space(theme::space::S);
+            ui.label(tr(
+                "Takes effect the next time you mount a drive. Pending uploads keep their current mode.",
+            ));
             ui.add_space(theme::space::S);
             if mode == telefs_ipc::protocol::WriteMode::SaveSsd {
                 egui::ComboBox::from_label(tr("RAM buffer limit"))
@@ -3933,11 +3943,14 @@ mod tests {
 
         harness.get_by_label("Save my SSD: your drive lasts longer.");
         harness.get_by_label("If power goes out during a copy, you must copy it again.");
-        harness.get_by_label("Uses up to 96 MB of memory.");
         harness.get_by_label(
-            "Safer if power fails: your copy is not lost, but uses more SSD storage.",
+            "Uses up to 96 MB of memory for the copy buffer, plus 1 MB per active upload.",
         );
-        harness.get_by_label("Uses up to 1 MB of memory.");
+        harness.get_by_label("Safer if power fails");
+        harness.get_by_label(
+            "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
+        );
+        harness.get_by_label("Uses up to 1 MB of memory per active upload.");
     }
 
     #[test]

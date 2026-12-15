@@ -3,6 +3,8 @@
 !include "MUI2.nsh"
 !include "Sections.nsh"
 !include "StrFunc.nsh"
+!include "FileFunc.nsh"
+!include "WinMessages.nsh"
 !include "nsDialogs.nsh"
 ${StrStr}
 
@@ -21,6 +23,15 @@ OutFile "${OUTPUT_DIR}\TeleFS-Setup-x64-${VERSION}-unsigned.exe"
 InstallDir ""
 RequestExecutionLevel user
 Var UiSettingsFile
+Var WriteMode
+Var WriteBufferMb
+Var WriteModeNextButton
+Var WriteModeSaveRadio
+Var WriteModeSaferRadio
+Var WriteModeWarning
+Var WriteModeWarningFont
+Var WriteModeSafeDetails
+Var WriteModeSafeDetailsFont
 
 !define MUI_ABORTWARNING
 !define MUI_LANGDLL_ALWAYSSHOW
@@ -31,6 +42,7 @@ Var UiSettingsFile
 !define MUI_LANGDLL_WINDOWTITLE "TeleFS Setup / Instalação do TeleFS"
 !define MUI_LANGDLL_INFO "Select the installer language / Selecione o idioma do instalador:"
 !insertmacro MUI_PAGE_WELCOME
+Page custom WriteModePageCreate WriteModePageLeave
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
@@ -53,8 +65,28 @@ LangString MSG_INSTALL_UI_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not close it
 LangString MSG_INSTALL_UI_STOP_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu fechar a janela do aplicativo. Feche-a e tente atualizar novamente; nenhum arquivo foi substituído."
 LangString MSG_INSTALL_AGENT_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not stop its running agent. No files were replaced; close TeleFS and retry the update."
 LangString MSG_INSTALL_AGENT_STOP_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu parar o agente em execução. Nenhum arquivo foi substituído; feche o TeleFS e tente atualizar novamente."
-LangString MSG_PREFS_SAVE_FAILED ${LANG_ENGLISH} "TeleFS could not save the selected language and startup preference. Setup stopped; run it again to retry."
-LangString MSG_PREFS_SAVE_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu salvar o idioma e a preferência de inicialização. A instalação foi interrompida; execute-a novamente para tentar outra vez."
+LangString MSG_PREFS_SAVE_FAILED ${LANG_ENGLISH} "TeleFS could not save the selected preferences. Setup stopped; run it again to retry."
+LangString MSG_PREFS_SAVE_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu salvar as preferências selecionadas. A instalação foi interrompida; execute-a novamente para tentar outra vez."
+LangString MSG_BAD_WRITE_MODE ${LANG_ENGLISH} "Choose /MODE=save_ssd or /MODE=safer_power_loss for a silent install."
+LangString MSG_BAD_WRITE_MODE ${LANG_PORTUGUESEBR} "Para instalar em silêncio, escolha /MODE=save_ssd ou /MODE=safer_power_loss."
+LangString WM_PAGE_TITLE ${LANG_ENGLISH} "Choose how file copies are saved"
+LangString WM_PAGE_TITLE ${LANG_PORTUGUESEBR} "Escolha como as cópias de arquivos serão salvas"
+LangString WM_SAVE_TITLE ${LANG_ENGLISH} "Save my SSD: your drive lasts longer."
+LangString WM_SAVE_TITLE ${LANG_PORTUGUESEBR} "Poupar meu SSD: seu disco dura mais."
+LangString WM_SAVE_POWER_WARNING ${LANG_ENGLISH} "If power goes out during a copy, you must copy it again."
+LangString WM_SAVE_POWER_WARNING ${LANG_PORTUGUESEBR} "Se faltar luz durante uma cópia, você precisa copiá-la de novo."
+LangString WM_SAVE_RAM_PREFIX ${LANG_ENGLISH} "Uses up to"
+LangString WM_SAVE_RAM_PREFIX ${LANG_PORTUGUESEBR} "Usa até"
+LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} "MB of memory for the copy buffer, plus 1 MB per active upload."
+LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória no buffer da cópia, mais 1 MB por envio ativo."
+LangString WM_SAFE_TITLE ${LANG_ENGLISH} "Safer if power fails"
+LangString WM_SAFE_TITLE ${LANG_PORTUGUESEBR} "Mais seguro contra queda de luz"
+LangString WM_SAFE_DETAILS ${LANG_ENGLISH} "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy."
+LangString WM_SAFE_DETAILS ${LANG_PORTUGUESEBR} "As alterações vão primeiro para o disco e gastam mais o SSD. Após um desligamento repentino, talvez você precise manter ou refazer a cópia."
+LangString WM_SAFE_RAM ${LANG_ENGLISH} "Uses up to 1 MB of memory per active upload."
+LangString WM_SAFE_RAM ${LANG_PORTUGUESEBR} "Usa até 1 MB de memória por envio ativo."
+LangString WM_APPLIES ${LANG_ENGLISH} "Takes effect the next time you mount a drive. Pending uploads keep their current mode."
+LangString WM_APPLIES ${LANG_PORTUGUESEBR} "Vale quando você montar o drive novamente. Envios pendentes mantêm o modo atual."
 LangString UN_PAGE_TITLE ${LANG_ENGLISH} "User data"
 LangString UN_PAGE_TITLE ${LANG_PORTUGUESEBR} "Dados do usuário"
 LangString UN_PAGE_SUBTITLE ${LANG_ENGLISH} "Choose whether to keep the shared TeleFS user data."
@@ -150,13 +182,73 @@ Function SaveInstallerPreferences
     StrCpy $1 "pt-BR"
   ${EndIf}
   ClearErrors
-  ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2"' $3
+  ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2" "$WriteMode" "$WriteBufferMb"' $3
   IfErrors installer_preferences_failed
   StrCmp $3 0 installer_preferences_saved installer_preferences_failed
 installer_preferences_failed:
   MessageBox MB_ICONSTOP|MB_OK "$(MSG_PREFS_SAVE_FAILED)"
   Abort
 installer_preferences_saved:
+FunctionEnd
+
+Function WriteModePageCreate
+  StrCpy $WriteMode ""
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+
+  ${NSD_CreateLabel} 0u 0u 100% 16u "$(WM_PAGE_TITLE)"
+  Pop $0
+  ${NSD_CreateFirstRadioButton} 0u 17u 100% 16u "$(WM_SAVE_TITLE)"
+  Pop $WriteModeSaveRadio
+  ${NSD_Uncheck} $WriteModeSaveRadio
+  ${NSD_OnClick} $WriteModeSaveRadio WriteModeSelectSaveSsd
+  ${NSD_CreateLabel} 18u 33u 96% 14u "$(WM_SAVE_RAM_PREFIX) $WriteBufferMb $(WM_SAVE_RAM_SUFFIX)"
+  Pop $0
+  ${NSD_CreateLabel} 18u 48u 96% 20u "$(WM_SAVE_POWER_WARNING)"
+  Pop $WriteModeWarning
+  SetCtlColors $WriteModeWarning "FF0000" "FFFFFF"
+  CreateFont $WriteModeWarningFont "Segoe UI" 9 700
+  SendMessage $WriteModeWarning ${WM_SETFONT} $WriteModeWarningFont 1
+
+  ${NSD_CreateAdditionalRadioButton} 0u 70u 100% 16u "$(WM_SAFE_TITLE)"
+  Pop $WriteModeSaferRadio
+  ${NSD_Uncheck} $WriteModeSaferRadio
+  ${NSD_OnClick} $WriteModeSaferRadio WriteModeSelectSafer
+  ${NSD_CreateLabel} 18u 86u 96% 30u "$(WM_SAFE_DETAILS)"
+  Pop $WriteModeSafeDetails
+  SetCtlColors $WriteModeSafeDetails "FF0000" "FFFFFF"
+  CreateFont $WriteModeSafeDetailsFont "Segoe UI" 9 700
+  SendMessage $WriteModeSafeDetails ${WM_SETFONT} $WriteModeSafeDetailsFont 1
+  ${NSD_CreateLabel} 18u 116u 96% 12u "$(WM_SAFE_RAM)"
+  Pop $0
+  ${NSD_CreateLabel} 0u 129u 100% 11u "$(WM_APPLIES)"
+  Pop $0
+
+  GetDlgItem $WriteModeNextButton $HWNDPARENT 1
+  EnableWindow $WriteModeNextButton 0
+  ${NSD_SetFocus} $WriteModeSaveRadio
+  nsDialogs::Show
+FunctionEnd
+
+Function WriteModePageLeave
+  StrCmp $WriteMode "" 0 write_mode_page_leave_done
+  Abort
+write_mode_page_leave_done:
+FunctionEnd
+
+Function WriteModeSelectSaveSsd
+  Pop $0
+  StrCpy $WriteMode "save_ssd"
+  EnableWindow $WriteModeNextButton 1
+FunctionEnd
+
+Function WriteModeSelectSafer
+  Pop $0
+  StrCpy $WriteMode "safer_power_loss"
+  EnableWindow $WriteModeNextButton 1
 FunctionEnd
 
 Section -ClearAutostartIfUnchecked
@@ -232,6 +324,35 @@ autostart_disable:
     SectionSetFlags ${SecAutostart} $2
   ${EndIf}
 autostart_done:
+  StrCpy $WriteBufferMb "64"
+  Push $UiSettingsFile
+  Call ReadWriteBufferPreference
+  Pop $WriteBufferMb
+  IfSilent silent_write_mode_setup interactive_write_mode_setup
+interactive_write_mode_setup:
+  StrCpy $WriteMode ""
+  Goto write_mode_init_done
+silent_write_mode_setup:
+  StrCpy $WriteMode ""
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/MODE=" $WriteMode
+  IfErrors write_mode_from_preferences
+  StrCmp $WriteMode "save_ssd" write_mode_ready
+  StrCmp $WriteMode "safer_power_loss" write_mode_ready
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_BAD_WRITE_MODE)"
+  Abort
+write_mode_from_preferences:
+  Push $UiSettingsFile
+  Call ReadWriteModePreference
+  Pop $WriteMode
+  StrCmp $WriteMode "" write_mode_default
+  Goto write_mode_ready
+write_mode_default:
+  StrCpy $WriteMode "save_ssd"
+  Goto write_mode_ready
+write_mode_ready:
+write_mode_init_done:
 FunctionEnd
 
 Function ReadLanguagePreference
@@ -308,6 +429,107 @@ read_startup_preference_true_compact:
 read_startup_preference_close:
   FileClose $R2
 read_startup_preference_done:
+  Push $R1
+FunctionEnd
+
+Function ReadWriteBufferPreference
+  Pop $R0
+  StrCpy $R1 "64"
+  IfFileExists "$R0" 0 read_write_buffer_done
+  FileOpen $R2 "$R0" r
+  IfErrors read_write_buffer_done
+read_write_buffer_loop:
+  ClearErrors
+  FileRead $R2 $R3
+  IfErrors read_write_buffer_close
+  ${StrStr} $R4 $R3 "$\"write_buffer_mb$\""
+  StrCmp $R4 "" read_write_buffer_loop
+  ; The quoted key is 17 characters and its colon is at offset 17; value starts at 18.
+  StrCpy $R5 $R4 "" 18
+  StrCpy $R6 ""
+read_write_buffer_digits:
+  StrCpy $R7 $R5 1
+  StrCmp $R7 "" read_write_buffer_validate
+  StrCmp $R7 "," read_write_buffer_validate
+  StrCmp $R7 "}" read_write_buffer_validate
+  StrCmp $R7 "$\r" read_write_buffer_validate
+  StrCmp $R7 "$\n" read_write_buffer_validate
+  StrCmp $R7 " " read_write_buffer_advance
+  StrCmp $R7 "$\t" read_write_buffer_advance
+  StrCmp $R7 "0" read_write_buffer_append
+  StrCmp $R7 "1" read_write_buffer_append
+  StrCmp $R7 "2" read_write_buffer_append
+  StrCmp $R7 "3" read_write_buffer_append
+  StrCmp $R7 "4" read_write_buffer_append
+  StrCmp $R7 "5" read_write_buffer_append
+  StrCmp $R7 "6" read_write_buffer_append
+  StrCmp $R7 "7" read_write_buffer_append
+  StrCmp $R7 "8" read_write_buffer_append
+  StrCmp $R7 "9" read_write_buffer_append
+  Goto read_write_buffer_invalid
+read_write_buffer_append:
+  StrCpy $R6 "$R6$R7"
+read_write_buffer_advance:
+  StrCpy $R5 $R5 "" 1
+  Goto read_write_buffer_digits
+read_write_buffer_validate:
+  StrCmp $R6 "" read_write_buffer_close
+  IntOp $R8 $R6 + 0
+  IntCmp $R8 8 read_write_buffer_min read_write_buffer_min read_write_buffer_compare_max
+read_write_buffer_min:
+  StrCpy $R8 8
+  Goto read_write_buffer_set
+read_write_buffer_compare_max:
+  IntCmp $R8 256 read_write_buffer_set read_write_buffer_set read_write_buffer_max
+read_write_buffer_max:
+  StrCpy $R8 256
+read_write_buffer_set:
+  StrCpy $R1 $R8
+  Goto read_write_buffer_close
+read_write_buffer_invalid:
+  StrCpy $R1 "64"
+read_write_buffer_close:
+  FileClose $R2
+read_write_buffer_done:
+  Push $R1
+FunctionEnd
+
+Function ReadWriteModePreference
+  Pop $R0
+  StrCpy $R1 ""
+  IfFileExists "$R0" 0 read_write_mode_done
+  FileOpen $R2 "$R0" r
+  IfErrors read_write_mode_done
+read_write_mode_loop:
+  ClearErrors
+  FileRead $R2 $R3
+  IfErrors read_write_mode_close
+  StrCpy $R4 "$\"write_mode$\": $\"save_ssd$\""
+  ${StrStr} $R5 $R3 $R4
+  StrCmp $R5 "" read_write_mode_save_compact
+  StrCpy $R1 "save_ssd"
+  Goto read_write_mode_close
+read_write_mode_save_compact:
+  StrCpy $R4 "$\"write_mode$\":$\"save_ssd$\""
+  ${StrStr} $R5 $R3 $R4
+  StrCmp $R5 "" read_write_mode_safe
+  StrCpy $R1 "save_ssd"
+  Goto read_write_mode_close
+read_write_mode_safe:
+  StrCpy $R4 "$\"write_mode$\": $\"safer_power_loss$\""
+  ${StrStr} $R5 $R3 $R4
+  StrCmp $R5 "" read_write_mode_safe_compact
+  StrCpy $R1 "safer_power_loss"
+  Goto read_write_mode_close
+read_write_mode_safe_compact:
+  StrCpy $R4 "$\"write_mode$\":$\"safer_power_loss$\""
+  ${StrStr} $R5 $R3 $R4
+  StrCmp $R5 "" read_write_mode_loop
+  StrCpy $R1 "safer_power_loss"
+  Goto read_write_mode_close
+read_write_mode_close:
+  FileClose $R2
+read_write_mode_done:
   Push $R1
 FunctionEnd
 
