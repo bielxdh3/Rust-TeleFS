@@ -410,6 +410,13 @@ fn interactive_write_mode_page_requires_an_explicit_choice() {
         .split_once("FunctionEnd")
         .unwrap()
         .0;
+    let leave = installer
+        .split_once("Function WriteModePageLeave")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
     let save_click = installer
         .split_once("Function WriteModeSelectSaveSsd")
         .unwrap()
@@ -435,6 +442,8 @@ fn interactive_write_mode_page_requires_an_explicit_choice() {
     assert!(create.contains("${NSD_SetFocus} $WriteModeSaveRadio"));
     assert!(create.contains("GetDlgItem $WriteModeNextButton $HWNDPARENT 1"));
     assert!(create.contains("EnableWindow $WriteModeNextButton 0"));
+    assert!(leave.contains("StrCmp $WriteMode \"\" 0 write_mode_page_leave_done"));
+    assert!(leave.contains("Abort"));
     assert!(save_click.contains("StrCpy $WriteMode \"save_ssd\""));
     assert!(safe_click.contains("StrCpy $WriteMode \"safer_power_loss\""));
     assert!(save_click.trim_start().starts_with("Pop $0"));

@@ -3949,6 +3949,91 @@ mod tests {
     }
 
     #[test]
+    fn write_mode_radios_are_reachable_and_operable_with_the_keyboard() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaferPowerLoss;
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+
+        let save_label = "Save my SSD: your drive lasts longer.";
+        let safe_label = "Safer if power fails";
+        let save = harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, save_label);
+        let safe = harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, safe_label);
+        assert_eq!(
+            save.accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::False)
+        );
+        assert_eq!(
+            safe.accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+
+        let mut reached_save = false;
+        for _ in 0..40 {
+            if harness
+                .get_by_role_and_label(egui::accesskit::Role::RadioButton, save_label)
+                .is_focused()
+            {
+                reached_save = true;
+                break;
+            }
+            harness.key_press(egui::Key::Tab);
+            harness.run();
+        }
+        assert!(reached_save, "Tab must reach the SSD-saving radio choice");
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(4);
+
+        assert_eq!(
+            harness.state().model.prefs.write_mode,
+            telefs_ipc::protocol::WriteMode::SaveSsd
+        );
+        assert!(harness.state().actions.contains(&Action::SetWriteMode(
+            telefs_ipc::protocol::WriteMode::SaveSsd
+        )));
+        assert_eq!(
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::RadioButton, save_label)
+                .accesskit_node()
+                .toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        harness.get_by_role_and_label(egui::accesskit::Role::ComboBox, "RAM buffer limit");
+    }
+
+    #[test]
+    fn ram_buffer_limit_can_be_changed_with_the_keyboard() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+        state.model.prefs.write_buffer_mb = 64;
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::ComboBox, "RAM buffer limit")
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "96 MB")
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run_steps(4);
+
+        assert_eq!(harness.state().model.prefs.write_buffer_mb, 96);
+        assert!(
+            harness
+                .state()
+                .actions
+                .contains(&Action::SetWriteBufferMb(96))
+        );
+    }
+
+    #[test]
     fn every_page_title_and_tray_entry_changes_language() {
         let mut state = pt(logged_in_ui());
         state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
