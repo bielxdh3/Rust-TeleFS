@@ -642,6 +642,16 @@ impl Model {
             .collect()
     }
 
+    /// `(mounted, configured)` drives from the live list.
+    pub fn drive_counts(&self) -> (usize, usize) {
+        let mounted = self
+            .drives
+            .iter()
+            .filter(|d| d.state == DriveState::Mounted)
+            .count();
+        (mounted, self.drives.len())
+    }
+
     pub fn drive(&self, id: &str) -> Option<&DriveInfo> {
         self.drives.iter().find(|d| d.id == id)
     }
