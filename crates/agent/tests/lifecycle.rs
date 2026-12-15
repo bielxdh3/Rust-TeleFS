@@ -3689,3 +3689,38 @@ async fn an_import_needs_a_mounted_drive_a_readable_source_and_can_be_cancelled(
     ));
     fx.agent.shutdown().await;
 }
+
+#[tokio::test]
+async fn clear_cache_needs_a_mounted_drive_and_reports_the_freed_bytes() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    let error = fx
+        .agent
+        .handle(RequestBody::ClearCache {
+            drive: d.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("mount"), "{}", error.message);
+    mount(&fx.agent, &d.id).await;
+    assert_eq!(
+        ok(
+            &fx.agent,
+            RequestBody::ClearCache {
+                drive: d.id.clone()
+            }
+        )
+        .await,
+        ResponseBody::CacheCleared { freed_bytes: 0 }
+    );
+    let missing = fx
+        .agent
+        .handle(RequestBody::ClearCache {
+            drive: "nope".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    fx.agent.shutdown().await;
+}

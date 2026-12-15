@@ -2755,6 +2755,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 vol.resolve_unverified(&path, keep).map_err(core_err)?;
                 Ok(ResponseBody::Ack)
             }
+            ClearCache { drive } => {
+                let d = self.need_drive(&drive)?;
+                let vol = d.run.lock().await.volume.clone().ok_or_else(|| {
+                    err(
+                        ErrorCode::Conflict,
+                        "mount the drive first to clear its cache",
+                    )
+                })?;
+                let freed_bytes = tokio::task::spawn_blocking(move || vol.clear_read_cache())
+                    .await
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+                    .map_err(core_err)?;
+                Ok(ResponseBody::CacheCleared { freed_bytes })
+            }
             GetCacheOptions { drive } => {
                 let d = self.need_drive(&drive)?;
                 let limit = lock(&d.rec).options.cache_limit;
