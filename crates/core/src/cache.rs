@@ -84,14 +84,19 @@ pub struct CacheStats {
 struct MemoryStaging {
     blocks: HashMap<(NodeId, u64), Vec<u8>>,
     bytes: u64,
+    limit: u64,
     stats: Arc<WriteBufferStats>,
 }
 
+#[cfg(test)]
+type CacheTestHook = Arc<dyn Fn(&'static str) + Send + Sync>;
+
 impl MemoryStaging {
-    fn new(stats: Arc<WriteBufferStats>) -> Self {
+    fn new(stats: Arc<WriteBufferStats>, limit: u64) -> Self {
         Self {
             blocks: HashMap::new(),
             bytes: 0,
+            limit,
             stats,
         }
     }
@@ -104,6 +109,10 @@ impl MemoryStaging {
     ) -> Result<()> {
         if let Some(block) = self.blocks.get_mut(&key) {
             let old_capacity = block.capacity() as u64;
+            let projected = self.bytes - old_capacity + old_capacity.max(len as u64);
+            if projected > self.limit {
+                return Err(CoreError::NoSpace);
+            }
             if len < block.len() {
                 block.truncate(len);
                 block.shrink_to_fit();
@@ -119,11 +128,17 @@ impl MemoryStaging {
             return Ok(());
         }
 
+        if self.bytes.saturating_add(len as u64) > self.limit {
+            return Err(CoreError::NoSpace);
+        }
         let mut block = Vec::new();
         block
             .try_reserve_exact(len)
             .map_err(|_| CoreError::NoSpace)?;
         block.resize(len, 0);
+        if self.bytes.saturating_add(block.capacity() as u64) > self.limit {
+            return Err(CoreError::NoSpace);
+        }
         if let Some(initial) = initial {
             let n = len.min(initial.len());
             block[..n].copy_from_slice(&initial[..n]);
@@ -213,6 +228,8 @@ pub struct Cache {
     wrote_staging: std::sync::atomic::AtomicU64,
     memory_staging: Option<Arc<Mutex<MemoryStaging>>>,
     memory_peak_bytes: AtomicU64,
+    #[cfg(test)]
+    test_hook: Mutex<Option<CacheTestHook>>,
 }
 
 fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
@@ -251,6 +268,8 @@ impl Cache {
             wrote_staging: Default::default(),
             memory_staging: None,
             memory_peak_bytes: Default::default(),
+            #[cfg(test)]
+            test_hook: Mutex::new(None),
         };
         cache.purge_quarantine();
         let on_disk: HashSet<String> = std::fs::read_dir(&cache.dir)?
@@ -319,9 +338,35 @@ impl Cache {
         self
     }
 
+    #[cfg(test)]
+    fn set_test_hook(&self, hook: impl Fn(&'static str) + Send + Sync + 'static) {
+        *self
+            .test_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(hook));
+    }
+
+    fn test_hook(&self, point: &'static str) {
+        #[cfg(test)]
+        let hook = self
+            .test_hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook(point);
+        }
+        #[cfg(not(test))]
+        let _ = point;
+    }
+
     /// Keep dirty write blocks in a bounded RAM store instead of the cache file.
     pub(crate) fn with_memory_staging(mut self, stats: Arc<WriteBufferStats>) -> Self {
-        self.memory_staging = Some(Arc::new(Mutex::new(MemoryStaging::new(stats))));
+        self.memory_staging = Some(Arc::new(Mutex::new(MemoryStaging::new(
+            stats,
+            self.staging_limit,
+        ))));
         self
     }
 
@@ -483,6 +528,7 @@ impl Cache {
         c.execute("DELETE FROM dirty_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM cache_entries WHERE node = ?1", [node as i64])?;
         if let Some(staging) = &self.memory_staging {
+            self.test_hook("drop.database_locked");
             staging
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -818,6 +864,10 @@ impl Cache {
     /// re-account the entry for a logical length of `size`. Fails with `NoSpace`, changing
     /// nothing, when the shared limit or the staging limit would be exceeded.
     pub fn mark_resident(&self, node: NodeId, blocks: &[u64], size: u64) -> Result<()> {
+        let old_bytes = self
+            .entry(node)?
+            .filter(|entry| entry.dirty)
+            .map(|e| e.bytes);
         let was_resident: HashSet<u64> = self.resident_all(node)?.into_iter().collect();
         let added: Vec<u64> = blocks
             .iter()
@@ -848,7 +898,21 @@ impl Cache {
                 if let Err(error) =
                     self.sync_memory_blocks(node, size, &added.iter().copied().collect())
                 {
-                    self.db.tx(|c| self.release_tx(c, node, &added, size))?;
+                    self.db.tx(|c| {
+                        let mut st =
+                            c.prepare("DELETE FROM dirty_blocks WHERE node = ?1 AND blk = ?2")?;
+                        for block in &added {
+                            st.execute((node as i64, *block as i64))?;
+                        }
+                        drop(st);
+                        if let Some(bytes) = old_bytes {
+                            c.execute(
+                                "UPDATE cache_entries SET bytes = ?1 WHERE node = ?2 AND dirty = 1",
+                                (bytes as i64, node as i64),
+                            )?;
+                        }
+                        Ok(())
+                    })?;
                     if let Some(staging) = &self.memory_staging {
                         let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
                         for block in &added {
@@ -863,10 +927,12 @@ impl Cache {
 
     /// Re-account a dirty entry after its logical length changed.
     pub fn recount(&self, node: NodeId, size: u64) -> Result<()> {
+        let mut old_bytes = None;
         self.db.tx(|c| {
             let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
                 return Ok(());
             };
+            old_bytes = Some(e.bytes);
             let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
             self.account(c, node, e.version, true, bytes)
         })?;
@@ -874,7 +940,20 @@ impl Cache {
             .entry(node)?
             .is_some_and(|entry| entry.dirty && entry.volatile)
         {
-            self.sync_memory_blocks(node, size, &HashSet::new())?;
+            if let Err(error) = self.sync_memory_blocks(node, size, &HashSet::new()) {
+                if matches!(&error, CoreError::NoSpace)
+                    && let Some(bytes) = old_bytes
+                {
+                    self.db.tx(|c| {
+                        c.execute(
+                            "UPDATE cache_entries SET bytes = ?1 WHERE node = ?2 AND dirty = 1",
+                            (bytes as i64, node as i64),
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -897,7 +976,6 @@ impl Cache {
             return Ok(());
         };
         let block_size = entry.res_block.max(1);
-        let residents = self.resident_all(node)?;
         let file = match OpenOptions::new()
             .read(true)
             .open(self.dir.join(self.file_name(node)))
@@ -906,7 +984,26 @@ impl Cache {
             Err(error) if error.kind() == ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
+        let residents = self.resident_all(node)?;
         let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+        self.test_hook("sync.staging_locked");
+        let mut projected = staging.bytes;
+        for &block in &residents {
+            let start = block * block_size;
+            let len = block_size.min(size.saturating_sub(start)) as usize;
+            if len == 0 {
+                continue;
+            }
+            let key = (node, block);
+            let old_capacity = staging
+                .blocks
+                .get(&key)
+                .map_or(0, |bytes| bytes.capacity() as u64);
+            projected = projected - old_capacity + old_capacity.max(len as u64);
+            if projected > staging.limit {
+                return Err(CoreError::NoSpace);
+            }
+        }
         for block in residents {
             let start = block * block_size;
             let len = block_size.min(size.saturating_sub(start)) as usize;
@@ -1168,14 +1265,17 @@ impl Cache {
             && entry.volatile
         {
             let block_size = entry.res_block.max(1);
+            // The volume holds this node's guard through punch, so this residency snapshot
+            // stays valid while RAM reclamation runs. Query the DB before taking staging.
             let resident: HashSet<_> = self
                 .resident_all(node)
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+            self.test_hook("punch.staging_locked");
             let first = off / block_size;
             let last = (off + len - 1) / block_size;
-            let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
             for block in first..=last {
                 if !resident.contains(&block) {
                     staging.remove_block((node, block));
