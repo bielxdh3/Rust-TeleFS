@@ -2318,10 +2318,17 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     Dialog::RemoveDrive { name, .. } => {
                         widgets::muted(ui, tf!("Remove {} from this computer?", name));
                         ui.add_space(theme::space::S);
-                        widgets::small_muted(ui, "Only the local drive registration is removed. Cached or unconfirmed files are preserved, and remote Telegram messages are not deleted.");
+                        widgets::small_muted(ui, "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.");
                         dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
                     }
+                    Dialog::ClearCache { name, .. } => {
+                        widgets::muted(ui, tf!("Clear the cache of {}?", name));
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.");
+                        dialog_buttons(ui, actions, Action::ConfirmClearCache, "Clear cache", busy, true);
+                    }
                     Dialog::DriveSettings {
+                        drive,
                         cache_gb,
                         read_cache,
                         cache_dir,
@@ -2358,6 +2365,13 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 ui,
                                 "The drive must be unmounted before changing read-cache settings.",
                             );
+                        }
+                        if drive_settings_mounted {
+                            ui.add_space(theme::space::S);
+                            if widgets::button(ui, widgets::Kind::Ghost, None, "Clear cache", !busy).clicked() {
+                                actions.push(Action::AskClearCache(drive.clone()));
+                            }
+                            widgets::small_muted(ui, "Frees the files kept for reading. Files still waiting to upload are kept.");
                         }
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save cache settings", busy, false);
@@ -2649,6 +2663,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
     match dialog {
         Dialog::AddDrive(_) => "Add a drive",
         Dialog::RemoveDrive { .. } => "Remove drive",
+        Dialog::ClearCache { .. } => "Clear cache",
         Dialog::DriveSettings { .. } => "Drive settings",
         Dialog::Unlock { .. } => "Unlock drive",
         Dialog::EnableEncryption { .. } => "Enable encryption",
@@ -2666,6 +2681,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
     let key = match dialog {
         Dialog::AddDrive(_) => Busy::AddDrive,
         Dialog::RemoveDrive { drive, .. }
+        | Dialog::ClearCache { drive, .. }
         | Dialog::DriveSettings { drive, .. }
         | Dialog::Unlock { drive, .. }
         | Dialog::EnableEncryption { drive, .. }
@@ -4492,5 +4508,109 @@ mod tests {
         assert_eq!(labels.first(), Some(&"Abrir o TeleFS"));
         assert!(labels.contains(&"Montar Drive a"), "{labels:?}");
         assert_eq!(labels.last(), Some(&"Sair do TeleFS"));
+    }
+
+    #[test]
+    fn a_mounted_drive_offers_clear_cache_with_a_confirmation_that_sends_the_request() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Clear cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_label("Clear the cache of Drive a?");
+        harness.get_by_label_contains("Files already on Telegram are removed from this computer");
+        harness.get_by_label_contains("Files still waiting to upload are kept.");
+        assert!(
+            !harness
+                .state()
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::ConfirmClearCache)),
+            "nothing is sent before the confirmation"
+        );
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Clear cache")
+            .click();
+        harness.run_steps(4);
+        assert!(
+            harness
+                .state()
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::ConfirmClearCache))
+        );
+    }
+
+    #[test]
+    fn a_stopped_drive_has_no_clear_cache_button() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_label("Enable read cache");
+        assert_eq!(
+            harness
+                .query_all_by_role_and_label(egui::accesskit::Role::Button, "Clear cache")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn clear_cache_is_translated() {
+        let mut state = pt(logged_in_ui());
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.dialog = Some(Dialog::ClearCache {
+            drive: "a".into(),
+            name: "Archive".into(),
+        });
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label("Limpar o cache de Archive?");
+        harness.get_by_label_contains("Os arquivos que já estão no Telegram saem deste computador");
+        harness.get_by_label_contains("Os arquivos que ainda vão subir ficam guardados.");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Limpar cache");
+    }
+
+    #[test]
+    fn removing_a_drive_says_its_local_cache_is_deleted() {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.dialog = Some(Dialog::RemoveDrive {
+            drive: "a".into(),
+            name: "Archive".into(),
+        });
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains(
+            "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.",
+        );
+        assert_eq!(
+            harness
+                .query_all_by_label_contains("Cached or unconfirmed files are preserved")
+                .count(),
+            0
+        );
+
+        let mut state = pt(logged_in_ui());
+        state.model.dialog = Some(Dialog::RemoveDrive {
+            drive: "a".into(),
+            name: "Archive".into(),
+        });
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains(
+            "Só este computador é afetado: o disco sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o disco de novo.",
+        );
     }
 }

@@ -1934,3 +1934,69 @@ fn drive_counts_follow_the_live_drive_list_not_the_old_status() {
     assert_eq!(r.m().agent.as_ref().unwrap().mounted, 0);
     assert_eq!(r.m().drive_counts(), (1, 2));
 }
+
+#[test]
+fn clearing_the_cache_needs_a_mounted_drive_and_a_confirmation() {
+    let mut r = Rig::logged_in(vec![
+        drive("d1", DriveState::Mounted),
+        drive("d2", DriveState::Stopped),
+    ]);
+    r.act(Action::AskClearCache("d2".into()));
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(r.toast_texts()[0].0, ToastKind::Error);
+    r.act(Action::AskClearCache("d1".into()));
+    assert_eq!(
+        r.m().dialog,
+        Some(Dialog::ClearCache {
+            drive: "d1".into(),
+            name: "Drive d1".into()
+        })
+    );
+    assert!(
+        r.sent().is_empty(),
+        "nothing happens before the confirmation"
+    );
+    r.act(Action::ConfirmClearCache);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::ClearCache { drive: "d1".into() }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::ClearCache { .. }),
+        Ok(ResponseBody::CacheCleared { freed_bytes: 1536 }),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert!(r.m().drive("d1").is_some());
+    let toasts = r.toast_texts();
+    let last = toasts.last().unwrap();
+    assert_eq!(last.0, ToastKind::Success);
+    assert_eq!(last.1, "Freed 1.5 KB");
+}
+
+#[test]
+fn a_failed_cache_clear_keeps_the_confirmation_out_of_the_way_and_says_why() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::AskClearCache("d1".into()));
+    r.act(Action::ConfirmClearCache);
+    r.reply(
+        |b| matches!(b, RequestBody::ClearCache { .. }),
+        server(ErrorCode::Conflict, "mount the drive first to clear its cache"),
+    );
+    assert!(r.toast_texts().iter().any(|t| t.0 == ToastKind::Error));
+    assert!(!r.m().is_busy(&Busy::Drive("d1".into())));
+}
+
+#[test]
+fn the_freed_space_toast_follows_the_selected_language() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::AskClearCache("d1".into()));
+    r.act(Action::ConfirmClearCache);
+    r.reply(
+        |b| matches!(b, RequestBody::ClearCache { .. }),
+        Ok(ResponseBody::CacheCleared { freed_bytes: 1536 }),
+    );
+    let text = r.toast_texts().last().unwrap().1.clone();
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+    assert_eq!(text, "Liberado 1.5 KB");
+}
