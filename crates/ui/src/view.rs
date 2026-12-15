@@ -110,7 +110,41 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
 
 /// A language picker: one button per language, each named in its own language.
 fn language_buttons(ui: &mut egui::Ui, current: crate::i18n::Lang, actions: &mut Vec<Action>) {
+    language_row(ui, current, actions, false);
+}
+
+/// The same picker, centered in its row (welcome screen).
+fn centered_language_buttons(
+    ui: &mut egui::Ui,
+    current: crate::i18n::Lang,
+    actions: &mut Vec<Action>,
+) {
+    language_row(ui, current, actions, true);
+}
+
+fn language_row(
+    ui: &mut egui::Ui,
+    current: crate::i18n::Lang,
+    actions: &mut Vec<Action>,
+    centered: bool,
+) {
     ui.horizontal(|ui| {
+        if centered {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let padding = ui.spacing().button_padding.x * 2.0;
+            let gaps = ui.spacing().item_spacing.x * (crate::i18n::Lang::ALL.len() - 1) as f32;
+            let buttons: f32 = crate::i18n::Lang::ALL
+                .iter()
+                .map(|lang| {
+                    let text = lang.native_name().to_owned();
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(text, font.clone(), egui::Color32::WHITE);
+                    galley.size().x + padding
+                })
+                .sum();
+            ui.add_space(((ui.available_width() - buttons - gaps) / 2.0).max(0.0));
+        }
         for lang in crate::i18n::Lang::ALL {
             let response = ui.selectable_label(lang == current, lang.native_name());
             response.widget_info(|| {
@@ -171,7 +205,7 @@ fn render_welcome(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             widgets::card(ui, |ui| {
                 widgets::title(ui, "Choose your language", 18.0);
                 ui.add_space(theme::space::S);
-                language_buttons(ui, model.lang(), actions);
+                centered_language_buttons(ui, model.lang(), actions);
                 ui.add_space(theme::space::XS);
                 widgets::small_muted(ui, "You can change this later in Settings.");
             });
