@@ -845,6 +845,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("RAM buffer limit", "Limite de memória"),
     (
+        "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit.",
+        "Isso usa 1 GB de memória. Se o computador ficar lento, escolha um limite menor.",
+    ),
+    (
         "The write-mode setting applies the next time a drive is mounted.",
         "A configuração do modo de gravação vale na próxima vez que o drive for montado.",
     ),

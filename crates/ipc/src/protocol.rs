@@ -20,8 +20,8 @@ pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
 pub const MAX_SNAPSHOT_INTERVAL_SECS: u64 = 86_400;
 pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 900;
 pub const MIN_WRITE_BUFFER_MB: u16 = 8;
-pub const MAX_WRITE_BUFFER_MB: u16 = 256;
-pub const DEFAULT_WRITE_BUFFER_MB: u16 = 64;
+pub const MAX_WRITE_BUFFER_MB: u16 = 1024;
+pub const DEFAULT_WRITE_BUFFER_MB: u16 = 256;
 
 /// How writes from the mounted filesystem are held until the remote confirms them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -933,17 +933,26 @@ mod tests {
     }
 
     #[test]
+    fn ram_buffer_defaults_to_256_mb_and_allows_up_to_1024_mb() {
+        assert_eq!(DEFAULT_WRITE_BUFFER_MB, 256);
+        assert_eq!(MAX_WRITE_BUFFER_MB, 1024);
+    }
+
+    #[test]
     fn write_mode_settings_accept_only_the_supported_ram_bounds() {
-        for (mode, buffer_limit_mb) in
-            [("save_ssd", 8), ("save_ssd", 64), ("safer_power_loss", 256)]
-        {
+        for (mode, buffer_limit_mb) in [
+            ("save_ssd", 8),
+            ("save_ssd", 256),
+            ("save_ssd", 1024),
+            ("safer_power_loss", 256),
+        ] {
             let request: RequestBody = serde_json::from_str(&format!(
                 r#"{{"type":"set_write_mode","mode":"{mode}","buffer_limit_mb":{buffer_limit_mb}}}"#
             ))
             .unwrap();
             assert!(request.validate().is_ok());
         }
-        for buffer_limit_mb in [7, 257] {
+        for buffer_limit_mb in [7, 1025] {
             let request: RequestBody = serde_json::from_str(&format!(
                 r#"{{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":{buffer_limit_mb}}}"#
             ))

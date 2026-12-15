@@ -77,8 +77,8 @@ LangString WM_SAVE_POWER_WARNING ${LANG_ENGLISH} "If power goes out during a cop
 LangString WM_SAVE_POWER_WARNING ${LANG_PORTUGUESEBR} "Se faltar luz durante uma cópia, você precisa copiá-la de novo."
 LangString WM_SAVE_RAM_PREFIX ${LANG_ENGLISH} "Uses up to"
 LangString WM_SAVE_RAM_PREFIX ${LANG_PORTUGUESEBR} "Usa até"
-LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} "MB of memory for the copy buffer, plus 1 MB per active upload."
-LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória para a cópia, mais 1 MB por envio ativo."
+LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} "MB of memory (default; change it in the app), plus 1 MB per upload."
+LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória (padrão; muda no app), mais 1 MB por envio."
 LangString WM_SAFE_TITLE ${LANG_ENGLISH} "Safer if power fails"
 LangString WM_SAFE_TITLE ${LANG_PORTUGUESEBR} "Mais seguro contra queda de luz"
 LangString WM_SAFE_DETAILS ${LANG_ENGLISH} "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy."
@@ -193,6 +193,7 @@ FunctionEnd
 
 Function WriteModePageCreate
   StrCpy $WriteMode ""
+  !insertmacro MUI_HEADER_TEXT "$(WM_PAGE_TITLE)" " "
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
@@ -230,25 +231,53 @@ Function WriteModePageCreate
   GetDlgItem $WriteModeNextButton $HWNDPARENT 1
   EnableWindow $WriteModeNextButton 0
   ${NSD_SetFocus} $WriteModeSaveRadio
+  GetFunctionAddress $0 WriteModeNextTimer
+  nsDialogs::CreateTimer $0 1
   nsDialogs::Show
 FunctionEnd
 
+Function WriteModeNextTimer
+  GetFunctionAddress $0 WriteModeNextTimer
+  nsDialogs::KillTimer $0
+  Call WriteModeRecheckNext
+FunctionEnd
+
+; Next follows the radio buttons Windows shows, never a stale variable.
+Function WriteModeRecheckNext
+  ${NSD_GetState} $WriteModeSaveRadio $1
+  ${NSD_GetState} $WriteModeSaferRadio $2
+  ${If} $1 == ${BST_CHECKED}
+  ${OrIf} $2 == ${BST_CHECKED}
+    EnableWindow $WriteModeNextButton 1
+  ${Else}
+    EnableWindow $WriteModeNextButton 0
+  ${EndIf}
+FunctionEnd
+
 Function WriteModePageLeave
-  StrCmp $WriteMode "" 0 write_mode_page_leave_done
-  Abort
-write_mode_page_leave_done:
+  ${NSD_GetState} $WriteModeSaveRadio $1
+  ${NSD_GetState} $WriteModeSaferRadio $2
+  ${If} $1 == ${BST_CHECKED}
+    StrCpy $WriteMode "save_ssd"
+  ${ElseIf} $2 == ${BST_CHECKED}
+    StrCpy $WriteMode "safer_power_loss"
+  ${Else}
+    StrCpy $WriteMode ""
+    Call WriteModeRecheckNext
+    Abort
+  ${EndIf}
 FunctionEnd
 
 Function WriteModeSelectSaveSsd
   Pop $0
   StrCpy $WriteMode "save_ssd"
-  EnableWindow $WriteModeNextButton 1
+  Call WriteModeRecheckNext
 FunctionEnd
 
 Function WriteModeSelectSafer
   Pop $0
   StrCpy $WriteMode "safer_power_loss"
-  EnableWindow $WriteModeNextButton 1
+  Call WriteModeRecheckNext
 FunctionEnd
 
 Section -ClearAutostartIfUnchecked
@@ -324,7 +353,7 @@ autostart_disable:
     SectionSetFlags ${SecAutostart} $2
   ${EndIf}
 autostart_done:
-  StrCpy $WriteBufferMb "64"
+  StrCpy $WriteBufferMb "256"
   Push $UiSettingsFile
   Call ReadWriteBufferPreference
   Pop $WriteBufferMb
@@ -434,7 +463,7 @@ FunctionEnd
 
 Function ReadWriteBufferPreference
   Pop $R0
-  StrCpy $R1 "64"
+  StrCpy $R1 "256"
   IfFileExists "$R0" 0 read_write_buffer_done
   FileOpen $R2 "$R0" r
   IfErrors read_write_buffer_done
@@ -480,14 +509,14 @@ read_write_buffer_min:
   StrCpy $R8 8
   Goto read_write_buffer_set
 read_write_buffer_compare_max:
-  IntCmp $R8 256 read_write_buffer_set read_write_buffer_set read_write_buffer_max
+  IntCmp $R8 1024 read_write_buffer_set read_write_buffer_set read_write_buffer_max
 read_write_buffer_max:
-  StrCpy $R8 256
+  StrCpy $R8 1024
 read_write_buffer_set:
   StrCpy $R1 $R8
   Goto read_write_buffer_close
 read_write_buffer_invalid:
-  StrCpy $R1 "64"
+  StrCpy $R1 "256"
 read_write_buffer_close:
   FileClose $R2
 read_write_buffer_done:

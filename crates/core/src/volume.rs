@@ -30,9 +30,9 @@ use tokio_util::sync::CancellationToken;
 
 /// Largest supported file (1 PiB); keeps offsets, sizes and part counts far from overflow.
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
-/// RAM staging is capped at 256 MiB even when an internal caller supplies a larger limit.
-pub const MAX_MEMORY_STAGING_BYTES: u64 = 256 << 20;
-pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 64 << 20;
+/// RAM staging is capped at 1024 MiB even when an internal caller supplies a larger limit.
+pub const MAX_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
+pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 256 << 20;
 
 #[derive(Debug, Clone)]
 pub struct VolumeConfig {
