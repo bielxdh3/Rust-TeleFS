@@ -1,6 +1,6 @@
 [package]
 name = "telefs-telegram"
-version = "0.1.0"
+version = "1.0.0"
 description = "Telegram (MTProto) backend for telefs-core: auth, channel, storage, snapshots"
 edition.workspace = true
 rust-version.workspace = true
@@ -18,7 +18,7 @@ grammers = [
 ]
 
 [dependencies]
-telefs-core = { path = "../core", version = "0.1.0" }
+telefs-core = { path = "../core", version = "1.0.0" }
 blake3.workspace = true
 getrandom.workspace = true
 rusqlite.workspace = true

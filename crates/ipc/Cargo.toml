@@ -1,6 +1,6 @@
 [package]
 name = "telefs-ipc"
-version = "0.1.0"
+version = "1.0.0"
 description = "Versioned local IPC between the TeleFS agent and its clients (framing, protocol, named pipe)"
 edition.workspace = true
 rust-version.workspace = true
