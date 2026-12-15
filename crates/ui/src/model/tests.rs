@@ -1432,11 +1432,51 @@ fn preferences_are_saved_and_autostart_goes_to_the_platform() {
 }
 
 #[test]
+fn failed_write_mode_request_keeps_the_applied_choice_and_allows_retry() {
+    let mut r = Rig::logged_in(vec![]);
+    let previous_mode = r.m().prefs.write_mode;
+    let previous_buffer_limit = r.m().prefs.write_buffer_mb;
+
+    r.act(Action::SetWriteMode(WriteMode::SaveSsd));
+    r.reply(
+        |body| matches!(body, RequestBody::SetWriteMode { .. }),
+        server(ErrorCode::Internal, "write mode unavailable"),
+    );
+
+    assert_eq!(r.m().prefs.write_mode, previous_mode);
+    assert_eq!(r.m().prefs.write_buffer_mb, previous_buffer_limit);
+    assert!(
+        r.effects().is_empty(),
+        "do not save a mode the agent rejected"
+    );
+    assert!(!r.m().is_busy(&Busy::WriteMode));
+
+    r.mark();
+    r.act(Action::SetWriteMode(WriteMode::SaveSsd));
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: previous_buffer_limit,
+        }]
+    );
+    r.reply(
+        |body| matches!(body, RequestBody::SetWriteMode { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().prefs.write_mode, WriteMode::SaveSsd);
+    assert!(matches!(
+        r.effects().as_slice(),
+        [Effect::SaveSettings(prefs)] if prefs.write_mode == WriteMode::SaveSsd
+    ));
+}
+
+#[test]
 fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
     let mut r = Rig::logged_in(vec![]);
     r.act(Action::SetWriteMode(WriteMode::SaveSsd));
 
-    assert_eq!(r.m().prefs.write_mode, WriteMode::SaveSsd);
+    assert_eq!(r.m().prefs.write_mode, WriteMode::SaferPowerLoss);
     assert_eq!(
         r.sent(),
         vec![RequestBody::SetWriteMode {
@@ -1444,18 +1484,22 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
             buffer_limit_mb: 64,
         }]
     );
-    assert!(matches!(
-        r.effects().as_slice(),
-        [Effect::SaveSettings(prefs)] if prefs.write_mode == WriteMode::SaveSsd
-    ));
+    assert!(r.effects().is_empty());
 
     r.reply(
         |body| matches!(body, RequestBody::SetWriteMode { .. }),
         Ok(ResponseBody::Ack),
     );
+    assert_eq!(r.m().prefs.write_mode, WriteMode::SaveSsd);
+    assert!(matches!(
+        r.effects().as_slice(),
+        [Effect::SaveSettings(prefs)] if prefs.write_mode == WriteMode::SaveSsd
+    ));
+
     r.mark();
     r.act(Action::SetWriteBufferMb(999));
-    assert_eq!(r.m().prefs.write_buffer_mb, 256);
+    assert_eq!(r.m().prefs.write_buffer_mb, 64);
+    assert!(r.effects().is_empty());
     assert_eq!(
         r.sent(),
         vec![RequestBody::SetWriteMode {
@@ -1463,6 +1507,15 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
             buffer_limit_mb: 256,
         }]
     );
+    r.reply(
+        |body| matches!(body, RequestBody::SetWriteMode { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().prefs.write_buffer_mb, 256);
+    assert!(matches!(
+        r.effects().as_slice(),
+        [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == 256
+    ));
 }
 
 #[test]

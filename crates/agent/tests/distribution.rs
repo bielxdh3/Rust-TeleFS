@@ -700,6 +700,26 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
             "the Settings translation must keep this exact ordered pair: {english} / {portuguese}"
         );
     }
+
+    let english_ram_copy =
+        "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.";
+    let portuguese_ram_copy = "Usa até {} MB de memória para a cópia, mais 1 MB por envio ativo.";
+    let ram_copy_pair = compact_rust_formatting(&format!(
+        "(\"{english_ram_copy}\", \"{portuguese_ram_copy}\")"
+    ));
+    let ram_copy_pair_with_comma = compact_rust_formatting(&format!(
+        "(\"{english_ram_copy}\", \"{portuguese_ram_copy}\",)"
+    ));
+    assert!(
+        compact_settings.contains(&ram_copy_pair)
+            || compact_settings.contains(&ram_copy_pair_with_comma)
+    );
+    assert!(installer.contains(
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory for the copy buffer, plus 1 MB per active upload.\""
+    ));
+    assert!(installer.contains(
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória para a cópia, mais 1 MB por envio ativo.\""
+    ));
 }
 
 #[test]

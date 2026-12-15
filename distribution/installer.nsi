@@ -78,7 +78,7 @@ LangString WM_SAVE_POWER_WARNING ${LANG_PORTUGUESEBR} "Se faltar luz durante uma
 LangString WM_SAVE_RAM_PREFIX ${LANG_ENGLISH} "Uses up to"
 LangString WM_SAVE_RAM_PREFIX ${LANG_PORTUGUESEBR} "Usa até"
 LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} "MB of memory for the copy buffer, plus 1 MB per active upload."
-LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória no buffer da cópia, mais 1 MB por envio ativo."
+LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória para a cópia, mais 1 MB por envio ativo."
 LangString WM_SAFE_TITLE ${LANG_ENGLISH} "Safer if power fails"
 LangString WM_SAFE_TITLE ${LANG_PORTUGUESEBR} "Mais seguro contra queda de luz"
 LangString WM_SAFE_DETAILS ${LANG_ENGLISH} "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy."

@@ -3934,7 +3934,7 @@ mod tests {
         state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
         state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
         state.model.prefs.write_buffer_mb = 96;
-        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
 
         harness.get_by_label("Save my SSD: your drive lasts longer.");
         harness.get_by_label("If power goes out during a copy, you must copy it again.");
@@ -3946,6 +3946,10 @@ mod tests {
             "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
         );
         harness.get_by_label("Uses up to 1 MB of memory per active upload.");
+
+        harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+        harness.run_steps(4);
+        harness.get_by_label("Usa até 96 MB de memória para a cópia, mais 1 MB por envio ativo.");
     }
 
     #[test]
@@ -3987,7 +3991,8 @@ mod tests {
 
         assert_eq!(
             harness.state().model.prefs.write_mode,
-            telefs_ipc::protocol::WriteMode::SaveSsd
+            telefs_ipc::protocol::WriteMode::SaferPowerLoss,
+            "the displayed choice stays on the applied mode until the agent acknowledges the change"
         );
         assert!(harness.state().actions.contains(&Action::SetWriteMode(
             telefs_ipc::protocol::WriteMode::SaveSsd
@@ -3997,13 +4002,14 @@ mod tests {
                 .get_by_role_and_label(egui::accesskit::Role::RadioButton, save_label)
                 .accesskit_node()
                 .toggled(),
-            Some(egui::accesskit::Toggled::True)
+            Some(egui::accesskit::Toggled::False)
         );
-        harness.get_by_role_and_label(egui::accesskit::Role::ComboBox, "RAM buffer limit");
+        assert!(harness.state().model.is_busy(&Busy::WriteMode));
+        assert_eq!(harness.query_all_by_label("RAM buffer limit").count(), 0);
     }
 
     #[test]
-    fn ram_buffer_limit_can_be_changed_with_the_keyboard() {
+    fn ram_buffer_limit_change_uses_keyboard_and_waits_for_ack() {
         let mut state = logged_in_ui();
         state.model.page = Page::Settings;
         state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
@@ -4024,13 +4030,14 @@ mod tests {
         harness.key_press(egui::Key::Enter);
         harness.run_steps(4);
 
-        assert_eq!(harness.state().model.prefs.write_buffer_mb, 96);
+        assert_eq!(harness.state().model.prefs.write_buffer_mb, 64);
         assert!(
             harness
                 .state()
                 .actions
                 .contains(&Action::SetWriteBufferMb(96))
         );
+        assert!(harness.state().model.is_busy(&Busy::WriteMode));
     }
 
     #[test]

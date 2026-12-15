@@ -1561,15 +1561,13 @@ impl Model {
         {
             return;
         }
-        self.prefs = prefs;
-        self.save_prefs();
         self.busy.insert(Busy::WriteMode);
         self.request(
             RequestBody::SetWriteMode {
-                mode: self.prefs.write_mode,
-                buffer_limit_mb: self.prefs.write_buffer_mb,
+                mode: prefs.write_mode,
+                buffer_limit_mb: prefs.write_buffer_mb,
             },
-            Pending::WriteMode(self.prefs.write_mode, self.prefs.write_buffer_mb),
+            Pending::WriteMode(prefs.write_mode, prefs.write_buffer_mb),
         );
     }
 
@@ -1766,10 +1764,16 @@ impl Model {
                     self.transfers = transfers.into_iter().map(|t| (t.drive, t.stats)).collect();
                 }
             }
-            (Pending::WriteMode(_, _), r) => {
+            (Pending::WriteMode(mode, buffer_limit_mb), r) => {
                 self.busy.remove(&Busy::WriteMode);
-                if let Err(error) = r {
-                    self.toast(ToastKind::Error, error.message().to_owned());
+                match r {
+                    Ok(ResponseBody::Ack) => {
+                        self.prefs.write_mode = mode;
+                        self.prefs.write_buffer_mb = buffer_limit_mb;
+                        self.save_prefs();
+                    }
+                    Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
+                    Ok(_) => {}
                 }
             }
             (Pending::AuthStatus | Pending::StartQr, Ok(ResponseBody::Auth(a))) => self.set_auth(a),

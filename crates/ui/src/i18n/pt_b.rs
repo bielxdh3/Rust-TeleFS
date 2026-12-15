@@ -828,7 +828,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     (
         "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.",
-        "Usa até {} MB de memória no buffer da cópia, mais 1 MB por envio ativo.",
+        "Usa até {} MB de memória para a cópia, mais 1 MB por envio ativo.",
     ),
     ("Safer if power fails", "Mais seguro contra queda de luz"),
     (
