@@ -2306,7 +2306,13 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                 });
             });
             ui.add_space(theme::space::M);
-            egui::ScrollArea::vertical().max_height(620.0).show(ui, |ui| {
+            // As tall as the content, up to the window minus the frame, title and a margin; it
+            // scrolls only when the window is really too small.
+            let body_height = (ctx.content_rect().height() - 160.0).clamp(160.0, 620.0);
+            egui::ScrollArea::vertical()
+                .max_height(body_height)
+                .min_scrolled_height(body_height)
+                .show(ui, |ui| {
                 match dialog {
                     Dialog::AddDrive(form) => add_drive_dialog(ui, form, &free_letters, busy, actions),
                     Dialog::RemoveDrive { name, .. } => {
@@ -3744,6 +3750,57 @@ mod tests {
             (top(&harness, SETTINGS) - settings_scrolled).abs() < 2.0,
             "Settings lost its scroll position"
         );
+    }
+
+    /// Dialogs size to their content: nothing is clipped while the window is tall enough.
+    #[test]
+    fn the_encryption_dialog_shows_its_fields_and_button_inside_the_frame() {
+        let mut state = logged_in_ui();
+        state.model.dialog = Some(Dialog::EnableEncryption {
+            drive: "drive-1".into(),
+            password: crate::model::SecretText::default(),
+            confirm: crate::model::SecretText::default(),
+            understood: false,
+            error: None,
+        });
+        let harness = harness_for(state, vec2(1_080.0, 760.0));
+        let close = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Close dialog")
+            .rect();
+        let mut frames = Vec::new();
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::epaint::Shape::Rect(r)
+                    if r.corner_radius == egui::CornerRadius::same(theme::CARD_RADIUS) =>
+                {
+                    out.push(r.rect)
+                }
+                _ => {}
+            }
+        }
+        for clipped in &harness.output().shapes {
+            walk(&clipped.shape, &mut frames);
+        }
+        let frame = frames
+            .into_iter()
+            .filter(|r| r.width() >= 460.0 && r.contains(close.center()))
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("dialog frame");
+        for (role, label) in [
+            (
+                egui::accesskit::Role::PasswordInput,
+                "New encryption password",
+            ),
+            (egui::accesskit::Role::PasswordInput, "Confirm password"),
+            (egui::accesskit::Role::Button, "Enable encryption"),
+        ] {
+            let rect = harness.get_by_role_and_label(role, label).rect();
+            assert!(
+                frame.contains_rect(rect),
+                "{label} is clipped: {rect:?} outside the dialog {frame:?}"
+            );
+        }
     }
 
     #[test]
