@@ -438,6 +438,151 @@ async fn crash_mid_ram_copy_restores_the_previous_published_file() {
 }
 
 #[tokio::test]
+async fn ram_staged_rename_over_published_destination_succeeds_and_survives_restart() {
+    let mut fx = Fx::new(1 << 20, 32 << 20);
+    let committed = chunk(0, 32 << 10);
+    let handle = fx.vol.create("/destination.bin").unwrap();
+    fx.vol.write(handle, 0, &committed).await.unwrap();
+    fx.vol.close(handle).unwrap();
+    fx.upload_all().await;
+
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(8 << 20);
+    fx.reopen();
+    let pending = vec![0x73; 64 << 10];
+    let handle = fx.vol.create("/temporary-copy.bin").unwrap();
+    fx.vol.write(handle, 0, &pending).await.unwrap();
+    fx.vol.close(handle).unwrap();
+    assert!(fx.vol.memory_staging_stats().0 > 0);
+
+    let source = fx.vol.stat("/temporary-copy.bin").unwrap();
+    let moved = fx
+        .vol
+        .rename("/temporary-copy.bin", "/destination.bin", true)
+        .unwrap();
+    assert_eq!(moved.id, source.id);
+    assert_eq!(fx.vol.stat("/destination.bin").unwrap().id, source.id);
+    assert_eq!(
+        fx.vol.memory_staging_stats().0,
+        0,
+        "overwriting a published file must persist its RAM source before replacing the catalog entry"
+    );
+    let destination = fx.vol.open_file("/destination.bin").unwrap();
+    assert_eq!(
+        fx.vol.read(destination, 0, pending.len()).await.unwrap(),
+        pending
+    );
+
+    fx.reopen();
+    assert_eq!(
+        fx.vol.stat("/destination.bin").unwrap().size,
+        pending.len() as u64,
+        "the replaced destination must retain the source bytes after restart"
+    );
+    let destination = fx.vol.open_file("/destination.bin").unwrap();
+    assert_eq!(
+        fx.vol.read(destination, 0, pending.len()).await.unwrap(),
+        pending
+    );
+    assert_eq!(
+        fx.vol.stat("/temporary-copy.bin").unwrap_err().kind(),
+        ErrorKind::NotFound,
+        "the temporary name is removed by a successful replacement"
+    );
+}
+
+#[tokio::test]
+async fn failed_ram_staged_replacement_keeps_published_destination_readable_after_restart() {
+    let mut fx = Fx::new(1 << 20, 32 << 20);
+    let committed = chunk(0, 32 << 10);
+    let handle = fx.vol.create("/destination.bin").unwrap();
+    fx.vol.write(handle, 0, &committed).await.unwrap();
+    fx.vol.close(handle).unwrap();
+    fx.upload_all().await;
+
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(8 << 20);
+    fx.reopen();
+    let pending = vec![0x73; 64 << 10];
+    let handle = fx.vol.create("/temporary-copy.bin").unwrap();
+    fx.vol.write(handle, 0, &pending).await.unwrap();
+    fx.vol.close(handle).unwrap();
+    let source = fx.vol.stat("/temporary-copy.bin").unwrap();
+    assert!(fx.vol.memory_staging_stats().0 > 0);
+
+    let blocked_cache_file = fx
+        .root()
+        .join("cache")
+        .join(format!("{:016x}.dat", source.id));
+    std::fs::create_dir(&blocked_cache_file).unwrap();
+
+    assert_eq!(
+        fx.vol
+            .rename("/temporary-copy.bin", "/destination.bin", true)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Io,
+        "a replacement must stop when its RAM source cannot be persisted locally"
+    );
+    assert!(fx.vol.memory_staging_stats().0 > 0);
+    let source = fx.vol.open_file("/temporary-copy.bin").unwrap();
+    assert_eq!(
+        fx.vol.read(source, 0, pending.len()).await.unwrap(),
+        pending
+    );
+    let destination = fx.vol.open_file("/destination.bin").unwrap();
+    assert_eq!(
+        fx.vol.read(destination, 0, committed.len()).await.unwrap(),
+        committed,
+        "failed source persistence must leave the prior published destination untouched"
+    );
+
+    std::fs::remove_dir(&blocked_cache_file).unwrap();
+    fx.reopen();
+    let destination = fx.vol.open_file("/destination.bin").unwrap();
+    assert_eq!(
+        fx.vol.read(destination, 0, committed.len()).await.unwrap(),
+        committed,
+        "the prior destination remains readable even after RAM recovery rolls back the source"
+    );
+    assert_eq!(
+        fx.vol.stat("/temporary-copy.bin").unwrap().size,
+        0,
+        "the interrupted source returns to its last committed state"
+    );
+}
+
+#[tokio::test]
+async fn ram_staged_rename_without_a_collision_keeps_the_buffer_in_memory() {
+    let mut fx = Fx::new(1 << 20, 32 << 20);
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(8 << 20);
+    fx.reopen();
+
+    let pending = vec![0x73; 64 << 10];
+    let handle = fx.vol.create("/temporary-copy.bin").unwrap();
+    fx.vol.write(handle, 0, &pending).await.unwrap();
+    fx.vol.close(handle).unwrap();
+    let buffered = fx.vol.memory_staging_stats().0;
+    assert!(buffered > 0);
+
+    fx.vol
+        .rename("/temporary-copy.bin", "/final.bin", true)
+        .unwrap();
+
+    assert_eq!(
+        fx.vol.memory_staging_stats().0,
+        buffered,
+        "renaming a temporary file without replacing another file must not write RAM staging to SSD"
+    );
+    let destination = fx.vol.open_file("/final.bin").unwrap();
+    assert_eq!(
+        fx.vol.read(destination, 0, pending.len()).await.unwrap(),
+        pending
+    );
+}
+
+#[tokio::test]
 async fn normal_shutdown_syncs_disk_staged_writes_before_clearing_the_unsynced_marker() {
     let mut cfg = config(1 << 20, 32 << 20);
     cfg.boot_id = Some("boot-before-stop".into());

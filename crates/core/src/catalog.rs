@@ -169,6 +169,21 @@ fn rename(
                 "a read-only file cannot be replaced",
             ));
         }
+        // Keep this check in the rename transaction: a concurrent write or upload must not
+        // change source recoverability between the decision and target tombstone.
+        let source_has_volatile_changes: bool = c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM cache_entries
+                WHERE node = ?1 AND dirty = 1 AND volatile = 1
+            )",
+            [id as i64],
+            |row| row.get(0),
+        )?;
+        if source_has_volatile_changes {
+            return Err(CoreError::InvalidMove(
+                "a file with RAM-only changes cannot replace an existing file",
+            ));
+        }
         tombstone(c, existing.id)?;
         replaced = Some(existing.id);
     }
@@ -245,8 +260,9 @@ impl Catalog {
     }
 
     /// Move/rename. With `replace`, an existing *file* at the destination is tombstoned and
-    /// replaced by a *file*; any other collision is `AlreadyExists`. Renaming a node onto
-    /// itself with different case is always allowed.
+    /// replaced by a *file*; any other collision is `AlreadyExists`. Replacing is refused while
+    /// the source has RAM-only dirty bytes, because those bytes could roll back after the target
+    /// name is removed. Renaming a node onto itself with different case is always allowed.
     pub fn rename(
         &self,
         id: NodeId,

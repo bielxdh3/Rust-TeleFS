@@ -568,14 +568,43 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.catalog.get(self.node_of(h)?)
     }
 
-    /// Move/rename; see [`Catalog::rename`] for the `replace` semantics.
+    /// Move/rename. A RAM-staged source is persisted before it replaces an existing file, so a
+    /// local persistence failure leaves the old destination untouched.
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<Node> {
         let node = self.resolve(from)?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
-        let (moved, replaced) = self
-            .inner
-            .catalog
-            .rename_replacing(node.id, parent.id, &name, replace)?;
+        let replacing_file = if replace && node.kind == NodeKind::File {
+            match self.inner.catalog.lookup(parent.id, &name) {
+                Ok(target) => {
+                    target.id != node.id && target.kind == NodeKind::File && !target.readonly
+                }
+                Err(CoreError::NotFound) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        let source_is_ram_staged = replacing_file
+            && self
+                .inner
+                .cache
+                .entry(node.id)?
+                .is_some_and(|entry| entry.dirty && entry.volatile);
+        let (moved, replaced) = if source_is_ram_staged {
+            let guard = self.guard(node.id);
+            let mut st = lock(&guard);
+            self.inner.cache.spill_volatile_entry_to_disk(node.id)?;
+            let result = self
+                .inner
+                .catalog
+                .rename_replacing(node.id, parent.id, &name, replace)?;
+            st.bump_all();
+            result
+        } else {
+            self.inner
+                .catalog
+                .rename_replacing(node.id, parent.id, &name, replace)?
+        };
         if let Some(old) = replaced {
             self.forget(old)?;
         }

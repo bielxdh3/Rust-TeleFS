@@ -1156,61 +1156,69 @@ impl Cache {
         })?;
         let mut spilled = 0;
         for node in nodes {
-            let Some(entry) = self
-                .entry(node)?
-                .filter(|entry| entry.dirty && entry.volatile)
-            else {
-                continue;
-            };
-            let size = self.db.with(|c| {
-                Ok(c.query_row(
-                    "SELECT size FROM nodes WHERE id = ?1 AND deleted = 0",
-                    [node as i64],
-                    |row| row.get::<_, i64>(0),
-                )? as u64)
-            })?;
-            let file = self.open_file(node, true)?;
-            self.sparse.mark_sparse(&file)?;
-            let residents = self.resident_all(node)?;
-            let staging = self.memory_staging.as_ref().ok_or_else(|| {
-                CoreError::Integrity("RAM staging is unavailable for volatile dirty data".into())
-            })?;
-            {
-                let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
-                for block in residents {
-                    let bytes = staging.blocks.get(&(node, block)).ok_or_else(|| {
-                        CoreError::Integrity(format!(
-                            "RAM staging block {block} of node {node} is missing"
-                        ))
-                    })?;
-                    write_all_at(&file, bytes, block * entry.res_block.max(1))?;
-                    let count = bytes.len() as u64;
-                    spilled += count;
-                    self.wrote_staging.fetch_add(count, Ordering::Relaxed);
-                }
+            spilled += self.spill_volatile_entry_to_disk(node)?;
+        }
+        Ok(spilled)
+    }
+
+    /// Persist one RAM-only dirty entry. The volume holds the node guard when callers may be
+    /// changing this entry at the same time.
+    pub(crate) fn spill_volatile_entry_to_disk(&self, node: NodeId) -> Result<u64> {
+        let Some(entry) = self
+            .entry(node)?
+            .filter(|entry| entry.dirty && entry.volatile)
+        else {
+            return Ok(0);
+        };
+        let size = self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT size FROM nodes WHERE id = ?1 AND deleted = 0",
+                [node as i64],
+                |row| row.get::<_, i64>(0),
+            )? as u64)
+        })?;
+        let file = self.open_file(node, true)?;
+        self.sparse.mark_sparse(&file)?;
+        let residents = self.resident_all(node)?;
+        let staging = self.memory_staging.as_ref().ok_or_else(|| {
+            CoreError::Integrity("RAM staging is unavailable for volatile dirty data".into())
+        })?;
+        let mut spilled = 0;
+        {
+            let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+            for block in residents {
+                let bytes = staging.blocks.get(&(node, block)).ok_or_else(|| {
+                    CoreError::Integrity(format!(
+                        "RAM staging block {block} of node {node} is missing"
+                    ))
+                })?;
+                write_all_at(&file, bytes, block * entry.res_block.max(1))?;
+                let count = bytes.len() as u64;
+                spilled += count;
+                self.wrote_staging.fetch_add(count, Ordering::Relaxed);
             }
-            file.set_len(size)?;
-            file.sync_all()?;
-            self.fsyncs.fetch_add(1, Ordering::Relaxed);
-            self.db.tx_durable(|c| {
-                let changed = c.execute(
-                    "UPDATE cache_entries SET volatile = 0, unsynced = 0
-                     WHERE node = ?1 AND dirty = 1 AND volatile = 1",
-                    [node as i64],
-                )?;
-                if changed != 1 {
-                    return Err(CoreError::Integrity(format!(
-                        "volatile dirty entry of node {node} changed during disk spill"
-                    )));
-                }
-                Ok(())
-            })?;
-            if let Some(staging) = &self.memory_staging {
-                staging
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove_node(node);
+        }
+        file.set_len(size)?;
+        file.sync_all()?;
+        self.fsyncs.fetch_add(1, Ordering::Relaxed);
+        self.db.tx_durable(|c| {
+            let changed = c.execute(
+                "UPDATE cache_entries SET volatile = 0, unsynced = 0
+                 WHERE node = ?1 AND dirty = 1 AND volatile = 1",
+                [node as i64],
+            )?;
+            if changed != 1 {
+                return Err(CoreError::Integrity(format!(
+                    "volatile dirty entry of node {node} changed during disk spill"
+                )));
             }
+            Ok(())
+        })?;
+        if let Some(staging) = &self.memory_staging {
+            staging
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove_node(node);
         }
         Ok(spilled)
     }
