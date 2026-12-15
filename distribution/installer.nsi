@@ -24,12 +24,6 @@ InstallDir ""
 RequestExecutionLevel user
 BrandingText "TeleFS ${VERSION}"
 VIProductVersion "${VERSION}.0"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "TeleFS"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "TeleFS Setup"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "GabrielM"
-VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) 2026 GabrielM"
 Var UiSettingsFile
 Var WriteMode
 Var WriteBufferMb
@@ -66,6 +60,12 @@ UninstPage instfiles
 
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "PortugueseBR"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "TeleFS"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "TeleFS Setup"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "GabrielM"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) 2026 GabrielM"
 !insertmacro MUI_RESERVEFILE_LANGDLL
 
 LangString SEC_CORE ${LANG_ENGLISH} "TeleFS desktop, agent, and filesystem host (required)"

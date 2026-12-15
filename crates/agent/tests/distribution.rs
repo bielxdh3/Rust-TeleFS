@@ -1267,3 +1267,15 @@ fn installer_has_the_usual_installer_features() {
         assert!(installer.contains(expected), "missing: {expected}");
     }
 }
+
+#[test]
+fn installer_version_info_comes_after_the_languages_it_names() {
+    // makensis only knows ${LANG_ENGLISH} after MUI_LANGUAGE "English"; earlier it aborts the build.
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let english = installer
+        .find("!insertmacro MUI_LANGUAGE \"English\"")
+        .expect("English is loaded");
+    for (at, _) in installer.match_indices("${LANG_") {
+        assert!(at > english, "a language constant is used before MUI_LANGUAGE");
+    }
+}
