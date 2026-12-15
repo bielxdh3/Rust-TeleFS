@@ -1,7 +1,7 @@
 //! pt-BR translations, part 2 (settings, diagnostics, dialogs, forms, toasts, tray, first run).
 
 pub static PT_B: &[(&str, &str)] = &[
-    ("Settings", "Ajustes"),
+    ("Settings", "Configurações"),
     (
         "Choose how TeleFS starts and how the window looks and behaves.",
         "Escolha como o TeleFS inicia e como a janela se parece e se comporta.",
@@ -308,7 +308,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Choose your language", "Escolha o idioma"),
     (
         "You can change this later in Settings.",
-        "Você pode mudar isso depois em Ajustes.",
+        "Você pode mudar isso depois em Configurações.",
     ),
     (
         "TeleFS starts with Windows by default, so your drives are ready when you sign in.",

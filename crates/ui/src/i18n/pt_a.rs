@@ -188,7 +188,7 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Mounted", "Montado"),
     ("Needs attention", "Precisa de atenção"),
     ("Encrypted", "Criptografado"),
-    ("Drive settings", "Ajustes do drive"),
+    ("Drive settings", "Configurações do drive"),
     ("LOCAL STAGING CACHE", "CACHE LOCAL DE ENVIO"),
     ("Local cache usage", "Uso do cache local"),
     ("{} of {} used", "{} de {} usados"),
