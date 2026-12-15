@@ -38,6 +38,10 @@ fn host(part_size: u64, drain_ms: u64) -> Option<Fx> {
 }
 
 fn host_with(part_size: u64, drain_ms: u64, staging: Option<u64>) -> Option<Fx> {
+    host_full(part_size, drain_ms, staging, false)
+}
+
+fn host_full(part_size: u64, drain_ms: u64, staging: Option<u64>, ram: bool) -> Option<Fx> {
     if !winfsp_available() {
         eprintln!("WinFsp not installed: skipping");
         return None;
@@ -69,6 +73,11 @@ fn host_with(part_size: u64, drain_ms: u64, staging: Option<u64>) -> Option<Fx> 
                 .map(|s| vec!["--staging".to_owned(), s.to_string()])
                 .unwrap_or_default(),
         )
+        .args(if ram {
+            vec!["--memory-staging", "1"]
+        } else {
+            vec![]
+        })
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -992,4 +1001,73 @@ fn ten_host_cycles() {
         assert!(drained, "cycle {i}: {left} handles left");
         assert!(!f.exists(), "cycle {i}: mount point must be gone");
     }
+}
+
+/// Explorer copies with CopyFileEx: it sizes the destination up front, writes it, and when the
+/// user cancels it deletes the partial copy. The partial file must not stay behind (it would be
+/// uploaded at its full, mostly empty size).
+#[test]
+fn a_cancelled_copy_leaves_no_partial_file() {
+    cancelled_copy(fx!(mount(1 << 20)));
+}
+
+/// The same with the RAM write buffer (the "save SSD" mode) smaller than the copy.
+#[test]
+fn a_cancelled_copy_leaves_no_partial_file_in_ram_mode() {
+    cancelled_copy(fx!(host_full(1 << 20, 10_000, Some(8 << 20), true)));
+}
+
+fn cancelled_copy(fx: Fx) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    };
+    unsafe extern "system" fn cancel_after_some(
+        _total: i64,
+        transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _src: windows_sys::Win32::Foundation::HANDLE,
+        _dst: windows_sys::Win32::Foundation::HANDLE,
+        _data: *const core::ffi::c_void,
+    ) -> u32 {
+        const PROGRESS_CONTINUE: u32 = 0;
+        const PROGRESS_CANCEL: u32 = 1;
+        if transferred >= 4 << 20 {
+            PROGRESS_CANCEL
+        } else {
+            PROGRESS_CONTINUE
+        }
+    }
+    let source = fx._state.path().join("big-source.bin");
+    let file = fs::File::create(&source).unwrap();
+    file.set_len(64 << 20).unwrap();
+    drop(file);
+    let wide = |p: &std::path::Path| {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>()
+    };
+    let target = fx.p("copy.bin");
+    let (src, dst) = (wide(&source), wide(&target));
+    // SAFETY: both paths are NUL-terminated and outlive the call; the routine ignores its data.
+    let ok = unsafe {
+        CopyFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            Some(cancel_after_some),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert_eq!(ok, 0, "the copy must report the cancellation");
+    assert!(
+        !target.exists(),
+        "the cancelled copy left a {}-byte partial file",
+        fs::metadata(&target).map_or(0, |m| m.len())
+    );
 }
