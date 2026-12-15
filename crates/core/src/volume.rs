@@ -1936,6 +1936,12 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.db.export_to_with_fingerprint(dest)
     }
 
+    /// [`Volume::export_catalog_with_fingerprint`] plus the saved-content identity, which
+    /// ignores access times (see [`catalog_identity`]).
+    pub fn export_catalog_with_identities(&self, dest: &Path) -> Result<(i64, [u8; 32], [u8; 32])> {
+        self.inner.db.export_to_with_identities(dest)
+    }
+
     /// Tell the volume when the oldest remote catalog snapshot that is still retained was
     /// taken (the value `export_catalog` returned for it), or `None` if there is none. A part
     /// that became obsolete at or after that time may still be referenced by a snapshot, so it
@@ -2025,7 +2031,8 @@ pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
 }
 
 /// Identity of the catalog stored in `root`, as a snapshot of it would carry (see
-/// [`Volume::export_catalog_with_fingerprint`]), computed while the volume is not open.
+/// [`Volume::export_catalog_with_identities`]), computed while the volume is not open. Access
+/// times are left out: reading files is not a change worth saving.
 /// `None` when there is nothing to save: no catalog, or no file or folder was ever created.
 pub fn catalog_identity(root: &Path) -> Result<Option<[u8; 32]>> {
     let db_path = root.join("catalog.db");
@@ -2040,9 +2047,9 @@ pub fn catalog_identity(root: &Path) -> Result<Option<[u8; 32]>> {
     }
     let copy = root.join("identity-check.db");
     let _ = std::fs::remove_file(&copy);
-    let out = db.export_to_with_fingerprint(&copy);
+    let out = db.export_to_with_identities(&copy);
     let _ = std::fs::remove_file(&copy);
-    Ok(Some(out?.1))
+    Ok(Some(out?.2))
 }
 
 /// One transaction: staged parts become the live version, old live parts become obsolete

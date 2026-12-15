@@ -483,3 +483,42 @@ async fn unconfirmed_local_data_is_detected_without_opening_the_volume() {
         "everything is confirmed on the remote"
     );
 }
+
+#[tokio::test]
+async fn the_catalog_identity_ignores_access_times_and_follows_real_changes() {
+    let fx = Fx::new(1 << 20);
+    let root = fx.dir.path().join("vol");
+    assert_eq!(catalog_identity(&root).unwrap(), None, "no catalog yet");
+    let v = fx.open("A");
+    assert_eq!(
+        catalog_identity(&root).unwrap(),
+        None,
+        "nothing created yet"
+    );
+    let h = put(&v, "/a", &pattern(300)).await;
+    upload_all(&v).await;
+    let base = catalog_identity(&root).unwrap().expect("a file exists");
+    assert_eq!(catalog_identity(&root).unwrap(), Some(base), "stable");
+
+    // reading changes only the access time
+    v.set_times(h, None, None, Some(987_654_321)).unwrap();
+    assert_eq!(catalog_identity(&root).unwrap(), Some(base));
+
+    let mut seen = vec![base];
+    let mut check = |what: &str| {
+        let id = catalog_identity(&root).unwrap().unwrap();
+        assert!(!seen.contains(&id), "{what} must change the identity");
+        seen.push(id);
+    };
+    v.write(h, 0, &pattern(400)).await.unwrap();
+    v.flush(h).unwrap();
+    upload_all(&v).await;
+    check("writing");
+    v.rename("/a", "/b", false).unwrap();
+    check("renaming");
+    v.mkdir("/dir").unwrap();
+    check("creating");
+    v.close(h).unwrap();
+    v.delete("/b").unwrap();
+    check("deleting");
+}

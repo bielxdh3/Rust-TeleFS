@@ -3966,3 +3966,53 @@ async fn a_folder_that_cannot_be_deleted_is_reported_not_swallowed() {
     assert!(notice.contains("could not delete"), "{notice}");
     fx.agent.shutdown().await;
 }
+
+#[tokio::test]
+async fn removing_after_only_reading_files_succeeds_but_a_rename_is_refused() {
+    for rename in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let d = add(&fx.agent, "v", "X:").await;
+        mount(&fx.agent, &d.id).await;
+        let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        write_file(&vol, "/f.bin", &vec![3u8; 64 << 10]).await;
+        settled(&fx.agent, &d.id).await;
+        ok(
+            &fx.agent,
+            RequestBody::SnapshotNow {
+                drive: d.id.clone(),
+            },
+        )
+        .await;
+        if rename {
+            vol.rename("/f.bin", "/g.bin", false).unwrap();
+        } else {
+            // a read only moves the access time
+            let h = vol.open_file("/f.bin").unwrap();
+            vol.set_times(h, None, None, Some(987_654_321)).unwrap();
+            vol.close(h).unwrap();
+        }
+        settled(&fx.agent, &d.id).await;
+        ok(
+            &fx.agent,
+            RequestBody::Unmount {
+                drive: d.id.clone(),
+            },
+        )
+        .await;
+        drop(vol);
+        fx.mounter.mounted.lock().unwrap().clear();
+        if rename {
+            assert_remove_refused_and_nothing_deleted(&fx, &d.id).await;
+        } else {
+            ok(
+                &fx.agent,
+                RequestBody::RemoveDrive {
+                    drive: d.id.clone(),
+                },
+            )
+            .await;
+            assert!(!fx.paths.drive_dir(&d.id).exists());
+        }
+        fx.agent.shutdown().await;
+    }
+}

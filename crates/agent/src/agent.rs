@@ -602,7 +602,7 @@ impl<T: Transport> SnapCtx<T> {
             .map_err(|e| e.to_string())?;
         let stats = self.volume.stats().map_err(|e| e.to_string())?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
-        let (_, bytes, fingerprint) =
+        let (_, bytes, fingerprint, _) =
             tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
                 .await
                 .map_err(|e| e.to_string())??;
@@ -674,7 +674,7 @@ impl<T: Transport> SnapCtx<T> {
             .set_snapshot_floor(ledger.floor())
             .map_err(|e| e.to_string())?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
-        let (export_ms, bytes, fingerprint) =
+        let (export_ms, bytes, _, saved) =
             tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
                 .await
                 .map_err(|e| e.to_string())??;
@@ -722,7 +722,7 @@ impl<T: Transport> SnapCtx<T> {
                 head.snapshot.msg,
                 head.prev.as_ref().map(|(_, s)| s.msg),
             )
-            .with_published_fingerprint(&fingerprint);
+            .with_published_fingerprint(&saved);
         next.save(&self.ledger)?;
         self.volume
             .set_snapshot_floor(next.floor())
@@ -780,20 +780,23 @@ fn save_conflict_copy(
     Ok(path)
 }
 
+/// Export time, catalog bytes, full fingerprint and saved-content identity of an export.
+type CatalogExport = (i64, Vec<u8>, [u8; 32], [u8; 32]);
+
 /// Export the published catalog state to a temporary file in `tmp` and read it back, with the
 /// time the copy was taken.
 fn export_catalog<S: telefs_core::storage::RemoteStorage>(
     vol: &Volume<S>,
     tmp: &Path,
-) -> Result<(i64, Vec<u8>, [u8; 32]), String> {
+) -> Result<CatalogExport, String> {
     std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     let path = tmp.join(format!("snapshot-{}.db", new_drive_id()));
-    let (taken, fingerprint) = vol
-        .export_catalog_with_fingerprint(&path)
+    let (taken, fingerprint, saved) = vol
+        .export_catalog_with_identities(&path)
         .map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&path);
-    Ok((taken, bytes?, fingerprint))
+    Ok((taken, bytes?, fingerprint, saved))
 }
 
 pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {

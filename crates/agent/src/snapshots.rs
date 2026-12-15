@@ -19,7 +19,7 @@ pub struct Ledger {
     /// Set from just before an export until its publication is known to have succeeded: a
     /// publish that failed late may still have moved the head to that snapshot.
     pub pending: Option<i64>,
-    /// Hex identity (see `Volume::catalog_identity`) of the catalog the newest published
+    /// Hex identity (see `telefs_core::volume::catalog_identity`, which ignores access times) of the catalog the newest published
     /// snapshot holds. Unknown (`None`) when it was not recorded.
     #[serde(default)]
     pub published_fingerprint: Option<String>,
