@@ -89,4 +89,4 @@ O Rust TeleFS não é afiliado ao Telegram.
 
 ## Licença
 
-- Implementação Rust: MIT ([LICENSE](LICENSE)). Implementação legada: [licença separada](LICENCA.txt).
+- Rust: MIT ([LICENSE](LICENSE)).
