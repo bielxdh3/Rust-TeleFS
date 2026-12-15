@@ -310,8 +310,7 @@ mod tests {
     fn old_settings_keep_disk_staging_and_invalid_ram_limits_are_clamped() {
         let temp = tempfile::tempdir().unwrap();
         let settings_path = temp.path().join("ui-settings.json");
-        std::fs::write(&settings_path, br#"{"theme":"dark","write_buffer_mb":999}"#)
-            .unwrap();
+        std::fs::write(&settings_path, br#"{"theme":"dark","write_buffer_mb":999}"#).unwrap();
         let settings = load_write_settings(&settings_path);
         assert_eq!(settings.mode, WriteMode::SaferPowerLoss);
         assert_eq!(settings.buffer_limit_mb, MAX_WRITE_BUFFER_MB);
@@ -320,7 +319,10 @@ mod tests {
         let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
         apply_write_settings(&mut cfg, settings);
         assert!(!cfg.memory_staging);
-        assert_eq!(cfg.staging_limit, Some(staging_limit(drive.options.cache_limit)));
+        assert_eq!(
+            cfg.staging_limit,
+            Some(staging_limit(drive.options.cache_limit))
+        );
     }
 
     #[test]

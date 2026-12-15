@@ -417,7 +417,9 @@ impl RequestBody {
                 }
                 Ok(())
             }
-            SetWriteMode { buffer_limit_mb, .. } => {
+            SetWriteMode {
+                buffer_limit_mb, ..
+            } => {
                 if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(buffer_limit_mb) {
                     Err(format!(
                         "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB."
@@ -932,7 +934,9 @@ mod tests {
 
     #[test]
     fn write_mode_settings_accept_only_the_supported_ram_bounds() {
-        for (mode, buffer_limit_mb) in [("save_ssd", 8), ("save_ssd", 64), ("safer_power_loss", 256)] {
+        for (mode, buffer_limit_mb) in
+            [("save_ssd", 8), ("save_ssd", 64), ("safer_power_loss", 256)]
+        {
             let request: RequestBody = serde_json::from_str(&format!(
                 r#"{{"type":"set_write_mode","mode":"{mode}","buffer_limit_mb":{buffer_limit_mb}}}"#
             ))
