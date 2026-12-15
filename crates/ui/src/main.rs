@@ -7,19 +7,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .is_some_and(|arg| arg.to_str().is_some_and(|arg| arg.starts_with("--")));
     if command_line {
         // Installer commands: errors go to the exit code, never to a window.
-        return run();
+        return run(false);
     }
-    // The window has no console: a failure to start is logged and shown, not swallowed.
-    std::panic::set_hook(Box::new(|info| telefs_ui::crash::report(&info.to_string())));
-    if let Err(error) = run() {
-        telefs_ui::crash::report(&error.to_string());
+    // The window has no console: a failure to start is logged and shown, not swallowed. When the
+    // Direct3D 12 / Vulkan path fails (old integrated GPUs), the app restarts once with OpenGL.
+    let on_opengl = telefs_ui::crash::use_opengl();
+    let fail = move |error: &str| {
+        if telefs_ui::crash::should_fall_back_to_opengl(error, on_opengl)
+            && telefs_ui::crash::restart_with_opengl()
+        {
+            std::process::exit(0);
+        }
+        telefs_ui::crash::report(error);
+    };
+    std::panic::set_hook(Box::new(move |info| fail(&info.to_string())));
+    if let Err(error) = run(on_opengl) {
+        fail(&error.to_string());
         std::process::exit(1);
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn run() -> Result<(), Box<dyn std::error::Error>> {
+fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
     use telefs_ipc::pipe::default_pipe_name;
     use telefs_ipc::protocol::{MAX_WRITE_BUFFER_MB, MIN_WRITE_BUFFER_MB, WriteMode};
@@ -104,11 +114,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let Some(instance) = DesktopInstance::claim().map_err(std::io::Error::other)? else {
+    // A copy restarted with OpenGL waits for the failed one to let go of the single instance.
+    let attempts = if std::env::var_os(telefs_ui::crash::RESTARTED_ENV).is_some() {
+        50
+    } else {
+        1
+    };
+    let mut instance = None;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        instance = DesktopInstance::claim().map_err(std::io::Error::other)?;
+        if instance.is_some() {
+            break;
+        }
+    }
+    let Some(instance) = instance else {
         return Ok(());
     };
     let pipe_name = default_pipe_name()?;
-    let options = telefs_ui::window::native_options();
+    let mut options = telefs_ui::window::native_options();
+    if on_opengl {
+        options.renderer = eframe::Renderer::Glow;
+    }
 
     eframe::run_native(
         "TeleFS",

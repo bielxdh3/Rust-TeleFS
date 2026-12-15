@@ -1,7 +1,7 @@
 //! pt-BR translations, part 2 (settings, diagnostics, dialogs, forms, toasts, tray, first run).
 
 pub static PT_B: &[(&str, &str)] = &[
-    ("Settings", "Ajustes"),
+    ("Settings", "Configurações"),
     (
         "Choose how TeleFS starts and how the window looks and behaves.",
         "Escolha como o TeleFS inicia e como a janela se parece e se comporta.",
@@ -308,7 +308,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Choose your language", "Escolha o idioma"),
     (
         "You can change this later in Settings.",
-        "Você pode mudar isso depois em Ajustes.",
+        "Você pode mudar isso depois em Configurações.",
     ),
     (
         "TeleFS starts with Windows by default, so your drives are ready when you sign in.",
@@ -806,6 +806,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Enable read cache", "Ativar cache de leitura"),
     ("Local cache size", "Tamanho do cache local"),
+    (
+        "The cache keeps the files you have already opened on this disk, so opening them again does not download them. It only grows as you open files, up to this size. It writes to the disk: to spare an SSD, choose a folder on a hard drive or turn the read cache off in the drive's cache settings.",
+        "O cache guarda no disco os arquivos que você já abriu, para não baixar de novo. Ele só cresce conforme você abre arquivos, até esse tamanho. Ele grava no disco: para poupar um SSD, escolha uma pasta num HD ou desligue o cache de leitura em \"Configurar o cache\" do disco.",
+    ),
     ("Cache folder", "Pasta do cache"),
     ("English (US)", "English (US)"),
     ("Português (Brasil)", "Português (Brasil)"),

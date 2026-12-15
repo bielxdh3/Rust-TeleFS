@@ -632,19 +632,27 @@ fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     Layout::top_down(Align::Min),
                     |ui| {
                         egui::ScrollArea::vertical()
-                            .id_salt("main-content")
+                            .id_salt(("main-content", model.page))
                             .max_width(content_width)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.add_space(theme::space::L);
-                                match model.page {
-                                    Page::Drives => drives_page(ui, model, actions),
-                                    Page::Transfers => transfers_page(ui, model, actions),
-                                    Page::Backup => backup_page(ui, model, actions),
-                                    Page::Settings => settings_page(ui, model, actions),
-                                    Page::About => about_page(ui, model, actions),
-                                }
-                                ui.add_space(theme::space::XXL);
+                                // A right gutter keeps the cards off the scrollbar.
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin {
+                                        right: theme::space::M as i8,
+                                        ..egui::Margin::ZERO
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.add_space(theme::space::L);
+                                        match model.page {
+                                            Page::Drives => drives_page(ui, model, actions),
+                                            Page::Transfers => transfers_page(ui, model, actions),
+                                            Page::Backup => backup_page(ui, model, actions),
+                                            Page::Settings => settings_page(ui, model, actions),
+                                            Page::About => about_page(ui, model, actions),
+                                        }
+                                        ui.add_space(theme::space::XXL);
+                                    });
                             });
                     },
                 );
@@ -1235,7 +1243,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     },
                 );
             });
-            ui.add_space(theme::space::S);
+            group_heading(ui, "Uploads");
             ui.horizontal_wrapped(|ui| {
                 metric_inline(ui, "Staged", stats.staged.to_string());
                 metric_inline(ui, "Queued", stats.queued.to_string());
@@ -1248,7 +1256,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes)),
                 );
             });
-            ui.add_space(theme::space::S);
+            group_heading(ui, "Disk writes");
             ui.horizontal_wrapped(|ui| {
                 metric_inline(
                     ui,
@@ -1291,7 +1299,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     );
                 });
             }
-            ui.add_space(theme::space::M);
+            group_separator(ui);
             let paths = model.unverified.get(&id);
             if let Some(paths) = paths {
                 if paths.is_empty() {
@@ -1357,6 +1365,22 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             widgets::muted(ui, "Create a drive to see its transfer activity here.")
         });
     }
+}
+
+/// A thin separator in the card border colour, then a small muted heading for the group below.
+fn group_heading(ui: &mut egui::Ui, text: &str) {
+    group_separator(ui);
+    widgets::small_muted(ui, text);
+    ui.add_space(theme::space::XS);
+}
+
+fn group_separator(ui: &mut egui::Ui) {
+    ui.add_space(theme::space::S);
+    let border = theme::Palette::current(ui.ctx()).border;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, border));
+    ui.add_space(theme::space::S);
 }
 
 fn metric_inline(ui: &mut egui::Ui, label: &str, value: String) {
@@ -1470,7 +1494,9 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
                 widgets::small_muted(ui, tf!("{} selected", model.selected_import_chats.len()));
             });
+            // About five rows stay visible even low on the page (the page scrolls instead).
             egui::ScrollArea::vertical()
+                .min_scrolled_height(200.0)
                 .max_height(220.0)
                 .show(ui, |ui| {
                     for chat in &filtered {
@@ -2299,6 +2325,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, "Choose the maximum local cache size for this drive.");
                         ui.add_space(theme::space::M);
                         ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text(tr("Local cache size")).suffix(" GB"));
+                        widgets::small_muted(ui, CACHE_EXPLAINED);
                         widgets::small_muted(ui, "Dirty data waiting for remote confirmation is never evicted silently.");
                         ui.add_space(theme::space::S);
                         ui.add_enabled_ui(!drive_settings_mounted, |ui| {
@@ -2462,6 +2489,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         });
 }
 
+/// What the local cache is and what it costs, shown wherever its size is chosen.
+const CACHE_EXPLAINED: &str = "The cache keeps the files you have already opened on this disk, so opening them again does not download them. It only grows as you open files, up to this size. It writes to the disk: to spare an SSD, choose a folder on a hard drive or turn the read cache off in the drive's cache settings.";
+
 fn add_drive_dialog(
     ui: &mut egui::Ui,
     form: &mut forms::AddDriveForm,
@@ -2566,6 +2596,7 @@ fn add_drive_dialog(
         )
         .labelled_by(label.id);
     });
+    widgets::small_muted(ui, CACHE_EXPLAINED);
     ui.checkbox(
         &mut form.auto_mount,
         tr("Mount automatically when the agent starts"),
@@ -3637,6 +3668,84 @@ mod tests {
         );
     }
 
+    /// The chat list showed about two rows and the first one sat half under the button bar.
+    #[test]
+    fn the_chat_import_list_shows_about_five_rows_clear_of_the_buttons() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.available_chats = (0..10)
+            .map(|i| ChatInfo {
+                id: -1000 - i,
+                title: format!("Chat number {i}"),
+                kind: ChatKind::Channel,
+            })
+            .collect();
+        let harness = harness_for(state, vec2(860.0, 560.0));
+        let buttons = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Select visible")
+            .rect();
+        let import = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chats")
+            .rect();
+        let visible: Vec<_> = harness
+            .query_all_by_role(egui::accesskit::Role::CheckBox)
+            .map(|row| row.rect())
+            .filter(|r| r.top() >= buttons.bottom() && r.bottom() <= import.top())
+            .collect();
+        assert!(
+            visible.len() >= 5,
+            "only {} rows fit between the buttons: {visible:?}",
+            visible.len()
+        );
+    }
+
+    /// Each sidebar page keeps its own scroll position.
+    #[test]
+    fn every_page_keeps_its_own_scroll_position() {
+        const SETTINGS: &str = "Choose how TeleFS starts and how the window looks and behaves.";
+        const BACKUP: &str = "Keep a restorable catalog, import selected conversations, and route folders to channels.";
+        fn top(h: &Harness<'static, TestUi>, label: &str) -> f32 {
+            h.get_by_label(label).rect().top()
+        }
+        fn scroll(h: &mut Harness<'static, TestUi>, dy: f32) {
+            h.hover_at(egui::pos2(600.0, 300.0));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(5);
+        }
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        let mut harness = harness_for(state, vec2(860.0, 420.0));
+        let settings_top = top(&harness, SETTINGS);
+        scroll(&mut harness, 150.0);
+        let settings_scrolled = top(&harness, SETTINGS);
+        assert!(
+            settings_scrolled < settings_top - 50.0,
+            "Settings did not scroll"
+        );
+
+        harness.state_mut().model.page = Page::Backup;
+        harness.run_steps(5);
+        let backup_top = top(&harness, BACKUP);
+        assert!(
+            (backup_top - settings_top).abs() < 2.0,
+            "Backup opened scrolled: {backup_top} vs {settings_top}"
+        );
+        scroll(&mut harness, 60.0);
+
+        harness.state_mut().model.page = Page::Settings;
+        harness.run_steps(5);
+        assert!(
+            (top(&harness, SETTINGS) - settings_scrolled).abs() < 2.0,
+            "Settings lost its scroll position"
+        );
+    }
+
     #[test]
     fn conversation_list_error_has_an_accessible_retry_action() {
         let mut state = logged_in_ui();
@@ -3760,6 +3869,41 @@ mod tests {
         );
     }
 
+    fn card_rights(shapes: &[egui::epaint::ClippedShape]) -> Vec<f32> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<f32>) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                egui::epaint::Shape::Rect(r)
+                    if r.corner_radius == egui::CornerRadius::same(theme::CARD_RADIUS)
+                        && r.rect.width() > 300.0 =>
+                {
+                    out.push(r.rect.right());
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+
+    /// Cards must not touch the scrollbar / window edge: the right side has a gutter like the left.
+    #[test]
+    fn main_page_cards_keep_a_gutter_before_the_scrollbar() {
+        let mut state = logged_in_ui();
+        state.model.drives = (0..8)
+            .map(|i| sample_drive(&format!("d{i}"), DriveState::Mounted))
+            .collect();
+        let harness = harness_for(state, vec2(1_280.0, 600.0));
+        let rights = card_rights(&harness.output().shapes);
+        assert!(!rights.is_empty(), "no drive card was painted");
+        let max = rights.into_iter().fold(0.0, f32::max);
+        assert!(
+            max <= 1_280.0 - theme::space::M - 10.0,
+            "the cards reach the scrollbar: right edge at {max}"
+        );
+    }
+
     /// The three summary cards were laid out inside a wrapped row where the first card took the
     /// whole row, so the others were pushed far below as empty space.
     #[test]
@@ -3854,6 +3998,64 @@ mod tests {
         harness.get_by_label_contains("Gravado no disco (estimativa)");
         harness.get_by_label_contains("2.5 GB");
         harness.get_by_label_contains("700.0 MB");
+    }
+
+    /// The per-drive transfer card groups uploads and disk writes, each under its own heading and
+    /// a thin separator.
+    #[test]
+    fn the_transfer_card_separates_uploads_from_disk_writes() {
+        let mut state = pt(logged_in_ui());
+        state.model.page = Page::Transfers;
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        let harness = harness_for(state, vec2(1_280.0, 900.0));
+        let uploads = harness.get_by_label("Envios").rect();
+        let queued = harness.get_by_label_contains("Na fila").rect();
+        let disk = harness.get_by_label("Gravação no disco").rect();
+        let written = harness
+            .get_by_label_contains("Gravado no disco (estimativa)")
+            .rect();
+        assert!(uploads.bottom() <= queued.top(), "{uploads:?} {queued:?}");
+        assert!(queued.bottom() <= disk.top(), "{queued:?} {disk:?}");
+        assert!(disk.bottom() <= written.top(), "{disk:?} {written:?}");
+        let border = theme::Palette::current(&harness.ctx).border;
+        let mut lines = Vec::new();
+        for clipped in &harness.output().shapes {
+            collect_separators(&clipped.shape, border, &mut lines);
+        }
+        assert!(
+            lines
+                .iter()
+                .any(|y| *y > queued.bottom() && *y < disk.top()),
+            "no separator between the uploads and the disk writes: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|y| *y < uploads.top() && *y > uploads.top() - 24.0),
+            "no separator above the uploads: {lines:?}"
+        );
+    }
+
+    fn collect_separators(shape: &egui::epaint::Shape, border: Color32, out: &mut Vec<f32>) {
+        use egui::epaint::Shape;
+        match shape {
+            Shape::Vec(shapes) => shapes
+                .iter()
+                .for_each(|s| collect_separators(s, border, out)),
+            Shape::LineSegment { points, stroke } if stroke.color == border => {
+                if (points[0].y - points[1].y).abs() < 0.5
+                    && (points[0].x - points[1].x).abs() > 100.0
+                {
+                    out.push(points[0].y);
+                }
+            }
+            Shape::Rect(r)
+                if r.fill == border && r.rect.height() <= 1.5 && r.rect.width() > 100.0 =>
+            {
+                out.push(r.rect.center().y);
+            }
+            _ => {}
+        }
     }
 
     /// Zoomed in or in a short window the sidebar ran off the bottom and "Sign out" could not be
@@ -3972,6 +4174,28 @@ mod tests {
         harness.get_by_label("Transferências");
         harness.get_by_label("Abrir no Explorer");
         assert_eq!(harness.query_all_by_label("Add drive").count(), 0);
+    }
+
+    #[test]
+    fn the_cache_size_is_explained_where_it_is_chosen() {
+        let mut state = pt(logged_in_ui());
+        state.model.env.free_letters = vec!['D', 'U'];
+        state.model.dialog = Some(Dialog::AddDrive(crate::forms::AddDriveForm::new(&[
+            'D', 'U',
+        ])));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("O cache guarda no disco os arquivos que você já abriu");
+        harness.get_by_label_contains("para poupar um SSD");
+
+        let mut state = pt(logged_in_ui());
+        state.model.page = Page::Settings;
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configurar o cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_label_contains("O cache guarda no disco os arquivos que você já abriu");
     }
 
     #[test]
