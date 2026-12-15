@@ -888,3 +888,32 @@ async fn uninstall_shutdown_uses_environment_data_dir_and_waits_for_agent_exit()
     assert!(status.success(), "shutdown command failed with {status}");
     server.await.unwrap();
 }
+
+/// Regression (found on a real PC): `FileOpen` does not clear the NSIS error flag and the flag
+/// was still set by `ReadRegStr` of the missing autostart value. `IfErrors` then jumped over the
+/// `FileClose`, the installer kept `ui-settings.json` open and the update failed with "could not
+/// save the language and startup preference". Every reader must clear the flag before opening.
+#[test]
+fn installer_readers_clear_the_error_flag_before_opening_the_settings_file() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    for name in ["ReadLanguagePreference", "ReadStartupPreference"] {
+        let body = installer
+            .split_once(&format!("Function {name}\n"))
+            .or_else(|| installer.split_once(&format!("Function {name}\r\n")))
+            .unwrap_or_else(|| panic!("{name} is missing"))
+            .1
+            .split_once("FunctionEnd")
+            .unwrap()
+            .0;
+        let lines: Vec<&str> = body.lines().map(str::trim).collect();
+        let open = lines
+            .iter()
+            .position(|l| l.starts_with("FileOpen"))
+            .unwrap_or_else(|| panic!("{name} never opens the file"));
+        assert_eq!(
+            lines[open - 1],
+            "ClearErrors",
+            "{name} must clear the error flag right before FileOpen, or IfErrors leaks the handle"
+        );
+    }
+}

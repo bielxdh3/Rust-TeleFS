@@ -237,6 +237,7 @@ FunctionEnd
 Function ReadLanguagePreference
   Pop $R0
   IfFileExists "$R0" 0 read_ui_language_done
+  ClearErrors
   FileOpen $R1 "$R0" r
   IfErrors read_ui_language_done
   StrCpy $R4 "$\"language$\": $\"pt-BR$\""
@@ -274,6 +275,7 @@ Function ReadStartupPreference
   Pop $R0
   StrCpy $R1 ""
   IfFileExists "$R0" 0 read_startup_preference_done
+  ClearErrors
   FileOpen $R2 "$R0" r
   IfErrors read_startup_preference_done
   StrCpy $R5 "$\"start_with_windows$\": false"
