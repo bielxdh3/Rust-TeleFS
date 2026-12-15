@@ -1178,6 +1178,7 @@ fn icon_generator_rejects_svg_features_it_cannot_draw() {
         "{err}"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
 
 #[test]
 fn security_scan_fixes_stay_in_place() {
