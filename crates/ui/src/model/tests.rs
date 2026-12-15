@@ -1481,7 +1481,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         r.sent(),
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
-            buffer_limit_mb: 64,
+            buffer_limit_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
         }]
     );
     assert!(r.effects().is_empty());
@@ -1497,24 +1497,30 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
     ));
 
     r.mark();
-    r.act(Action::SetWriteBufferMb(999));
-    assert_eq!(r.m().prefs.write_buffer_mb, 64);
+    r.act(Action::SetWriteBufferMb(9999));
+    assert_eq!(
+        r.m().prefs.write_buffer_mb,
+        telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB
+    );
     assert!(r.effects().is_empty());
     assert_eq!(
         r.sent(),
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
-            buffer_limit_mb: 256,
+            buffer_limit_mb: telefs_ipc::protocol::MAX_WRITE_BUFFER_MB,
         }]
     );
     r.reply(
         |body| matches!(body, RequestBody::SetWriteMode { .. }),
         Ok(ResponseBody::Ack),
     );
-    assert_eq!(r.m().prefs.write_buffer_mb, 256);
+    assert_eq!(
+        r.m().prefs.write_buffer_mb,
+        telefs_ipc::protocol::MAX_WRITE_BUFFER_MB
+    );
     assert!(matches!(
         r.effects().as_slice(),
-        [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == 256
+        [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == telefs_ipc::protocol::MAX_WRITE_BUFFER_MB
     ));
 }
 

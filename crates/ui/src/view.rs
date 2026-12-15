@@ -1958,7 +1958,7 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 egui::ComboBox::from_label(tr("RAM buffer limit"))
                     .selected_text(format!("{buffer_limit_mb} MB"))
                     .show_ui(ui, |ui| {
-                        for mb in [8, 16, 32, 64, 96, 128, 192, 256] {
+                        for mb in [8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024] {
                             ui.selectable_value(
                                 &mut buffer_limit_mb,
                                 mb,
@@ -1966,6 +1966,15 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                             );
                         }
                     });
+                if model.prefs.write_buffer_mb >= 1024 {
+                    ui.label(
+                        egui::RichText::new(tr(
+                            "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit.",
+                        ))
+                        .color(palette.danger)
+                        .strong(),
+                    );
+                }
             }
         });
         if mode != model.prefs.write_mode {
@@ -4006,6 +4015,46 @@ mod tests {
         );
         assert!(harness.state().model.is_busy(&Busy::WriteMode));
         assert_eq!(harness.query_all_by_label("RAM buffer limit").count(), 0);
+    }
+
+    #[test]
+    fn a_1024_mb_ram_buffer_is_offered_and_warns_that_it_uses_1_gb() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+        state.model.prefs.write_buffer_mb = 256;
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        assert_eq!(
+            harness
+                .query_all_by_label(
+                    "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit."
+                )
+                .count(),
+            0
+        );
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::ComboBox, "RAM buffer limit")
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(harness.query_all_by_label("1024 MB").count(), 1);
+
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+        state.model.prefs.write_buffer_mb = 1024;
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        assert_eq!(
+            harness
+                .query_all_by_label(
+                    "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit."
+                )
+                .count(),
+            1
+        );
     }
 
     #[test]

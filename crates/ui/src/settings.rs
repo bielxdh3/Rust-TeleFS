@@ -22,7 +22,8 @@ pub enum ThemeChoice {
 /// Interface zoom on top of the monitor's own scale factor.
 pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.8..=2.0;
 /// RAM available for the bounded SSD-saving write queue.
-pub const WRITE_BUFFER_MB_RANGE: std::ops::RangeInclusive<u16> = 8..=256;
+pub const WRITE_BUFFER_MB_RANGE: std::ops::RangeInclusive<u16> =
+    telefs_ipc::protocol::MIN_WRITE_BUFFER_MB..=telefs_ipc::protocol::MAX_WRITE_BUFFER_MB;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,7 +63,7 @@ impl Default for UiPrefs {
             start_with_windows: true,
             setup_done: true,
             write_mode: WriteMode::SaferPowerLoss,
-            write_buffer_mb: 64,
+            write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
         }
     }
 }
@@ -219,7 +220,7 @@ mod tests {
             start_with_windows: false,
             setup_done: true,
             write_mode: WriteMode::SaferPowerLoss,
-            write_buffer_mb: 64,
+            write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);

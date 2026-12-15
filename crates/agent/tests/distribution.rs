@@ -268,14 +268,14 @@ fn interactive_write_mode_page_requires_an_explicit_choice() {
     assert!(create.contains("${NSD_SetFocus} $WriteModeSaveRadio"));
     assert!(create.contains("GetDlgItem $WriteModeNextButton $HWNDPARENT 1"));
     assert!(create.contains("EnableWindow $WriteModeNextButton 0"));
-    assert!(leave.contains("StrCmp $WriteMode \"\" 0 write_mode_page_leave_done"));
+    assert!(leave.contains("${NSD_GetState} $WriteModeSaveRadio"));
     assert!(leave.contains("Abort"));
     assert!(save_click.contains("StrCpy $WriteMode \"save_ssd\""));
     assert!(safe_click.contains("StrCpy $WriteMode \"safer_power_loss\""));
     assert!(save_click.trim_start().starts_with("Pop $0"));
     assert!(safe_click.trim_start().starts_with("Pop $0"));
-    assert!(save_click.contains("EnableWindow $WriteModeNextButton 1"));
-    assert!(safe_click.contains("EnableWindow $WriteModeNextButton 1"));
+    assert!(save_click.contains("Call WriteModeRecheckNext"));
+    assert!(safe_click.contains("Call WriteModeRecheckNext"));
     assert!(!create.contains("NSD_Check"));
     assert!(!create.contains("BM_SETCHECK"));
     assert!(create.contains("$(WM_SAVE_POWER_WARNING)"));
@@ -299,6 +299,50 @@ fn nsis_dialog_units(value: &str) -> u16 {
             .parse()
             .unwrap()
     }
+}
+
+fn installer_function<'a>(installer: &'a str, name: &str) -> &'a str {
+    installer
+        .split_once(&format!("Function {name}\n"))
+        .or_else(|| installer.split_once(&format!("Function {name}\r\n")))
+        .unwrap_or_else(|| panic!("missing function {name}"))
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0
+}
+
+/// Found on the real installer: with nothing selected, Next was enabled and Enter moved on.
+/// The page must decide from the radio buttons Windows shows, not from a variable a stray
+/// notification can set, and it must keep Next disabled after the page is shown.
+#[test]
+fn write_mode_page_reads_the_real_radio_state_and_keeps_next_disabled() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let create = installer_function(installer, "WriteModePageCreate");
+    let leave = installer_function(installer, "WriteModePageLeave");
+    let save_click = installer_function(installer, "WriteModeSelectSaveSsd");
+    let safe_click = installer_function(installer, "WriteModeSelectSafer");
+    let recheck = installer_function(installer, "WriteModeRecheckNext");
+
+    for state in [
+        "${NSD_GetState} $WriteModeSaveRadio",
+        "${NSD_GetState} $WriteModeSaferRadio",
+    ] {
+        assert!(leave.contains(state), "leave reads {state}");
+        assert!(recheck.contains(state), "recheck reads {state}");
+    }
+    assert!(leave.contains("Abort"));
+    assert!(leave.contains("StrCpy $WriteMode \"save_ssd\""));
+    assert!(leave.contains("StrCpy $WriteMode \"safer_power_loss\""));
+    assert!(save_click.contains("Call WriteModeRecheckNext"));
+    assert!(safe_click.contains("Call WriteModeRecheckNext"));
+    assert!(!save_click.contains("EnableWindow $WriteModeNextButton 1"));
+    assert!(!safe_click.contains("EnableWindow $WriteModeNextButton 1"));
+    assert!(recheck.contains("EnableWindow $WriteModeNextButton 0"));
+    assert!(recheck.contains("EnableWindow $WriteModeNextButton 1"));
+    assert!(create.contains("nsDialogs::CreateTimer"));
+    assert!(installer.contains("Function WriteModeNextTimer"));
+    assert!(create.contains("MUI_HEADER_TEXT"));
 }
 
 #[test]
@@ -375,13 +419,13 @@ fn simulate_installer_buffer_clamp(installer: &str, raw: Option<&str>) -> u32 {
         .unwrap()
         .0;
     let Some(raw) = raw else {
-        return 64;
+        return 256;
     };
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return 64;
+        return 256;
     }
     let Ok(value) = raw.parse::<u32>() else {
-        return 64;
+        return 256;
     };
     let lower = read_buffer
         .lines()
@@ -393,11 +437,11 @@ fn simulate_installer_buffer_clamp(installer: &str, raw: Option<&str>) -> u32 {
         "read_write_buffer_compare_max" => {
             let upper = read_buffer
                 .lines()
-                .find(|line| line.trim_start().starts_with("IntCmp $R8 256 "))
+                .find(|line| line.trim_start().starts_with("IntCmp $R8 1024 "))
                 .unwrap()
                 .trim();
-            match nsis_intcmp_target(upper, value, 256) {
-                "read_write_buffer_max" => 256,
+            match nsis_intcmp_target(upper, value, 1024) {
+                "read_write_buffer_max" => 1024,
                 "read_write_buffer_set" => value,
                 target => panic!("unexpected upper RAM clamp target {target}"),
             }
@@ -432,19 +476,21 @@ fn installer_preserves_silent_mode_and_bounds_ram_preferences() {
         "IntCmp $R8 8 read_write_buffer_min read_write_buffer_min read_write_buffer_compare_max"
     ));
     assert!(read_buffer.contains(
-        "IntCmp $R8 256 read_write_buffer_set read_write_buffer_set read_write_buffer_max"
+        "IntCmp $R8 1024 read_write_buffer_set read_write_buffer_set read_write_buffer_max"
     ));
     assert!(read_buffer.contains("Goto read_write_buffer_invalid"));
-    assert!(read_buffer.contains("StrCpy $R1 \"64\""));
+    assert!(read_buffer.contains("StrCpy $R1 \"256\""));
 
     for (raw, expected) in [
-        (None, 64),
+        (None, 256),
         (Some("64"), 64),
         (Some("96"), 96),
         (Some("4"), 8),
-        (Some("512"), 256),
-        (Some("65535"), 256),
-        (Some("invalid"), 64),
+        (Some("512"), 512),
+        (Some("1024"), 1024),
+        (Some("1025"), 1024),
+        (Some("65535"), 1024),
+        (Some("invalid"), 256),
     ] {
         assert_eq!(
             simulate_installer_buffer_clamp(installer, raw),
@@ -544,10 +590,10 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
             || compact_settings.contains(&ram_copy_pair_with_comma)
     );
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory for the copy buffer, plus 1 MB per active upload.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory (default; change it in the app), plus 1 MB per upload.\""
     ));
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória para a cópia, mais 1 MB por envio ativo.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória (padrão; muda no app), mais 1 MB por envio.\""
     ));
 }
 
