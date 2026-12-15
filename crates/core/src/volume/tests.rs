@@ -434,3 +434,25 @@ async fn ram_staging_limit_honors_up_to_1024_mib_and_defaults_to_256_mib() {
         );
     }
 }
+
+#[tokio::test]
+async fn clearing_the_read_cache_keeps_pending_uploads_and_refetches_confirmed_files() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let a = put(&v, "/a", &pattern(512)).await;
+    upload_all(&v).await; // "/a" is confirmed on the remote and cached clean
+    let b = put(&v, "/b", &pattern(300)).await; // still waiting to upload
+    let before = v.stats().unwrap().cache;
+    assert!(before.clean_bytes > 0 && before.dirty_bytes > 0, "{before:?}");
+
+    let freed = v.clear_read_cache().unwrap();
+
+    let after = v.stats().unwrap().cache;
+    assert_eq!(freed, before.clean_bytes);
+    assert_eq!(after.clean_bytes, 0);
+    assert_eq!(after.dirty_bytes, before.dirty_bytes);
+    assert_eq!(v.read(b, 0, 300).await.unwrap(), pattern(300));
+    assert_eq!(v.read(a, 0, 512).await.unwrap(), pattern(512)); // downloaded again
+    upload_all(&v).await; // the pending file still uploads
+    assert_eq!(v.read(b, 0, 300).await.unwrap(), pattern(300));
+}

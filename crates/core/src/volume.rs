@@ -1990,6 +1990,13 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    /// Free the local read cache and return the bytes freed. Only clean blocks (already
+    /// confirmed on the remote) are dropped; dirty, RAM-staged and queued data stays, and
+    /// dropped files are downloaded again on the next read.
+    pub fn clear_read_cache(&self) -> Result<u64> {
+        self.inner.cache.clear_clean()
+    }
+
     /// Persist the local-write counters now (they are also saved when the volume is dropped
     /// and whenever an upload finishes).
     pub fn flush_counters(&self) -> Result<()> {

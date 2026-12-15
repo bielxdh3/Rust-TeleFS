@@ -515,6 +515,25 @@ impl Cache {
         })
     }
 
+    /// Drop every clean (read cache) entry and return the bytes freed. Dirty and RAM-staged
+    /// entries are never touched. Runs under the database lock like an eviction, so a reader
+    /// that already opened a block keeps its bytes.
+    pub fn clear_clean(&self) -> Result<u64> {
+        self.db.with(|c| {
+            let mut st = c.prepare("SELECT node, bytes FROM cache_entries WHERE dirty = 0")?;
+            let victims = st
+                .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(st);
+            let mut freed = 0;
+            for (node, bytes) in victims {
+                self.drop_entry(c, node)?;
+                freed += bytes;
+            }
+            Ok(freed)
+        })
+    }
+
     fn touch(c: &Connection, node: NodeId) -> Result<()> {
         c.execute(
             "UPDATE cache_entries SET last_access = ?1 WHERE node = ?2",
