@@ -443,7 +443,10 @@ async fn clearing_the_read_cache_keeps_pending_uploads_and_refetches_confirmed_f
     upload_all(&v).await; // "/a" is confirmed on the remote and cached clean
     let b = put(&v, "/b", &pattern(300)).await; // still waiting to upload
     let before = v.stats().unwrap().cache;
-    assert!(before.clean_bytes > 0 && before.dirty_bytes > 0, "{before:?}");
+    assert!(
+        before.clean_bytes > 0 && before.dirty_bytes > 0,
+        "{before:?}"
+    );
 
     let freed = v.clear_read_cache().unwrap();
 
@@ -455,4 +458,28 @@ async fn clearing_the_read_cache_keeps_pending_uploads_and_refetches_confirmed_f
     assert_eq!(v.read(a, 0, 512).await.unwrap(), pattern(512)); // downloaded again
     upload_all(&v).await; // the pending file still uploads
     assert_eq!(v.read(b, 0, 300).await.unwrap(), pattern(300));
+}
+
+#[tokio::test]
+async fn unconfirmed_local_data_is_detected_without_opening_the_volume() {
+    let fx = Fx::new(1 << 20);
+    let root = fx.dir.path().join("vol");
+    assert!(
+        !has_unconfirmed_local_data(&root).unwrap(),
+        "no catalog yet"
+    );
+    let v = fx.open("A");
+    put(&v, "/a", &pattern(300)).await;
+    drop(v);
+    assert!(
+        has_unconfirmed_local_data(&root).unwrap(),
+        "waiting to upload"
+    );
+    let v = fx.open("B");
+    upload_all(&v).await;
+    drop(v);
+    assert!(
+        !has_unconfirmed_local_data(&root).unwrap(),
+        "everything is confirmed on the remote"
+    );
 }

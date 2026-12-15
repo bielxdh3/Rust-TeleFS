@@ -1058,12 +1058,7 @@ mod wire_tests {
     fn clear_cache_request_and_response_round_trip() {
         let request: RequestBody =
             serde_json::from_str(r#"{"type":"clear_cache","drive":"d1"}"#).unwrap();
-        assert_eq!(
-            request,
-            RequestBody::ClearCache {
-                drive: "d1".into()
-            }
-        );
+        assert_eq!(request, RequestBody::ClearCache { drive: "d1".into() });
         assert!(request.validate().is_ok());
         let bad = RequestBody::ClearCache { drive: "".into() };
         assert!(bad.validate().is_err());

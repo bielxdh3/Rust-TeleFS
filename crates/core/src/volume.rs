@@ -2004,6 +2004,26 @@ impl<S: RemoteStorage> Volume<S> {
     }
 }
 
+/// Does the volume stored in `root` still hold data that is not confirmed remotely: an upload
+/// job that has not finished (queued, failed or unverified) or dirty cache data? Reads the
+/// catalog only, so it works while the volume is not open. No catalog means nothing pending.
+pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
+    let db_path = root.join("catalog.db");
+    if !db_path.is_file() {
+        return Ok(false);
+    }
+    let db = Db::open(&db_path)?;
+    db.with(|c| {
+        let pending: i64 = c.query_row(
+            "SELECT (SELECT COUNT(*) FROM upload_jobs WHERE state <> 'remote_confirmed')
+                  + (SELECT COUNT(*) FROM cache_entries WHERE dirty = 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(pending > 0)
+    })
+}
+
 /// One transaction: staged parts become the live version, old live parts become obsolete
 /// (remote deletion happens later), the cache entry turns clean, the job is confirmed.
 fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Result<()> {

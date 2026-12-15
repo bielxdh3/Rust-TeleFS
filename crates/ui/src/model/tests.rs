@@ -1980,7 +1980,10 @@ fn a_failed_cache_clear_keeps_the_confirmation_out_of_the_way_and_says_why() {
     r.act(Action::ConfirmClearCache);
     r.reply(
         |b| matches!(b, RequestBody::ClearCache { .. }),
-        server(ErrorCode::Conflict, "mount the drive first to clear its cache"),
+        server(
+            ErrorCode::Conflict,
+            "mount the drive first to clear its cache",
+        ),
     );
     assert!(r.toast_texts().iter().any(|t| t.0 == ToastKind::Error));
     assert!(!r.m().is_busy(&Busy::Drive("d1".into())));

@@ -522,7 +522,9 @@ impl Cache {
         self.db.with(|c| {
             let mut st = c.prepare("SELECT node, bytes FROM cache_entries WHERE dirty = 0")?;
             let victims = st
-                .query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)))?
+                .query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+                })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             drop(st);
             let mut freed = 0;

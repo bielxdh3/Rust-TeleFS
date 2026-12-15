@@ -560,7 +560,10 @@ fn clear_clean_frees_only_clean_entries_and_keeps_dirty_data() {
     assert_eq!(f.cache.clear_clean().unwrap(), 1100);
 
     let after = f.cache.stats().unwrap();
-    assert_eq!((after.clean_bytes, after.dirty_bytes, after.used), (0, 500, 500));
+    assert_eq!(
+        (after.clean_bytes, after.dirty_bytes, after.used),
+        (0, 500, 500)
+    );
     assert!(!f.cache.has_block(a, 1, 0).unwrap());
     assert!(f.cache.read(b, 0, 1).unwrap().is_none());
     assert_eq!(f.cache.read(c, 0, 500).unwrap().unwrap(), vec![7u8; 500]);

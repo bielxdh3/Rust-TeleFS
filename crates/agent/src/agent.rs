@@ -6,7 +6,7 @@
 use crate::config::Paths;
 use crate::drive::{
     DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes, load_drives,
-    load_write_settings, new_drive_id, save_drives, volume_config,
+    load_write_settings, local_data_dirs, new_drive_id, save_drives, volume_config,
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
@@ -20,6 +20,7 @@ use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
+use telefs_core::volume::has_unconfirmed_local_data;
 use telefs_core::volume::{ImportOptions, Volume, VolumeStats};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::*;
@@ -2042,9 +2043,24 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "pending writes are still in memory; save them to disk before removing the drive",
             ));
         }
+        // The local folders are deleted only when nothing is waiting to upload; the check and
+        // the folder list come before anything changes, so a refusal leaves everything as it was.
+        let options = lock(&d.rec).options.clone();
+        let folders = local_data_dirs(&self.paths.root().join("drives"), &options, id)
+            .map_err(|m| err(ErrorCode::Internal, m))?;
+        let root = self.paths.drive_dir(id).join("vol");
+        let pending = tokio::task::spawn_blocking(move || has_unconfirmed_local_data(&root))
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .map_err(core_err)?;
+        if pending {
+            return Err(err(
+                ErrorCode::Conflict,
+                "files are still waiting to upload; mount the drive and let them finish first",
+            ));
+        }
         // Marked and unregistered under the lifecycle lock, so a Mount that already holds this
         // drive sees `removed` instead of mounting a drive nobody can list or shut down.
-        // Only the registration goes away. Local files stay: they may hold data that was never confirmed remotely.
         run.removed = true;
         let removed = lock(&self.drives).remove(id);
         if let Err(e) = self.save() {
@@ -2054,6 +2070,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
             return Err(e);
         }
+        // Telegram is never touched: only this PC's own copy of the drive goes away.
+        let id = id.to_owned();
+        let _ = tokio::task::spawn_blocking(move || {
+            for dir in folders {
+                match std::fs::remove_dir_all(&dir) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        tracing::warn!(
+                            "could not delete {} of removed drive {id}: {e}",
+                            dir.display()
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
         Ok(ResponseBody::Ack)
     }
 
