@@ -161,7 +161,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Keep this password safe", "Guarde bem esta senha"),
     (
         "The agent cannot recover an encryption password. Existing uploaded blocks will not be converted by this setting.",
-        "O agente não consegue recuperar uma senha de criptografia. Os blocos já enviados não são convertidos por este ajuste.",
+        "O agente não consegue recuperar uma senha de criptografia. Os blocos já enviados não são convertidos por esta opção.",
     ),
     ("New encryption password", "Nova senha de criptografia"),
     ("Confirm password", "Confirmar a senha"),
