@@ -22,6 +22,14 @@ Name "TeleFS"
 OutFile "${OUTPUT_DIR}\TeleFS-Setup-x64-${VERSION}-unsigned.exe"
 InstallDir ""
 RequestExecutionLevel user
+BrandingText "TeleFS ${VERSION}"
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "TeleFS"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "TeleFS Setup"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "GabrielM"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) 2026 GabrielM"
 Var UiSettingsFile
 Var WriteMode
 Var WriteBufferMb
@@ -44,10 +52,13 @@ Var WriteModeSafeDetailsFont
 !define MUI_LANGDLL_WINDOWTITLE "TeleFS Setup / Instalação do TeleFS"
 !define MUI_LANGDLL_INFO "Select the installer language / Selecione o idioma do instalador:"
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "${__FILEDIR__}\..\LICENSE"
 Page custom WriteModePageCreate WriteModePageLeave
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\telefs.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "$(FINISH_RUN)"
 !insertmacro MUI_PAGE_FINISH
 UninstPage custom un.DeleteDataPageCreate un.DeleteDataPageLeave
 UninstPage uninstConfirm
@@ -59,8 +70,12 @@ UninstPage instfiles
 
 LangString SEC_CORE ${LANG_ENGLISH} "TeleFS desktop, agent, and filesystem host (required)"
 LangString SEC_CORE ${LANG_PORTUGUESEBR} "Aplicativo TeleFS, agente e host do sistema de arquivos (obrigatório)"
+LangString SEC_DESKTOP ${LANG_ENGLISH} "Desktop shortcut"
+LangString SEC_DESKTOP ${LANG_PORTUGUESEBR} "Atalho na área de trabalho"
 LangString SEC_AUTOSTART ${LANG_ENGLISH} "Start TeleFS with Windows"
 LangString SEC_AUTOSTART ${LANG_PORTUGUESEBR} "Iniciar com o Windows"
+LangString FINISH_RUN ${LANG_ENGLISH} "Open TeleFS"
+LangString FINISH_RUN ${LANG_PORTUGUESEBR} "Abrir o TeleFS"
 LangString MSG_WINFSP ${LANG_ENGLISH} "WinFsp is required to mount a filesystem. Install the official MSI from https://winfsp.dev/rel/. TeleFS does not bundle or install WinFsp."
 LangString MSG_WINFSP ${LANG_PORTUGUESEBR} "O WinFsp é necessário para montar um sistema de arquivos. Instale o MSI oficial em https://winfsp.dev/rel/. O TeleFS não inclui nem instala o WinFsp."
 LangString MSG_INSTALL_UI_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not close its desktop window. Close it and retry the update; no files were replaced."
@@ -160,6 +175,20 @@ install_agent_stopped:
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "DisplayIcon" '"$INSTDIR\telefs.exe",0'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "Publisher" "GabrielM"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "URLInfoAbout" "https://github.com/bielxdh3/Rust-TeleFS"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "NoRepair" 1
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "EstimatedSize" $0
+  SetShellVarContext current
+  CreateShortCut "$SMPROGRAMS\TeleFS.lnk" "$INSTDIR\telefs.exe"
+SectionEnd
+
+Section "$(SEC_DESKTOP)" SecDesktop
+  SetShellVarContext current
+  CreateShortCut "$DESKTOP\TeleFS.lnk" "$INSTDIR\telefs.exe"
 SectionEnd
 
 Section -ApplyPreferences
@@ -675,6 +704,8 @@ un_data_removed:
   ${EndIf}
 
   ClearErrors
+  Delete "$SMPROGRAMS\TeleFS.lnk"
+  Delete "$DESKTOP\TeleFS.lnk"
   Delete "$INSTDIR\Uninstall.exe"
   IfErrors un_files_locked
   IfFileExists "$INSTDIR\Uninstall.exe" un_files_locked
