@@ -209,7 +209,7 @@ Function WriteModePageCreate
   Pop $0
   ${NSD_CreateLabel} 18u 48u 96% 20u "$(WM_SAVE_POWER_WARNING)"
   Pop $WriteModeWarning
-  SetCtlColors $WriteModeWarning "FF0000" "FFFFFF"
+  SetCtlColors $WriteModeWarning "B83228" "transparent"
   CreateFont $WriteModeWarningFont "Segoe UI" 9 700
   SendMessage $WriteModeWarning ${WM_SETFONT} $WriteModeWarningFont 1
 
@@ -219,7 +219,7 @@ Function WriteModePageCreate
   ${NSD_OnClick} $WriteModeSaferRadio WriteModeSelectSafer
   ${NSD_CreateLabel} 18u 86u 96% 30u "$(WM_SAFE_DETAILS)"
   Pop $WriteModeSafeDetails
-  SetCtlColors $WriteModeSafeDetails "FF0000" "FFFFFF"
+  SetCtlColors $WriteModeSafeDetails "B83228" "transparent"
   CreateFont $WriteModeSafeDetailsFont "Segoe UI" 9 700
   SendMessage $WriteModeSafeDetails ${WM_SETFONT} $WriteModeSafeDetailsFont 1
   ${NSD_CreateLabel} 18u 116u 96% 12u "$(WM_SAFE_RAM)"

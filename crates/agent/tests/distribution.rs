@@ -453,10 +453,13 @@ fn interactive_write_mode_page_requires_an_explicit_choice() {
     assert!(!create.contains("NSD_Check"));
     assert!(!create.contains("BM_SETCHECK"));
     assert!(create.contains("$(WM_SAVE_POWER_WARNING)"));
-    assert!(create.contains("SetCtlColors $WriteModeWarning \"FF0000\""));
+    // Red warnings keep WCAG AA contrast (B83228 is about 6:1 on white) and follow the dialog background.
+    assert!(create.contains("SetCtlColors $WriteModeWarning \"B83228\" \"transparent\""));
     assert!(create.contains("SendMessage $WriteModeWarning ${WM_SETFONT}"));
     assert!(create.contains("$(WM_SAFE_DETAILS)"));
-    assert!(create.contains("SetCtlColors $WriteModeSafeDetails \"FF0000\""));
+    assert!(create.contains("SetCtlColors $WriteModeSafeDetails \"B83228\" \"transparent\""));
+    assert!(!create.contains("\"FF0000\""));
+    assert!(!create.contains("\"FFFFFF\""));
     assert!(installer.contains("!define MUI_ABORTWARNING"));
 }
 
