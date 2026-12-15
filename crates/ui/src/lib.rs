@@ -25,6 +25,7 @@ pub mod model;
 pub mod phone;
 pub mod platform;
 pub mod settings;
+pub mod start_error;
 pub mod startup;
 pub mod theme;
 pub mod view;

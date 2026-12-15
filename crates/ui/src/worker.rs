@@ -36,6 +36,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub trait Connector: Send + Sync + 'static {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
     fn connect(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+    /// Why the agent last failed to start, when it left a reason.
+    fn start_error(&self) -> Option<telefs_ipc::start_error::StartError> {
+        None
+    }
 }
 
 /// The agent's per-user named pipe.
@@ -50,6 +54,10 @@ impl Connector for PipeConnector {
 
     fn connect(&self) -> impl Future<Output = io::Result<Self::Stream>> + Send {
         telefs_ipc::pipe::connect(&self.name)
+    }
+
+    fn start_error(&self) -> Option<telefs_ipc::start_error::StartError> {
+        crate::start_error::load()
     }
 }
 
@@ -136,9 +144,14 @@ async fn run<C: Connector>(c: Arc<C>, mut cmds: mpsc::UnboundedReceiver<Cmd>, ou
                     End::Lost(reason) => out.send(Incoming::Disconnected { reason }),
                 }
             }
-            Err(e) => out.send(Incoming::Disconnected {
-                reason: describe_connect_error(&e),
-            }),
+            Err(e) => {
+                if e.kind() == io::ErrorKind::NotFound {
+                    out.send(Incoming::AgentStartError(c.start_error()));
+                }
+                out.send(Incoming::Disconnected {
+                    reason: describe_connect_error(&e),
+                });
+            }
         }
         // Wait before the next attempt, failing requests right away meanwhile.
         let wait = tokio::time::sleep(backoff);
@@ -294,6 +307,9 @@ async fn call<C: Connector>(
     };
     out.send(Incoming::Reply { tag, result });
 }
+
+#[cfg(test)]
+mod start_error_tests;
 
 #[cfg(test)]
 mod tests {

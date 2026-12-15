@@ -26,6 +26,7 @@ mod app {
     use telefs_ipc::conn::{Client, serve_connection};
     use telefs_ipc::pipe::{PipeListener, connect, default_pipe_name};
     use telefs_ipc::protocol::{RequestBody, ResponseBody};
+    use telefs_ipc::start_error::{self, StartError};
     use telefs_telegram::grammers_impl::{GrammersTransport, MemSession};
     use telefs_telegram::secrets::{ApiCreds, DpapiFileStore, SecretStore};
     use windows_sys::Win32::Foundation::{
@@ -105,6 +106,12 @@ mod app {
         }
     }
 
+    /// Leaves the reason in a file the window can show (nobody sees stderr). Never put secrets in
+    /// `detail`.
+    fn record(root: &std::path::Path, code: &str, detail: impl std::fmt::Display) {
+        let _ = start_error::write(root, &StartError::new(code, detail.to_string()));
+    }
+
     pub fn run() -> i32 {
         let args = match parse() {
             Ok(a) => a,
@@ -125,6 +132,7 @@ mod app {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 eprintln!("cannot open the secret store: {e}");
+                record(paths.root(), "secret_store_failed", &e);
                 return 2;
             }
         };
@@ -154,10 +162,12 @@ mod app {
             eprintln!("another agent is already running");
             return 3;
         };
+        start_error::clear(paths.root());
         let _log = match logging::init(&paths.logs_dir()) {
             Ok(g) => g,
             Err(e) => {
                 eprintln!("cannot start logging: {e}");
+                record(paths.root(), "logging_failed", &e);
                 return 2;
             }
         };
@@ -165,6 +175,11 @@ mod app {
             Ok(Some(c)) => c,
             _ => {
                 eprintln!("no Telegram api credentials: run `telefs-agent --set-creds` first");
+                record(
+                    paths.root(),
+                    "missing_credentials",
+                    "no Telegram api credentials",
+                );
                 return 2;
             }
         };
@@ -172,6 +187,7 @@ mod app {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("cannot build the pipe name: {e}");
+                record(paths.root(), "pipe_name_failed", &e);
                 return 2;
             }
         };
@@ -183,14 +199,17 @@ mod app {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("cannot start the runtime: {e}");
+                record(paths.root(), "runtime_failed", &e);
                 return 2;
             }
         };
+        let root = paths.root().to_path_buf();
         rt.block_on(async move {
             let session = match MemSession::load(&*secrets) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     tracing::error!("cannot load the session: {e}");
+                    record(&root, "session_failed", &e);
                     return 2;
                 }
             };
@@ -210,6 +229,7 @@ mod app {
                 Ok(a) => a,
                 Err(e) => {
                     tracing::error!("cannot start the agent: {e}");
+                    record(&root, "agent_failed", &e);
                     return 2;
                 }
             };
@@ -217,10 +237,12 @@ mod app {
                 Ok(l) => l,
                 Err(e) => {
                     tracing::error!("cannot create the pipe {pipe}: {e}");
+                    record(&root, "pipe_failed", &e);
                     return 3;
                 }
             };
             agent.start().await;
+            start_error::clear(&root);
             tracing::info!("agent ready on {pipe}");
             let stop = agent.shutdown_requested();
             let serving = {
