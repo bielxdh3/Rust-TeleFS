@@ -399,6 +399,100 @@ fn installer_language_and_portable_package_share_ui_preferences() {
 }
 
 #[test]
+fn interactive_write_mode_page_requires_an_explicit_choice() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    assert!(installer.contains("Page custom WriteModePageCreate WriteModePageLeave"));
+
+    let create = installer
+        .split_once("Function WriteModePageCreate")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    let save_click = installer
+        .split_once("Function WriteModeSelectSaveSsd")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    let safe_click = installer
+        .split_once("Function WriteModeSelectSafer")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+
+    assert_eq!(create.matches("${NSD_CreateRadioButton}").count(), 2);
+    assert!(create.contains("GetDlgItem $WriteModeNextButton $HWNDPARENT 1"));
+    assert!(create.contains("EnableWindow $WriteModeNextButton 0"));
+    assert!(save_click.contains("StrCpy $WriteMode \"save_ssd\""));
+    assert!(safe_click.contains("StrCpy $WriteMode \"safer_power_loss\""));
+    assert!(save_click.contains("EnableWindow $WriteModeNextButton 1"));
+    assert!(safe_click.contains("EnableWindow $WriteModeNextButton 1"));
+    assert!(!create.contains("NSD_Check"));
+    assert!(!create.contains("BM_SETCHECK"));
+    assert!(create.contains("$(WM_SAVE_POWER_WARNING)"));
+    assert!(create.contains("SetCtlColors $WriteModeWarning \"FF0000\""));
+    assert!(create.contains("SendMessage $WriteModeWarning ${WM_SETFONT}"));
+    assert!(installer.contains("!define MUI_ABORTWARNING"));
+}
+
+#[test]
+fn silent_install_defaults_to_ssd_saving_and_accepts_a_mode_override() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let on_init = installer
+        .split_once("Function .onInit")
+        .unwrap()
+        .1
+        .split_once("FunctionEnd")
+        .unwrap()
+        .0;
+    assert!(on_init.contains("IfSilent silent_write_mode_setup interactive_write_mode_setup"));
+    assert!(on_init.contains("${GetOptions} $R0 \"/MODE=\" $WriteMode"));
+    assert!(on_init.contains("StrCpy $WriteMode \"save_ssd\""));
+    assert!(on_init.contains("StrCmp $WriteMode \"safer_power_loss\" write_mode_ready"));
+    assert!(installer.contains(
+        r#"ExecWait '"$INSTDIR\telefs.exe" --set-installer-preferences "$1" "$2" "$WriteMode" "$WriteBufferMb"' $3"#
+    ));
+}
+
+#[test]
+fn write_mode_text_is_localized_in_settings_and_installer() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let settings = include_str!("../../ui/src/i18n/pt_b.rs");
+    let normalized_settings: String = settings.chars().filter(|c| !c.is_whitespace()).collect();
+    for (key, english, portuguese) in [
+        (
+            "WM_SAVE_TITLE",
+            "Save my SSD: your drive lasts longer.",
+            "Poupar meu SSD: seu disco dura mais.",
+        ),
+        (
+            "WM_SAVE_POWER_WARNING",
+            "If power goes out during a copy, you must copy it again.",
+            "Se faltar luz durante uma cópia, você precisa copiá-la de novo.",
+        ),
+        (
+            "WM_SAFE_TITLE",
+            "Safer if power fails: your copy is not lost, but uses more SSD storage.",
+            "Mais seguro contra queda de luz: a cópia não se perde, mas gasta mais espaço do SSD.",
+        ),
+    ] {
+        assert!(installer.contains(&format!("LangString {key} ${{LANG_ENGLISH}} \"{english}\"")));
+        assert!(installer.contains(&format!(
+            "LangString {key} ${{LANG_PORTUGUESEBR}} \"{portuguese}\""
+        )));
+        assert!(
+            normalized_settings.contains(&format!("(\"{english}\",\"{portuguese}\")")),
+            "the Settings translation must keep this exact ordered pair: {english} / {portuguese}"
+        );
+    }
+}
+
+#[test]
 fn installer_reads_the_ui_language_before_showing_the_language_picker() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let on_init = installer

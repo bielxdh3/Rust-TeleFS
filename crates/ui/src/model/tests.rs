@@ -3,7 +3,7 @@ use crate::backend::FakeBackend;
 use crate::forms::{GB, MountTarget};
 use telefs_ipc::protocol::{
     CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions,
-    DriveTransfers, ErrorBody, FolderChannelInfo, ImportedChatInfo,
+    DriveTransfers, ErrorBody, FolderChannelInfo, ImportedChatInfo, WriteMode,
 };
 
 const UNIX0: i64 = 1_800_000_000;
@@ -1429,6 +1429,40 @@ fn preferences_are_saved_and_autostart_goes_to_the_platform() {
     assert_eq!(r.effects(), vec![Effect::OpenUrl(WINFSP_URL.into())]);
     r.act(Action::CheckWinFsp);
     assert_eq!(r.effects(), vec![Effect::CheckEnvironment]);
+}
+
+#[test]
+fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::SetWriteMode(WriteMode::SaveSsd));
+
+    assert_eq!(r.m().prefs.write_mode, WriteMode::SaveSsd);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 64,
+        }]
+    );
+    assert!(matches!(
+        r.effects().as_slice(),
+        [Effect::SaveSettings(prefs)] if prefs.write_mode == WriteMode::SaveSsd
+    ));
+
+    r.reply(
+        |body| matches!(body, RequestBody::SetWriteMode { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    r.mark();
+    r.act(Action::SetWriteBufferMb(999));
+    assert_eq!(r.m().prefs.write_buffer_mb, 256);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 256,
+        }]
+    );
 }
 
 #[test]

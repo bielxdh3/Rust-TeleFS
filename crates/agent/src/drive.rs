@@ -7,7 +7,10 @@ use telefs_core::cache::Cache;
 use telefs_core::crypto::KeyStore;
 use telefs_core::db::Db;
 use telefs_core::error::{CoreError, Result as CoreResult};
-use telefs_ipc::protocol::{DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions};
+use telefs_ipc::protocol::{
+    DEFAULT_SNAPSHOT_INTERVAL_SECS, DEFAULT_WRITE_BUFFER_MB, DriveOptions, MAX_WRITE_BUFFER_MB,
+    MIN_WRITE_BUFFER_MB, WriteMode,
+};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute};
 
 fn default_snapshot_interval_secs() -> u64 {
@@ -106,6 +109,61 @@ pub fn volume_config(
         sparse: Some(telefs_sparse::platform()),
         boot_id: telefs_boot::current_boot_id(),
         ..Default::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteSettings {
+    pub mode: WriteMode,
+    pub buffer_limit_mb: u16,
+}
+
+impl Default for WriteSettings {
+    fn default() -> Self {
+        Self {
+            mode: WriteMode::SaferPowerLoss,
+            buffer_limit_mb: DEFAULT_WRITE_BUFFER_MB,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct UiWriteSettings {
+    write_mode: WriteMode,
+    write_buffer_mb: u16,
+}
+
+impl Default for UiWriteSettings {
+    fn default() -> Self {
+        let settings = WriteSettings::default();
+        Self {
+            write_mode: settings.mode,
+            write_buffer_mb: settings.buffer_limit_mb,
+        }
+    }
+}
+
+/// The UI settings file is the persistent source for the global write mode.
+pub fn load_write_settings(path: &Path) -> WriteSettings {
+    let Ok(bytes) = std::fs::read(path) else {
+        return WriteSettings::default();
+    };
+    let Ok(settings) = serde_json::from_slice::<UiWriteSettings>(&bytes) else {
+        return WriteSettings::default();
+    };
+    WriteSettings {
+        mode: settings.write_mode,
+        buffer_limit_mb: settings
+            .write_buffer_mb
+            .clamp(MIN_WRITE_BUFFER_MB, MAX_WRITE_BUFFER_MB),
+    }
+}
+
+pub fn apply_write_settings(cfg: &mut telefs_core::volume::VolumeConfig, settings: WriteSettings) {
+    cfg.memory_staging = settings.mode == WriteMode::SaveSsd;
+    if cfg.memory_staging {
+        cfg.staging_limit = Some(u64::from(settings.buffer_limit_mb) << 20);
     }
 }
 
@@ -226,6 +284,43 @@ mod tests {
         }
         #[cfg(windows)]
         assert!(cfg.boot_id.is_some(), "Windows always has a boot id");
+    }
+
+    #[test]
+    fn the_ui_write_mode_and_buffer_configure_new_volumes() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("ui-settings.json");
+        std::fs::write(
+            &settings_path,
+            br#"{"write_mode":"save_ssd","write_buffer_mb":96}"#,
+        )
+        .unwrap();
+        let settings = load_write_settings(&settings_path);
+        assert_eq!(settings.mode, WriteMode::SaveSsd);
+        assert_eq!(settings.buffer_limit_mb, 96);
+
+        let drive = rec("write-mode");
+        let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
+        apply_write_settings(&mut cfg, settings);
+        assert!(cfg.memory_staging);
+        assert_eq!(cfg.staging_limit, Some(96 << 20));
+    }
+
+    #[test]
+    fn old_settings_keep_disk_staging_and_invalid_ram_limits_are_clamped() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("ui-settings.json");
+        std::fs::write(&settings_path, br#"{"theme":"dark","write_buffer_mb":999}"#)
+            .unwrap();
+        let settings = load_write_settings(&settings_path);
+        assert_eq!(settings.mode, WriteMode::SaferPowerLoss);
+        assert_eq!(settings.buffer_limit_mb, MAX_WRITE_BUFFER_MB);
+
+        let drive = rec("safe-mode");
+        let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
+        apply_write_settings(&mut cfg, settings);
+        assert!(!cfg.memory_staging);
+        assert_eq!(cfg.staging_limit, Some(staging_limit(drive.options.cache_limit)));
     }
 
     #[test]

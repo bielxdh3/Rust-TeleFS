@@ -407,6 +407,7 @@ impl FakeAgent {
                 s.drives[i].options.cache_dir = cache_dir;
                 Ok(ResponseBody::Ack)
             }
+            SetWriteMode { .. } => Ok(ResponseBody::Ack),
             SetEncryption {
                 drive,
                 enabled,

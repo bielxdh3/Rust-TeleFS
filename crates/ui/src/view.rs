@@ -1841,6 +1841,70 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     ui.add_space(theme::space::M);
 
     widgets::card(ui, |ui| {
+        widgets::title(ui, "How file copies are saved", 18.0);
+        ui.add_space(theme::space::M);
+        let mut mode = model.prefs.write_mode;
+        let mut buffer_limit_mb = model.prefs.write_buffer_mb;
+        let enabled = !model.is_busy(&Busy::WriteMode);
+        let palette = theme::Palette::current(ui.ctx());
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.radio_value(
+                &mut mode,
+                telefs_ipc::protocol::WriteMode::SaveSsd,
+                tr("Save my SSD: your drive lasts longer."),
+            );
+            ui.indent("save-ssd-details", |ui| {
+                ui.label(
+                    egui::RichText::new(tr(
+                        "If power goes out during a copy, you must copy it again.",
+                    ))
+                    .color(palette.danger)
+                    .strong(),
+                );
+                ui.label(tf!(
+                    "Uses up to {} MB of memory.",
+                    model.prefs.write_buffer_mb
+                ));
+            });
+            ui.add_space(theme::space::S);
+            ui.radio_value(
+                &mut mode,
+                telefs_ipc::protocol::WriteMode::SaferPowerLoss,
+                tr("Safer if power fails: your copy is not lost, but uses more SSD storage."),
+            );
+            ui.indent("safer-write-details", |ui| {
+                ui.label(tr("Uses up to 1 MB of memory."));
+            });
+            ui.add_space(theme::space::S);
+            if mode == telefs_ipc::protocol::WriteMode::SaveSsd {
+                egui::ComboBox::from_label(tr("RAM buffer limit"))
+                    .selected_text(format!("{buffer_limit_mb} MB"))
+                    .show_ui(ui, |ui| {
+                        for mb in [8, 16, 32, 64, 96, 128, 192, 256] {
+                            ui.selectable_value(
+                                &mut buffer_limit_mb,
+                                mb,
+                                format!("{mb} MB"),
+                            );
+                        }
+                    });
+            }
+        });
+        if mode != model.prefs.write_mode {
+            actions.push(Action::SetWriteMode(mode));
+        }
+        if buffer_limit_mb != model.prefs.write_buffer_mb {
+            actions.push(Action::SetWriteBufferMb(buffer_limit_mb));
+        }
+        ui.add_space(theme::space::S);
+        widgets::small_muted(
+            ui,
+            "The write-mode setting applies the next time a drive is mounted.",
+        );
+    });
+    ui.add_space(theme::space::M);
+
+    widgets::card(ui, |ui| {
         widgets::title(ui, "Drive cache and encryption", 18.0);
         widgets::muted(
             ui,
@@ -3821,6 +3885,24 @@ mod tests {
         harness.get_by_label("Enable read cache");
         harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size");
         harness.get_by_label("Cache folder");
+    }
+
+    #[test]
+    fn write_mode_settings_explain_both_choices_and_the_ram_limit() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+        state.model.prefs.write_buffer_mb = 96;
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+
+        harness.get_by_label("Save my SSD: your drive lasts longer.");
+        harness.get_by_label("If power goes out during a copy, you must copy it again.");
+        harness.get_by_label("Uses up to 96 MB of memory.");
+        harness.get_by_label(
+            "Safer if power fails: your copy is not lost, but uses more SSD storage.",
+        );
+        harness.get_by_label("Uses up to 1 MB of memory.");
     }
 
     #[test]

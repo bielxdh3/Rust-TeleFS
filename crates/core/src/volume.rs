@@ -30,6 +30,9 @@ use tokio_util::sync::CancellationToken;
 
 /// Largest supported file (1 PiB); keeps offsets, sizes and part counts far from overflow.
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
+/// RAM staging is capped at 256 MiB even when an internal caller supplies a larger limit.
+pub const MAX_MEMORY_STAGING_BYTES: u64 = 256 << 20;
+pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone)]
 pub struct VolumeConfig {
@@ -44,6 +47,9 @@ pub struct VolumeConfig {
     /// keeps the older behavior: dirty data may use the whole `cache_limit` and nothing is
     /// uploaded before the file is closed.
     pub staging_limit: Option<u64>,
+    /// Keep dirty write blocks in RAM instead of the cache files. `staging_limit` is the RAM
+    /// cap; confirmed parts leave the buffer and a full buffer applies writer backpressure.
+    pub memory_staging: bool,
     /// How long a writer waits for the write queue to drain before failing with `NoSpace`.
     pub stall_timeout: Duration,
     /// Keep downloaded blocks for later reads. `false` stores nothing: every read goes to the
@@ -80,6 +86,7 @@ impl Default for VolumeConfig {
         Self {
             cache_limit: 10 << 30,
             staging_limit: None,
+            memory_staging: false,
             stall_timeout: Duration::from_secs(600),
             read_cache: true,
             cache_dir: None,
@@ -363,6 +370,13 @@ impl<S: RemoteStorage> Volume<S> {
     ) -> Result<Self> {
         cfg.part_size = cfg.part_size.max(1);
         cfg.block_size = cfg.block_size.max(1);
+        if cfg.memory_staging {
+            cfg.staging_limit = Some(
+                cfg.staging_limit
+                    .unwrap_or(DEFAULT_MEMORY_STAGING_BYTES)
+                    .min(MAX_MEMORY_STAGING_BYTES),
+            );
+        }
         std::fs::create_dir_all(root)?;
         let db = Db::open(&root.join("catalog.db"))?;
         let cache_dir = cfg.cache_dir.clone().unwrap_or_else(|| root.join("cache"));
@@ -370,6 +384,9 @@ impl<S: RemoteStorage> Volume<S> {
             .with_read_cache(cfg.read_cache && !cfg.direct_mode);
         if let Some(limit) = cfg.staging_limit {
             cache = cache.with_staging_limit(limit);
+        }
+        if cfg.memory_staging {
+            cache = cache.with_memory_staging();
         }
         if let Some(sparse) = &cfg.sparse {
             cache = cache.with_sparse_files(sparse.clone());
@@ -627,6 +644,11 @@ impl<S: RemoteStorage> Volume<S> {
             durable_commits: self.inner.db.durable_commits(),
             file_fsyncs: self.inner.cache.fsync_count(),
         }
+    }
+
+    /// Current and peak bytes held in the bounded RAM write queue.
+    pub fn memory_staging_stats(&self) -> (u64, u64) {
+        self.inner.cache.memory_staging_stats()
     }
 
     /// Before dirty bytes are written: durably record that the file now has data newer than
@@ -1488,7 +1510,7 @@ impl<S: RemoteStorage> Volume<S> {
         })?;
         st.staged = false;
         st.unsynced = false;
-        if !self.inner.cache.read_cache_enabled() {
+        if !self.inner.cache.read_cache_enabled() || self.inner.cache.memory_staging_enabled() {
             self.inner.cache.remove(id)?; // no clean data is kept; the guard blocks writers meanwhile
         }
         Ok(UploadOutcome::Confirmed)

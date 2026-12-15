@@ -12,10 +12,12 @@ use crate::db::{Db, now_ms};
 use crate::error::{CoreError, Result};
 use crate::fsio::{read_zero_filled, write_all_at};
 use rusqlite::{Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Platform help for sparse cache files, supplied by the application (the core calls no OS
 /// API). Without it files are plain: gaps cost disk space on some file systems and released
@@ -74,6 +76,110 @@ pub struct CacheStats {
     pub clean_bytes: u64,
 }
 
+#[derive(Default)]
+struct MemoryStaging {
+    blocks: HashMap<(NodeId, u64), Vec<u8>>,
+    bytes: u64,
+}
+
+impl MemoryStaging {
+    fn set_block(&mut self, key: (NodeId, u64), len: usize, initial: Option<Vec<u8>>) -> Result<()> {
+        if let Some(block) = self.blocks.get_mut(&key) {
+            if len < block.len() {
+                self.bytes -= (block.len() - len) as u64;
+                block.truncate(len);
+                block.shrink_to_fit();
+            } else if len > block.len() {
+                let old_len = block.len();
+                block
+                    .try_reserve_exact(len - old_len)
+                    .map_err(|_| CoreError::NoSpace)?;
+                block.resize(len, 0);
+                self.bytes += (len - old_len) as u64;
+            }
+            return Ok(());
+        }
+
+        let mut block = Vec::new();
+        block
+            .try_reserve_exact(len)
+            .map_err(|_| CoreError::NoSpace)?;
+        block.resize(len, 0);
+        if let Some(initial) = initial {
+            let n = len.min(initial.len());
+            block[..n].copy_from_slice(&initial[..n]);
+        }
+        self.bytes += len as u64;
+        self.blocks.insert(key, block);
+        Ok(())
+    }
+
+    fn remove_node(&mut self, node: NodeId) {
+        let keys: Vec<_> = self
+            .blocks
+            .keys()
+            .filter(|(id, _)| *id == node)
+            .copied()
+            .collect();
+        for key in keys {
+            self.remove_block(key);
+        }
+    }
+
+    fn remove_block(&mut self, key: (NodeId, u64)) {
+        if let Some(block) = self.blocks.remove(&key) {
+            self.bytes -= block.len() as u64;
+        }
+    }
+}
+
+/// Read a dirty block from RAM when present, or from an older disk-backed staging file.
+#[derive(Clone)]
+pub(crate) struct MemoryReader {
+    node: NodeId,
+    block_size: u64,
+    path: PathBuf,
+    staging: Arc<Mutex<MemoryStaging>>,
+}
+
+impl MemoryReader {
+    pub(crate) fn read_range(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        let mut out = vec![0; len];
+        let end = offset + len as u64;
+        let staging = self
+            .staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut file = None;
+        let mut pos = offset;
+        while pos < end {
+            let block = pos / self.block_size;
+            let block_start = block * self.block_size;
+            let stop = end.min(block_start + self.block_size);
+            let within = (pos - block_start) as usize;
+            let n = (stop - pos) as usize;
+            if let Some(bytes) = staging.blocks.get(&(self.node, block)) {
+                if within + n > bytes.len() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "RAM staging block is shorter than the requested range",
+                    ));
+                }
+                out[(pos - offset) as usize..(stop - offset) as usize]
+                    .copy_from_slice(&bytes[within..within + n]);
+            } else {
+                if file.is_none() {
+                    file = Some(OpenOptions::new().read(true).open(&self.path)?);
+                }
+                let bytes = read_zero_filled(file.as_ref().expect("opened above"), pos, n)?;
+                out[(pos - offset) as usize..(stop - offset) as usize].copy_from_slice(&bytes);
+            }
+            pos = stop;
+        }
+        Ok(out)
+    }
+}
+
 pub struct Cache {
     db: Db,
     dir: PathBuf,
@@ -87,6 +193,8 @@ pub struct Cache {
     /// Bytes written locally since the last [`Cache::flush_counters`].
     wrote_read_cache: std::sync::atomic::AtomicU64,
     wrote_staging: std::sync::atomic::AtomicU64,
+    memory_staging: Option<Arc<Mutex<MemoryStaging>>>,
+    memory_peak_bytes: AtomicU64,
 }
 
 fn entry(c: &Connection, node: NodeId) -> Result<Option<CacheEntry>> {
@@ -121,6 +229,8 @@ impl Cache {
             fsyncs: Default::default(),
             wrote_read_cache: Default::default(),
             wrote_staging: Default::default(),
+            memory_staging: None,
+            memory_peak_bytes: Default::default(),
         };
         cache.purge_quarantine();
         let on_disk: HashSet<String> = std::fs::read_dir(&cache.dir)?
@@ -187,6 +297,43 @@ impl Cache {
     pub fn with_staging_limit(mut self, limit: u64) -> Self {
         self.staging_limit = limit;
         self
+    }
+
+    /// Keep dirty write blocks in a bounded RAM store instead of the cache file.
+    pub fn with_memory_staging(mut self) -> Self {
+        self.memory_staging = Some(Arc::new(Mutex::new(MemoryStaging::default())));
+        self
+    }
+
+    pub fn memory_staging_enabled(&self) -> bool {
+        self.memory_staging.is_some()
+    }
+
+    pub fn memory_staging_stats(&self) -> (u64, u64) {
+        let bytes = self.memory_staging.as_ref().map_or(0, |staging| {
+            staging
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .bytes
+        });
+        (bytes, self.memory_peak_bytes.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn memory_reader(&self, node: NodeId) -> Result<MemoryReader> {
+        let staging = self.memory_staging.clone().ok_or_else(|| {
+            CoreError::Integrity("RAM staging was not enabled for this volume".into())
+        })?;
+        let block_size = self
+            .entry(node)?
+            .filter(|entry| entry.dirty)
+            .map(|entry| entry.res_block.max(1))
+            .ok_or_else(|| CoreError::Integrity(format!("node {node} has no dirty entry")))?;
+        Ok(MemoryReader {
+            node,
+            block_size,
+            path: self.dir.join(self.file_name(node)),
+            staging,
+        })
     }
 
     /// With `false` no clean block is ever stored: every read goes to the remote.
@@ -316,6 +463,12 @@ impl Cache {
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM dirty_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM cache_entries WHERE node = ?1", [node as i64])?;
+        if let Some(staging) = &self.memory_staging {
+            staging
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove_node(node);
+        }
         match std::fs::remove_file(self.dir.join(self.file_name(node))) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
@@ -457,6 +610,15 @@ impl Cache {
         let Some(e) = self.entry(node)? else {
             return Ok(None);
         };
+        if e.dirty && self.memory_staging.is_some() {
+            return match self.memory_reader(node)?.read_range(offset, len) {
+                Ok(data) => Ok(Some(data)),
+                Err(err) if err.kind() == ErrorKind::NotFound => Err(CoreError::Integrity(
+                    format!("dirty cache data of node {node} is missing"),
+                )),
+                Err(err) => Err(err.into()),
+            };
+        }
         match self.open_file(node, false) {
             Ok(f) => {
                 let data = read_zero_filled(&f, offset, len)?;
@@ -574,6 +736,9 @@ impl Cache {
         } else {
             self.db.tx(start)?;
         }
+        if self.memory_staging.is_some() {
+            return Ok(());
+        }
         let f = self.open_file(node, true)?;
         self.sparse.mark_sparse(&f)?;
         Ok(())
@@ -621,6 +786,12 @@ impl Cache {
     /// re-account the entry for a logical length of `size`. Fails with `NoSpace`, changing
     /// nothing, when the shared limit or the staging limit would be exceeded.
     pub fn mark_resident(&self, node: NodeId, blocks: &[u64], size: u64) -> Result<()> {
+        let was_resident: HashSet<u64> = self.resident_all(node)?.into_iter().collect();
+        let added: Vec<u64> = blocks
+            .iter()
+            .copied()
+            .filter(|block| !was_resident.contains(block))
+            .collect();
         self.db.tx(|c| {
             let e = entry(c, node)?
                 .filter(|e| e.dirty)
@@ -634,6 +805,23 @@ impl Cache {
             let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
             self.account(c, node, e.version, true, bytes)
         })
+        .and_then(|()| {
+            if self.memory_staging.is_none() {
+                return Ok(());
+            }
+            if let Err(error) = self.sync_memory_blocks(node, size, &added.iter().copied().collect())
+            {
+                self.db.tx(|c| self.release_tx(c, node, &added, size))?;
+                if let Some(staging) = &self.memory_staging {
+                    let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+                    for block in &added {
+                        staging.remove_block((node, *block));
+                    }
+                }
+                return Err(error);
+            }
+            Ok(())
+        })
     }
 
     /// Re-account a dirty entry after its logical length changed.
@@ -644,7 +832,55 @@ impl Cache {
             };
             let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
             self.account(c, node, e.version, true, bytes)
-        })
+        })?;
+        if self.memory_staging.is_some() {
+            self.sync_memory_blocks(node, size, &HashSet::new())?;
+        }
+        Ok(())
+    }
+
+    /// Match RAM blocks to the accounted residency set. Newly resident blocks start at zero;
+    /// blocks that were previously staged on disk are copied into RAM before a partial rewrite.
+    fn sync_memory_blocks(
+        &self,
+        node: NodeId,
+        size: u64,
+        newly_resident: &HashSet<u64>,
+    ) -> Result<()> {
+        let Some(staging) = &self.memory_staging else {
+            return Ok(());
+        };
+        let Some(entry) = self.entry(node)?.filter(|entry| entry.dirty) else {
+            return Ok(());
+        };
+        let block_size = entry.res_block.max(1);
+        let residents = self.resident_all(node)?;
+        let file = match OpenOptions::new()
+            .read(true)
+            .open(self.dir.join(self.file_name(node)))
+        {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+        for block in residents {
+            let start = block * block_size;
+            let len = block_size.min(size.saturating_sub(start)) as usize;
+            if len == 0 {
+                continue;
+            }
+            let key = (node, block);
+            if staging.blocks.contains_key(&key) {
+                staging.set_block(key, len, None)?;
+            } else if newly_resident.contains(&block) {
+                staging.set_block(key, len, None)?;
+            } else if let Some(file) = &file {
+                staging.set_block(key, len, Some(read_zero_filled(file, start, len)?))?;
+            }
+        }
+        self.memory_peak_bytes.fetch_max(staging.bytes, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Inside a caller's transaction: the blocks are no longer resident (their content is
@@ -726,6 +962,25 @@ impl Cache {
     /// Give the disk space of `[off, off + len)` of the node's file back. Best effort: the
     /// bytes are no longer referenced, so a platform that cannot do it only loses the saving.
     pub fn punch(&self, node: NodeId, off: u64, len: u64) {
+        if len > 0
+            && let Some(staging) = &self.memory_staging
+            && let Ok(Some(entry)) = self.entry(node)
+        {
+            let block_size = entry.res_block.max(1);
+            let resident: HashSet<_> = self
+                .resident_all(node)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let first = off / block_size;
+            let last = (off + len - 1) / block_size;
+            let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+            for block in first..=last {
+                if !resident.contains(&block) {
+                    staging.remove_block((node, block));
+                }
+            }
+        }
         if let Ok(f) = self.open_file(node, false) {
             let _ = self.sparse.punch_hole(&f, off, len);
         }
@@ -735,6 +990,44 @@ impl Cache {
     /// discards everything anyway, may recreate a missing file; otherwise a lost file is an
     /// integrity error.
     pub fn shrink_file(&self, node: NodeId, len: u64) -> Result<()> {
+        if let Some(staging) = &self.memory_staging {
+            if let Some(entry) = self.entry(node)?.filter(|entry| entry.dirty) {
+                let block_size = entry.res_block.max(1);
+                let keep = len.div_ceil(block_size);
+                let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+                let gone: Vec<_> = staging
+                    .blocks
+                    .keys()
+                    .filter(|(id, block)| *id == node && *block >= keep)
+                    .copied()
+                    .collect();
+                for key in gone {
+                    staging.remove_block(key);
+                }
+                if len > 0
+                    && len % block_size != 0
+                    && let Some(block) = staging.blocks.get_mut(&(node, len / block_size))
+                {
+                    let old_len = block.len();
+                    let new_len = (len % block_size) as usize;
+                    if new_len < old_len {
+                        block.truncate(new_len);
+                        block.shrink_to_fit();
+                        staging.bytes -= (old_len - new_len) as u64;
+                    }
+                }
+            }
+            return match self.open_file(node, false) {
+                Ok(file) => {
+                    if file.metadata()?.len() > len {
+                        file.set_len(len)?;
+                    }
+                    Ok(())
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error.into()),
+            };
+        }
         let f = if len == 0 {
             let f = self.open_file(node, true)?;
             self.sparse.mark_sparse(&f)?;
@@ -752,7 +1045,39 @@ impl Cache {
     /// them right after) and owns the accounting. A lost file is an integrity error: it must
     /// never be replaced by a sparse one, which would invent zeros.
     pub fn write_bytes(&self, node: NodeId, offset: u64, data: &[u8]) -> Result<()> {
-        self.dirty_entry(node)?;
+        let entry = self.dirty_entry(node)?;
+        if let Some(staging) = &self.memory_staging {
+            let block_size = entry.res_block.max(1);
+            let end = offset
+                .checked_add(data.len() as u64)
+                .ok_or(CoreError::TooLarge)?;
+            let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut pos = offset;
+            while pos < end {
+                let block = pos / block_size;
+                let block_start = block * block_size;
+                let stop = end.min(block_start + block_size);
+                let within = (pos - block_start) as usize;
+                let n = (stop - pos) as usize;
+                let bytes = staging
+                    .blocks
+                    .get_mut(&(node, block))
+                    .ok_or_else(|| {
+                        CoreError::Integrity(format!(
+                            "RAM staging block {block} of node {node} is missing"
+                        ))
+                    })?;
+                if within + n > bytes.len() {
+                    return Err(CoreError::Integrity(format!(
+                        "RAM staging block {block} of node {node} is shorter than its write"
+                    )));
+                }
+                bytes[within..within + n]
+                    .copy_from_slice(&data[(pos - offset) as usize..(stop - offset) as usize]);
+                pos = stop;
+            }
+            return Ok(());
+        }
         let file = self.open_read(node)?;
         write_all_at(&file, data, offset)?;
         self.wrote_staging
@@ -779,6 +1104,16 @@ impl Cache {
 
     /// The file was fsynced after the last write.
     pub fn mark_synced(&self, node: NodeId) -> Result<()> {
+        if self.memory_staging.as_ref().is_some_and(|staging| {
+            staging
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .blocks
+                .keys()
+                .any(|(id, _)| *id == node)
+        }) {
+            return Ok(());
+        }
         if self.entry(node)?.is_some_and(|e| e.unsynced) {
             self.db.tx_durable(|c| {
                 c.execute(

@@ -262,6 +262,28 @@ fn remote_contains(fx: &Fx, needle: &[u8]) -> bool {
 }
 
 #[tokio::test]
+async fn write_mode_request_configures_the_next_mounted_volume() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "RAM writes", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 8,
+        },
+    )
+    .await;
+    mount(&fx.agent, &drive.id).await;
+
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let handle = volume.create("/copy.bin").unwrap();
+    volume.write(handle, 0, b"in memory").await.unwrap();
+    assert_eq!(volume.memory_staging_stats().0, 9);
+    assert_eq!(volume.stats().unwrap().storage.local_write_staging_bytes, 0);
+    volume.close(handle).unwrap();
+}
+
+#[tokio::test]
 async fn start_add_mount_write_upload_snapshot_shutdown() {
     let fx = fixture(fast(), true).await;
     let ResponseBody::Status(s) = ok(&fx.agent, RequestBody::Status).await else {

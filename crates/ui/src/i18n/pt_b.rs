@@ -779,6 +779,32 @@ pub static PT_B: &[(&str, &str)] = &[
         "O limite do cache deve ficar entre 1 e 500 GB.",
     ),
     (
+        "How file copies are saved",
+        "Como as cópias de arquivos são salvas",
+    ),
+    (
+        "Save my SSD: your drive lasts longer.",
+        "Poupar meu SSD: seu disco dura mais.",
+    ),
+    (
+        "If power goes out during a copy, you must copy it again.",
+        "Se faltar luz durante uma cópia, você precisa copiá-la de novo.",
+    ),
+    (
+        "Uses up to {} MB of memory.",
+        "Usa até {} MB de memória.",
+    ),
+    (
+        "Safer if power fails: your copy is not lost, but uses more SSD storage.",
+        "Mais seguro contra queda de luz: a cópia não se perde, mas gasta mais espaço do SSD.",
+    ),
+    ("Uses up to 1 MB of memory.", "Usa até 1 MB de memória."),
+    ("RAM buffer limit", "Limite de memória"),
+    (
+        "The write-mode setting applies the next time a drive is mounted.",
+        "A configuração do modo de gravação vale na próxima vez que o drive for montado.",
+    ),
+    (
         "Set each drive's read-cache behavior, size and location, and encryption from Drive settings.",
         "Defina o cache de leitura, o tamanho e o local de cada drive, além da criptografia, nas configurações do drive.",
     ),

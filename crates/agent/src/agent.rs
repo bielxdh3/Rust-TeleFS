@@ -5,8 +5,8 @@
 
 use crate::config::Paths;
 use crate::drive::{
-    DriveRecord, FileKeyStore, cache_dirty_bytes, load_drives, new_drive_id, save_drives,
-    volume_config,
+    DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes,
+    load_drives, load_write_settings, new_drive_id, save_drives, volume_config,
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
@@ -798,6 +798,7 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     mounter: Arc<M>,
     paths: Paths,
     timings: Timings,
+    write_settings: Mutex<WriteSettings>,
     events: broadcast::Sender<Event>,
     drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
     imported_chats: Mutex<BTreeMap<i64, ImportedChatInfo>>,
@@ -995,6 +996,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             secrets,
             telefs_telegram::auth::system_clock(),
         ));
+        let write_settings = load_write_settings(&paths.ui_settings_file());
         let mut records = load_drives(&paths.drives_file())?;
         let restore_errors = recover_pending_restores(&paths, &mut records);
         let mut map = BTreeMap::new();
@@ -1014,6 +1016,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             mounter: Arc::new(mounter),
             paths,
             timings,
+            write_settings: Mutex::new(write_settings),
             events,
             drives: Mutex::new(map),
             imported_chats: Mutex::new(imported_chats),
@@ -1512,7 +1515,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         );
         storage.configure_routes(&rec.folder_channels, &rec.known_channels);
         let _ = storage.detect_premium().await; // best effort: only raises the size limit
-        let cfg = volume_config(&rec.options, &root, &rec.id);
+        let mut cfg = volume_config(&rec.options, &root, &rec.id);
+        apply_write_settings(&mut cfg, *lock(&self.write_settings));
         if !root.join("catalog.db").exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
@@ -2738,6 +2742,24 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     lock(&d.rec).options = old_options;
                     return Err(error);
                 }
+                Ok(ResponseBody::Ack)
+            }
+            SetWriteMode {
+                mode,
+                buffer_limit_mb,
+            } => {
+                if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(&buffer_limit_mb) {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB."
+                        ),
+                    ));
+                }
+                *lock(&self.write_settings) = WriteSettings {
+                    mode,
+                    buffer_limit_mb,
+                };
                 Ok(ResponseBody::Ack)
             }
             SetEncryption {

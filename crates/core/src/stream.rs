@@ -2,6 +2,7 @@
 //! whole) while it flows to the remote, and aborts if the file changed meanwhile.
 
 use crate::crypto::{BlockCipher, BlockMeta};
+use crate::cache::MemoryReader;
 use crate::fsio::read_into_zero_filled;
 use crate::storage::UploadId;
 use std::fs::File;
@@ -84,6 +85,8 @@ pub(crate) struct CryptCtx {
 pub(crate) enum Source {
     /// Positional reads of a local file (holes read as zeros).
     File(File),
+    /// Bounded RAM staging blocks, with reads of older disk-staged blocks as a fallback.
+    Memory(MemoryReader),
     /// Whole blocks produced by another task, in order (parts that live partly on the remote).
     Blocks(tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>),
 }
@@ -179,6 +182,7 @@ impl PartReader {
                 read_into_zero_filled(f, &mut buf, self.pos)?;
                 buf
             }
+            Source::Memory(reader) => reader.read_range(self.pos, n)?,
             Source::Blocks(rx) => match rx.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Some(Ok(b))) if b.len() == n => b,

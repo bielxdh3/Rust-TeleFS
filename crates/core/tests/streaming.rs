@@ -294,6 +294,46 @@ async fn a_file_far_larger_than_the_write_queue_uploads_with_bounded_local_bytes
 }
 
 #[tokio::test]
+async fn ssd_saving_mode_does_not_write_a_64_mib_copy_to_local_staging() {
+    let total = 64 << 20;
+    let buffer_limit = 8 << 20;
+    let mut cfg = config(1 << 20, 128 << 20);
+    cfg.staging_limit = Some(buffer_limit);
+    cfg.memory_staging = true;
+    cfg.block_size = 1 << 20;
+    let fx = Fx::with_config(cfg);
+    let h = fx.vol.create("/copy").unwrap();
+
+    for offset in (0..total).step_by(1 << 20) {
+        fx.vol
+            .write(h, offset as u64, &chunk(offset as u64, 1 << 20))
+            .await
+            .unwrap();
+    }
+    fx.vol.flush(h).unwrap();
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+
+    let written = fx
+        .vol
+        .stats()
+        .unwrap()
+        .storage
+        .local_write_staging_bytes;
+    let (buffered, peak_buffered) = fx.vol.memory_staging_stats();
+    assert_eq!(buffered, 0, "confirmed RAM blocks should be released");
+    assert!(peak_buffered > 0, "the copy should use the RAM staging buffer");
+    assert!(
+        peak_buffered <= buffer_limit,
+        "peak RAM buffer {peak_buffered} exceeds its {buffer_limit}-byte cap"
+    );
+    assert!(
+        written <= buffer_limit,
+        "the 64 MiB copy wrote {written} bytes locally with an {buffer_limit}-byte buffer"
+    );
+}
+
+#[tokio::test]
 async fn a_slow_network_blocks_the_writer_instead_of_failing_it() {
     let fx = Fx::with_config(queue_config(2048));
     fx.storage.close_gate(Op::Put);
@@ -319,6 +359,67 @@ async fn a_slow_network_blocks_the_writer_instead_of_failing_it() {
     writer.await.unwrap().unwrap();
     fx.upload_all().await;
     verify_stream_with(&fx, "/slow", 40, 512).await;
+}
+
+#[tokio::test]
+async fn ssd_saving_mode_applies_backpressure_when_the_ram_queue_is_full() {
+    let mut cfg = queue_config(2048);
+    cfg.memory_staging = true;
+    let fx = Fx::with_config(cfg);
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let writer = tokio::spawn(async move {
+        let h = vol.create("/slow-ram").unwrap();
+        for i in 0..40u64 {
+            vol.write(h, i * 512, &chunk(i * 512, 512)).await?;
+        }
+        vol.close(h)
+    });
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!writer.is_finished(), "the writer waits for the RAM queue to drain");
+    let (buffered, peak) = fx.vol.memory_staging_stats();
+    assert!(buffered <= 2048, "held {buffered} bytes over the queue limit");
+    assert!(peak <= 2048, "peak {peak} bytes over the queue limit");
+
+    fx.storage.open_gate(Op::Put);
+    writer.await.unwrap().unwrap();
+    fx.upload_all().await;
+    verify_stream_with(&fx, "/slow-ram", 40, 512).await;
+}
+
+#[tokio::test]
+async fn crash_mid_ram_copy_restores_the_previous_published_file() {
+    let mut fx = Fx::new(1 << 20, 32 << 20);
+    let original = chunk(0, 2 << 20);
+    let handle = fx.vol.create("/important.bin").unwrap();
+    fx.vol.write(handle, 0, &original).await.unwrap();
+    fx.vol.close(handle).unwrap();
+    fx.upload_all().await;
+
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(2 << 20);
+    fx.cfg.block_size = 1 << 20;
+    fx.reopen();
+    let handle = fx.vol.open_file("/important.bin").unwrap();
+    fx.vol.truncate(handle, 0).await.unwrap();
+    let prior_uploads = fx.storage.calls(Op::Put);
+    for offset in (0..(3 << 20)).step_by(1 << 20) {
+        fx.vol
+            .write(handle, offset as u64, &chunk(offset as u64, 1 << 20))
+            .await
+            .unwrap();
+    }
+    assert!(
+        fx.storage.calls(Op::Put) > prior_uploads,
+        "a complete new part should have been uploaded before the simulated crash"
+    );
+
+    fx.reopen();
+    let recovered = fx.vol.open_file("/important.bin").unwrap();
+    assert_eq!(fx.vol.stat("/important.bin").unwrap().size, original.len() as u64);
+    assert_eq!(fx.vol.read(recovered, 0, original.len()).await.unwrap(), original);
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
 }
 
 async fn verify_stream_with(fx: &Fx, path: &str, n: u64, len: usize) {
