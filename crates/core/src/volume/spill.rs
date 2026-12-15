@@ -9,7 +9,7 @@ use super::dirty::Backoff;
 use super::*;
 
 /// Largest part uploaded while its blocks live in RAM.
-const MEMORY_STAGING_PART_CAP: u64 = 16 << 20;
+const MEMORY_STAGING_PART_CAP: u64 = 32 << 20;
 
 /// What one attempt to upload a part early did.
 enum Spilled {

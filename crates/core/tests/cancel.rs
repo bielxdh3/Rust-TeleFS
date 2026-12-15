@@ -93,7 +93,7 @@ async fn ram_staged_parts_are_small_so_a_blocked_write_returns_soon() {
     fx.upload_all().await;
     let largest = fx.storage.all_parts().iter().map(Vec::len).max().unwrap();
     assert!(
-        largest <= 16 << 20,
+        largest <= 32 << 20,
         "a RAM-staged part of {largest} bytes keeps a blocked writer waiting too long"
     );
 }

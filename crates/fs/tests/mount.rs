@@ -1044,17 +1044,17 @@ fn cancelling_a_copy_over_a_slow_upload_returns_soon_and_sends_nothing_more() {
     ) -> u32 {
         u32::from(CANCEL.load(Ordering::SeqCst))
     }
-    // 64 MiB parts, a 128 MiB RAM buffer, uploads paced to 16 MiB/s.
+    // 128 MiB parts, a 256 MiB RAM buffer, uploads paced to 32 MiB/s.
     let mut fx = fx!(host_args(
-        64 << 20,
+        128 << 20,
         10_000,
-        Some(128 << 20),
+        Some(256 << 20),
         true,
-        &["--upload-rate", &(16u64 << 20).to_string()],
+        &["--upload-rate", &(32u64 << 20).to_string()],
     ));
     let source = fx._state.path().join("big-source.bin");
     let file = fs::File::create(&source).unwrap();
-    file.set_len(256 << 20).unwrap();
+    file.set_len(512 << 20).unwrap();
     drop(file);
     let wide = |p: &std::path::Path| {
         use std::os::windows::ffi::OsStrExt;
