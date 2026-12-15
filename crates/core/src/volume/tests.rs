@@ -434,3 +434,91 @@ async fn ram_staging_limit_honors_up_to_1024_mib_and_defaults_to_256_mib() {
         );
     }
 }
+
+#[tokio::test]
+async fn clearing_the_read_cache_keeps_pending_uploads_and_refetches_confirmed_files() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let a = put(&v, "/a", &pattern(512)).await;
+    upload_all(&v).await; // "/a" is confirmed on the remote and cached clean
+    let b = put(&v, "/b", &pattern(300)).await; // still waiting to upload
+    let before = v.stats().unwrap().cache;
+    assert!(
+        before.clean_bytes > 0 && before.dirty_bytes > 0,
+        "{before:?}"
+    );
+
+    let freed = v.clear_read_cache().unwrap();
+
+    let after = v.stats().unwrap().cache;
+    assert_eq!(freed, before.clean_bytes);
+    assert_eq!(after.clean_bytes, 0);
+    assert_eq!(after.dirty_bytes, before.dirty_bytes);
+    assert_eq!(v.read(b, 0, 300).await.unwrap(), pattern(300));
+    assert_eq!(v.read(a, 0, 512).await.unwrap(), pattern(512)); // downloaded again
+    upload_all(&v).await; // the pending file still uploads
+    assert_eq!(v.read(b, 0, 300).await.unwrap(), pattern(300));
+}
+
+#[tokio::test]
+async fn unconfirmed_local_data_is_detected_without_opening_the_volume() {
+    let fx = Fx::new(1 << 20);
+    let root = fx.dir.path().join("vol");
+    assert!(
+        !has_unconfirmed_local_data(&root).unwrap(),
+        "no catalog yet"
+    );
+    let v = fx.open("A");
+    put(&v, "/a", &pattern(300)).await;
+    drop(v);
+    assert!(
+        has_unconfirmed_local_data(&root).unwrap(),
+        "waiting to upload"
+    );
+    let v = fx.open("B");
+    upload_all(&v).await;
+    drop(v);
+    assert!(
+        !has_unconfirmed_local_data(&root).unwrap(),
+        "everything is confirmed on the remote"
+    );
+}
+
+#[tokio::test]
+async fn the_catalog_identity_ignores_access_times_and_follows_real_changes() {
+    let fx = Fx::new(1 << 20);
+    let root = fx.dir.path().join("vol");
+    assert_eq!(catalog_identity(&root).unwrap(), None, "no catalog yet");
+    let v = fx.open("A");
+    assert_eq!(
+        catalog_identity(&root).unwrap(),
+        None,
+        "nothing created yet"
+    );
+    let h = put(&v, "/a", &pattern(300)).await;
+    upload_all(&v).await;
+    let base = catalog_identity(&root).unwrap().expect("a file exists");
+    assert_eq!(catalog_identity(&root).unwrap(), Some(base), "stable");
+
+    // reading changes only the access time
+    v.set_times(h, None, None, Some(987_654_321)).unwrap();
+    assert_eq!(catalog_identity(&root).unwrap(), Some(base));
+
+    let mut seen = vec![base];
+    let mut check = |what: &str| {
+        let id = catalog_identity(&root).unwrap().unwrap();
+        assert!(!seen.contains(&id), "{what} must change the identity");
+        seen.push(id);
+    };
+    v.write(h, 0, &pattern(400)).await.unwrap();
+    v.flush(h).unwrap();
+    upload_all(&v).await;
+    check("writing");
+    v.rename("/a", "/b", false).unwrap();
+    check("renaming");
+    v.mkdir("/dir").unwrap();
+    check("creating");
+    v.close(h).unwrap();
+    v.delete("/b").unwrap();
+    check("deleting");
+}

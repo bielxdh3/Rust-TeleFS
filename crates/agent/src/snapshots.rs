@@ -19,6 +19,10 @@ pub struct Ledger {
     /// Set from just before an export until its publication is known to have succeeded: a
     /// publish that failed late may still have moved the head to that snapshot.
     pub pending: Option<i64>,
+    /// Hex identity (see `telefs_core::volume::catalog_identity`, which ignores access times) of the catalog the newest published
+    /// snapshot holds. Unknown (`None`) when it was not recorded.
+    #[serde(default)]
+    pub published_fingerprint: Option<String>,
 }
 
 impl Ledger {
@@ -28,6 +32,7 @@ impl Ledger {
         Self {
             retained: Vec::new(),
             pending: Some(0),
+            published_fingerprint: None,
         }
     }
 
@@ -45,6 +50,7 @@ impl Ledger {
         Self {
             retained: self.retained.clone(),
             pending: Some(pending),
+            published_fingerprint: self.published_fingerprint.clone(),
         }
     }
 
@@ -60,7 +66,20 @@ impl Ledger {
         Self {
             retained,
             pending: None,
+            published_fingerprint: None,
         }
+    }
+
+    /// Record the identity of the catalog the snapshot just published holds.
+    pub fn with_published_fingerprint(mut self, fingerprint: &[u8; 32]) -> Self {
+        self.published_fingerprint = Some(fingerprint_hex(fingerprint));
+        self
+    }
+
+    /// Is the catalog with this identity exactly what the newest published snapshot holds?
+    pub fn is_published(&self, fingerprint: &[u8; 32]) -> bool {
+        self.pending.is_none()
+            && self.published_fingerprint.as_deref() == Some(&fingerprint_hex(fingerprint))
     }
 
     pub fn load(path: &Path) -> Self {
@@ -94,6 +113,10 @@ impl Ledger {
     }
 }
 
+pub fn fingerprint_hex(fingerprint: &[u8; 32]) -> String {
+    fingerprint.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Wall-clock ms, the clock core stamps exports and obsolete parts with.
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -104,6 +127,26 @@ pub fn now_ms() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_published_catalog_identity_counts_as_saved() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let published = Ledger::default().published(5, 1, None);
+        assert!(!published.is_published(&a), "no identity was recorded");
+        let published = published.with_published_fingerprint(&a);
+        assert!(published.is_published(&a));
+        assert!(!published.is_published(&b), "the catalog changed since");
+        assert!(
+            !published.exporting(9).is_published(&a),
+            "a publish is in flight"
+        );
+        assert!(!Ledger::unknown().is_published(&a));
+        let old: Ledger = serde_json::from_str(r#"{"retained":[[1,5]],"pending":null}"#).unwrap();
+        assert!(
+            !old.is_published(&a),
+            "a ledger from before the identity existed"
+        );
+    }
 
     #[test]
     fn a_fresh_channel_allows_deletions_and_an_unknown_history_holds_them() {

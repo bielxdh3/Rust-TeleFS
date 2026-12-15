@@ -182,3 +182,35 @@ fn key_file_works_with_core_password_flow() {
     assert!(unlock_key(&ks, "password").is_err());
     assert!(unlock_key(&ks, "password2").unwrap() == k);
 }
+
+#[test]
+fn local_data_folders_are_only_the_drives_own_folders() {
+    let root = tempfile::tempdir().unwrap();
+    let drives = root.path().join("drives");
+    let mut options = rec("d1").options;
+    assert_eq!(
+        local_data_dirs(&drives, &options, "d1").unwrap(),
+        vec![drives.join("d1")]
+    );
+    let custom = root.path().join("custom");
+    options.cache_dir = Some(custom.to_string_lossy().into_owned());
+    assert_eq!(
+        local_data_dirs(&drives, &options, "d1").unwrap(),
+        vec![drives.join("d1"), custom.join("d1")]
+    );
+    for bad in ["", ".", "..", "../x", "a/b", "a\\b", "C:\\x", "d1/.."] {
+        assert!(
+            local_data_dirs(&drives, &options, bad).is_err(),
+            "{bad:?} must be refused"
+        );
+    }
+    // a cache folder that would swallow the agent's own data is refused
+    options.cache_dir = Some(root.path().to_string_lossy().into_owned());
+    assert!(local_data_dirs(&drives, &options, "drives").is_err());
+    options.cache_dir = Some(drives.to_string_lossy().into_owned());
+    assert_eq!(
+        local_data_dirs(&drives, &options, "d1").unwrap().len(),
+        1,
+        "the same folder is not listed twice"
+    );
+}

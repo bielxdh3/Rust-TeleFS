@@ -390,6 +390,10 @@ impl FakeAgent {
                     dirty_bytes: t.cache_dirty_bytes,
                 }))
             }
+            ClearCache { drive } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::CacheCleared { freed_bytes: 0 })
+            }
             SetCacheOptions { drive, cache_limit } => {
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].options.cache_limit = cache_limit;

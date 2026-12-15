@@ -108,3 +108,16 @@ async fn limits_and_counters() {
     let d = s.get_range(&r, 0, 100).await.unwrap();
     assert_eq!(d.iter().position(|b| *b != 0), Some(50));
 }
+
+#[tokio::test]
+async fn a_throughput_limit_paces_each_upload_by_its_size() {
+    let s = MemoryStorage::new();
+    s.set_throughput(64 << 10);
+    let started = std::time::Instant::now();
+    put(&s, &vec![7u8; 32 << 10]).await;
+    assert!(
+        started.elapsed() >= Duration::from_millis(450),
+        "32 KiB at 64 KiB/s took {:?}",
+        started.elapsed()
+    );
+}

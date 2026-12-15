@@ -2774,7 +2774,7 @@ async fn explicit_restore_clears_boot_recovery_error_for_same_process_mount() {
 }
 
 #[tokio::test]
-async fn remove_drive_keeps_local_files_and_requires_unmount() {
+async fn remove_drive_requires_unmount_and_deletes_the_clean_local_folder() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
     mount(&fx.agent, &d.id).await;
@@ -2795,6 +2795,7 @@ async fn remove_drive_keeps_local_files_and_requires_unmount() {
         },
     )
     .await;
+    fx.mounter.mounted.lock().unwrap().clear(); // the test mounter's volume handle
     ok(
         &fx.agent,
         RequestBody::RemoveDrive {
@@ -2803,8 +2804,8 @@ async fn remove_drive_keeps_local_files_and_requires_unmount() {
     )
     .await;
     assert!(
-        fx.paths.drive_dir(&d.id).join("vol").exists(),
-        "unconfirmed data must not be deleted with the registration"
+        !fx.paths.drive_dir(&d.id).exists(),
+        "a drive with nothing pending leaves no local data behind"
     );
     let ResponseBody::Drives { drives: l } = ok(&fx.agent, RequestBody::ListDrives).await else {
         panic!()
@@ -3688,4 +3689,330 @@ async fn an_import_needs_a_mounted_drive_a_readable_source_and_can_be_cancelled(
         ImportState::Cancelled | ImportState::Done
     ));
     fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn clear_cache_needs_a_mounted_drive_and_reports_the_freed_bytes() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    let error = fx
+        .agent
+        .handle(RequestBody::ClearCache {
+            drive: d.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("mount"), "{}", error.message);
+    mount(&fx.agent, &d.id).await;
+    assert_eq!(
+        ok(
+            &fx.agent,
+            RequestBody::ClearCache {
+                drive: d.id.clone()
+            }
+        )
+        .await,
+        ResponseBody::CacheCleared { freed_bytes: 0 }
+    );
+    let missing = fx
+        .agent
+        .handle(RequestBody::ClearCache {
+            drive: "nope".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, ErrorCode::NotFound);
+    fx.agent.shutdown().await;
+}
+
+/// Mount a drive, write a file and unmount it, optionally after the upload settled.
+async fn drive_with_a_file(fx: &Fx, name: &str, confirmed: bool) -> DriveInfo {
+    let d = add(&fx.agent, name, "X:").await;
+    mount(&fx.agent, &d.id).await;
+    unmount_after_write(fx, &d.id, confirmed).await;
+    d
+}
+
+async fn unmount_after_write(fx: &Fx, id: &str, confirmed: bool) {
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    if !confirmed {
+        fx.transport
+            .fail_next("save_file_part", 100, TgError::Io("offline".into()));
+        fx.transport
+            .fail_next("send_document", 100, TgError::Io("offline".into()));
+    }
+    write_file(&vol, "/f.bin", &vec![3u8; 64 << 10]).await;
+    if confirmed {
+        settled(&fx.agent, id).await;
+    }
+    ok(&fx.agent, RequestBody::Unmount { drive: id.into() }).await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+}
+
+#[tokio::test]
+async fn removing_a_confirmed_drive_deletes_only_its_own_folder() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    snapshot_then_unmount(&fx, &d.id).await;
+    let other = fx.paths.drive_dir("someone-else");
+    std::fs::create_dir_all(other.join("vol")).unwrap();
+    assert!(fx.paths.drive_dir(&d.id).join("vol").exists());
+
+    ok(
+        &fx.agent,
+        RequestBody::RemoveDrive {
+            drive: d.id.clone(),
+        },
+    )
+    .await;
+
+    assert!(!fx.paths.drive_dir(&d.id).exists());
+    assert!(
+        other.join("vol").exists(),
+        "other folders are never touched"
+    );
+    assert!(fx.paths.drives_file().exists());
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_a_drive_with_files_still_waiting_to_upload_deletes_nothing() {
+    let fx = fixture(fast(), true).await;
+    let d = drive_with_a_file(&fx, "v", false).await;
+
+    let error = fx
+        .agent
+        .handle(RequestBody::RemoveDrive {
+            drive: d.id.clone(),
+        })
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(
+        error.message.contains("waiting to upload"),
+        "{}",
+        error.message
+    );
+    assert!(fx.paths.drive_dir(&d.id).join("vol").exists());
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives.len(), 1, "the drive stays registered");
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_a_drive_deletes_only_its_subfolder_of_a_custom_cache_folder() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    let custom = fx._dir.path().join("custom-cache");
+    std::fs::create_dir_all(&custom).unwrap();
+    std::fs::write(custom.join("keep.txt"), b"mine").unwrap();
+    let body = serde_json::from_value::<RequestBody>(serde_json::json!({
+        "type": "set_storage_options",
+        "drive": d.id,
+        "cache_limit": 20_000_000_000_u64,
+        "read_cache": true,
+        "cache_dir": custom.to_string_lossy(),
+    }))
+    .unwrap();
+    ok(&fx.agent, body).await;
+    mount(&fx.agent, &d.id).await;
+    snapshot_then_unmount(&fx, &d.id).await;
+    assert!(
+        custom.join(&d.id).exists(),
+        "the drive cached into its subfolder"
+    );
+
+    ok(
+        &fx.agent,
+        RequestBody::RemoveDrive {
+            drive: d.id.clone(),
+        },
+    )
+    .await;
+
+    assert!(!custom.join(&d.id).exists());
+    assert!(custom.join("keep.txt").exists(), "the shared folder stays");
+    assert!(!fx.paths.drive_dir(&d.id).exists());
+    fx.agent.shutdown().await;
+}
+
+/// Write a file, let it upload, publish a snapshot of the catalog, then unmount.
+async fn snapshot_then_unmount(fx: &Fx, id: &str) {
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/f.bin", &vec![3u8; 64 << 10]).await;
+    settled(&fx.agent, id).await;
+    ok(&fx.agent, RequestBody::SnapshotNow { drive: id.into() }).await;
+    ok(&fx.agent, RequestBody::Unmount { drive: id.into() }).await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+}
+
+const NOT_SAVED: &str = "the drive's latest file list is not saved on Telegram yet";
+
+async fn assert_remove_refused_and_nothing_deleted(fx: &Fx, id: &str) {
+    let error = fx
+        .agent
+        .handle(RequestBody::RemoveDrive { drive: id.into() })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains(NOT_SAVED), "{}", error.message);
+    assert!(
+        fx.paths
+            .drive_dir(id)
+            .join("vol")
+            .join("catalog.db")
+            .exists()
+    );
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives.len(), 1, "the drive stays registered");
+}
+
+#[tokio::test]
+async fn removing_a_drive_whose_latest_changes_were_never_published_deletes_nothing() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/first.bin", &vec![1u8; 64 << 10]).await;
+    settled(&fx.agent, &d.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SnapshotNow {
+            drive: d.id.clone(),
+        },
+    )
+    .await;
+    write_file(&vol, "/second.bin", &vec![2u8; 64 << 10]).await; // after the snapshot
+    settled(&fx.agent, &d.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: d.id.clone(),
+        },
+    )
+    .await;
+    drop(vol);
+    fx.mounter.mounted.lock().unwrap().clear();
+
+    assert_remove_refused_and_nothing_deleted(&fx, &d.id).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_a_drive_with_a_missing_or_damaged_snapshot_ledger_deletes_nothing() {
+    for damage in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let d = add(&fx.agent, "v", "X:").await;
+        mount(&fx.agent, &d.id).await;
+        snapshot_then_unmount(&fx, &d.id).await;
+        let ledger = fx.paths.drive_dir(&d.id).join("snapshots.json");
+        assert!(ledger.exists(), "a published snapshot leaves a ledger");
+        if damage {
+            std::fs::write(&ledger, b"{not json").unwrap();
+        } else {
+            std::fs::remove_file(&ledger).unwrap();
+        }
+        assert_remove_refused_and_nothing_deleted(&fx, &d.id).await;
+        fx.agent.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_deleted_is_reported_not_swallowed() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    let custom = fx._dir.path().join("custom-cache");
+    std::fs::create_dir_all(&custom).unwrap();
+    let body = serde_json::from_value::<RequestBody>(serde_json::json!({
+        "type": "set_storage_options",
+        "drive": d.id,
+        "cache_limit": 20_000_000_000_u64,
+        "read_cache": true,
+        "cache_dir": custom.to_string_lossy(),
+    }))
+    .unwrap();
+    ok(&fx.agent, body).await;
+    mount(&fx.agent, &d.id).await;
+    snapshot_then_unmount(&fx, &d.id).await;
+    // the drive's cache subfolder is replaced by a plain file: deleting it as a folder fails
+    std::fs::remove_dir_all(custom.join(&d.id)).unwrap();
+    std::fs::write(custom.join(&d.id), b"x").unwrap();
+    let mut events = fx.agent.subscribe();
+
+    ok(
+        &fx.agent,
+        RequestBody::RemoveDrive {
+            drive: d.id.clone(),
+        },
+    )
+    .await;
+
+    let mut notice = None;
+    while let Ok(event) = events.try_recv() {
+        if let Event::Notice { message, .. } = event {
+            notice = Some(message);
+        }
+    }
+    let notice = notice.expect("the failed deletion is reported to the UI");
+    assert!(notice.contains("could not delete"), "{notice}");
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_after_only_reading_files_succeeds_but_a_rename_is_refused() {
+    for rename in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let d = add(&fx.agent, "v", "X:").await;
+        mount(&fx.agent, &d.id).await;
+        let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        write_file(&vol, "/f.bin", &vec![3u8; 64 << 10]).await;
+        settled(&fx.agent, &d.id).await;
+        ok(
+            &fx.agent,
+            RequestBody::SnapshotNow {
+                drive: d.id.clone(),
+            },
+        )
+        .await;
+        if rename {
+            vol.rename("/f.bin", "/g.bin", false).unwrap();
+        } else {
+            // a read only moves the access time
+            let h = vol.open_file("/f.bin").unwrap();
+            vol.set_times(h, None, None, Some(987_654_321)).unwrap();
+            vol.close(h).unwrap();
+        }
+        settled(&fx.agent, &d.id).await;
+        ok(
+            &fx.agent,
+            RequestBody::Unmount {
+                drive: d.id.clone(),
+            },
+        )
+        .await;
+        drop(vol);
+        fx.mounter.mounted.lock().unwrap().clear();
+        if rename {
+            assert_remove_refused_and_nothing_deleted(&fx, &d.id).await;
+        } else {
+            ok(
+                &fx.agent,
+                RequestBody::RemoveDrive {
+                    drive: d.id.clone(),
+                },
+            )
+            .await;
+            assert!(!fx.paths.drive_dir(&d.id).exists());
+        }
+        fx.agent.shutdown().await;
+    }
 }

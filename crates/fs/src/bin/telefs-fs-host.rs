@@ -36,11 +36,16 @@ mod host {
         part_size: u64,
         drain: Duration,
         staging: Option<u64>,
+        memory_staging: bool,
+        /// Pace uploads to this many bytes per second (a slow network); 0 = unlimited.
+        upload_rate: u64,
     }
 
     fn parse_args() -> Result<Args, String> {
         let (mut mount, mut state, mut part_size, mut drain_ms, mut staging) =
             (None, None, 1u64 << 20, 10_000u64, None);
+        let mut memory_staging = false;
+        let mut upload_rate = 0u64;
         let mut it = std::env::args().skip(1);
         while let Some(k) = it.next() {
             let v = it.next().ok_or(format!("missing value for {k}"))?;
@@ -50,6 +55,8 @@ mod host {
                 "--part-size" => part_size = v.parse().map_err(|_| "bad --part-size")?,
                 "--drain-ms" => drain_ms = v.parse().map_err(|_| "bad --drain-ms")?,
                 "--staging" => staging = Some(v.parse().map_err(|_| "bad --staging")?),
+                "--memory-staging" => memory_staging = v == "1",
+                "--upload-rate" => upload_rate = v.parse().map_err(|_| "bad --upload-rate")?,
                 _ => return Err(format!("unknown argument {k}")),
             }
         }
@@ -59,6 +66,8 @@ mod host {
             part_size,
             drain: Duration::from_millis(drain_ms),
             staging,
+            memory_staging,
+            upload_rate,
         })
     }
 
@@ -93,6 +102,7 @@ mod host {
         let cfg = VolumeConfig {
             cache_limit: 1 << 30,
             staging_limit: args.staging,
+            memory_staging: args.memory_staging,
             sparse: Some(telefs_sparse::platform()),
             part_size: args.part_size,
             queue: QueueConfig {
@@ -102,8 +112,9 @@ mod host {
             max_remote_concurrency: 4,
             ..Default::default()
         };
-        let vol = Volume::open(&args.state.join("vol"), Arc::new(MemoryStorage::new()), cfg)
-            .expect("open volume");
+        let storage = Arc::new(MemoryStorage::new());
+        storage.set_throughput(args.upload_rate);
+        let vol = Volume::open(&args.state.join("vol"), storage.clone(), cfg).expect("open volume");
         let opts = MountOptions {
             mount_point: args.mount.clone(),
             drain_timeout: args.drain,
@@ -135,6 +146,12 @@ mod host {
                 Ok(Command::Uploads) => {
                     let n = rt.block_on(vol.run_uploads(2)).map_or(0, |r| r.len());
                     say(&format!("UPLOADS {n}"));
+                }
+                Ok(Command::Puts) => {
+                    say(&format!(
+                        "PUTS {}",
+                        storage.calls(telefs_core::storage::Op::Put)
+                    ));
                 }
                 Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(Command::Unknown(c)) => eprintln!("unknown command {c:?}"),
