@@ -17,6 +17,8 @@ pub const MAX_NAME: usize = 128;
 pub const MAX_LABEL: usize = 32;
 /// Longest login code the field takes.
 pub const MAX_CODE: usize = 8;
+/// Room in the code field for a whole pasted Telegram message; only the code is kept.
+pub const MAX_CODE_PASTE: usize = 512;
 
 /// Where a new drive appears.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,6 +368,15 @@ mod tests {
         assert_eq!(clean_code(" 12-34 5"), "12345");
         assert_eq!(clean_code("123456789012"), "12345678");
         assert_eq!(clean_code("abc"), "");
+    }
+
+    #[test]
+    fn a_pasted_telegram_message_leaves_only_its_code() {
+        assert_eq!(
+            clean_code("Login code: 52814. Do not give this code to anyone!"),
+            "52814"
+        );
+        assert_eq!(clean_code("Código de login: 70413"), "70413");
     }
 
     #[test]
