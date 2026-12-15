@@ -1276,6 +1276,9 @@ fn installer_version_info_comes_after_the_languages_it_names() {
         .find("!insertmacro MUI_LANGUAGE \"English\"")
         .expect("English is loaded");
     for (at, _) in installer.match_indices("${LANG_") {
-        assert!(at > english, "a language constant is used before MUI_LANGUAGE");
+        assert!(
+            at > english,
+            "a language constant is used before MUI_LANGUAGE"
+        );
     }
 }
