@@ -636,15 +636,23 @@ fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                             .max_width(content_width)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.add_space(theme::space::L);
-                                match model.page {
-                                    Page::Drives => drives_page(ui, model, actions),
-                                    Page::Transfers => transfers_page(ui, model, actions),
-                                    Page::Backup => backup_page(ui, model, actions),
-                                    Page::Settings => settings_page(ui, model, actions),
-                                    Page::About => about_page(ui, model, actions),
-                                }
-                                ui.add_space(theme::space::XXL);
+                                // A right gutter keeps the cards off the scrollbar.
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin {
+                                        right: theme::space::M as i8,
+                                        ..egui::Margin::ZERO
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.add_space(theme::space::L);
+                                        match model.page {
+                                            Page::Drives => drives_page(ui, model, actions),
+                                            Page::Transfers => transfers_page(ui, model, actions),
+                                            Page::Backup => backup_page(ui, model, actions),
+                                            Page::Settings => settings_page(ui, model, actions),
+                                            Page::About => about_page(ui, model, actions),
+                                        }
+                                        ui.add_space(theme::space::XXL);
+                                    });
                             });
                     },
                 );
@@ -3762,6 +3770,41 @@ mod tests {
         assert!(
             (rect.center().x - 430.0).abs() < 2.0,
             "not centered: {rect:?}"
+        );
+    }
+
+    fn card_rights(shapes: &[egui::epaint::ClippedShape]) -> Vec<f32> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<f32>) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                egui::epaint::Shape::Rect(r)
+                    if r.corner_radius == egui::CornerRadius::same(theme::CARD_RADIUS)
+                        && r.rect.width() > 300.0 =>
+                {
+                    out.push(r.rect.right());
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+
+    /// Cards must not touch the scrollbar / window edge: the right side has a gutter like the left.
+    #[test]
+    fn main_page_cards_keep_a_gutter_before_the_scrollbar() {
+        let mut state = logged_in_ui();
+        state.model.drives = (0..8)
+            .map(|i| sample_drive(&format!("d{i}"), DriveState::Mounted))
+            .collect();
+        let harness = harness_for(state, vec2(1_280.0, 600.0));
+        let rights = card_rights(&harness.output().shapes);
+        assert!(!rights.is_empty(), "no drive card was painted");
+        let max = rights.into_iter().fold(0.0, f32::max);
+        assert!(
+            max <= 1_280.0 - theme::space::M - 10.0,
+            "the cards reach the scrollbar: right edge at {max}"
         );
     }
 
