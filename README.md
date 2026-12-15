@@ -85,11 +85,8 @@ Telegram (private channel)
 
 In development. There is no released Rust version yet.
 
-## Credits
-
-
 Rust TeleFS is not affiliated with Telegram.
 
 ## License
 
-- **New Rust code:** MIT, see [LICENSE](LICENSE).
+- Rust implementation: MIT ([LICENSE](LICENSE)). Legacy implementation: [separate license](LICENCA.txt).
