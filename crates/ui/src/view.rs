@@ -503,8 +503,13 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
         &mut model.login.code.0,
         "Digits from Telegram",
         true,
-        forms::MAX_CODE,
+        forms::MAX_CODE_PASTE,
     );
+    // A pasted Telegram message keeps only its code.
+    let code = forms::clean_code(&model.login.code.0);
+    if code != model.login.code.0 {
+        model.login.code.0 = code;
+    }
     if let Some(error) = &model.login.error {
         ui.add_space(theme::space::XS);
         error_message(ui, error);
@@ -2551,15 +2556,15 @@ fn add_drive_dialog(
     }
     ui.add_space(theme::space::S);
     ui.horizontal(|ui| {
-        ui.label(tr("Local cache size"));
+        let label = ui.label(tr("Local cache size"));
         ui.add(
             egui::Slider::new(
                 &mut form.cache_gb,
                 *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
             )
-            .text(tr("Local cache size"))
             .suffix(" GB"),
-        );
+        )
+        .labelled_by(label.id);
     });
     ui.checkbox(
         &mut form.auto_mount,
@@ -3118,6 +3123,38 @@ mod tests {
         harness.state_mut().model.auth = Some(AuthInfo::PasswordRequired { hint: None });
         harness.run();
         harness.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Telegram password");
+    }
+
+    #[test]
+    fn pasting_the_telegram_message_fills_in_the_sign_in_code() {
+        let mut state = qr_login_ui();
+        state.model.auth = Some(AuthInfo::CodeSent);
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Sign-in code")
+            .click();
+        harness.run();
+        harness.event(egui::Event::Paste(
+            "Login code: 52814. Do not give this code to anyone, even if they say they are from Telegram!"
+                .into(),
+        ));
+        harness.run();
+        assert_eq!(harness.state().model.login.code.0, "52814");
     }
 
     #[test]
@@ -3935,6 +3972,24 @@ mod tests {
         harness.get_by_label("Transferências");
         harness.get_by_label("Abrir no Explorer");
         assert_eq!(harness.query_all_by_label("Add drive").count(), 0);
+    }
+
+    #[test]
+    fn the_new_drive_form_names_the_cache_size_once() {
+        let mut state = pt(logged_in_ui());
+        state.model.env.free_letters = vec!['D', 'U'];
+        state.model.dialog = Some(Dialog::AddDrive(crate::forms::AddDriveForm::new(&[
+            'D', 'U',
+        ])));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        assert_eq!(
+            harness
+                .query_all_by_role_and_label(egui::accesskit::Role::Label, "Tamanho do cache local")
+                .count(),
+            1,
+            "the cache size label is shown twice"
+        );
+        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Tamanho do cache local");
     }
 
     #[test]

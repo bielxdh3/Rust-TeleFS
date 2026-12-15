@@ -17,6 +17,8 @@ pub const MAX_NAME: usize = 128;
 pub const MAX_LABEL: usize = 32;
 /// Longest login code the field takes.
 pub const MAX_CODE: usize = 8;
+/// Room in the code field for a whole pasted Telegram message; only the code is kept.
+pub const MAX_CODE_PASTE: usize = 512;
 
 /// Where a new drive appears.
 #[derive(Debug, Clone, PartialEq, Eq)]

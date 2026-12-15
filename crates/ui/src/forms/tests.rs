@@ -165,3 +165,12 @@ fn cache_folder_is_optional_and_custom_paths_must_be_absolute() {
     );
     assert!(cache_dir("relative\\cache").is_err());
 }
+
+#[test]
+fn a_pasted_telegram_message_leaves_only_its_code() {
+    assert_eq!(
+        clean_code("Login code: 52814. Do not give this code to anyone!"),
+        "52814"
+    );
+    assert_eq!(clean_code("Código de login: 70413"), "70413");
+}
