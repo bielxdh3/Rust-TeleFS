@@ -1494,7 +1494,9 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
                 widgets::small_muted(ui, tf!("{} selected", model.selected_import_chats.len()));
             });
+            // About five rows stay visible even low on the page (the page scrolls instead).
             egui::ScrollArea::vertical()
+                .min_scrolled_height(200.0)
                 .max_height(220.0)
                 .show(ui, |ui| {
                     for chat in &filtered {
@@ -3663,6 +3665,37 @@ mod tests {
                 .state()
                 .actions
                 .contains(&Action::ImportSelectedChats)
+        );
+    }
+
+    /// The chat list showed about two rows and the first one sat half under the button bar.
+    #[test]
+    fn the_chat_import_list_shows_about_five_rows_clear_of_the_buttons() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.available_chats = (0..10)
+            .map(|i| ChatInfo {
+                id: -1000 - i,
+                title: format!("Chat number {i}"),
+                kind: ChatKind::Channel,
+            })
+            .collect();
+        let harness = harness_for(state, vec2(860.0, 560.0));
+        let buttons = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Select visible")
+            .rect();
+        let import = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chats")
+            .rect();
+        let visible: Vec<_> = harness
+            .query_all_by_role(egui::accesskit::Role::CheckBox)
+            .map(|row| row.rect())
+            .filter(|r| r.top() >= buttons.bottom() && r.bottom() <= import.top())
+            .collect();
+        assert!(
+            visible.len() >= 5,
+            "only {} rows fit between the buttons: {visible:?}",
+            visible.len()
         );
     }
 
