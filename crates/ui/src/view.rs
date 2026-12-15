@@ -1154,7 +1154,7 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 ui,
                 widgets::Kind::Danger,
                 Some(widgets::icon::DELETE),
-                "Remove",
+                "Remove from this PC",
                 !busy,
             )
             .clicked()
@@ -3982,6 +3982,14 @@ mod tests {
         assert!(pending.right() <= 1_280.0);
     }
 
+    #[test]
+    fn the_remove_button_says_it_only_removes_the_drive_from_this_pc() {
+        let mut state = pt(logged_in_ui());
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        let harness = harness_for(state, vec2(1_080.0, 700.0));
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Remover deste PC");
+    }
+
     /// At the minimum window width nothing on a drive card may run past the window edge.
     #[test]
     fn drive_card_actions_stay_inside_a_narrow_window() {
@@ -3989,7 +3997,7 @@ mod tests {
             let mut state = logged_in_ui();
             state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
             let harness = harness_for(state, vec2(width, 700.0));
-            for name in ["Drive settings", "Remove"] {
+            for name in ["Drive settings", "Remove from this PC"] {
                 let button = harness.get_by_role_and_label(egui::accesskit::Role::Button, name);
                 assert!(
                     button.rect().right() <= width - 8.0,

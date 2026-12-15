@@ -203,7 +203,7 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Change password", "Trocar a senha"),
     ("Turn encryption off", "Desligar a criptografia"),
     ("Turn encryption on", "Ligar a criptografia"),
-    ("Remove", "Remover"),
+    ("Remove from this PC", "Remover deste PC"),
     (
         "Mounting is unavailable until WinFsp is installed.",
         "A montagem não está disponível até o WinFsp ser instalado.",
