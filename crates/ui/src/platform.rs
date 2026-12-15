@@ -452,10 +452,37 @@ fn start_agent() -> Result<(), String> {
             agent.display()
         ));
     }
-    std::process::Command::new(agent)
+    agent_command(&agent)
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// Process creation flags for the background agent. `telefs-agent.exe` is a console program
+/// (it also serves `--set-creds`), so without `CREATE_NO_WINDOW` Windows opens a black console
+/// window every time the desktop app starts it.
+#[cfg(windows)]
+const AGENT_CREATION_FLAGS: u32 = 0x0800_0000; // CREATE_NO_WINDOW
+
+#[cfg(windows)]
+fn agent_command(agent: &std::path::Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new(agent);
+    command.creation_flags(AGENT_CREATION_FLAGS);
+    command
+}
+
+#[cfg(all(windows, test))]
+mod agent_spawn_tests {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[test]
+    fn the_agent_starts_without_a_console_window() {
+        assert_eq!(
+            super::AGENT_CREATION_FLAGS & CREATE_NO_WINDOW,
+            CREATE_NO_WINDOW
+        );
+    }
 }
 
 #[cfg(not(windows))]

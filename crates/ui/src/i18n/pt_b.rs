@@ -95,6 +95,18 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Agent", "Agente"),
     ("Uptime", "Tempo ligado"),
     ("Mounts", "Montagens"),
+    (
+        "Written to disk (estimate)",
+        "Gravado no disco (estimativa)",
+    ),
+    (
+        "Written for the read cache (estimate)",
+        "Gravado para o cache de leitura (estimativa)",
+    ),
+    (
+        "An estimate of what TeleFS asked Windows to write for uploads and the read cache. It does not measure real SSD wear.",
+        "Estimativa do que o TeleFS pediu ao Windows para gravar nos envios e no cache de leitura. Não mede o desgaste real do SSD.",
+    ),
     ("{} of {} drives", "{} de {} drives"),
     ("{} · protocol {}", "{} · protocolo {}"),
     ("WinFsp", "WinFsp"),

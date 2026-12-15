@@ -22,6 +22,29 @@ pub trait Mounter<S: RemoteStorage>: Send + Sync + 'static {
     ) -> Result<Box<dyn MountHandle>, String>;
 }
 
+/// WinFsp creates the directory mount point itself and fails with `STATUS_OBJECT_NAME_COLLISION`
+/// (0xC0000035) when the folder already exists. People naturally create the folder first, so an
+/// existing EMPTY folder is removed here and recreated by WinFsp. A folder with content, or a
+/// file, is refused with a plain explanation. Drive letters (`X:`, `*:`) are left alone.
+pub fn prepare_directory_mount_point(mount_point: &str) -> Result<(), String> {
+    let path = std::path::Path::new(mount_point);
+    if mount_point.ends_with(':') && mount_point.len() <= 2 {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot inspect the mount folder {mount_point}: {e}"
+        )),
+        Ok(meta) if !meta.is_dir() => Err(format!(
+            "the mount point {mount_point} is a file, not a folder"
+        )),
+        Ok(_) => std::fs::remove_dir(path).map_err(|_| {
+            format!("the mount folder {mount_point} is not empty; choose an empty folder")
+        }),
+    }
+}
+
 #[cfg(windows)]
 pub use win::WinFspMounter;
 
@@ -56,8 +79,61 @@ mod win {
                 label: options.label.clone(),
                 ..Default::default()
             };
+            prepare_directory_mount_point(&options.mount_point)?;
             let m = Mount::start(volume, None, opts).map_err(|e| e.to_string())?;
             Ok(Box::new(Handle(m)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::prepare_directory_mount_point;
+
+    #[test]
+    fn an_existing_empty_folder_is_released_for_the_mount() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("montagem");
+        std::fs::create_dir(&folder).unwrap();
+        prepare_directory_mount_point(folder.to_str().unwrap()).unwrap();
+        assert!(
+            !folder.exists(),
+            "WinFsp needs the mount point not to exist"
+        );
+    }
+
+    #[test]
+    fn a_missing_folder_is_left_alone() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("nova");
+        prepare_directory_mount_point(folder.to_str().unwrap()).unwrap();
+        assert!(!folder.exists());
+    }
+
+    #[test]
+    fn a_folder_with_content_is_refused_and_kept() {
+        let base = tempfile::tempdir().unwrap();
+        let folder = base.path().join("cheia");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a.txt"), b"x").unwrap();
+        let error = prepare_directory_mount_point(folder.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("not empty"), "{error}");
+        assert!(folder.join("a.txt").exists());
+    }
+
+    #[test]
+    fn a_file_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let file = base.path().join("arquivo");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(prepare_directory_mount_point(file.to_str().unwrap()).is_err());
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn drive_letters_are_not_touched() {
+        for point in ["X:", "*:", "t:"] {
+            prepare_directory_mount_point(point).unwrap();
         }
     }
 }

@@ -1201,6 +1201,23 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes)),
                 );
             });
+            ui.add_space(theme::space::S);
+            ui.horizontal_wrapped(|ui| {
+                metric_inline(
+                    ui,
+                    "Written to disk (estimate)",
+                    format::bytes(stats.local_write_staging_bytes),
+                );
+                metric_inline(
+                    ui,
+                    "Written for the read cache (estimate)",
+                    format::bytes(stats.local_write_read_cache_bytes),
+                );
+            });
+            widgets::small_muted(
+                ui,
+                "An estimate of what TeleFS asked Windows to write for uploads and the read cache. It does not measure real SSD wear.",
+            );
             if stats.uploading > 0 || stats.pending_bytes > 0 {
                 ui.add_space(theme::space::S);
                 ui.horizontal(|ui| {
@@ -2001,11 +2018,8 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         metric_inline(ui, "Agent", version);
         if let Some(agent) = &model.agent {
             metric_inline(ui, "Uptime", format::duration_secs(agent.uptime_secs));
-            metric_inline(
-                ui,
-                "Mounts",
-                tf!("{} of {} drives", agent.mounted, agent.drives),
-            );
+            let (mounted, drives) = model.drive_counts();
+            metric_inline(ui, "Mounts", tf!("{} of {} drives", mounted, drives));
         }
         ui.horizontal(|ui| {
             widgets::small_muted(ui, "WinFsp");
@@ -3659,6 +3673,27 @@ mod tests {
             "unit repeated"
         );
         harness.get_by_label_contains("failed");
+    }
+
+    /// The local-write counters existed in the agent but were not shown anywhere. They are an
+    /// estimate of what TeleFS asked the OS to write, never a measure of SSD wear.
+    #[test]
+    fn transfers_show_the_local_disk_writes_as_an_estimate() {
+        let mut state = pt(logged_in_ui());
+        state.model.page = Page::Transfers;
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.transfers.insert(
+            "a".into(),
+            telefs_ipc::protocol::TransferInfo {
+                local_write_staging_bytes: 2_500_000_000,
+                local_write_read_cache_bytes: 700_000_000,
+                ..Default::default()
+            },
+        );
+        let harness = harness_for(state, vec2(1_280.0, 900.0));
+        harness.get_by_label_contains("Gravado no disco (estimativa)");
+        harness.get_by_label_contains("2.5 GB");
+        harness.get_by_label_contains("700.0 MB");
     }
 
     /// Zoomed in or in a short window the sidebar ran off the bottom and "Sign out" could not be

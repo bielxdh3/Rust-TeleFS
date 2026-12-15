@@ -28,4 +28,5 @@ pub mod startup;
 pub mod theme;
 pub mod view;
 pub mod widgets;
+pub mod window;
 pub mod worker;
