@@ -150,6 +150,14 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Freed {}", "Liberado {}"),
     (
+        "files are still waiting to upload; mount the drive and let them finish first",
+        "Ainda há arquivos esperando para subir. Monte o disco e deixe terminar primeiro.",
+    ),
+    (
+        "the drive's latest file list is not saved on Telegram yet; mount the drive and save a snapshot first",
+        "A lista mais recente de arquivos do disco ainda não está salva no Telegram. Monte o disco e salve um snapshot primeiro.",
+    ),
+    (
         "mount the drive first to clear its cache",
         "Monte o disco primeiro para limpar o cache dele.",
     ),

@@ -2024,6 +2024,27 @@ pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
     })
 }
 
+/// Identity of the catalog stored in `root`, as a snapshot of it would carry (see
+/// [`Volume::export_catalog_with_fingerprint`]), computed while the volume is not open.
+/// `None` when there is nothing to save: no catalog, or no file or folder was ever created.
+pub fn catalog_identity(root: &Path) -> Result<Option<[u8; 32]>> {
+    let db_path = root.join("catalog.db");
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let db = Db::open(&db_path)?;
+    let nodes: i64 = db
+        .with(|c| Ok(c.query_row("SELECT COUNT(*) FROM nodes WHERE id <> 1", [], |r| r.get(0))?))?;
+    if nodes == 0 {
+        return Ok(None);
+    }
+    let copy = root.join("identity-check.db");
+    let _ = std::fs::remove_file(&copy);
+    let out = db.export_to_with_fingerprint(&copy);
+    let _ = std::fs::remove_file(&copy);
+    Ok(Some(out?.1))
+}
+
 /// One transaction: staged parts become the live version, old live parts become obsolete
 /// (remote deletion happens later), the cache entry turns clean, the job is confirmed.
 fn publish(c: &Connection, id: NodeId, base: u64, size: u64, nparts: u32) -> Result<()> {

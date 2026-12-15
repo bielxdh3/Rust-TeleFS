@@ -20,8 +20,8 @@ use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
-use telefs_core::volume::has_unconfirmed_local_data;
 use telefs_core::volume::{ImportOptions, Volume, VolumeStats};
+use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthState};
@@ -674,9 +674,10 @@ impl<T: Transport> SnapCtx<T> {
             .set_snapshot_floor(ledger.floor())
             .map_err(|e| e.to_string())?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
-        let (export_ms, bytes, _) = tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
-            .await
-            .map_err(|e| e.to_string())??;
+        let (export_ms, bytes, fingerprint) =
+            tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
+                .await
+                .map_err(|e| e.to_string())??;
         let routing = lock(&self.routing).clone();
         let expected_head = latest.as_ref().map(|(id, _)| *id);
         save_pending_publish(
@@ -715,11 +716,13 @@ impl<T: Transport> SnapCtx<T> {
                 .ok_or_else(|| "remote snapshot changed during publication".to_owned())?;
             return Ok(SnapshotPublish::Conflict(conflict));
         }
-        let next = ledger.published(
-            export_ms,
-            head.snapshot.msg,
-            head.prev.as_ref().map(|(_, s)| s.msg),
-        );
+        let next = ledger
+            .published(
+                export_ms,
+                head.snapshot.msg,
+                head.prev.as_ref().map(|(_, s)| s.msg),
+            )
+            .with_published_fingerprint(&fingerprint);
         next.save(&self.ledger)?;
         self.volume
             .set_snapshot_floor(next.floor())
@@ -2049,14 +2052,29 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let folders = local_data_dirs(&self.paths.root().join("drives"), &options, id)
             .map_err(|m| err(ErrorCode::Internal, m))?;
         let root = self.paths.drive_dir(id).join("vol");
-        let pending = tokio::task::spawn_blocking(move || has_unconfirmed_local_data(&root))
-            .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
-            .map_err(core_err)?;
+        let ledger = self.ledger_path(id);
+        let (pending, saved) = tokio::task::spawn_blocking(move || {
+            let pending = has_unconfirmed_local_data(&root)?;
+            // The catalog is the only copy of every change after the newest published snapshot.
+            let saved = match catalog_identity(&root)? {
+                None => true,
+                Some(identity) => Ledger::load(&ledger).is_published(&identity),
+            };
+            Ok::<_, telefs_core::error::CoreError>((pending, saved))
+        })
+        .await
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        .map_err(core_err)?;
         if pending {
             return Err(err(
                 ErrorCode::Conflict,
                 "files are still waiting to upload; mount the drive and let them finish first",
+            ));
+        }
+        if !saved {
+            return Err(err(
+                ErrorCode::Conflict,
+                "the drive's latest file list is not saved on Telegram yet; mount the drive and save a snapshot first",
             ));
         }
         // Marked and unregistered under the lifecycle lock, so a Mount that already holds this
@@ -2071,21 +2089,31 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             return Err(e);
         }
         // Telegram is never touched: only this PC's own copy of the drive goes away.
-        let id = id.to_owned();
-        let _ = tokio::task::spawn_blocking(move || {
+        let failures = tokio::task::spawn_blocking(move || {
+            let mut failures = Vec::new();
             for dir in folders {
                 match std::fs::remove_dir_all(&dir) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        tracing::warn!(
-                            "could not delete {} of removed drive {id}: {e}",
-                            dir.display()
-                        );
+                        failures.push(format!("{}: {e}", dir.display()));
                     }
                     _ => {}
                 }
             }
+            failures
         })
-        .await;
+        .await
+        .unwrap_or_default();
+        if !failures.is_empty() {
+            let message = format!(
+                "could not delete the local files of the removed drive: {}",
+                failures.join("; ")
+            );
+            tracing::warn!("{message}");
+            self.emit(Event::Notice {
+                drive: None,
+                message,
+            });
+        }
         Ok(ResponseBody::Ack)
     }
 
