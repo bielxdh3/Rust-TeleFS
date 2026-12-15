@@ -1112,3 +1112,20 @@ fn installer_readers_clear_the_error_flag_before_opening_the_settings_file() {
         );
     }
 }
+
+#[test]
+fn installer_and_app_executable_use_the_telefs_logo() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    assert!(installer.contains(r#"!define MUI_ICON "${__FILEDIR__}\icons\telefs.ico""#));
+    assert!(installer.contains(r#"!define MUI_UNICON "${__FILEDIR__}\icons\telefs.ico""#));
+    let build = include_str!("../../ui/build.rs");
+    assert!(build.contains("embed_resource::compile(\"telefs.rc\""));
+    let resource = include_str!("../../ui/telefs.rc");
+    assert!(resource.contains(r#"ICON "../../distribution/icons/telefs.ico""#));
+    let ico = include_bytes!("../../../distribution/icons/telefs.ico");
+    assert_eq!(&ico[..4], &[0, 0, 1, 0], "a Windows .ico file");
+    assert!(
+        u16::from_le_bytes([ico[4], ico[5]]) >= 5,
+        "several icon sizes"
+    );
+}

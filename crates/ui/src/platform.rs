@@ -678,23 +678,7 @@ mod tray_support {
     }
 
     fn brand_icon() -> Result<Icon, String> {
-        const SIDE: usize = 32;
-        let mut rgba = vec![0_u8; SIDE * SIDE * 4];
-        for y in 0..SIDE {
-            for x in 0..SIDE {
-                let edge = (4..28).contains(&x) && (4..28).contains(&y);
-                let cloud = ((x as i32 - 15).pow(2) + (y as i32 - 15).pow(2) <= 62)
-                    || ((x as i32 - 10).pow(2) + (y as i32 - 17).pow(2) <= 24)
-                    || ((x as i32 - 21).pow(2) + (y as i32 - 18).pow(2) <= 30);
-                let index = (y * SIDE + x) * 4;
-                if edge {
-                    rgba[index..index + 4].copy_from_slice(&[52, 84, 209, 255]);
-                }
-                if cloud && (11..22).contains(&y) && (7..25).contains(&x) {
-                    rgba[index..index + 4].copy_from_slice(&[255, 255, 255, 255]);
-                }
-            }
-        }
-        Icon::from_rgba(rgba, SIDE as u32, SIDE as u32).map_err(|e| e.to_string())
+        let icon = crate::window::tray_icon_data();
+        Icon::from_rgba(icon.rgba, icon.width, icon.height).map_err(|e| e.to_string())
     }
 }

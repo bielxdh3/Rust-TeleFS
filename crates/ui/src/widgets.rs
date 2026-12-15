@@ -466,18 +466,95 @@ pub fn banner(
 }
 
 /// The square brand mark (cloud on accent).
+const LOGO_DARK: egui::Color32 = egui::Color32::from_rgb(0x0E, 0x0F, 0x14);
+const LOGO_LIGHT_BLUE: egui::Color32 = egui::Color32::from_rgb(0x2A, 0xAB, 0xEE);
+const LOGO_DEEP_BLUE: egui::Color32 = egui::Color32::from_rgb(0x00, 0x77, 0xCC);
+
+/// The TeleFS logo (`distribution/icons/telefs.svg`, a 128-unit square) as vector shapes.
+fn logo_shapes(rect: egui::Rect) -> Vec<egui::Shape> {
+    let k = rect.width() / 128.0;
+    let at = |x: f32, y: f32| rect.min + Vec2::new(x * k, y * k);
+    let center = at(64.0, 64.0);
+    let polygon = |points: &[(f32, f32)], fill: egui::Color32| {
+        egui::Shape::convex_polygon(
+            points.iter().map(|&(x, y)| at(x, y)).collect(),
+            fill,
+            egui::Stroke::NONE,
+        )
+    };
+    let mut shapes = vec![egui::Shape::rect_filled(
+        rect,
+        CornerRadius::same((28.0 * k).round() as u8),
+        LOGO_DARK,
+    )];
+    for degrees in [0.0_f32, 45.0, 90.0, 135.0] {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let tooth =
+            [(56.0, 16.0), (72.0, 16.0), (72.0, 112.0), (56.0, 112.0)].map(|(x, y): (f32, f32)| {
+                let (dx, dy) = (x - 64.0, y - 64.0);
+                (64.0 + dx * cos - dy * sin, 64.0 + dx * sin + dy * cos)
+            });
+        shapes.push(polygon(&tooth, egui::Color32::WHITE));
+    }
+    shapes.push(egui::Shape::circle_filled(
+        center,
+        39.0 * k,
+        egui::Color32::WHITE,
+    ));
+    shapes.push(egui::Shape::circle_filled(center, 27.0 * k, LOGO_DARK));
+    // The plane outline is concave, so it is split into two convex wings.
+    shapes.push(polygon(
+        &[(41.0, 64.0), (85.0, 46.0), (76.0, 55.0), (52.0, 69.0)],
+        LOGO_LIGHT_BLUE,
+    ));
+    shapes.push(polygon(
+        &[(85.0, 46.0), (72.0, 84.0), (59.0, 74.0), (76.0, 55.0)],
+        LOGO_LIGHT_BLUE,
+    ));
+    shapes.push(polygon(
+        &[(52.0, 69.0), (76.0, 55.0), (59.0, 74.0), (55.0, 81.0)],
+        LOGO_DEEP_BLUE,
+    ));
+    shapes
+}
+
 pub fn brand_mark(ui: &mut Ui, side: f32) -> Response {
-    let p = Palette::current(ui.ctx());
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
     resp.widget_info(|| WidgetInfo::labeled(Role::Image, true, crate::i18n::tr("TeleFS logo")));
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same((side / 4.0) as u8), p.accent);
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        icon::CLOUD,
-        icon_font(side * 0.55),
-        p.on_accent,
-    );
+    ui.painter().extend(logo_shapes(rect));
     resp
+}
+
+#[cfg(test)]
+mod brand_mark_tests {
+    use super::*;
+
+    #[test]
+    fn brand_mark_draws_the_gear_and_paper_plane_logo() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::splat(128.0));
+        let shapes = logo_shapes(rect);
+        let colors: Vec<egui::Color32> = shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Path(path) => Some(path.fill),
+                egui::Shape::Circle(circle) => Some(circle.fill),
+                egui::Shape::Rect(rect) => Some(rect.fill),
+                _ => None,
+            })
+            .collect();
+        for color in [
+            LOGO_DARK,
+            egui::Color32::WHITE,
+            LOGO_LIGHT_BLUE,
+            LOGO_DEEP_BLUE,
+        ] {
+            assert!(colors.contains(&color), "missing logo color {color:?}");
+        }
+        assert!(
+            !shapes
+                .iter()
+                .any(|shape| matches!(shape, egui::Shape::Text(_))),
+            "the logo is drawn, not a font glyph"
+        );
+    }
 }
