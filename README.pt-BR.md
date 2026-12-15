@@ -17,11 +17,8 @@
   <img src="https://img.shields.io/badge/feito%20em-Rust-000000?logo=rust&logoColor=white" height="36" alt="Rust">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D6?logo=windows&logoColor=white" height="36" alt="Windows 10 e 11 x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licen%C3%A7a-MIT-22E1FF" height="36" alt="Licença MIT"></a>
-  <img src="https://img.shields.io/badge/status-em%20desenvolvimento-FF4D7D" height="36" alt="Em desenvolvimento">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-1.0-22E1FF" height="36" alt="Versão 1.0">
 </p>
-
-> [!IMPORTANT]
-> Projeto em desenvolvimento. Ainda não há versão Rust lançada. Nada aqui deve ser lido como um recurso já pronto: a descrição abaixo mostra o que o aplicativo faz e vai fazer.
 
 ---
 
@@ -87,7 +84,7 @@ Telegram (canal privado)
 
 ## Status
 
-Em desenvolvimento. Ainda não há versão Rust lançada.
+Versão 1.0.
 
 O Rust TeleFS não é afiliado ao Telegram.
 
