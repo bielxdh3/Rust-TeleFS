@@ -535,7 +535,16 @@ fn startup() -> crate::startup::Startup<crate::startup::WindowsStore> {
 #[cfg(windows)]
 fn autostart_command() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    Ok(format!("\"{}\"", exe.display()))
+    Ok(crate::startup::background_command(&exe))
+}
+
+/// An entry written before the start command gained `--background` is brought up to date, so
+/// sign-in keeps opening TeleFS hidden in the tray. Never switches start-with-Windows on.
+#[cfg(windows)]
+pub fn refresh_autostart_command() {
+    if let Ok(command) = autostart_command() {
+        let _ = startup().refresh_command(&command);
+    }
 }
 
 #[cfg(windows)]

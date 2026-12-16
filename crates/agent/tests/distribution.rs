@@ -1214,3 +1214,15 @@ fn the_desktop_app_falls_back_to_opengl_when_the_gpu_path_fails() {
     assert!(main.contains("telefs_ui::crash::should_fall_back_to_opengl("));
     assert!(main.contains("telefs_ui::crash::restart_with_opengl()"));
 }
+
+#[test]
+fn start_with_windows_opens_hidden_in_the_tray() {
+    let main = include_str!("../../ui/src/main.rs");
+    let platform = include_str!("../../ui/src/platform.rs");
+    assert!(platform.contains("crate::startup::background_command(&exe)"));
+    assert!(main.contains("arg == telefs_ui::startup::BACKGROUND_ARG"));
+    assert!(main.contains("options.viewport = options.viewport.with_visible(!background);"));
+    assert!(main.contains("telefs_ui::platform::refresh_autostart_command();"));
+    // `--background` is a normal start, so it keeps the start-failure report.
+    assert!(main.contains(r#"arg == "--shutdown" || arg == "--set-installer-preferences""#));
+}
