@@ -26,7 +26,7 @@ use tokio_util::sync::CancellationToken;
 pub const CAPTION_TAG: &str = "telefs:1";
 
 /// How many times the marker search is asked after RANDOM_ID_DUPLICATE before giving up.
-const MARKER_LOOKUPS: u32 = 4;
+pub const MARKER_LOOKUPS: u32 = 4;
 
 #[derive(Debug, Clone)]
 pub struct StorageConfig {

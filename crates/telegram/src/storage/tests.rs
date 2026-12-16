@@ -739,8 +739,7 @@ async fn stalls_are_logged_with_what_stalled() {
     t.never_answer_next_send_document();
     t.never_answer_next_call("get_message");
 
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("no other test in this binary sets a global subscriber");
+    let _scope = tracing::subscriber::set_default(subscriber);
     let remote = s.put_part(100, &data(100)[..]).await.unwrap();
     let (_, id) = decode_ref(&remote).unwrap();
     s.delete_message(id).await.unwrap();
@@ -805,7 +804,10 @@ async fn a_marker_that_stays_unindexed_gives_up_after_a_few_lookups_with_a_trans
     let err = s.put_part(100, &data(100)[..]).await.unwrap_err();
 
     assert!(err.transient, "{err:?}");
-    assert_eq!(t.calls("find_document_by_marker"), 4);
+    assert_eq!(
+        t.calls("find_document_by_marker"),
+        u64::from(MARKER_LOOKUPS)
+    );
 }
 
 #[tokio::test(start_paused = true)]

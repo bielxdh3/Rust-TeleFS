@@ -336,6 +336,19 @@ pub fn main_connection_params() -> ConnectionParams {
     }
 }
 
+/// Our message among the ones in a sendMedia answer: the one Telegram tied to our random_id, or,
+/// when the answer carries no such tie, the one with our caption.
+fn pick_sent_message(
+    sent: Option<i32>,
+    caption: &str,
+    candidates: impl IntoIterator<Item = Message>,
+) -> Option<Message> {
+    candidates.into_iter().find(|message| match sent {
+        Some(id) => message.id == id,
+        None => message.text == caption,
+    })
+}
+
 fn updates_list(u: tl::enums::Updates) -> Vec<tl::enums::Update> {
     match u {
         tl::enums::Updates::Updates(u) => u.updates,
@@ -1082,19 +1095,13 @@ impl Transport for GrammersTransport {
             .map_err(map_err)?;
         let updates = updates_list(updates);
         let sent = sent_message_id(&updates, up.random_id);
-        updates
-            .into_iter()
-            .find_map(|u| match u {
-                tl::enums::Update::NewChannelMessage(m) => {
-                    message_from(m.message).filter(|message| match sent {
-                        Some(id) => message.id == id,
-                        None => message.text == up.caption,
-                    })
-                }
-                _ => None,
-            })
-            // An answer that names no message of ours (or names another one) counts as lost: the
-            // publication is sent again with the same random_id and found by RANDOM_ID_DUPLICATE.
+        let candidates = updates.into_iter().filter_map(|u| match u {
+            tl::enums::Update::NewChannelMessage(m) => message_from(m.message),
+            _ => None,
+        });
+        // An answer that names no message of ours (or names another one) counts as lost: the
+        // publication is sent again with the same random_id and found by RANDOM_ID_DUPLICATE.
+        pick_sent_message(sent, up.caption, candidates)
             .ok_or_else(|| TgError::Io("sendMedia answer named no message of ours".into()))
     }
 
@@ -1562,6 +1569,36 @@ mod sent_message_tests {
         });
         assert_eq!(sent_message_id(&[other.clone(), ours], 7), Some(12));
         assert_eq!(sent_message_id(&[other], 7), None);
+    }
+
+    fn message(id: i32, text: &str) -> Message {
+        Message {
+            id,
+            text: text.into(),
+            doc: None,
+        }
+    }
+
+    #[test]
+    fn with_a_tied_id_only_that_message_counts_even_if_another_has_our_caption() {
+        let answer = [message(11, "ours"), message(12, "other")];
+        assert_eq!(
+            pick_sent_message(Some(12), "ours", answer.clone())
+                .unwrap()
+                .id,
+            12
+        );
+        assert!(pick_sent_message(Some(13), "ours", answer).is_none());
+    }
+
+    #[test]
+    fn without_a_tied_id_the_caption_picks_the_message() {
+        let answer = [message(11, "other"), message(12, "ours")];
+        assert_eq!(
+            pick_sent_message(None, "ours", answer.clone()).unwrap().id,
+            12
+        );
+        assert!(pick_sent_message(None, "missing", answer).is_none());
     }
 }
 
