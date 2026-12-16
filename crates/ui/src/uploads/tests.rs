@@ -816,6 +816,154 @@ fn the_chart_keeps_the_last_five_minutes_of_activity_once_uploads_go_idle() {
     );
 }
 
+/// The rounded cards on the page. Only the cards use the card corner radius.
+fn card_rects(harness: &Harness<'static, UploadsState>) -> Vec<egui::Rect> {
+    fn walk(shape: &egui::Shape, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(rect)
+                if rect.corner_radius == egui::CornerRadius::same(CARD_RADIUS) =>
+            {
+                out.push(rect.rect);
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    harness
+        .output()
+        .shapes
+        .iter()
+        .for_each(|clipped| walk(&clipped.shape, &mut out));
+    out.sort_by(|a, b| {
+        a.top()
+            .total_cmp(&b.top())
+            .then(a.left().total_cmp(&b.left()))
+    });
+    out
+}
+
+/// The three header cards: the cards that start on the same line as the first card.
+fn header_cards(harness: &Harness<'static, UploadsState>) -> Vec<egui::Rect> {
+    let cards = card_rects(harness);
+    let top = cards.first().map_or(0.0, |card| card.top());
+    cards
+        .into_iter()
+        .filter(|card| (card.top() - top).abs() < 1.0)
+        .collect()
+}
+
+#[test]
+fn the_page_keeps_its_padding_from_the_window_edges() {
+    let harness = uploads_harness(1_280.0);
+
+    let title = harness.get_by_label("Uploads").rect();
+    assert!(
+        title.left() >= 36.0 && title.top() >= 28.0,
+        "title at {title:?}"
+    );
+    for card in header_cards(&harness) {
+        assert!(card.left() >= 36.0, "a card touches the edge: {card:?}");
+    }
+}
+
+#[test]
+fn the_files_title_sits_above_the_file_card() {
+    let harness = uploads_harness(1_280.0);
+
+    let title = harness.get_by_label("Files").rect();
+    let row = harness
+        .get_by_role_and_label(Role::Button, "notes.txt")
+        .rect();
+    let card = card_rects(&harness)
+        .into_iter()
+        .find(|card| card.contains_rect(row))
+        .expect("the file card");
+    assert!(
+        title.bottom() <= card.top(),
+        "the title is beside the card, not above it: {title:?} {card:?}"
+    );
+}
+
+#[test]
+fn the_file_card_fills_the_height_of_the_details_panel() {
+    let harness = uploads_harness(1_280.0);
+
+    let row = harness
+        .get_by_role_and_label(Role::Button, "notes.txt")
+        .rect();
+    let step = harness.get_by_label("Sending to Telegram").rect();
+    let cards = card_rects(&harness);
+    let list = cards
+        .iter()
+        .find(|card| card.contains_rect(row))
+        .expect("the file card");
+    let details = cards
+        .iter()
+        .find(|card| card.contains_rect(step))
+        .expect("the details card");
+    assert!(
+        (list.bottom() - details.bottom()).abs() <= 2.0,
+        "the file card stops short of the details: {list:?} {details:?}"
+    );
+    assert!(
+        (list.width() - 300.0).abs() <= 6.0,
+        "the file card is not one column wide: {list:?}"
+    );
+}
+
+#[test]
+fn the_header_cards_share_one_height() {
+    for width in [860.0, 1_280.0] {
+        let harness = uploads_harness(width);
+        let cards = header_cards(&harness);
+        assert_eq!(cards.len(), 3, "{width}: {cards:?}");
+        let first = cards[0].height();
+        for card in &cards {
+            assert!(
+                (card.height() - first).abs() <= 1.0,
+                "{width}: the header cards differ in height: {cards:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_ring_and_its_text_are_centred_together_in_the_card() {
+    let mut state = UploadsState::default();
+    let mut moving = parts(7, "moving.bin", UploadFileState::Sending, 4, 2, 1);
+    moving.size = 4_800_000_000;
+    moving.bytes_sent = 1_300_000_000;
+    state.files.insert(("d1".into(), 7), moving);
+    state.selected = Some(("d1".into(), 7));
+    let harness = harness_with(1_280.0, state);
+
+    let ring_card = header_cards(&harness)[0];
+    let top = harness.get_by_label("All in progress").rect().top();
+    let bottom = harness.get_by_label("1.3 of 4.8 GB").rect().bottom();
+    assert!(
+        ((top + bottom) / 2.0 - ring_card.center().y).abs() <= 8.0,
+        "the ring text is not centred on the ring: {top} to {bottom} in {ring_card:?}"
+    );
+}
+
+#[test]
+fn the_small_text_is_at_least_thirteen_pixels() {
+    let harness = uploads_harness(1_280.0);
+
+    // Lines of 13 and 14 px text are about 16 and 17 px tall; the old 10 px text was about 13 px.
+    for (label, min_height) in [
+        ("1 of 4 parts · 1.5 MB/s", 15.0),
+        ("waiting", 15.0),
+        ("Last 5 minutes", 14.0),
+        ("Confirmed part", 14.0),
+        ("All in progress", 14.0),
+    ] {
+        let height = harness.get_by_label(label).rect().height();
+        assert!(height >= min_height, "{label} is too small: {height} px");
+    }
+}
+
 #[test]
 fn cancel_upload_action_sends_the_ipc_cancel_request_for_the_selected_file() {
     let now = std::time::Instant::now();

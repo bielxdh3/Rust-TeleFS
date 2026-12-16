@@ -40,6 +40,7 @@ const LIST_WIDTH: f32 = 300.0;
 const COLUMN_GAP: f32 = 22.0;
 const CARD_GAP: f32 = 16.0;
 const CARD_RADIUS: u8 = 14;
+const CARD_STROKE: f32 = 1.0;
 const TILE_RADIUS: u8 = 10;
 const CARD_PADDING: i8 = 22;
 const PANEL_PADDING_X: i8 = 28;
@@ -49,6 +50,18 @@ const STEP_GAP: f32 = 10.0;
 const CANCEL_HEIGHT: f32 = 44.0;
 /// From this width the file list sits beside the details; narrower, it stacks above them.
 const SIDE_BY_SIDE_MIN: f32 = 720.0;
+/// Page padding: 32 px from the top edge, 40 px from the sides.
+const PAGE_PADDING_TOP: i8 = 32;
+const PAGE_PADDING_X: i8 = 40;
+/// The "Files" heading above the file card, and the gap after it.
+const LIST_HEADING_HEIGHT: f32 = 24.0;
+/// The file card never gets shorter than this, even before the details panel has been measured.
+const LIST_MIN_HEIGHT: f32 = 120.0;
+/// Text sizes of the page: step titles, step details, captions and the tile labels.
+const TEXT_STEP: f32 = 15.0;
+const TEXT_BODY: f32 = 14.0;
+const TEXT_CAPTION: f32 = 13.0;
+const TEXT_TILE: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartState {
@@ -145,6 +158,13 @@ pub struct UploadsState {
     pub session: BTreeSet<(DriveId, u64)>,
     /// Columns of the part grid in the last frame; the grid fills the width.
     pub grid_columns: usize,
+    /// Content heights of the three header cards in the last frame. The next frame sizes the
+    /// cards to the tallest of them, with their content centred.
+    pub header_content: [f32; 3],
+    /// Height of the details panel in the last frame; the file card fills the same height.
+    pub detail_height: f32,
+    /// Height of the text beside the ring in the last frame; the next frame centres it on the ring.
+    pub ring_text_height: f32,
 }
 
 impl UploadsState {
@@ -562,6 +582,22 @@ pub fn render(
     drives: &[DriveInfo],
     now_ms: i64,
 ) -> Vec<Action> {
+    let mut actions = Vec::new();
+    Frame::new()
+        .inner_margin(Margin {
+            left: PAGE_PADDING_X,
+            right: PAGE_PADDING_X,
+            top: PAGE_PADDING_TOP,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            actions = page(ui, state, drives, now_ms);
+        });
+    actions
+}
+
+fn page(ui: &mut Ui, state: &mut UploadsState, drives: &[DriveInfo], now_ms: i64) -> Vec<Action> {
     state.ensure_selection();
     let tones = Tones::for_theme(ui.ctx().theme());
     let mut actions = Vec::new();
@@ -625,18 +661,39 @@ pub fn render(
         .count();
     let confirmed_today = confirmed_today_for(state);
 
+    // The three header cards share one height: the tallest content of the last frame.
+    let before = state.header_content;
+    let tallest = before.iter().copied().fold(0.0_f32, f32::max);
+    let height = |index: usize| CardHeight {
+        tallest,
+        before: before[index],
+    };
+    let mut measured = [0.0_f32; 3];
+    let ring_text_before = state.ring_text_height;
+    let mut ring_text_measured = 0.0_f32;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = CARD_GAP;
         ui.columns(3, |columns| {
-            progress_card(&mut columns[0], &tones, &batch, eta);
-            speed_card(&mut columns[1], &tones, history, &figure, now_ms);
-            activity_card(
+            measured[0] = progress_card(
+                &mut columns[0],
+                &tones,
+                &batch,
+                eta,
+                height(0),
+                ring_text_before,
+                &mut ring_text_measured,
+            );
+            measured[1] = speed_card(&mut columns[1], &tones, history, &figure, now_ms, height(1));
+            measured[2] = activity_card(
                 &mut columns[2],
                 &tones,
-                sending,
-                queued,
-                confirmed_today,
-                retrying,
+                ActivityCounts {
+                    sending,
+                    queued,
+                    confirmed: confirmed_today,
+                    retrying,
+                },
+                height(2),
             );
         });
     });
@@ -662,6 +719,9 @@ pub fn render(
             file.size.saturating_sub(file.bytes_sent.min(file.size)),
         )
     });
+    // Last use of the history: the measured heights can be stored after it.
+    remember_heights(ui, &mut state.header_content, measured);
+    remember(ui, &mut state.ring_text_height, ring_text_measured);
     let key = state.selected.clone();
     let canceling = key
         .as_ref()
@@ -674,40 +734,117 @@ pub fn render(
         eta: file_eta,
         now_ms,
     };
+    // The file card fills the height of the details panel measured in the last frame.
+    let column_height = state.detail_height;
     if ui.available_width() >= SIDE_BY_SIDE_MIN {
         ui.horizontal_top(|ui| {
-            ui.scope(|ui| {
+            ui.vertical(|ui| {
                 ui.set_width(LIST_WIDTH);
-                file_list(ui, &tones, state, &visible_files, now_ms);
+                file_list(ui, &tones, state, &visible_files, now_ms, column_height);
             });
-            ui.add_space(COLUMN_GAP);
+            // The horizontal item spacing is part of the gap, so the column gap comes out as designed.
+            ui.add_space(COLUMN_GAP - ui.spacing().item_spacing.x);
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
-                detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions);
+                let height =
+                    detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions);
+                remember(ui, &mut state.detail_height, height);
             });
         });
     } else {
-        file_list(ui, &tones, state, &visible_files, now_ms);
+        file_list(ui, &tones, state, &visible_files, now_ms, 0.0);
         ui.add_space(theme::space::L);
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
-            detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions);
+            let height = detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions);
+            remember(ui, &mut state.detail_height, height);
         });
     }
     actions
 }
 
-fn card<R>(ui: &mut Ui, tones: &Tones, margin: Margin, add: impl FnOnce(&mut Ui) -> R) -> R {
-    Frame::new()
+/// The counts of the activity card.
+#[derive(Debug, Clone, Copy)]
+struct ActivityCounts {
+    sending: usize,
+    queued: usize,
+    confirmed: u64,
+    retrying: usize,
+}
+
+/// The height a header card is given: the tallest content of the last frame, and the content
+/// this card had then (its own content is centred in the tallest height).
+#[derive(Debug, Clone, Copy)]
+struct CardHeight {
+    tallest: f32,
+    before: f32,
+}
+
+/// Keep a measured height for the next frame; ask for a repaint when it changed.
+fn remember(ui: &Ui, slot: &mut f32, measured: f32) {
+    if (measured - *slot).abs() > 0.5 {
+        *slot = measured;
+        ui.ctx().request_repaint();
+    }
+}
+
+fn remember_heights(ui: &Ui, slots: &mut [f32; 3], measured: [f32; 3]) {
+    for (slot, value) in slots.iter_mut().zip(measured) {
+        remember(ui, slot, value);
+    }
+}
+
+/// A card in the card colours. `min_inner` is its least content height. The card also returns
+/// its rect, so that callers can measure it.
+fn card<R>(
+    ui: &mut Ui,
+    tones: &Tones,
+    margin: Margin,
+    min_inner: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (R, Rect) {
+    let response = Frame::new()
         .fill(tones.card)
         .stroke(Stroke::new(1.0, tones.card_border))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(margin)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.set_min_height(min_inner);
             add(ui)
-        })
-        .inner
+        });
+    (response.inner, response.response.rect)
+}
+
+/// The width of one line of text at this size, for placing things beside it.
+fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::proportional(size),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x
+}
+
+/// A line of muted text at a fixed size. The default small text is too small on this page.
+fn caption(ui: &mut Ui, text: &str, size: f32, color: Color32) {
+    ui.add(Label::new(
+        RichText::new(tr(text).into_owned()).size(size).color(color),
+    ));
+}
+
+/// One of the three header cards. Every card is as tall as the tallest content of the last
+/// frame, and each card's content sits in the middle. Returns this card's content height.
+fn header_card(ui: &mut Ui, tones: &Tones, height: CardHeight, add: impl FnOnce(&mut Ui)) -> f32 {
+    let inner = height.tallest.max(0.0);
+    let offset = ((inner - height.before) / 2.0).max(0.0);
+    let (content, _) = card(ui, tones, Margin::same(CARD_PADDING), inner, |ui| {
+        ui.add_space(offset);
+        ui.vertical(add).response.rect.height()
+    });
+    content
 }
 
 /// What the overall ring counts: the uploads still queued or sending plus the ones confirmed in
@@ -794,40 +931,71 @@ pub fn speed_value(ring: RingState, speed: u64) -> String {
     }
 }
 
-fn progress_card(ui: &mut Ui, tones: &Tones, batch: &Batch, eta: Option<u64>) {
-    card(ui, tones, Margin::same(CARD_PADDING), |ui| {
-        let ring = ring_state(batch);
-        let stacked = ui.available_width() < RING_TEXT_MIN;
-        let body = |ui: &mut Ui| {
-            progress_ring(ui, tones, batch);
-            ui.add_space(theme::space::L);
-            ui.vertical(|ui| match ring {
-                RingState::Active => {
-                    widgets::small_muted(ui, "All in progress");
-                    widgets::title(
-                        ui,
-                        &sent_of_total(batch.sent_bytes, batch.total_bytes),
-                        18.0,
-                    );
-                    if let Some(text) = eta_text(eta) {
-                        widgets::muted(ui, text);
-                    }
-                }
-                RingState::Finished => {
-                    widgets::title(ui, "All uploaded", 18.0);
-                    widgets::muted(ui, finished_summary(batch));
-                }
-                RingState::Empty => {
-                    widgets::title(ui, "Nothing uploading", 18.0);
-                }
+fn progress_card(
+    ui: &mut Ui,
+    tones: &Tones,
+    batch: &Batch,
+    eta: Option<u64>,
+    height: CardHeight,
+    text_before: f32,
+    text_measured: &mut f32,
+) -> f32 {
+    header_card(ui, tones, height, |ui| {
+        if ui.available_width() < RING_TEXT_MIN {
+            // Narrow: the ring sits above its text, and shrinks to the width it has.
+            let size = RING_SIZE.min(ui.available_width());
+            ui.vertical(|ui| {
+                progress_ring(ui, tones, batch, size);
+                ui.add_space(theme::space::S);
+                progress_text(ui, tones, batch, eta);
             });
-        };
-        if stacked {
-            ui.vertical(body);
         } else {
-            ui.horizontal(body);
+            // Wide: the ring and its text share a row as tall as the ring. The text starts at the
+            // offset that centres it, using its height from the last frame.
+            let offset = if text_before > 0.0 {
+                ((RING_SIZE - text_before) / 2.0).max(0.0)
+            } else {
+                0.0
+            };
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), RING_SIZE),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    progress_ring(ui, tones, batch, RING_SIZE);
+                    ui.add_space(theme::space::L);
+                    let text = ui.vertical(|ui| {
+                        ui.add_space(offset);
+                        progress_text(ui, tones, batch, eta);
+                    });
+                    *text_measured = (text.response.rect.height() - offset).max(0.0);
+                },
+            );
         }
-    });
+    })
+}
+
+/// The lines beside the ring: the sent amount and the time left, or the finished or empty state.
+fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch, eta: Option<u64>) {
+    match ring_state(batch) {
+        RingState::Active => {
+            caption(ui, "All in progress", TEXT_CAPTION, tones.muted);
+            widgets::title(
+                ui,
+                &sent_of_total(batch.sent_bytes, batch.total_bytes),
+                18.0,
+            );
+            if let Some(text) = eta_text(eta) {
+                caption(ui, &text, TEXT_BODY, tones.muted);
+            }
+        }
+        RingState::Finished => {
+            widgets::title(ui, "All uploaded", 18.0);
+            caption(ui, &finished_summary(batch), TEXT_BODY, tones.muted);
+        }
+        RingState::Empty => {
+            widgets::title(ui, "Nothing uploading", 18.0);
+        }
+    }
 }
 
 /// The sent amount in the unit of the total, like 1,3 de 4,8 GB.
@@ -851,10 +1019,10 @@ fn sent_of_total(sent: u64, total: u64) -> String {
     )
 }
 
-fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch) {
-    let (rect, _) = ui.allocate_exact_size(vec2(RING_SIZE, RING_SIZE), Sense::hover());
+fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let center = rect.center();
-    let radius = (RING_SIZE - RING_STROKE) / 2.0;
+    let radius = (size - RING_STROKE) / 2.0;
     let painter = ui.painter();
     match ring_state(batch) {
         RingState::Active => {
@@ -911,8 +1079,15 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch) {
     }
 }
 
-fn speed_card(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, figure: &str, now_ms: i64) {
-    card(ui, tones, Margin::same(CARD_PADDING), |ui| {
+fn speed_card(
+    ui: &mut Ui,
+    tones: &Tones,
+    history: &SpeedHistory,
+    figure: &str,
+    now_ms: i64,
+    height: CardHeight,
+) -> f32 {
+    header_card(ui, tones, height, |ui| {
         ui.horizontal(|ui| {
             widgets::muted(ui, "Speed");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -922,8 +1097,8 @@ fn speed_card(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, figure: &str, 
         ui.add_space(theme::space::S);
         speed_chart(ui, tones, history, now_ms);
         ui.add_space(theme::space::XS);
-        widgets::small_muted(ui, "Last 5 minutes");
-    });
+        caption(ui, "Last 5 minutes", TEXT_CAPTION, tones.muted);
+    })
 }
 
 fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64) {
@@ -969,27 +1144,20 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64) 
     }
 }
 
-fn activity_card(
-    ui: &mut Ui,
-    tones: &Tones,
-    sending: usize,
-    queued: usize,
-    confirmed: u64,
-    retrying: usize,
-) {
-    card(ui, tones, Margin::same(CARD_PADDING), |ui| {
+fn activity_card(ui: &mut Ui, tones: &Tones, counts: ActivityCounts, height: CardHeight) -> f32 {
+    header_card(ui, tones, height, |ui| {
         widgets::muted(ui, "Activity");
         ui.add_space(theme::space::S);
         ui.columns(2, |columns| {
-            count_tile(&mut columns[0], tones, "Sending", sending);
-            count_tile(&mut columns[1], tones, "Queued", queued);
+            count_tile(&mut columns[0], tones, "Sending", counts.sending);
+            count_tile(&mut columns[1], tones, "Queued", counts.queued);
         });
         ui.add_space(theme::space::S);
         ui.columns(2, |columns| {
-            count_tile(&mut columns[0], tones, "Confirmed today", confirmed);
-            count_tile(&mut columns[1], tones, "Retrying", retrying);
+            count_tile(&mut columns[0], tones, "Confirmed today", counts.confirmed);
+            count_tile(&mut columns[1], tones, "Retrying", counts.retrying);
         });
-    });
+    })
 }
 
 fn count_tile(ui: &mut Ui, tones: &Tones, label: &str, value: impl std::fmt::Display) {
@@ -999,28 +1167,51 @@ fn count_tile(ui: &mut Ui, tones: &Tones, label: &str, value: impl std::fmt::Dis
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            widgets::small_muted(ui, label);
+            // Truncated rather than broken inside a word when the tile is narrow.
+            ui.add(
+                Label::new(
+                    RichText::new(tr(label).into_owned())
+                        .size(TEXT_TILE)
+                        .color(tones.muted),
+                )
+                .truncate(),
+            );
             widgets::title(ui, &value.to_string(), 18.0);
         });
 }
 
+/// The file list: its heading sits above the card, and the card takes the rest of the column,
+/// so that the list is as tall as the details panel (`column_height`, from the last frame).
 fn file_list(
     ui: &mut Ui,
     tones: &Tones,
     state: &mut UploadsState,
     files: &[((DriveId, u64), UploadFileProgress)],
     now_ms: i64,
+    column_height: f32,
 ) {
-    card(ui, tones, Margin::same(CARD_PADDING), |ui| {
-        widgets::title(ui, "Files", 16.0);
-        ui.add_space(theme::space::S);
+    ui.allocate_ui_with_layout(
+        vec2(LIST_WIDTH, LIST_HEADING_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            widgets::title(ui, "Files", 16.0);
+        },
+    );
+    // The card follows the heading after the item spacing. Its frame adds the padding and the
+    // stroke on both sides, so the column comes out as tall as the details panel.
+    let gap = ui.spacing().item_spacing.y;
+    let inner =
+        (column_height - LIST_HEADING_HEIGHT - gap - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE))
+            .max(LIST_MIN_HEIGHT);
+    card(ui, tones, Margin::same(CARD_PADDING), inner, |ui| {
         if files.is_empty() {
             widgets::muted(ui, "No uploads yet");
             return;
         }
         egui::ScrollArea::vertical()
             .id_salt("upload-file-list")
-            .max_height(460.0)
+            .max_height(inner)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 for ((drive, node), file) in files {
                     let key = (drive.clone(), *node);
@@ -1073,7 +1264,7 @@ fn file_row(
                         .truncate(),
                     );
                 });
-                widgets::small_muted(ui, status_line(file, now_ms));
+                caption(ui, &status_line(file, now_ms), TEXT_CAPTION, tones.muted);
                 ui.add_space(10.0);
             });
         });
@@ -1108,17 +1299,19 @@ struct Detail<'a> {
     now_ms: i64,
 }
 
+/// The details panel. Returns its height, which the file list fills on the next frame.
 fn detail_panel(
     ui: &mut Ui,
     tones: &Tones,
     detail: Detail<'_>,
     grid_columns: &mut usize,
     actions: &mut Vec<Action>,
-) {
-    card(
+) -> f32 {
+    let (_, rect) = card(
         ui,
         tones,
         Margin::symmetric(PANEL_PADDING_X, PANEL_PADDING_Y),
+        0.0,
         |ui| {
             let Some(file) = detail.file else {
                 widgets::muted(ui, "No file selected");
@@ -1149,6 +1342,7 @@ fn detail_panel(
             }
         },
     );
+    rect.height()
 }
 
 fn detail_header(
@@ -1375,11 +1569,29 @@ fn step_row(
                 } else {
                     tones.text
                 };
-                ui.add(Label::new(RichText::new(&step.title).color(title_color)));
+                // The detail keeps its width on the right; a long title is cut short before it.
+                let detail_width = if step.detail.is_empty() {
+                    0.0
+                } else {
+                    text_width(ui, &step.detail, TEXT_BODY) + theme::space::M
+                };
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - detail_width).max(0.0));
+                    ui.add(
+                        Label::new(
+                            RichText::new(&step.title)
+                                .size(TEXT_STEP)
+                                .color(title_color),
+                        )
+                        .truncate(),
+                    );
+                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !step.detail.is_empty() {
                         ui.add(Label::new(
-                            RichText::new(&step.detail).small().color(tones.muted),
+                            RichText::new(&step.detail)
+                                .size(TEXT_BODY)
+                                .color(tones.muted),
                         ));
                     }
                 });
@@ -1438,16 +1650,7 @@ fn parts_body(
     ui.add_space(theme::space::S);
     *grid_columns = part_grid(ui, tones, &states);
     ui.add_space(theme::space::S);
-    ui.horizontal(|ui| {
-        legend_item(ui, tones.success, "Confirmed part");
-        legend_item(ui, tones.accent, "Sending now");
-        legend_item(ui, tones.queued, "Queued");
-        if let Some(text) = eta {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::muted(ui, text);
-            });
-        }
-    });
+    legend(ui, tones, eta);
 }
 
 fn part_grid(ui: &mut Ui, tones: &Tones, states: &[PartState]) -> usize {
@@ -1475,12 +1678,75 @@ fn part_grid(ui: &mut Ui, tones: &Tones, states: &[PartState]) -> usize {
     columns
 }
 
-fn legend_item(ui: &mut Ui, color: Color32, label: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(PART_HEIGHT, PART_HEIGHT), Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(PART_RADIUS), color);
-    widgets::small_muted(ui, label);
+fn legend_item(ui: &mut Ui, tones: &Tones, color: Color32, label: &str) {
+    // One item is one unit: its square and its label move to the next line together, and the
+    // label never breaks inside its words.
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(PART_HEIGHT, PART_HEIGHT), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(PART_RADIUS), color);
+        ui.add(
+            Label::new(
+                RichText::new(tr(label).into_owned())
+                    .size(TEXT_CAPTION)
+                    .color(tones.muted),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
+        );
+    });
     ui.add_space(theme::space::M);
+}
+
+/// The legend and the time left under the grid. When both fit on one line the time left stays on
+/// the right; otherwise the time left gets a line of its own.
+fn legend(ui: &mut Ui, tones: &Tones, eta: Option<String>) {
+    let items = [
+        (tones.success, "Confirmed part"),
+        (tones.accent, "Sending now"),
+        (tones.queued, "Queued"),
+    ];
+    let legend_width: f32 = items
+        .iter()
+        .map(|(_, label)| {
+            PART_HEIGHT
+                + theme::space::S
+                + text_width(ui, &tr(label), TEXT_CAPTION)
+                + theme::space::M
+        })
+        .sum();
+    let eta_width = eta
+        .as_deref()
+        .map_or(0.0, |text| text_width(ui, text, TEXT_BODY));
+    let one_line = legend_width + eta_width + theme::space::L <= ui.available_width();
+    let inline = if one_line { eta.as_deref() } else { None };
+    let below = if one_line { None } else { eta.as_deref() };
+    ui.horizontal(|ui| {
+        for (color, label) in items {
+            legend_item(ui, tones, color, label);
+        }
+        if let Some(text) = inline {
+            ui.add_space((ui.available_width() - eta_width).max(0.0));
+            eta_label(ui, text, tones);
+        }
+    });
+    if let Some(text) = below {
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - eta_width).max(0.0));
+            eta_label(ui, text, tones);
+        });
+    }
+}
+
+/// The time left under the grid: one line, never broken.
+fn eta_label(ui: &mut Ui, text: &str, tones: &Tones) {
+    ui.add(
+        Label::new(
+            RichText::new(tr(text).into_owned())
+                .size(TEXT_BODY)
+                .color(tones.muted),
+        )
+        .wrap_mode(egui::TextWrapMode::Extend),
+    );
 }
 
 #[cfg(test)]

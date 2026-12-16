@@ -643,7 +643,10 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                                         ..egui::Margin::ZERO
                                     })
                                     .show(ui, |ui| {
-                                        ui.add_space(theme::space::L);
+                                        // The uploads page sets its own top padding.
+                                        if model.page != Page::Uploads {
+                                            ui.add_space(theme::space::L);
+                                        }
                                         match model.page {
                                             Page::Drives => drives_page(ui, model, actions),
                                             Page::Uploads => {
