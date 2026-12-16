@@ -229,7 +229,7 @@ SectionEnd
 
 Section "$(SEC_AUTOSTART)" SecAutostart
   SetRegView 64
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS" '"$INSTDIR\telefs.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS" '"$INSTDIR\telefs.exe" --background'
 SectionEnd
 
 Function SaveInstallerPreferences
