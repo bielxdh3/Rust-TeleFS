@@ -5,6 +5,7 @@ use crate::error::TgError;
 use crate::ranges::{self, PART_SIZE};
 use crate::transport::*;
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
@@ -47,6 +48,11 @@ struct Inner {
     calls: HashMap<&'static str, u64>,
     file_requests: Vec<(u64, u32, Option<i32>)>,
     latency: std::time::Duration,
+    /// Chunk uploads started so far, counted from 1 in the order they began.
+    upload_part_calls: u64,
+    /// `(n, pause)`: the `n`th chunk upload hangs for `pause` before it reaches a connection,
+    /// the way a request the server never answers does.
+    stalled_upload_calls: Vec<(u64, std::time::Duration)>,
     /// Connections that carry file chunks (chunk `n` goes through `n % lanes`) and how many
     /// bytes per second each can send; a connection sends one chunk at a time.
     lanes: Vec<Arc<tokio::sync::Mutex<()>>>,
@@ -73,6 +79,18 @@ pub struct FakeTransport {
     inner: Mutex<Inner>,
     upload_control: crate::lanes::UploadController,
     update: Notify,
+    upload_chunks_in_flight: AtomicU64,
+    max_upload_chunks_in_flight: AtomicU64,
+}
+
+struct UploadChunkGuard<'a>(&'a FakeTransport);
+
+impl Drop for UploadChunkGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .upload_chunks_in_flight
+            .fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Default for FakeTransport {
@@ -94,6 +112,8 @@ impl FakeTransport {
             inner: Mutex::new(inner),
             upload_control: crate::lanes::UploadController::default(),
             update: Notify::new(),
+            upload_chunks_in_flight: AtomicU64::new(0),
+            max_upload_chunks_in_flight: AtomicU64::new(0),
         }
     }
 
@@ -172,6 +192,12 @@ impl FakeTransport {
 
     pub fn set_latency(&self, d: std::time::Duration) {
         self.g().latency = d;
+    }
+
+    /// Make the `nth` chunk upload (counting from 1) hang for `pause` before it is sent, like a
+    /// request whose answer never comes.
+    pub fn stall_upload_call(&self, nth: u64, pause: std::time::Duration) {
+        self.g().stalled_upload_calls.push((nth, pause));
     }
 
     /// Model Telegram's per-connection cap: `connections` lanes, each sending one chunk at a time
@@ -261,6 +287,16 @@ impl FakeTransport {
 
     pub fn in_flight(&self, op: &'static str) -> u64 {
         self.g().inflight.get(op).copied().unwrap_or(0)
+    }
+
+    /// Chunk RPCs that have started and have not finished sending on their fake connection.
+    pub fn upload_chunks_in_flight(&self) -> u64 {
+        self.upload_chunks_in_flight.load(Ordering::SeqCst)
+    }
+
+    /// Peak simultaneous chunk RPCs, including time queued for a connection's bandwidth slot.
+    pub fn max_upload_chunks_in_flight(&self) -> u64 {
+        self.max_upload_chunks_in_flight.load(Ordering::SeqCst)
     }
 
     /// `(offset, limit, dc)` of every `get_file`.
@@ -608,7 +644,23 @@ impl Transport for FakeTransport {
         _big: bool,
         bytes: Vec<u8>,
     ) -> TgResult<()> {
+        let now = self.upload_chunks_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_upload_chunks_in_flight
+            .fetch_max(now, Ordering::SeqCst);
+        let _upload = UploadChunkGuard(self);
         let started = std::time::Instant::now();
+        let stall = {
+            let mut g = self.g();
+            g.upload_part_calls += 1;
+            let seq = g.upload_part_calls;
+            g.stalled_upload_calls
+                .iter()
+                .find(|(nth, _)| *nth == seq)
+                .map(|(_, pause)| *pause)
+        };
+        if let Some(pause) = stall {
+            tokio::time::sleep(pause).await;
+        }
         self.enter("save_file_part").await?;
         let byte_count = bytes.len();
         loop {

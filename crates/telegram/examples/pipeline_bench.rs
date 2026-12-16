@@ -6,7 +6,7 @@
 //!
 //! `cargo run -p telefs-telegram --release --example pipeline_bench --
 //!     [rtt_ms] [cap_mib_s per connection] [connections] [ram|disk] [file_mib] [part_mib]
-//!     [reset_threshold] [reconnect_ms]`
+//!     [reset_threshold] [reconnect_ms] [buffer_mib]`
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +18,6 @@ use telefs_telegram::testing::FakeTransport;
 use tokio_util::sync::CancellationToken;
 
 const MIB: u64 = 1 << 20;
-const CHUNK: f64 = 524_288.0;
 
 fn arg<T: std::str::FromStr>(args: &[String], i: usize, default: T) -> T {
     args.get(i).and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -35,6 +34,8 @@ async fn main() {
     let part_mib: u64 = arg(&args, 5, 2000);
     let reset_threshold = args.get(6).and_then(|v| v.parse::<usize>().ok());
     let reconnect_ms: u64 = arg(&args, 7, 5000);
+    let default_buffer_mib = if mode == "ram" { 256 } else { 512 };
+    let buffer_mib: u64 = arg(&args, 8, default_buffer_mib);
     let trace = std::env::var_os("TRACE").is_some();
 
     let dir = tempfile::tempdir().expect("temporary volume directory");
@@ -54,7 +55,7 @@ async fn main() {
     let ram = mode == "ram";
     let config = VolumeConfig {
         cache_limit: 4 << 30,
-        staging_limit: Some(if ram { 256 * MIB } else { 512 * MIB }),
+        staging_limit: Some(buffer_mib * MIB),
         memory_staging: ram,
         part_size: part_mib * MIB,
         stall_timeout: Duration::from_secs(900),
@@ -92,7 +93,7 @@ async fn main() {
                 if trace {
                     eprintln!(
                         "{second:>4}s {rate:>6.2} MiB/s  chunks {:>3}  documents {:>3}",
-                        t.calls("save_file_part") - now / CHUNK as u64,
+                        t.upload_chunks_in_flight(),
                         t.calls("send_document")
                     );
                 }
@@ -148,12 +149,12 @@ async fn main() {
     let link = cap * lanes as f64;
     let rate = file_mib as f64 / total.as_secs_f64();
     println!(
-        "rtt={rtt_ms}ms cap={cap}MiB/s x{lanes} {mode} file={file_mib}MiB: {rate:.2} MiB/s \
+        "rtt={rtt_ms}ms cap={cap}MiB/s x{lanes} {mode} file={file_mib}MiB buffer={buffer_mib}MiB: {rate:.2} MiB/s \
          ({:.0}% of the link), writes done at {:.0}s, seconds under half rate: {idle}, \
          max chunks in flight {}, active upload connections {}, resets {}",
         100.0 * rate / link,
         written.as_secs_f64(),
-        t.max_in_flight("save_file_part"),
+        t.max_upload_chunks_in_flight(),
         t.current_upload_connections(),
         t.connection_resets(),
     );
