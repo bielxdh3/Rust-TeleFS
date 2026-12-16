@@ -1278,6 +1278,69 @@ fn the_activity_tile_labels_show_every_line_of_their_text_in_portuguese() {
 }
 
 #[test]
+fn every_activity_tile_has_the_same_spacing_from_its_label_to_its_value() {
+    crate::i18n::set_lang(Lang::PtBr);
+    let tones = Tones::for_theme(egui::Theme::Dark);
+    for width in [900.0, 1_160.0, 1_280.0] {
+        let harness = harness_with(width, UploadsState::default());
+        let tiles = tile_rects(&harness, tones.tile);
+        let values: Vec<egui::Rect> = harness
+            .get_all_by_label("0")
+            .map(|node| node.rect())
+            .collect();
+        assert_eq!((tiles.len(), values.len()), (4, 4), "{width}");
+        let mut gaps = Vec::new();
+        let mut below = Vec::new();
+        for (tile, label) in tiles.iter().zip([
+            "Enviando",
+            "Na fila",
+            "Confirmados hoje",
+            "Tentando novamente",
+        ]) {
+            let label = harness.get_by_label(label).rect();
+            let value = values
+                .iter()
+                .find(|value| tile.contains_rect(**value))
+                .expect("the value of a tile");
+            gaps.push(value.top() - label.bottom());
+            below.push(tile.bottom() - value.bottom());
+        }
+        for (name, list) in [("label to value", &gaps), ("value to tile bottom", &below)] {
+            let (low, high) = list.iter().fold((f32::MAX, f32::MIN), |(low, high), x| {
+                (low.min(*x), high.max(*x))
+            });
+            assert!(
+                high - low <= 1.0,
+                "{width}: the {name} spacing differs between tiles: {list:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_single_sample_ramps_up_gently_over_about_a_tenth_of_the_chart() {
+    let mut buckets = vec![None; BUCKETS];
+    buckets[BUCKETS - 1] = Some(1_000_000);
+
+    let profile = speed_profile(&buckets);
+
+    let largest_step = profile
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        largest_step <= 0.25,
+        "one sample still climbs {largest_step} of the height in one bucket"
+    );
+    let ramp = profile.iter().filter(|value| **value > 0.05).count() as f32 / BUCKETS as f32;
+    assert!(
+        (0.08..=0.16).contains(&ramp),
+        "the ramp covers {:.0}% of the width",
+        ramp * 100.0
+    );
+}
+
+#[test]
 fn a_single_sample_rises_as_a_hill_not_a_needle() {
     let mut buckets = vec![None; BUCKETS];
     buckets[BUCKETS - 1] = Some(1_000_000);
@@ -1323,61 +1386,202 @@ fn a_steady_rate_fills_the_chart_evenly_from_end_to_end() {
     );
 }
 
-/// Every mesh on the page, including those inside groups of shapes.
-fn meshes_in(shape: &egui::Shape, out: &mut Vec<egui::epaint::Mesh>) {
-    match shape {
-        egui::Shape::Mesh(mesh) => out.push(mesh.as_ref().clone()),
-        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| meshes_in(shape, out)),
-        _ => {}
+/// The progress ring drawn by egui, rasterised on the CPU at `ppp` pixels per point: the card
+/// colour first, then every mesh over it. Only flat-coloured meshes (no text) matter here.
+struct Raster {
+    size: usize,
+    pixels: Vec<[f32; 4]>,
+}
+
+fn rasterise_ring(batch: &Batch, ppp: f32) -> (Raster, Pos2) {
+    let tones = Tones::for_theme(egui::Theme::Dark);
+    let harness = Harness::builder()
+        .with_size(vec2(160.0, 160.0))
+        .with_pixels_per_point(ppp)
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui(|ui| progress_ring(ui, &tones, batch, RING_SIZE));
+    let mut circles = Vec::new();
+    harness
+        .output()
+        .shapes
+        .iter()
+        .for_each(|clipped| circles_in(&clipped.shape, &mut circles));
+    let center = circles
+        .iter()
+        .find(|circle| circle.stroke.width == RING_STROKE)
+        .expect("the track")
+        .center;
+    let shapes = harness.output().shapes.clone();
+    let size = (160.0 * ppp) as usize;
+    let mut raster = Raster {
+        size,
+        pixels: vec![[27.0 / 255.0, 27.0 / 255.0, 27.0 / 255.0, 1.0]; size * size],
+    };
+    for clipped in harness.ctx.tessellate(shapes, ppp) {
+        let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+            continue;
+        };
+        for triangle in mesh.indices.chunks_exact(3) {
+            let v = [
+                mesh.vertices[triangle[0] as usize],
+                mesh.vertices[triangle[1] as usize],
+                mesh.vertices[triangle[2] as usize],
+            ];
+            raster.fill(v, ppp);
+        }
+    }
+    (raster, center)
+}
+
+impl Raster {
+    fn fill(&mut self, v: [egui::epaint::Vertex; 3], ppp: f32) {
+        let p = v.map(|vertex| vertex.pos * ppp);
+        let area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y);
+        if area.abs() < 1e-6 {
+            return;
+        }
+        let low_x = p
+            .iter()
+            .map(|q| q.x)
+            .fold(f32::MAX, f32::min)
+            .floor()
+            .max(0.0) as usize;
+        let low_y = p
+            .iter()
+            .map(|q| q.y)
+            .fold(f32::MAX, f32::min)
+            .floor()
+            .max(0.0) as usize;
+        let high_x =
+            (p.iter().map(|q| q.x).fold(f32::MIN, f32::max).ceil() as usize).min(self.size);
+        let high_y =
+            (p.iter().map(|q| q.y).fold(f32::MIN, f32::max).ceil() as usize).min(self.size);
+        for y in low_y..high_y {
+            for x in low_x..high_x {
+                let at = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let w0 =
+                    ((p[1].x - at.x) * (p[2].y - at.y) - (p[2].x - at.x) * (p[1].y - at.y)) / area;
+                let w1 =
+                    ((p[2].x - at.x) * (p[0].y - at.y) - (p[0].x - at.x) * (p[2].y - at.y)) / area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let mut src = [0.0_f32; 4];
+                for (weight, vertex) in [w0, w1, w2].iter().zip(&v) {
+                    let c = vertex.color;
+                    for (out, channel) in src.iter_mut().zip([c.r(), c.g(), c.b(), c.a()]) {
+                        *out += weight * f32::from(channel) / 255.0;
+                    }
+                }
+                let dst = &mut self.pixels[y * self.size + x];
+                for channel in 0..4 {
+                    dst[channel] = src[channel] + dst[channel] * (1.0 - src[3]);
+                }
+            }
+        }
+    }
+
+    /// Pixels that are mostly the accent colour (blue), as (radius in points, angle in
+    /// degrees from the ring's centre) of the pixel centres.
+    fn polar(&self, center: Pos2, ppp: f32, blue: bool) -> Vec<(f32, f32)> {
+        let mut out = Vec::new();
+        for y in 0..self.size {
+            for x in 0..self.size {
+                let pixel = self.pixels[y * self.size + x];
+                let is_blue = pixel[2] > 0.6;
+                // Anything that is not the card colour: the track or the arc.
+                let is_ink = (pixel[2] - 27.0 / 255.0).abs() > 0.06;
+                if (blue && is_blue) || (!blue && is_ink) {
+                    let d = Pos2::new((x as f32 + 0.5) / ppp, (y as f32 + 0.5) / ppp) - center;
+                    out.push((d.length(), d.y.atan2(d.x).to_degrees()));
+                }
+            }
+        }
+        out
     }
 }
 
+/// (least, greatest) radius of the pixels within a degree of `angle`.
+fn radial_extent(pixels: &[(f32, f32)], angle: f32) -> (f32, f32) {
+    let radii: Vec<f32> = pixels
+        .iter()
+        .filter(|(radius, at)| *radius > 30.0 && (at - angle).abs() <= 1.0)
+        .map(|(radius, _)| *radius)
+        .collect();
+    (
+        radii.iter().copied().fold(f32::MAX, f32::min),
+        radii.iter().copied().fold(f32::MIN, f32::max),
+    )
+}
+
 #[test]
-fn the_arc_is_a_band_exactly_as_wide_as_the_track_on_the_same_circle() {
-    let tones = Tones::for_theme(egui::Theme::Dark);
+fn the_five_percent_arc_is_a_clean_segment_on_the_track() {
+    const PPP: f32 = 4.0;
     let batch = Batch {
         sent_bytes: 5,
         total_bytes: 100,
         active: 1,
         ..Batch::default()
     };
-    let mut harness = Harness::builder()
-        .with_size(vec2(200.0, 200.0))
-        .with_context_setup(|ctx| {
-            crate::fonts::install(ctx);
-        })
-        .build_ui(|ui| progress_ring(ui, &tones, &batch, RING_SIZE));
-    harness.run();
-
-    let mut circles = Vec::new();
-    let mut meshes = Vec::new();
-    for clipped in &harness.output().shapes {
-        circles_in(&clipped.shape, &mut circles);
-        meshes_in(&clipped.shape, &mut meshes);
-    }
-    let track = circles
-        .iter()
-        .find(|circle| circle.stroke.width == RING_STROKE)
-        .expect("the track");
-    let solid: Vec<f32> = meshes
-        .iter()
-        .flat_map(|mesh| mesh.vertices.iter())
-        .filter(|vertex| vertex.color == tones.accent)
-        .map(|vertex| (vertex.pos - track.center).length())
+    let (raster, center) = rasterise_ring(&batch, PPP);
+    // The "5%" in the middle is white text, not part of the ring.
+    let blue: Vec<_> = raster
+        .polar(center, PPP, true)
+        .into_iter()
+        .filter(|(radius, _)| *radius > 30.0)
         .collect();
+    let ink = raster.polar(center, PPP, false);
+    let pixel = 1.0 / PPP;
+    let radius = (RING_SIZE - RING_STROKE) / 2.0;
+    let (inner, outer) = (radius - RING_STROKE / 2.0, radius + RING_STROKE / 2.0);
+
+    // The track's own thickness, far from the arc.
+    let (track_in, track_out) = radial_extent(&ink, 90.0);
+    let track = track_out - track_in;
     assert!(
-        !solid.is_empty(),
-        "the arc is not drawn as a band in the accent colour"
+        (track - RING_STROKE).abs() <= pixel * 1.5,
+        "the track is {track} pt thick ({track_in}..{track_out})"
     );
-    let inner = solid.iter().copied().fold(f32::MAX, f32::min);
-    let outer = solid.iter().copied().fold(f32::MIN, f32::max);
-    // egui draws the track's stroke outside its radius: the ring runs from there out by its width.
-    let (track_inner, track_outer) = (track.radius, track.radius + RING_STROKE);
+    // The arc, at the middle of its sweep: as thick as the track, on the same circle.
+    let middle = -90.0 + 0.05 * 360.0 / 2.0;
+    let (arc_in, arc_out) = radial_extent(&blue, middle);
     assert!(
-        (inner - track_inner).abs() <= 0.05 && (outer - track_outer).abs() <= 0.05,
-        "the arc spans {inner}..{outer} from the centre, the track {track_inner}..{track_outer}"
+        ((arc_out - arc_in) - track).abs() <= pixel
+            && (arc_in - track_in).abs() <= pixel
+            && (arc_out - track_out).abs() <= pixel,
+        "the arc spans {arc_in}..{arc_out} pt, the track {track_in}..{track_out} pt"
+    );
+    // No blue pixel outside the track's ring, caps included.
+    let (least, greatest) = blue
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(low, high), (r, _)| {
+            (low.min(*r), high.max(*r))
+        });
+    assert!(
+        least >= inner - pixel / 2.0 && greatest <= outer + pixel / 2.0,
+        "blue pixels reach {least}..{greatest} pt, outside the ring {inner}..{outer} pt"
+    );
+    // The two round caps are the same: each reaches half a stroke past its end of the sweep,
+    // measured along the centre line.
+    let (first, last) = blue
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(low, high), (_, at)| {
+            (low.min(*at), high.max(*at))
+        });
+    let along = |degrees: f32| degrees.to_radians() * radius;
+    let start_cap = along(-90.0 - first);
+    let end_cap = along(last - (-90.0 + 0.05 * 360.0));
+    assert!(
+        (start_cap - end_cap).abs() <= pixel * 2.0
+            && (start_cap - RING_STROKE / 2.0).abs() <= pixel * 2.0,
+        "the caps reach {start_cap} and {end_cap} pt past the arc, a half stroke is {}",
+        RING_STROKE / 2.0
     );
 }
+
 #[test]
 fn a_wrapped_tile_label_is_left_aligned_and_not_stretched() {
     crate::i18n::set_lang(Lang::PtBr);

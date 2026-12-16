@@ -1112,8 +1112,8 @@ fn sent_of_total(sent: u64, total: u64) -> String {
     )
 }
 
-/// Points per degree of the progress arc: one every degree keeps it smooth at this size.
-const ARC_DEGREES_PER_POINT: f32 = 1.0;
+/// Degrees between two points of the progress arc: half a degree keeps its edges true curves.
+const ARC_DEGREES_PER_POINT: f32 = 0.5;
 
 /// The centre line of the progress arc, from the top of the ring clockwise through `sweep`
 /// radians, and the centres of its two round caps.
@@ -1145,20 +1145,27 @@ pub fn arc_geometry(center: Pos2, radius: f32, sweep: f32) -> ArcGeometry {
     }
 }
 
-/// The solid band of the progress arc: the arc's centre line widened by half the width on each
-/// side, along the radius, so it lies exactly on the track's circle. Half a pixel of feather
-/// on both edges smooths them.
-pub fn arc_band(center: Pos2, radius: f32, width: f32, sweep: f32, color: Color32) -> Mesh {
-    const FEATHER: f32 = 0.5;
+/// The band of the progress arc: the arc's centre line widened by half the width on each side,
+/// along the radius, so it lies on the track's circle. Like egui's own strokes, the edges fade
+/// over `feather` (one pixel, in points), centred on the edge: the band is never wider than the
+/// track it sits on.
+pub fn arc_band(
+    center: Pos2,
+    radius: f32,
+    width: f32,
+    sweep: f32,
+    color: Color32,
+    feather: f32,
+) -> Mesh {
     let points = arc_geometry(center, radius, sweep).points;
     let half = width / 2.0;
     let clear = fade(color, 0);
     // From the inner feather edge out to the outer one: (offset from the centre line, colour).
     let rings = [
-        (-(half + FEATHER), clear),
-        (-half, color),
-        (half, color),
-        (half + FEATHER, clear),
+        (-(half + feather / 2.0), clear),
+        (-(half - feather / 2.0), color),
+        (half - feather / 2.0, color),
+        (half + feather / 2.0, clear),
     ];
     let mut mesh = Mesh::default();
     for (offset, colour) in rings {
@@ -1267,6 +1274,7 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
                     RING_STROKE,
                     sweep,
                     tones.accent,
+                    1.0 / ui.ctx().pixels_per_point(),
                 )));
                 for cap in [arc.start_cap, arc.end_cap] {
                     painter.circle_filled(cap, RING_STROKE / 2.0, tones.accent);
@@ -1400,23 +1408,32 @@ fn chart_points(curve: &[f32], plot: Rect) -> Vec<Pos2> {
         .collect()
 }
 
-/// Weights of the window that smooths the speed chart: a triangle, so a single sample spreads
-/// over a few buckets and rises as a hill instead of a needle.
-const SPEED_WEIGHTS: [f32; 9] = [1.0, 2.0, 3.0, 4.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+/// The window that smooths the speed chart is a bell: this wide (in buckets) and reaching three
+/// widths to each side. A single sample then rises over about a tenth of the chart, and
+/// never as a needle.
+const SPEED_SIGMA: f32 = 3.0;
+const SPEED_REACH: isize = 9;
+
+fn speed_weights() -> Vec<f32> {
+    (-SPEED_REACH..=SPEED_REACH)
+        .map(|at| (-(at * at) as f32 / (2.0 * SPEED_SIGMA * SPEED_SIGMA)).exp())
+        .collect()
+}
 
 /// The speed chart's values, each from 0 to 1 of the highest one, one per five-second bucket.
-/// Each bucket is averaged with its neighbours under `SPEED_WEIGHTS`; at the ends the window
+/// Each bucket is averaged with its neighbours under `speed_weights`; at the ends the window
 /// only uses the buckets that exist, so a steady rate stays flat from end to end.
 pub fn speed_profile(buckets: &[Option<u64>]) -> Vec<f32> {
     let values: Vec<f32> = buckets
         .iter()
         .map(|value| value.unwrap_or(0) as f32)
         .collect();
-    let half = (SPEED_WEIGHTS.len() / 2) as isize;
+    let weights = speed_weights();
+    let half = SPEED_REACH;
     let smoothed: Vec<f32> = (0..values.len() as isize)
         .map(|index| {
             let (mut sum, mut weight) = (0.0_f32, 0.0_f32);
-            for (offset, &w) in SPEED_WEIGHTS.iter().enumerate() {
+            for (offset, &w) in weights.iter().enumerate() {
                 let at = index + offset as isize - half;
                 if let Some(&value) = usize::try_from(at).ok().and_then(|at| values.get(at)) {
                     sum += w * value;
@@ -1460,9 +1477,11 @@ fn count_tile(ui: &mut Ui, tones: &Tones, label: &str, value: impl std::fmt::Dis
             ui.set_width(ui.available_width());
             // The label wraps onto a second line when the tile is narrow, never cut off.
             // Left-aligned on its own layout: a justified parent would stretch the wrapped line.
+            // The label sits at the bottom of its two lines, so every label is the same distance
+            // above its value.
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), TILE_LABEL_HEIGHT),
-                Layout::top_down(Align::Min),
+                Layout::bottom_up(Align::Min),
                 |ui| {
                     // The area is at least two lines tall, whatever the label needs.
                     ui.set_min_height(TILE_LABEL_HEIGHT);
