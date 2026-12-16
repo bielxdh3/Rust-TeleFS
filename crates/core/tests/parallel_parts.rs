@@ -129,3 +129,32 @@ async fn reads_of_other_files_are_not_starved_by_parts_in_flight() {
     );
     writer.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_finished_part_makes_room_for_the_next_one_without_waiting_for_the_others() {
+    let fx = Fx::with_config(config_for(8, 4));
+    fx.storage.hold_each(Op::Put);
+    let writer = spawn_writer(&fx, 16 * 1024);
+    wait_until(|| fx.storage.calls(Op::Put) >= 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fx.storage.calls(Op::Put), 4);
+    // one part done, three still on the network: the next complete part goes out at once
+    fx.storage.let_through(Op::Put, 1);
+    let next = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_until(|| fx.storage.calls(Op::Put) >= 5),
+    )
+    .await;
+    fx.storage.let_through(Op::Put, 1000);
+    assert!(
+        next.is_ok(),
+        "the link idled until every part of the batch was done"
+    );
+    writer.await.unwrap().unwrap();
+    fx.upload_all().await;
+    let h = fx.vol.open_file("/copy").unwrap();
+    assert_eq!(
+        fx.vol.read(h, 0, 16 * 1024).await.unwrap(),
+        bytes(0, 16 * 1024)
+    );
+}

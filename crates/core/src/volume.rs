@@ -304,6 +304,8 @@ struct Inner<S> {
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
     /// Held while a node's parts are being uploaded (by the uploader or by a spilling writer).
     upload_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Parts a waiting writer sent out and that go on without it (see `spill.rs`).
+    spill_windows: Mutex<HashMap<NodeId, Arc<spill::SpillWindow>>>,
     /// Cancelled when the node is deleted or replaced, so an upload of its parts that is in
     /// flight stops at once instead of finishing a part nobody wants.
     node_cancels: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
@@ -481,6 +483,7 @@ impl<S: RemoteStorage> Volume<S> {
                 next_handle: AtomicU64::new(1),
                 guards: Mutex::default(),
                 upload_locks: Mutex::default(),
+                spill_windows: Mutex::default(),
                 node_cancels: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
                 reconcile_sweep_end: AtomicI64::new(0),
@@ -1200,7 +1203,10 @@ impl<S: RemoteStorage> Volume<S> {
         // Complete resident parts go out several at a time; the loop below then only has the
         // tail and whatever was already uploaded to settle.
         while !token.is_cancelled() {
-            match self.spill_some_locked(id, &[], node_cancel.clone()).await {
+            match self
+                .spill_some_locked(id, &[], node_cancel.clone(), token)
+                .await
+            {
                 Ok(spill::Spilled::Uploaded) => {}
                 Ok(spill::Spilled::Superseded) => return self.superseded(id),
                 Ok(spill::Spilled::Nothing) => break,

@@ -7,9 +7,35 @@
 
 use super::dirty::Backoff;
 use super::*;
+use std::collections::HashSet;
 
 /// Largest part uploaded while its blocks live in RAM.
 const MEMORY_STAGING_PART_CAP: u64 = 32 << 20;
+
+/// Complete parts of a file chosen for upload, and what uploading them needs.
+struct PartPlan {
+    node: Node,
+    parts: Vec<u64>,
+    epoch: u64,
+    publication_id: UploadId,
+}
+
+/// The parts of one file a writer sent out and that are still on the network.
+#[derive(Default)]
+pub(super) struct SpillWindow {
+    /// The node's upload lock, held by the parts in flight (each owns a clone): it is released
+    /// when the last of them finishes, whoever waits on it.
+    lock: Mutex<std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>>,
+    state: Mutex<WindowState>,
+    done: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct WindowState {
+    in_flight: HashSet<u64>,
+    /// What finished parts reported, for the next writer that waits.
+    results: std::collections::VecDeque<Result<Spilled>>,
+}
 
 /// What one attempt to upload a part early did.
 pub(super) enum Spilled {
@@ -146,87 +172,212 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(blocks.len())
     }
 
-    /// Upload the oldest complete, fully resident parts of the file (up to the remote
-    /// concurrency, all at once) and release their blocks. One part at a time left the link idle
-    /// between parts: the ramp of a new part, the tail of the last chunks and the confirmation.
-    async fn spill_some(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
-        let upload_lock = self.upload_lock(id);
-        let _uploading = upload_lock.lock().await;
-        // taken before the plan, so a delete from here on cannot slip past the upload
-        let node_cancel = self.node_cancel(id);
-        self.spill_some_locked(id, keep, node_cancel).await
+    /// The oldest complete, fully resident parts of the file not yet uploaded, skipping `busy`
+    /// ones and blocks in `keep`, at most `max` of them, with what uploading them needs.
+    fn plan_parts(
+        &self,
+        id: NodeId,
+        keep: &[u64],
+        busy: &HashSet<u64>,
+        max: usize,
+    ) -> Result<Option<PartPlan>> {
+        if max == 0 {
+            return Ok(None);
+        }
+        let (_, _, ps) = self.part_geometry();
+        let guard = self.guard(id);
+        let st = lock(&guard);
+        let Ok(node) = self.file(id) else {
+            return Ok(None);
+        };
+        let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
+            return Ok(None);
+        };
+        let r = ent.res_block;
+        if ps % r != 0 {
+            return Ok(None); // the block size changed since this entry began
+        }
+        let resident: HashSet<u64> = self.inner.cache.resident_all(id)?.into_iter().collect();
+        let rv = self.remote_view(&node, ent.base_len)?;
+        let done = |idx: u64| {
+            rv.staged
+                .iter()
+                .any(|p| (p.offset, p.len) == (idx * ps, ps))
+        };
+        let mut parts: Vec<u64> = resident.iter().map(|b| b * r / ps).collect();
+        parts.sort_unstable();
+        parts.dedup();
+        let found: Vec<u64> = parts
+            .into_iter()
+            .filter(|&idx| {
+                (idx + 1) * ps <= node.size
+                    && !busy.contains(&idx)
+                    && !done(idx)
+                    && !(idx * ps / r..=((idx + 1) * ps - 1) / r).any(|b| keep.contains(&b))
+                    && (idx * ps / r..=((idx + 1) * ps - 1) / r).all(|b| resident.contains(&b))
+            })
+            .take(max)
+            .collect();
+        if found.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PartPlan {
+            node,
+            parts: found,
+            epoch: st.epoch,
+            publication_id: self.inner.queue.upload_id(id)?,
+        }))
     }
 
-    /// [`Volume::spill_some`] for a caller that already holds the node's upload lock.
+    /// For a writer waiting on a full write queue: keep up to the remote concurrency of the
+    /// file's complete parts on the network and return as soon as one of them is done (its
+    /// blocks are then released). The others go on without the writer, so the next part starts
+    /// the moment any part finishes; waiting for a whole batch left the link idle through the
+    /// tail of its slowest part. The parts in flight hold the node's upload lock together.
+    async fn spill_some(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
+        let window = self.spill_window(id);
+        let held = window
+            .lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        let held = match held {
+            Some(held) => held,
+            None => {
+                let guard = Arc::new(self.upload_lock(id).lock_owned().await);
+                let mut lock_slot = window.lock.lock().unwrap_or_else(PoisonError::into_inner);
+                *lock_slot = Arc::downgrade(&guard);
+                // whatever earlier parts reported is settled: unrecorded parts are planned again
+                lock(&window.state).results.clear();
+                guard
+            }
+        };
+        // taken before the plan, so a delete from here on cannot slip past the upload
+        let node_cancel = self.node_cancel(id);
+        if !node_cancel.is_cancelled() {
+            let busy = lock(&window.state).in_flight.clone();
+            let room = self
+                .inner
+                .cfg
+                .max_remote_concurrency
+                .max(1)
+                .saturating_sub(busy.len());
+            if let Some(plan) = self.plan_parts(id, keep, &busy, room)? {
+                let mut state = lock(&window.state);
+                for idx in plan.parts {
+                    state.in_flight.insert(idx);
+                    let (volume, node, node_cancel) =
+                        (self.clone(), plan.node.clone(), node_cancel.clone());
+                    let (window, held) = (window.clone(), held.clone());
+                    let (epoch, publication_id) = (plan.epoch, plan.publication_id);
+                    tokio::spawn(async move {
+                        let r = volume
+                            .spill_part(id, node, idx, epoch, publication_id, node_cancel)
+                            .await;
+                        {
+                            let mut state = lock(&window.state);
+                            state.in_flight.remove(&idx);
+                            state.results.push_back(r);
+                        }
+                        window.done.notify_waiters();
+                        drop(held);
+                    });
+                }
+            }
+        }
+        drop(held);
+        loop {
+            let notified = window.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = lock(&window.state);
+                if let Some(r) = state.results.pop_front() {
+                    return r;
+                }
+                if state.in_flight.is_empty() {
+                    return Ok(Spilled::Nothing);
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn spill_window(&self, id: NodeId) -> Arc<SpillWindow> {
+        let mut map = lock(&self.inner.spill_windows);
+        if map.len() > 4096 {
+            map.retain(|_, w| Arc::strong_count(w) > 1);
+        }
+        map.entry(id).or_default().clone()
+    }
+
+    /// Upload every complete, fully resident part of the file, for a caller that already holds
+    /// the node's upload lock: up to the remote concurrency at once, the next one starting as
+    /// soon as any finishes. Stops starting parts once `stop` is cancelled, the node is deleted
+    /// or replaced, a part fails or a write superseded one; the parts in flight still finish.
+    /// Reports the first failure, else `Uploaded` if any part was, else `Superseded` if any was.
     pub(super) async fn spill_some_locked(
         &self,
         id: NodeId,
         keep: &[u64],
         node_cancel: Arc<CancellationToken>,
+        stop: &CancellationToken,
     ) -> Result<Spilled> {
-        let (_, _, ps) = self.part_geometry();
-        let guard = self.guard(id);
-        let plan = {
-            let st = lock(&guard);
-            let Ok(node) = self.file(id) else {
-                return Ok(Spilled::Nothing);
-            };
-            let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
-                return Ok(Spilled::Nothing);
-            };
-            let r = ent.res_block;
-            if ps % r != 0 {
-                return Ok(Spilled::Nothing); // the block size changed since this entry began
-            }
-            let resident: std::collections::HashSet<u64> =
-                self.inner.cache.resident_all(id)?.into_iter().collect();
-            let rv = self.remote_view(&node, ent.base_len)?;
-            let done = |idx: u64| {
-                rv.staged
-                    .iter()
-                    .any(|p| (p.offset, p.len) == (idx * ps, ps))
-            };
-            let mut parts: Vec<u64> = resident.iter().map(|b| b * r / ps).collect();
-            parts.sort_unstable();
-            parts.dedup();
-            let found: Vec<u64> = parts
-                .into_iter()
-                .filter(|&idx| {
-                    (idx + 1) * ps <= node.size
-                        && !done(idx)
-                        && !(idx * ps / r..=((idx + 1) * ps - 1) / r).any(|b| keep.contains(&b))
-                        && (idx * ps / r..=((idx + 1) * ps - 1) / r).all(|b| resident.contains(&b))
-                })
-                .take(self.inner.cfg.max_remote_concurrency.max(1))
-                .collect();
-            if found.is_empty() {
-                return Ok(Spilled::Nothing);
-            }
-            (node, found, st.epoch, self.inner.queue.upload_id(id)?)
-        };
-        let (node, found, epoch, publication_id) = plan;
+        let max = self.inner.cfg.max_remote_concurrency.max(1);
         let mut set = tokio::task::JoinSet::new();
-        for idx in found {
-            let (volume, node, node_cancel) = (self.clone(), node.clone(), node_cancel.clone());
-            set.spawn(async move {
-                volume
-                    .spill_part(id, node, idx, epoch, publication_id, node_cancel)
-                    .await
-            });
-        }
+        let mut busy = HashSet::new();
         let mut outcome = Spilled::Nothing;
         let mut failure = None;
-        while let Some(done) = set.join_next().await {
-            match done {
-                Ok(Ok(Spilled::Uploaded)) => outcome = Spilled::Uploaded,
-                Ok(Ok(Spilled::Superseded)) if !matches!(outcome, Spilled::Uploaded) => {
-                    outcome = Spilled::Superseded;
+        let mut superseded = false;
+        loop {
+            if failure.is_none()
+                && !superseded
+                && !stop.is_cancelled()
+                && !node_cancel.is_cancelled()
+            {
+                match self.plan_parts(id, keep, &busy, max - busy.len()) {
+                    Ok(Some(plan)) => {
+                        for idx in plan.parts {
+                            busy.insert(idx);
+                            let (volume, node, node_cancel) =
+                                (self.clone(), plan.node.clone(), node_cancel.clone());
+                            let (epoch, publication_id) = (plan.epoch, plan.publication_id);
+                            set.spawn(async move {
+                                let r = volume
+                                    .spill_part(id, node, idx, epoch, publication_id, node_cancel)
+                                    .await;
+                                (idx, r)
+                            });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                    }
                 }
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    failure.get_or_insert(e);
+            }
+            let Some(done) = set.join_next().await else {
+                break;
+            };
+            match done {
+                Ok((idx, r)) => {
+                    busy.remove(&idx);
+                    match r {
+                        Ok(Spilled::Uploaded) => outcome = Spilled::Uploaded,
+                        Ok(Spilled::Superseded) => {
+                            superseded = true;
+                            if !matches!(outcome, Spilled::Uploaded) {
+                                outcome = Spilled::Superseded;
+                            }
+                        }
+                        Ok(Spilled::Nothing) => {}
+                        Err(e) => {
+                            failure.get_or_insert(e);
+                        }
+                    }
                 }
                 Err(e) => {
+                    // the task is gone: its index stays busy so it is not planned again here
                     failure.get_or_insert(CoreError::Integrity(format!("part upload task: {e}")));
                 }
             }
