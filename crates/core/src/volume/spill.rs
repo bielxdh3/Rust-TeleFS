@@ -403,13 +403,12 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(window) = lock(&self.inner.spill_windows).get(&id).cloned() else {
             return false;
         };
-        let live = window
+        window
             .lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .strong_count()
-            > 0;
-        live
+            > 0
     }
 
     fn spill_window(&self, id: NodeId) -> Arc<SpillWindow> {
