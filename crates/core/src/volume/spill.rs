@@ -12,7 +12,7 @@ use super::*;
 const MEMORY_STAGING_PART_CAP: u64 = 32 << 20;
 
 /// What one attempt to upload a part early did.
-enum Spilled {
+pub(super) enum Spilled {
     Uploaded,
     /// A write touched the part meanwhile: its upload is void, try again.
     Superseded,
@@ -73,7 +73,7 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(());
         }
         // 2. send a complete part
-        match self.spill_one(id, keep).await {
+        match self.spill_some(id, keep).await {
             Ok(Spilled::Uploaded | Spilled::Superseded) => return Ok(()),
             Ok(Spilled::Nothing) => {}
             Err(CoreError::Storage(e)) if e.transient => {
@@ -146,13 +146,25 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(blocks.len())
     }
 
-    /// Upload the oldest complete, fully resident part of the file and release its blocks.
-    async fn spill_one(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
+    /// Upload the oldest complete, fully resident parts of the file (up to the remote
+    /// concurrency, all at once) and release their blocks. One part at a time left the link idle
+    /// between parts: the ramp of a new part, the tail of the last chunks and the confirmation.
+    async fn spill_some(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
         let upload_lock = self.upload_lock(id);
         let _uploading = upload_lock.lock().await;
         // taken before the plan, so a delete from here on cannot slip past the upload
         let node_cancel = self.node_cancel(id);
-        let (overhead, bs, ps) = self.part_geometry();
+        self.spill_some_locked(id, keep, node_cancel).await
+    }
+
+    /// [`Volume::spill_some`] for a caller that already holds the node's upload lock.
+    pub(super) async fn spill_some_locked(
+        &self,
+        id: NodeId,
+        keep: &[u64],
+        node_cancel: Arc<CancellationToken>,
+    ) -> Result<Spilled> {
+        let (_, _, ps) = self.part_geometry();
         let guard = self.guard(id);
         let plan = {
             let st = lock(&guard);
@@ -177,18 +189,67 @@ impl<S: RemoteStorage> Volume<S> {
             let mut parts: Vec<u64> = resident.iter().map(|b| b * r / ps).collect();
             parts.sort_unstable();
             parts.dedup();
-            let found = parts.into_iter().find(|&idx| {
-                (idx + 1) * ps <= node.size
-                    && !done(idx)
-                    && !(idx * ps / r..=((idx + 1) * ps - 1) / r).any(|b| keep.contains(&b))
-                    && (idx * ps / r..=((idx + 1) * ps - 1) / r).all(|b| resident.contains(&b))
-            });
-            let Some(idx) = found else {
+            let found: Vec<u64> = parts
+                .into_iter()
+                .filter(|&idx| {
+                    (idx + 1) * ps <= node.size
+                        && !done(idx)
+                        && !(idx * ps / r..=((idx + 1) * ps - 1) / r).any(|b| keep.contains(&b))
+                        && (idx * ps / r..=((idx + 1) * ps - 1) / r).all(|b| resident.contains(&b))
+                })
+                .take(self.inner.cfg.max_remote_concurrency.max(1))
+                .collect();
+            if found.is_empty() {
                 return Ok(Spilled::Nothing);
-            };
-            (node, idx, st.epoch, self.inner.queue.upload_id(id)?)
+            }
+            (node, found, st.epoch, self.inner.queue.upload_id(id)?)
         };
-        let (node, idx, epoch, publication_id) = plan;
+        let (node, found, epoch, publication_id) = plan;
+        let mut set = tokio::task::JoinSet::new();
+        for idx in found {
+            let (volume, node, node_cancel) = (self.clone(), node.clone(), node_cancel.clone());
+            set.spawn(async move {
+                volume
+                    .spill_part(id, node, idx, epoch, publication_id, node_cancel)
+                    .await
+            });
+        }
+        let mut outcome = Spilled::Nothing;
+        let mut failure = None;
+        while let Some(done) = set.join_next().await {
+            match done {
+                Ok(Ok(Spilled::Uploaded)) => outcome = Spilled::Uploaded,
+                Ok(Ok(Spilled::Superseded)) if !matches!(outcome, Spilled::Uploaded) => {
+                    outcome = Spilled::Superseded;
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    failure.get_or_insert(e);
+                }
+                Err(e) => {
+                    failure.get_or_insert(CoreError::Integrity(format!("part upload task: {e}")));
+                }
+            }
+        }
+        // the first failure surfaces as it did when parts went one at a time
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(outcome),
+        }
+    }
+
+    /// Upload one complete part of the file and release its blocks.
+    async fn spill_part(
+        &self,
+        id: NodeId,
+        node: Node,
+        idx: u64,
+        epoch: u64,
+        publication_id: UploadId,
+        node_cancel: Arc<CancellationToken>,
+    ) -> Result<Spilled> {
+        let (overhead, bs, ps) = self.part_geometry();
+        let guard = self.guard(id);
         let (offset, len) = (idx * ps, ps);
         let (end, target) = (offset + len, node.version + 1);
         let idx = u32::try_from(idx).map_err(|_| CoreError::TooLarge)?;

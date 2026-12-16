@@ -47,6 +47,10 @@ struct Inner {
     calls: HashMap<&'static str, u64>,
     file_requests: Vec<(u64, u32, Option<i32>)>,
     latency: std::time::Duration,
+    /// Connections that carry file chunks (chunk `n` goes through `n % lanes`) and how many
+    /// bytes per second each can send; a connection sends one chunk at a time.
+    lanes: Vec<Arc<tokio::sync::Mutex<()>>>,
+    lane_bytes_per_sec: u64,
     send_document_response_delay: std::time::Duration,
     lose_next_send_document_response: bool,
     duplicate_reused_random_ids: bool,
@@ -158,6 +162,16 @@ impl FakeTransport {
 
     pub fn set_latency(&self, d: std::time::Duration) {
         self.g().latency = d;
+    }
+
+    /// Model Telegram's per-connection cap: `connections` lanes, each sending one chunk at a time
+    /// at `bytes_per_sec`.
+    pub fn set_connection_cap(&self, connections: usize, bytes_per_sec: u64) {
+        let mut g = self.g();
+        g.lanes = (0..connections.max(1))
+            .map(|_| Arc::new(tokio::sync::Mutex::new(())))
+            .collect();
+        g.lane_bytes_per_sec = bytes_per_sec;
     }
 
     pub fn set_send_document_response_delay(&self, delay: std::time::Duration) {
@@ -548,6 +562,22 @@ impl Transport for FakeTransport {
         bytes: Vec<u8>,
     ) -> TgResult<()> {
         self.enter("save_file_part").await?;
+        let lane = {
+            let g = self.g();
+            (!g.lanes.is_empty()).then(|| {
+                (
+                    g.lanes[part as usize % g.lanes.len()].clone(),
+                    g.lane_bytes_per_sec,
+                )
+            })
+        };
+        if let Some((lane, rate)) = lane {
+            let _sending = lane.lock().await;
+            tokio::time::sleep(std::time::Duration::from_secs_f64(
+                bytes.len() as f64 / rate.max(1) as f64,
+            ))
+            .await;
+        }
         if bytes.is_empty() {
             return Err(rpc(400, "FILE_PART_EMPTY"));
         }

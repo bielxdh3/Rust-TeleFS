@@ -1,0 +1,104 @@
+//! Several parts of one file upload at once (a part at a time left the link idle between parts),
+//! within the remote concurrency, and a delete aborts every one of them.
+
+mod common;
+
+use common::*;
+use std::time::Duration;
+use telefs_core::storage::Op;
+
+/// A RAM-buffered volume that holds `parts` complete parts of 1024 bytes (blocks of 256).
+fn config_for(parts: u64, concurrency: usize) -> telefs_core::volume::VolumeConfig {
+    let mut cfg = config(1024, 1 << 20);
+    cfg.staging_limit = Some(parts * 1024);
+    cfg.memory_staging = true;
+    cfg.max_remote_concurrency = concurrency;
+    cfg.stall_timeout = Duration::from_secs(30);
+    cfg
+}
+
+fn bytes(at: u64, len: usize) -> Vec<u8> {
+    (at..at + len as u64).map(|p| (p % 251) as u8).collect()
+}
+
+/// Writes `total` bytes of `/copy` in 256-byte chunks.
+fn spawn_writer(fx: &Fx, total: u64) -> tokio::task::JoinHandle<telefs_core::error::Result<()>> {
+    let vol = fx.vol.clone();
+    tokio::spawn(async move {
+        let h = vol.create("/copy").unwrap();
+        for i in 0..total / 256 {
+            vol.write(h, i * 256, &bytes(i * 256, 256)).await?;
+        }
+        vol.close(h)
+    })
+}
+
+#[tokio::test]
+async fn parts_of_one_file_upload_in_parallel_up_to_the_concurrency() {
+    let fx = Fx::with_config(config_for(8, 4));
+    fx.storage.close_gate(Op::Put);
+    let writer = spawn_writer(&fx, 16 * 1024);
+    wait_until(|| fx.storage.max_in_flight(Op::Put) >= 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fx.storage.max_in_flight(Op::Put),
+        4,
+        "more than the concurrency"
+    );
+    fx.storage.open_gate(Op::Put);
+    writer.await.unwrap().unwrap();
+    fx.upload_all().await;
+    assert!(fx.storage.max_in_flight(Op::Put) <= 4);
+}
+
+#[tokio::test]
+async fn a_lower_concurrency_is_respected() {
+    let fx = Fx::with_config(config_for(8, 2));
+    fx.storage.close_gate(Op::Put);
+    let writer = spawn_writer(&fx, 16 * 1024);
+    wait_until(|| fx.storage.max_in_flight(Op::Put) >= 2).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(fx.storage.max_in_flight(Op::Put), 2);
+    fx.storage.open_gate(Op::Put);
+    writer.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn deleting_the_file_aborts_every_part_in_flight_and_sends_nothing_more() {
+    let fx = Fx::with_config(config_for(8, 4));
+    fx.storage.close_gate(Op::Put);
+    let writer = spawn_writer(&fx, 16 * 1024);
+    wait_until(|| fx.storage.max_in_flight(Op::Put) >= 4).await;
+    let started = std::time::Instant::now();
+    fx.vol.delete("/copy").unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(2), writer).await;
+    assert!(
+        done.is_ok(),
+        "the blocked writer was not released by the delete"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let puts = fx.storage.calls(Op::Put);
+    fx.storage.open_gate(Op::Put);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fx.storage.calls(Op::Put),
+        puts,
+        "parts were sent after the delete"
+    );
+    assert_eq!(
+        fx.storage.part_count(),
+        0,
+        "a part of the deleted file was stored"
+    );
+}
+
+#[tokio::test]
+async fn parallel_parts_still_make_the_exact_file() {
+    let fx = Fx::with_config(config_for(8, 4));
+    let total = 12 * 1024u64;
+    spawn_writer(&fx, total).await.unwrap().unwrap();
+    fx.upload_all().await;
+    let h = fx.vol.open_file("/copy").unwrap();
+    let got = fx.vol.read(h, 0, total as usize + 10).await.unwrap();
+    assert_eq!(got, bytes(0, total as usize));
+}

@@ -1192,6 +1192,16 @@ impl<S: RemoteStorage> Volume<S> {
             return self.drop_job(id);
         };
         self.sync_before_upload(id, epoch0)?;
+        // Complete resident parts go out several at a time; the loop below then only has the
+        // tail and whatever was already uploaded to settle.
+        while !token.is_cancelled() {
+            match self.spill_some_locked(id, &[], node_cancel.clone()).await {
+                Ok(spill::Spilled::Uploaded) => {}
+                Ok(spill::Spilled::Superseded) => return self.superseded(id),
+                Ok(spill::Spilled::Nothing) => break,
+                Err(e) => return Err(e),
+            }
+        }
         let publication_id = self.inner.queue.upload_id(id)?;
         let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
             return self.superseded(id);

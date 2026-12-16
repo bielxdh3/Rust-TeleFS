@@ -353,8 +353,20 @@ async fn settle_import(
     out
 }
 
+/// Extra connections (own senders to the home data centre) that only carry file chunks, the way
+/// official clients keep separate upload connections: one connection is capped by Telegram, so
+/// chunks of a large part are spread over several.
+const UPLOAD_SENDERS: usize = 3;
+
+/// The connection a chunk goes to: `0` is the main client, `1..=extra` the upload senders.
+pub(crate) fn upload_lane(part: u32, extra: usize) -> usize {
+    part as usize % (extra + 1)
+}
+
 pub struct GrammersTransport {
     client: Client,
+    /// Upload-only senders (see [`UPLOAD_SENDERS`]); connected on first use.
+    uploaders: Vec<Client>,
     api_id: i32,
     session: Arc<MemSession>,
     secrets: Arc<dyn SecretStore>,
@@ -374,6 +386,19 @@ impl GrammersTransport {
         } = SenderPool::new(session.clone(), api_id);
         let client = Client::new(handle);
         tokio::spawn(runner.run());
+        let uploaders = (0..UPLOAD_SENDERS)
+            .map(|_| {
+                let SenderPool {
+                    runner,
+                    handle,
+                    mut updates,
+                } = SenderPool::new(session.clone(), api_id);
+                tokio::spawn(runner.run());
+                // the pool's update channel is bounded: it must always be drained
+                tokio::spawn(async move { while updates.recv().await.is_some() {} });
+                Client::new(handle)
+            })
+            .collect();
         let login_update = Arc::new(Notify::new());
         let notify = login_update.clone();
         tokio::spawn(async move {
@@ -386,6 +411,7 @@ impl GrammersTransport {
         });
         Self {
             client,
+            uploaders,
             api_id,
             session,
             secrets,
@@ -402,6 +428,9 @@ impl GrammersTransport {
 
     pub fn disconnect(&self) {
         self.client.disconnect();
+        for uploader in &self.uploaders {
+            uploader.disconnect();
+        }
     }
 }
 
@@ -713,8 +742,14 @@ impl Transport for GrammersTransport {
         big: bool,
         bytes: Vec<u8>,
     ) -> TgResult<()> {
+        let lane = upload_lane(part, self.uploaders.len());
+        let client = if lane == 0 {
+            &self.client
+        } else {
+            &self.uploaders[lane - 1]
+        };
         let ok = if big {
-            self.client
+            client
                 .invoke(&tl::functions::upload::SaveBigFilePart {
                     file_id,
                     file_part: part as i32,
@@ -723,7 +758,7 @@ impl Transport for GrammersTransport {
                 })
                 .await
         } else {
-            self.client
+            client
                 .invoke(&tl::functions::upload::SaveFilePart {
                     file_id,
                     file_part: part as i32,
@@ -1002,6 +1037,21 @@ impl GrammersTransport {
 
 #[cfg(test)]
 mod tests {
+    use super::upload_lane;
+
+    #[test]
+    fn chunks_spread_evenly_over_the_main_and_the_upload_connections() {
+        let mut per_lane = [0usize; 4];
+        for part in 0..64 {
+            per_lane[upload_lane(part, 3)] += 1;
+        }
+        assert_eq!(per_lane, [16; 4]);
+        assert!(
+            (0..100).all(|p| upload_lane(p, 0) == 0),
+            "no extra senders: main only"
+        );
+    }
+
     use super::*;
     use crate::secrets::MemorySecretStore;
 
