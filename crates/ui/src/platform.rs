@@ -7,6 +7,276 @@ use egui::Context;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod clipboard_writer_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct RecordingClipboardWriter(Vec<String>);
+
+    impl ClipboardWriter for RecordingClipboardWriter {
+        fn write_text(&mut self, text: &str) -> Result<(), String> {
+            self.0.push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn copy_text_effect_reaches_the_clipboard_writer() {
+        let mut writer = RecordingClipboardWriter::default();
+
+        copy_text_effect(Effect::CopyText("one\ntwo".into()), &mut writer).unwrap();
+
+        assert_eq!(writer.0, ["one\ntwo"]);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_clipboard_tests {
+    use super::*;
+    use windows_sys::Win32::System::DataExchange::{EmptyClipboard, EnumClipboardFormats};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+
+    struct ClearClipboardOnDrop {
+        owner: windows_sys::Win32::Foundation::HWND,
+    }
+
+    impl Drop for ClearClipboardOnDrop {
+        fn drop(&mut self) {
+            let Ok(_clipboard) = open_clipboard(self.owner) else {
+                return;
+            };
+            // SAFETY: this test only installs data after confirming the clipboard was empty.
+            unsafe { EmptyClipboard() };
+        }
+    }
+
+    #[test]
+    fn windows_clipboard_round_trips_unicode_text_when_available() {
+        // A test process has no active window, so the desktop window stands in as clipboard owner.
+        let owner = unsafe { GetDesktopWindow() };
+        if owner.is_null() {
+            eprintln!("skipping Windows clipboard test: no clipboard window is available");
+            return;
+        }
+        let clipboard = match open_clipboard(owner) {
+            Ok(clipboard) => clipboard,
+            Err(_) => {
+                eprintln!("skipping Windows clipboard test: no clipboard window is available");
+                return;
+            }
+        };
+        // SAFETY: the clipboard is open while its formats are checked.
+        let is_empty = unsafe { EnumClipboardFormats(0) } == 0;
+        drop(clipboard);
+        if !is_empty {
+            eprintln!("skipping Windows clipboard test: preserving existing clipboard contents");
+            return;
+        }
+
+        let _clear_clipboard = ClearClipboardOnDrop { owner };
+        let text = "TeleFS clipboard test — Português\nsecond line";
+        let mut writer = WindowsClipboardWriter { owner };
+        writer.write_text(text).unwrap();
+
+        assert_eq!(read_clipboard_text(owner).unwrap(), text);
+    }
+}
+
+trait ClipboardWriter {
+    fn write_text(&mut self, text: &str) -> Result<(), String>;
+}
+
+fn copy_text_effect(effect: Effect, clipboard: &mut impl ClipboardWriter) -> Result<(), String> {
+    let Effect::CopyText(text) = effect else {
+        return Err("Only copy-text effects can be written to the clipboard.".into());
+    };
+    clipboard.write_text(&text)
+}
+
+#[cfg(windows)]
+fn clipboard_error(error: u32) -> String {
+    crate::tf!("Windows clipboard operation failed (error {})", error)
+}
+
+#[cfg(windows)]
+struct ClipboardOpenGuard;
+
+#[cfg(windows)]
+impl Drop for ClipboardOpenGuard {
+    fn drop(&mut self) {
+        // SAFETY: this guard is created only after OpenClipboard succeeds and closes it once.
+        unsafe { windows_sys::Win32::System::DataExchange::CloseClipboard() };
+    }
+}
+
+#[cfg(windows)]
+fn open_clipboard(
+    owner: windows_sys::Win32::Foundation::HWND,
+) -> Result<ClipboardOpenGuard, String> {
+    use std::{thread, time::Duration};
+    use windows_sys::Win32::{Foundation::GetLastError, System::DataExchange::OpenClipboard};
+
+    if owner.is_null() {
+        return Err(
+            crate::i18n::tr("There is no active window for the clipboard operation").into_owned(),
+        );
+    }
+
+    let mut last_error = 0;
+    for attempt in 0..5 {
+        // SAFETY: the owner is a live TeleFS window on this UI thread while the effect runs.
+        if unsafe { OpenClipboard(owner) } != 0 {
+            return Ok(ClipboardOpenGuard);
+        }
+        // SAFETY: capture the thread-local Windows error immediately after OpenClipboard fails.
+        last_error = unsafe { GetLastError() };
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Err(clipboard_error(last_error))
+}
+
+#[cfg(all(test, windows))]
+struct GlobalMemoryLock(windows_sys::Win32::Foundation::HGLOBAL);
+
+#[cfg(all(test, windows))]
+impl Drop for GlobalMemoryLock {
+    fn drop(&mut self) {
+        // SAFETY: this guard is created only after GlobalLock succeeds and unlocks once.
+        unsafe { windows_sys::Win32::System::Memory::GlobalUnlock(self.0) };
+    }
+}
+
+#[cfg(windows)]
+struct WindowsClipboardWriter {
+    owner: windows_sys::Win32::Foundation::HWND,
+}
+
+#[cfg(windows)]
+impl ClipboardWriter for WindowsClipboardWriter {
+    fn write_text(&mut self, text: &str) -> Result<(), String> {
+        use windows_sys::Win32::{
+            Foundation::{GetLastError, GlobalFree},
+            System::{
+                DataExchange::{EmptyClipboard, SetClipboardData},
+                Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+                Ole::CF_UNICODETEXT,
+            },
+        };
+
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = utf16
+            .len()
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or_else(|| crate::i18n::tr("Clipboard text is too large").into_owned())?;
+        // SAFETY: GlobalAlloc takes only flags and a byte count; the resulting movable handle is
+        // released below unless SetClipboardData transfers it to Windows.
+        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+        if memory.is_null() {
+            // SAFETY: read the thread-local error immediately after GlobalAlloc fails.
+            return Err(clipboard_error(unsafe { GetLastError() }));
+        }
+        // SAFETY: memory is a valid movable global allocation that has not been freed or transferred.
+        let destination = unsafe { GlobalLock(memory) } as *mut u16;
+        if destination.is_null() {
+            // Capture the failure before freeing memory, which can change the thread error.
+            let error = unsafe { GetLastError() };
+            // SAFETY: memory is still owned by this function and was not locked or transferred.
+            unsafe { GlobalFree(memory) };
+            return Err(clipboard_error(error));
+        }
+        // SAFETY: both buffers hold `utf16.len()` writable/readable u16 values; the global block is
+        // large enough because it was allocated from the checked byte count above.
+        unsafe { std::ptr::copy_nonoverlapping(utf16.as_ptr(), destination, utf16.len()) };
+        // SAFETY: GlobalLock succeeded for this handle and the copy is complete.
+        unsafe { GlobalUnlock(memory) };
+
+        let _clipboard = match open_clipboard(self.owner) {
+            Ok(guard) => guard,
+            Err(error) => {
+                // SAFETY: memory is still owned by this function because SetClipboardData was not called.
+                unsafe { GlobalFree(memory) };
+                return Err(error);
+            }
+        };
+        // SAFETY: the clipboard is open with a non-null owner window on this UI thread.
+        if unsafe { EmptyClipboard() } == 0 {
+            // Capture the API error before freeing the allocation.
+            let error = unsafe { GetLastError() };
+            // SAFETY: memory is still owned by this function because ownership was not transferred.
+            unsafe { GlobalFree(memory) };
+            return Err(clipboard_error(error));
+        }
+        // SAFETY: the clipboard is open, memory is movable, contains NUL-terminated UTF-16, and
+        // ownership transfers to Windows only if SetClipboardData succeeds.
+        if unsafe { SetClipboardData(CF_UNICODETEXT.into(), memory) }.is_null() {
+            let error = unsafe { GetLastError() };
+            // SAFETY: the failed call did not transfer memory ownership.
+            unsafe { GlobalFree(memory) };
+            return Err(clipboard_error(error));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+fn read_clipboard_text(owner: windows_sys::Win32::Foundation::HWND) -> Result<String, String> {
+    use std::{mem::size_of, slice};
+    use windows_sys::Win32::{
+        Foundation::{GetLastError, HGLOBAL},
+        System::{
+            DataExchange::{GetClipboardData, IsClipboardFormatAvailable},
+            Memory::{GlobalLock, GlobalSize},
+            Ole::CF_UNICODETEXT,
+        },
+    };
+
+    let _clipboard = open_clipboard(owner)?;
+    // SAFETY: the clipboard is open while its available formats are inspected.
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.into()) } == 0 {
+        return Err(crate::i18n::tr("The clipboard does not contain Unicode text").into_owned());
+    }
+    // SAFETY: the clipboard is open and contains CF_UNICODETEXT.
+    let data = unsafe { GetClipboardData(CF_UNICODETEXT.into()) };
+    if data.is_null() {
+        // SAFETY: capture the failure immediately after GetClipboardData returns null.
+        return Err(clipboard_error(unsafe { GetLastError() }));
+    }
+    let memory = data as HGLOBAL;
+    // SAFETY: `memory` is the CF_UNICODETEXT global block returned by the open clipboard.
+    let source = unsafe { GlobalLock(memory) } as *const u16;
+    if source.is_null() {
+        // SAFETY: capture the failure immediately after GlobalLock returns null.
+        return Err(clipboard_error(unsafe { GetLastError() }));
+    }
+    let _locked = GlobalMemoryLock(memory);
+    // SAFETY: the clipboard owns this valid global block; GlobalSize reports its allocated bytes.
+    let units_len = unsafe { GlobalSize(memory) } / size_of::<u16>();
+    // SAFETY: the locked global block contains `units_len` u16 values, and the lock guard keeps it valid.
+    let units = unsafe { slice::from_raw_parts(source, units_len) };
+    let end = units
+        .iter()
+        .position(|unit| *unit == 0)
+        .ok_or_else(|| crate::i18n::tr("Clipboard text is not NUL-terminated").into_owned())?;
+    String::from_utf16(&units[..end])
+        .map_err(|_| crate::i18n::tr("Clipboard text is not valid Unicode").into_owned())
+}
+
+#[cfg(not(windows))]
+struct EguiClipboardWriter<'a> {
+    ctx: &'a Context,
+}
+
+#[cfg(not(windows))]
+impl ClipboardWriter for EguiClipboardWriter<'_> {
+    fn write_text(&mut self, text: &str) -> Result<(), String> {
+        self.ctx.copy_text(text.to_owned());
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 pub struct DesktopInstance {
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -290,8 +560,17 @@ impl PlatformRuntime {
             Effect::OpenPath(path) => open_item(&path).map(|()| None),
             Effect::OpenUrl(url) => open_item(&url).map(|()| None),
             Effect::CopyText(text) => {
-                self.ctx.copy_text(text);
-                Ok(None)
+                #[cfg(windows)]
+                let mut clipboard = WindowsClipboardWriter {
+                    // SAFETY: perform runs on the UI thread while its TeleFS window is active.
+                    owner: unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow()
+                    },
+                };
+                #[cfg(not(windows))]
+                let mut clipboard = EguiClipboardWriter { ctx: &self.ctx };
+
+                copy_text_effect(Effect::CopyText(text), &mut clipboard).map(|()| None)
             }
             Effect::SetAutostart(enabled) => self.autostart_effect(enabled),
             Effect::DisableAutostart => self.autostart_effect(false),
@@ -595,6 +874,23 @@ mod tray_support {
         menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     };
 
+    /// Only a left click or a double-click opens the window. A right click belongs to the tray
+    /// menu, which the icon shows by itself.
+    fn window_command_for_tray_event(event: &TrayIconEvent) -> Option<TrayCommand> {
+        let opens_window = matches!(
+            event,
+            TrayIconEvent::DoubleClick {
+                button: tray_icon::MouseButton::Left,
+                ..
+            } | TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            }
+        );
+        opens_window.then_some(TrayCommand::Show)
+    }
+
     pub struct Tray {
         icon: TrayIcon,
         rx: mpsc::Receiver<TrayCommand>,
@@ -631,19 +927,8 @@ mod tray_support {
             let click_tx = tx.clone();
             let click_ctx = ctx;
             TrayIconEvent::set_event_handler(Some(move |event| {
-                let show = matches!(
-                    event,
-                    TrayIconEvent::DoubleClick {
-                        button: tray_icon::MouseButton::Left,
-                        ..
-                    } | TrayIconEvent::Click {
-                        button: tray_icon::MouseButton::Left,
-                        button_state: tray_icon::MouseButtonState::Up,
-                        ..
-                    }
-                );
-                if show {
-                    let _ = click_tx.send(TrayCommand::Show);
+                if let Some(command) = window_command_for_tray_event(&event) {
+                    let _ = click_tx.send(command);
                     click_ctx.request_repaint();
                 }
             }));
@@ -705,5 +990,71 @@ mod tray_support {
             }
         }
         Icon::from_rgba(rgba, SIDE as u32, SIDE as u32).map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::window_command_for_tray_event;
+        use crate::model::TrayCommand;
+        use tray_icon::{
+            MouseButton, MouseButtonState, Rect, TrayIconEvent, TrayIconId,
+            dpi::{PhysicalPosition, PhysicalSize},
+        };
+
+        fn click(button: MouseButton, button_state: MouseButtonState) -> TrayIconEvent {
+            TrayIconEvent::Click {
+                id: TrayIconId::from("telefs-test-tray"),
+                position: PhysicalPosition::new(0.0, 0.0),
+                rect: Rect {
+                    size: PhysicalSize::new(0, 0),
+                    position: PhysicalPosition::new(0.0, 0.0),
+                },
+                button,
+                button_state,
+            }
+        }
+
+        fn double_click(button: MouseButton) -> TrayIconEvent {
+            TrayIconEvent::DoubleClick {
+                id: TrayIconId::from("telefs-test-tray"),
+                position: PhysicalPosition::new(0.0, 0.0),
+                rect: Rect::default(),
+                button,
+            }
+        }
+
+        #[test]
+        fn left_click_release_opens_the_window() {
+            let event = click(MouseButton::Left, MouseButtonState::Up);
+            assert_eq!(
+                window_command_for_tray_event(&event),
+                Some(TrayCommand::Show)
+            );
+        }
+
+        #[test]
+        fn left_double_click_opens_the_window() {
+            let event = double_click(MouseButton::Left);
+            assert_eq!(
+                window_command_for_tray_event(&event),
+                Some(TrayCommand::Show)
+            );
+        }
+
+        #[test]
+        fn right_click_only_belongs_to_the_menu() {
+            for state in [MouseButtonState::Down, MouseButtonState::Up] {
+                let event = click(MouseButton::Right, state);
+                assert_eq!(window_command_for_tray_event(&event), None);
+            }
+            let event = double_click(MouseButton::Right);
+            assert_eq!(window_command_for_tray_event(&event), None);
+        }
+
+        #[test]
+        fn middle_click_does_not_open_the_window() {
+            let event = click(MouseButton::Middle, MouseButtonState::Up);
+            assert_eq!(window_command_for_tray_event(&event), None);
+        }
     }
 }

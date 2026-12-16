@@ -2313,6 +2313,9 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 {
                     actions.push(Action::CopyLogs);
                 }
+                if model.log_copy_confirmation_visible() {
+                    widgets::small_muted(ui, "Copied");
+                }
             });
         });
         ui.add_space(theme::space::S);
@@ -2845,21 +2848,30 @@ pub struct DesktopApp {
     platform: PlatformRuntime,
     cache: ViewCache,
     tray_entries: Vec<TrayEntry>,
+    first_frame: crate::window::FirstFrameVisibility,
 }
 
 impl DesktopApp {
-    pub fn new(model: Model, backend: WorkerBackend, platform: PlatformRuntime) -> Self {
+    pub fn new(
+        model: Model,
+        backend: WorkerBackend,
+        platform: PlatformRuntime,
+        start_visible: bool,
+    ) -> Self {
         Self {
             controller: Controller::new(model, backend),
             platform,
             cache: ViewCache::default(),
             tray_entries: Vec::new(),
+            first_frame: crate::window::FirstFrameVisibility::new(start_visible),
         }
     }
 }
 
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // First, so that a show this pass asks for (a tray Show) is queued after the hide.
+        self.first_frame.apply(ui.ctx());
         if self.platform.shutdown_requested() && !self.controller.model.quitting {
             self.controller.model.quit_for_update();
         }
@@ -2907,6 +2919,7 @@ impl eframe::App for DesktopApp {
                 self.controller.backend.retry_now();
                 continue;
             }
+            let copying_logs = matches!(effect, crate::model::Effect::CopyText(_));
             let what = effect_name(&effect);
             let turned_off = effect == crate::model::Effect::DisableAutostart;
             let autostart_changed = turned_off
@@ -2923,7 +2936,12 @@ impl eframe::App for DesktopApp {
                         self.controller.model.autostart_off_checked(still_on);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if copying_logs {
+                        self.controller.model.log_copy_succeeded();
+                        ctx.request_repaint();
+                    }
+                }
                 Err(error) => {
                     if autostart_changed {
                         self.controller
@@ -3028,6 +3046,20 @@ mod tests {
         state.model.prefs.lang = Some(Lang::EnUs);
         let harness = harness_for(state, vec2(860.0, 620.0));
         assert!(harness.query_by_label("Language / Idioma").is_none());
+    }
+
+    #[test]
+    fn successful_log_copy_shows_the_portuguese_confirmation_next_to_its_button() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::About;
+        state.model.logs = vec!["synthetic diagnostic".into()];
+        state.model.prefs.lang = Some(Lang::PtBr);
+        state.model.log_copy_succeeded();
+
+        let harness = harness_for(state, vec2(1_080.0, 900.0));
+        let copy = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Copiar o log");
+        let copied = harness.get_by_label("Copiado");
+        assert!(copied.rect().center().distance(copy.rect().center()) < 220.0);
     }
 
     fn qr_login_ui() -> TestUi {

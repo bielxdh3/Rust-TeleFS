@@ -4017,6 +4017,7 @@ dependencies = [
  "tray-icon",
  "windows-sys 0.101.0",
  "winfsp-sys",
+ "winit",
 ]
 
 [[package]]

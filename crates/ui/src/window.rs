@@ -16,6 +16,37 @@ pub fn native_options() -> eframe::NativeOptions {
     }
 }
 
+/// Keeps a window that starts in the tray hidden after eframe's first paint.
+///
+/// eframe creates every window hidden and then shows it after the first frame it paints, whatever
+/// the viewport asked for (`epi_integration.rs`, `post_rendering`). Any repaint request before that
+/// frame runs the first pass, so a tray click, a menu item or a worker event could show the window.
+/// Queuing the hide from that first pass puts it after eframe's show.
+#[derive(Debug)]
+pub struct FirstFrameVisibility {
+    hide_on_first_frame: bool,
+}
+
+impl FirstFrameVisibility {
+    pub fn new(start_visible: bool) -> Self {
+        Self {
+            hide_on_first_frame: !start_visible,
+        }
+    }
+
+    /// Queues the hide for the first pass only; later passes queue nothing.
+    pub fn apply(&mut self, ctx: &eframe::egui::Context) {
+        if let Some(command) = self.take_command() {
+            ctx.send_viewport_cmd(command);
+        }
+    }
+
+    fn take_command(&mut self) -> Option<eframe::egui::ViewportCommand> {
+        std::mem::take(&mut self.hide_on_first_frame)
+            .then_some(eframe::egui::ViewportCommand::Visible(false))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -30,5 +61,155 @@ mod tests {
         let options = native_options();
         assert_eq!(options.viewport.title.as_deref(), Some("TeleFS"));
         assert_eq!(options.viewport.min_inner_size, Some([860.0, 620.0].into()));
+    }
+}
+
+#[cfg(test)]
+mod first_frame_tests {
+    use super::FirstFrameVisibility;
+    use eframe::egui::{Context, RawInput, ViewportCommand, ViewportId};
+
+    /// The commands one egui pass queues for the root viewport, as eframe would receive them.
+    fn root_commands_of_one_pass(visibility: &mut FirstFrameVisibility) -> Vec<ViewportCommand> {
+        let ctx = Context::default();
+        let mut output = ctx.run_pass(RawInput::default(), |ctx| visibility.apply(ctx));
+        let commands = output
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default();
+        // No painter runs here, so the font upload is discarded on purpose; epaint's drop check
+        // rejects an unhandled texture delta.
+        output.textures_delta.clear();
+        commands
+    }
+
+    /// Only the commands that show, hide or focus the window. egui also queues its own
+    /// bookkeeping for the root viewport on every pass, which is not part of this contract.
+    fn shows_or_hides(commands: &[ViewportCommand]) -> Vec<ViewportCommand> {
+        commands
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command,
+                    ViewportCommand::Visible(_) | ViewportCommand::Focus
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn a_window_that_starts_hidden_is_hidden_again_in_its_first_pass() {
+        let mut visibility = FirstFrameVisibility::new(false);
+        let first = shows_or_hides(&root_commands_of_one_pass(&mut visibility));
+        assert!(
+            matches!(first.as_slice(), [ViewportCommand::Visible(false)]),
+            "first pass sent {first:?}"
+        );
+        let later = shows_or_hides(&root_commands_of_one_pass(&mut visibility));
+        assert!(later.is_empty(), "later pass sent {later:?}");
+    }
+
+    #[test]
+    fn a_window_that_starts_visible_is_left_alone() {
+        let commands = root_commands_of_one_pass(&mut FirstFrameVisibility::new(true));
+        let sent = shows_or_hides(&commands);
+        assert!(sent.is_empty(), "visible start sent {sent:?}");
+    }
+}
+
+/// Runs a real eframe window. Only eframe's own first-frame show can prove that a window started
+/// in the tray stays hidden, so this test cannot be replaced by a model. A watcher thread stands in
+/// for the tray, menu or worker wake that runs that first pass.
+#[cfg(all(test, windows))]
+mod real_window_tests {
+    use super::FirstFrameVisibility;
+    use eframe::egui;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    };
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
+
+    struct Probe {
+        visibility: FirstFrameVisibility,
+        frames: Arc<AtomicU32>,
+    }
+
+    impl eframe::App for Probe {
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+            self.visibility.apply(ui.ctx());
+            self.frames.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// `Some(visible)` for the top-level window with this title, `None` when there is none.
+    fn window_is_visible(title: &str) -> Option<bool> {
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: the title is NUL-terminated and alive for the duration of the lookup.
+        let window = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
+        if window.is_null() {
+            return None;
+        }
+        // SAFETY: FindWindowW returned a live top-level window handle.
+        Some(unsafe { IsWindowVisible(window) } != 0)
+    }
+
+    #[test]
+    fn a_window_started_in_the_tray_is_still_hidden_after_its_first_frame() {
+        let title = format!("TeleFS first frame probe {}", std::process::id());
+        let frames = Arc::new(AtomicU32::new(0));
+        let (report, reports) = mpsc::channel();
+        let event_loop_builder: eframe::EventLoopBuilderHook = Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_any_thread(true);
+        });
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title(title.clone())
+                .with_visible(false),
+            renderer: eframe::Renderer::Wgpu,
+            event_loop_builder: Some(event_loop_builder),
+            ..Default::default()
+        };
+        let app_frames = frames.clone();
+        eframe::run_native(
+            "TeleFS first frame probe",
+            options,
+            Box::new(move |creation| {
+                let ctx = creation.egui_ctx.clone();
+                let watched_frames = frames.clone();
+                let watched_title = title.clone();
+                std::thread::spawn(move || {
+                    let deadline = Instant::now() + Duration::from_secs(15);
+                    while watched_frames.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                        ctx.request_repaint();
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    // Give the first frame time to finish, eframe's own show included.
+                    std::thread::sleep(Duration::from_millis(300));
+                    let frames_seen = watched_frames.load(Ordering::SeqCst);
+                    let _ = report.send((frames_seen, window_is_visible(&watched_title)));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                });
+                Ok(Box::new(Probe {
+                    visibility: FirstFrameVisibility::new(false),
+                    frames: app_frames,
+                }))
+            }),
+        )
+        .expect("the probe window runs");
+
+        let (frames_seen, visible) = reports.recv().expect("the watcher reports");
+        assert!(frames_seen >= 1, "the probe window never painted a frame");
+        assert_eq!(
+            visible,
+            Some(false),
+            "eframe showed a window that was started in the tray"
+        );
     }
 }
