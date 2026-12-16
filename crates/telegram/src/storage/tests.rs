@@ -152,11 +152,26 @@ async fn limits_and_bad_streams_are_permanent_errors() {
 
 #[tokio::test(start_paused = true)]
 async fn upload_parallelism_is_bounded() {
-    let (t, s) = setup();
+    let (t, s, _) = setup_with(StorageConfig {
+        upload_parallelism: 4,
+        ..StorageConfig::default()
+    });
     t.set_latency(Duration::from_millis(50));
     put(&s, &data(10 * 512 * 1024)).await;
     let peak = t.max_in_flight("save_file_part");
     assert!((2..=4).contains(&peak), "peak {peak}");
+}
+
+/// One large part keeps 16 chunks of 512 KiB in flight (8 MiB, bounded memory) and never more:
+/// with only 4 in flight every round trip to the data centre capped the upload speed.
+#[tokio::test(start_paused = true)]
+async fn a_large_part_uploads_sixteen_chunks_at_once() {
+    assert_eq!(StorageConfig::default().upload_parallelism, 16);
+    let (t, s) = setup();
+    t.set_latency(Duration::from_millis(50));
+    put(&s, &data(40 * 512 * 1024)).await;
+    assert_eq!(t.calls("save_file_part"), 40);
+    assert_eq!(t.max_in_flight("save_file_part"), 16);
 }
 
 #[tokio::test(start_paused = true)]
