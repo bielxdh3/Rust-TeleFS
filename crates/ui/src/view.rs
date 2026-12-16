@@ -1243,36 +1243,44 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     },
                 );
             });
-            group_heading(ui, "Uploads");
-            ui.horizontal_wrapped(|ui| {
-                metric_inline(ui, "Staged", stats.staged.to_string());
-                metric_inline(ui, "Queued", stats.queued.to_string());
-                metric_inline(ui, "Uploading", stats.uploading.to_string());
-                metric_inline(ui, "Retry count", stats.retries.to_string());
-                metric_inline(ui, "Confirmed", format::bytes(stats.confirmed_bytes));
-                metric_inline(
+            ui.add_space(theme::space::M);
+            block(ui, "Uploads", |ui| {
+                metric_grid(
                     ui,
-                    "Failed",
-                    format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes)),
+                    &[
+                        ("Staged", stats.staged.to_string()),
+                        ("Queued", stats.queued.to_string()),
+                        ("Uploading", stats.uploading.to_string()),
+                        ("Retry count", stats.retries.to_string()),
+                        ("Confirmed", format::bytes(stats.confirmed_bytes)),
+                        (
+                            "Failed",
+                            format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes)),
+                        ),
+                    ],
                 );
             });
-            group_heading(ui, "Disk writes");
-            ui.horizontal_wrapped(|ui| {
-                metric_inline(
+            ui.add_space(theme::space::M);
+            block(ui, "Disk writes", |ui| {
+                metric_grid(
                     ui,
-                    "Written to disk (estimate)",
-                    format::bytes(stats.local_write_staging_bytes),
+                    &[
+                        (
+                            "Written to disk (estimate)",
+                            format::bytes(stats.local_write_staging_bytes),
+                        ),
+                        (
+                            "Written for the read cache (estimate)",
+                            format::bytes(stats.local_write_read_cache_bytes),
+                        ),
+                    ],
                 );
-                metric_inline(
+                ui.add_space(theme::space::S);
+                widgets::small_muted(
                     ui,
-                    "Written for the read cache (estimate)",
-                    format::bytes(stats.local_write_read_cache_bytes),
+                    "An estimate of what TeleFS asked Windows to write for uploads and the read cache. It does not measure real SSD wear.",
                 );
             });
-            widgets::small_muted(
-                ui,
-                "An estimate of what TeleFS asked Windows to write for uploads and the read cache. It does not measure real SSD wear.",
-            );
             if stats.uploading > 0 || stats.pending_bytes > 0 {
                 ui.add_space(theme::space::S);
                 ui.horizontal(|ui| {
@@ -1299,7 +1307,7 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     );
                 });
             }
-            group_separator(ui);
+            ui.add_space(theme::space::M);
             let paths = model.unverified.get(&id);
             if let Some(paths) = paths {
                 if paths.is_empty() {
@@ -1367,28 +1375,60 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 }
 
-/// A thin separator in the card border colour, then a small muted heading for the group below.
-fn group_heading(ui: &mut egui::Ui, text: &str) {
-    group_separator(ui);
-    widgets::small_muted(ui, text);
-    ui.add_space(theme::space::XS);
-}
-
-fn group_separator(ui: &mut egui::Ui) {
-    ui.add_space(theme::space::S);
-    let border = theme::Palette::current(ui.ctx()).border;
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, border));
-    ui.add_space(theme::space::S);
-}
-
 fn metric_inline(ui: &mut egui::Ui, label: &str, value: String) {
     ui.vertical(|ui| {
         widgets::small_muted(ui, label);
         widgets::title(ui, &value, 15.0);
     });
     ui.add_space(theme::space::M);
+}
+
+/// Minimum width of a metric tile; the grid fits as many equal columns as the width allows.
+const TILE_MIN_WIDTH: f32 = 150.0;
+
+/// A rounded block inside a card: raised fill, theme border, a small muted heading on top.
+fn block(ui: &mut egui::Ui, heading: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let p = *theme::Palette::current(ui.ctx());
+    egui::Frame::new()
+        .fill(p.surface_alt)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+        .inner_margin(egui::Margin::same(theme::space::M as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            widgets::small_muted(ui, heading);
+            ui.add_space(theme::space::S);
+            add(ui);
+        });
+}
+
+/// Metrics as equal-width tiles in a wrapping grid, so values never touch each other.
+fn metric_grid(ui: &mut egui::Ui, metrics: &[(&str, String)]) {
+    let gap = theme::space::S;
+    let width = ui.available_width();
+    let columns =
+        (((width + gap) / (TILE_MIN_WIDTH + gap)).floor() as usize).clamp(1, metrics.len().max(1));
+    let tile = (width - gap * (columns - 1) as f32) / columns as f32;
+    let p = *theme::Palette::current(ui.ctx());
+    let margin = theme::space::S;
+    ui.spacing_mut().item_spacing = vec2(gap, gap);
+    for row in metrics.chunks(columns) {
+        ui.horizontal(|ui| {
+            for (label, value) in row {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+                    .inner_margin(egui::Margin::same(margin as i8))
+                    .show(ui, |ui| {
+                        // the frame adds its margin and the 1 px border on both sides
+                        ui.set_width(tile - 2.0 * (margin + 1.0));
+                        widgets::small_muted(ui, *label);
+                        widgets::title(ui, value, 15.0);
+                    });
+            }
+        });
+    }
 }
 
 fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
@@ -4081,61 +4121,99 @@ mod tests {
         harness.get_by_label_contains("700.0 MB");
     }
 
-    /// The per-drive transfer card groups uploads and disk writes, each under its own heading and
-    /// a thin separator.
-    #[test]
-    fn the_transfer_card_separates_uploads_from_disk_writes() {
+    /// Rounded rectangles of the theme radius painted with `fill`.
+    fn tile_rects(shapes: &[egui::epaint::ClippedShape], fill: Color32) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::epaint::Shape, fill: Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, fill, out)),
+                egui::epaint::Shape::Rect(r)
+                    if r.fill == fill
+                        && r.corner_radius == egui::CornerRadius::same(theme::RADIUS) =>
+                {
+                    out.push(r.rect)
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, fill, &mut out));
+        out
+    }
+
+    fn transfer_card_harness(width: f32) -> Harness<'static, TestUi> {
         let mut state = pt(logged_in_ui());
         state.model.page = Page::Transfers;
         state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
-        let harness = harness_for(state, vec2(1_280.0, 900.0));
-        let uploads = harness.get_by_label("Envios").rect();
-        let queued = harness.get_by_label_contains("Na fila").rect();
-        let disk = harness.get_by_label("Gravação no disco").rect();
-        let written = harness
-            .get_by_label_contains("Gravado no disco (estimativa)")
-            .rect();
-        assert!(uploads.bottom() <= queued.top(), "{uploads:?} {queued:?}");
-        assert!(queued.bottom() <= disk.top(), "{queued:?} {disk:?}");
-        assert!(disk.bottom() <= written.top(), "{disk:?} {written:?}");
-        let border = theme::Palette::current(&harness.ctx).border;
-        let mut lines = Vec::new();
-        for clipped in &harness.output().shapes {
-            collect_separators(&clipped.shape, border, &mut lines);
-        }
-        assert!(
-            lines
-                .iter()
-                .any(|y| *y > queued.bottom() && *y < disk.top()),
-            "no separator between the uploads and the disk writes: {lines:?}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|y| *y < uploads.top() && *y > uploads.top() - 24.0),
-            "no separator above the uploads: {lines:?}"
-        );
+        harness_for(state, vec2(width, 1_400.0))
     }
 
-    fn collect_separators(shape: &egui::epaint::Shape, border: Color32, out: &mut Vec<f32>) {
-        use egui::epaint::Shape;
-        match shape {
-            Shape::Vec(shapes) => shapes
-                .iter()
-                .for_each(|s| collect_separators(s, border, out)),
-            Shape::LineSegment { points, stroke } if stroke.color == border => {
-                if (points[0].y - points[1].y).abs() < 0.5
-                    && (points[0].x - points[1].x).abs() > 100.0
-                {
-                    out.push(points[0].y);
+    /// The per-drive transfer card is divided into two blocks (uploads, disk writes), each with
+    /// its heading, a gap between them.
+    #[test]
+    fn the_transfer_card_is_divided_into_separate_blocks() {
+        for width in [860.0, 1_280.0] {
+            let harness = transfer_card_harness(width);
+            let palette = *theme::Palette::current(&harness.ctx);
+            let blocks = tile_rects(&harness.output().shapes, palette.surface_alt);
+            assert_eq!(blocks.len(), 2, "{width}: {blocks:?}");
+            let (up, disk) = (blocks[0], blocks[1]);
+            assert!(
+                disk.top() - up.bottom() >= theme::space::M,
+                "{width}: the blocks touch: {up:?} {disk:?}"
+            );
+            let uploads = harness.get_by_label("Envios").rect();
+            let disk_heading = harness.get_by_label("Gravação no disco").rect();
+            assert!(up.contains_rect(uploads) && disk.contains_rect(disk_heading));
+            let written = harness
+                .get_by_label_contains("Gravado no disco (estimativa)")
+                .rect();
+            assert!(disk.contains_rect(written), "{width}: {written:?} {disk:?}");
+            for block in blocks {
+                assert!(block.right() <= width, "{width}: overflow {block:?}");
+            }
+        }
+    }
+
+    /// Every metric sits in its own tile; tiles never overlap or touch.
+    #[test]
+    fn every_transfer_metric_has_its_own_tile() {
+        for width in [860.0, 1_280.0] {
+            let harness = transfer_card_harness(width);
+            let palette = *theme::Palette::current(&harness.ctx);
+            // the sidebar and the left-aligned recovery button have their own rounded buttons
+            let tiles: Vec<_> = tile_rects(&harness.output().shapes, palette.surface)
+                .into_iter()
+                .filter(|t| t.left() > 270.0)
+                .collect();
+            assert_eq!(tiles.len(), 8, "{width}: {tiles:?}");
+            for (n, a) in tiles.iter().enumerate() {
+                assert!(a.right() <= width, "{width}: overflow {a:?}");
+                for b in &tiles[n + 1..] {
+                    assert!(
+                        !a.expand(1.0).intersects(*b),
+                        "{width}: tiles touch or overlap: {a:?} {b:?}"
+                    );
                 }
             }
-            Shape::Rect(r)
-                if r.fill == border && r.rect.height() <= 1.5 && r.rect.width() > 100.0 =>
-            {
-                out.push(r.rect.center().y);
+            for label in [
+                "Em espera",
+                "Na fila",
+                "Enviando",
+                "Tentativas",
+                "Confirmados",
+                "Com falha",
+                "Gravado no disco (estimativa)",
+                "Gravado para o cache de leitura (estimativa)",
+            ] {
+                let rect = harness.get_by_label_contains(label).rect();
+                let holders = tiles.iter().filter(|t| t.contains_rect(rect)).count();
+                assert_eq!(holders, 1, "{width}: {label} {rect:?} in {holders} tiles");
             }
-            _ => {}
+            let widths: Vec<f32> = tiles[..6].iter().map(|t| t.width().round()).collect();
+            assert!(
+                widths.windows(2).all(|w| (w[0] - w[1]).abs() <= 1.0),
+                "{width}: upload tiles differ in width: {widths:?}"
+            );
         }
     }
 
