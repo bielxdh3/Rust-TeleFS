@@ -870,3 +870,34 @@ async fn after_a_reset_burst_the_pool_stays_down_while_clean_uploads_continue() 
         "clean windows right after a burst must not grow the pool"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_routed_part_whose_answer_was_lost_is_found_in_its_own_channel() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let (t, s) = setup();
+    let archive = t.seed_channel("archive", "user-owned channel").channel;
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+            node_id: None,
+        },
+    );
+    s.configure_routes(&routes, &[archive]);
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+
+    let remote = s
+        .put_part_to(Some("archive".into()), 12, &b"folder bytes"[..])
+        .await
+        .expect("the duplicate must be looked up in the routed channel");
+
+    let (channel, message) = decode_ref(&remote).unwrap();
+    assert_eq!(channel, archive);
+    assert_eq!(t.message_ids(archive.id), vec![message]);
+    assert_eq!(t.calls("send_document"), 2);
+}

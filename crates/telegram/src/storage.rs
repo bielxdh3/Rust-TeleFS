@@ -249,11 +249,15 @@ impl<T: Transport> Inner<T> {
     /// After RANDOM_ID_DUPLICATE the document exists; find it by its marker. A search can lag
     /// behind the publication, so an empty answer is asked again a few times with a growing wait
     /// before the part is given back to the queue (which would send the whole file again).
-    async fn find_published(&self, marker: &str) -> Result<Message, StorageError> {
+    async fn find_published(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> Result<Message, StorageError> {
         for lookup in 0..MARKER_LOOKUPS {
             let found = self
                 .call("find_document_by_marker", || {
-                    self.t.find_document_by_marker(self.channel, marker)
+                    self.t.find_document_by_marker(channel, marker)
                 })
                 .await?;
             if let Some(message) = found {
@@ -271,7 +275,12 @@ impl<T: Transport> Inner<T> {
 
     /// Once a publish request is dispatched, wait for its result and retry with the same
     /// Telegram random_id so a lost response cannot turn into a second document.
-    async fn publish<F, Fut>(&self, marker: &str, mut f: F) -> Result<Message, StorageError>
+    async fn publish<F, Fut>(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+        mut f: F,
+    ) -> Result<Message, StorageError>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<Message, TgError>>,
@@ -299,7 +308,7 @@ impl<T: Transport> Inner<T> {
                 Err(TgError::Rpc {
                     code: 500, name, ..
                 }) if name == "RANDOM_ID_DUPLICATE" => {
-                    return self.find_published(marker).await;
+                    return self.find_published(channel, marker).await;
                 }
                 // A FloodWait response proves Telegram rejected this publication, so it is
                 // safe to cancel the wait and avoid retrying. Transport errors remain
@@ -636,7 +645,9 @@ impl<T: Transport> TelegramStorage<T> {
             name: &name,
             caption: &caption,
         };
-        let msg = inner.publish(&marker, || inner.t.send_document(up)).await?;
+        let msg = inner
+            .publish(channel, &marker, || inner.t.send_document(up))
+            .await?;
         match &msg.doc {
             Some(doc) if doc.size == len => {
                 inner.remember(channel, msg.id, doc.clone());
