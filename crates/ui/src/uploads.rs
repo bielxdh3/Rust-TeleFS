@@ -1071,6 +1071,40 @@ pub fn arc_geometry(center: Pos2, radius: f32, sweep: f32) -> ArcGeometry {
     }
 }
 
+/// The solid band of the progress arc: the arc's centre line widened by half the width on each
+/// side, along the radius, so it lies exactly on the track's circle. Half a pixel of feather
+/// on both edges smooths them.
+pub fn arc_band(center: Pos2, radius: f32, width: f32, sweep: f32, color: Color32) -> Mesh {
+    const FEATHER: f32 = 0.5;
+    let points = arc_geometry(center, radius, sweep).points;
+    let half = width / 2.0;
+    let clear = fade(color, 0);
+    // From the inner feather edge out to the outer one: (offset from the centre line, colour).
+    let rings = [
+        (-(half + FEATHER), clear),
+        (-half, color),
+        (half, color),
+        (half + FEATHER, clear),
+    ];
+    let mut mesh = Mesh::default();
+    for (offset, colour) in rings {
+        for point in &points {
+            let direction = (*point - center) / radius;
+            mesh.colored_vertex(center + direction * (radius + offset), colour);
+        }
+    }
+    let count = points.len() as u32;
+    for ring in 0..rings.len() as u32 - 1 {
+        for index in 0..count - 1 {
+            let inner = ring * count + index;
+            let outer = (ring + 1) * count + index;
+            mesh.add_triangle(inner, inner + 1, outer);
+            mesh.add_triangle(inner + 1, outer + 1, outer);
+        }
+    }
+    mesh
+}
+
 /// Monotone cubic interpolation (Fritsch-Carlson) between evenly spaced values: `per_segment`
 /// samples for each gap, then the last value. The curve follows the data without overshooting
 /// its neighbours, so it never dips below zero for non-negative values.
@@ -1127,6 +1161,12 @@ pub fn monotone_curve(values: &[f32], per_segment: usize) -> Vec<f32> {
     curve
 }
 
+/// A ring of `width` centred on `radius`. egui draws a circle's stroke outside its radius, so
+/// the circle is set in by half the width: the band then lies exactly where the arc's does.
+fn ring_stroke(painter: &egui::Painter, center: Pos2, radius: f32, width: f32, color: Color32) {
+    painter.circle_stroke(center, radius - width / 2.0, Stroke::new(width, color));
+}
+
 fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let center = rect.center();
@@ -1141,16 +1181,19 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
                     / u128::from(batch.total_bytes)) as u32
             };
             // The track and the arc share the radius and the width, so no edge peeks out.
-            painter.circle_stroke(center, radius, Stroke::new(RING_STROKE, tones.track));
+            ring_stroke(painter, center, radius, RING_STROKE, tones.track);
             if percent > 0 {
                 let sweep = std::f32::consts::TAU * percent as f32 / 100.0;
                 let arc = arc_geometry(center, radius, sweep);
-                // One smooth anti-aliased path along the centre line, then round caps: discs of
-                // half the stroke width at its two ends, in the same colour.
-                painter.add(Shape::line(
-                    arc.points,
-                    Stroke::new(RING_STROKE, tones.accent),
-                ));
+                // The band on the track's circle, then round caps: discs of half the stroke width
+                // at its two ends, in the same colour.
+                painter.add(Shape::mesh(arc_band(
+                    center,
+                    radius,
+                    RING_STROKE,
+                    sweep,
+                    tones.accent,
+                )));
                 for cap in [arc.start_cap, arc.end_cap] {
                     painter.circle_filled(cap, RING_STROKE / 2.0, tones.accent);
                 }
@@ -1165,7 +1208,7 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
         }
         RingState::Finished => {
             // Everything is uploaded: a full green ring with a check mark.
-            painter.circle_stroke(center, radius, Stroke::new(RING_STROKE, tones.success));
+            ring_stroke(painter, center, radius, RING_STROKE, tones.success);
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -1176,7 +1219,7 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
         }
         RingState::Empty => {
             // Nothing uploading: a neutral ring without progress.
-            painter.circle_stroke(center, radius, Stroke::new(RING_STROKE, tones.waiting));
+            ring_stroke(painter, center, radius, RING_STROKE, tones.waiting);
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -1321,14 +1364,20 @@ fn count_tile(ui: &mut Ui, tones: &Tones, label: &str, value: impl std::fmt::Dis
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             // The label wraps onto a second line when the tile is narrow, never cut off.
-            ui.scope(|ui| {
-                ui.set_min_height(TILE_LABEL_HEIGHT);
-                ui.add(Label::new(
-                    RichText::new(tr(label).into_owned())
-                        .size(TEXT_TILE)
-                        .color(tones.muted),
-                ));
-            });
+            // Left-aligned on its own layout: a justified parent would stretch the wrapped line.
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), TILE_LABEL_HEIGHT),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    // The area is at least two lines tall, whatever the label needs.
+                    ui.set_min_height(TILE_LABEL_HEIGHT);
+                    ui.add(Label::new(
+                        RichText::new(tr(label).into_owned())
+                            .size(TEXT_TILE)
+                            .color(tones.muted),
+                    ));
+                },
+            );
             widgets::title(ui, &value.to_string(), 18.0);
         });
 }
@@ -1344,7 +1393,8 @@ fn file_list(
 ) {
     // The frame adds the padding and the stroke on both sides, so the column comes out as tall
     // as the details panel.
-    let inner = (column_height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE)).max(LIST_MIN_HEIGHT);
+    let inner =
+        (column_height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE)).max(LIST_MIN_HEIGHT);
     card(ui, tones, Margin::same(CARD_PADDING), inner, |ui| {
         if files.is_empty() {
             widgets::muted(ui, "No uploads yet");

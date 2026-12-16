@@ -1034,7 +1034,8 @@ fn both_round_caps_are_drawn_at_the_start_and_the_end_of_the_arc() {
         .iter()
         .find(|circle| circle.stroke.width == RING_STROKE)
         .expect("the track");
-    let (center, radius) = (track.center, track.radius);
+    // The track circle is drawn outside its radius, so its ring is centred half a stroke out.
+    let (center, radius) = (track.center, track.radius + RING_STROKE / 2.0);
     let sweep = std::f32::consts::TAU * 0.45;
     for (end, angle) in [
         ("start", -std::f32::consts::FRAC_PI_2),
@@ -1238,14 +1239,15 @@ fn an_empty_file_list_and_an_empty_details_card_match_in_height_and_top() {
         .iter()
         .find(|card| card.contains_rect(harness.get_by_label("No file selected").rect()))
         .expect("the empty details card");
-    assert!((list.top() - details.top()).abs() <= 1.0, "{list:?} {details:?}");
+    assert!(
+        (list.top() - details.top()).abs() <= 1.0,
+        "{list:?} {details:?}"
+    );
     assert!(
         (list.height() - details.height()).abs() <= 1.0,
         "the empty cards differ in height: {list:?} {details:?}"
     );
 }
-
-
 
 #[test]
 fn the_activity_tile_labels_show_every_line_of_their_text_in_portuguese() {
@@ -1319,4 +1321,127 @@ fn a_steady_rate_fills_the_chart_evenly_from_end_to_end() {
         profile.iter().all(|value| (value - 1.0).abs() < 1e-6),
         "the steady rate is not a flat line at the top: {profile:?}"
     );
+}
+
+/// Every mesh on the page, including those inside groups of shapes.
+fn meshes_in(shape: &egui::Shape, out: &mut Vec<egui::epaint::Mesh>) {
+    match shape {
+        egui::Shape::Mesh(mesh) => out.push(mesh.as_ref().clone()),
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| meshes_in(shape, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn the_arc_is_a_band_exactly_as_wide_as_the_track_on_the_same_circle() {
+    let tones = Tones::for_theme(egui::Theme::Dark);
+    let batch = Batch {
+        sent_bytes: 5,
+        total_bytes: 100,
+        active: 1,
+        ..Batch::default()
+    };
+    let mut harness = Harness::builder()
+        .with_size(vec2(200.0, 200.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui(|ui| progress_ring(ui, &tones, &batch, RING_SIZE));
+    harness.run();
+
+    let mut circles = Vec::new();
+    let mut meshes = Vec::new();
+    for clipped in &harness.output().shapes {
+        circles_in(&clipped.shape, &mut circles);
+        meshes_in(&clipped.shape, &mut meshes);
+    }
+    let track = circles
+        .iter()
+        .find(|circle| circle.stroke.width == RING_STROKE)
+        .expect("the track");
+    let solid: Vec<f32> = meshes
+        .iter()
+        .flat_map(|mesh| mesh.vertices.iter())
+        .filter(|vertex| vertex.color == tones.accent)
+        .map(|vertex| (vertex.pos - track.center).length())
+        .collect();
+    assert!(
+        !solid.is_empty(),
+        "the arc is not drawn as a band in the accent colour"
+    );
+    let inner = solid.iter().copied().fold(f32::MAX, f32::min);
+    let outer = solid.iter().copied().fold(f32::MIN, f32::max);
+    // egui draws the track's stroke outside its radius: the ring runs from there out by its width.
+    let (track_inner, track_outer) = (track.radius, track.radius + RING_STROKE);
+    assert!(
+        (inner - track_inner).abs() <= 0.05 && (outer - track_outer).abs() <= 0.05,
+        "the arc spans {inner}..{outer} from the centre, the track {track_inner}..{track_outer}"
+    );
+}
+#[test]
+fn a_wrapped_tile_label_is_left_aligned_and_not_stretched() {
+    crate::i18n::set_lang(Lang::PtBr);
+    let harness = harness_with(860.0, UploadsState::default());
+
+    let text = tr("Retrying").into_owned();
+    let rect = harness.get_by_label(&text).rect();
+    let widest_word = harness.ctx.fonts_mut(|fonts| {
+        text.split(' ')
+            .map(|word| {
+                fonts
+                    .layout_no_wrap(
+                        word.to_owned(),
+                        egui::FontId::proportional(TEXT_TILE),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x
+            })
+            .fold(0.0_f32, f32::max)
+    });
+    assert!(
+        rect.width() <= widest_word + 1.0,
+        "\"{text}\" is stretched to {} px across its line, the widest word is {widest_word} px",
+        rect.width()
+    );
+}
+
+/// The count tiles of the activity card, by their fill and corner radius.
+fn tile_rects(harness: &Harness<'static, UploadsState>, fill: Color32) -> Vec<egui::Rect> {
+    fn walk(shape: &egui::Shape, fill: Color32, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(rect)
+                if rect.fill == fill
+                    && rect.corner_radius == egui::CornerRadius::same(TILE_RADIUS) =>
+            {
+                out.push(rect.rect);
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, fill, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    harness
+        .output()
+        .shapes
+        .iter()
+        .for_each(|clipped| walk(&clipped.shape, fill, &mut out));
+    out
+}
+
+#[test]
+fn the_activity_tiles_in_a_row_are_as_tall_as_each_other() {
+    crate::i18n::set_lang(Lang::PtBr);
+    let tones = Tones::for_theme(egui::Theme::Dark);
+    for width in [860.0, 1_160.0, 1_280.0] {
+        let harness = harness_with(width, UploadsState::default());
+        let tiles = tile_rects(&harness, tones.tile);
+        assert_eq!(tiles.len(), 4, "{width}: {tiles:?}");
+        let heights: Vec<f32> = tiles.iter().map(|tile| tile.height()).collect();
+        let first = heights[0];
+        assert!(
+            heights.iter().all(|height| (height - first).abs() <= 1.0),
+            "{width}: the tiles differ in height: {heights:?}"
+        );
+    }
 }
