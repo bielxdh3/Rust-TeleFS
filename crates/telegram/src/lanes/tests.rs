@@ -175,3 +175,15 @@ fn a_chunk_with_no_answer_parks_its_connection_like_a_connection_error() {
     let stall = TgError::Io(format!("chunk 3 got no answer within {CHUNK_STALL:?}"));
     assert_eq!(park_for(&stall), Some(Duration::from_secs(5)));
 }
+
+#[test]
+fn a_full_chunk_may_take_longer_to_answer_than_a_small_one() {
+    assert_eq!(chunk_stall(0), CHUNK_STALL);
+    assert_eq!(chunk_stall(512 * 1024), Duration::from_secs(36));
+    let timeout = Duration::from_secs(30);
+    assert!(scaled_for_chunk(timeout, 512 * 1024) > chunk_stall(512 * 1024));
+    assert_eq!(
+        scaled_for_chunk(timeout, 1 << 30),
+        scaled_for_chunk(timeout, 512 * 1024)
+    );
+}

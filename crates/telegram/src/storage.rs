@@ -391,7 +391,8 @@ async fn upload_part<T: Transport>(
     big: bool,
     bytes: Vec<u8>,
 ) -> Result<(), StorageError> {
-    let timeout = inner.cfg.chunk_timeout;
+    // A full chunk gets extra time, so a slow uplink is not taken for a stuck connection.
+    let timeout = crate::lanes::scaled_for_chunk(inner.cfg.chunk_timeout, bytes.len());
     inner
         .call_with_timeout("save_file_part", None, || {
             let (inner, payload) = (inner.clone(), bytes.clone());

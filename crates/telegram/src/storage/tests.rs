@@ -826,3 +826,22 @@ async fn a_marker_lookup_that_never_answers_is_bounded_and_sent_again() {
     assert_eq!(t.message_ids(channel.id), vec![message_id]);
     assert_eq!(t.calls("save_file_part"), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_full_chunk_on_a_slow_uplink_gets_more_time_than_the_base_timeout() {
+    // 40 s for 512 KiB is a link of about 100 kbit/s: slow, not stuck.
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.stall_upload_call(1, Duration::from_secs(40));
+
+    let started = tokio::time::Instant::now();
+
+    s.put_part(512 * 1024, &data(512 * 1024)[..]).await.unwrap();
+
+    // Given up at 30 s the chunk would have been sent again and finished sooner than the
+    // slow answer; waiting for it takes the full 40 s.
+    assert!(
+        started.elapsed() >= Duration::from_secs(40),
+        "{:?}",
+        started.elapsed()
+    );
+}

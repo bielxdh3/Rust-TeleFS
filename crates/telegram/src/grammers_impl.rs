@@ -911,19 +911,18 @@ impl Transport for GrammersTransport {
             };
             // A connection that never answers is parked like one that failed, so the chunk goes to
             // another one; the main connection's stall also counts towards a rebuild.
-            let result = match tokio::time::timeout(crate::lanes::CHUNK_STALL, call).await {
+            let stall = crate::lanes::chunk_stall(bytes.len());
+            let result = match tokio::time::timeout(stall, call).await {
                 Ok(result) => result,
                 Err(_) => {
                     tracing::warn!(
-                        "upload connection {lane}: chunk {part} got no answer within {:?}; sending it on another connection",
-                        crate::lanes::CHUNK_STALL
+                        "upload connection {lane}: chunk {part} got no answer within {stall:?}; sending it on another connection"
                     );
                     if lane == 0 {
                         self.main_call_stalled();
                     }
                     Err(TgError::Io(format!(
-                        "chunk {part} got no answer within {:?}",
-                        crate::lanes::CHUNK_STALL
+                        "chunk {part} got no answer within {stall:?}"
                     )))
                 }
             };

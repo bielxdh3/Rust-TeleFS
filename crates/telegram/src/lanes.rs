@@ -21,6 +21,21 @@ const MAX_PARK: Duration = Duration::from_secs(300);
 /// parked before the chunk is given up.
 pub const CHUNK_STALL: Duration = Duration::from_secs(20);
 
+/// A full upload chunk.
+const FULL_CHUNK: usize = 512 * 1024;
+
+/// `base` stretched for a chunk of `len` bytes: a full chunk gets 80% more time, so a slow
+/// uplink shared by eight connections (a 1 Mbit/s one still answers in 34 s) is not mistaken
+/// for a dead connection. A tiny chunk keeps the base.
+pub fn scaled_for_chunk(base: Duration, len: usize) -> Duration {
+    base + base.mul_f64(0.8 * (len as f64 / FULL_CHUNK as f64).min(1.0))
+}
+
+/// How long a chunk of `len` bytes may go unanswered on one connection before it is parked.
+pub fn chunk_stall(len: usize) -> Duration {
+    scaled_for_chunk(CHUNK_STALL, len)
+}
+
 /// Two main-connection stalls this close together mean the connection is stuck, not slow.
 const STALL_PAIR: Duration = Duration::from_secs(120);
 
