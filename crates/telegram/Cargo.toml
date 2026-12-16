@@ -23,6 +23,7 @@ blake3.workspace = true
 getrandom.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
+tracing = "0.1"
 tokio.workspace = true
 tokio-util.workspace = true
 serde = { version = "1", features = ["derive"] }
