@@ -6,7 +6,7 @@ use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
 use crate::transport::*;
 use grammers_client::client::{LoginToken as CodeToken, PasswordToken};
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::{InvocationError, SenderPool};
+use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, SenderPoolFatHandle};
 use grammers_session::types::{
     ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
 };
@@ -427,6 +427,66 @@ where
     Ok(messages)
 }
 
+/// The id Telegram gave the message sent with `random_id`: the answer ties the two together in
+/// an UpdateMessageID, so another message in the same answer is never taken for ours.
+fn sent_message_id(updates: &[tl::enums::Update], random_id: i64) -> Option<i32> {
+    updates.iter().find_map(|u| match u {
+        tl::enums::Update::MessageId(m) if m.random_id == random_id => Some(m.id),
+        _ => None,
+    })
+}
+
+/// Settings of the upload connections. The library's own retry would swallow the first reset
+/// (it sleeps a second and sends the request again), so the pool controller would never see it;
+/// here errors come straight back and the lane is parked and the pool halved.
+pub fn upload_connection_params() -> ConnectionParams {
+    ConnectionParams {
+        retry_policy: Box::new(grammers_mtsender::NoRetries),
+        ..Default::default()
+    }
+}
+
+/// The library sleeps a FLOOD_WAIT of up to a minute inside the request, which our timeouts
+/// would then count as silence (a false stall and a pointless rebuild). This policy lets the
+/// flood come back as an error, so the storage layer sleeps it outside every timer, and keeps
+/// the library's single retry of a first I/O error.
+struct SurfaceFloods;
+
+impl grammers_mtsender::RetryPolicy for SurfaceFloods {
+    fn should_retry(
+        &self,
+        ctx: &grammers_mtsender::RetryContext,
+    ) -> std::ops::ControlFlow<(), std::time::Duration> {
+        match ctx.error {
+            InvocationError::Io(_) if ctx.fail_count.get() <= 1 => {
+                std::ops::ControlFlow::Continue(std::time::Duration::from_secs(1))
+            }
+            _ => std::ops::ControlFlow::Break(()),
+        }
+    }
+}
+
+/// Settings of the main connection.
+pub fn main_connection_params() -> ConnectionParams {
+    ConnectionParams {
+        retry_policy: Box::new(SurfaceFloods),
+        ..Default::default()
+    }
+}
+
+/// Our message among the ones in a sendMedia answer: the one Telegram tied to our random_id, or,
+/// when the answer carries no such tie, the one with our caption.
+fn pick_sent_message(
+    sent: Option<i32>,
+    caption: &str,
+    candidates: impl IntoIterator<Item = Message>,
+) -> Option<Message> {
+    candidates.into_iter().find(|message| match sent {
+        Some(id) => message.id == id,
+        None => message.text == caption,
+    })
+}
+
 fn updates_list(u: tl::enums::Updates) -> Vec<tl::enums::Update> {
     match u {
         tl::enums::Updates::Updates(u) => u.updates,
@@ -534,6 +594,11 @@ pub struct GrammersTransport {
     lanes: crate::lanes::LaneBoard,
     upload_control: crate::lanes::UploadController,
     upload_control_update: Mutex<()>,
+    /// Handle to the main connection's pool, used to drop that connection when it keeps stalling.
+    pool: SenderPoolFatHandle,
+    main_stalls: crate::lanes::StallWatch,
+    /// Answers seen per upload connection: a chunk is stuck only when its connection is silent.
+    lane_progress: Vec<crate::lanes::Progress>,
     api_id: i32,
     session: Arc<MemSession>,
     secrets: Arc<dyn SecretStore>,
@@ -550,7 +615,8 @@ impl GrammersTransport {
             runner,
             handle,
             mut updates,
-        } = SenderPool::new(session.clone(), api_id);
+        } = SenderPool::with_configuration(session.clone(), api_id, main_connection_params());
+        let pool = handle.clone();
         let client = Client::new(handle);
         tokio::spawn(runner.run());
         let login_update = Arc::new(Notify::new());
@@ -569,6 +635,11 @@ impl GrammersTransport {
             lanes: crate::lanes::LaneBoard::new(UPLOAD_SENDERS),
             upload_control: crate::lanes::UploadController::default(),
             upload_control_update: Mutex::new(()),
+            pool,
+            main_stalls: Default::default(),
+            lane_progress: (0..crate::lanes::MAX_UPLOAD_CONNECTIONS)
+                .map(|_| crate::lanes::Progress::default())
+                .collect(),
             api_id,
             session,
             secrets,
@@ -618,7 +689,11 @@ impl GrammersTransport {
                 runner,
                 handle,
                 mut updates,
-            } = SenderPool::new(session.clone(), self.api_id);
+            } = SenderPool::with_configuration(
+                session.clone(),
+                self.api_id,
+                upload_connection_params(),
+            );
             tokio::spawn(runner.run());
             // the pool's update channel is bounded: it must always be drained
             tokio::spawn(async move { while updates.recv().await.is_some() {} });
@@ -657,7 +732,11 @@ impl GrammersTransport {
             && let Some((old, new)) = self.upload_control.failed()
         {
             self.lanes.set_connections(new);
-            crate::lanes::log_connection_change(old, new, &format!("{error}"));
+            crate::lanes::log_connection_change(
+                old,
+                new,
+                &format!("{error}; no growth for {:?}", crate::lanes::GROWTH_COOLDOWN),
+            );
         }
     }
 
@@ -673,12 +752,39 @@ impl GrammersTransport {
             self.lanes.set_connections(new);
             crate::lanes::log_connection_change(old, new, "clean throughput window");
         }
+        // Silence in the log at the cap is otherwise ambiguous: this line shows the pool is moving.
+        if let Some((connections, bytes_per_sec)) = self.upload_control.take_cap_window() {
+            tracing::info!(
+                "upload connections at the cap of {connections}: a clean window at {:.1} MB/s",
+                bytes_per_sec / (1024.0 * 1024.0)
+            );
+        }
     }
 }
 
 impl Transport for GrammersTransport {
     fn session_bytes(&self) -> Option<Vec<u8>> {
         Some(self.session.to_bytes())
+    }
+
+    fn main_call_stalled(&self) {
+        let home = self.session.data().home_dc;
+        match self.main_stalls.episode(std::time::Instant::now()) {
+            crate::lanes::StallVerdict::Noted => {}
+            crate::lanes::StallVerdict::Rebuild => {
+                // Dropping the connection makes the next request open a fresh one.
+                tracing::warn!(
+                    "main connection stalled in two separate episodes within two minutes; dropping it (dc {home}) to reconnect"
+                );
+                self.pool.thin.disconnect_from_dc(home);
+            }
+            crate::lanes::StallVerdict::StillStuck => {
+                tracing::warn!(
+                    "main connection stalled again right after a rebuild (dc {home}); the sender pool may be stuck reconnecting. Dropping it again"
+                );
+                self.pool.thin.disconnect_from_dc(home);
+            }
+        }
     }
 
     async fn is_authorized(&self) -> TgResult<bool> {
@@ -1005,25 +1111,48 @@ impl Transport for GrammersTransport {
         let ok = loop {
             let lane = self.lanes.pick(part, std::time::Instant::now());
             let client = self.upload_client(lane);
-            let result = if big {
-                client
-                    .invoke(&tl::functions::upload::SaveBigFilePart {
-                        file_id,
-                        file_part: part as i32,
-                        file_total_parts: total_parts as i32,
-                        bytes: bytes.clone(),
-                    })
-                    .await
-            } else {
-                client
-                    .invoke(&tl::functions::upload::SaveFilePart {
-                        file_id,
-                        file_part: part as i32,
-                        bytes: bytes.clone(),
-                    })
-                    .await
+            let call = async {
+                if big {
+                    client
+                        .invoke(&tl::functions::upload::SaveBigFilePart {
+                            file_id,
+                            file_part: part as i32,
+                            file_total_parts: total_parts as i32,
+                            bytes: bytes.clone(),
+                        })
+                        .await
+                        .map_err(map_err)
+                } else {
+                    client
+                        .invoke(&tl::functions::upload::SaveFilePart {
+                            file_id,
+                            file_part: part as i32,
+                            bytes: bytes.clone(),
+                        })
+                        .await
+                        .map_err(map_err)
+                }
             };
-            match result.map_err(map_err) {
+            // A connection that never answers is parked like one that failed, so the chunk goes to
+            // another one; the main connection's stall also counts towards a rebuild.
+            let stall = crate::lanes::chunk_stall(bytes.len());
+            let result = match crate::lanes::answer_within(&self.lane_progress[lane], stall, call)
+                .await
+            {
+                Some(result) => result,
+                None => {
+                    tracing::warn!(
+                        "upload connection {lane}: chunk {part} got no answer within {stall:?}; sending it on another connection"
+                    );
+                    if lane == 0 {
+                        self.main_call_stalled();
+                    }
+                    Err(TgError::Io(format!(
+                        "chunk {part} got no answer within {stall:?}"
+                    )))
+                }
+            };
+            match result {
                 Ok(ok) => {
                     if ok {
                         self.note_upload_success(bytes.len(), started);
@@ -1115,13 +1244,16 @@ impl Transport for GrammersTransport {
             })
             .await
             .map_err(map_err)?;
-        updates_list(updates)
-            .into_iter()
-            .find_map(|u| match u {
-                tl::enums::Update::NewChannelMessage(m) => message_from(m.message),
-                _ => None,
-            })
-            .ok_or_else(|| other("sendMedia returned no message"))
+        let updates = updates_list(updates);
+        let sent = sent_message_id(&updates, up.random_id);
+        let candidates = updates.into_iter().filter_map(|u| match u {
+            tl::enums::Update::NewChannelMessage(m) => message_from(m.message),
+            _ => None,
+        });
+        // An answer that names no message of ours (or names another one) counts as lost: the
+        // publication is sent again with the same random_id and found by RANDOM_ID_DUPLICATE.
+        pick_sent_message(sent, up.caption, candidates)
+            .ok_or_else(|| TgError::Io("sendMedia answer named no message of ours".into()))
     }
 
     async fn send_text(&self, channel: ChannelRef, text: &str) -> TgResult<Message> {
@@ -1697,5 +1829,106 @@ mod tests {
             },
         )));
         assert_eq!(e, TgError::rpc(420, "FLOOD_WAIT", Some(31)));
+    }
+}
+
+#[cfg(test)]
+mod sent_message_tests {
+    use super::*;
+
+    #[test]
+    fn the_sent_message_is_the_one_tied_to_our_random_id_not_the_first_one_in_the_answer() {
+        let ours = tl::enums::Update::MessageId(tl::types::UpdateMessageId {
+            id: 12,
+            random_id: 7,
+        });
+        let other = tl::enums::Update::MessageId(tl::types::UpdateMessageId {
+            id: 11,
+            random_id: 6,
+        });
+        assert_eq!(sent_message_id(&[other.clone(), ours], 7), Some(12));
+        assert_eq!(sent_message_id(&[other], 7), None);
+    }
+
+    fn message(id: i32, text: &str) -> Message {
+        Message {
+            id,
+            text: text.into(),
+            doc: None,
+        }
+    }
+
+    #[test]
+    fn with_a_tied_id_only_that_message_counts_even_if_another_has_our_caption() {
+        let answer = [message(11, "ours"), message(12, "other")];
+        assert_eq!(
+            pick_sent_message(Some(12), "ours", answer.clone())
+                .unwrap()
+                .id,
+            12
+        );
+        assert!(pick_sent_message(Some(13), "ours", answer).is_none());
+    }
+
+    #[test]
+    fn without_a_tied_id_the_caption_picks_the_message() {
+        let answer = [message(11, "other"), message(12, "ours")];
+        assert_eq!(
+            pick_sent_message(None, "ours", answer.clone()).unwrap().id,
+            12
+        );
+        assert!(pick_sent_message(None, "missing", answer).is_none());
+    }
+}
+
+#[cfg(test)]
+mod retry_policy_tests {
+    use super::*;
+    use grammers_mtsender::{RetryContext, RpcError};
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    fn context(error: InvocationError, fail_count: u32) -> RetryContext {
+        RetryContext {
+            fail_count: NonZeroU32::new(fail_count).unwrap(),
+            slept_so_far: Duration::ZERO,
+            error,
+        }
+    }
+
+    #[test]
+    fn a_flood_wait_reaches_our_code_instead_of_being_slept_inside_the_request() {
+        let params = main_connection_params();
+        let flood = InvocationError::Rpc(RpcError {
+            code: 420,
+            name: "FLOOD_WAIT".into(),
+            value: Some(45),
+            caused_by: None,
+        });
+        assert!(
+            params
+                .retry_policy
+                .should_retry(&context(flood, 1))
+                .is_break(),
+            "a sleep inside the request would count against our timeouts"
+        );
+    }
+
+    #[test]
+    fn the_main_connection_still_retries_a_first_io_error_once() {
+        let params = main_connection_params();
+        let io = || InvocationError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert!(
+            params
+                .retry_policy
+                .should_retry(&context(io(), 1))
+                .is_continue()
+        );
+        assert!(
+            params
+                .retry_policy
+                .should_retry(&context(io(), 2))
+                .is_break()
+        );
     }
 }

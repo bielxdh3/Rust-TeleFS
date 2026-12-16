@@ -67,6 +67,8 @@ struct Inner {
     connection_resets: u64,
     send_document_response_delay: std::time::Duration,
     lose_next_send_document_response: bool,
+    hang_next_send_document_response: bool,
+    hang_next_call: Option<&'static str>,
     duplicate_reused_random_ids: bool,
     hidden_marker_searches: u32,
     inflight: HashMap<&'static str, u64>,
@@ -81,6 +83,7 @@ pub struct FakeTransport {
     update: Notify,
     upload_chunks_in_flight: AtomicU64,
     max_upload_chunks_in_flight: AtomicU64,
+    main_stalls: AtomicU64,
 }
 
 struct UploadChunkGuard<'a>(&'a FakeTransport);
@@ -114,6 +117,7 @@ impl FakeTransport {
             update: Notify::new(),
             upload_chunks_in_flight: AtomicU64::new(0),
             max_upload_chunks_in_flight: AtomicU64::new(0),
+            main_stalls: AtomicU64::new(0),
         }
     }
 
@@ -248,6 +252,22 @@ impl FakeTransport {
 
     pub fn lose_next_send_document_response(&self) {
         self.g().lose_next_send_document_response = true;
+    }
+
+    /// Model a publication that is accepted but whose answer never comes: the next
+    /// `send_document` records the message, then never returns.
+    pub fn never_answer_next_send_document(&self) {
+        self.g().hang_next_send_document_response = true;
+    }
+
+    /// The next call of `op` never returns.
+    pub fn never_answer_next_call(&self, op: &'static str) {
+        self.g().hang_next_call = Some(op);
+    }
+
+    /// Main-connection stalls the transport was told about.
+    pub fn main_stalls(&self) -> u64 {
+        self.main_stalls.load(Ordering::SeqCst)
     }
 
     /// Model Telegram's documented response after a request was accepted but its response was
@@ -434,6 +454,18 @@ impl FakeTransport {
 
     /// Count the call, apply latency, and pop an injected fault.
     async fn enter(&self, op: &'static str) -> TgResult<()> {
+        let hang = {
+            let mut g = self.g();
+            if g.hang_next_call == Some(op) {
+                g.hang_next_call = None;
+                true
+            } else {
+                false
+            }
+        };
+        if hang {
+            std::future::pending::<()>().await;
+        }
         let (latency, fault, gate) = {
             let mut g = self.g();
             *g.calls.entry(op).or_default() += 1;
@@ -492,6 +524,10 @@ fn rpc(code: i32, name: &str) -> TgError {
 impl Transport for FakeTransport {
     fn session_bytes(&self) -> Option<Vec<u8>> {
         Some(b"fake-session-bytes".to_vec())
+    }
+
+    fn main_call_stalled(&self) {
+        self.main_stalls.fetch_add(1, Ordering::SeqCst);
     }
 
     async fn is_authorized(&self) -> TgResult<bool> {
@@ -805,6 +841,10 @@ impl Transport for FakeTransport {
                 )
             }
         };
+        let hang = std::mem::take(&mut self.g().hang_next_send_document_response);
+        if hang {
+            std::future::pending::<()>().await;
+        }
         if !response_delay.is_zero() {
             tokio::time::sleep(response_delay).await;
         }
