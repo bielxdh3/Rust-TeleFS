@@ -382,10 +382,10 @@ impl MemoryStorage {
             let turnstile = i.turnstiles[op as usize].clone();
             (i.latency, hit, hold, gate, turnstile)
         };
-        if let Some(t) = turnstile {
-            if let Ok(pass) = t.acquire().await {
-                pass.forget();
-            }
+        if let Some(t) = turnstile
+            && let Ok(pass) = t.acquire().await
+        {
+            pass.forget();
         }
         if let Some(n) = hold {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
