@@ -492,6 +492,10 @@ impl GrammersTransport {
 
     pub fn disconnect(&self) {
         self.client.disconnect();
+        self.stop_upload_lanes();
+    }
+
+    fn stop_upload_lanes(&self) {
         if let Some(lanes) = self
             .uploaders
             .lock()
@@ -589,6 +593,8 @@ impl Transport for GrammersTransport {
     }
 
     async fn log_out(&self) -> TgResult<()> {
+        // the upload senders' key dies with the sign-out: they must not linger on it
+        self.stop_upload_lanes();
         let r = self.client.sign_out().await.map_err(map_err).map(|_| ());
         *self.code.lock().await = None;
         *self.password.lock().await = None;
@@ -1332,6 +1338,29 @@ mod tests {
         assert_eq!(home_key(&session), Some([2; 256]));
         t.disconnect();
         assert_eq!(lanes_key(&t), None, "disconnect stops the upload senders");
+    }
+
+    #[tokio::test]
+    async fn signing_out_stops_the_upload_senders() {
+        let session = Arc::new(MemSession::default());
+        with_home_key(&session, 1);
+        {
+            // no network in tests: the home DC is a closed local port
+            let mut d = session.data();
+            let home = d.home_dc;
+            let option = d.dc_options.get_mut(&home).expect("home DC address");
+            option.ipv4 = "127.0.0.1:9".parse().unwrap();
+            option.ipv6 = "[::1]:9".parse().unwrap();
+        }
+        let t = GrammersTransport::start(1, session, Arc::new(MemorySecretStore::new()));
+        t.upload_client(1);
+        assert!(t.uploaders.lock().unwrap().is_some());
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), t.log_out()).await;
+        assert!(
+            t.uploaders.lock().unwrap().is_none(),
+            "the upload senders outlived the sign-out"
+        );
+        t.disconnect();
     }
 
     #[test]
