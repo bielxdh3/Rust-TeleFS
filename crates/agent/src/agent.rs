@@ -24,7 +24,7 @@ use telefs_core::volume::{ImportOptions, Volume, VolumeStats};
 use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::*;
-use telefs_telegram::auth::{Auth, AuthState};
+use telefs_telegram::auth::{Auth, AuthError, AuthState};
 use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
@@ -40,6 +40,18 @@ type Vol<T> = Volume<TelegramStorage<T>>;
 struct ImportedChatsFile {
     version: u32,
     chats: Vec<ImportedChatInfo>,
+}
+
+/// Whether a failed session check only means Telegram could not be reached right now.
+fn session_error_is_transient(error: &AuthError) -> bool {
+    match error {
+        AuthError::FloodWait(_) | AuthError::TooManyRequests => true,
+        AuthError::Transport(e) => matches!(
+            telefs_telegram::error::classify(e),
+            telefs_telegram::error::Action::RetryNow | telefs_telegram::error::Action::Flood(_)
+        ),
+        _ => false,
+    }
 }
 
 fn load_imported_chats(path: &Path) -> Result<BTreeMap<i64, ImportedChatInfo>, String> {
@@ -807,6 +819,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     timings: Timings,
     write_settings: Mutex<WriteSettings>,
     events: broadcast::Sender<Event>,
+    /// The saved login could not be checked yet (offline); see [`Agent::start`].
+    session_pending: std::sync::atomic::AtomicBool,
     drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
     imported_chats: Mutex<BTreeMap<i64, ImportedChatInfo>>,
     /// Held from reading the registry to renaming the file into place, so a slower writer can
@@ -1034,6 +1048,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             reserved_channels: Mutex::new(BTreeSet::new()),
             started: Instant::now(),
             shutting_down: CancellationToken::new(),
+            session_pending: std::sync::atomic::AtomicBool::new(false),
             request_gate: Arc::new(RequestGate::new()),
             auth_transition: AsyncMutex::new(()),
             qr: Mutex::new(None),
@@ -1062,10 +1077,79 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 
     /// Check the stored session and mount every auto-mount drive that needs no password.
+    ///
+    /// When the check fails because Telegram cannot be reached (the PC is offline), the start
+    /// does not wait: the check is retried in the background with a growing pause, and the
+    /// drives mount as soon as it answers. A rejected session is not retried.
     pub async fn start(self: &Arc<Self>) {
         if let Err(e) = self.auth.check().await {
+            if session_error_is_transient(&e) {
+                tracing::warn!("session check failed ({e}); retrying in the background");
+                self.session_pending
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let agent = self.clone();
+                tokio::spawn(async move { agent.retry_session_check().await });
+                return;
+            }
             tracing::warn!("session check failed: {e}");
         }
+        self.mount_auto_drives().await;
+    }
+
+    /// Check the session again after 2 s, 4 s, 8 s ... up to 60 s apart, until it answers (or
+    /// is rejected, or the agent shuts down), then mount the auto-mount drives.
+    async fn retry_session_check(self: Arc<Self>) {
+        // Production starts at 2 s; the fast timings of tests shrink the pauses with the tick.
+        let mut pause = self.timings.tick.min(Duration::from_secs(2));
+        let longest = Duration::from_secs(60).max(pause);
+        loop {
+            tokio::select! {
+                () = self.shutting_down.cancelled() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
+            match self.auth.check().await {
+                Err(e) if session_error_is_transient(&e) => {
+                    pause = (pause * 2).min(longest);
+                }
+                Err(e) => {
+                    tracing::warn!("session check failed: {e}");
+                    self.end_session_check();
+                    return;
+                }
+                Ok(_) => {
+                    tracing::info!("Telegram is reachable again; the saved login was checked");
+                    self.end_session_check();
+                    break;
+                }
+            }
+        }
+        if !self.shutting_down.is_cancelled() {
+            self.mount_auto_drives().await;
+        }
+    }
+
+    /// What the window is told about the login: a saved login that is still being checked is not
+    /// "logged out".
+    fn auth_info(&self) -> AuthInfo {
+        let state = self.auth.state();
+        if state == AuthState::LoggedOut
+            && self
+                .session_pending
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            AuthInfo::Checking
+        } else {
+            map_auth(&state)
+        }
+    }
+
+    fn end_session_check(&self) {
+        self.session_pending
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.events.send(Event::Auth(self.auth_info()));
+    }
+
+    async fn mount_auto_drives(self: &Arc<Self>) {
         let ids: Vec<String> = lock(&self.drives).keys().cloned().collect();
         for id in ids {
             let Some(d) = self.drive(&id) else { continue };
@@ -2722,7 +2806,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     protocol: PROTOCOL_VERSION,
                     agent_version: env!("CARGO_PKG_VERSION").to_owned(),
                     uptime_secs: self.started.elapsed().as_secs(),
-                    auth: map_auth(&self.auth.state()),
+                    auth: self.auth_info(),
                     drives: all.len() as u32,
                     mounted,
                 }))
@@ -2765,7 +2849,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
                 Ok(ResponseBody::Drive(self.info(&d).await))
             }
-            AuthStatus => Ok(ResponseBody::Auth(map_auth(&self.auth.state()))),
+            AuthStatus => Ok(ResponseBody::Auth(self.auth_info())),
             AuthStartQr => {
                 let _auth_transition = self.auth_transition.lock().await;
                 self.stop_qr().await;
@@ -2787,7 +2871,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     cancel: token,
                     task,
                 });
-                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+                Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthRequestCode { phone } => {
                 let _auth_transition = self.auth_transition.lock().await;
@@ -2796,7 +2880,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .request_code(phone.expose())
                     .await
                     .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+                Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthSubmitCode { code } => {
                 let _auth_transition = self.auth_transition.lock().await;
@@ -2805,7 +2889,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .submit_code(code.expose())
                     .await
                     .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+                Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthSubmitPassword { password } => {
                 let _auth_transition = self.auth_transition.lock().await;
@@ -2814,7 +2898,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .submit_password(password.expose())
                     .await
                     .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+                Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthLogout => {
                 let _auth_transition = self.auth_transition.lock().await;
@@ -2823,7 +2907,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .logout()
                     .await
                     .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+                Ok(ResponseBody::Auth(self.auth_info()))
             }
             Transfers { drive } => self.transfers(drive).await,
             ListUnverified { drive } => self.list_unverified(&drive).await,

@@ -627,7 +627,7 @@ impl Model {
             Connection::Connecting => Screen::Connecting,
             Connection::Offline { .. } => Screen::Offline,
             Connection::Online => match &self.auth {
-                None => Screen::Loading,
+                None | Some(AuthInfo::Checking) => Screen::Loading,
                 Some(AuthInfo::LoggedIn) => Screen::Main,
                 Some(AuthInfo::CodeSent) => Screen::Login(LoginStep::Code),
                 Some(AuthInfo::PasswordRequired { hint }) => {
@@ -1726,7 +1726,7 @@ impl Model {
                 self.maybe_start_qr();
             }
             AuthInfo::QrPending { .. } => self.login.qr_requested_at = None,
-            AuthInfo::CodeSent | AuthInfo::PasswordRequired { .. } => {}
+            AuthInfo::CodeSent | AuthInfo::PasswordRequired { .. } | AuthInfo::Checking => {}
         }
     }
 
@@ -2283,6 +2283,8 @@ impl<B: Backend> Controller<B> {
     }
 }
 
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod start_error_tests;
 #[cfg(test)]

@@ -1329,3 +1329,36 @@ fn start_with_windows_opens_hidden_in_the_tray() {
     // `--background` is a normal start, so it keeps the start-failure report.
     assert!(main.contains(r#"arg == "--shutdown" || arg == "--set-installer-preferences""#));
 }
+
+/// The portable ZIP keeps its data next to the exe (it carries the `portable` marker); the
+/// installer never gets the marker, so an installed copy keeps using %APPDATA%\TeleFS.
+#[test]
+fn only_the_portable_zip_carries_the_portable_marker() {
+    let package = include_str!("../../../distribution/package-release.ps1");
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let readme = include_str!("../../../distribution/README.txt");
+
+    let makensis = package
+        .find("makensis.exe")
+        .expect("the installer is built");
+    let marker = package
+        .find("'portable'")
+        .expect("the package script writes the portable marker");
+    assert!(
+        marker > makensis,
+        "the marker must be created after the installer is built from the payload"
+    );
+    assert!(
+        package.contains("Compress-Archive -Path (Join-Path $portableDir '*')"),
+        "the ZIP is made from the folder that has the marker"
+    );
+    assert!(
+        !package.contains("Compress-Archive -Path (Join-Path $payload '*')"),
+        "the ZIP must not be made from the installer payload"
+    );
+    assert!(
+        !installer.contains("portable"),
+        "the installer must not know the marker"
+    );
+    assert!(readme.contains("TeleFS-data"));
+}

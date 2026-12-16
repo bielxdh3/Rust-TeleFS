@@ -25,4 +25,8 @@ The selected language and Windows sign-in choice are saved in
 %APPDATA%\TeleFS\ui-settings.json as `language` (`pt-BR` or `en-US`) and
 `start_with_windows` (`true` or `false`), alongside the other UI preferences.
 When `TELEFS_DATA_DIR` is set, the UI uses `ui-settings.json` in that directory.
-Run telefs-agent.exe with --data-dir to select a portable data directory.
+The portable ZIP also holds a `portable` file: with it, the agent and the window keep all
+their data in the TeleFS-data folder next to the executables instead of %APPDATA%\TeleFS, so
+the folder can be moved with the program. Delete the `portable` file (and the TeleFS-data
+folder) to use %APPDATA%\TeleFS again. TELEFS_DATA_DIR and telefs-agent.exe --data-dir
+still take precedence.
