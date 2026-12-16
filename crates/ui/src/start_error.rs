@@ -2,7 +2,6 @@
 //! (see `telefs_ipc::start_error`); known reasons get a plain-language text, unknown ones show
 //! their detail only.
 
-use std::path::PathBuf;
 use telefs_ipc::start_error::{self, StartError};
 
 /// Reasons with a friendly text.
@@ -42,14 +41,15 @@ pub fn friendly(code: &str) -> Option<&'static str> {
 
 /// The reason left by the last failed start, from the same data folder the agent uses.
 pub fn load() -> Option<StartError> {
-    load_from(
-        std::env::var_os("TELEFS_DATA_DIR").map(PathBuf::from),
-        std::env::var_os("APPDATA").map(PathBuf::from),
-    )
+    start_error::read(&telefs_ipc::data_dir::resolve()?)
 }
 
-fn load_from(data_dir: Option<PathBuf>, appdata: Option<PathBuf>) -> Option<StartError> {
-    let root = data_dir.or_else(|| appdata.map(|a| a.join("TeleFS")))?;
+#[cfg(test)]
+fn load_from(
+    data_dir: Option<std::path::PathBuf>,
+    appdata: Option<std::path::PathBuf>,
+) -> Option<StartError> {
+    let root = telefs_ipc::data_dir::resolve_from(data_dir, None, appdata, |_| false)?;
     start_error::read(&root)
 }
 

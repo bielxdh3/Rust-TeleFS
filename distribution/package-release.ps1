@@ -24,8 +24,14 @@ if ($LASTEXITCODE -ne 0) {
     throw "makensis failed with exit code $LASTEXITCODE"
 }
 
+# Only the portable ZIP gets the marker that keeps its data next to the exe; the installer was
+# built from $payload above and never has it.
+$portableDir = Join-Path $staging 'portable-files'
+New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
+Copy-Item -Path (Join-Path $payload '*') -Destination $portableDir -Recurse
+Set-Content -LiteralPath (Join-Path $portableDir 'portable') -Value 'Keep TeleFS data in the TeleFS-data folder next to the exe.' -Encoding ascii
 $portable = Join-Path $artifacts "TeleFS-Portable-x64-$Version-unsigned.zip"
-Compress-Archive -Path (Join-Path $payload '*') -DestinationPath $portable -CompressionLevel Optimal
+Compress-Archive -Path (Join-Path $portableDir '*') -DestinationPath $portable -CompressionLevel Optimal
 $checksums = foreach ($file in Get-ChildItem -LiteralPath $artifacts -File | Sort-Object Name) {
     $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     "$hash *$($file.Name)"

@@ -6,6 +6,7 @@
 //! and tested over in-memory streams.
 
 pub mod conn;
+pub mod data_dir;
 pub mod frame;
 pub mod protocol;
 pub mod start_error;

@@ -117,12 +117,9 @@ impl PrefsFile {
         Self { path: path.into() }
     }
 
-    /// `%APPDATA%\TeleFS\ui-settings.json`, or `TELEFS_DATA_DIR` like the agent.
+    /// `ui-settings.json` in the data folder the agent uses (see [`telefs_ipc::data_dir`]).
     pub fn default_location() -> Option<Self> {
-        std::env::var_os("TELEFS_DATA_DIR")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("TeleFS")))
-            .map(|d| Self::new(d.join("ui-settings.json")))
+        telefs_ipc::data_dir::resolve().map(|d| Self::new(d.join("ui-settings.json")))
     }
 
     pub fn path(&self) -> &Path {

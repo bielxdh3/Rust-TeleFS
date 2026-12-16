@@ -6,29 +6,26 @@ use std::path::{Path, PathBuf};
 
 /// `<data dir>\logs\ui-error.log`, next to the agent logs.
 pub fn log_path() -> Option<PathBuf> {
-    log_path_in(
-        std::env::var_os("TELEFS_DATA_DIR").map(PathBuf::from),
-        std::env::var_os("APPDATA").map(PathBuf::from),
-    )
+    telefs_ipc::data_dir::resolve().map(|d| d.join("logs").join("ui-error.log"))
 }
 
+#[cfg(test)]
 fn log_path_in(data_dir: Option<PathBuf>, appdata: Option<PathBuf>) -> Option<PathBuf> {
     data_dir_in(data_dir, appdata).map(|d| d.join("logs").join("ui-error.log"))
 }
 
+#[cfg(test)]
 fn data_dir_in(data_dir: Option<PathBuf>, appdata: Option<PathBuf>) -> Option<PathBuf> {
-    data_dir.or_else(|| appdata.map(|a| a.join("TeleFS")))
+    telefs_ipc::data_dir::resolve_from(data_dir, None, appdata, |_| false)
 }
 
 /// Set when the window could not draw with Direct3D 12 / Vulkan (e.g. an old integrated GPU
 /// with no driver for them); later starts draw with OpenGL instead.
 pub fn opengl_marker() -> Option<PathBuf> {
-    opengl_marker_in(
-        std::env::var_os("TELEFS_DATA_DIR").map(PathBuf::from),
-        std::env::var_os("APPDATA").map(PathBuf::from),
-    )
+    telefs_ipc::data_dir::resolve().map(|d| d.join("use-opengl"))
 }
 
+#[cfg(test)]
 fn opengl_marker_in(data_dir: Option<PathBuf>, appdata: Option<PathBuf>) -> Option<PathBuf> {
     data_dir_in(data_dir, appdata).map(|d| d.join("use-opengl"))
 }
