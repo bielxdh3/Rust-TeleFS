@@ -6,7 +6,7 @@ use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
 use crate::transport::*;
 use grammers_client::client::{LoginToken as CodeToken, PasswordToken};
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::{InvocationError, SenderPool};
+use grammers_mtsender::{InvocationError, SenderPool, SenderPoolFatHandle};
 use grammers_session::types::{
     ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
 };
@@ -396,6 +396,9 @@ pub struct GrammersTransport {
     lanes: crate::lanes::LaneBoard,
     upload_control: crate::lanes::UploadController,
     upload_control_update: Mutex<()>,
+    /// Handle to the main connection's pool, used to drop that connection when it keeps stalling.
+    pool: SenderPoolFatHandle,
+    main_stalls: crate::lanes::StallWatch,
     api_id: i32,
     session: Arc<MemSession>,
     secrets: Arc<dyn SecretStore>,
@@ -413,6 +416,7 @@ impl GrammersTransport {
             handle,
             mut updates,
         } = SenderPool::new(session.clone(), api_id);
+        let pool = handle.clone();
         let client = Client::new(handle);
         tokio::spawn(runner.run());
         let login_update = Arc::new(Notify::new());
@@ -431,6 +435,8 @@ impl GrammersTransport {
             lanes: crate::lanes::LaneBoard::new(UPLOAD_SENDERS),
             upload_control: crate::lanes::UploadController::default(),
             upload_control_update: Mutex::new(()),
+            pool,
+            main_stalls: Default::default(),
             api_id,
             session,
             secrets,
@@ -535,12 +541,30 @@ impl GrammersTransport {
             self.lanes.set_connections(new);
             crate::lanes::log_connection_change(old, new, "clean throughput window");
         }
+        // Silence in the log at the cap is otherwise ambiguous: this line shows the pool is moving.
+        if let Some((connections, bytes_per_sec)) = self.upload_control.take_cap_window() {
+            tracing::info!(
+                "upload connections at the cap of {connections}: a clean window at {:.1} MB/s",
+                bytes_per_sec / (1024.0 * 1024.0)
+            );
+        }
     }
 }
 
 impl Transport for GrammersTransport {
     fn session_bytes(&self) -> Option<Vec<u8>> {
         Some(self.session.to_bytes())
+    }
+
+    fn main_call_stalled(&self) {
+        if self.main_stalls.second_in_a_row(std::time::Instant::now()) {
+            // Dropping the connection makes the next request open a fresh one.
+            let home = self.session.data().home_dc;
+            tracing::warn!(
+                "main connection stalled twice within two minutes; dropping it (dc {home}) to reconnect"
+            );
+            self.pool.thin.disconnect_from_dc(home);
+        }
     }
 
     async fn is_authorized(&self) -> TgResult<bool> {
@@ -854,25 +878,47 @@ impl Transport for GrammersTransport {
         let ok = loop {
             let lane = self.lanes.pick(part, std::time::Instant::now());
             let client = self.upload_client(lane);
-            let result = if big {
-                client
-                    .invoke(&tl::functions::upload::SaveBigFilePart {
-                        file_id,
-                        file_part: part as i32,
-                        file_total_parts: total_parts as i32,
-                        bytes: bytes.clone(),
-                    })
-                    .await
-            } else {
-                client
-                    .invoke(&tl::functions::upload::SaveFilePart {
-                        file_id,
-                        file_part: part as i32,
-                        bytes: bytes.clone(),
-                    })
-                    .await
+            let call = async {
+                if big {
+                    client
+                        .invoke(&tl::functions::upload::SaveBigFilePart {
+                            file_id,
+                            file_part: part as i32,
+                            file_total_parts: total_parts as i32,
+                            bytes: bytes.clone(),
+                        })
+                        .await
+                        .map_err(map_err)
+                } else {
+                    client
+                        .invoke(&tl::functions::upload::SaveFilePart {
+                            file_id,
+                            file_part: part as i32,
+                            bytes: bytes.clone(),
+                        })
+                        .await
+                        .map_err(map_err)
+                }
             };
-            match result.map_err(map_err) {
+            // A connection that never answers is parked like one that failed, so the chunk goes to
+            // another one; the main connection's stall also counts towards a rebuild.
+            let result = match tokio::time::timeout(crate::lanes::CHUNK_STALL, call).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        "upload connection {lane}: chunk {part} got no answer within {:?}; sending it on another connection",
+                        crate::lanes::CHUNK_STALL
+                    );
+                    if lane == 0 {
+                        self.main_call_stalled();
+                    }
+                    Err(TgError::Io(format!(
+                        "chunk {part} got no answer within {:?}",
+                        crate::lanes::CHUNK_STALL
+                    )))
+                }
+            };
+            match result {
                 Ok(ok) => {
                     if ok {
                         self.note_upload_success(bytes.len(), started);

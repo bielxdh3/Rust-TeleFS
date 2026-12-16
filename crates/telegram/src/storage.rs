@@ -45,6 +45,9 @@ pub struct StorageConfig {
     /// the same random_id (Telegram answers a repeat with RANDOM_ID_DUPLICATE if the first one
     /// was accepted). Without it, a lost answer parks every part of the file in "uploading".
     pub publish_timeout: Duration,
+    /// How long one metadata call (get, delete, marker search) may go without an answer before
+    /// it is sent again. A FLOOD_WAIT sleep is not part of the wait.
+    pub call_timeout: Duration,
 }
 
 impl Default for StorageConfig {
@@ -59,6 +62,7 @@ impl Default for StorageConfig {
             max_floods: 8,
             chunk_timeout: Duration::from_secs(30),
             publish_timeout: Duration::from_secs(60),
+            call_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -190,18 +194,47 @@ impl<T: Transport> Inner<T> {
         }
     }
 
-    /// Run a call with the retry policy above.
-    async fn call<R, F, Fut>(&self, mut f: F) -> Result<R, StorageError>
+    /// Run a metadata call with the retry policy above; each attempt gets `call_timeout`.
+    async fn call<R, F, Fut>(&self, op: &'static str, f: F) -> Result<R, StorageError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<R, TgError>>,
+    {
+        self.call_with_timeout(op, Some(self.cfg.call_timeout), f)
+            .await
+    }
+
+    /// Run a call with the retry policy above. An attempt that gets no answer within `timeout`
+    /// is logged with `op` and sent again; `None` leaves the attempt untimed (the caller bounds it).
+    async fn call_with_timeout<R, F, Fut>(
+        &self,
+        op: &'static str,
+        timeout: Option<Duration>,
+        mut f: F,
+    ) -> Result<R, StorageError>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<R, TgError>>,
     {
         let mut st = Retry::default();
         loop {
+            let attempt = async {
+                let Some(limit) = timeout else {
+                    return f().await;
+                };
+                match tokio::time::timeout(limit, f()).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!("{op} got no answer within {limit:?}; sending it again");
+                        self.t.main_call_stalled();
+                        Err(TgError::Io(format!("{op} got no answer within {limit:?}")))
+                    }
+                }
+            };
             let response = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return Err(transient("cancelled")),
-                response = f() => response,
+                response = attempt => response,
             };
             match response {
                 Ok(v) => return Ok(v),
@@ -229,6 +262,7 @@ impl<T: Transport> Inner<T> {
                     tracing::warn!(
                         "publication {marker} got no answer within {timeout:?}; sending it again with the same random_id"
                     );
+                    self.t.main_call_stalled();
                     Err(TgError::Io(format!(
                         "publication {marker} got no answer within {timeout:?}"
                     )))
@@ -278,7 +312,9 @@ impl<T: Transport> Inner<T> {
 
     /// Re-read the message to get its document and a fresh file reference.
     async fn refresh(&self, channel: ChannelRef, id: i32) -> Result<DocRef, StorageError> {
-        let msg = self.call(|| self.t.get_message(channel, id)).await?;
+        let msg = self
+            .call("get_message", || self.t.get_message(channel, id))
+            .await?;
         let doc = msg
             .and_then(|m| m.doc)
             .ok_or_else(|| permanent(format!("message {id} is gone or has no document")))?;
@@ -339,7 +375,7 @@ async fn upload_part<T: Transport>(
 ) -> Result<(), StorageError> {
     let timeout = inner.cfg.chunk_timeout;
     inner
-        .call(|| {
+        .call_with_timeout("save_file_part", None, || {
             let (inner, payload) = (inner.clone(), bytes.clone());
             async move {
                 // A silent request is given up after `timeout`; `call` then retries the chunk.
@@ -589,7 +625,9 @@ impl<T: Transport> TelegramStorage<T> {
             }
             _ => {
                 let ids = [msg.id];
-                let _ = inner.call(|| inner.t.delete_messages(channel, &ids)).await;
+                let _ = inner
+                    .call("delete_messages", || inner.t.delete_messages(channel, &ids))
+                    .await;
                 Err(permanent("Telegram stored a document of a different size"))
             }
         }
@@ -653,7 +691,9 @@ impl<T: Transport> TelegramStorage<T> {
     ) -> Result<Vec<u8>, SnapshotReadError> {
         let inner = &self.inner;
         let msg = inner
-            .call(|| inner.t.get_message(inner.channel, message))
+            .call("get_message", || {
+                inner.t.get_message(inner.channel, message)
+            })
             .await
             .map_err(SnapshotReadError::Storage)?;
         let doc = msg
@@ -695,7 +735,9 @@ impl<T: Transport> TelegramStorage<T> {
         message: i32,
     ) -> Result<(), StorageError> {
         let inner = &self.inner;
-        let msg = inner.call(|| inner.t.get_message(channel, message)).await?;
+        let msg = inner
+            .call("get_message", || inner.t.get_message(channel, message))
+            .await?;
         let Some(msg) = msg else { return Ok(()) };
         let ids = [message];
         if !msg.text.starts_with(CAPTION_TAG) {
@@ -704,7 +746,7 @@ impl<T: Transport> TelegramStorage<T> {
             ));
         }
         inner
-            .call(|| inner.t.delete_messages(channel, &ids))
+            .call("delete_messages", || inner.t.delete_messages(channel, &ids))
             .await?;
         inner
             .docs
@@ -785,7 +827,9 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         for channel in channels {
             let message = self
                 .inner
-                .call(|| self.inner.t.find_document_by_marker(channel, &marker))
+                .call("find_document_by_marker", || {
+                    self.inner.t.find_document_by_marker(channel, &marker)
+                })
                 .await?;
             match message {
                 Some(message) if message.doc.is_some() => {

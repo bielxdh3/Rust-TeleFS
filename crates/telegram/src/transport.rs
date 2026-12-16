@@ -140,6 +140,10 @@ pub trait Transport: Send + Sync + 'static {
         None
     }
 
+    /// A call on the main connection got no answer in time. Implementations may use this to
+    /// rebuild that connection when it keeps stalling.
+    fn main_call_stalled(&self) {}
+
     // ----- authorization -----
     fn is_authorized(&self) -> impl Future<Output = TgResult<bool>> + Send;
     fn export_login_token(

@@ -688,3 +688,67 @@ async fn a_part_lost_by_the_server_is_a_transient_error_so_the_core_resends_it()
     );
     put(&s, &data(100)).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_metadata_call_with_no_answer_is_sent_again_and_counts_as_a_main_stall() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    let remote = put(&s, &data(100)).await;
+    let (_, id) = decode_ref(&remote).unwrap();
+    t.never_answer_next_call("get_message");
+
+    tokio::time::timeout(Duration::from_secs(600), s.delete_message(id))
+        .await
+        .expect("a metadata call with no answer must be sent again, not waited on forever")
+        .unwrap();
+
+    assert!(t.message_ids(channel.id).is_empty());
+    assert_eq!(t.main_stalls(), 1);
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalls_are_logged_with_what_stalled() {
+    // Chunks run on spawned tasks, which a per-future subscriber does not reach, so this one is
+    // the process default (no other test in this binary sets one).
+    let log = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let log = log.clone();
+            move || log.clone()
+        })
+        .with_ansi(false)
+        .finish();
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.stall_upload_call(1, Duration::from_secs(60));
+    t.never_answer_next_send_document();
+    t.never_answer_next_call("get_message");
+
+    tracing::subscriber::set_global_default(subscriber)
+        .expect("no other test in this binary sets a global subscriber");
+    let remote = s.put_part(100, &data(100)[..]).await.unwrap();
+    let (_, id) = decode_ref(&remote).unwrap();
+    s.delete_message(id).await.unwrap();
+
+    let text =
+        String::from_utf8(log.0.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap();
+    assert!(text.contains("chunk 0 of 1 got no answer"), "{text}");
+    assert!(text.contains("publication tfspub"), "{text}");
+    assert!(text.contains("get_message got no answer"), "{text}");
+}

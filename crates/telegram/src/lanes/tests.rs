@@ -142,3 +142,36 @@ fn a_clean_window_after_a_reset_can_grow_from_the_reduced_pool() {
         "a clean post-reset window should establish a fresh throughput baseline"
     );
 }
+
+#[test]
+fn a_second_main_stall_soon_after_the_first_asks_for_a_rebuild() {
+    let watch = StallWatch::default();
+    let now = Instant::now();
+    assert!(!watch.second_in_a_row(now));
+    assert!(watch.second_in_a_row(now + Duration::from_secs(5)));
+    assert!(
+        !watch.second_in_a_row(now + Duration::from_secs(3600)),
+        "a stall long after the pair starts over"
+    );
+}
+
+#[test]
+fn a_clean_window_at_the_cap_reports_its_rate_once() {
+    let controller = UploadController::default();
+    controller.set_connections(MAX_UPLOAD_CONNECTIONS);
+    let start = Instant::now();
+    let end = start + Duration::from_secs(1);
+    for _ in 0..MAX_UPLOAD_CONNECTIONS * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(1 << 20, start, end);
+    }
+    let (connections, bytes_per_sec) = controller.take_cap_window().expect("a window at the cap");
+    assert_eq!(connections, MAX_UPLOAD_CONNECTIONS);
+    assert!((bytes_per_sec - 64.0 * 1024.0 * 1024.0).abs() < 1.0);
+    assert!(controller.take_cap_window().is_none());
+}
+
+#[test]
+fn a_chunk_with_no_answer_parks_its_connection_like_a_connection_error() {
+    let stall = TgError::Io(format!("chunk 3 got no answer within {CHUNK_STALL:?}"));
+    assert_eq!(park_for(&stall), Some(Duration::from_secs(5)));
+}

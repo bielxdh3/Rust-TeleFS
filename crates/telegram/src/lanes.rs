@@ -16,6 +16,31 @@ const CONNECTION_ERROR_PARK: Duration = Duration::from_secs(5);
 /// Longest a flood wait parks a connection (the wait itself is Telegram's).
 const MAX_PARK: Duration = Duration::from_secs(300);
 
+/// How long one upload chunk may go without an answer before its connection is parked and the
+/// chunk goes to another one. Shorter than the storage chunk timeout, so the stuck connection is
+/// parked before the chunk is given up.
+pub const CHUNK_STALL: Duration = Duration::from_secs(20);
+
+/// Two main-connection stalls this close together mean the connection is stuck, not slow.
+const STALL_PAIR: Duration = Duration::from_secs(120);
+
+/// Remembers the last main-connection stall, so a second one soon after can ask for a rebuild.
+#[derive(Default)]
+pub struct StallWatch {
+    last: Mutex<Option<Instant>>,
+}
+
+impl StallWatch {
+    /// Record a stall at `now`. True when it is the second one within two minutes; the pair is
+    /// then forgotten, so a third stall starts over.
+    pub fn second_in_a_row(&self, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        let second = last.is_some_and(|prev| now.saturating_duration_since(prev) <= STALL_PAIR);
+        *last = if second { None } else { Some(now) };
+        second
+    }
+}
+
 pub struct LaneBoard {
     /// `parked[lane]` is when the connection is free again; index 0 is never set.
     parked: Mutex<Vec<Option<Instant>>>,
@@ -91,6 +116,8 @@ struct ControllerState {
     connections: usize,
     last_throughput: Option<f64>,
     window: Window,
+    /// Connections and bytes per second of the last clean window that ended at the cap.
+    cap_window: Option<(usize, f64)>,
 }
 
 /// Shared AIMD policy for the production and fake upload transports.
@@ -106,6 +133,7 @@ impl Default for UploadController {
                 connections: INITIAL_UPLOAD_CONNECTIONS,
                 last_throughput: None,
                 window: Window::default(),
+                cap_window: None,
             }),
             lowest: AtomicUsize::new(INITIAL_UPLOAD_CONNECTIONS),
         }
@@ -130,6 +158,15 @@ impl UploadController {
 
     pub fn lowest_connections(&self) -> usize {
         self.lowest.load(Ordering::Relaxed)
+    }
+
+    /// The last clean window that ended with the pool at its cap, reported once when taken.
+    pub fn take_cap_window(&self) -> Option<(usize, f64)> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cap_window
+            .take()
     }
 
     /// Record one successful chunk. A clean window grows by one only when its measured
@@ -160,6 +197,9 @@ impl UploadController {
             .last_throughput
             .is_none_or(|previous| throughput > previous * 1.01);
         state.last_throughput = Some(throughput);
+        if state.connections >= MAX_UPLOAD_CONNECTIONS {
+            state.cap_window = Some((state.connections, throughput));
+        }
         state.window = Window::default();
 
         if rising && state.connections < MAX_UPLOAD_CONNECTIONS {
