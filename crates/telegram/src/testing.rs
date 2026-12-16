@@ -67,6 +67,7 @@ struct Inner {
     connection_resets: u64,
     send_document_response_delay: std::time::Duration,
     lose_next_send_document_response: bool,
+    hang_next_send_document_response: bool,
     duplicate_reused_random_ids: bool,
     hidden_marker_searches: u32,
     inflight: HashMap<&'static str, u64>,
@@ -248,6 +249,12 @@ impl FakeTransport {
 
     pub fn lose_next_send_document_response(&self) {
         self.g().lose_next_send_document_response = true;
+    }
+
+    /// Model a publication that is accepted but whose answer never comes: the next
+    /// `send_document` records the message, then never returns.
+    pub fn never_answer_next_send_document(&self) {
+        self.g().hang_next_send_document_response = true;
     }
 
     /// Model Telegram's documented response after a request was accepted but its response was
@@ -800,6 +807,10 @@ impl Transport for FakeTransport {
                 )
             }
         };
+        let hang = std::mem::take(&mut self.g().hang_next_send_document_response);
+        if hang {
+            std::future::pending::<()>().await;
+        }
         if !response_delay.is_zero() {
             tokio::time::sleep(response_delay).await;
         }

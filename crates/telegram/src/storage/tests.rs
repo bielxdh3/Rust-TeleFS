@@ -441,6 +441,24 @@ async fn cancellation_after_document_persist_waits_for_the_message_id() {
     assert!(t.document_bytes(channel.id, message_id).is_some());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_publication_with_no_answer_is_sent_again_instead_of_waiting_forever() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.never_answer_next_send_document();
+
+    let remote = tokio::time::timeout(Duration::from_secs(600), s.put_part(100, &data(100)[..]))
+        .await
+        .expect("a publication whose answer never comes must be retried, not waited on forever")
+        .unwrap();
+
+    let (published_channel, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(published_channel, channel);
+    assert_eq!(t.message_ids(channel.id), vec![message_id]);
+    assert_eq!(t.document_bytes(channel.id, message_id).unwrap(), data(100));
+    assert_eq!(t.calls("send_document"), 2);
+}
+
 #[tokio::test]
 async fn random_id_duplicate_after_lost_response_reconciles_the_accepted_document() {
     let cfg = StorageConfig {

@@ -41,6 +41,10 @@ pub struct StorageConfig {
     /// again. A request the server never answers would otherwise hold its part's memory and
     /// the file's upload lock for as long as it hangs.
     pub chunk_timeout: Duration,
+    /// How long one document publication may go without an answer before it is sent again with
+    /// the same random_id (Telegram answers a repeat with RANDOM_ID_DUPLICATE if the first one
+    /// was accepted). Without it, a lost answer parks every part of the file in "uploading".
+    pub publish_timeout: Duration,
 }
 
 impl Default for StorageConfig {
@@ -54,6 +58,7 @@ impl Default for StorageConfig {
             flood_cap: Duration::from_secs(120),
             max_floods: 8,
             chunk_timeout: Duration::from_secs(30),
+            publish_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -217,7 +222,19 @@ impl<T: Transport> Inner<T> {
         }
         let mut st = Retry::default();
         loop {
-            match f().await {
+            let timeout = self.cfg.publish_timeout;
+            let result = match tokio::time::timeout(timeout, f()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        "publication {marker} got no answer within {timeout:?}; sending it again with the same random_id"
+                    );
+                    Err(TgError::Io(format!(
+                        "publication {marker} got no answer within {timeout:?}"
+                    )))
+                }
+            };
+            match result {
                 Ok(value) => return Ok(value),
                 Err(TgError::Rpc {
                     code: 500, name, ..
@@ -333,9 +350,14 @@ async fn upload_part<T: Transport>(
                 .await
                 {
                     Ok(result) => result,
-                    Err(_) => Err(TgError::Io(format!(
-                        "chunk {idx} got no answer within {timeout:?}"
-                    ))),
+                    Err(_) => {
+                        tracing::warn!(
+                            "chunk {idx} of {total} got no answer within {timeout:?}; sending it again"
+                        );
+                        Err(TgError::Io(format!(
+                            "chunk {idx} got no answer within {timeout:?}"
+                        )))
+                    }
                 }
             }
         })
