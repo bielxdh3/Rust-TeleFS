@@ -309,7 +309,7 @@ async fn a_mass_reset_recovers_without_stranding_pending_parts() {
     );
     assert_eq!(
         t.lowest_upload_connections(),
-        1,
+        2,
         "the reset burst should halve the pool"
     );
     assert!(

@@ -40,6 +40,13 @@ pub fn chunk_stall(len: usize) -> Duration {
 /// into the connection count that made Telegram reset everything.
 pub const GROWTH_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Failures never cut the pool below this: a burst that killed every connection says nothing
+/// about how many Telegram tolerates, and one connection is far too slow to climb back from.
+const FAILURE_FLOOR: usize = 2;
+
+/// Errors this close after a decrease belong to the same reset burst and do not halve again.
+const ONE_BURST: Duration = Duration::from_secs(5);
+
 /// Two main-connection stalls this close together mean the connection is stuck, not slow.
 const STALL_PAIR: Duration = Duration::from_secs(120);
 
@@ -139,6 +146,8 @@ struct ControllerState {
     cap_window: Option<(usize, f64)>,
     /// No growth before this instant (set by a failure).
     no_growth_until: Option<Instant>,
+    /// When the pool was last cut.
+    last_decrease: Option<Instant>,
 }
 
 /// Shared AIMD policy for the production and fake upload transports.
@@ -156,6 +165,7 @@ impl Default for UploadController {
                 window: Window::default(),
                 cap_window: None,
                 no_growth_until: None,
+                last_decrease: None,
             }),
             lowest: AtomicUsize::new(INITIAL_UPLOAD_CONNECTIONS),
         }
@@ -233,18 +243,27 @@ impl UploadController {
         None
     }
 
-    /// A connection reset, EOF, or FLOOD_WAIT cuts concurrency in half, clears the partial
+    /// A connection reset, EOF, or FLOOD_WAIT cuts concurrency in half (once per burst, never below
+    /// two), clears the partial
     /// clean-throughput window and stops growth for `GROWTH_COOLDOWN`.
     pub fn failed(&self) -> Option<(usize, usize)> {
+        self.failed_at(Instant::now())
+    }
+
+    pub fn failed_at(&self, now: Instant) -> Option<(usize, usize)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.no_growth_until = Some(Instant::now() + GROWTH_COOLDOWN);
+        state.no_growth_until = Some(now + GROWTH_COOLDOWN);
         let old = state.connections;
-        let new = (old / 2).max(MIN_UPLOAD_CONNECTIONS);
+        let new = (old / 2).max(FAILURE_FLOOR).min(old);
         state.window = Window::default();
         state.last_throughput = None;
-        if new == old {
+        let same_burst = state
+            .last_decrease
+            .is_some_and(|last| now.saturating_duration_since(last) < ONE_BURST);
+        if new == old || same_burst {
             return None;
         }
+        state.last_decrease = Some(now);
         state.connections = new;
         self.lowest.fetch_min(new, Ordering::Relaxed);
         Some((old, new))

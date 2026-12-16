@@ -108,13 +108,12 @@ fn the_upload_pool_starts_at_four_and_clean_rising_windows_grow_to_eight() {
 }
 
 #[test]
-fn a_reset_burst_halves_the_pool_to_a_minimum_of_one() {
+fn a_reset_burst_halves_the_pool_to_a_minimum_of_two() {
     let controller = UploadController::default();
     assert_eq!(controller.failed(), Some((4, 2)));
-    assert_eq!(controller.failed(), Some((2, 1)));
     assert_eq!(controller.failed(), None);
-    assert_eq!(controller.connections(), 1);
-    assert_eq!(controller.lowest_connections(), 1);
+    assert_eq!(controller.connections(), 2);
+    assert_eq!(controller.lowest_connections(), 2);
 }
 
 #[test]
@@ -232,4 +231,29 @@ fn uploads_connections_do_not_retry_inside_the_library_so_resets_reach_the_contr
         params.retry_policy.should_retry(&context(reset)).is_break(),
         "a reset swallowed by the library never lowers the pool"
     );
+}
+
+#[test]
+fn one_reset_burst_halves_the_pool_once_and_never_below_two() {
+    let controller = UploadController::default();
+    controller.set_connections(8);
+    let t0 = Instant::now();
+
+    // eight connections die within 100 ms: one halving, not eight
+    assert_eq!(controller.failed_at(t0), Some((8, 4)));
+    for i in 1..8 {
+        assert_eq!(
+            controller.failed_at(t0 + Duration::from_millis(12 * i)),
+            None
+        );
+    }
+    assert_eq!(controller.connections(), 4);
+
+    // a second burst after the window halves again, then the floor holds
+    let t1 = t0 + Duration::from_secs(6);
+    assert_eq!(controller.failed_at(t1), Some((4, 2)));
+    assert_eq!(controller.failed_at(t1 + Duration::from_millis(50)), None);
+    assert_eq!(controller.failed_at(t1 + Duration::from_secs(6)), None);
+    assert_eq!(controller.connections(), 2);
+    assert_eq!(controller.lowest_connections(), 2);
 }
