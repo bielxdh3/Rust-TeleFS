@@ -775,3 +775,54 @@ async fn an_accepted_publication_whose_answer_never_came_is_confirmed_once() {
     assert_eq!(t.document_bytes(channel.id, message_id).unwrap(), data(100));
     assert_eq!(t.calls("find_document_by_marker"), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_duplicate_whose_marker_is_not_indexed_yet_is_found_on_the_next_lookup_without_a_second_upload()
+ {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+    t.hide_next_marker_searches(1);
+
+    let remote = s
+        .put_part(100, &data(100)[..])
+        .await
+        .expect("the part must be confirmed once the marker is indexed");
+
+    let (_, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(t.message_ids(channel.id), vec![message_id], "one document");
+    assert_eq!(t.calls("find_document_by_marker"), 2);
+    assert_eq!(t.calls("save_file_part"), 1, "the bytes are not sent again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_marker_that_stays_unindexed_gives_up_after_a_few_lookups_with_a_transient_error() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+    t.hide_next_marker_searches(100);
+
+    let err = s.put_part(100, &data(100)[..]).await.unwrap_err();
+
+    assert!(err.transient, "{err:?}");
+    assert_eq!(t.calls("find_document_by_marker"), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_marker_lookup_that_never_answers_is_bounded_and_sent_again() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+    t.never_answer_next_call("find_document_by_marker");
+
+    let remote = tokio::time::timeout(Duration::from_secs(600), s.put_part(100, &data(100)[..]))
+        .await
+        .expect("a silent marker lookup must not hold the part forever")
+        .unwrap();
+
+    let (_, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(t.message_ids(channel.id), vec![message_id]);
+    assert_eq!(t.calls("save_file_part"), 1);
+}

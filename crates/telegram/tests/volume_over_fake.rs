@@ -182,7 +182,10 @@ async fn lost_response_and_duplicate_retry_keep_one_document_across_restart() {
     let storage = Arc::new(TelegramStorage::new(
         t.clone(),
         ch,
-        StorageConfig::default(),
+        StorageConfig {
+            backoff_base: Duration::from_millis(1),
+            ..StorageConfig::default()
+        },
         CancellationToken::new(),
     ));
     let root = dir.path().join("vol");
@@ -202,7 +205,7 @@ async fn lost_response_and_duplicate_retry_keep_one_document_across_restart() {
 
     t.lose_next_send_document_response();
     t.duplicate_reused_random_ids();
-    t.hide_next_marker_searches(1);
+    t.hide_next_marker_searches(4);
     assert_eq!(
         vol.process_next().await.unwrap().unwrap().outcome,
         UploadOutcome::Retry,
@@ -221,7 +224,7 @@ async fn lost_response_and_duplicate_retry_keep_one_document_across_restart() {
         1,
         "the durable job identity reconciles the accepted message after restart"
     );
-    assert_eq!(t.calls("find_document_by_marker"), 2);
+    assert_eq!(t.calls("find_document_by_marker"), 5);
     assert_eq!(
         t.document_bytes(ch.id, t.message_ids(ch.id)[0]).unwrap(),
         data

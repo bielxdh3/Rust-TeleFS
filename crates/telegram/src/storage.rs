@@ -25,6 +25,9 @@ use tokio_util::sync::CancellationToken;
 /// Every caption we write starts with this tag; deletion refuses messages without it.
 pub const CAPTION_TAG: &str = "telefs:1";
 
+/// How many times the marker search is asked after RANDOM_ID_DUPLICATE before giving up.
+const MARKER_LOOKUPS: u32 = 4;
+
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
     pub upload_parallelism: usize,
@@ -243,6 +246,29 @@ impl<T: Transport> Inner<T> {
         }
     }
 
+    /// After RANDOM_ID_DUPLICATE the document exists; find it by its marker. A search can lag
+    /// behind the publication, so an empty answer is asked again a few times with a growing wait
+    /// before the part is given back to the queue (which would send the whole file again).
+    async fn find_published(&self, marker: &str) -> Result<Message, StorageError> {
+        for lookup in 0..MARKER_LOOKUPS {
+            let found = self
+                .call("find_document_by_marker", || {
+                    self.t.find_document_by_marker(self.channel, marker)
+                })
+                .await?;
+            if let Some(message) = found {
+                return Ok(message);
+            }
+            if lookup + 1 < MARKER_LOOKUPS {
+                let wait = self.cfg.backoff_base * 2u32.pow(lookup + 1);
+                self.sleep(wait.min(self.cfg.backoff_max), true).await?;
+            }
+        }
+        Err(transient(format!(
+            "Telegram reported a duplicate publication but marker {marker} is not searchable yet"
+        )))
+    }
+
     /// Once a publish request is dispatched, wait for its result and retry with the same
     /// Telegram random_id so a lost response cannot turn into a second document.
     async fn publish<F, Fut>(&self, marker: &str, mut f: F) -> Result<Message, StorageError>
@@ -273,15 +299,7 @@ impl<T: Transport> Inner<T> {
                 Err(TgError::Rpc {
                     code: 500, name, ..
                 }) if name == "RANDOM_ID_DUPLICATE" => {
-                    match self.t.find_document_by_marker(self.channel, marker).await {
-                        Ok(Some(message)) => return Ok(message),
-                        Ok(None) => {
-                            return Err(transient(format!(
-                                "Telegram reported a duplicate publication but marker {marker} is not searchable yet"
-                            )));
-                        }
-                        Err(error) => self.recover(&error, &mut st, true).await?,
-                    }
+                    return self.find_published(marker).await;
                 }
                 // A FloodWait response proves Telegram rejected this publication, so it is
                 // safe to cancel the wait and avoid retrying. Transport errors remain
