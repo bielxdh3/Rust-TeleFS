@@ -28,6 +28,7 @@ pub mod settings;
 pub mod start_error;
 pub mod startup;
 pub mod theme;
+pub mod uploads;
 pub mod view;
 pub mod widgets;
 pub mod window;

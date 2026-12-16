@@ -363,6 +363,11 @@ impl FakeAgent {
                     })
                     .collect(),
             }),
+            UploadProgress { .. } => Ok(ResponseBody::UploadProgress { drives: vec![] }),
+            CancelUpload { drive, .. } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::Ack)
+            }
             ListUnverified { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 if s.drives[i].state != DriveState::Mounted {

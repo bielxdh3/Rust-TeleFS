@@ -9,14 +9,15 @@ use crate::forms::{self, AddDriveForm};
 use crate::i18n::{Lang, tr};
 use crate::settings::{ThemeChoice, UiPrefs};
 use crate::tf;
-use crate::{format, phone};
+use crate::{format, phone, uploads::UploadsState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{Duration, Instant};
 use telefs_ipc::protocol::{
     AuthInfo, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState, ErrorCode, Event,
     FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
-    RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, WriteMode,
+    RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, UploadFileState,
+    WriteMode,
 };
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
@@ -30,6 +31,7 @@ pub const TOAST_ERROR: Duration = Duration::from_secs(7);
 pub const LOG_LINES: u32 = 200;
 /// Safety-net refresh of drives and transfers (events normally keep them current).
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
+const UPLOAD_PROGRESS_EVERY: Duration = Duration::from_secs(1);
 /// Delay preference writes until the interface-size slider has settled.
 const ZOOM_SAVE_DELAY: Duration = Duration::from_millis(300);
 /// A QR code that expired this long ago without a replacement offers a manual refresh.
@@ -69,15 +71,17 @@ pub enum Page {
     #[default]
     Drives,
     Transfers,
+    Uploads,
     Backup,
     Settings,
     About,
 }
 
 impl Page {
-    pub const ALL: [Page; 5] = [
+    pub const ALL: [Page; 6] = [
         Page::Drives,
         Page::Transfers,
+        Page::Uploads,
         Page::Backup,
         Page::Settings,
         Page::About,
@@ -87,6 +91,7 @@ impl Page {
         match self {
             Page::Drives => "Drives",
             Page::Transfers => "Transfers",
+            Page::Uploads => "Uploads",
             Page::Backup => "Sync & backup",
             Page::Settings => "Settings",
             Page::About => "Diagnostics",
@@ -301,6 +306,12 @@ pub struct TrayEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Navigate(Page),
+    OpenUploads(DriveId),
+    CancelUpload {
+        drive: DriveId,
+        node: u64,
+        path: String,
+    },
     Reconnect,
     StartAgent,
     // login
@@ -425,6 +436,8 @@ enum Pending {
     Status,
     ListDrives,
     Transfers,
+    UploadProgress,
+    CancelUpload(DriveId, u64),
     AuthStatus,
     Login,
     StartQr,
@@ -492,6 +505,7 @@ pub struct Model {
     pub login: LoginForm,
     pub drives: Vec<DriveInfo>,
     pub transfers: BTreeMap<DriveId, TransferInfo>,
+    pub uploads: UploadsState,
     pub page: Page,
     pub dialog: Option<Dialog>,
     pub toasts: Vec<Toast>,
@@ -514,12 +528,14 @@ pub struct Model {
     pub env: Environment,
     /// The window may close for real (quit), instead of hiding in the tray.
     pub quitting: bool,
+    window_visible: bool,
     pending: HashMap<Tag, Pending>,
     outbox: Vec<(Tag, RequestBody)>,
     effects: Vec<Effect>,
     next_tag: Tag,
     next_toast: u64,
     last_refresh: Instant,
+    last_upload_refresh: Instant,
     zoom_save_at: Option<Instant>,
     agent_start_tried: bool,
     start_error: Option<telefs_ipc::start_error::StartError>,
@@ -566,6 +582,7 @@ impl Model {
             login: LoginForm::default(),
             drives: Vec::new(),
             transfers: BTreeMap::new(),
+            uploads: UploadsState::default(),
             page: Page::default(),
             dialog: None,
             toasts: Vec::new(),
@@ -585,12 +602,14 @@ impl Model {
             prefs,
             env,
             quitting: false,
+            window_visible: true,
             pending: HashMap::new(),
             outbox: Vec::new(),
             effects: Vec::new(),
             next_tag: 1,
             next_toast: 1,
             last_refresh: now,
+            last_upload_refresh: now,
             zoom_save_at: None,
             agent_start_tried: false,
             start_error: None,
@@ -610,6 +629,7 @@ impl Model {
     /// Close the desktop window for an installer update without stopping the background agent.
     pub fn quit_for_update(&mut self) {
         self.quitting = true;
+        self.window_visible = false;
         self.dialog = None;
         self.effects.push(Effect::Quit);
     }
@@ -778,6 +798,13 @@ impl Model {
             self.last_refresh = now;
             self.refresh();
         }
+        if self.window_visible
+            && self.page == Page::Uploads
+            && now.saturating_duration_since(self.last_upload_refresh) >= UPLOAD_PROGRESS_EVERY
+        {
+            self.last_upload_refresh = now;
+            self.load_upload_progress();
+        }
     }
 
     /// Why the agent last failed to start, if it said.
@@ -800,9 +827,21 @@ impl Model {
                 self.request(RequestBody::Status, Pending::Status);
                 self.request(RequestBody::ListDrives, Pending::ListDrives);
                 self.request(RequestBody::Transfers { drive: None }, Pending::Transfers);
+                self.load_upload_progress();
             }
             Incoming::Disconnected { reason } => {
                 self.connection = Connection::Offline { reason };
+                let canceling: Vec<_> = self
+                    .pending
+                    .values()
+                    .filter_map(|pending| match pending {
+                        Pending::CancelUpload(drive, node) => Some((drive.clone(), *node)),
+                        _ => None,
+                    })
+                    .collect();
+                for key in canceling {
+                    self.uploads.canceling.remove(&key);
+                }
                 self.restore_uncertain
                     .extend(self.pending.values().filter_map(|pending| {
                         if let Pending::Restore(id) = pending {
@@ -859,8 +898,39 @@ impl Model {
         match action {
             Action::Navigate(p) => {
                 self.page = p;
+                if p == Page::Uploads {
+                    self.uploads.drive_filter = None;
+                    self.uploads.ensure_selection();
+                    self.last_upload_refresh = self.now;
+                    self.load_upload_progress();
+                }
                 if p == Page::Backup {
                     self.load_sync_data(false);
+                }
+            }
+            Action::OpenUploads(drive) => {
+                self.page = Page::Uploads;
+                self.uploads.drive_filter = Some(drive);
+                self.uploads.ensure_selection();
+                self.last_upload_refresh = self.now;
+                self.load_upload_progress();
+            }
+            Action::CancelUpload { drive, node, path } => {
+                let key = (drive.clone(), node);
+                let active = self.uploads.files.get(&key).is_some_and(|file| {
+                    matches!(
+                        file.state,
+                        UploadFileState::Queued | UploadFileState::Sending
+                    )
+                });
+                if active && self.uploads.canceling.insert(key) {
+                    self.request(
+                        RequestBody::CancelUpload {
+                            drive: drive.clone(),
+                            path,
+                        },
+                        Pending::CancelUpload(drive, node),
+                    );
                 }
             }
             Action::Reconnect => {
@@ -1492,6 +1562,7 @@ impl Model {
                     && !self.prefs.close_to_tray
                 {
                     self.quitting = true;
+                    self.window_visible = false;
                     self.dialog = None;
                     self.effects.push(Effect::Quit);
                 } else if !self.prefs.close_to_tray {
@@ -1499,6 +1570,7 @@ impl Model {
                 } else if !self.prefs.tray_hint_shown {
                     self.dialog = Some(Dialog::CloseHint);
                 } else {
+                    self.window_visible = false;
                     self.effects.push(Effect::HideWindow);
                 }
             }
@@ -1508,14 +1580,20 @@ impl Model {
                     self.dialog = None;
                 }
                 self.save_prefs();
+                self.window_visible = false;
                 self.effects.push(Effect::HideWindow);
             }
             Action::Tray(cmd) => match cmd {
-                TrayCommand::Show => self.effects.push(Effect::ShowWindow),
+                TrayCommand::Show => {
+                    self.window_visible = true;
+                    self.effects.push(Effect::ShowWindow);
+                    self.load_upload_progress();
+                }
                 TrayCommand::OpenDrive(id) => self.act(Action::OpenDrive(id)),
                 TrayCommand::Mount(id) => self.act(Action::Mount(id)),
                 TrayCommand::Unmount(id) => self.act(Action::Unmount(id)),
                 TrayCommand::Unlock(id) => {
+                    self.window_visible = true;
                     self.effects.push(Effect::ShowWindow);
                     self.act(Action::AskUnlock(id));
                 }
@@ -1533,6 +1611,10 @@ impl Model {
     /// New measurements from the platform.
     pub fn set_environment(&mut self, env: Environment) {
         self.env = env;
+    }
+
+    pub fn set_window_visible(&mut self, visible: bool) {
+        self.window_visible = visible;
     }
 
     // --- internals ----------------------------------------------------------------------------
@@ -1644,6 +1726,24 @@ impl Model {
         }
     }
 
+    fn load_upload_progress(&mut self) {
+        if !self.window_visible
+            || self.page != Page::Uploads
+            || self.connection != Connection::Online
+            || !self.logged_in()
+            || self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::UploadProgress))
+        {
+            return;
+        }
+        self.request(
+            RequestBody::UploadProgress { drive: None },
+            Pending::UploadProgress,
+        );
+    }
+
     fn drive_name(&self, id: &str) -> String {
         self.drive(id)
             .map_or_else(|| id.to_owned(), |d| d.name.clone())
@@ -1728,6 +1828,7 @@ impl Model {
             AuthInfo::QrPending { .. } => self.login.qr_requested_at = None,
             AuthInfo::CodeSent | AuthInfo::PasswordRequired { .. } | AuthInfo::Checking => {}
         }
+        self.load_upload_progress();
     }
 
     /// The QR method starts by itself once per visit of the login screen.
@@ -1801,6 +1902,22 @@ impl Model {
                 self.busy.remove(&Busy::Refresh);
                 if let Ok(ResponseBody::Transfers { transfers }) = r {
                     self.transfers = transfers.into_iter().map(|t| (t.drive, t.stats)).collect();
+                }
+            }
+            (Pending::UploadProgress, Ok(ResponseBody::UploadProgress { drives })) => {
+                self.uploads
+                    .update(drives, self.unix_now.saturating_mul(1_000));
+            }
+            (Pending::CancelUpload(drive, node), result) => {
+                self.uploads.canceling.remove(&(drive.clone(), node));
+                match result {
+                    Ok(ResponseBody::Ack) => self.uploads.mark_cancelled(
+                        &drive,
+                        node,
+                        self.unix_now.saturating_mul(1_000),
+                    ),
+                    Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
+                    Ok(_) => {}
                 }
             }
             (Pending::WriteMode(mode, buffer_limit_mb), r) => {
