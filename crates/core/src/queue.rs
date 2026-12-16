@@ -74,6 +74,12 @@ pub struct QueueStats {
     pub obsolete_parts: u64,
 }
 
+/// Longest time one upload attempt may hold its slot. A cut attempt is retried with backoff
+/// like any transient failure; the parts it already recorded stay recorded.
+/// shortcut: one fixed budget for every attempt, so a part slower than this never completes;
+/// budget per part once links that slow are in use.
+pub const ATTEMPT_BUDGET: Duration = Duration::from_secs(3600);
+
 #[derive(Debug, Clone, Copy)]
 pub struct QueueConfig {
     /// First retry delay; doubles per attempt, capped at one hour.

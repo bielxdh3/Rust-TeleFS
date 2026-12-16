@@ -15,7 +15,7 @@ use crate::crypto::{BLOCK_OVERHEAD, BlockCipher, BlockMeta, MasterKey};
 use crate::db::{Db, next_retention_timestamp_tx, now_ms};
 use crate::error::{CoreError, Result, StorageError};
 use crate::path::VPath;
-use crate::queue::{JobInfo, Queue, QueueConfig, QueueStats};
+use crate::queue::{ATTEMPT_BUDGET, JobInfo, Queue, QueueConfig, QueueStats};
 use crate::storage::{RemoteRef, RemoteStorage, UploadId};
 use crate::stream::{CryptCtx, NodeState, PartReader, WriteBufferStats};
 use rusqlite::{Connection, OptionalExtension, Row};
@@ -1143,7 +1143,13 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(node) = self.inner.queue.claim_next()? else {
             return Ok(None);
         };
-        let result = self.upload(node, token).await;
+        let result = match tokio::time::timeout(ATTEMPT_BUDGET, self.upload(node, token)).await {
+            Ok(result) => result,
+            // cut: the journal entry of the part in flight stays, and the job is rescheduled
+            Err(_) => Err(CoreError::Storage(StorageError::transient(
+                "upload attempt exceeded its time budget",
+            ))),
+        };
         let outcome = match result {
             Ok(o) => o,
             Err(e) => {
