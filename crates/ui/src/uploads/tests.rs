@@ -964,6 +964,153 @@ fn the_small_text_is_at_least_thirteen_pixels() {
     }
 }
 
+/// Every circle on the page, including those inside groups of shapes.
+fn circles_in(shape: &egui::Shape, out: &mut Vec<egui::epaint::CircleShape>) {
+    match shape {
+        egui::Shape::Circle(circle) => out.push(*circle),
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| circles_in(shape, out)),
+        _ => {}
+    }
+}
+
+/// The distance between two colours, channel by channel.
+fn colour_distance(a: Color32, b: Color32) -> f32 {
+    let channel = |x: u8, y: u8| f32::from(x) - f32::from(y);
+    (channel(a.r(), b.r()).powi(2) + channel(a.g(), b.g()).powi(2) + channel(a.b(), b.b()).powi(2))
+        .sqrt()
+}
+
+#[test]
+fn the_arc_has_a_point_every_degree_and_more_points_for_a_longer_sweep() {
+    let center = Pos2::new(66.0, 66.0);
+    let radius = 59.0;
+    let quarter = arc_geometry(center, radius, std::f32::consts::FRAC_PI_2);
+    let three_quarters = arc_geometry(center, radius, 3.0 * std::f32::consts::FRAC_PI_2);
+
+    assert!(
+        three_quarters.points.len() >= 3 * quarter.points.len() - 3,
+        "the point count follows the sweep: {} points for 90 degrees, {} for 270",
+        quarter.points.len(),
+        three_quarters.points.len()
+    );
+    for arc in [&quarter, &three_quarters] {
+        for pair in arc.points.windows(2) {
+            let from = (pair[0] - center).angle();
+            let to = (pair[1] - center).angle();
+            let step = (to - from).rem_euclid(std::f32::consts::TAU);
+            let step = step.min(std::f32::consts::TAU - step).to_degrees();
+            assert!(
+                step <= ARC_DEGREES_PER_POINT + 1e-3,
+                "a gap of {step} degrees between two points"
+            );
+        }
+    }
+}
+
+#[test]
+fn both_round_caps_are_drawn_at_the_start_and_the_end_of_the_arc() {
+    let tones = Tones::for_theme(egui::Theme::Dark);
+    let batch = Batch {
+        sent_bytes: 45,
+        total_bytes: 100,
+        active: 1,
+        ..Batch::default()
+    };
+    let mut harness = Harness::builder()
+        .with_size(vec2(200.0, 200.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui(|ui| progress_ring(ui, &tones, &batch, RING_SIZE));
+    harness.run();
+
+    let mut circles = Vec::new();
+    harness
+        .output()
+        .shapes
+        .iter()
+        .for_each(|clipped| circles_in(&clipped.shape, &mut circles));
+    let track = circles
+        .iter()
+        .find(|circle| circle.stroke.width == RING_STROKE)
+        .expect("the track");
+    let (center, radius) = (track.center, track.radius);
+    let sweep = std::f32::consts::TAU * 0.45;
+    for (end, angle) in [
+        ("start", -std::f32::consts::FRAC_PI_2),
+        ("end", -std::f32::consts::FRAC_PI_2 + sweep),
+    ] {
+        let cap = Pos2::new(
+            center.x + radius * angle.cos(),
+            center.y + radius * angle.sin(),
+        );
+        assert!(
+            circles.iter().any(|circle| circle.fill == tones.accent
+                && circle.radius == RING_STROKE / 2.0
+                && (circle.center - cap).length() < 0.5),
+            "no round cap at the {end} of the arc, expected near {cap:?}"
+        );
+    }
+}
+
+#[test]
+fn the_monotone_curve_stays_within_the_values_of_its_neighbours() {
+    let values: [f32; 7] = [0.0, 0.8, 0.1, 0.9, 0.4, 0.4, 0.0];
+    let per_segment = 10;
+    let curve = monotone_curve(&values, per_segment);
+
+    assert_eq!(curve.len(), (values.len() - 1) * per_segment + 1);
+    for (segment, pair) in values.windows(2).enumerate() {
+        let (low, high) = (pair[0].min(pair[1]), pair[0].max(pair[1]));
+        for value in &curve[segment * per_segment..=(segment + 1) * per_segment] {
+            assert!(
+                *value >= low - 1e-5 && *value <= high + 1e-5,
+                "{value} overshoots the neighbours {low} and {high}"
+            );
+        }
+    }
+    assert!(
+        curve.iter().all(|value| *value >= 0.0),
+        "the curve dips below zero"
+    );
+}
+
+#[test]
+fn a_step_rises_over_a_bucket_without_a_vertical_segment() {
+    let step: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let curve = monotone_curve(&step, CHART_SUBSAMPLES);
+
+    // A curve that starts and ends flat climbs at most 1.5 times the step over one bucket, so no
+    // sample may jump by more than that share of one bucket.
+    let largest_jump = curve
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        largest_jump <= 1.5 / CHART_SUBSAMPLES as f32 + 1e-4,
+        "the step is a cliff: one sample jumps {largest_jump}"
+    );
+    let rising = curve
+        .iter()
+        .filter(|value| **value > 0.05 && **value < 0.95)
+        .count();
+    assert!(
+        rising >= CHART_SUBSAMPLES / 2,
+        "the rise covers only {rising} samples"
+    );
+}
+
+#[test]
+fn the_ring_track_is_softer_than_the_arc() {
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        let tones = Tones::for_theme(theme);
+        assert!(
+            colour_distance(tones.track, tones.card) < colour_distance(tones.accent, tones.card),
+            "{theme:?}: the track contrasts with the card as much as the arc does"
+        );
+    }
+}
+
 #[test]
 fn cancel_upload_action_sends_the_ipc_cancel_request_for_the_selected_file() {
     let now = std::time::Instant::now();

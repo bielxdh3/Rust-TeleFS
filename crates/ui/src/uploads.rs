@@ -6,7 +6,7 @@ use crate::model::Action;
 use crate::theme;
 use crate::widgets::{self, Kind};
 use egui::accesskit::Role;
-use egui::epaint::RectShape;
+use egui::epaint::{Mesh, RectShape};
 use egui::{
     Align, Align2, Color32, CornerRadius, Frame, Label, Layout, Margin, Painter, Pos2, Rect,
     RichText, Sense, Shape, Stroke, StrokeKind, Theme, Ui, WidgetInfo, vec2,
@@ -32,6 +32,10 @@ const RING_STROKE: f32 = 14.0;
 /// Ring and text side by side need this much width; narrower cards stack them.
 const RING_TEXT_MIN: f32 = RING_SIZE + 16.0 + 170.0;
 const CHART_HEIGHT: f32 = 84.0;
+/// Samples per five-second bucket along the speed curve.
+const CHART_SUBSAMPLES: usize = 8;
+/// Width of the speed line, in pixels.
+const CHART_LINE_WIDTH: f32 = 2.25;
 const PART_HEIGHT: f32 = 10.0;
 const PART_GAP: f32 = 3.0;
 const PART_MIN_WIDTH: f32 = 10.0;
@@ -474,6 +478,7 @@ pub struct Tones {
     pub success_fill: Color32,
     pub success_line: Color32,
     pub queued: Color32,
+    pub track: Color32,
     pub waiting: Color32,
     pub danger: Color32,
     pub danger_fill: Color32,
@@ -501,6 +506,7 @@ impl Tones {
                 success_fill: rgb(0x17, 0x34, 0x26),
                 success_line: rgb(0x2F, 0x6B, 0x4E),
                 queued: rgb(0x2A, 0x31, 0x3B),
+                track: rgb(0x22, 0x28, 0x31),
                 waiting: rgb(0x3A, 0x42, 0x50),
                 danger: theme::DARK.danger,
                 danger_fill: theme::DARK.danger_soft,
@@ -520,6 +526,7 @@ impl Tones {
                 success_fill: theme::LIGHT.success_soft,
                 success_line: theme::LIGHT.success,
                 queued: theme::LIGHT.surface_alt,
+                track: theme::LIGHT.surface_alt,
                 waiting: theme::LIGHT.border,
                 danger: theme::LIGHT.danger,
                 danger_fill: theme::LIGHT.danger_soft,
@@ -1019,6 +1026,95 @@ fn sent_of_total(sent: u64, total: u64) -> String {
     )
 }
 
+/// Points per degree of the progress arc: one every degree keeps it smooth at this size.
+const ARC_DEGREES_PER_POINT: f32 = 1.0;
+
+/// The centre line of the progress arc, from the top of the ring clockwise through `sweep`
+/// radians, and the centres of its two round caps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArcGeometry {
+    pub points: Vec<Pos2>,
+    pub start_cap: Pos2,
+    pub end_cap: Pos2,
+}
+
+pub fn arc_geometry(center: Pos2, radius: f32, sweep: f32) -> ArcGeometry {
+    let start = -std::f32::consts::FRAC_PI_2;
+    let segments = ((sweep.to_degrees() / ARC_DEGREES_PER_POINT).ceil() as usize).max(1);
+    let points: Vec<Pos2> = (0..=segments)
+        .map(|index| {
+            let angle = start + sweep * index as f32 / segments as f32;
+            Pos2::new(
+                center.x + radius * angle.cos(),
+                center.y + radius * angle.sin(),
+            )
+        })
+        .collect();
+    let start_cap = points[0];
+    let end_cap = points[points.len() - 1];
+    ArcGeometry {
+        points,
+        start_cap,
+        end_cap,
+    }
+}
+
+/// Monotone cubic interpolation (Fritsch-Carlson) between evenly spaced values: `per_segment`
+/// samples for each gap, then the last value. The curve follows the data without overshooting
+/// its neighbours, so it never dips below zero for non-negative values.
+pub fn monotone_curve(values: &[f32], per_segment: usize) -> Vec<f32> {
+    let Some(&last) = values.last() else {
+        return Vec::new();
+    };
+    if values.len() < 2 || per_segment == 0 {
+        return values.to_vec();
+    }
+    let segments = values.len() - 1;
+    let delta: Vec<f32> = values.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    // Tangents: flat where the data turns, the average of the two gaps elsewhere.
+    let mut slope = vec![delta[0]];
+    slope.extend(delta.windows(2).map(|pair| {
+        if pair[0] * pair[1] <= 0.0 {
+            0.0
+        } else {
+            (pair[0] + pair[1]) / 2.0
+        }
+    }));
+    slope.push(delta[segments - 1]);
+    // Clamp the tangents so that no segment overshoots its neighbours.
+    for (index, &gap) in delta.iter().enumerate() {
+        if gap.abs() <= 1e-12 {
+            slope[index] = 0.0;
+            slope[index + 1] = 0.0;
+            continue;
+        }
+        let a = slope[index] / gap;
+        let b = slope[index + 1] / gap;
+        let length = a * a + b * b;
+        if length > 9.0 {
+            let tau = 3.0 / length.sqrt();
+            slope[index] = tau * a * gap;
+            slope[index + 1] = tau * b * gap;
+        }
+    }
+    let mut curve = Vec::with_capacity(segments * per_segment + 1);
+    for (pair, tangents) in values.windows(2).zip(slope.windows(2)) {
+        let (y0, y1, m0, m1) = (pair[0], pair[1], tangents[0], tangents[1]);
+        for step in 0..per_segment {
+            let t = step as f32 / per_segment as f32;
+            let (t2, t3) = (t * t, t * t * t);
+            curve.push(
+                (2.0 * t3 - 3.0 * t2 + 1.0) * y0
+                    + (t3 - 2.0 * t2 + t) * m0
+                    + (3.0 * t2 - 2.0 * t3) * y1
+                    + (t3 - t2) * m1,
+            );
+        }
+    }
+    curve.push(last);
+    curve
+}
+
 fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let center = rect.center();
@@ -1032,19 +1128,20 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
                 (u128::from(batch.sent_bytes.min(batch.total_bytes)) * 100
                     / u128::from(batch.total_bytes)) as u32
             };
-            painter.circle_stroke(center, radius, Stroke::new(RING_STROKE, tones.queued));
+            // The track and the arc share the radius and the width, so no edge peeks out.
+            painter.circle_stroke(center, radius, Stroke::new(RING_STROKE, tones.track));
             if percent > 0 {
                 let sweep = std::f32::consts::TAU * percent as f32 / 100.0;
-                let points = (0..=48)
-                    .map(|index| {
-                        let angle = -std::f32::consts::FRAC_PI_2 + sweep * index as f32 / 48.0;
-                        Pos2::new(
-                            center.x + radius * angle.cos(),
-                            center.y + radius * angle.sin(),
-                        )
-                    })
-                    .collect();
-                painter.add(Shape::line(points, Stroke::new(RING_STROKE, tones.accent)));
+                let arc = arc_geometry(center, radius, sweep);
+                // One smooth anti-aliased path along the centre line, then round caps: discs of
+                // half the stroke width at its two ends, in the same colour.
+                painter.add(Shape::line(
+                    arc.points,
+                    Stroke::new(RING_STROKE, tones.accent),
+                ));
+                for cap in [arc.start_cap, arc.end_cap] {
+                    painter.circle_filled(cap, RING_STROKE / 2.0, tones.accent);
+                }
             }
             painter.text(
                 center,
@@ -1113,35 +1210,50 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64) 
         ],
         Stroke::new(1.0, tones.card_border),
     );
+    // Five-second averages joined by a monotone curve: a rise eases in over a bucket instead of
+    // standing up as a cliff, and the curve never overshoots the averages.
     let buckets = history.bucket_averages(now_ms);
-    let peak = buckets.iter().flatten().copied().max().unwrap_or(0).max(1) as f32;
-    let last = (buckets.len() - 1).max(1) as f32;
-    let points: Vec<Pos2> = buckets
+    let values: Vec<f32> = buckets
+        .iter()
+        .map(|value| value.unwrap_or(0) as f32)
+        .collect();
+    let peak = values.iter().copied().fold(0.0_f32, f32::max).max(1.0);
+    let normalized: Vec<f32> = values.iter().map(|value| value / peak).collect();
+    let curve = monotone_curve(&normalized, CHART_SUBSAMPLES);
+    let last = (curve.len() - 1).max(1) as f32;
+    let points: Vec<Pos2> = curve
         .iter()
         .enumerate()
         .map(|(index, value)| {
             let x = plot.left() + plot.width() * index as f32 / last;
-            let y = plot.bottom() - plot.height() * (value.unwrap_or(0) as f32 / peak);
-            Pos2::new(x, y)
+            Pos2::new(x, plot.bottom() - plot.height() * value)
         })
         .collect();
-    let fill =
-        Color32::from_rgba_unmultiplied(tones.accent.r(), tones.accent.g(), tones.accent.b(), 64);
-    for pair in points.windows(2) {
-        painter.add(Shape::convex_polygon(
-            vec![
-                pair[0],
-                pair[1],
-                Pos2::new(pair[1].x, plot.bottom()),
-                Pos2::new(pair[0].x, plot.bottom()),
-            ],
-            fill,
-            Stroke::NONE,
+    // The area fades from the line down to the baseline: one mesh with a colour per vertex.
+    let top = fade(tones.accent, 96);
+    let bottom = fade(tones.accent, 0);
+    let mut area = Mesh::default();
+    for point in &points {
+        area.colored_vertex(*point, top);
+        area.colored_vertex(Pos2::new(point.x, plot.bottom()), bottom);
+    }
+    for index in 0..points.len().saturating_sub(1) {
+        let first = (2 * index) as u32;
+        area.add_triangle(first, first + 1, first + 2);
+        area.add_triangle(first + 1, first + 3, first + 2);
+    }
+    painter.add(Shape::mesh(area));
+    if points.len() > 1 {
+        painter.add(Shape::line(
+            points,
+            Stroke::new(CHART_LINE_WIDTH, tones.accent),
         ));
     }
-    if points.len() > 1 {
-        painter.add(Shape::line(points, Stroke::new(2.0, tones.accent)));
-    }
+}
+
+/// The colour at another alpha, for fading an area down to nothing.
+fn fade(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
 fn activity_card(ui: &mut Ui, tones: &Tones, counts: ActivityCounts, height: CardHeight) -> f32 {
