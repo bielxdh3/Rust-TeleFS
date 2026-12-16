@@ -33,6 +33,15 @@ fn spawn_writer(fx: &Fx, total: u64) -> tokio::task::JoinHandle<telefs_core::err
     })
 }
 
+/// Eight upload connections need eight parts in flight (8 x 16 chunks of 512 KiB).
+#[test]
+fn the_default_keeps_eight_parts_in_flight() {
+    assert_eq!(
+        telefs_core::volume::VolumeConfig::default().max_remote_concurrency,
+        8
+    );
+}
+
 #[tokio::test]
 async fn parts_of_one_file_upload_in_parallel_up_to_the_concurrency() {
     let fx = Fx::with_config(config_for(8, 4));

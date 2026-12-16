@@ -191,6 +191,74 @@ async fn chunks_spread_over_four_connections_upload_about_four_times_faster() {
     assert!(four * 3.0 < one, "one {one:.1}s vs four {four:.1}s");
 }
 
+/// Eight connections carry a part about twice as fast as four (the same cap per connection).
+#[tokio::test(start_paused = true)]
+async fn eight_connections_upload_about_twice_as_fast_as_four() {
+    async fn seconds(lanes: usize) -> f64 {
+        let (t, s) = setup();
+        t.set_latency(Duration::from_millis(300));
+        t.set_connection_cap(lanes, 1024 * 1024);
+        let start = tokio::time::Instant::now();
+        put(&s, &data(32 * 1024 * 1024)).await;
+        start.elapsed().as_secs_f64()
+    }
+    let (four, eight) = (seconds(4).await, seconds(8).await);
+    eprintln!("four connections {four:.1}s, eight connections {eight:.1}s");
+    assert!(eight * 1.7 < four, "four {four:.1}s vs eight {eight:.1}s");
+}
+
+/// Sixteen connections carry the 8 parts the volume sends at once about twice as fast as eight
+/// (the same cap per connection).
+#[tokio::test(start_paused = true)]
+async fn sixteen_connections_upload_about_twice_as_fast_as_eight() {
+    async fn seconds(lanes: usize) -> f64 {
+        let (t, s) = setup();
+        t.set_latency(Duration::from_millis(300));
+        t.set_connection_cap(lanes, 1024 * 1024);
+        let s = Arc::new(s);
+        let start = tokio::time::Instant::now();
+        let mut parts = Vec::new();
+        for _ in 0..8 {
+            let s = s.clone();
+            parts.push(tokio::spawn(async move {
+                put(&s, &data(8 * 1024 * 1024)).await;
+            }));
+        }
+        for p in parts {
+            p.await.unwrap();
+        }
+        start.elapsed().as_secs_f64()
+    }
+    let (eight, sixteen) = (seconds(8).await, seconds(16).await);
+    eprintln!("eight connections {eight:.1}s, sixteen connections {sixteen:.1}s");
+    assert!(
+        sixteen * 1.7 < eight,
+        "eight {eight:.1}s vs sixteen {sixteen:.1}s"
+    );
+}
+
+/// Memory held by chunks in flight is bounded: parts in flight times the window of 16 chunks
+/// of 512 KiB (8 MiB per part, 64 MiB for the 8 parts the volume sends at once).
+#[tokio::test(start_paused = true)]
+async fn chunks_in_flight_stay_within_parts_times_the_window() {
+    let (t, s) = setup();
+    t.set_latency(Duration::from_millis(100));
+    let s = Arc::new(s);
+    let mut parts = Vec::new();
+    for _ in 0..8 {
+        let s = s.clone();
+        parts.push(tokio::spawn(async move {
+            put(&s, &data(20 * 512 * 1024)).await;
+        }));
+    }
+    for p in parts {
+        p.await.unwrap();
+    }
+    let peak = t.max_in_flight("save_file_part");
+    assert!(peak <= 8 * 16, "{peak} chunks in flight");
+    assert!(peak >= 8 * 16 - 8, "the parts did not overlap: {peak}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn flood_wait_is_slept_then_retried() {
     let (t, s) = setup();
