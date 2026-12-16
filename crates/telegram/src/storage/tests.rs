@@ -811,6 +811,39 @@ async fn a_marker_that_stays_unindexed_gives_up_after_a_few_lookups_with_a_trans
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_copied_marker_with_the_same_size_is_not_taken_for_our_publication() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    let bytes = data(100);
+    let id = UploadId::new_random().unwrap();
+    let marker = format!("tfspub{}", hex(id.as_bytes()));
+    // a copy of our marker, same size, different identity; it is older than the real document
+    let copy = t.seed_captioned_document(
+        channel.id,
+        &format!(
+            "{CAPTION_TAG} kind=part id=0000000000000000 b3={} {marker}",
+            "00".repeat(32)
+        ),
+        vec![0xAB; 100],
+    );
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+
+    let remote = s.put_part_with_id(id, 100, &bytes[..]).await.unwrap();
+
+    let (_, accepted) = decode_ref(&remote).unwrap();
+    assert_ne!(
+        accepted, copy,
+        "a copy must not be taken for our publication"
+    );
+    assert_eq!(t.document_bytes(channel.id, accepted).unwrap(), bytes);
+    assert!(
+        t.message_text(channel.id, copy).is_some(),
+        "an unproven document is never deleted"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_marker_lookup_that_never_answers_is_bounded_and_sent_again() {
     let (t, s, _) = setup_with(StorageConfig::default());
     let channel = s.channel();

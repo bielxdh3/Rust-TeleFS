@@ -255,16 +255,25 @@ impl<T: Transport> Inner<T> {
     async fn find_published(
         &self,
         channel: ChannelRef,
-        marker: &str,
+        expect: &Publication<'_>,
     ) -> Result<Message, StorageError> {
         for lookup in 0..MARKER_LOOKUPS {
             let found = self
                 .call("find_document_by_marker", || {
-                    self.t.find_document_by_marker(channel, marker)
+                    self.t.find_document_by_marker(channel, expect.marker)
                 })
                 .await?;
-            if let Some(message) = found {
-                return Ok(message);
+            // Only a document whose whole caption and size are ours is taken. Others carrying
+            // the marker word are left alone: they are not proven to be ours, so never deleted.
+            if let Some(message) = found.iter().find(|m| expect.is_ours(m)) {
+                return Ok(message.clone());
+            }
+            for other in found.iter().filter(|m| !expect.is_ours(m)) {
+                tracing::warn!(
+                    "message {} carries marker {} but not our caption; left alone",
+                    other.id,
+                    expect.marker
+                );
             }
             if lookup + 1 < MARKER_LOOKUPS {
                 let wait = self.cfg.backoff_base * 2u32.pow(lookup + 1);
@@ -272,7 +281,8 @@ impl<T: Transport> Inner<T> {
             }
         }
         Err(transient(format!(
-            "Telegram reported a duplicate publication but marker {marker} is not searchable yet"
+            "Telegram reported a duplicate publication but marker {} is not searchable yet",
+            expect.marker
         )))
     }
 
@@ -281,10 +291,15 @@ impl<T: Transport> Inner<T> {
     async fn settle_cancelled(
         &self,
         channel: ChannelRef,
-        marker: &str,
+        expect: &Publication<'_>,
     ) -> Result<Message, StorageError> {
-        let lookup = self.t.find_document_by_marker(channel, marker);
-        if let Ok(Ok(Some(message))) = tokio::time::timeout(self.cfg.call_timeout, lookup).await {
+        let lookup = self.t.find_document_by_marker(channel, expect.marker);
+        let found = tokio::time::timeout(self.cfg.call_timeout, lookup)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        if let Some(message) = found.into_iter().find(|m| expect.is_ours(m)) {
             return Ok(message);
         }
         Err(transient("cancelled"))
@@ -295,7 +310,7 @@ impl<T: Transport> Inner<T> {
     async fn publish<F, Fut>(
         &self,
         channel: ChannelRef,
-        marker: &str,
+        expect: &Publication<'_>,
         mut f: F,
     ) -> Result<Message, StorageError>
     where
@@ -305,10 +320,11 @@ impl<T: Transport> Inner<T> {
         if self.cancel.is_cancelled() {
             return Err(transient("cancelled"));
         }
+        let marker = expect.marker;
         let mut st = Retry::default();
         loop {
             if self.cancel.is_cancelled() {
-                return self.settle_cancelled(channel, marker).await;
+                return self.settle_cancelled(channel, expect).await;
             }
             let timeout = self.cfg.publish_timeout;
             let attempt = tokio::select! {
@@ -317,7 +333,7 @@ impl<T: Transport> Inner<T> {
                 result = tokio::time::timeout(timeout, f()) => Some(result),
             };
             let Some(attempt) = attempt else {
-                return self.settle_cancelled(channel, marker).await;
+                return self.settle_cancelled(channel, expect).await;
             };
             let result = match attempt {
                 Ok(result) => result,
@@ -336,14 +352,14 @@ impl<T: Transport> Inner<T> {
                 Err(TgError::Rpc {
                     code: 500, name, ..
                 }) if name == "RANDOM_ID_DUPLICATE" => {
-                    return self.find_published(channel, marker).await;
+                    return self.find_published(channel, expect).await;
                 }
                 // Cancelling a wait is safe: a publication that was accepted is found by its
                 // marker afterwards, and nothing is sent again.
                 Err(error) => {
                     if let Err(e) = self.recover(&error, &mut st, true).await {
                         if self.cancel.is_cancelled() {
-                            return self.settle_cancelled(channel, marker).await;
+                            return self.settle_cancelled(channel, expect).await;
                         }
                         return Err(e);
                     }
@@ -458,6 +474,25 @@ async fn upload_part<T: Transport>(
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// What a publication we sent must look like once Telegram stores it. A marker word alone
+/// proves nothing: anyone can copy it into a caption, so a candidate is ours only when its whole
+/// caption and its size match.
+struct Publication<'a> {
+    marker: &'a str,
+    caption: &'a str,
+    len: u64,
+}
+
+impl Publication<'_> {
+    fn is_ours(&self, message: &Message) -> bool {
+        message.doc.as_ref().is_some_and(|doc| doc.size == self.len)
+            && message
+                .text
+                .split_ascii_whitespace()
+                .eq(self.caption.split_ascii_whitespace())
+    }
 }
 
 fn stable_upload_value(id: UploadId, purpose: &str) -> i64 {
@@ -674,8 +709,13 @@ impl<T: Transport> TelegramStorage<T> {
             name: &name,
             caption: &caption,
         };
+        let expect = Publication {
+            marker: &marker,
+            caption: &caption,
+            len,
+        };
         let msg = inner
-            .publish(channel, &marker, || inner.t.send_document(up))
+            .publish(channel, &expect, || inner.t.send_document(up))
             .await?;
         match &msg.doc {
             Some(doc) if doc.size == len => {
@@ -884,20 +924,21 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
             channels.extend(routed);
         }
         for channel in channels {
-            let message = self
+            let found = self
                 .inner
                 .call("find_document_by_marker", || {
                     self.inner.t.find_document_by_marker(channel, &marker)
                 })
                 .await?;
-            match message {
-                Some(message) if message.doc.is_some() => {
-                    return Ok(Some(encode_ref(channel, message.id)));
+            // Only a part's own caption counts. This lookup does not know the part's size or
+            // hash, so it cannot check them the way a publication does.
+            if let Some(message) = found.into_iter().find(|m| {
+                m.doc.is_some() && {
+                    let mut words = m.text.split_ascii_whitespace();
+                    words.next() == Some(CAPTION_TAG) && words.next() == Some("kind=part")
                 }
-                Some(_) => {
-                    return Err(permanent("upload identity marker points to a non-document"));
-                }
-                None => {}
+            }) {
+                return Ok(Some(encode_ref(channel, message.id)));
             }
         }
         Err(transient(format!(

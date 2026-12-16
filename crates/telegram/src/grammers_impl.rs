@@ -1329,7 +1329,7 @@ impl Transport for GrammersTransport {
         &self,
         channel: ChannelRef,
         marker: &str,
-    ) -> TgResult<Option<Message>> {
+    ) -> TgResult<Vec<Message>> {
         let r = self
             .client
             .invoke(&tl::functions::messages::Search {
@@ -1354,13 +1354,14 @@ impl Transport for GrammersTransport {
         Ok(messages_of(r)
             .into_iter()
             .filter_map(message_from)
-            .find(|message| {
+            .filter(|message| {
                 message.doc.is_some()
                     && message
                         .text
                         .split_ascii_whitespace()
                         .any(|word| word == marker)
-            }))
+            })
+            .collect())
     }
 
     async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {
