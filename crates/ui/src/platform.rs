@@ -35,7 +35,7 @@ mod clipboard_writer_tests {
 mod windows_clipboard_tests {
     use super::*;
     use windows_sys::Win32::System::DataExchange::{EmptyClipboard, EnumClipboardFormats};
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
 
     struct ClearClipboardOnDrop {
         owner: windows_sys::Win32::Foundation::HWND,
@@ -53,7 +53,8 @@ mod windows_clipboard_tests {
 
     #[test]
     fn windows_clipboard_round_trips_unicode_text_when_available() {
-        let owner = unsafe { GetActiveWindow() };
+        // A test process has no active window, so the desktop window stands in as clipboard owner.
+        let owner = unsafe { GetDesktopWindow() };
         if owner.is_null() {
             eprintln!("skipping Windows clipboard test: no clipboard window is available");
             return;
