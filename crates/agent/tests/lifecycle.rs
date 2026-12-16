@@ -442,6 +442,102 @@ async fn manual_unmount_reports_and_keeps_ram_if_disk_fallback_fails() {
 }
 
 #[tokio::test]
+async fn upload_progress_reports_confirmed_and_total_parts_while_publication_is_pending() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Progress", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    fx.transport.close_gate("send_document");
+    write_file(&volume, "/notes.txt", &vec![0x5a; 600_000]).await;
+    eventually("the final document publication to be in flight", || async {
+        fx.transport.in_flight("send_document") > 0
+    })
+    .await;
+
+    let sending = ok(
+        &fx.agent,
+        RequestBody::UploadProgress {
+            drive: Some(drive.id.clone()),
+        },
+    )
+    .await;
+    fx.transport.open_gate("send_document");
+    settled(&fx.agent, &drive.id).await;
+    let confirmed = ok(
+        &fx.agent,
+        RequestBody::UploadProgress {
+            drive: Some(drive.id.clone()),
+        },
+    )
+    .await;
+    fx.agent.shutdown().await;
+
+    let ResponseBody::UploadProgress { drives } = sending else {
+        panic!("expected per-drive upload progress");
+    };
+    assert_eq!(drives.len(), 1);
+    assert_eq!(drives[0].files.len(), 1);
+    let upload = &drives[0].files[0];
+    assert_eq!(upload.name, "notes.txt");
+    assert_eq!(upload.size, 600_000);
+    assert_eq!(upload.total_parts, 1);
+    assert_eq!(upload.confirmed_parts, 0);
+    assert_eq!(upload.in_flight_parts, 1);
+    assert_eq!(upload.state, UploadFileState::Sending);
+
+    let ResponseBody::UploadProgress { drives } = confirmed else {
+        panic!("expected per-drive upload progress after confirmation");
+    };
+    let upload = &drives[0].files[0];
+    assert_eq!(upload.total_parts, 1);
+    assert_eq!(upload.confirmed_parts, 1);
+    assert_eq!(upload.in_flight_parts, 0);
+    assert_eq!(upload.state, UploadFileState::Confirmed);
+}
+
+#[tokio::test]
+async fn cancel_upload_uses_the_volume_delete_path_for_a_sending_file() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Cancel", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    fx.transport.close_gate("save_file_part");
+    write_file(&volume, "/cancel-me.txt", &vec![0x44; 128_000]).await;
+    eventually("a Telegram part upload to be in flight", || async {
+        fx.transport.in_flight("save_file_part") > 0
+    })
+    .await;
+
+    let result = fx
+        .agent
+        .handle(RequestBody::CancelUpload {
+            drive: drive.id.clone(),
+            path: "/cancel-me.txt".into(),
+        })
+        .await;
+    let progress = ok(
+        &fx.agent,
+        RequestBody::UploadProgress {
+            drive: Some(drive.id.clone()),
+        },
+    )
+    .await;
+    fx.transport.open_gate("save_file_part");
+    fx.agent.shutdown().await;
+
+    assert_eq!(result.unwrap(), ResponseBody::Ack);
+    assert!(volume.stat("/cancel-me.txt").is_err());
+    let ResponseBody::UploadProgress { drives } = progress else {
+        panic!("expected cancelled uploads to stay in the session progress");
+    };
+    assert_eq!(drives[0].files.len(), 1);
+    assert_eq!(drives[0].files[0].name, "cancel-me.txt");
+    assert_eq!(drives[0].files[0].state, UploadFileState::Cancelled);
+}
+
+#[tokio::test]
 async fn start_add_mount_write_upload_snapshot_shutdown() {
     let fx = fixture(fast(), true).await;
     let ResponseBody::Status(s) = ok(&fx.agent, RequestBody::Status).await else {

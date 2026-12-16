@@ -203,6 +203,15 @@ pub enum RequestBody {
     Transfers {
         drive: Option<DriveId>,
     },
+    /// Read the upload jobs and part-level progress for mounted drives.
+    UploadProgress {
+        drive: Option<DriveId>,
+    },
+    /// Cancel a queued or active upload by deleting its drive entry.
+    CancelUpload {
+        drive: DriveId,
+        path: String,
+    },
     ListUnverified {
         drive: DriveId,
     },
@@ -433,7 +442,24 @@ impl RequestBody {
                     Ok(())
                 }
             }
-            Transfers { drive } => drive.as_deref().map_or(Ok(()), d),
+            Transfers { drive } | UploadProgress { drive } => drive.as_deref().map_or(Ok(()), d),
+            CancelUpload { drive, path } => {
+                d(drive)?;
+                s("path", path, MAX_STRING)?;
+                let mut components = path.split('/');
+                if !path.starts_with('/')
+                    || path == "/"
+                    || components.next() != Some("")
+                    || components.any(|part| part.is_empty() || part == "." || part == "..")
+                {
+                    Err(
+                        "upload path must be a non-root absolute path without dot components"
+                            .into(),
+                    )
+                } else {
+                    Ok(())
+                }
+            }
             ResolveUnverified { drive, path, .. } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)
@@ -647,6 +673,52 @@ pub struct DriveTransfers {
     pub stats: TransferInfo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadFileState {
+    Queued,
+    Sending,
+    Confirmed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadFileProgress {
+    /// Stable catalog node id, unique for the lifetime of the catalog.
+    pub node: u64,
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub part_size_bytes: u64,
+    pub total_parts: u32,
+    pub confirmed_parts: u32,
+    pub in_flight_parts: u32,
+    /// The last upload-job transition time; for an active job this is its claim time.
+    pub started_at_ms: Option<i64>,
+    /// Time the job was confirmed, when known from the catalog.
+    pub finished_at_ms: Option<i64>,
+    /// Confirmed and dispatched in-flight part bytes, capped at `size`.
+    pub bytes_sent: u64,
+    pub state: UploadFileState,
+    pub retries: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadThroughputSample {
+    pub sampled_at_ms: i64,
+    pub bytes_per_sec: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveUploadProgress {
+    pub drive: DriveId,
+    pub stats: TransferInfo,
+    pub files: Vec<UploadFileProgress>,
+    pub sample: UploadThroughputSample,
+    pub confirmed_today: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheInfo {
     pub cache_limit: u64,
@@ -672,6 +744,9 @@ pub enum ResponseBody {
     Auth(AuthInfo),
     Transfers {
         transfers: Vec<DriveTransfers>,
+    },
+    UploadProgress {
+        drives: Vec<DriveUploadProgress>,
     },
     Unverified {
         paths: Vec<String>,
@@ -1234,5 +1309,75 @@ mod wire_tests {
                 "{e:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod upload_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn upload_progress_and_cancel_upload_messages_round_trip() {
+        let progress: RequestBody =
+            serde_json::from_str(r#"{"type":"upload_progress","drive":"d1"}"#).unwrap();
+        assert!(progress.validate().is_ok());
+        assert_eq!(
+            serde_json::from_str::<RequestBody>(&serde_json::to_string(&progress).unwrap())
+                .unwrap(),
+            progress
+        );
+
+        let cancel: RequestBody =
+            serde_json::from_str(r#"{"type":"cancel_upload","drive":"d1","path":"/notes.txt"}"#)
+                .unwrap();
+        assert!(cancel.validate().is_ok());
+        assert_eq!(
+            serde_json::from_str::<RequestBody>(&serde_json::to_string(&cancel).unwrap()).unwrap(),
+            cancel
+        );
+        assert!(
+            RequestBody::CancelUpload {
+                drive: "d1".into(),
+                path: "/../notes.txt".into(),
+            }
+            .validate()
+            .is_err()
+        );
+
+        let response: ResponseBody = serde_json::from_value(serde_json::json!({
+            "type": "upload_progress",
+            "drives": [{
+                "drive": "d1",
+                "stats": TransferInfo::default(),
+                "files": [{
+                    "node": 7,
+                    "path": "/notes.txt",
+                    "name": "notes.txt",
+                    "size": 104,
+                    "part_size_bytes": 64,
+                    "total_parts": 2,
+                    "confirmed_parts": 1,
+                    "in_flight_parts": 1,
+                    "started_at_ms": 1000,
+                    "finished_at_ms": null,
+                    "bytes_sent": 104,
+                    "state": "sending",
+                    "retries": 0,
+                }],
+                "sample": {"sampled_at_ms": 2000, "bytes_per_sec": 42},
+                "confirmed_today": 1,
+            }],
+        }))
+        .unwrap();
+        let ResponseBody::UploadProgress { drives } = &response else {
+            panic!("expected the upload progress response");
+        };
+        assert_eq!(drives[0].files[0].confirmed_parts, 1);
+        assert_eq!(drives[0].sample.bytes_per_sec, 42);
+        assert_eq!(
+            serde_json::from_str::<ResponseBody>(&serde_json::to_string(&response).unwrap())
+                .unwrap(),
+            response
+        );
     }
 }

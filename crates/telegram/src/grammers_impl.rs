@@ -356,7 +356,7 @@ async fn settle_import(
 /// Extra connections (own senders to the home data centre) that only carry file chunks, the way
 /// official clients keep separate upload connections: one connection is capped by Telegram, so
 /// chunks of a large part are spread over several (see [`crate::lanes`]).
-const UPLOAD_SENDERS: usize = crate::lanes::UPLOAD_CONNECTIONS - 1;
+const UPLOAD_SENDERS: usize = crate::lanes::MAX_UPLOAD_CONNECTIONS - 1;
 
 /// A private copy of the session for one upload sender, or `None` while the home data centre
 /// has no authorization key (not signed in): an upload sender must never create a key of its own.
@@ -394,6 +394,8 @@ pub struct GrammersTransport {
     uploaders: Mutex<Option<UploadLanes>>,
     /// Which upload senders are parked after a flood wait or a connection error.
     lanes: crate::lanes::LaneBoard,
+    upload_control: crate::lanes::UploadController,
+    upload_control_update: Mutex<()>,
     api_id: i32,
     session: Arc<MemSession>,
     secrets: Arc<dyn SecretStore>,
@@ -427,6 +429,8 @@ impl GrammersTransport {
             client,
             uploaders: Mutex::new(None),
             lanes: crate::lanes::LaneBoard::new(UPLOAD_SENDERS),
+            upload_control: crate::lanes::UploadController::default(),
+            upload_control_update: Mutex::new(()),
             api_id,
             session,
             secrets,
@@ -503,6 +507,33 @@ impl GrammersTransport {
             .take()
         {
             lanes.quit();
+        }
+    }
+
+    fn note_upload_failure(&self, error: &TgError) {
+        let _update = self
+            .upload_control_update
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if crate::lanes::park_for(error).is_some()
+            && let Some((old, new)) = self.upload_control.failed()
+        {
+            self.lanes.set_connections(new);
+            crate::lanes::log_connection_change(old, new, &format!("{error}"));
+        }
+    }
+
+    fn note_upload_success(&self, bytes: usize, started: std::time::Instant) {
+        let _update = self
+            .upload_control_update
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((old, new)) =
+            self.upload_control
+                .succeeded(bytes, started, std::time::Instant::now())
+        {
+            self.lanes.set_connections(new);
+            crate::lanes::log_connection_change(old, new, "clean throughput window");
         }
     }
 }
@@ -817,9 +848,9 @@ impl Transport for GrammersTransport {
         big: bool,
         bytes: Vec<u8>,
     ) -> TgResult<()> {
-        // A throttled or failing upload sender is parked and the chunk goes to the next free
-        // connection; only the main connection's errors reach the caller (which sleeps flood
-        // waits itself), so one slow extra connection never fails the upload.
+        // A throttled or failing upload sender is parked, concurrency is cut, and this chunk is
+        // retried on the next free connection. The main connection's errors reach the caller.
+        let mut started = std::time::Instant::now();
         let ok = loop {
             let lane = self.lanes.pick(part, std::time::Instant::now());
             let client = self.upload_client(lane);
@@ -842,18 +873,29 @@ impl Transport for GrammersTransport {
                     .await
             };
             match result.map_err(map_err) {
-                Ok(ok) => break ok,
+                Ok(ok) => {
+                    if ok {
+                        self.note_upload_success(bytes.len(), started);
+                    }
+                    break ok;
+                }
                 Err(e) if lane != 0 => match crate::lanes::park_for(&e) {
                     Some(wait) => {
-                        tracing::info!(
+                        self.note_upload_failure(&e);
+                        let now = std::time::Instant::now();
+                        self.lanes.park(lane, now + wait);
+                        tracing::debug!(
                             "upload connection {lane} parked for {wait:?}: {e:?}; {} parked",
-                            self.lanes.parked(std::time::Instant::now()) + 1
+                            self.lanes.parked(now) + 1
                         );
-                        self.lanes.park(lane, std::time::Instant::now() + wait);
+                        started = std::time::Instant::now();
                     }
                     None => return Err(e),
                 },
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.note_upload_failure(&e);
+                    return Err(e);
+                }
             }
         };
         ok.then_some(())

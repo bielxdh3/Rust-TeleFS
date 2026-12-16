@@ -166,3 +166,94 @@ async fn lost_response_and_duplicate_retry_keep_one_document_across_restart() {
         data
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mass_reset_recovers_without_stranding_pending_parts() {
+    const CHUNK: usize = 512 * 1024;
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    let ch = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let storage = Arc::new(TelegramStorage::new(
+        t.clone(),
+        ch,
+        StorageConfig {
+            upload_parallelism: 8,
+            backoff_base: Duration::from_millis(100),
+            backoff_max: Duration::from_millis(500),
+            ..StorageConfig::default()
+        },
+        CancellationToken::new(),
+    ));
+    let volume_cfg = VolumeConfig {
+        part_size: (8 * CHUNK) as u64,
+        queue: QueueConfig {
+            retry_base: Duration::from_millis(50),
+            ..QueueConfig::default()
+        },
+        ..VolumeConfig::default()
+    };
+    let vol = Volume::open(&dir.path().join("vol"), storage, volume_cfg).unwrap();
+    let h = vol.create("/reset.bin").unwrap();
+    vol.write(h, 0, &pattern(8 * CHUNK)).await.unwrap();
+    vol.flush(h).unwrap();
+    vol.close(h).unwrap();
+
+    // Every active connection resets at once and takes three seconds to reconnect. The
+    // uploader must cut concurrency to one, retry while the pool is reconnecting, and resume.
+    t.set_latency(Duration::from_millis(20));
+    t.set_connection_reset_threshold(0, Duration::from_secs(3));
+
+    let started = tokio::time::Instant::now();
+    let process = async {
+        loop {
+            if let Some(report) = vol.process_next().await.unwrap()
+                && report.outcome == UploadOutcome::Confirmed
+            {
+                break report;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::pin!(process);
+    let report = tokio::time::timeout(Duration::from_secs(8), async {
+        let mut idle_since = None;
+        loop {
+            tokio::select! {
+                result = &mut process => break result,
+                () = tokio::time::sleep(Duration::from_millis(10)) => {
+                    let pending = vol.stats().unwrap().queue.pending_bytes > 0;
+                    if pending && t.in_flight("save_file_part") == 0 {
+                        let since = idle_since.get_or_insert_with(tokio::time::Instant::now);
+                        assert!(
+                            since.elapsed() <= Duration::from_millis(1500),
+                            "pending data had no in-flight Telegram requests for {:?}",
+                            since.elapsed()
+                        );
+                    } else {
+                        idle_since = None;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("the upload should recover before the test timeout");
+    assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    assert!(
+        started.elapsed() >= Duration::from_millis(2500),
+        "the fake network did not hold connections down for a slow reconnect"
+    );
+    assert_eq!(
+        t.lowest_upload_connections(),
+        1,
+        "the reset burst should halve the pool"
+    );
+    assert!(
+        t.current_upload_connections() <= 2,
+        "growth must remain gradual after reconnect"
+    );
+    assert!(
+        t.connection_resets() >= 4,
+        "the fake network did not reset every active lane"
+    );
+}

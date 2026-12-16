@@ -361,6 +361,8 @@ fn write_mode_page_fits_mui_area_and_starts_with_keyboard_focus_on_unselected_ch
         .split_once("FunctionEnd")
         .unwrap()
         .0;
+    let mut previous_bottom = 0;
+    let mut ram_label_height = None;
 
     for line in create
         .lines()
@@ -372,10 +374,23 @@ fn write_mode_page_fits_mui_area_and_starts_with_keyboard_focus_on_unselected_ch
         let y = nsis_dialog_units(fields[2]);
         let height = nsis_dialog_units(fields[4]);
         assert!(
-            y + height <= 140,
+            y >= previous_bottom,
+            "nsDialogs controls overlap vertically: {line}"
+        );
+        previous_bottom = y + height;
+        assert!(
+            previous_bottom <= 140,
             "control extends beyond the 140u MUI page: {line}"
         );
+        if line.contains("WM_SAVE_RAM_PREFIX") {
+            ram_label_height = Some(height);
+        }
     }
+
+    assert!(
+        ram_label_height.is_some_and(|height| (22..=32).contains(&height)),
+        "the localized write-buffer explanation needs room for two or three lines"
+    );
 
     assert!(create.contains("${NSD_Uncheck} $WriteModeSaveRadio"));
     assert!(create.contains("${NSD_Uncheck} $WriteModeSaferRadio"));
@@ -403,62 +418,11 @@ fn silent_install_defaults_to_ssd_saving_and_accepts_a_mode_override() {
     ));
 }
 
-fn nsis_intcmp_target(line: &str, left: u32, right: u32) -> &str {
-    let fields: Vec<_> = line.split_whitespace().collect();
-    assert_eq!(fields.len(), 6, "unexpected NSIS IntCmp: {line}");
-    assert_eq!(fields[0], "IntCmp");
-    if left == right {
-        fields[3]
-    } else if left < right {
-        fields[4]
-    } else {
-        fields[5]
-    }
-}
-
-fn simulate_installer_buffer_clamp(installer: &str, raw: Option<&str>) -> u32 {
-    let read_buffer = installer
-        .split_once("Function ReadWriteBufferPreference")
-        .unwrap()
-        .1
-        .split_once("FunctionEnd")
-        .unwrap()
-        .0;
-    let Some(raw) = raw else {
-        return 1024;
-    };
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return 1024;
-    }
-    let Ok(value) = raw.parse::<u32>() else {
-        return 1024;
-    };
-    let lower = read_buffer
-        .lines()
-        .find(|line| line.trim_start().starts_with("IntCmp $R8 8 "))
-        .unwrap()
-        .trim();
-    match nsis_intcmp_target(lower, value, 8) {
-        "read_write_buffer_min" => 8,
-        "read_write_buffer_compare_max" => {
-            let upper = read_buffer
-                .lines()
-                .find(|line| line.trim_start().starts_with("IntCmp $R8 4096 "))
-                .unwrap()
-                .trim();
-            match nsis_intcmp_target(upper, value, 4096) {
-                "read_write_buffer_max" => 4096,
-                "read_write_buffer_set" => value,
-                target => panic!("unexpected upper RAM clamp target {target}"),
-            }
-        }
-        target => panic!("unexpected lower RAM clamp target {target}"),
-    }
-}
-
 #[test]
 fn installer_preserves_silent_mode_and_bounds_ram_preferences() {
     let installer = include_str!("../../../distribution/installer.nsi");
+    let ui_main = include_str!("../../ui/src/main.rs");
+    let ui_settings = include_str!("../../ui/src/settings.rs");
     let on_init = installer
         .split_once("Function .onInit")
         .unwrap()
@@ -469,42 +433,13 @@ fn installer_preserves_silent_mode_and_bounds_ram_preferences() {
     assert!(on_init.contains("Call ReadWriteModePreference"));
     assert!(on_init.contains("StrCmp $WriteMode \"\" write_mode_default"));
     assert!(on_init.contains("StrCpy $WriteMode \"save_ssd\""));
-
-    let read_buffer = installer
-        .split_once("Function ReadWriteBufferPreference")
-        .unwrap()
-        .1
-        .split_once("FunctionEnd")
-        .unwrap()
-        .0;
-    assert!(read_buffer.contains("StrCpy $R5 $R4 \"\" 18"));
-    assert!(read_buffer.contains(
-        "IntCmp $R8 8 read_write_buffer_min read_write_buffer_min read_write_buffer_compare_max"
-    ));
-    assert!(read_buffer.contains(
-        "IntCmp $R8 4096 read_write_buffer_set read_write_buffer_set read_write_buffer_max"
-    ));
-    assert!(read_buffer.contains("Goto read_write_buffer_invalid"));
-    assert!(read_buffer.contains("StrCpy $R1 \"1024\""));
-
-    for (raw, expected) in [
-        (None, 1024),
-        (Some("64"), 64),
-        (Some("96"), 96),
-        (Some("4"), 8),
-        (Some("512"), 512),
-        (Some("1024"), 1024),
-        (Some("4096"), 4096),
-        (Some("4097"), 4096),
-        (Some("65535"), 4096),
-        (Some("invalid"), 1024),
-    ] {
-        assert_eq!(
-            simulate_installer_buffer_clamp(installer, raw),
-            expected,
-            "input {raw:?}"
-        );
-    }
+    assert!(on_init.contains("Call ReadEffectiveWriteBuffer"));
+    assert!(on_init.contains("File /oname=telefs-preferences.exe"));
+    assert!(!installer.contains("Function ReadWriteBufferPreference"));
+    assert!(ui_main.contains("--get-effective-write-buffer-mb"));
+    assert!(ui_main.contains("prefs.load().write_buffer_mb.to_string()"));
+    assert!(ui_settings.contains("default_mb("));
+    assert!(ui_settings.contains("effective_mb(prefs.write_buffer_mb, migrated, cap_mb)"));
 }
 
 fn compact_rust_formatting(source: &str) -> String {
@@ -747,6 +682,84 @@ fn release_package_includes_the_required_winfsp_license_notice() {
         readme.contains("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos")
     );
     assert!(readme.contains("https://github.com/winfsp/winfsp"));
+}
+
+#[test]
+fn winfsp_msi_is_pinned_embedded_and_installed_per_user() {
+    let package = include_str!("../../../distribution/package-release.ps1");
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let readme = include_str!("../../../distribution/README.txt");
+
+    assert!(
+        package.contains(
+            "https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-2.1.25156.msi"
+        )
+    );
+    assert!(package.contains("073A70E00F77423E34BED98B86E600DEF93393BA5822204FAC57A29324DB9F7A"));
+    assert!(package.contains("Get-FileHash"));
+    assert!(package.contains("if ($actualWinFspHash -ne $winFspSha256)"));
+    assert!(package.contains("throw 'WinFsp MSI SHA-256 mismatch'"));
+    assert!(package.contains("/DWINFSP_MSI=$winFspMsi"));
+    assert!(package.contains("$winFspMsi = Join-Path $staging 'winfsp.msi'"));
+    assert!(installer.contains("RequestExecutionLevel user"));
+    assert!(installer.contains(r#"File /oname=winfsp.msi "${WINFSP_MSI}""#));
+    assert!(readme.contains("The installer includes and installs WinFsp"));
+    assert!(readme.contains("The portable ZIP does not install WinFsp"));
+    assert!(readme.contains("https://winfsp.dev/rel/"));
+    assert!(!readme.contains("does not bundle or install WinFsp"));
+}
+
+#[test]
+fn winfsp_install_accepts_reboot_required_and_surfaces_declined_uac() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let section = installer.split_once("Section -InstallWinFsp");
+    assert!(
+        section.is_some(),
+        "missing dedicated WinFsp prerequisite section"
+    );
+    let install = section.unwrap().1.split_once("SectionEnd").unwrap().0;
+
+    assert!(installer.contains("GetDLLVersion"));
+    assert!(installer.contains("0x00020001"));
+    assert!(installer.contains("0x62440000"));
+    assert_eq!(
+        install.matches("Call WinFspVersionSufficient").count(),
+        2,
+        "detect WinFsp before the elevated install and again afterward"
+    );
+    assert!(install.contains("Call InstallWinFspElevated"));
+    assert!(install.contains("StrCmp $WinFspExitCode 0 winfsp_recheck"));
+    assert!(install.contains("StrCmp $WinFspExitCode 3010 winfsp_recheck"));
+    assert!(install.contains("StrCmp $WinFspExitCode 1223 winfsp_install_failed"));
+    assert!(installer.contains("ShellExecuteEx"));
+    assert!(installer.contains("WaitForSingleObject"));
+    assert!(installer.contains("GetExitCodeProcess"));
+    assert!(installer.contains(r#"t "runas""#));
+    assert!(installer.contains(r#"t "$SYSDIR\msiexec.exe""#));
+    assert!(installer.contains("/qn /norestart"));
+    assert!(installer.contains("1223"));
+    assert!(installer.contains("$(MSG_WINFSP)"));
+    assert!(installer.contains("MSG_WINFSP ${LANG_ENGLISH}"));
+    assert!(installer.contains("MSG_WINFSP ${LANG_PORTUGUESEBR}"));
+    assert!(installer.contains("https://winfsp.dev/rel/"));
+}
+
+#[test]
+fn winfsp_uninstaller_never_removes_the_dependency() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0
+        .to_ascii_lowercase();
+
+    assert!(!uninstall.contains("msiexec"));
+    assert!(!uninstall.contains("winfsp.msi"));
+    assert!(!uninstall.contains("software\\winfsp"));
+    assert!(!uninstall.contains("winfsp-x64.dll"));
 }
 
 #[test]
@@ -1328,7 +1341,9 @@ fn start_with_windows_opens_hidden_in_the_tray() {
     assert!(main.contains("options.viewport = options.viewport.with_visible(!background);"));
     assert!(main.contains("telefs_ui::platform::refresh_autostart_command();"));
     // `--background` is a normal start, so it keeps the start-failure report.
-    assert!(main.contains(r#"arg == "--shutdown" || arg == "--set-installer-preferences""#));
+    assert!(main.contains(r#"arg == "--shutdown""#));
+    assert!(main.contains(r#"arg == "--set-installer-preferences""#));
+    assert!(main.contains(r#"arg == "--get-effective-write-buffer-mb""#));
 }
 
 /// The portable ZIP keeps its data next to the exe (it carries the `portable` marker); the

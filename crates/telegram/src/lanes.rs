@@ -1,26 +1,16 @@
-//! Which upload connection carries which chunk, and which are parked after a flood wait.
-//!
-//! Telegram caps what one connection carries (about 1 MiB/s), so file chunks are spread over
-//! several. Connection `0` is the main client and is never parked; `1..=extra` are upload-only
-//! senders. A connection that is throttled (FLOOD_WAIT) or fails at the connection level is parked
-//! for the wait and its chunks go to the next free one, so the upload never fails because one
-//! extra connection is slow.
+//! Upload connection selection, parking, and adaptive concurrency.
 
 use crate::error::TgError;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Connections that carry file chunks, the main one included. A configuration constant, not a
-/// setting. Telegram gives about 1 MiB/s per connection, so 16 connections fill a link of about
-/// 140 Mbps. Chunks of every part are spread over all of them (chunk `n` goes to `n % 16`), and
-/// a connection stays busy with about two chunks queued, so a part's window of 16 chunks of
-/// 512 KiB over the 8 parts the volume sends at once (128 chunks, 64 MiB, on top of the volume's
-/// RAM buffer) keeps all 16 connections full. Those 8 parts of at most 32 MiB are exactly what
-/// a 256 MiB RAM buffer holds; more parts in flight would need a bigger buffer (16 parts of
-/// 32 MiB: 512 MiB) or smaller parts, and would not add speed.
-pub const UPLOAD_CONNECTIONS: usize = 16;
+pub const MIN_UPLOAD_CONNECTIONS: usize = 1;
+pub const INITIAL_UPLOAD_CONNECTIONS: usize = 4;
+pub const MAX_UPLOAD_CONNECTIONS: usize = 8;
+pub const UPLOAD_CHUNKS_IN_FLIGHT_PER_PART: usize = 8;
 
-/// How long a connection-level error parks a connection.
+/// How long a connection-level error parks the connection that returned it.
 const CONNECTION_ERROR_PARK: Duration = Duration::from_secs(5);
 
 /// Longest a flood wait parks a connection (the wait itself is Telegram's).
@@ -29,23 +19,40 @@ const MAX_PARK: Duration = Duration::from_secs(300);
 pub struct LaneBoard {
     /// `parked[lane]` is when the connection is free again; index 0 is never set.
     parked: Mutex<Vec<Option<Instant>>>,
+    connections: AtomicUsize,
+    max_connections: usize,
 }
 
 impl LaneBoard {
-    /// A board for the main connection plus `extra` upload senders.
+    /// A board for the main connection plus up to `extra` upload senders.
     pub fn new(extra: usize) -> Self {
+        let max_connections = extra.saturating_add(1).clamp(1, MAX_UPLOAD_CONNECTIONS);
         Self {
-            parked: Mutex::new(vec![None; extra + 1]),
+            parked: Mutex::new(vec![None; max_connections]),
+            connections: AtomicUsize::new(INITIAL_UPLOAD_CONNECTIONS.min(max_connections)),
+            max_connections,
         }
+    }
+
+    /// Use between one and the configured maximum number of connections.
+    pub fn set_connections(&self, connections: usize) {
+        self.connections.store(
+            connections.clamp(MIN_UPLOAD_CONNECTIONS, self.max_connections),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn connections(&self) -> usize {
+        self.connections.load(Ordering::Relaxed)
     }
 
     /// The connection for chunk `part`: its round-robin one, or the next free one after it.
     pub fn pick(&self, part: u32, now: Instant) -> usize {
         let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
-        let lanes = parked.len();
-        let first = part as usize % lanes;
-        (0..lanes)
-            .map(|step| (first + step) % lanes)
+        let connections = self.connections().min(parked.len()).max(1);
+        let first = part as usize % connections;
+        (0..connections)
+            .map(|step| (first + step) % connections)
             .find(|&lane| parked[lane].is_none_or(|until| until <= now))
             .unwrap_or(0)
     }
@@ -61,15 +68,127 @@ impl LaneBoard {
         }
     }
 
-    /// How many connections are parked at `now`.
+    /// How many active connections are parked at `now`.
     pub fn parked(&self, now: Instant) -> usize {
         let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
         parked
             .iter()
+            .take(self.connections())
             .skip(1)
             .filter(|slot| slot.is_some_and(|until| until > now))
             .count()
     }
+}
+
+#[derive(Default)]
+struct Window {
+    started: Option<Instant>,
+    bytes: u64,
+    samples: usize,
+}
+
+struct ControllerState {
+    connections: usize,
+    last_throughput: Option<f64>,
+    window: Window,
+}
+
+/// Shared AIMD policy for the production and fake upload transports.
+pub struct UploadController {
+    state: Mutex<ControllerState>,
+    lowest: AtomicUsize,
+}
+
+impl Default for UploadController {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(ControllerState {
+                connections: INITIAL_UPLOAD_CONNECTIONS,
+                last_throughput: None,
+                window: Window::default(),
+            }),
+            lowest: AtomicUsize::new(INITIAL_UPLOAD_CONNECTIONS),
+        }
+    }
+}
+
+impl UploadController {
+    pub fn connections(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .connections
+    }
+
+    pub(crate) fn set_connections(&self, connections: usize) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.connections = connections.clamp(MIN_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS);
+        state.last_throughput = None;
+        state.window = Window::default();
+        self.lowest.store(state.connections, Ordering::Relaxed);
+    }
+
+    pub fn lowest_connections(&self) -> usize {
+        self.lowest.load(Ordering::Relaxed)
+    }
+
+    /// Record one successful chunk. A clean window grows by one only when its measured
+    /// throughput exceeds the previous clean window.
+    pub fn succeeded(
+        &self,
+        bytes: usize,
+        started: Instant,
+        finished: Instant,
+    ) -> Option<(usize, usize)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let target_samples = state.connections * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART;
+        let window = &mut state.window;
+        if window.samples == 0 || window.started.is_some_and(|old| started < old) {
+            window.started = Some(started);
+        }
+        window.bytes = window.bytes.saturating_add(bytes as u64);
+        window.samples += 1;
+        if window.samples < target_samples {
+            return None;
+        }
+
+        let elapsed = finished
+            .saturating_duration_since(window.started.unwrap_or(finished))
+            .max(Duration::from_millis(1));
+        let throughput = window.bytes as f64 / elapsed.as_secs_f64();
+        let rising = state
+            .last_throughput
+            .is_none_or(|previous| throughput > previous * 1.01);
+        state.last_throughput = Some(throughput);
+        state.window = Window::default();
+
+        if rising && state.connections < MAX_UPLOAD_CONNECTIONS {
+            let old = state.connections;
+            state.connections += 1;
+            return Some((old, state.connections));
+        }
+        None
+    }
+
+    /// A connection reset, EOF, or FLOOD_WAIT cuts concurrency in half and clears the
+    /// partial clean-throughput window.
+    pub fn failed(&self) -> Option<(usize, usize)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let old = state.connections;
+        let new = (old / 2).max(MIN_UPLOAD_CONNECTIONS);
+        state.window = Window::default();
+        state.last_throughput = None;
+        if new == old {
+            return None;
+        }
+        state.connections = new;
+        self.lowest.fetch_min(new, Ordering::Relaxed);
+        Some((old, new))
+    }
+}
+
+pub fn log_connection_change(old: usize, new: usize, reason: &str) {
+    tracing::info!("upload connections {old} -> {new}: {reason}");
 }
 
 /// How long an error parks the connection it happened on, or `None` when it is not about the

@@ -17,6 +17,15 @@ ${StrStr}
 !ifndef PAYLOAD_DIR
   !define PAYLOAD_DIR "payload"
 !endif
+!ifndef WINFSP_MSI
+  !error "WINFSP_MSI must point to the pinned WinFsp MSI"
+!endif
+!define SEE_MASK_NOCLOSEPROCESS 0x00000040
+!if "${NSIS_PTR_SIZE}" > 4
+  !define SHELLEXECUTEINFO_SIZE 112
+!else
+  !define SHELLEXECUTEINFO_SIZE 60
+!endif
 
 Name "TeleFS"
 OutFile "${OUTPUT_DIR}\TeleFS-Setup-x64-${VERSION}-unsigned.exe"
@@ -34,6 +43,8 @@ Var WriteModeWarning
 Var WriteModeWarningFont
 Var WriteModeSafeDetails
 Var WriteModeSafeDetailsFont
+Var WinFspExitCode
+Var WinFspInstalled
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${__FILEDIR__}\icons\telefs.ico"
@@ -76,8 +87,10 @@ LangString SEC_AUTOSTART ${LANG_ENGLISH} "Start TeleFS with Windows"
 LangString SEC_AUTOSTART ${LANG_PORTUGUESEBR} "Iniciar com o Windows"
 LangString FINISH_RUN ${LANG_ENGLISH} "Open TeleFS"
 LangString FINISH_RUN ${LANG_PORTUGUESEBR} "Abrir o TeleFS"
-LangString MSG_WINFSP ${LANG_ENGLISH} "WinFsp is required to mount a filesystem. Install the official MSI from https://winfsp.dev/rel/. TeleFS does not bundle or install WinFsp."
-LangString MSG_WINFSP ${LANG_PORTUGUESEBR} "O WinFsp é necessário para montar um sistema de arquivos. Instale o MSI oficial em https://winfsp.dev/rel/. O TeleFS não inclui nem instala o WinFsp."
+LangString MSG_WINFSP ${LANG_ENGLISH} "WinFsp 2.1 or newer is required for TeleFS to mount a filesystem. Installation was not completed. If you declined the administrator prompt, install the official MSI from https://winfsp.dev/rel/."
+LangString MSG_WINFSP ${LANG_PORTUGUESEBR} "O WinFsp 2.1 ou mais recente é necessário para o TeleFS montar um sistema de arquivos. A instalação não foi concluída. Se você recusou a solicitação de administrador, instale o MSI oficial em https://winfsp.dev/rel/."
+LangString MSG_WRITE_BUFFER_READ_FAILED ${LANG_ENGLISH} "TeleFS could not read the effective write-buffer setting. Setup stopped; run it again to retry."
+LangString MSG_WRITE_BUFFER_READ_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu ler o limite efetivo do buffer de gravação. A instalação foi interrompida; execute-a novamente para tentar outra vez."
 LangString MSG_INSTALL_UI_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not close its desktop window. Close it and retry the update; no files were replaced."
 LangString MSG_INSTALL_UI_STOP_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu fechar a janela do aplicativo. Feche-a e tente atualizar novamente; nenhum arquivo foi substituído."
 LangString MSG_INSTALL_AGENT_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not stop its running agent. No files were replaced; close TeleFS and retry the update."
@@ -186,6 +199,24 @@ install_agent_stopped:
   CreateShortCut "$SMPROGRAMS\TeleFS.lnk" "$INSTDIR\telefs.exe"
 SectionEnd
 
+Section -InstallWinFsp
+  Call WinFspVersionSufficient
+  StrCmp $WinFspInstalled 1 winfsp_install_done
+  SetOutPath "$PLUGINSDIR"
+  File /oname=winfsp.msi "${WINFSP_MSI}"
+  Call InstallWinFspElevated
+  StrCmp $WinFspExitCode 0 winfsp_recheck
+  StrCmp $WinFspExitCode 3010 winfsp_recheck
+  StrCmp $WinFspExitCode 1223 winfsp_install_failed
+  Goto winfsp_install_failed
+winfsp_recheck:
+  Call WinFspVersionSufficient
+  StrCmp $WinFspInstalled 1 winfsp_install_done winfsp_install_failed
+winfsp_install_failed:
+  MessageBox MB_ICONINFORMATION|MB_OK "$(MSG_WINFSP)"
+winfsp_install_done:
+SectionEnd
+
 Section "$(SEC_DESKTOP)" SecDesktop
   SetShellVarContext current
   CreateShortCut "$DESKTOP\TeleFS.lnk" "$INSTDIR\telefs.exe"
@@ -237,26 +268,26 @@ Function WriteModePageCreate
   Pop $WriteModeSaveRadio
   ${NSD_Uncheck} $WriteModeSaveRadio
   ${NSD_OnClick} $WriteModeSaveRadio WriteModeSelectSaveSsd
-  ${NSD_CreateLabel} 18u 33u 96% 14u "$(WM_SAVE_RAM_PREFIX) $WriteBufferMb $(WM_SAVE_RAM_SUFFIX)"
+  ${NSD_CreateLabel} 18u 33u 96% 26u "$(WM_SAVE_RAM_PREFIX) $WriteBufferMb $(WM_SAVE_RAM_SUFFIX)"
   Pop $0
-  ${NSD_CreateLabel} 18u 48u 96% 20u "$(WM_SAVE_POWER_WARNING)"
+  ${NSD_CreateLabel} 18u 60u 96% 18u "$(WM_SAVE_POWER_WARNING)"
   Pop $WriteModeWarning
   SetCtlColors $WriteModeWarning "B83228" "transparent"
   CreateFont $WriteModeWarningFont "Segoe UI" 9 700
   SendMessage $WriteModeWarning ${WM_SETFONT} $WriteModeWarningFont 1
 
-  ${NSD_CreateAdditionalRadioButton} 0u 70u 100% 16u "$(WM_SAFE_TITLE)"
+  ${NSD_CreateAdditionalRadioButton} 0u 79u 100% 16u "$(WM_SAFE_TITLE)"
   Pop $WriteModeSaferRadio
   ${NSD_Uncheck} $WriteModeSaferRadio
   ${NSD_OnClick} $WriteModeSaferRadio WriteModeSelectSafer
-  ${NSD_CreateLabel} 18u 86u 96% 30u "$(WM_SAFE_DETAILS)"
+  ${NSD_CreateLabel} 18u 96u 96% 22u "$(WM_SAFE_DETAILS)"
   Pop $WriteModeSafeDetails
   SetCtlColors $WriteModeSafeDetails "B83228" "transparent"
   CreateFont $WriteModeSafeDetailsFont "Segoe UI" 9 700
   SendMessage $WriteModeSafeDetails ${WM_SETFONT} $WriteModeSafeDetailsFont 1
-  ${NSD_CreateLabel} 18u 116u 96% 12u "$(WM_SAFE_RAM)"
+  ${NSD_CreateLabel} 18u 119u 96% 11u "$(WM_SAFE_RAM)"
   Pop $0
-  ${NSD_CreateLabel} 0u 129u 100% 11u "$(WM_APPLIES)"
+  ${NSD_CreateLabel} 0u 130u 100% 10u "$(WM_APPLIES)"
   Pop $0
 
   GetDlgItem $WriteModeNextButton $HWNDPARENT 1
@@ -333,8 +364,6 @@ ui_settings_path_ready:
   Push $UiSettingsFile
   Call ReadLanguagePreference
   !insertmacro MUI_LANGDLL_DISPLAY
-  SetRegView 32
-  ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
   SetRegView 64
 
   StrCpy $IsExistingInstall 0
@@ -384,10 +413,9 @@ autostart_disable:
     SectionSetFlags ${SecAutostart} $2
   ${EndIf}
 autostart_done:
-  StrCpy $WriteBufferMb "1024"
-  Push $UiSettingsFile
-  Call ReadWriteBufferPreference
-  Pop $WriteBufferMb
+  SetOutPath "$PLUGINSDIR"
+  File /oname=telefs-preferences.exe "${PAYLOAD_DIR}\telefs.exe"
+  Call ReadEffectiveWriteBuffer
   IfSilent silent_write_mode_setup interactive_write_mode_setup
 interactive_write_mode_setup:
   StrCpy $WriteMode ""
@@ -492,66 +520,86 @@ read_startup_preference_done:
   Push $R1
 FunctionEnd
 
-Function ReadWriteBufferPreference
-  Pop $R0
-  StrCpy $R1 "1024"
-  IfFileExists "$R0" 0 read_write_buffer_done
-  FileOpen $R2 "$R0" r
-  IfErrors read_write_buffer_done
-read_write_buffer_loop:
+Function ReadEffectiveWriteBuffer
+  StrCpy $WriteBufferMb ""
+  Delete "$PLUGINSDIR\write-buffer-mb.txt"
   ClearErrors
-  FileRead $R2 $R3
-  IfErrors read_write_buffer_close
-  ${StrStr} $R4 $R3 "$\"write_buffer_mb$\""
-  StrCmp $R4 "" read_write_buffer_loop
-  ; The quoted key is 17 characters and its colon is at offset 17; value starts at 18.
-  StrCpy $R5 $R4 "" 18
-  StrCpy $R6 ""
-read_write_buffer_digits:
-  StrCpy $R7 $R5 1
-  StrCmp $R7 "" read_write_buffer_validate
-  StrCmp $R7 "," read_write_buffer_validate
-  StrCmp $R7 "}" read_write_buffer_validate
-  StrCmp $R7 "$\r" read_write_buffer_validate
-  StrCmp $R7 "$\n" read_write_buffer_validate
-  StrCmp $R7 " " read_write_buffer_advance
-  StrCmp $R7 "$\t" read_write_buffer_advance
-  StrCmp $R7 "0" read_write_buffer_append
-  StrCmp $R7 "1" read_write_buffer_append
-  StrCmp $R7 "2" read_write_buffer_append
-  StrCmp $R7 "3" read_write_buffer_append
-  StrCmp $R7 "4" read_write_buffer_append
-  StrCmp $R7 "5" read_write_buffer_append
-  StrCmp $R7 "6" read_write_buffer_append
-  StrCmp $R7 "7" read_write_buffer_append
-  StrCmp $R7 "8" read_write_buffer_append
-  StrCmp $R7 "9" read_write_buffer_append
-  Goto read_write_buffer_invalid
-read_write_buffer_append:
-  StrCpy $R6 "$R6$R7"
-read_write_buffer_advance:
-  StrCpy $R5 $R5 "" 1
-  Goto read_write_buffer_digits
-read_write_buffer_validate:
-  StrCmp $R6 "" read_write_buffer_close
-  IntOp $R8 $R6 + 0
-  IntCmp $R8 8 read_write_buffer_min read_write_buffer_min read_write_buffer_compare_max
-read_write_buffer_min:
-  StrCpy $R8 8
-  Goto read_write_buffer_set
-read_write_buffer_compare_max:
-  IntCmp $R8 4096 read_write_buffer_set read_write_buffer_set read_write_buffer_max
-read_write_buffer_max:
-  StrCpy $R8 4096
-read_write_buffer_set:
-  StrCpy $R1 $R8
-  Goto read_write_buffer_close
-read_write_buffer_invalid:
-  StrCpy $R1 "1024"
-read_write_buffer_close:
-  FileClose $R2
-read_write_buffer_done:
+  ExecWait '"$PLUGINSDIR\telefs-preferences.exe" --get-effective-write-buffer-mb "$PLUGINSDIR\write-buffer-mb.txt"' $R0
+  IfErrors read_effective_write_buffer_failed
+  StrCmp $R0 0 0 read_effective_write_buffer_failed
+  ClearErrors
+  FileOpen $R1 "$PLUGINSDIR\write-buffer-mb.txt" r
+  IfErrors read_effective_write_buffer_failed
+  FileRead $R1 $WriteBufferMb
+  FileClose $R1
+  Delete "$PLUGINSDIR\write-buffer-mb.txt"
+  StrCmp $WriteBufferMb "" read_effective_write_buffer_failed
+  Return
+read_effective_write_buffer_failed:
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_WRITE_BUFFER_READ_FAILED)"
+  Abort
+FunctionEnd
+
+Function WinFspVersionSufficient
+  Push $0
+  Push $R0
   Push $R1
+  StrCpy $WinFspInstalled 0
+  SetRegView 32
+  ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
+  SetRegView 64
+  StrCmp $0 "" winfsp_version_done
+  IfFileExists "$0\bin\winfsp-x64.dll" 0 winfsp_version_done
+  GetDLLVersion "$0\bin\winfsp-x64.dll" $R0 $R1
+  IntCmpU $R0 0x00020001 winfsp_version_compare_minor winfsp_version_done winfsp_version_sufficient
+winfsp_version_compare_minor:
+  IntCmpU $R1 0x62440000 winfsp_version_sufficient winfsp_version_done winfsp_version_sufficient
+winfsp_version_sufficient:
+  StrCpy $WinFspInstalled 1
+winfsp_version_done:
+  Pop $R1
+  Pop $R0
+  Pop $0
+FunctionEnd
+
+Function InstallWinFspElevated
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrCpy $WinFspExitCode -1
+  System::Store S
+  System::Call '*(&i${SHELLEXECUTEINFO_SIZE})p .r0'
+  StrCmp $0 0 winfsp_elevated_done
+  System::Call '*$0(i ${SHELLEXECUTEINFO_SIZE}, i ${SEE_MASK_NOCLOSEPROCESS}, p $HWNDPARENT, t "runas", t "$SYSDIR\msiexec.exe", t $'/i "$PLUGINSDIR\winfsp.msi" /qn /norestart$', t "$PLUGINSDIR", i 0, p 0, p 0, p 0, p 0, i 0, p 0, p 0)'
+  System::Call 'shell32::ShellExecuteEx(t)(p r0)i .r1 ?e'
+  ${If} $1 == 0
+    System::Call 'kernel32::GetLastError() i .r2'
+    StrCpy $WinFspExitCode $2
+  ${Else}
+    System::Call '*$0(i, i, p, p, p, p, p, i, p, p, p, p, i, p, p .r3)'
+    StrCmp $3 0 winfsp_elevated_free
+    System::Call 'kernel32::WaitForSingleObject(p r3, i -1) i .r2'
+    ${If} $2 == 0
+      System::Call 'kernel32::GetExitCodeProcess(p r3, *i .r4) i .r5'
+      ${If} $5 != 0
+        StrCpy $WinFspExitCode $4
+      ${EndIf}
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r3)'
+  ${EndIf}
+winfsp_elevated_free:
+  System::Free $0
+winfsp_elevated_done:
+  System::Store L
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
 FunctionEnd
 
 Function ReadWriteModePreference
