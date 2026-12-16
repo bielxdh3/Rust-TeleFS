@@ -452,6 +452,25 @@ impl FakeTransport {
         (message, size)
     }
 
+    /// A document with a chosen caption, as another publisher or an edited copy would leave it.
+    pub fn seed_captioned_document(&self, chat: i64, caption: &str, bytes: Vec<u8>) -> i32 {
+        let mut g = self.g();
+        g.next_id += 1;
+        let doc = g.next_id;
+        let message = g.next_msg;
+        g.next_msg += 1;
+        g.messages.insert(
+            (chat, message),
+            Stored {
+                text: caption.into(),
+                doc: Some((doc, bytes)),
+            },
+        );
+        g.document_names
+            .insert((chat, message), "copy.bin".to_owned());
+        message
+    }
+
     /// Count the call, apply latency, and pop an injected fault.
     async fn enter(&self, op: &'static str) -> TgResult<()> {
         let hang = {
@@ -885,23 +904,32 @@ impl Transport for FakeTransport {
         &self,
         channel: ChannelRef,
         marker: &str,
-    ) -> TgResult<Option<Message>> {
+    ) -> TgResult<Vec<Message>> {
         self.enter("find_document_by_marker").await?;
         let mut g = self.g();
         if g.hidden_marker_searches > 0 {
             g.hidden_marker_searches -= 1;
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let id = g.messages.iter().find_map(|((chat, id), message)| {
-            (*chat == channel.id
-                && message.doc.is_some()
-                && message
-                    .text
-                    .split_ascii_whitespace()
-                    .any(|word| word == marker))
-            .then_some(*id)
-        });
-        Ok(id.and_then(|id| Self::doc_for(&mut g, channel.id, id)))
+        // oldest first, so a copy seeded before the real publication is the first answer
+        let mut ids: Vec<i32> = g
+            .messages
+            .iter()
+            .filter(|((chat, _), message)| {
+                *chat == channel.id
+                    && message.doc.is_some()
+                    && message
+                        .text
+                        .split_ascii_whitespace()
+                        .any(|word| word == marker)
+            })
+            .map(|((_, id), _)| *id)
+            .collect();
+        ids.sort_unstable();
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| Self::doc_for(&mut g, channel.id, id))
+            .collect())
     }
 
     async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {

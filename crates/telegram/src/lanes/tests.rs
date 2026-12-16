@@ -346,3 +346,83 @@ mod answers {
         assert!(started.elapsed() >= LIMIT * 4 && started.elapsed() < LIMIT * 5);
     }
 }
+
+#[test]
+fn a_flood_wait_longer_than_five_minutes_is_not_shortened() {
+    assert_eq!(
+        park_for(&TgError::rpc(420, "FLOOD_WAIT", Some(600))),
+        Some(Duration::from_secs(600))
+    );
+}
+
+#[test]
+fn a_shared_pause_covers_the_whole_wait_on_every_connection() {
+    let board = LaneBoard::new(7);
+    let start = Instant::now();
+    assert_eq!(board.pause_left(start), None);
+
+    board.pause_all(start + Duration::from_secs(600));
+
+    assert_eq!(
+        board.pause_left(start + Duration::from_secs(300)),
+        Some(Duration::from_secs(300)),
+        "the old five-minute cap would have ended it here"
+    );
+    assert_eq!(
+        board.pause_left(start + Duration::from_secs(599)),
+        Some(Duration::from_secs(1))
+    );
+    assert_eq!(board.pause_left(start + Duration::from_secs(600)), None);
+    // a later, shorter wait never shortens the pause
+    board.pause_all(start + Duration::from_secs(10));
+    assert_eq!(
+        board.pause_left(start + Duration::from_secs(599)),
+        Some(Duration::from_secs(1))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_600_second_flood_wait_lets_no_chunk_go_out_before_its_deadline() {
+    let board = LaneBoard::new(7);
+    let started = tokio::time::Instant::now();
+    let flood = TgError::rpc(420, "FLOOD_WAIT", Some(600));
+    board.pause_all(now() + park_for(&flood).unwrap());
+
+    // The caller retries after every refusal; a refusal never reaches the network.
+    let mut refusals = 0;
+    let sent_after = loop {
+        match board.pause_error(now()) {
+            Some(TgError::Rpc { value, .. }) => {
+                refusals += 1;
+                // storage sleeps at most its flood cap before asking again
+                let wait =
+                    Duration::from_secs(u64::from(value.unwrap())).min(Duration::from_secs(120));
+                tokio::time::sleep(wait).await;
+            }
+            Some(other) => panic!("{other:?}"),
+            None => break started.elapsed(),
+        }
+    };
+
+    assert!(sent_after >= Duration::from_secs(600), "{sent_after:?}");
+    assert!(refusals >= 5, "{refusals}");
+}
+
+#[test]
+fn a_chunk_that_fell_back_to_the_main_connection_is_handled_as_the_main_connections() {
+    // a session without an auxiliary key has no upload senders at all
+    assert_eq!(effective_lane(3, None), 0);
+    assert_eq!(effective_lane(3, Some(0)), 0);
+    assert_eq!(effective_lane(3, Some(7)), 3);
+    assert_eq!(effective_lane(0, Some(7)), 0);
+    assert_eq!(effective_lane(9, Some(7)), 0, "no such sender");
+
+    // ... so its failure reaches the caller instead of parking a connection that does not exist
+    let reset = TgError::Io("connection reset".into());
+    assert_eq!(on_chunk_failure(effective_lane(3, None), &reset), None);
+    // while a real upload sender is parked and the chunk moves on
+    assert_eq!(
+        on_chunk_failure(effective_lane(3, Some(7)), &reset),
+        Some(Duration::from_secs(5))
+    );
+}
