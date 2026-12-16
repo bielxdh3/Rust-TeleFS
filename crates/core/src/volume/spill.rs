@@ -309,7 +309,9 @@ impl<S: RemoteStorage> Volume<S> {
                 (self.clone(), plan.node.clone(), node_cancel.clone());
             let (window, held) = (window.clone(), held.clone());
             let (epoch, publication_id) = (plan.epoch, plan.publication_id);
-            tokio::spawn(async move {
+            let mut tasks = lock(&self.inner.spill_tasks);
+            while tasks.try_join_next().is_some() {} // reap the finished ones
+            tasks.spawn(async move {
                 let r = volume
                     .spill_part(id, node, idx, epoch, publication_id, node_cancel)
                     .await;
@@ -352,6 +354,30 @@ impl<S: RemoteStorage> Volume<S> {
         match gap.checked_sub(last.elapsed()) {
             Some(wait) if !wait.is_zero() => (0, Some(wait)),
             _ => (1, None),
+        }
+    }
+
+    /// Before the volume is put away (unmount): give the parts writers left on the network up
+    /// to `grace` to finish, then stop the rest. A stopped part's journal row stays, so a part
+    /// the remote committed anyway is settled by the next upload of the file.
+    pub async fn stop_part_uploads(&self, grace: Duration) {
+        let mut tasks = std::mem::take(&mut *lock(&self.inner.spill_tasks));
+        let finished =
+            tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
+        if finished.is_err() {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+        // nothing is in flight any more: wake whoever still waits on a window
+        let windows: Vec<_> = lock(&self.inner.spill_windows).drain().collect();
+        for (_, window) in windows {
+            let mut state = lock(&window.state);
+            if !state.in_flight.is_empty() {
+                state.in_flight.clear();
+                state.results.push_back(Err(CoreError::Cancelled));
+            }
+            drop(state);
+            window.done.notify_waiters();
         }
     }
 

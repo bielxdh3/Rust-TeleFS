@@ -306,6 +306,8 @@ struct Inner<S> {
     upload_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
     /// Parts a waiting writer sent out and that go on without it (see `spill.rs`).
     spill_windows: Mutex<HashMap<NodeId, Arc<spill::SpillWindow>>>,
+    /// The parts writers left on the network (see [`Volume::stop_part_uploads`]).
+    spill_tasks: Mutex<JoinSet<()>>,
     /// Running average of the milliseconds a whole part takes to upload (0 = none yet).
     part_millis: AtomicU64,
     /// Cancelled when the node is deleted or replaced, so an upload of its parts that is in
@@ -486,6 +488,7 @@ impl<S: RemoteStorage> Volume<S> {
                 guards: Mutex::default(),
                 upload_locks: Mutex::default(),
                 spill_windows: Mutex::default(),
+                spill_tasks: Mutex::default(),
                 part_millis: AtomicU64::new(0),
                 node_cancels: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),

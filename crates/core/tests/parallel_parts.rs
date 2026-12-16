@@ -202,3 +202,38 @@ async fn once_a_part_time_is_known_part_starts_are_spread_out() {
         bytes(0, 32 * 1024)
     );
 }
+
+#[tokio::test]
+async fn stopping_part_uploads_ends_the_parts_a_writer_left_on_the_network() {
+    let fx = Fx::with_config(config_for(8, 4));
+    fx.storage.hold_each(Op::Put);
+    let writer = spawn_writer(&fx, 16 * 1024);
+    wait_until(|| fx.storage.calls(Op::Put) >= 4).await;
+    // one part done: the writer goes on while three parts stay on the network without it
+    fx.storage.let_through(Op::Put, 1);
+    wait_until(|| fx.storage.calls(Op::Put) >= 5).await;
+    writer.abort(); // the drive is unmounted: no writer any more
+    let _ = writer.await;
+    let stored = fx.storage.part_count();
+    let started = std::time::Instant::now();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fx.vol.stop_part_uploads(Duration::from_millis(100)),
+    )
+    .await
+    .expect("stopping the parts in flight hung");
+    assert!(started.elapsed() < Duration::from_secs(1));
+    let puts = fx.storage.calls(Op::Put);
+    fx.storage.let_through(Op::Put, 1000);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fx.storage.calls(Op::Put),
+        puts,
+        "a part started after the stop"
+    );
+    assert_eq!(
+        fx.storage.part_count(),
+        stored,
+        "a stopped part still reached the remote"
+    );
+}
