@@ -3,8 +3,11 @@
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let command_line = std::env::args_os().nth(1).is_some_and(|arg| {
-        arg.to_str()
-            .is_some_and(|arg| arg == "--shutdown" || arg == "--set-installer-preferences")
+        arg.to_str().is_some_and(|arg| {
+            arg == "--shutdown"
+                || arg == "--set-installer-preferences"
+                || arg == "--get-effective-write-buffer-mb"
+        })
     });
     if command_line {
         // Installer commands: errors go to the exit code, never to a window.
@@ -50,6 +53,23 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
             "--shutdown" if args.len() == 1 => {
                 DesktopInstance::request_shutdown().map_err(std::io::Error::other)?;
                 return Ok(());
+            }
+            "--get-effective-write-buffer-mb" if args.len() == 2 => {
+                let prefs = PrefsFile::default_location().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "the per-user settings directory is unavailable",
+                    )
+                })?;
+                std::fs::write(&args[1], prefs.load().write_buffer_mb.to_string())?;
+                return Ok(());
+            }
+            "--get-effective-write-buffer-mb" => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--get-effective-write-buffer-mb needs an output file path",
+                )
+                .into());
             }
             "--set-installer-preferences" if args.len() == 3 || args.len() == 5 => {
                 let Some(language) = args[1].to_str().and_then(Lang::from_code) else {

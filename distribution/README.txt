@@ -3,8 +3,9 @@ TeleFS Rust distribution artifacts
 This build is unsigned. The CI job uses no code-signing secrets and does not
 sign or publish a release.
 
-WinFsp is required for filesystem mounts. It is a separate prerequisite and is
-not bundled or installed by TeleFS. Get the official MSI from:
+WinFsp 2.1 or newer is required for filesystem mounts. The installer includes and installs WinFsp
+when it is missing or too old. The portable ZIP does not install WinFsp; install the official MSI
+before using it:
 https://winfsp.dev/rel/
 WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos.
 Project: https://github.com/winfsp/winfsp
