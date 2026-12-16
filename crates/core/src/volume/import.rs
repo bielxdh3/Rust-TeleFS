@@ -19,7 +19,9 @@ const PART_ATTEMPTS: u32 = 4;
 
 #[derive(Clone, Default)]
 pub struct ImportOptions {
-    /// Stops the import between parts (a part in flight finishes so its reference is recorded).
+    /// Stops the import at once: while waiting for an upload slot, during a part's transfer and
+    /// during its retry backoff. A part interrupted in flight keeps its journal entry, so the
+    /// reconciliation pass settles whatever the remote accepted.
     pub cancel: CancellationToken,
     /// Replace an existing file of the same name that has no unconfirmed changes.
     pub replace: bool,
@@ -237,6 +239,13 @@ impl<S: RemoteStorage> Volume<S> {
                     0,
                     crypt(upload_id),
                 );
+                // every wait below yields to the cancel: the slot, the transfer and the backoff
+                let permit = tokio::select! {
+                    biased;
+                    () = opts.cancel.cancelled() => return Err(CoreError::Cancelled),
+                    permit = self.inner.uploads.acquire() => permit.map_err(|_| CoreError::Cancelled)?,
+                };
+                // journaled only once it holds a slot: nothing has left the machine before this
                 self.journal_attempt(
                     id,
                     publication_id,
@@ -245,18 +254,13 @@ impl<S: RemoteStorage> Volume<S> {
                     idx,
                     (offset, len, bs, overhead),
                 )?;
-                let put = {
-                    let _permit = self
-                        .inner
-                        .uploads
-                        .acquire()
-                        .await
-                        .map_err(|_| CoreError::Cancelled)?;
-                    self.inner
-                        .storage
-                        .put_part_with_id_to(namespace.clone(), upload_id, remote_len, reader)
-                        .await
+                let put = tokio::select! {
+                    biased;
+                    // the entry stays: the remote may have taken the part before the cancel
+                    () = opts.cancel.cancelled() => return Err(CoreError::Cancelled),
+                    put = self.inner.storage.put_part_with_id_to(namespace.clone(), upload_id, remote_len, reader) => put,
                 };
+                drop(permit);
                 let remote = match put {
                     Ok(r) => r,
                     Err(e) if e.transient && attempt < PART_ATTEMPTS => {
@@ -264,7 +268,11 @@ impl<S: RemoteStorage> Volume<S> {
                         // a changed source is reported as such, not as a network problem
                         stamp.check(file)?;
                         let wait = self.inner.cfg.queue.retry_base * (1 << attempt.min(6));
-                        tokio::time::sleep(wait.min(Duration::from_secs(30))).await;
+                        tokio::select! {
+                            biased;
+                            () = opts.cancel.cancelled() => return Err(CoreError::Cancelled),
+                            () = tokio::time::sleep(wait.min(Duration::from_secs(30))) => {}
+                        }
                         continue;
                     }
                     Err(e) => {
