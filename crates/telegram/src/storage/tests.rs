@@ -947,3 +947,27 @@ async fn cancelling_a_hung_publication_that_is_not_found_gives_a_transient_error
         "one lookup, no retries"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_45_second_flood_wait_on_publish_is_waited_out_without_a_stall() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(45)),
+    );
+
+    let started = tokio::time::Instant::now();
+    let remote = s.put_part(100, &data(100)[..]).await.unwrap();
+
+    assert!(started.elapsed() >= Duration::from_secs(45));
+    assert_eq!(t.main_stalls(), 0, "a flood wait is not silence");
+    assert_eq!(t.message_ids(channel.id).len(), 1, "one document");
+    assert_eq!(
+        t.calls("send_document"),
+        2,
+        "the refused try and the success"
+    );
+    assert!(decode_ref(&remote).is_some());
+}

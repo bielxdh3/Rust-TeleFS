@@ -308,6 +308,34 @@ pub fn upload_connection_params() -> ConnectionParams {
     }
 }
 
+/// The library sleeps a FLOOD_WAIT of up to a minute inside the request, which our timeouts
+/// would then count as silence (a false stall and a pointless rebuild). This policy lets the
+/// flood come back as an error, so the storage layer sleeps it outside every timer, and keeps
+/// the library's single retry of a first I/O error.
+struct SurfaceFloods;
+
+impl grammers_mtsender::RetryPolicy for SurfaceFloods {
+    fn should_retry(
+        &self,
+        ctx: &grammers_mtsender::RetryContext,
+    ) -> std::ops::ControlFlow<(), std::time::Duration> {
+        match ctx.error {
+            InvocationError::Io(_) if ctx.fail_count.get() <= 1 => {
+                std::ops::ControlFlow::Continue(std::time::Duration::from_secs(1))
+            }
+            _ => std::ops::ControlFlow::Break(()),
+        }
+    }
+}
+
+/// Settings of the main connection.
+pub fn main_connection_params() -> ConnectionParams {
+    ConnectionParams {
+        retry_policy: Box::new(SurfaceFloods),
+        ..Default::default()
+    }
+}
+
 fn updates_list(u: tl::enums::Updates) -> Vec<tl::enums::Update> {
     match u {
         tl::enums::Updates::Updates(u) => u.updates,
@@ -434,7 +462,7 @@ impl GrammersTransport {
             runner,
             handle,
             mut updates,
-        } = SenderPool::new(session.clone(), api_id);
+        } = SenderPool::with_configuration(session.clone(), api_id, main_connection_params());
         let pool = handle.clone();
         let client = Client::new(handle);
         tokio::spawn(runner.run());
@@ -1518,5 +1546,57 @@ mod sent_message_tests {
         });
         assert_eq!(sent_message_id(&[other.clone(), ours], 7), Some(12));
         assert_eq!(sent_message_id(&[other], 7), None);
+    }
+}
+
+#[cfg(test)]
+mod retry_policy_tests {
+    use super::*;
+    use grammers_mtsender::{RetryContext, RpcError};
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    fn context(error: InvocationError, fail_count: u32) -> RetryContext {
+        RetryContext {
+            fail_count: NonZeroU32::new(fail_count).unwrap(),
+            slept_so_far: Duration::ZERO,
+            error,
+        }
+    }
+
+    #[test]
+    fn a_flood_wait_reaches_our_code_instead_of_being_slept_inside_the_request() {
+        let params = main_connection_params();
+        let flood = InvocationError::Rpc(RpcError {
+            code: 420,
+            name: "FLOOD_WAIT".into(),
+            value: Some(45),
+            caused_by: None,
+        });
+        assert!(
+            params
+                .retry_policy
+                .should_retry(&context(flood, 1))
+                .is_break(),
+            "a sleep inside the request would count against our timeouts"
+        );
+    }
+
+    #[test]
+    fn the_main_connection_still_retries_a_first_io_error_once() {
+        let params = main_connection_params();
+        let io = || InvocationError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+        assert!(
+            params
+                .retry_policy
+                .should_retry(&context(io(), 1))
+                .is_continue()
+        );
+        assert!(
+            params
+                .retry_policy
+                .should_retry(&context(io(), 2))
+                .is_break()
+        );
     }
 }

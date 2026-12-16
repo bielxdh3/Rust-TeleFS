@@ -49,7 +49,8 @@ pub struct StorageConfig {
     /// was accepted). Without it, a lost answer parks every part of the file in "uploading".
     pub publish_timeout: Duration,
     /// How long one metadata call (get, delete, marker search) may go without an answer before
-    /// it is sent again. A FLOOD_WAIT sleep is not part of the wait.
+    /// it is sent again. A FLOOD_WAIT comes back as an error (the connection does not sleep it),
+    /// so its wait happens outside this timeout.
     pub call_timeout: Duration,
 }
 
