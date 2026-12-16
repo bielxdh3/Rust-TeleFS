@@ -923,13 +923,23 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
             routed.sort_by_key(|channel| channel.id);
             channels.extend(routed);
         }
+        // The first channel that refuses the search does not end it: the part may be in another.
+        let mut refused = None;
         for channel in channels {
-            let found = self
+            let found = match self
                 .inner
                 .call("find_document_by_marker", || {
                     self.inner.t.find_document_by_marker(channel, &marker)
                 })
-                .await?;
+                .await
+            {
+                Ok(found) => found,
+                Err(e) => {
+                    tracing::warn!("searching channel {} for {marker} failed: {e}", channel.id);
+                    refused.get_or_insert(e);
+                    continue;
+                }
+            };
             // Only a part's own caption counts. This lookup does not know the part's size or
             // hash, so it cannot check them the way a publication does.
             if let Some(message) = found.into_iter().find(|m| {
@@ -940,6 +950,13 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
             }) {
                 return Ok(Some(encode_ref(channel, message.id)));
             }
+        }
+        // Absence is only proven when every channel answered. A channel that refused us (revoked
+        // access, say) leaves the part unaccounted for, so the caller must ask again later.
+        if let Some(e) = refused {
+            return Err(transient(format!(
+                "upload marker {marker} could not be searched in every channel: {e}"
+            )));
         }
         Err(transient(format!(
             "upload marker {marker} is not searchable yet"

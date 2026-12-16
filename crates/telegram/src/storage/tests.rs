@@ -843,6 +843,69 @@ async fn a_copied_marker_with_the_same_size_is_not_taken_for_our_publication() {
     );
 }
 
+fn with_archive_route(
+    t: &FakeTransport,
+    s: &TelegramStorage<FakeTransport>,
+) -> crate::transport::ChannelRef {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let archive = t.seed_channel("archive", "user-owned channel").channel;
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+            node_id: None,
+        },
+    );
+    s.configure_routes(&routes, &[archive]);
+    archive
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_first_channel_does_not_hide_the_part_in_the_next_one() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let archive = with_archive_route(&t, &s);
+    let id = UploadId::new_random().unwrap();
+    let remote = s
+        .put_part_with_id_to(Some("archive".into()), id, 12, &b"folder bytes"[..])
+        .await
+        .unwrap();
+    assert_eq!(decode_ref(&remote).unwrap().0, archive);
+    // the primary channel refuses the search; the part is in the routed one
+    t.fail_next(
+        "find_document_by_marker",
+        1,
+        TgError::rpc(400, "CHANNEL_PRIVATE", None),
+    );
+
+    let found = s.resolve_part_upload(id).await.unwrap();
+
+    assert_eq!(found, Some(remote));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_channel_is_not_reported_as_a_missing_part() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    with_archive_route(&t, &s);
+    let id = UploadId::new_random().unwrap();
+    // nothing was published; the primary channel refuses the search and the routed one is empty
+    t.fail_next(
+        "find_document_by_marker",
+        1,
+        TgError::rpc(400, "CHANNEL_PRIVATE", None),
+    );
+
+    let err = s.resolve_part_upload(id).await.unwrap_err();
+
+    assert!(
+        err.transient,
+        "absence cannot be proven while a channel refuses us: {err:?}"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_marker_lookup_that_never_answers_is_bounded_and_sent_again() {
     let (t, s, _) = setup_with(StorageConfig::default());
