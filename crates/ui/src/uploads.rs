@@ -46,6 +46,8 @@ const CARD_GAP: f32 = 16.0;
 const CARD_RADIUS: u8 = 14;
 const CARD_STROKE: f32 = 1.0;
 const TILE_RADIUS: u8 = 10;
+/// Narrow enough that the longest word of a tile label fits at the least window width.
+const TILE_PADDING_X: i8 = 8;
 const CARD_PADDING: i8 = 22;
 const PANEL_PADDING_X: i8 = 28;
 const PANEL_PADDING_Y: i8 = 26;
@@ -54,6 +56,8 @@ const STEP_GAP: f32 = 10.0;
 const CANCEL_HEIGHT: f32 = 44.0;
 /// From this width the file list sits beside the details; narrower, it stacks above them.
 const SIDE_BY_SIDE_MIN: f32 = 720.0;
+/// The three header cards share a row from this page width up; narrower, they stack.
+const HEADER_ROW_MIN: f32 = 760.0;
 /// Page padding: 32 px from the top edge, 40 px from the sides.
 const PAGE_PADDING_TOP: i8 = 32;
 const PAGE_PADDING_X: i8 = 40;
@@ -65,7 +69,11 @@ const LIST_MIN_HEIGHT: f32 = 120.0;
 const TEXT_STEP: f32 = 15.0;
 const TEXT_BODY: f32 = 14.0;
 const TEXT_CAPTION: f32 = 13.0;
-const TEXT_TILE: f32 = 12.0;
+const TEXT_TILE: f32 = 13.0;
+/// Room for two lines of a tile label, so that every tile in a row is as tall as the longest.
+const TILE_LABEL_HEIGHT: f32 = 34.0;
+/// The heading row of the speed and activity cards.
+const CARD_HEADING_HEIGHT: f32 = 24.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartState {
@@ -678,31 +686,50 @@ fn page(ui: &mut Ui, state: &mut UploadsState, drives: &[DriveInfo], now_ms: i64
     let mut measured = [0.0_f32; 3];
     let ring_text_before = state.ring_text_height;
     let mut ring_text_measured = 0.0_f32;
+    // Three cards in a row need room for the words in their tiles; narrower, they stack.
+    let stacked = ui.available_width() < HEADER_ROW_MIN;
+    let counts = ActivityCounts {
+        sending,
+        queued,
+        confirmed: confirmed_today,
+        retrying,
+    };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = CARD_GAP;
-        ui.columns(3, |columns| {
+        if stacked {
+            let natural = CardHeight {
+                tallest: 0.0,
+                before: 0.0,
+            };
             measured[0] = progress_card(
-                &mut columns[0],
+                ui,
                 &tones,
                 &batch,
                 eta,
-                height(0),
+                natural,
                 ring_text_before,
                 &mut ring_text_measured,
             );
-            measured[1] = speed_card(&mut columns[1], &tones, history, &figure, now_ms, height(1));
-            measured[2] = activity_card(
-                &mut columns[2],
-                &tones,
-                ActivityCounts {
-                    sending,
-                    queued,
-                    confirmed: confirmed_today,
-                    retrying,
-                },
-                height(2),
-            );
-        });
+            ui.add_space(CARD_GAP);
+            measured[1] = speed_card(ui, &tones, history, &figure, now_ms, natural);
+            ui.add_space(CARD_GAP);
+            measured[2] = activity_card(ui, &tones, counts, natural);
+        } else {
+            ui.columns(3, |columns| {
+                measured[0] = progress_card(
+                    &mut columns[0],
+                    &tones,
+                    &batch,
+                    eta,
+                    height(0),
+                    ring_text_before,
+                    &mut ring_text_measured,
+                );
+                measured[1] =
+                    speed_card(&mut columns[1], &tones, history, &figure, now_ms, height(1));
+                measured[2] = activity_card(&mut columns[2], &tones, counts, height(2));
+            });
+        }
     });
     ui.add_space(theme::space::L);
 
@@ -741,6 +768,15 @@ fn page(ui: &mut Ui, state: &mut UploadsState, drives: &[DriveInfo], now_ms: i64
         eta: file_eta,
         now_ms,
     };
+    // One heading above both columns, so the file card and the details card start on one line.
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), LIST_HEADING_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            widgets::title(ui, "Files", 16.0);
+        },
+    );
+    ui.add_space(ui.spacing().item_spacing.y);
     // The file card fills the height of the details panel measured in the last frame.
     let column_height = state.detail_height;
     if ui.available_width() >= SIDE_BY_SIDE_MIN {
@@ -833,6 +869,29 @@ fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
         )
         .size()
         .x
+}
+
+/// The text with a line break where a word no longer fits in `width`. egui itself breaks a
+/// line before a space that does not fit, which starts the next line with that space.
+fn break_lines(ui: &Ui, text: &str, size: f32, width: f32) -> String {
+    let mut out = String::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line} {word}")
+        };
+        if !line.is_empty() && text_width(ui, &candidate, size) > width {
+            out.push_str(&line);
+            out.push('\n');
+            line = word.to_owned();
+        } else {
+            line = candidate;
+        }
+    }
+    out.push_str(&line);
+    out
 }
 
 /// A line of muted text at a fixed size. The default small text is too small on this page.
@@ -948,10 +1007,11 @@ fn progress_card(
     text_measured: &mut f32,
 ) -> f32 {
     header_card(ui, tones, height, |ui| {
-        if ui.available_width() < RING_TEXT_MIN {
-            // Narrow: the ring sits above its text, and shrinks to the width it has.
+        // Narrow, or nothing moving: the ring sits above its text, centred in the card. It
+        // shrinks to the width it has.
+        if ui.available_width() < RING_TEXT_MIN || ring_state(batch) != RingState::Active {
             let size = RING_SIZE.min(ui.available_width());
-            ui.vertical(|ui| {
+            ui.vertical_centered(|ui| {
                 progress_ring(ui, tones, batch, size);
                 ui.add_space(theme::space::S);
                 progress_text(ui, tones, batch, eta);
@@ -964,10 +1024,16 @@ fn progress_card(
             } else {
                 0.0
             };
+            // The ring and its text as a whole sit in the middle of the card.
+            // The item spacing after the ring is part of the gap to the text.
+            let gap = ui.spacing().item_spacing.x;
+            let row = RING_SIZE + gap + theme::space::L + ring_text_width(ui, batch, eta);
+            let side = ((ui.available_width() - row) / 2.0).max(0.0);
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), RING_SIZE),
                 Layout::left_to_right(Align::Center),
                 |ui| {
+                    ui.add_space(side);
                     progress_ring(ui, tones, batch, RING_SIZE);
                     ui.add_space(theme::space::L);
                     let text = ui.vertical(|ui| {
@@ -979,6 +1045,26 @@ fn progress_card(
             );
         }
     })
+}
+
+/// The width of the widest line beside the ring, as `progress_text` draws it (the active state).
+fn ring_text_width(ui: &Ui, batch: &Batch, eta: Option<u64>) -> f32 {
+    let measure = |text: &str, font: egui::FontId| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let sent = sent_of_total(batch.sent_bytes, batch.total_bytes);
+    let mut widest = measure(
+        &tr("All in progress"),
+        egui::FontId::proportional(TEXT_CAPTION),
+    )
+    .max(measure(&sent, widgets::semibold(18.0)));
+    if let Some(text) = eta_text(eta) {
+        widest = widest.max(measure(&text, egui::FontId::proportional(TEXT_BODY)));
+    }
+    widest
 }
 
 /// The lines beside the ring: the sent amount and the time left, or the finished or empty state.
@@ -1026,8 +1112,8 @@ fn sent_of_total(sent: u64, total: u64) -> String {
     )
 }
 
-/// Points per degree of the progress arc: one every degree keeps it smooth at this size.
-const ARC_DEGREES_PER_POINT: f32 = 1.0;
+/// Degrees between two points of the progress arc: half a degree keeps its edges true curves.
+const ARC_DEGREES_PER_POINT: f32 = 0.5;
 
 /// The centre line of the progress arc, from the top of the ring clockwise through `sweep`
 /// radians, and the centres of its two round caps.
@@ -1057,6 +1143,47 @@ pub fn arc_geometry(center: Pos2, radius: f32, sweep: f32) -> ArcGeometry {
         start_cap,
         end_cap,
     }
+}
+
+/// The band of the progress arc: the arc's centre line widened by half the width on each side,
+/// along the radius, so it lies on the track's circle. Like egui's own strokes, the edges fade
+/// over `feather` (one pixel, in points), centred on the edge: the band is never wider than the
+/// track it sits on.
+pub fn arc_band(
+    center: Pos2,
+    radius: f32,
+    width: f32,
+    sweep: f32,
+    color: Color32,
+    feather: f32,
+) -> Mesh {
+    let points = arc_geometry(center, radius, sweep).points;
+    let half = width / 2.0;
+    let clear = fade(color, 0);
+    // From the inner feather edge out to the outer one: (offset from the centre line, colour).
+    let rings = [
+        (-(half + feather / 2.0), clear),
+        (-(half - feather / 2.0), color),
+        (half - feather / 2.0, color),
+        (half + feather / 2.0, clear),
+    ];
+    let mut mesh = Mesh::default();
+    for (offset, colour) in rings {
+        for point in &points {
+            let direction = (*point - center) / radius;
+            mesh.colored_vertex(center + direction * (radius + offset), colour);
+        }
+    }
+    let count = points.len() as u32;
+    for ring in 0..rings.len() as u32 - 1 {
+        for index in 0..count - 1 {
+            let inner = ring * count + index;
+            let outer = (ring + 1) * count + index;
+            mesh.add_triangle(inner, inner + 1, outer);
+            mesh.add_triangle(inner + 1, outer + 1, outer);
+        }
+    }
+    mesh
 }
 
 /// Monotone cubic interpolation (Fritsch-Carlson) between evenly spaced values: `per_segment`
@@ -1115,6 +1242,12 @@ pub fn monotone_curve(values: &[f32], per_segment: usize) -> Vec<f32> {
     curve
 }
 
+/// A ring of `width` centred on `radius`. egui draws a circle's stroke outside its radius, so
+/// the circle is set in by half the width: the band then lies exactly where the arc's does.
+fn ring_stroke(painter: &egui::Painter, center: Pos2, radius: f32, width: f32, color: Color32) {
+    painter.circle_stroke(center, radius - width / 2.0, Stroke::new(width, color));
+}
+
 fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
     let center = rect.center();
@@ -1129,16 +1262,20 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
                     / u128::from(batch.total_bytes)) as u32
             };
             // The track and the arc share the radius and the width, so no edge peeks out.
-            painter.circle_stroke(center, radius, Stroke::new(RING_STROKE, tones.track));
+            ring_stroke(painter, center, radius, RING_STROKE, tones.track);
             if percent > 0 {
                 let sweep = std::f32::consts::TAU * percent as f32 / 100.0;
                 let arc = arc_geometry(center, radius, sweep);
-                // One smooth anti-aliased path along the centre line, then round caps: discs of
-                // half the stroke width at its two ends, in the same colour.
-                painter.add(Shape::line(
-                    arc.points,
-                    Stroke::new(RING_STROKE, tones.accent),
-                ));
+                // The band on the track's circle, then round caps: discs of half the stroke width
+                // at its two ends, in the same colour.
+                painter.add(Shape::mesh(arc_band(
+                    center,
+                    radius,
+                    RING_STROKE,
+                    sweep,
+                    tones.accent,
+                    1.0 / ui.ctx().pixels_per_point(),
+                )));
                 for cap in [arc.start_cap, arc.end_cap] {
                     painter.circle_filled(cap, RING_STROKE / 2.0, tones.accent);
                 }
@@ -1153,7 +1290,7 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
         }
         RingState::Finished => {
             // Everything is uploaded: a full green ring with a check mark.
-            painter.circle_stroke(center, radius, Stroke::new(RING_STROKE, tones.success));
+            ring_stroke(painter, center, radius, RING_STROKE, tones.success);
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -1164,7 +1301,7 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
         }
         RingState::Empty => {
             // Nothing uploading: a neutral ring without progress.
-            painter.circle_stroke(center, radius, Stroke::new(RING_STROKE, tones.waiting));
+            ring_stroke(painter, center, radius, RING_STROKE, tones.waiting);
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -1176,6 +1313,26 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
     }
 }
 
+/// The heading row of a header card, with an optional figure at the right. The row has one
+/// height in every card, so the headings of neighbouring cards line up.
+fn card_heading(ui: &mut Ui, label: &str, figure: Option<&str>) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), CARD_HEADING_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            widgets::muted(ui, label);
+            if let Some(figure) = figure {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    widgets::title(ui, figure, 18.0);
+                });
+            }
+        },
+    );
+}
+
+/// The speed card. Its chart takes the height the other cards leave it, so its heading starts on
+/// the line of the others and its caption ends on theirs. Returns the content height the card
+/// would have at the chart's least height, which is what the card height is measured from.
 fn speed_card(
     ui: &mut Ui,
     tones: &Tones,
@@ -1184,23 +1341,24 @@ fn speed_card(
     now_ms: i64,
     height: CardHeight,
 ) -> f32 {
-    header_card(ui, tones, height, |ui| {
-        ui.horizontal(|ui| {
-            widgets::muted(ui, "Speed");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::title(ui, figure, 18.0);
-            });
-        });
+    // `before` is the height at the least chart height, so the rest is what is not chart.
+    let chart_height = (height.tallest - (height.before - CHART_HEIGHT)).max(CHART_HEIGHT);
+    let fill = CardHeight {
+        tallest: height.tallest,
+        before: height.tallest,
+    };
+    let content = header_card(ui, tones, fill, |ui| {
+        card_heading(ui, "Speed", Some(figure));
         ui.add_space(theme::space::S);
-        speed_chart(ui, tones, history, now_ms);
+        speed_chart(ui, tones, history, now_ms, chart_height);
         ui.add_space(theme::space::XS);
         caption(ui, "Last 5 minutes", TEXT_CAPTION, tones.muted);
-    })
+    });
+    content - chart_height + CHART_HEIGHT
 }
 
-fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64) {
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), CHART_HEIGHT), Sense::hover());
+fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let plot = rect.shrink2(vec2(0.0, 6.0));
     let painter = ui.painter();
     painter.line_segment(
@@ -1213,22 +1371,8 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64) 
     // Five-second averages joined by a monotone curve: a rise eases in over a bucket instead of
     // standing up as a cliff, and the curve never overshoots the averages.
     let buckets = history.bucket_averages(now_ms);
-    let values: Vec<f32> = buckets
-        .iter()
-        .map(|value| value.unwrap_or(0) as f32)
-        .collect();
-    let peak = values.iter().copied().fold(0.0_f32, f32::max).max(1.0);
-    let normalized: Vec<f32> = values.iter().map(|value| value / peak).collect();
-    let curve = monotone_curve(&normalized, CHART_SUBSAMPLES);
-    let last = (curve.len() - 1).max(1) as f32;
-    let points: Vec<Pos2> = curve
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let x = plot.left() + plot.width() * index as f32 / last;
-            Pos2::new(x, plot.bottom() - plot.height() * value)
-        })
-        .collect();
+    let curve = monotone_curve(&speed_profile(&buckets), CHART_SUBSAMPLES);
+    let points = chart_points(&curve, plot);
     // The area fades from the line down to the baseline: one mesh with a colour per vertex.
     let top = fade(tones.accent, 96);
     let bottom = fade(tones.accent, 0);
@@ -1251,6 +1395,58 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64) 
     }
 }
 
+/// The chart's line through the curve's values, from the bottom of the plot (zero) to its top.
+fn chart_points(curve: &[f32], plot: Rect) -> Vec<Pos2> {
+    let last = (curve.len() - 1).max(1) as f32;
+    curve
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let x = plot.left() + plot.width() * index as f32 / last;
+            Pos2::new(x, plot.bottom() - plot.height() * value)
+        })
+        .collect()
+}
+
+/// The window that smooths the speed chart is a bell: this wide (in buckets) and reaching three
+/// widths to each side. A single sample then rises over about a tenth of the chart, and
+/// never as a needle.
+const SPEED_SIGMA: f32 = 3.0;
+const SPEED_REACH: isize = 9;
+
+fn speed_weights() -> Vec<f32> {
+    (-SPEED_REACH..=SPEED_REACH)
+        .map(|at| (-(at * at) as f32 / (2.0 * SPEED_SIGMA * SPEED_SIGMA)).exp())
+        .collect()
+}
+
+/// The speed chart's values, each from 0 to 1 of the highest one, one per five-second bucket.
+/// Each bucket is averaged with its neighbours under `speed_weights`; at the ends the window
+/// only uses the buckets that exist, so a steady rate stays flat from end to end.
+pub fn speed_profile(buckets: &[Option<u64>]) -> Vec<f32> {
+    let values: Vec<f32> = buckets
+        .iter()
+        .map(|value| value.unwrap_or(0) as f32)
+        .collect();
+    let weights = speed_weights();
+    let half = SPEED_REACH;
+    let smoothed: Vec<f32> = (0..values.len() as isize)
+        .map(|index| {
+            let (mut sum, mut weight) = (0.0_f32, 0.0_f32);
+            for (offset, &w) in weights.iter().enumerate() {
+                let at = index + offset as isize - half;
+                if let Some(&value) = usize::try_from(at).ok().and_then(|at| values.get(at)) {
+                    sum += w * value;
+                    weight += w;
+                }
+            }
+            if weight > 0.0 { sum / weight } else { 0.0 }
+        })
+        .collect();
+    let peak = smoothed.iter().copied().fold(0.0_f32, f32::max).max(1.0);
+    smoothed.iter().map(|value| value / peak).collect()
+}
+
 /// The colour at another alpha, for fading an area down to nothing.
 fn fade(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
@@ -1258,7 +1454,7 @@ fn fade(color: Color32, alpha: u8) -> Color32 {
 
 fn activity_card(ui: &mut Ui, tones: &Tones, counts: ActivityCounts, height: CardHeight) -> f32 {
     header_card(ui, tones, height, |ui| {
-        widgets::muted(ui, "Activity");
+        card_heading(ui, "Activity", None);
         ui.add_space(theme::space::S);
         ui.columns(2, |columns| {
             count_tile(&mut columns[0], tones, "Sending", counts.sending);
@@ -1276,24 +1472,42 @@ fn count_tile(ui: &mut Ui, tones: &Tones, label: &str, value: impl std::fmt::Dis
     Frame::new()
         .fill(tones.tile)
         .corner_radius(CornerRadius::same(TILE_RADIUS))
-        .inner_margin(Margin::same(12))
+        .inner_margin(Margin::symmetric(TILE_PADDING_X, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Truncated rather than broken inside a word when the tile is narrow.
-            ui.add(
-                Label::new(
-                    RichText::new(tr(label).into_owned())
-                        .size(TEXT_TILE)
-                        .color(tones.muted),
-                )
-                .truncate(),
+            // The label wraps onto a second line when the tile is narrow, never cut off.
+            // Left-aligned on its own layout: a justified parent would stretch the wrapped line.
+            // The label sits at the bottom of its two lines, so every label is the same distance
+            // above its value.
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), TILE_LABEL_HEIGHT),
+                Layout::bottom_up(Align::Min),
+                |ui| {
+                    // The area is at least two lines tall, whatever the label needs.
+                    ui.set_min_height(TILE_LABEL_HEIGHT);
+                    let name = tr(label).into_owned();
+                    let text = break_lines(ui, &name, TEXT_TILE, ui.available_width());
+                    ui.add(Label::new(
+                        RichText::new(text).size(TEXT_TILE).color(tones.muted),
+                    ))
+                    // Screen readers get the label without the line break.
+                    .widget_info(|| WidgetInfo::labeled(Role::Label, true, &name));
+                },
             );
             widgets::title(ui, &value.to_string(), 18.0);
         });
 }
 
-/// The file list: its heading sits above the card, and the card takes the rest of the column,
-/// so that the list is as tall as the details panel (`column_height`, from the last frame).
+/// The message of an empty card, centred in the card's `height`.
+fn empty_message(ui: &mut Ui, text: &str, height: f32) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| widgets::muted(ui, text),
+    );
+}
+
+/// The file list card, as tall as the details panel (`column_height`, from the last frame).
 fn file_list(
     ui: &mut Ui,
     tones: &Tones,
@@ -1302,22 +1516,13 @@ fn file_list(
     now_ms: i64,
     column_height: f32,
 ) {
-    ui.allocate_ui_with_layout(
-        vec2(LIST_WIDTH, LIST_HEADING_HEIGHT),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            widgets::title(ui, "Files", 16.0);
-        },
-    );
-    // The card follows the heading after the item spacing. Its frame adds the padding and the
-    // stroke on both sides, so the column comes out as tall as the details panel.
-    let gap = ui.spacing().item_spacing.y;
+    // The frame adds the padding and the stroke on both sides, so the column comes out as tall
+    // as the details panel.
     let inner =
-        (column_height - LIST_HEADING_HEIGHT - gap - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE))
-            .max(LIST_MIN_HEIGHT);
+        (column_height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE)).max(LIST_MIN_HEIGHT);
     card(ui, tones, Margin::same(CARD_PADDING), inner, |ui| {
         if files.is_empty() {
-            widgets::muted(ui, "No uploads yet");
+            empty_message(ui, "No uploads yet", inner);
             return;
         }
         egui::ScrollArea::vertical()
@@ -1419,14 +1624,16 @@ fn detail_panel(
     grid_columns: &mut usize,
     actions: &mut Vec<Action>,
 ) -> f32 {
+    // Never shorter than the file card's minimum, so an empty pair of cards matches in height.
+    let min_inner = LIST_MIN_HEIGHT + 2.0 * (f32::from(CARD_PADDING) - f32::from(PANEL_PADDING_Y));
     let (_, rect) = card(
         ui,
         tones,
         Margin::symmetric(PANEL_PADDING_X, PANEL_PADDING_Y),
-        0.0,
+        min_inner,
         |ui| {
             let Some(file) = detail.file else {
-                widgets::muted(ui, "No file selected");
+                empty_message(ui, "No file selected", min_inner);
                 return;
             };
             detail_header(ui, tones, file, &detail, actions);
