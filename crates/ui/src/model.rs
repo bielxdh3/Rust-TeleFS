@@ -32,6 +32,7 @@ pub const LOG_LINES: u32 = 200;
 /// Safety-net refresh of drives and transfers (events normally keep them current).
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
 const UPLOAD_PROGRESS_EVERY: Duration = Duration::from_secs(1);
+const COPY_CONFIRMATION_DURATION: Duration = Duration::from_secs(2);
 /// Delay preference writes until the interface-size slider has settled.
 const ZOOM_SAVE_DELAY: Duration = Duration::from_millis(300);
 /// A QR code that expired this long ago without a replacement offers a manual refresh.
@@ -537,6 +538,7 @@ pub struct Model {
     last_refresh: Instant,
     last_upload_refresh: Instant,
     zoom_save_at: Option<Instant>,
+    log_copy_until: Option<Instant>,
     agent_start_tried: bool,
     start_error: Option<telefs_ipc::start_error::StartError>,
     available_chats_loaded: bool,
@@ -611,6 +613,7 @@ impl Model {
             last_refresh: now,
             last_upload_refresh: now,
             zoom_save_at: None,
+            log_copy_until: None,
             agent_start_tried: false,
             start_error: None,
             available_chats_loaded: false,
@@ -788,6 +791,9 @@ impl Model {
         self.now = now;
         self.unix_now = unix_now;
         self.toasts.retain(|t| t.until > now);
+        if self.log_copy_until.is_some_and(|until| until <= now) {
+            self.log_copy_until = None;
+        }
         if self.zoom_save_at.is_some_and(|deadline| now >= deadline) {
             self.save_prefs();
         }
@@ -1549,7 +1555,10 @@ impl Model {
                     );
                 }
             }
-            Action::CopyLogs => self.effects.push(Effect::CopyText(self.logs.join("\n"))),
+            Action::CopyLogs => {
+                self.log_copy_until = None;
+                self.effects.push(Effect::CopyText(self.logs.join("\n")));
+            }
             Action::CheckWinFsp => self.effects.push(Effect::CheckEnvironment),
             Action::GetWinFsp => self.effects.push(Effect::OpenUrl(WINFSP_URL.into())),
             Action::OpenUrl(u) => self.effects.push(Effect::OpenUrl(u)),
@@ -1606,6 +1615,14 @@ impl Model {
     /// The platform could not carry out an effect.
     pub fn effect_failed(&mut self, what: &str, why: &str) {
         self.toast(ToastKind::Error, tf!("Could not {}: {}", tr(what), why));
+    }
+
+    pub fn log_copy_succeeded(&mut self) {
+        self.log_copy_until = Some(self.now + COPY_CONFIRMATION_DURATION);
+    }
+
+    pub fn log_copy_confirmation_visible(&self) -> bool {
+        self.log_copy_until.is_some_and(|until| until > self.now)
     }
 
     /// New measurements from the platform.
