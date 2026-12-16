@@ -1154,6 +1154,109 @@ fn installer_readers_clear_the_error_flag_before_opening_the_settings_file() {
 }
 
 #[test]
+fn installer_and_app_executable_use_the_telefs_logo() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    assert!(installer.contains(r#"!define MUI_ICON "${__FILEDIR__}\icons\telefs.ico""#));
+    assert!(installer.contains(r#"!define MUI_UNICON "${__FILEDIR__}\icons\telefs.ico""#));
+    let build = include_str!("../../ui/build.rs");
+    assert!(build.contains("embed_resource::compile(\"telefs.rc\""));
+    let resource = include_str!("../../ui/telefs.rc");
+    assert!(resource.contains(r#"ICON "../../distribution/icons/telefs.ico""#));
+    let ico = include_bytes!("../../../distribution/icons/telefs.ico");
+    assert_eq!(&ico[..4], &[0, 0, 1, 0], "a Windows .ico file");
+    assert!(
+        u16::from_le_bytes([ico[4], ico[5]]) >= 5,
+        "several icon sizes"
+    );
+}
+
+#[test]
+fn icon_generator_reads_the_logo_from_the_svg_instead_of_copying_its_shapes() {
+    let generator = include_str!("../../../distribution/make-icons.py");
+    assert!(generator.contains("ET.parse(SVG)"));
+    assert!(generator.contains("unsupported SVG element"));
+    for copied in ["(41, 64)", "(85, 46)", "0x2A, 0xAB, 0xEE", "rotate(45"] {
+        assert!(
+            !generator.contains(copied),
+            "the generator must not keep its own copy of the logo: {copied}"
+        );
+    }
+}
+
+#[test]
+fn icon_generator_rejects_svg_features_it_cannot_draw() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let script = format!("{root}/distribution/make-icons.py");
+    let dir = std::env::temp_dir().join(format!("telefs-icons-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let validate = |name: &str, svg: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, svg).unwrap();
+        let out = std::process::Command::new("python")
+            .arg(&script)
+            .arg("--validate")
+            .arg(&path)
+            .output()
+            .expect("python runs the icon generator");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let real = std::fs::read_to_string(format!("{root}/distribution/icons/telefs.svg")).unwrap();
+    assert_eq!(validate("real.svg", &real), (true, String::new()));
+    let moved = real.replacen(
+        r##"<g fill="#FFFFFF">"##,
+        r##"<g fill="#FFFFFF" transform="translate(10 0)">"##,
+        1,
+    );
+    assert_ne!(moved, real);
+    let (ok, err) = validate("moved.svg", &moved);
+    assert!(!ok, "a group transform must stop the generator");
+    assert!(
+        err.contains("unsupported attribute on <g>: transform"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn security_scan_fixes_stay_in_place() {
+    let rust_ci = include_str!("../../../.github/workflows/rust.yml").replace('\r', "");
+    assert!(
+        rust_ci.contains("permissions:\n  contents: read"),
+        "the Rust workflow token is read-only"
+    );
+    let codeql = include_str!("../../../.github/workflows/codeql.yml");
+    assert!(codeql.contains("config-file: ./.github/codeql/codeql-config.yml"));
+    let config = include_str!("../../../.github/codeql/codeql-config.yml");
+    assert!(config.contains("\"**/tests/**\"") && config.contains("\"**/tests.rs\""));
+    for source in [
+        include_str!("../../core/src/crypto.rs"),
+        include_str!("../src/drive.rs"),
+        include_str!("../../ui/src/forms.rs"),
+    ] {
+        assert!(
+            !source.contains("mod tests {"),
+            "test passwords live in a tests.rs file, outside production sources"
+        );
+    }
+    let lock = include_str!("../../../Cargo.lock").replace('\r', "");
+    let version = |name: &str| -> Vec<u32> {
+        let at = lock
+            .find(&format!("name = \"{name}\"\nversion = \""))
+            .expect(name);
+        let rest = &lock[at + name.len() + 21..];
+        rest[..rest.find('"').unwrap()]
+            .split('.')
+            .map(|part| part.split('+').next().unwrap().parse().unwrap())
+            .collect()
+    };
+    assert!(version("time") >= vec![0, 3, 47], "time RUSTSEC fix");
+    assert!(version("serde_with") >= vec![3, 21, 0], "serde_with fix");
+}
+
+#[test]
 fn installer_finish_page_opens_telefs() {
     let installer = include_str!("../../../distribution/installer.nsi").replace('\r', "");
     assert!(installer.contains(

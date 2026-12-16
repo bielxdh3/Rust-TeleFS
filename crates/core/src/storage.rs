@@ -371,20 +371,21 @@ impl MemoryStorage {
                 }
             }
             let mut hold = None;
-            if let Some((rop, n, remaining)) = &mut i.rendezvous {
-                if *rop == op && *remaining > 0 {
-                    *remaining -= 1;
-                    hold = Some(*n);
-                }
+            if let Some((rop, n, remaining)) = &mut i.rendezvous
+                && *rop == op
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                hold = Some(*n);
             }
             let gate = i.gates[op as usize].as_ref().map(|g| g.subscribe());
             let turnstile = i.turnstiles[op as usize].clone();
             (i.latency, hit, hold, gate, turnstile)
         };
-        if let Some(t) = turnstile {
-            if let Ok(pass) = t.acquire().await {
-                pass.forget();
-            }
+        if let Some(t) = turnstile
+            && let Ok(pass) = t.acquire().await
+        {
+            pass.forget();
         }
         if let Some(n) = hold {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);

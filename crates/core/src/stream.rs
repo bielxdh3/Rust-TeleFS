@@ -59,11 +59,12 @@ impl NodeState {
             self.grain
         };
         let grain = |a: u64, b: u64| (b > a && a / g == (b - 1) / g).then_some(a / g);
-        if let Some(last) = self.writes.last_mut() {
-            if grain(from, to).is_some() && grain(last.1, last.2) == grain(from, to) {
-                *last = (self.epoch, last.1.min(from), last.2.max(to));
-                return;
-            }
+        if let Some(last) = self.writes.last_mut()
+            && grain(from, to).is_some()
+            && grain(last.1, last.2) == grain(from, to)
+        {
+            *last = (self.epoch, last.1.min(from), last.2.max(to));
+            return;
         }
         self.writes.push((self.epoch, from, to));
         if self.writes.len() > WRITE_LOG {

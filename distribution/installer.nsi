@@ -47,6 +47,8 @@ Var WinFspExitCode
 Var WinFspInstalled
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "${__FILEDIR__}\icons\telefs.ico"
+!define MUI_UNICON "${__FILEDIR__}\icons\telefs.ico"
 !define MUI_LANGDLL_ALWAYSSHOW
 !define MUI_LANGDLL_ALLLANGUAGES
 !define MUI_LANGDLL_REGISTRY_ROOT HKCU

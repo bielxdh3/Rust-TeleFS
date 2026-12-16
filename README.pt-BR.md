@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="distribution/icons/telefs.svg" width="128" height="128" alt="TeleFS">
+</p>
+
 <h1 align="center">Rust TeleFS</h1>
 
 <p align="center">

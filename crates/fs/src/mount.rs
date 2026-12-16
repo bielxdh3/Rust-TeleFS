@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
-use std::ptr::null_mut;
+use std::ptr::{NonNull, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -117,6 +117,18 @@ fn chk(op: &'static str, status: i32) -> Result<(), MountError> {
     }
 }
 
+/// `STATUS_UNSUCCESSFUL`: reported when WinFsp claims success but returns no object.
+const STATUS_UNSUCCESSFUL: i32 = 0xC000_0001_u32 as i32;
+
+/// Checks a WinFsp create call: it must succeed and hand back a non-null object.
+fn created<T>(op: &'static str, status: i32, object: *mut T) -> Result<NonNull<T>, MountError> {
+    chk(op, status)?;
+    NonNull::new(object).ok_or(MountError::Status {
+        op,
+        status: STATUS_UNSUCCESSFUL,
+    })
+}
+
 impl<S: RemoteStorage> Mount<S> {
     /// Mount `vol`. `rt` is the runtime used for core's async calls; `None` creates a small private one.
     pub fn start(
@@ -191,8 +203,8 @@ impl<S: RemoteStorage> Mount<S> {
         let rc = unsafe {
             (shared.api.FspFileSystemCreate)(dev.as_mut_ptr(), &vp, interface.as_ptr(), &mut fs)
         };
-        chk("FspFileSystemCreate", rc)?;
-        // SAFETY: `fs` is the live object just created; the Arc is released again in `unmount`.
+        let fs = created("FspFileSystemCreate", rc, fs)?.as_ptr();
+        // SAFETY: `fs` is the non-null live object just created; the Arc is released again in `unmount`.
         unsafe { (*fs).UserContext = Arc::into_raw(shared.clone()) as *mut c_void };
 
         let fail = |op, rc| -> MountError {
@@ -307,6 +319,23 @@ impl<S: RemoteStorage> Drop for Mount<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_successful_create_without_a_filesystem_object_is_an_error() {
+        let mut object = 0_u8;
+        assert!(created("FspFileSystemCreate", 0, &mut object as *mut u8).is_ok());
+        assert!(matches!(
+            created::<u8>("FspFileSystemCreate", 0, std::ptr::null_mut()),
+            Err(MountError::Status {
+                op: "FspFileSystemCreate",
+                status: STATUS_UNSUCCESSFUL
+            })
+        ));
+        assert!(matches!(
+            created::<u8>("FspFileSystemCreate", -1, &mut object as *mut u8),
+            Err(MountError::Status { status: -1, .. })
+        ));
+    }
 
     #[test]
     fn missing_winfsp_error_points_to_the_official_installer() {
