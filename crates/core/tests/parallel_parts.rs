@@ -237,3 +237,38 @@ async fn stopping_part_uploads_ends_the_parts_a_writer_left_on_the_network() {
         "a stopped part still reached the remote"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_queue_uploader_joins_the_parts_a_finished_copy_left_on_the_network() {
+    let fx = Fx::with_config(config_for(8, 4));
+    fx.storage.hold_each(Op::Put);
+    let writer = spawn_writer(&fx, 9 * 1024);
+    wait_until(|| fx.storage.calls(Op::Put) >= 4).await;
+    fx.storage.let_through(Op::Put, 1);
+    writer.await.unwrap().unwrap(); // the copy is done; three of its parts are still sending
+    let puts = fx.storage.calls(Op::Put);
+    let vol = fx.vol.clone();
+    let uploader = tokio::spawn(async move { vol.run_uploads(1).await });
+    let joined = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_until(|| fx.storage.calls(Op::Put) > puts),
+    )
+    .await;
+    fx.storage.let_through(Op::Put, 1000);
+    assert!(
+        joined.is_ok(),
+        "the uploader waited idle for the copy's parts to finish"
+    );
+    let reports = uploader.await.unwrap().unwrap();
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == telefs_core::volume::UploadOutcome::Confirmed),
+        "{reports:?}"
+    );
+    let h = fx.vol.open_file("/copy").unwrap();
+    assert_eq!(
+        fx.vol.read(h, 0, 9 * 1024).await.unwrap(),
+        bytes(0, 9 * 1024)
+    );
+}

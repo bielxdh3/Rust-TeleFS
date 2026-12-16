@@ -239,7 +239,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// blocks are then released). The others go on without the writer, so the next part starts
     /// the moment any part finishes; waiting for a whole batch left the link idle through the
     /// tail of its slowest part. The parts in flight hold the node's upload lock together.
-    async fn spill_some(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
+    pub(super) async fn spill_some(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
         let window = self.spill_window(id);
         loop {
             let notified = window.done.notified();
@@ -396,6 +396,20 @@ impl<S: RemoteStorage> Volume<S> {
         let old = avg.load(Ordering::Relaxed);
         let new = if old == 0 { ms } else { (old * 3 + ms) / 4 };
         avg.store(new, Ordering::Relaxed);
+    }
+
+    /// Are parts a writer sent still on the network (holding the node's upload lock)?
+    pub(super) fn writer_parts_in_flight(&self, id: NodeId) -> bool {
+        let Some(window) = lock(&self.inner.spill_windows).get(&id).cloned() else {
+            return false;
+        };
+        let live = window
+            .lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .strong_count()
+            > 0;
+        live
     }
 
     fn spill_window(&self, id: NodeId) -> Arc<SpillWindow> {

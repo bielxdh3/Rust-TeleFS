@@ -1186,6 +1186,16 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     async fn upload(&self, id: NodeId, token: &CancellationToken) -> Result<UploadOutcome> {
+        // Parts a writer left on the network hold the upload lock: join them (and send the
+        // other complete parts with them) instead of waiting idle for them to end.
+        while !token.is_cancelled() && self.writer_parts_in_flight(id) {
+            match self.spill_some(id, &[]).await {
+                Ok(spill::Spilled::Uploaded) => {}
+                Ok(spill::Spilled::Superseded) => return self.superseded(id),
+                Ok(spill::Spilled::Nothing) => break,
+                Err(e) => return Err(e),
+            }
+        }
         // one uploader per node: a writer spilling a part of this file waits for it
         let upload_lock = self.upload_lock(id);
         let _uploading = upload_lock.lock().await;
