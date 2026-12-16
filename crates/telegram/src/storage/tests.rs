@@ -907,6 +907,41 @@ async fn an_unreadable_channel_is_not_reported_as_a_missing_part() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn alternating_timeouts_and_flood_waits_end_at_one_active_time_deadline() {
+    let cfg = StorageConfig::default();
+    let (_t, s, _) = setup_with(cfg.clone());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = tokio::time::Instant::now();
+
+    let result: Result<(), StorageError> = s
+        .inner
+        .call_with_timeout("get_message", Some(cfg.call_timeout), {
+            let calls = calls.clone();
+            move || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n.is_multiple_of(2) {
+                        // no answer: this attempt times out
+                        std::future::pending::<Result<(), TgError>>().await
+                    } else {
+                        Err(TgError::rpc(420, "FLOOD_WAIT", Some(120)))
+                    }
+                }
+            }
+        })
+        .await;
+
+    let err = result.unwrap_err();
+    assert!(err.transient, "{err:?}");
+    // The default active-time deadline is five minutes, and at most one call timeout past it
+    // can run: the operation must not keep alternating until its retry counts run out (which
+    // would take about 13 minutes here).
+    let elapsed = started.elapsed();
+    assert!(elapsed <= Duration::from_secs(330), "{elapsed:?}");
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_marker_lookup_that_never_answers_is_bounded_and_sent_again() {
     let (t, s, _) = setup_with(StorageConfig::default());
     let channel = s.channel();

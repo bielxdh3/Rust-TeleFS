@@ -52,6 +52,10 @@ pub struct StorageConfig {
     /// it is sent again. A FLOOD_WAIT comes back as an error (the connection does not sleep it),
     /// so its wait happens outside this timeout.
     pub call_timeout: Duration,
+    /// Active time one operation may spend before it gives up with a transient error: its
+    /// attempts (each cut at its timeout) and its flood waits count, backoff sleeps do not. Without
+    /// it, timeouts and flood waits alternating would multiply until the retry counts ran out.
+    pub operation_deadline: Duration,
 }
 
 impl Default for StorageConfig {
@@ -67,6 +71,7 @@ impl Default for StorageConfig {
             chunk_timeout: Duration::from_secs(30),
             publish_timeout: Duration::from_secs(60),
             call_timeout: Duration::from_secs(30),
+            operation_deadline: Duration::from_secs(300),
         }
     }
 }
@@ -143,6 +148,8 @@ pub fn decode_ref(r: &RemoteRef) -> Option<(ChannelRef, i32)> {
 struct Retry {
     attempts: u32,
     floods: u32,
+    /// Active time spent so far: attempts and the flood waits, not the backoff.
+    active: Duration,
 }
 
 impl<T: Transport> Inner<T> {
@@ -180,6 +187,12 @@ impl<T: Transport> Inner<T> {
                 if wait > self.cfg.flood_cap || st.floods > self.cfg.max_floods {
                     return Err(transient(format!("flood wait of {secs} s: {e}")));
                 }
+                if st.active + wait > self.cfg.operation_deadline {
+                    return Err(transient(format!(
+                        "flood wait of {secs} s would pass the operation deadline: {e}"
+                    )));
+                }
+                st.active += wait;
                 self.sleep(wait + jitter(1000), cancelable).await
             }
             Action::RetryNow => {
@@ -224,8 +237,12 @@ impl<T: Transport> Inner<T> {
     {
         let mut st = Retry::default();
         loop {
+            self.check_deadline(op, &st)?;
+            let remaining = self.cfg.operation_deadline - st.active;
+            let started = tokio::time::Instant::now();
             let attempt = async {
-                let Some(limit) = timeout else {
+                // an attempt never runs past the operation's deadline
+                let Some(limit) = timeout.map(|t| t.min(remaining)) else {
                     return f().await;
                 };
                 match tokio::time::timeout(limit, f()).await {
@@ -242,11 +259,23 @@ impl<T: Transport> Inner<T> {
                 () = self.cancel.cancelled() => return Err(transient("cancelled")),
                 response = attempt => response,
             };
+            st.active += started.elapsed();
             match response {
                 Ok(v) => return Ok(v),
                 Err(e) => self.recover(&e, &mut st, true).await?,
             }
         }
+    }
+
+    /// Give up with a transient error once an operation has used its active-time deadline.
+    fn check_deadline(&self, op: &str, st: &Retry) -> Result<(), StorageError> {
+        if st.active >= self.cfg.operation_deadline {
+            return Err(transient(format!(
+                "{op} used its {:?} active-time deadline; it is tried again later",
+                self.cfg.operation_deadline
+            )));
+        }
+        Ok(())
     }
 
     /// After RANDOM_ID_DUPLICATE the document exists; find it by its marker. A search can lag
@@ -326,7 +355,12 @@ impl<T: Transport> Inner<T> {
             if self.cancel.is_cancelled() {
                 return self.settle_cancelled(channel, expect).await;
             }
-            let timeout = self.cfg.publish_timeout;
+            self.check_deadline("publication", &st)?;
+            let timeout = self
+                .cfg
+                .publish_timeout
+                .min(self.cfg.operation_deadline - st.active);
+            let started = tokio::time::Instant::now();
             let attempt = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => None,
@@ -335,6 +369,7 @@ impl<T: Transport> Inner<T> {
             let Some(attempt) = attempt else {
                 return self.settle_cancelled(channel, expect).await;
             };
+            st.active += started.elapsed();
             let result = match attempt {
                 Ok(result) => result,
                 Err(_) => {
