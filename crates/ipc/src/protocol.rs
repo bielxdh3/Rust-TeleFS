@@ -557,10 +557,18 @@ pub struct DriveInfo {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AuthInfo {
     LoggedOut,
-    QrPending { url: Secret, expires: i64 },
+    QrPending {
+        url: Secret,
+        expires: i64,
+    },
     CodeSent,
-    PasswordRequired { hint: Option<String> },
+    PasswordRequired {
+        hint: Option<String>,
+    },
     LoggedIn,
+    /// A saved login exists but could not be checked yet (Telegram is unreachable); the agent
+    /// keeps trying. Not a signed-out state: nothing should ask for a login.
+    Checking,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1118,6 +1126,7 @@ mod wire_tests {
             ResponseBody::Drives { drives: vec![] },
             ResponseBody::Drive(drive()),
             ResponseBody::Auth(AuthInfo::LoggedIn),
+            ResponseBody::Auth(AuthInfo::Checking),
             ResponseBody::Auth(AuthInfo::PasswordRequired {
                 hint: Some("h".into()),
             }),

@@ -1439,6 +1439,85 @@ async fn drives_survive_a_restart_and_auto_mount() {
     agent2.shutdown().await;
 }
 
+/// A saved login that cannot be checked because the PC is offline is retried in the background
+/// (without holding up the start) and the auto-mount drives mount once Telegram answers.
+#[tokio::test]
+async fn an_offline_start_keeps_checking_the_saved_login_and_then_mounts() {
+    let fx = fixture(fast(), true).await;
+    let mut o = opts("X:");
+    o.auto_mount = true;
+    ok(
+        &fx.agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "auto".into(),
+            channel: None,
+            options: o,
+        }),
+    )
+    .await;
+    fx.agent.shutdown().await;
+
+    let checks_before = fx.transport.calls("is_authorized");
+    fx.transport
+        .fail_next("is_authorized", 2, TgError::Io("no network".into()));
+    let (agent2, mounter2) = build(&fx.paths, &fx.transport, fast());
+    agent2.start().await; // returns at once: the IPC server must not wait for the network
+    assert!(
+        mounter2.mounted.lock().unwrap().is_empty(),
+        "nothing mounts while offline"
+    );
+    assert_eq!(
+        ok(&agent2, RequestBody::AuthStatus).await,
+        ResponseBody::Auth(AuthInfo::Checking),
+        "the window is told the saved login is still being checked, not that it is gone"
+    );
+    eventually("the drive mounts once the network is back", || async {
+        mounter2.mounted.lock().unwrap().len() == 1
+    })
+    .await;
+    assert_eq!(
+        fx.transport.calls("is_authorized") - checks_before,
+        3,
+        "two failed checks, then one that works"
+    );
+    agent2.shutdown().await;
+}
+
+/// A rejected session (not a network problem) is not retried: that is today's behaviour.
+#[tokio::test]
+async fn an_auth_error_at_start_does_not_start_a_retry_loop() {
+    let fx = fixture(fast(), true).await;
+    let mut o = opts("X:");
+    o.auto_mount = true;
+    ok(
+        &fx.agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "auto".into(),
+            channel: None,
+            options: o,
+        }),
+    )
+    .await;
+    fx.agent.shutdown().await;
+
+    let checks_before = fx.transport.calls("is_authorized");
+    fx.transport.fail_next(
+        "is_authorized",
+        1,
+        TgError::rpc(401, "SESSION_REVOKED", None),
+    );
+    let (agent2, mounter2) = build(&fx.paths, &fx.transport, fast());
+    agent2.start().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        fx.transport.calls("is_authorized") - checks_before,
+        1,
+        "an auth error is final"
+    );
+    assert!(mounter2.mounted.lock().unwrap().is_empty());
+    agent2.shutdown().await;
+}
+
 /// Regression (review 4895549919): concurrent registry changes are all persisted, none is
 /// overwritten by an older snapshot of the map.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
