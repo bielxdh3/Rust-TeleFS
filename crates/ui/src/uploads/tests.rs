@@ -1,10 +1,17 @@
 use super::*;
-use crate::i18n::Lang;
+use crate::i18n::{Lang, set_lang};
 use crate::model::{Action, Connection, Model};
 use crate::settings::UiPrefs;
 use egui::{accesskit::Role, vec2};
-use egui_kittest::{Harness, kittest::Queryable as _};
-use telefs_ipc::protocol::{UploadFileProgress, UploadFileState, UploadThroughputSample};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT as _, Queryable as _},
+};
+use telefs_ipc::protocol::{
+    DriveUploadProgress, TransferInfo, UploadFileProgress, UploadFileState, UploadThroughputSample,
+};
+
+const MINUTE_MS: i64 = 60_000;
 
 fn file(state: UploadFileState) -> UploadFileProgress {
     UploadFileProgress {
@@ -24,6 +31,48 @@ fn file(state: UploadFileState) -> UploadFileProgress {
     }
 }
 
+fn parts(
+    node: u64,
+    name: &str,
+    state: UploadFileState,
+    total: u32,
+    confirmed: u32,
+    in_flight: u32,
+) -> UploadFileProgress {
+    UploadFileProgress {
+        node,
+        path: format!("/{name}"),
+        name: name.into(),
+        size: 1_000,
+        part_size_bytes: 33_600_000,
+        total_parts: total,
+        confirmed_parts: confirmed,
+        in_flight_parts: in_flight,
+        started_at_ms: Some(0),
+        finished_at_ms: None,
+        bytes_sent: 0,
+        state,
+        retries: 0,
+    }
+}
+
+fn sample(sampled_at_ms: i64, bytes_per_sec: u64) -> UploadThroughputSample {
+    UploadThroughputSample {
+        sampled_at_ms,
+        bytes_per_sec,
+    }
+}
+
+fn drive(id: &str, files: Vec<UploadFileProgress>) -> DriveUploadProgress {
+    DriveUploadProgress {
+        drive: id.into(),
+        stats: TransferInfo::default(),
+        files,
+        sample: sample(0, 0),
+        confirmed_today: 0,
+    }
+}
+
 fn sample_state() -> UploadsState {
     let mut state = UploadsState::default();
     state
@@ -32,18 +81,11 @@ fn sample_state() -> UploadsState {
     state.selected = Some(("d1".into(), 7));
     state.current_speed_bytes_per_sec = 1_572_864;
     state.confirmed_today = 4;
-    state.history.push(
-        UploadThroughputSample {
-            sampled_at_ms: 120_000,
-            bytes_per_sec: 1_572_864,
-        },
-        120_000,
-    );
+    state.history.push(sample(120_000, 1_572_864), 120_000);
     state
 }
 
-fn harness(width: f32) -> Harness<'static, UploadsState> {
-    let state = sample_state();
+fn harness_with(width: f32, state: UploadsState) -> Harness<'static, UploadsState> {
     let mut harness = Harness::builder()
         .with_size(vec2(width, 1_000.0))
         .with_context_setup(|ctx| {
@@ -59,16 +101,259 @@ fn harness(width: f32) -> Harness<'static, UploadsState> {
     harness
 }
 
+fn uploads_harness(width: f32) -> Harness<'static, UploadsState> {
+    harness_with(width, sample_state())
+}
+
+fn click_at(harness: &mut Harness<'static, UploadsState>, pos: egui::Pos2) {
+    harness.event(egui::Event::PointerMoved(pos));
+    harness.run();
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+    }
+    harness.run();
+}
+
+/// The two texts sit on one line, the detail on the right of the title.
+fn assert_same_row(harness: &Harness<'static, UploadsState>, title: &str, detail: &str) {
+    let title_rect = harness.get_by_label_contains(title).rect();
+    let detail_rect = harness.get_by_label(detail).rect();
+    assert!(
+        (title_rect.center().y - detail_rect.center().y).abs() < 4.0,
+        "{title}: {title_rect:?} and {detail}: {detail_rect:?} are not on one row"
+    );
+    assert!(
+        detail_rect.left() > title_rect.right(),
+        "{detail} is not right-aligned after {title}"
+    );
+}
+
 #[test]
-fn uploads_page_shows_three_summary_cards_and_both_panels_without_overflow() {
+fn speed_is_a_moving_average_that_stays_bounded_for_spiky_input() {
+    let mut history = SpeedHistory::default();
+    for second in 0..60_i64 {
+        // Every other second is a 40 MB/s burst, the rest is idle.
+        let bytes_per_sec = if second % 2 == 0 { 40_000_000 } else { 0 };
+        history.push(sample(second * 1_000, bytes_per_sec), second * 1_000);
+    }
+
+    let smoothed = history
+        .smoothed_bytes_per_sec(59_000)
+        .expect("samples inside the window");
+
+    assert!(
+        (15_000_000..=22_000_000).contains(&smoothed),
+        "the 15 s average of bursts and idle time: {smoothed}"
+    );
+    assert!(smoothed < 40_000_000, "a burst is never shown as the speed");
+}
+
+#[test]
+fn eta_comes_from_the_average_rate_and_waits_for_fifteen_seconds_of_history() {
+    assert_eq!(eta_secs(3_500_000_000, 40_000_000), Some(88));
+    assert_eq!(eta_secs(0, 0), Some(0));
+    assert_eq!(eta_secs(1_000, 0), None, "no speed, no estimate");
+
+    let mut history = SpeedHistory::default();
+    for second in 0..10_i64 {
+        history.push(sample(second * 1_000, 40_000_000), second * 1_000);
+    }
+    assert_eq!(
+        eta_from_history(&history, 9_000, 3_500_000_000),
+        None,
+        "less than 15 s of history"
+    );
+    for second in 10..20_i64 {
+        history.push(sample(second * 1_000, 40_000_000), second * 1_000);
+    }
+    assert_eq!(eta_from_history(&history, 19_000, 3_500_000_000), Some(88));
+}
+
+#[test]
+fn the_eta_sentence_is_left_out_instead_of_saying_unknown() {
+    assert_eq!(eta_text(None), None);
+    assert_eq!(eta_text(Some(0)), None, "nothing left, nothing to estimate");
+    set_lang(Lang::EnUs);
+    assert_eq!(eta_text(Some(88)).as_deref(), Some("About 2 min left"));
+    set_lang(Lang::PtBr);
+    assert_eq!(eta_text(Some(88)).as_deref(), Some("Faltam cerca de 2 min"));
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn chart_buckets_hold_the_average_of_each_five_second_window() {
+    let mut history = SpeedHistory::default();
+    history.push(sample(1_000, 10), 1_000);
+    history.push(sample(4_000, 30), 4_000);
+    history.push(sample(299_000, 50), 299_000);
+
+    let buckets = history.bucket_averages(300_000);
+
+    assert_eq!(buckets.len(), 60);
+    assert_eq!(
+        buckets[0],
+        Some(20),
+        "two samples in the first five seconds"
+    );
+    assert_eq!(buckets[1], None);
+    assert_eq!(buckets[59], Some(50));
+}
+
+#[test]
+fn portuguese_numbers_use_a_decimal_comma() {
+    set_lang(Lang::PtBr);
+    assert_eq!(format_speed(10_066_329), "9,6 MB/s");
+    assert_eq!(size_text(4_700_000_000), "4,7 GB");
+    set_lang(Lang::EnUs);
+    assert_eq!(format_speed(10_066_329), "9.6 MB/s");
+    assert_eq!(size_text(4_700_000_000), "4.7 GB");
+}
+
+#[test]
+fn split_title_counts_a_single_part_in_the_singular() {
+    assert_eq!(split_title(1, 33_600_000), "Split into 1 part of 33.6 MB");
+    assert_eq!(
+        split_title(141, 33_600_000),
+        "Split into 141 parts of 33.6 MB"
+    );
+    set_lang(Lang::PtBr);
+    assert_eq!(split_title(1, 33_600_000), "Dividido em 1 parte de 33,6 MB");
+    assert_eq!(
+        split_title(141, 33_600_000),
+        "Dividido em 141 partes de 33,6 MB"
+    );
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn a_queued_file_with_parts_on_the_wire_is_sending_at_step_three() {
+    let waiting = parts(9, "later.txt", UploadFileState::Queued, 4, 0, 0);
+    assert_eq!(effective_state(&waiting), UploadFileState::Queued);
+    assert_eq!(status_line(&waiting, 0), "Queued");
+
+    let mut moving = parts(3, "Windows.iso", UploadFileState::Queued, 4, 2, 1);
+    moving.bytes_sent = 460;
+    assert_eq!(effective_state(&moving), UploadFileState::Sending);
+    assert_eq!(status_line(&moving, 0), "Step 3 of 4 · 46%");
+    set_lang(Lang::PtBr);
+    assert_eq!(status_line(&moving, 0), "Etapa 3 de 4 · 46%");
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn step_states_follow_the_confirmed_parts() {
+    let mut sending = parts(3, "Windows.iso", UploadFileState::Sending, 141, 25, 4);
+    assert_eq!(
+        step_states(&sending),
+        [
+            StepState::Done,
+            StepState::Done,
+            StepState::Current,
+            StepState::Waiting
+        ],
+        "25 of 141 confirmed: splitting is done and sending is current"
+    );
+
+    sending.confirmed_parts = 141;
+    sending.in_flight_parts = 0;
+    assert_eq!(
+        step_states(&sending),
+        [
+            StepState::Done,
+            StepState::Done,
+            StepState::Done,
+            StepState::Current
+        ]
+    );
+
+    sending.state = UploadFileState::Confirmed;
+    assert_eq!(step_states(&sending), [StepState::Done; 4]);
+
+    let queued = parts(4, "not-split.txt", UploadFileState::Queued, 0, 0, 0);
+    assert_eq!(
+        step_states(&queued),
+        [
+            StepState::Done,
+            StepState::Current,
+            StepState::Waiting,
+            StepState::Waiting
+        ]
+    );
+}
+
+#[test]
+fn finished_uploads_stay_only_for_this_session_or_for_ten_minutes() {
+    let mut state = UploadsState::default();
+    let start = 1_000_000;
+
+    // This session: seen sending, then confirmed two hours later.
+    state.update(
+        vec![drive(
+            "d1",
+            vec![parts(7, "session.txt", UploadFileState::Sending, 2, 0, 1)],
+        )],
+        start,
+    );
+    let mut done = parts(7, "session.txt", UploadFileState::Confirmed, 2, 2, 0);
+    done.finished_at_ms = Some(start + 2 * 3_600_000);
+    state.update(vec![drive("d1", vec![done])], start + 2 * 3_600_000);
+
+    // An old upload the agent still reports, confirmed 4 h 42 min before now.
+    let now = start + 2 * 3_600_000 + MINUTE_MS;
+    let mut old = parts(8, "TeleFS-old.zip", UploadFileState::Confirmed, 2, 2, 0);
+    old.finished_at_ms = Some(now - (4 * 3_600_000 + 42 * MINUTE_MS));
+    // An upload finished three minutes ago, first seen now.
+    let mut recent = parts(9, "recent.txt", UploadFileState::Confirmed, 2, 2, 0);
+    recent.finished_at_ms = Some(now - 3 * MINUTE_MS);
+    state.update(vec![drive("d1", vec![old, recent])], now);
+
+    let nodes: Vec<u64> = state.files.keys().map(|(_, node)| *node).collect();
+    assert_eq!(
+        nodes,
+        [7, 9],
+        "the session upload and the recent one stay; the old one drops off"
+    );
+
+    // Eleven minutes later the recent one is gone, the session upload is still listed.
+    state.update(vec![], now + 11 * MINUTE_MS);
+    let nodes: Vec<u64> = state.files.keys().map(|(_, node)| *node).collect();
+    assert_eq!(nodes, [7]);
+}
+
+#[test]
+fn a_cancelled_upload_from_this_session_stays_listed() {
+    let mut state = UploadsState::default();
+    state.update(
+        vec![drive(
+            "d1",
+            vec![parts(7, "a.txt", UploadFileState::Sending, 2, 0, 1)],
+        )],
+        1_000,
+    );
+
+    state.mark_cancelled("d1", 7, 2_000);
+    state.update(vec![drive("d1", vec![])], 3_000);
+
+    assert_eq!(
+        state.files[&("d1".to_owned(), 7)].state,
+        UploadFileState::Cancelled
+    );
+}
+
+#[test]
+fn uploads_page_shows_the_header_cards_and_both_panels_without_overflow() {
     for width in [860.0, 1_280.0] {
-        let harness = harness(width);
+        let harness = uploads_harness(width);
         for label in [
             "Uploads",
-            "Overall progress",
-            "Upload speed",
+            "All in progress",
+            "Speed",
             "Activity",
-            "File details",
             "Received from Windows",
             "Split into 4 parts of",
             "Sending to Telegram",
@@ -80,15 +365,11 @@ fn uploads_page_shows_three_summary_cards_and_both_panels_without_overflow() {
                 "{width}: {label}: {rect:?}"
             );
         }
-        let filenames: Vec<_> = harness.query_all_by_label("notes.txt").collect();
-        assert_eq!(filenames.len(), 2, "the file name appears in both panels");
-        for filename in filenames {
-            let rect = filename.rect();
-            assert!(
-                rect.left() >= 0.0 && rect.right() <= width,
-                "{width}: {rect:?}"
-            );
-        }
+        let clickable_rows = harness
+            .query_all_by_label("notes.txt")
+            .filter(|node| node.accesskit_node().role() == Role::Button)
+            .count();
+        assert_eq!(clickable_rows, 1, "one clickable row for the file");
         harness.get_by_role_and_label(Role::Button, "Cancel upload");
     }
 }
@@ -130,29 +411,6 @@ fn upload_labels_follow_the_selected_language() {
 }
 
 #[test]
-fn finished_and_cancelled_uploads_stay_in_the_session_list() {
-    let mut state = UploadsState::default();
-    state
-        .files
-        .insert(("d1".into(), 7), file(UploadFileState::Confirmed));
-    state
-        .files
-        .insert(("d1".into(), 8), file(UploadFileState::Cancelled));
-
-    state.update(Vec::new(), 180_000);
-
-    assert_eq!(state.files.len(), 2);
-    assert_eq!(
-        state.files[&(String::from("d1"), 7)].state,
-        UploadFileState::Confirmed
-    );
-    assert_eq!(
-        state.files[&(String::from("d1"), 8)].state,
-        UploadFileState::Cancelled
-    );
-}
-
-#[test]
 fn parts_grid_counts_confirmed_sending_and_queued_parts() {
     let states = part_states(5, 2, 1);
     assert_eq!(
@@ -169,9 +427,9 @@ fn parts_grid_counts_confirmed_sending_and_queued_parts() {
 
 #[test]
 fn speed_and_eta_use_compact_values() {
-    assert_eq!(format_speed(1_572_864), "1.50 MB/s");
-    assert_eq!(format_eta(Some(220)), "3 min 40 s");
-    assert_eq!(format_eta(None), "Unknown");
+    assert_eq!(format_speed(1_572_864), "1.5 MB/s");
+    assert_eq!(format_duration(220), "3 min 40 s");
+    assert_eq!(eta_text(None), None);
 }
 
 #[test]
@@ -193,6 +451,368 @@ fn throughput_history_keeps_only_five_minutes() {
             .map(|sample| sample.sampled_at_ms)
             .collect::<Vec<_>>(),
         [1_000, 299_999, 300_000, 300_001]
+    );
+}
+
+#[test]
+fn the_ring_card_and_speed_card_read_in_the_design_order() {
+    let harness = uploads_harness(1_280.0);
+
+    let title = harness.get_by_label("Speed").rect();
+    let value = harness.get_by_label("1.5 MB/s").rect();
+    assert!(
+        (title.center().y - value.center().y).abs() < 3.0,
+        "the title and the value share a line: {title:?} {value:?}"
+    );
+    assert!(value.left() > title.right(), "the value is right-aligned");
+    harness.get_by_label("Last 5 minutes");
+    assert_eq!(
+        harness.query_all_by_label_contains("Faltam").count(),
+        0,
+        "no time left before fifteen seconds of history"
+    );
+    for gone in [
+        "Upload speed",
+        "Current speed",
+        "Time left",
+        "Bytes sent",
+        "Overall progress",
+    ] {
+        assert_eq!(harness.query_all_by_label(gone).count(), 0, "{gone}");
+    }
+}
+
+#[test]
+fn each_step_is_one_row_with_a_right_aligned_detail_and_no_state_line() {
+    let harness = uploads_harness(1_280.0);
+
+    assert_same_row(&harness, "Received from Windows", "1.0 KB");
+    assert_same_row(&harness, "Sending to Telegram", "1 of 4 parts · 1.5 MB/s");
+    assert_same_row(&harness, "Confirmed in Telegram", "waiting");
+    for state_word in ["Waiting", "Current", "Done"] {
+        assert_eq!(
+            harness.query_all_by_label(state_word).count(),
+            0,
+            "{state_word} must not repeat as a second line"
+        );
+    }
+}
+
+#[test]
+fn the_parts_grid_fills_the_width_with_at_least_thirty_columns_at_1280() {
+    let harness = uploads_harness(1_280.0);
+    assert!(
+        harness.state().grid_columns >= 30,
+        "{} columns",
+        harness.state().grid_columns
+    );
+}
+
+#[test]
+fn no_eta_sentence_says_unknown_or_desconhecido() {
+    for lang in [Lang::EnUs, Lang::PtBr] {
+        set_lang(lang);
+        let harness = uploads_harness(1_280.0);
+        for word in ["Unknown", "Desconhecido"] {
+            assert_eq!(
+                harness.query_all_by_label_contains(word).count(),
+                0,
+                "{lang:?}: {word}"
+            );
+        }
+    }
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn cancel_is_offered_only_while_queued_or_sending_and_stays_in_the_panel() {
+    for width in [860.0, 1_280.0] {
+        let mut confirmed = sample_state();
+        confirmed
+            .files
+            .insert(("d1".into(), 7), file(UploadFileState::Confirmed));
+        let harness = harness_with(width, confirmed);
+        assert_eq!(
+            harness.query_all_by_label("Cancel upload").count(),
+            0,
+            "{width}: a confirmed file has nothing to cancel"
+        );
+
+        let harness = uploads_harness(width);
+        let cancel = harness
+            .get_by_role_and_label(Role::Button, "Cancel upload")
+            .rect();
+        assert!(
+            cancel.right() <= width - 28.0,
+            "{width}: the button overflows the panel: {cancel:?}"
+        );
+        assert!((cancel.height() - 44.0).abs() < 1.0, "{width}: {cancel:?}");
+    }
+}
+
+#[test]
+fn a_long_file_name_stays_on_one_line_with_the_full_name_on_hover() {
+    let long =
+        "Relatorio-anual-completo-com-todos-os-dados-das-filiais-e-anexos-revisados-2026.pdf";
+    let mut state = sample_state();
+    state
+        .files
+        .get_mut(&("d1".to_owned(), 7))
+        .expect("the sample file")
+        .name = long.into();
+    let mut harness = harness_with(860.0, state);
+
+    // The row is a card around its name, so only the text labels are measured for their lines.
+    let texts: Vec<_> = harness
+        .query_all_by_label(long)
+        .filter(|node| node.accesskit_node().role() == Role::Label)
+        .map(|node| node.rect())
+        .collect();
+    assert!(
+        !texts.is_empty(),
+        "the full name is in the accessibility tree"
+    );
+    for rect in &texts {
+        assert!(rect.height() < 30.0, "wrapped onto two lines: {rect:?}");
+        assert!(rect.right() <= 860.0, "overflow: {rect:?}");
+    }
+
+    let before = harness.query_all_by_label(long).count();
+    let header = *texts.last().expect("the detail header name");
+    harness.event(egui::Event::PointerMoved(header.center()));
+    // Tooltips wait about half a second before they open.
+    harness.run_steps(60);
+    assert!(
+        harness.query_all_by_label(long).count() > before,
+        "hovering the name shows the full name in a tooltip"
+    );
+}
+
+#[test]
+fn a_file_row_is_one_click_target_that_selects_the_file() {
+    let mut state = sample_state();
+    state.files.insert(
+        ("d1".into(), 8),
+        parts(8, "other.txt", UploadFileState::Queued, 2, 0, 0),
+    );
+    let mut harness = harness_with(1_280.0, state);
+
+    let rect = {
+        let rows: Vec<_> = harness
+            .query_all_by_label("other.txt")
+            .filter(|node| node.accesskit_node().role() == Role::Button)
+            .collect();
+        assert_eq!(rows.len(), 1, "the row is the only clickable widget");
+        rows[0].rect()
+    };
+
+    // A press near the top-left corner, not the centre, still selects the row.
+    click_at(&mut harness, rect.left_top() + vec2(6.0, 6.0));
+
+    assert_eq!(harness.state().selected, Some(("d1".into(), 8)));
+}
+
+#[test]
+fn the_selected_row_uses_the_design_border_and_fill() {
+    let dark = Tones::for_theme(egui::Theme::Dark);
+    assert_eq!(dark.accent, Color32::from_rgb(0x4C, 0x8D, 0xFF));
+    assert_eq!(dark.selected_fill, Color32::from_rgb(0x18, 0x21, 0x2F));
+
+    let (fill, stroke) = row_style(true, false, false, &dark);
+    assert_eq!((fill, stroke.color), (dark.selected_fill, dark.accent));
+
+    let (idle, idle_stroke) = row_style(false, false, false, &dark);
+    assert_eq!((idle, idle_stroke.color), (dark.card, dark.card_border));
+}
+
+#[test]
+fn the_current_batch_is_what_is_moving_plus_the_last_ten_minutes_of_finished_uploads() {
+    let now = 1_000_000;
+    let mut moving = parts(1, "moving.bin", UploadFileState::Sending, 2, 0, 1);
+    moving.size = 1_000;
+    moving.bytes_sent = 500;
+    let mut waiting = parts(2, "waiting.bin", UploadFileState::Queued, 2, 0, 0);
+    waiting.size = 2_000;
+    let mut recent = parts(3, "recent.bin", UploadFileState::Confirmed, 2, 2, 0);
+    recent.size = 4_000;
+    recent.finished_at_ms = Some(now - 3 * MINUTE_MS);
+    let mut older = parts(4, "older.bin", UploadFileState::Confirmed, 2, 2, 0);
+    older.size = 9_000;
+    older.finished_at_ms = Some(now - 30 * MINUTE_MS);
+    let mut failed = parts(5, "failed.bin", UploadFileState::Failed, 2, 0, 0);
+    failed.size = 700;
+    failed.finished_at_ms = Some(now - MINUTE_MS);
+    let files = [moving, waiting, recent, older, failed];
+
+    assert_eq!(
+        current_batch(files.iter(), now),
+        Batch {
+            sent_bytes: 4_500,
+            total_bytes: 7_000,
+            active: 2,
+            finished_files: 1,
+            finished_bytes: 4_000,
+        }
+    );
+}
+
+#[test]
+fn the_ring_state_is_active_finished_or_empty() {
+    let finished = Batch {
+        sent_bytes: 4_800_000_000,
+        total_bytes: 4_800_000_000,
+        finished_files: 2,
+        finished_bytes: 4_800_000_000,
+        ..Batch::default()
+    };
+    let moving_too = Batch {
+        active: 1,
+        ..finished
+    };
+
+    assert_eq!(
+        ring_state(&moving_too),
+        RingState::Active,
+        "moving wins over finished"
+    );
+    assert_eq!(ring_state(&finished), RingState::Finished);
+    assert_eq!(ring_state(&Batch::default()), RingState::Empty);
+}
+
+#[test]
+fn the_finished_summary_counts_files_and_size_in_both_languages() {
+    let two = Batch {
+        finished_files: 2,
+        finished_bytes: 4_800_000_000,
+        ..Batch::default()
+    };
+    let one = Batch {
+        finished_files: 1,
+        finished_bytes: 1_000,
+        ..Batch::default()
+    };
+
+    assert_eq!(
+        finished_summary(&two),
+        "2 files · 4.8 GB in the last 10 min"
+    );
+    assert_eq!(finished_summary(&one), "1 file · 1.0 KB in the last 10 min");
+    set_lang(Lang::PtBr);
+    assert_eq!(
+        finished_summary(&two),
+        "2 arquivos · 4,8 GB nos últimos 10 min"
+    );
+    assert_eq!(
+        finished_summary(&one),
+        "1 arquivo · 1,0 KB nos últimos 10 min"
+    );
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn the_speed_figure_reads_idle_unless_uploads_are_moving() {
+    assert_eq!(speed_value(RingState::Finished, 1_572_864), "Idle");
+    assert_eq!(speed_value(RingState::Empty, 0), "Idle");
+    assert_eq!(
+        speed_value(RingState::Active, 0),
+        "Idle",
+        "a stalled upload reads as idle"
+    );
+    assert_eq!(speed_value(RingState::Active, 1_572_864), "1.5 MB/s");
+    set_lang(Lang::PtBr);
+    assert_eq!(speed_value(RingState::Finished, 1_572_864), "Parado");
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn the_ring_counts_only_the_current_batch_on_screen() {
+    // A moving upload, plus one from earlier in this session that finished half an hour ago.
+    let mut state = UploadsState::default();
+    let mut moving = parts(7, "moving.bin", UploadFileState::Sending, 4, 2, 1);
+    moving.size = 4_800_000_000;
+    moving.bytes_sent = 1_300_000_000;
+    state.files.insert(("d1".into(), 7), moving);
+    let mut earlier = parts(8, "earlier.bin", UploadFileState::Confirmed, 4, 4, 0);
+    earlier.size = 9_000_000_000;
+    earlier.bytes_sent = earlier.size;
+    earlier.finished_at_ms = Some(120_000 - 30 * MINUTE_MS);
+    state.files.insert(("d1".into(), 8), earlier);
+    state.session.insert(("d1".into(), 8));
+    state.selected = Some(("d1".into(), 7));
+    let harness = harness_with(1_280.0, state);
+
+    harness.get_by_label("1.3 of 4.8 GB");
+    assert_eq!(
+        harness.query_all_by_label_contains("13.8 GB").count(),
+        0,
+        "the earlier upload is not part of the batch"
+    );
+}
+
+#[test]
+fn a_finished_batch_says_all_uploaded_and_hides_the_estimate() {
+    let mut state = UploadsState::default();
+    for (node, name) in [(7_u64, "first.bin"), (8, "second.bin")] {
+        let mut done = parts(node, name, UploadFileState::Confirmed, 4, 4, 0);
+        done.size = 2_400_000_000;
+        done.bytes_sent = done.size;
+        done.finished_at_ms = Some(0);
+        state.files.insert(("d1".into(), node), done);
+    }
+    let harness = harness_with(1_280.0, state);
+
+    harness.get_by_label("All uploaded");
+    harness.get_by_label("2 files · 4.8 GB in the last 10 min");
+    assert_eq!(
+        harness.query_all_by_label_contains("min left").count(),
+        0,
+        "no estimate once everything is uploaded"
+    );
+    assert_eq!(
+        harness.query_all_by_label("0 s").count(),
+        0,
+        "no countdown at zero seconds"
+    );
+    harness.get_by_label("Idle");
+    assert_eq!(
+        harness.query_all_by_label_contains("MB/s").count(),
+        0,
+        "no zero speed"
+    );
+}
+
+#[test]
+fn an_empty_page_says_nothing_uploading_with_an_idle_speed() {
+    let harness = harness_with(1_280.0, UploadsState::default());
+
+    harness.get_by_label("Nothing uploading");
+    harness.get_by_label("Idle");
+    assert_eq!(
+        harness.query_all_by_label_contains("All uploaded").count(),
+        0
+    );
+}
+
+#[test]
+fn the_chart_keeps_the_last_five_minutes_of_activity_once_uploads_go_idle() {
+    let mut history = SpeedHistory::default();
+    history.push(sample(60_000, 20_000_000), 60_000);
+    history.push(sample(61_000, 20_000_000), 61_000);
+    for at in (65_000..=120_000).step_by(5_000) {
+        history.push(sample(at, 0), at);
+    }
+
+    let buckets = history.bucket_averages(120_000);
+
+    assert_eq!(
+        buckets[48],
+        Some(20_000_000),
+        "the burst from a minute ago is still charted"
+    );
+    assert_eq!(
+        buckets[59],
+        Some(0),
+        "the idle time after it is charted as zero"
     );
 }
 

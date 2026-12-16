@@ -4162,7 +4162,8 @@ mod tests {
         let mut state = pt(logged_in_ui());
         state.model.page = Page::Uploads;
         state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
-        harness_for(state, vec2(width, 1_400.0))
+        // The uploads screen sits above the transfer cards, so the window is taller than before.
+        harness_for(state, vec2(width, 2_200.0))
     }
 
     /// The per-drive transfer card is divided into two blocks (uploads, disk writes), each with
