@@ -609,7 +609,7 @@ fn error_message(ui: &mut egui::Ui, message: &str) {
     );
 }
 
-fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
     let palette = *theme::Palette::current(ui.ctx());
     let available = ui.available_size();
     let gaps = theme::space::M + ui.spacing().item_spacing.x * 2.0;
@@ -647,6 +647,14 @@ fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                         match model.page {
                                             Page::Drives => drives_page(ui, model, actions),
                                             Page::Transfers => transfers_page(ui, model, actions),
+                                            Page::Uploads => {
+                                                actions.extend(crate::uploads::render(
+                                                    ui,
+                                                    &mut model.uploads,
+                                                    &model.drives,
+                                                    model.unix_now.saturating_mul(1_000),
+                                                ))
+                                            }
                                             Page::Backup => backup_page(ui, model, actions),
                                             Page::Settings => settings_page(ui, model, actions),
                                             Page::About => about_page(ui, model, actions),
@@ -802,6 +810,7 @@ fn page_icon(page: Page) -> &'static str {
     match page {
         Page::Drives => widgets::icon::DRIVE,
         Page::Transfers => widgets::icon::UPLOAD,
+        Page::Uploads => widgets::icon::UPLOAD,
         Page::Backup => widgets::icon::HISTORY,
         Page::Settings => widgets::icon::SETTINGS,
         Page::About => widgets::icon::INFO,
@@ -1243,6 +1252,18 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     },
                 );
             });
+            ui.add_space(theme::space::S);
+            if widgets::button(
+                ui,
+                widgets::Kind::Ghost,
+                Some(widgets::icon::UPLOAD),
+                "View upload progress",
+                true,
+            )
+            .clicked()
+            {
+                actions.push(Action::OpenUploads(id.clone()));
+            }
             ui.add_space(theme::space::M);
             block(ui, "Uploads", |ui| {
                 metric_grid(
@@ -2960,6 +2981,7 @@ fn shortcut_page(key: egui::Key, modifiers: egui::Modifiers) -> Option<Page> {
         egui::Key::Num3 => Some(Page::Backup),
         egui::Key::Num4 => Some(Page::Settings),
         egui::Key::Num5 => Some(Page::About),
+        egui::Key::Num6 => Some(Page::Uploads),
         _ => None,
     }
 }
@@ -3040,6 +3062,7 @@ mod tests {
             Page::Backup,
             Page::Settings,
             Page::About,
+            Page::Uploads,
         ];
         let keys = [
             egui::Key::Num1,
@@ -3047,6 +3070,7 @@ mod tests {
             egui::Key::Num3,
             egui::Key::Num4,
             egui::Key::Num5,
+            egui::Key::Num6,
         ];
         for (key, page) in keys.into_iter().zip(expected) {
             assert_eq!(shortcut_page(key, control), Some(page));
@@ -4169,7 +4193,9 @@ mod tests {
                 disk.top() - up.bottom() >= theme::space::M,
                 "{width}: the blocks touch: {up:?} {disk:?}"
             );
-            let uploads = harness.get_by_label("Envios").rect();
+            let uploads = harness
+                .get_by_role_and_label(egui::accesskit::Role::Label, "Envios")
+                .rect();
             let disk_heading = harness.get_by_label("Gravação no disco").rect();
             assert!(up.contains_rect(uploads) && disk.contains_rect(disk_heading));
             let written = harness

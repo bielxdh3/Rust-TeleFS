@@ -174,10 +174,12 @@ pub struct VolumeStats {
 mod dirty;
 mod import;
 mod spill;
+mod upload_progress;
 
 use crate::stream::PartHashes;
 use dirty::{Backoff, Fetched, Step};
 pub use import::{ImportOptions, ImportReport};
+pub use upload_progress::{UploadFileProgress, UploadFileState};
 
 struct PartRec {
     idx: u32,

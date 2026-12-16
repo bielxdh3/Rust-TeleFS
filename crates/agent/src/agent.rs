@@ -15,12 +15,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
-use telefs_core::volume::{ImportOptions, Volume, VolumeStats};
+use telefs_core::volume::{
+    ImportOptions, UploadFileProgress as CoreUploadFileProgress,
+    UploadFileState as CoreUploadFileState, Volume, VolumeStats,
+};
 use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::*;
@@ -839,6 +842,14 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     /// Direct imports started through IPC (the newest few are kept for status queries).
     imports: Mutex<BTreeMap<u64, Arc<ImportJob>>>,
     next_import: std::sync::atomic::AtomicU64,
+    upload_rates: Mutex<BTreeMap<String, UploadRateBaseline>>,
+    cancelled_uploads: Mutex<BTreeMap<(String, u64), UploadFileProgress>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UploadRateBaseline {
+    sampled_at: Instant,
+    cumulative_bytes: u64,
 }
 
 /// One direct import running (or finished) in the background.
@@ -961,6 +972,29 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
     }
 }
 
+fn upload_file_info(file: CoreUploadFileProgress) -> UploadFileProgress {
+    UploadFileProgress {
+        node: file.node,
+        path: file.path,
+        name: file.name,
+        size: file.size,
+        part_size_bytes: file.part_size_bytes,
+        total_parts: file.total_parts,
+        confirmed_parts: file.confirmed_parts,
+        in_flight_parts: file.in_flight_parts,
+        started_at_ms: file.started_at_ms,
+        finished_at_ms: file.finished_at_ms,
+        bytes_sent: file.bytes_sent,
+        state: match file.state {
+            CoreUploadFileState::Queued => UploadFileState::Queued,
+            CoreUploadFileState::Sending => UploadFileState::Sending,
+            CoreUploadFileState::Confirmed => UploadFileState::Confirmed,
+            CoreUploadFileState::Failed => UploadFileState::Failed,
+        },
+        retries: file.retries,
+    }
+}
+
 impl<T: Transport> Running<T> {
     fn empty() -> Self {
         Self {
@@ -1054,6 +1088,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             qr: Mutex::new(None),
             imports: Mutex::new(BTreeMap::new()),
             next_import: std::sync::atomic::AtomicU64::new(1),
+            upload_rates: Mutex::new(BTreeMap::new()),
+            cancelled_uploads: Mutex::new(BTreeMap::new()),
         });
         // Forward login state changes to subscribers.
         let mut rx = agent.auth.subscribe();
@@ -2240,6 +2276,78 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::Transfers { transfers: out })
     }
 
+    async fn upload_progress(&self, only: Option<String>) -> Result<ResponseBody, ErrorBody> {
+        let all: Vec<_> = lock(&self.drives)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let sampled_at = Instant::now();
+        let sampled_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| {
+                duration.as_millis().min(i64::MAX as u128) as i64
+            });
+        let day_start_ms = sampled_at_ms.div_euclid(86_400_000) * 86_400_000;
+        let mut out = Vec::new();
+        for (id, drive) in all {
+            if only.as_ref().is_some_and(|selected| *selected != id) {
+                continue;
+            }
+            let volume = drive.run.lock().await.volume.clone();
+            let Some(volume) = volume else {
+                continue;
+            };
+            let stats = volume.stats().map_err(core_err)?;
+            let (core_files, confirmed_today) =
+                volume.upload_progress(day_start_ms).map_err(core_err)?;
+            let current_bytes = core_files
+                .iter()
+                .filter(|file| file.state != CoreUploadFileState::Confirmed)
+                .fold(stats.queue.confirmed_bytes, |total, file| {
+                    total.saturating_add(file.bytes_sent)
+                });
+            let bytes_per_sec = {
+                let mut rates = lock(&self.upload_rates);
+                let previous = rates.insert(
+                    id.clone(),
+                    UploadRateBaseline {
+                        sampled_at,
+                        cumulative_bytes: current_bytes,
+                    },
+                );
+                previous.map_or(0, |previous| {
+                    let elapsed = sampled_at.saturating_duration_since(previous.sampled_at);
+                    if elapsed.is_zero() || elapsed > Duration::from_secs(300) {
+                        0
+                    } else {
+                        let bytes = current_bytes.saturating_sub(previous.cumulative_bytes);
+                        (bytes as f64 / elapsed.as_secs_f64()).min(u64::MAX as f64) as u64
+                    }
+                })
+            };
+            let mut files: Vec<_> = core_files.into_iter().map(upload_file_info).collect();
+            for ((cached_drive, node), file) in lock(&self.cancelled_uploads).iter() {
+                if cached_drive == &id && !files.iter().any(|active| active.node == *node) {
+                    files.push(file.clone());
+                }
+            }
+            out.push(DriveUploadProgress {
+                drive: id,
+                stats: transfer_info(&stats),
+                files,
+                sample: UploadThroughputSample {
+                    sampled_at_ms,
+                    bytes_per_sec,
+                },
+                confirmed_today,
+            });
+        }
+        if only.is_some() && out.is_empty() {
+            return Err(err(ErrorCode::Conflict, "the drive is not mounted"));
+        }
+        Ok(ResponseBody::UploadProgress { drives: out })
+    }
+
     /// Start uploading a file or folder of this PC straight into a drive. Returns at once.
     async fn import_path(
         &self,
@@ -2908,6 +3016,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Auth(self.auth_info()))
             }
             Transfers { drive } => self.transfers(drive).await,
+            UploadProgress { drive } => self.upload_progress(drive).await,
             ListUnverified { drive } => self.list_unverified(&drive).await,
             ResolveUnverified { drive, path, keep } => {
                 let (_, vol) = self.volume_of(&drive).await?;
@@ -2955,6 +3064,31 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             CancelImport { id } => {
                 self.import_job(id)?.cancel.cancel();
                 Ok(ResponseBody::Ack)
+            }
+            CancelUpload { drive, path } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                let cancelled_at_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| {
+                        duration.as_millis().min(i64::MAX as u128) as i64
+                    });
+                let day_start_ms = cancelled_at_ms.div_euclid(86_400_000) * 86_400_000;
+                let (files, _) = volume.upload_progress(day_start_ms).map_err(core_err)?;
+                let before_delete = files.into_iter().find(|file| file.path == path);
+                if volume.cancel_upload(&path).map_err(core_err)? {
+                    if let Some(file) = before_delete {
+                        let mut file = upload_file_info(file);
+                        file.state = UploadFileState::Cancelled;
+                        file.finished_at_ms = Some(cancelled_at_ms);
+                        lock(&self.cancelled_uploads).insert((drive, file.node), file);
+                    }
+                    Ok(ResponseBody::Ack)
+                } else {
+                    Err(err(
+                        ErrorCode::Conflict,
+                        "Only a queued or sending upload can be cancelled.",
+                    ))
+                }
             }
             SetCacheOptions { drive, cache_limit } => {
                 validate_cache_limit(cache_limit)?;

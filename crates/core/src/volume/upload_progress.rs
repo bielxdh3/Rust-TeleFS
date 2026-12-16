@@ -1,0 +1,158 @@
+//! Read-only projection of the existing upload journal for the desktop progress view.
+
+use super::{Volume, lock};
+use crate::error::Result;
+use crate::queue::JobState;
+use crate::storage::RemoteStorage;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadFileState {
+    Queued,
+    Sending,
+    Confirmed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UploadFileProgress {
+    pub node: u64,
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub part_size_bytes: u64,
+    pub total_parts: u32,
+    pub confirmed_parts: u32,
+    pub in_flight_parts: u32,
+    pub started_at_ms: Option<i64>,
+    pub finished_at_ms: Option<i64>,
+    pub bytes_sent: u64,
+    pub state: UploadFileState,
+    pub retries: u32,
+}
+
+impl<S: RemoteStorage> Volume<S> {
+    /// Active jobs and jobs confirmed since the caller's day boundary, with confirmed and
+    /// dispatched part counts from the catalog journal.
+    pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {
+        let (_, _, part_size) = self.part_geometry();
+        let (files, confirmed_today) = self.inner.db.with(|c| {
+            let confirmed_today = c.query_row(
+                "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
+                [day_start_ms],
+                |row| row.get::<_, i64>(0),
+            )? as u64;
+            let mut statement = c.prepare(
+                "WITH RECURSIVE jobs(node, state, attempts, updated_at, size, version, upload_id, name, parent) AS (
+                     SELECT n.id, j.state, j.attempts, j.updated_at, n.size, n.version, j.upload_id, n.name, n.parent
+                     FROM upload_jobs j JOIN nodes n ON n.id = j.node
+                     WHERE n.deleted = 0 AND n.kind = 1
+                       AND (j.state <> 'remote_confirmed' OR j.updated_at >= ?1)
+                 ), paths(node, parent, path) AS (
+                     SELECT node, parent, name FROM jobs
+                     UNION ALL
+                     SELECT paths.node, n.parent, n.name || '/' || paths.path
+                     FROM paths JOIN nodes n ON n.id = paths.parent AND n.deleted = 0
+                     WHERE paths.parent <> 1
+                 )
+                 SELECT j.node, '/' || paths.path, j.name, j.size, j.state, j.attempts, j.updated_at,
+                        COALESCE((SELECT COUNT(*) FROM parts p
+                                  WHERE p.node = j.node
+                                    AND p.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
+                                    AND p.state = CASE WHEN j.state = 'remote_confirmed' THEN 'live' ELSE 'staged' END), 0),
+                        COALESCE((SELECT SUM(p.len) FROM parts p
+                                  WHERE p.node = j.node
+                                    AND p.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
+                                    AND p.state = CASE WHEN j.state = 'remote_confirmed' THEN 'live' ELSE 'staged' END), 0),
+                        COALESCE((SELECT COUNT(*) FROM upload_attempts a
+                                  WHERE a.node = j.node
+                                    AND a.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
+                                    AND a.publication_id = j.upload_id AND a.dispatched = 1), 0),
+                        COALESCE((SELECT SUM(a.len) FROM upload_attempts a
+                                  WHERE a.node = j.node
+                                    AND a.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
+                                    AND a.publication_id = j.upload_id AND a.dispatched = 1), 0)
+                 FROM jobs j JOIN paths ON paths.node = j.node AND paths.parent = 1
+                 ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node",
+            )?;
+            let rows = statement.query_map([day_start_ms], |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as u64,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)? as u64,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)? as u32,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)? as u32,
+                    row.get::<_, i64>(8)? as u64,
+                    row.get::<_, i64>(9)? as u32,
+                    row.get::<_, i64>(10)? as u64,
+                ))
+            })?;
+            let mut files = Vec::new();
+            for row in rows {
+                let (
+                    node,
+                    path,
+                    name,
+                    size,
+                    raw_state,
+                    retries,
+                    updated_at_ms,
+                    confirmed_parts,
+                    confirmed_bytes,
+                    in_flight_parts,
+                    in_flight_bytes,
+                ) = row?;
+                let state = match raw_state.as_str() {
+                    "staged" | "queued" | "unverified" => UploadFileState::Queued,
+                    "uploading" => UploadFileState::Sending,
+                    "remote_confirmed" => UploadFileState::Confirmed,
+                    _ => UploadFileState::Failed,
+                };
+                let total_parts = size.div_ceil(part_size).min(u64::from(u32::MAX)) as u32;
+                files.push(UploadFileProgress {
+                    node,
+                    path,
+                    name,
+                    size,
+                    part_size_bytes: part_size,
+                    total_parts,
+                    confirmed_parts,
+                    in_flight_parts,
+                    started_at_ms: (state == UploadFileState::Sending).then_some(updated_at_ms),
+                    finished_at_ms: matches!(state, UploadFileState::Confirmed | UploadFileState::Failed)
+                        .then_some(updated_at_ms),
+                    bytes_sent: confirmed_bytes.saturating_add(in_flight_bytes).min(size),
+                    state,
+                    retries,
+                });
+            }
+            Ok((files, confirmed_today))
+        })?;
+        Ok((files, confirmed_today))
+    }
+
+    /// Delete a queued or active upload under the same node guard used by publication, so a
+    /// late cancel cannot remove a file that finished just before the request arrived.
+    pub fn cancel_upload(&self, path: &str) -> Result<bool> {
+        let node = self.resolve(path)?;
+        let guard = self.guard(node.id);
+        let mut state = lock(&guard);
+        let Some(job) = self.inner.queue.job(node.id)? else {
+            return Ok(false);
+        };
+        if !matches!(
+            job.state,
+            JobState::Staged | JobState::Queued | JobState::Uploading
+        ) {
+            return Ok(false);
+        }
+        self.inner.catalog.delete(node.id)?;
+        state.bump_all();
+        let removed = self.inner.cache.remove(node.id);
+        self.cancel_node(node.id);
+        removed?;
+        Ok(true)
+    }
+}
