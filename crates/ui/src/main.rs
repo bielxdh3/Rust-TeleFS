@@ -2,9 +2,10 @@
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let command_line = std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg.to_str().is_some_and(|arg| arg.starts_with("--")));
+    let command_line = std::env::args_os().nth(1).is_some_and(|arg| {
+        arg.to_str()
+            .is_some_and(|arg| arg == "--shutdown" || arg == "--set-installer-preferences")
+    });
     if command_line {
         // Installer commands: errors go to the exit code, never to a window.
         return run(false);
@@ -134,7 +135,14 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     };
     let pipe_name = default_pipe_name()?;
+    // Started by Windows at sign-in: stay hidden, with only the tray icon.
+    let background = args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|arg| arg == telefs_ui::startup::BACKGROUND_ARG);
+    telefs_ui::platform::refresh_autostart_command();
     let mut options = telefs_ui::window::native_options();
+    options.viewport = options.viewport.with_visible(!background);
     if on_opengl {
         options.renderer = eframe::Renderer::Glow;
     }

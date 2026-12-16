@@ -35,6 +35,14 @@ impl Default for Paths {
 
 /// Run value written by TeleFS.
 pub const RUN_NAME: &str = "TeleFS";
+
+/// Passed by Windows at sign-in: start hidden, with only the tray icon.
+pub const BACKGROUND_ARG: &str = "--background";
+
+/// The command Windows runs at sign-in.
+pub fn background_command(exe: &std::path::Path) -> String {
+    format!("\"{}\" {BACKGROUND_ARG}", exe.display())
+}
 pub const OPT_OUT_VALUE: &str = "AutostartOptOut";
 pub const LANGUAGE_VALUE: &str = "Language";
 
@@ -128,6 +136,18 @@ impl<S: StartupStore> Startup<S> {
         self.store.reg_delete(&self.paths.app_key, OPT_OUT_VALUE)?;
         // An earlier opt-out may have left Explorer's own "disabled" flag on the entry.
         self.store.reg_delete(&self.paths.approved_key, RUN_NAME)
+    }
+
+    /// Keep an existing Run value pointing at `command` (e.g. after the start command gained
+    /// `--background`). Never switches it on: returns whether the value was rewritten.
+    pub fn refresh_command(&mut self, command: &str) -> Result<bool, String> {
+        match self.store.reg_get(&self.paths.run_key, RUN_NAME)? {
+            Some(current) if current != command => {
+                self.store.reg_set(&self.paths.run_key, RUN_NAME, command)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Switch on by default (first run). Does nothing, and says so, after an opt-out.
@@ -473,6 +493,40 @@ mod tests {
 
     fn logic(fake: Fake) -> Startup<Fake> {
         Startup::new(fake, Paths::default())
+    }
+
+    #[test]
+    fn start_with_windows_opens_hidden_in_the_tray() {
+        assert_eq!(
+            background_command(std::path::Path::new(r"C:\TeleFS\telefs.exe")),
+            r#""C:\TeleFS\telefs.exe" --background"#
+        );
+    }
+
+    #[test]
+    fn an_older_start_with_windows_entry_is_updated_to_open_hidden() {
+        let run = Paths::default().run_key;
+        let new = r#""C:\TeleFS\telefs.exe" --background"#;
+        let mut fake = Fake::default();
+        fake.reg.insert(
+            (run.clone(), "TeleFS".into()),
+            r#""C:\TeleFS\telefs.exe""#.into(),
+        );
+        let mut startup = logic(fake);
+        assert!(startup.refresh_command(new).unwrap());
+        assert_eq!(
+            startup
+                .store
+                .reg
+                .get(&(run.clone(), "TeleFS".into()))
+                .map(String::as_str),
+            Some(new)
+        );
+        assert!(!startup.refresh_command(new).unwrap(), "already up to date");
+
+        let mut off = logic(Fake::default());
+        assert!(!off.refresh_command(new).unwrap(), "off stays off");
+        assert!(off.store.reg.is_empty());
     }
 
     #[test]
