@@ -214,32 +214,58 @@ fn messages_of(m: tl::enums::messages::Messages) -> Vec<tl::enums::Message> {
 }
 
 const DOCUMENT_PAGE_SIZE: usize = 100;
-/// Longest single FLOOD_WAIT a listing sits out, and how many it sits out per page. Anything
-/// longer is reported so the window can say so.
-const MAX_LISTING_FLOOD_SECS: u32 = 300;
-const MAX_LISTING_FLOOD_WAITS: u32 = 3;
+/// The whole listing (finding the chat, every page, every wait) ends by this deadline, before
+/// the window's own ten-minute wait does. What was found by then is returned as truncated; if
+/// nothing was found the reason is reported instead.
+const LISTING_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8 * 60);
+const LISTING_TOO_SLOW: &str = "listing the files took too long";
+/// Telegram files audio, video, voice notes and animations apart from plain documents, and
+/// every one of them was a file in the chat. Each gets its own filtered walk, merged by message.
+const LISTING_FILTERS: usize = 6;
+
+fn listing_filter(index: usize) -> tl::enums::MessagesFilter {
+    use tl::enums::MessagesFilter as F;
+    match index {
+        0 => F::InputMessagesFilterDocument,
+        1 => F::InputMessagesFilterVideo,
+        2 => F::InputMessagesFilterMusic,
+        3 => F::InputMessagesFilterVoice,
+        4 => F::InputMessagesFilterGif,
+        _ => F::InputMessagesFilterRoundVideo,
+    }
+}
 
 type DocumentPage = (Vec<ChatDocument>, usize, Option<i32>);
+
+/// A flood wait, or the deadline: the listing stops here but keeps what it already has.
+fn ends_listing_early(e: &TgError) -> bool {
+    matches!(crate::error::classify(e), crate::error::Action::Flood(_))
+        || *e == TgError::Io(LISTING_TOO_SLOW.into())
+}
 
 async fn fetch_waiting_out_floods<F, Fut>(
     fetch: &mut F,
     offset_id: i32,
     page_size: usize,
-) -> crate::transport::TgResult<DocumentPage>
+    deadline: tokio::time::Instant,
+) -> TgResult<DocumentPage>
 where
     F: FnMut(i32, usize) -> Fut,
-    Fut: std::future::Future<Output = crate::transport::TgResult<DocumentPage>>,
+    Fut: std::future::Future<Output = TgResult<DocumentPage>>,
 {
-    let mut waits = 0;
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(TgError::Io(LISTING_TOO_SLOW.into()));
+        }
         match fetch(offset_id, page_size).await {
             Err(e) => match crate::error::classify(&e) {
-                crate::error::Action::Flood(secs)
-                    if secs <= MAX_LISTING_FLOOD_SECS && waits < MAX_LISTING_FLOOD_WAITS =>
-                {
-                    waits += 1;
+                crate::error::Action::Flood(secs) => {
+                    let wait = std::time::Duration::from_secs(u64::from(secs) + 1);
+                    if tokio::time::Instant::now() + wait > deadline {
+                        return Err(e);
+                    }
                     tracing::info!("listing files: Telegram asked to wait {secs}s");
-                    tokio::time::sleep(std::time::Duration::from_secs(u64::from(secs) + 1)).await;
+                    tokio::time::sleep(wait).await;
                 }
                 _ => return Err(e),
             },
@@ -248,26 +274,44 @@ where
     }
 }
 
+/// One filtered walk through the history, newest first.
+struct Walk {
+    documents: Vec<ChatDocument>,
+    /// Why the walk stopped before the history ended (a flood wait or the deadline).
+    cut: Option<TgError>,
+}
+
 async fn collect_document_pages<F, Fut>(
     limit: usize,
     page_size: usize,
+    deadline: tokio::time::Instant,
     mut fetch: F,
-) -> crate::transport::TgResult<Vec<ChatDocument>>
+) -> TgResult<Walk>
 where
     F: FnMut(i32, usize) -> Fut,
-    Fut: std::future::Future<
-            Output = crate::transport::TgResult<(Vec<ChatDocument>, usize, Option<i32>)>,
-        >,
+    Fut: std::future::Future<Output = TgResult<DocumentPage>>,
 {
+    let mut documents = Vec::new();
     if limit == 0 {
-        return Ok(Vec::new());
+        return Ok(Walk {
+            documents,
+            cut: None,
+        });
     }
     let page_size = page_size.max(1);
-    let mut documents = Vec::new();
     let mut offset_id = 0;
     while documents.len() < limit {
         let (mut page, message_count, last_message_id) =
-            fetch_waiting_out_floods(&mut fetch, offset_id, page_size).await?;
+            match fetch_waiting_out_floods(&mut fetch, offset_id, page_size, deadline).await {
+                Ok(page) => page,
+                Err(e) if ends_listing_early(&e) => {
+                    return Ok(Walk {
+                        documents,
+                        cut: Some(e),
+                    });
+                }
+                Err(e) => return Err(e),
+            };
         documents.append(&mut page);
         if documents.len() >= limit {
             documents.truncate(limit);
@@ -286,15 +330,65 @@ where
         }
         offset_id = next_offset;
     }
-    Ok(documents)
+    Ok(Walk {
+        documents,
+        cut: None,
+    })
 }
 
-const NO_ACCESS_DATA: &str = "Telegram did not share the access data for this channel. Open it in the Telegram app, then try again.";
+/// Walks every filter, then merges the results by message (newest first, once each). `limit`
+/// caps each walk and the merged list.
+async fn collect_listing<F, Fut>(
+    limit: usize,
+    page_size: usize,
+    filters: usize,
+    deadline: tokio::time::Instant,
+    mut fetch: F,
+) -> TgResult<ChatListing>
+where
+    F: FnMut(usize, i32, usize) -> Fut,
+    Fut: std::future::Future<Output = TgResult<DocumentPage>>,
+{
+    let mut merged = std::collections::BTreeMap::new();
+    let mut cut = None;
+    for filter in 0..filters {
+        let walk = collect_document_pages(limit, page_size, deadline, |offset_id, size| {
+            fetch(filter, offset_id, size)
+        })
+        .await?;
+        for document in walk.documents {
+            merged.entry(document.message_id).or_insert(document);
+        }
+        if walk.cut.is_some() {
+            cut = walk.cut;
+            break;
+        }
+    }
+    let truncated = cut.is_some();
+    if let Some(e) = cut {
+        if merged.is_empty() {
+            return Err(e);
+        }
+        tracing::warn!("listing files stopped early: {e}");
+    }
+    let mut documents: Vec<ChatDocument> = merged.into_values().rev().collect();
+    documents.truncate(limit);
+    Ok(ChatListing {
+        documents,
+        truncated,
+    })
+}
+
+/// Telegram does not let this account read the chat (or did not share the access data for it).
+/// The window explains it; the raw reason stays in the log.
+fn no_access() -> TgError {
+    TgError::rpc(400, "CHAT_FORBIDDEN", None)
+}
 
 /// Telegram may send a channel without the access hash needed to read it. Report that instead of
 /// panicking.
 fn with_access<T>(resolved: Option<T>) -> TgResult<T> {
-    resolved.ok_or_else(|| other(NO_ACCESS_DATA))
+    resolved.ok_or_else(no_access)
 }
 
 const PINNED_SEARCH_LIMIT: i32 = 20;
@@ -816,13 +910,17 @@ impl Transport for GrammersTransport {
         Ok(out)
     }
 
-    async fn list_documents(&self, dialog: i64, limit: usize) -> TgResult<Vec<ChatDocument>> {
+    async fn list_documents(&self, dialog: i64, limit: usize) -> TgResult<ChatListing> {
+        let deadline = tokio::time::Instant::now() + LISTING_DEADLINE;
         let id = PeerId::from_bot_api_dialog_id(dialog)
             .ok_or_else(|| other("invalid selected dialog"))?;
         let mut dialogs = self.client.iter_dialogs();
         let peer = loop {
             let Some(entry) = dialogs.next().await.map_err(map_err)? else {
-                return Err(other("selected dialog is no longer accessible"));
+                tracing::warn!(
+                    "listing files: the selected dialog is no longer in the dialog list"
+                );
+                return Err(no_access());
             };
             if entry.peer_id() == id {
                 let resolved = entry
@@ -833,15 +931,17 @@ impl Transport for GrammersTransport {
                 break with_access(resolved)?;
             }
         };
-        collect_document_pages(
+        collect_listing(
             limit,
             DOCUMENT_PAGE_SIZE,
-            |offset_id, page_size| async move {
+            LISTING_FILTERS,
+            deadline,
+            |filter, offset_id, page_size| async move {
                 // Telegram filters for files itself, so text messages cost no calls.
                 let mut messages = self
                     .client
                     .search_messages(peer)
-                    .filter(tl::enums::MessagesFilter::InputMessagesFilterDocument)
+                    .filter(listing_filter(filter))
                     .offset_id(offset_id)
                     .limit(page_size);
                 let mut documents = Vec::new();
@@ -1222,11 +1322,15 @@ mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
 
+    fn soon() -> tokio::time::Instant {
+        tokio::time::Instant::now() + LISTING_DEADLINE
+    }
+
     #[tokio::test]
     async fn document_discovery_paginates_past_two_thousand_messages() {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
-        let documents = collect_document_pages(2001, 2000, move |offset, page_size| {
+        let walk = collect_document_pages(2001, 2000, soon(), move |offset, page_size| {
             recorded.lock().unwrap().push(offset);
             let page = if offset == 0 {
                 (1..=page_size)
@@ -1250,7 +1354,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(documents.len(), 2001);
+        assert_eq!(walk.documents.len(), 2001);
         assert_eq!(*requests.lock().unwrap(), vec![0, 1]);
     }
 
@@ -1268,7 +1372,7 @@ mod tests {
         // ones remain; only an empty page means the history is over.
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = requests.clone();
-        let documents = collect_document_pages(2000, 100, move |offset, _| {
+        let walk = collect_document_pages(2000, 100, soon(), move |offset, _| {
             recorded.lock().unwrap().push(offset);
             let page = match offset {
                 0 => (vec![doc(30), doc(20)], 2, Some(20)),
@@ -1280,7 +1384,7 @@ mod tests {
         .await
         .unwrap();
 
-        let ids: Vec<i32> = documents.iter().map(|d| d.message_id).collect();
+        let ids: Vec<i32> = walk.documents.iter().map(|d| d.message_id).collect();
         assert_eq!(ids, vec![30, 20, 10]);
         assert_eq!(*requests.lock().unwrap(), vec![0, 20, 10]);
     }
@@ -1290,7 +1394,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(0));
         let counted = calls.clone();
         let started = tokio::time::Instant::now();
-        let documents = collect_document_pages(2000, 100, move |offset, _| {
+        let walk = collect_document_pages(2000, 100, soon(), move |offset, _| {
             let mut calls = counted.lock().unwrap();
             *calls += 1;
             let answer = match (*calls, offset) {
@@ -1303,27 +1407,79 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(documents.len(), 1);
+        assert_eq!(walk.documents.len(), 1);
+        assert!(walk.cut.is_none());
         assert!(started.elapsed() >= std::time::Duration::from_secs(90));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_flood_wait_that_never_ends_is_reported() {
-        let error = collect_document_pages(2000, 100, |_, _| async {
+    async fn the_flood_waits_of_a_whole_listing_share_one_deadline() {
+        // Every page floods once for 100 s before it answers. A budget per page would sit these
+        // out for ever; one deadline for the listing stops it and keeps what was found.
+        let flooded = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let started = tokio::time::Instant::now();
+        let listing = collect_listing(
+            2000,
+            1,
+            1,
+            started + LISTING_DEADLINE,
+            move |_, offset, _| {
+                let first_try = flooded.lock().unwrap().insert(offset);
+                let answer = if first_try {
+                    Err(TgError::rpc(420, "FLOOD_WAIT", Some(100)))
+                } else {
+                    let id = if offset == 0 { 1_000 } else { offset - 1 };
+                    Ok((vec![doc(id)], 1, Some(id)))
+                };
+                async move { answer }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(listing.truncated);
+        assert!(!listing.documents.is_empty());
+        assert!(started.elapsed() <= LISTING_DEADLINE);
+        let ids: Vec<i32> = listing.documents.iter().map(|d| d.message_id).collect();
+        assert!(ids.windows(2).all(|pair| pair[0] > pair[1]), "{ids:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_that_only_ever_floods_reports_the_flood() {
+        let started = tokio::time::Instant::now();
+        let error = collect_listing(2000, 1, 6, started + LISTING_DEADLINE, |_, _, _| async {
             Err(TgError::rpc(420, "FLOOD_WAIT", Some(90)))
         })
         .await
         .unwrap_err();
         assert_eq!(error, TgError::rpc(420, "FLOOD_WAIT", Some(90)));
+        assert!(started.elapsed() <= LISTING_DEADLINE);
+    }
+
+    #[tokio::test]
+    async fn videos_audio_and_documents_are_merged_newest_first_once_each() {
+        // Each Telegram filter finds its own kind of file; one message may match two filters.
+        let listing = collect_listing(2000, 100, 3, soon(), |filter, offset, _| {
+            let page = match (filter, offset) {
+                (0, 0) => (vec![doc(50), doc(10)], 2, Some(10)),
+                (1, 0) => (vec![doc(40), doc(10)], 2, Some(10)),
+                (2, 0) => (vec![doc(30)], 1, Some(30)),
+                _ => (Vec::new(), 0, None),
+            };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap();
+
+        let ids: Vec<i32> = listing.documents.iter().map(|d| d.message_id).collect();
+        assert_eq!(ids, vec![50, 40, 30, 10]);
+        assert!(!listing.truncated);
     }
 
     #[test]
     fn a_channel_without_access_data_is_an_answer_not_a_panic() {
         assert_eq!(with_access(Some(7)).unwrap(), 7);
-        assert_eq!(
-            with_access::<i32>(None).unwrap_err(),
-            TgError::Other(NO_ACCESS_DATA.into())
-        );
+        assert_eq!(with_access::<i32>(None).unwrap_err(), no_access());
     }
 
     #[tokio::test]

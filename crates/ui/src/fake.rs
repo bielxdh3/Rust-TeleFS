@@ -561,6 +561,7 @@ impl FakeAgent {
                         name: "project-notes.txt".into(),
                         size: 4_096,
                     }],
+                    truncated: false,
                 })
             }
             SetFolderChannel {

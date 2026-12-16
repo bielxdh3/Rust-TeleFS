@@ -876,7 +876,11 @@ fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
     ErrorBody::new(code, m)
 }
 
-/// What the window shows when Telegram cannot list a chat's files. The raw error goes to the log.
+/// Files of an imported chat the window lists, newest first.
+const LISTED_DOCUMENTS: usize = 2000;
+
+/// What the window shows when Telegram cannot list a chat's files. Telegram's own wording
+/// goes to the log, never to the window.
 fn documents_error(e: TgError) -> ErrorBody {
     tracing::warn!("listing a chat's files failed: {e}");
     if matches!(classify(&e), telefs_telegram::error::Action::Flood(_)) {
@@ -886,12 +890,22 @@ fn documents_error(e: TgError) -> ErrorBody {
         );
     }
     match e {
-        TgError::Other(message) => err(ErrorCode::Internal, message),
+        TgError::Rpc { name, .. }
+            if matches!(
+                name.as_str(),
+                "CHANNEL_PRIVATE" | "CHANNEL_INVALID" | "CHAT_FORBIDDEN"
+            ) =>
+        {
+            err(
+                ErrorCode::Internal,
+                "No access to this chat. Open it in Telegram, then try again.",
+            )
+        }
         TgError::Io(_) => err(
             ErrorCode::Internal,
             "Could not reach Telegram to list these files. Check the connection and try again.",
         ),
-        TgError::Rpc { .. } => err(
+        TgError::Rpc { .. } | TgError::Other(_) => err(
             ErrorCode::Internal,
             "Telegram did not list the files of this chat. Try again later.",
         ),
@@ -1317,19 +1331,27 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "import the chat before listing its documents",
             ));
         }
-        let documents = self
+        // One more than is shown, so a chat with exactly the limit is not called truncated.
+        let listing = self
             .transport
-            .list_documents(chat_id, 2000)
+            .list_documents(chat_id, LISTED_DOCUMENTS + 1)
             .await
-            .map_err(documents_error)?
+            .map_err(documents_error)?;
+        let truncated = listing.truncated || listing.documents.len() > LISTED_DOCUMENTS;
+        let documents = listing
+            .documents
             .into_iter()
+            .take(LISTED_DOCUMENTS)
             .map(|document| ChatDocumentInfo {
                 message_id: document.message_id,
                 name: document.name,
                 size: document.size,
             })
             .collect();
-        Ok(ResponseBody::ChatDocuments { documents })
+        Ok(ResponseBody::ChatDocuments {
+            documents,
+            truncated,
+        })
     }
 
     async fn set_snapshot_interval(

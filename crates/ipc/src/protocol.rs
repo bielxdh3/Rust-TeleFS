@@ -766,6 +766,9 @@ pub enum ResponseBody {
     ImportedChat(ImportedChatInfo),
     ChatDocuments {
         documents: Vec<ChatDocumentInfo>,
+        /// Older files exist that were not listed (the newest ones are shown).
+        #[serde(default)]
+        truncated: bool,
     },
     FolderChannels {
         drive: DriveId,
@@ -1254,6 +1257,7 @@ mod wire_tests {
                     name: "notes.txt".into(),
                     size: 12,
                 }],
+                truncated: true,
             },
             ResponseBody::FolderChannels {
                 drive: "d1".into(),

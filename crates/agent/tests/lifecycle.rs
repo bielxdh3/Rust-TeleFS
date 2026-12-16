@@ -807,14 +807,36 @@ async fn a_chat_listing_telegram_refuses_is_explained_in_plain_words() {
         "Telegram is limiting requests right now. Try again in a few minutes."
     );
 
+    for name in ["CHANNEL_PRIVATE", "CHANNEL_INVALID", "CHAT_FORBIDDEN"] {
+        fx.transport
+            .fail_next("list_documents", 1, TgError::rpc(400, name, None));
+        let refused = fx.agent.handle(listing()).await.unwrap_err();
+        assert_eq!(
+            refused.message, "No access to this chat. Open it in Telegram, then try again.",
+            "{name}"
+        );
+    }
+
     fx.transport.fail_next(
         "list_documents",
         1,
-        TgError::rpc(400, "CHANNEL_PRIVATE", None),
+        TgError::rpc(400, "PEER_ID_INVALID", None),
     );
-    let refused = fx.agent.handle(listing()).await.unwrap_err();
+    let other_rpc = fx.agent.handle(listing()).await.unwrap_err();
     assert_eq!(
-        refused.message,
+        other_rpc.message,
+        "Telegram did not list the files of this chat. Try again later."
+    );
+
+    // Telegram's own wording stays in the log.
+    fx.transport.fail_next(
+        "list_documents",
+        1,
+        TgError::Other("raw internal detail".into()),
+    );
+    let raw = fx.agent.handle(listing()).await.unwrap_err();
+    assert_eq!(
+        raw.message,
         "Telegram did not list the files of this chat. Try again later."
     );
 
@@ -825,6 +847,75 @@ async fn a_chat_listing_telegram_refuses_is_explained_in_plain_words() {
         offline.message,
         "Could not reach Telegram to list these files. Check the connection and try again."
     );
+}
+
+#[tokio::test]
+async fn a_chat_with_more_files_than_the_limit_lists_the_newest_and_says_so() {
+    let fx = fixture(fast(), true).await;
+    let chat = fx
+        .transport
+        .seed_channel("Archive", "ordinary user channel");
+    let mut newest = 0;
+    for index in 0..2001 {
+        (newest, _) =
+            fx.transport
+                .seed_document(chat.channel.id, &format!("file-{index}"), vec![1]);
+    }
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: chat.channel.id,
+        },
+    )
+    .await;
+    let list = || RequestBody::ListImportedChatDocuments {
+        chat_id: chat.channel.id,
+    };
+
+    let ResponseBody::ChatDocuments {
+        documents,
+        truncated,
+    } = ok(&fx.agent, list()).await
+    else {
+        panic!("not a listing");
+    };
+    assert_eq!(documents.len(), 2000);
+    assert!(truncated);
+    assert_eq!(documents[0].message_id, newest);
+    assert!(
+        documents
+            .windows(2)
+            .all(|pair| pair[0].message_id > pair[1].message_id)
+    );
+
+    // Exactly at the limit is a complete listing.
+    let small = fx.transport.seed_channel("Small", "ordinary user channel");
+    for index in 0..2000 {
+        fx.transport
+            .seed_document(small.channel.id, &format!("file-{index}"), vec![1]);
+    }
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: small.channel.id,
+        },
+    )
+    .await;
+    let ResponseBody::ChatDocuments {
+        documents,
+        truncated,
+    } = ok(
+        &fx.agent,
+        RequestBody::ListImportedChatDocuments {
+            chat_id: small.channel.id,
+        },
+    )
+    .await
+    else {
+        panic!("not a listing");
+    };
+    assert_eq!(documents.len(), 2000);
+    assert!(!truncated);
 }
 
 #[tokio::test]
@@ -892,6 +983,7 @@ async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
                 name: "notes.txt".into(),
                 size,
             }],
+            truncated: false,
         }
     );
     assert_eq!(

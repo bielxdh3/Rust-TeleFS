@@ -1345,6 +1345,7 @@ fn selected_chat_import_and_document_listing_use_agent_replies() {
                 name: "notes.txt".into(),
                 size: 12,
             }],
+            truncated: false,
         }),
     );
     assert_eq!(r.m().chat_documents[&-1001][0].name, "notes.txt");
@@ -1390,7 +1391,10 @@ fn a_failed_file_listing_stays_visible_under_the_chat_until_the_next_try() {
     assert!(r.m().chat_documents_error.is_empty());
     r.reply(
         listing,
-        Ok(ResponseBody::ChatDocuments { documents: vec![] }),
+        Ok(ResponseBody::ChatDocuments {
+            documents: vec![],
+            truncated: false,
+        }),
     );
     assert!(r.m().chat_documents_error.is_empty());
     assert!(r.m().chat_documents[&-1001].is_empty());
@@ -1420,6 +1424,60 @@ fn an_unexpected_answer_to_a_file_listing_is_reported_not_swallowed() {
     assert!(!r.m().is_busy(&Busy::ChatDocuments(-1001)));
     assert!(r.m().chat_documents_error.contains_key(&-1001));
     assert!(!r.m().chat_documents.contains_key(&-1001));
+}
+
+#[test]
+fn a_cut_short_listing_is_marked_until_a_complete_one_replaces_it() {
+    let mut r = rig_with_imported_chat();
+    r.act(Action::LoadChatDocuments(-1001));
+    r.reply(
+        listing,
+        Ok(ResponseBody::ChatDocuments {
+            documents: vec![],
+            truncated: true,
+        }),
+    );
+    assert!(r.m().chat_documents_truncated.contains(&-1001));
+
+    r.act(Action::LoadChatDocuments(-1001));
+    r.reply(
+        listing,
+        Ok(ResponseBody::ChatDocuments {
+            documents: vec![],
+            truncated: false,
+        }),
+    );
+    assert!(r.m().chat_documents_truncated.is_empty());
+}
+
+#[test]
+fn a_listing_that_finishes_after_signing_out_leaves_nothing_behind() {
+    let mut r = rig_with_imported_chat();
+    r.act(Action::LoadChatDocuments(-1001));
+    assert!(r.m().is_busy(&Busy::ChatDocuments(-1001)));
+
+    r.act(Action::AskLogout);
+    r.act(Action::ConfirmLogout);
+    r.reply(
+        |body| *body == RequestBody::AuthLogout,
+        Ok(ResponseBody::Auth(AuthInfo::LoggedOut)),
+    );
+    assert!(!r.m().is_busy(&Busy::ChatDocuments(-1001)));
+
+    r.reply(
+        listing,
+        Ok(ResponseBody::ChatDocuments {
+            documents: vec![ChatDocumentInfo {
+                message_id: 9,
+                name: "late.txt".into(),
+                size: 1,
+            }],
+            truncated: true,
+        }),
+    );
+    assert!(r.m().chat_documents.is_empty());
+    assert!(r.m().chat_documents_truncated.is_empty());
+    assert!(r.m().chat_documents_error.is_empty());
 }
 
 #[test]

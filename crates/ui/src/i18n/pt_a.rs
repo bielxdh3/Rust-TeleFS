@@ -391,18 +391,6 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Loading files…", "Carregando arquivos…"),
     ("List remote files", "Listar arquivos remotos"),
     (
-        "Telegram did not share the access data for this channel. Open it in the Telegram app, then try again.",
-        "O Telegram não enviou os dados de acesso deste canal. Abra o canal no app do Telegram e tente de novo.",
-    ),
-    (
-        "selected dialog is no longer accessible",
-        "A conversa escolhida não está mais acessível.",
-    ),
-    (
-        "invalid selected dialog",
-        "A conversa escolhida é inválida.",
-    ),
-    (
         "Telegram is limiting requests right now. Try again in a few minutes.",
         "O Telegram está limitando os pedidos agora. Tente de novo em alguns minutos.",
     ),
@@ -417,6 +405,14 @@ pub static PT_A: &[(&str, &str)] = &[
     (
         "The agent sent an answer this window does not understand. Update TeleFS and try again.",
         "O agente enviou uma resposta que esta janela não entende. Atualize o TeleFS e tente de novo.",
+    ),
+    (
+        "Showing the {} most recent files.",
+        "Mostrando os {} arquivos mais recentes.",
+    ),
+    (
+        "No access to this chat. Open it in Telegram, then try again.",
+        "Sem acesso a este chat. Abra-o no Telegram e tente de novo.",
     ),
     (
         "No remote documents were returned for this chat.",

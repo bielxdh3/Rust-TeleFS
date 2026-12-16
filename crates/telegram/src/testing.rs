@@ -592,10 +592,11 @@ impl Transport for FakeTransport {
         Ok(self.g().dialogs.iter().take(2000).cloned().collect())
     }
 
-    async fn list_documents(&self, dialog: i64, limit: usize) -> TgResult<Vec<ChatDocument>> {
+    async fn list_documents(&self, dialog: i64, limit: usize) -> TgResult<ChatListing> {
         self.enter("list_documents").await?;
         let g = self.g();
-        Ok(g.messages
+        let documents = g
+            .messages
             .range((dialog, i32::MIN)..=(dialog, i32::MAX))
             .rev()
             .filter_map(|((_, id), m)| {
@@ -611,7 +612,11 @@ impl Transport for FakeTransport {
                 })
             })
             .take(limit)
-            .collect())
+            .collect();
+        Ok(ChatListing {
+            documents,
+            truncated: false,
+        })
     }
 
     async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
@@ -948,7 +953,7 @@ mod tests {
             fake.seed_document(7, &format!("doc-{index}"), vec![1]);
         }
 
-        let documents = Transport::list_documents(&fake, 7, 2001).await.unwrap();
-        assert_eq!(documents.len(), 2001);
+        let listing = Transport::list_documents(&fake, 7, 2001).await.unwrap();
+        assert_eq!(listing.documents.len(), 2001);
     }
 }

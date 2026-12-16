@@ -19,6 +19,12 @@ pub trait Handler: Send + Sync + 'static {
     fn shutdown_ack_sent(&self) {}
 }
 
+/// Requests that only read, can take minutes, and are worth nothing once the client that asked
+/// has gone.
+fn ends_with_the_client(body: &RequestBody) -> bool {
+    matches!(body, RequestBody::ListImportedChatDocuments { .. })
+}
+
 fn reply(id: u64, body: Result<ResponseBody, ErrorBody>) -> ServerFrame {
     ServerFrame::Response(Response {
         v: PROTOCOL_VERSION,
@@ -70,6 +76,8 @@ pub async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin + Se
         }
     });
     let mut events: Option<broadcast::Receiver<Event>> = None;
+    // Frames that arrived while a cancellable request was running.
+    let mut backlog = VecDeque::new();
     loop {
         let ev = async {
             match events.as_mut() {
@@ -95,7 +103,12 @@ pub async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin + Se
                 }
                 Err(broadcast::error::RecvError::Closed) => events = None,
             },
-            incoming = rx.recv() => match incoming {
+            incoming = async {
+                match backlog.pop_front() {
+                    Some(frame) => Some(frame),
+                    None => rx.recv().await,
+                }
+            } => match incoming {
                 None | Some(Ok(None)) => break,
                 // Framing is lost after an oversized/truncated frame: close.
                 Some(Err(FrameError::TooLarge(_) | FrameError::Truncated | FrameError::Io(_))) => break,
@@ -126,6 +139,28 @@ pub async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin + Se
                                 Ok(()) if r.body == RequestBody::Subscribe => {
                                     events.get_or_insert_with(|| handler.subscribe());
                                     Ok(ResponseBody::Subscribed)
+                                }
+                                Ok(()) if ends_with_the_client(&r.body) => {
+                                    // Read-only and slow: nobody is waiting once the client
+                                    // is gone, so stop the work instead of finishing it.
+                                    let mut work = std::pin::pin!(handler.handle(r.body));
+                                    let finished = loop {
+                                        tokio::select! {
+                                            out = &mut work => break Some(out),
+                                            next = rx.recv() => match next {
+                                                None
+                                                | Some(Ok(None))
+                                                | Some(Err(
+                                                    FrameError::TooLarge(_)
+                                                    | FrameError::Truncated
+                                                    | FrameError::Io(_),
+                                                )) => break None,
+                                                Some(frame) => backlog.push_back(frame),
+                                            },
+                                        }
+                                    };
+                                    let Some(out) = finished else { break };
+                                    out
                                 }
                                 Ok(()) => handler.handle(r.body).await,
                             };
@@ -376,6 +411,71 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Never answers a file listing; records when its work is dropped.
+    struct Hangs {
+        events: broadcast::Sender<Event>,
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Handler for Hangs {
+        async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+            match body {
+                RequestBody::ListImportedChatDocuments { .. } => {
+                    let _guard = SetOnDrop(self.dropped.clone());
+                    self.started.notify_one();
+                    std::future::pending().await
+                }
+                _ => Ok(ResponseBody::Ack),
+            }
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_listing_stops_when_the_window_gives_up_on_it() {
+        // The window drops its connection when a listing times out; walking the whole chat
+        // history for nobody would only feed Telegram's flood limits and the next click's wait.
+        let (c, s) = duplex(1 << 16);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = Arc::new(Hangs {
+            events: broadcast::channel(4).0,
+            started: started.clone(),
+            dropped: dropped.clone(),
+        });
+        let server = tokio::spawn(serve_connection(s, handler));
+        let mut client = Client::new(c);
+        let call = tokio::spawn(async move {
+            let _ = client
+                .call(RequestBody::ListImportedChatDocuments { chat_id: -1001 })
+                .await;
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+        call.abort();
+        let _ = call.await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the server kept serving a connection nobody was on")
+            .unwrap();
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

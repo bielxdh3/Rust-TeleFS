@@ -1638,14 +1638,29 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 if documents.is_empty() {
                     widgets::small_muted(ui, "No remote documents were returned for this chat.");
                 } else {
-                    for document in documents {
-                        ui.horizontal(|ui| {
-                            widgets::muted(ui, &document.name);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                widgets::small_muted(ui, format::bytes(document.size));
-                            });
-                        });
+                    if model.chat_documents_truncated.contains(&id) {
+                        widgets::small_muted(
+                            ui,
+                            tf!("Showing the {} most recent files.", documents.len()),
+                        );
                     }
+                    // Only the rows in view are laid out, so a chat with thousands of files
+                    // stays smooth.
+                    let row_height =
+                        ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("chat-files", id))
+                        .max_height(320.0)
+                        .show_rows(ui, row_height, documents.len(), |ui, rows| {
+                            for document in &documents[rows] {
+                                ui.horizontal(|ui| {
+                                    widgets::muted(ui, &document.name);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        widgets::small_muted(ui, format::bytes(document.size));
+                                    });
+                                });
+                            }
+                        });
                 }
             }
             if let Some(error) = model.chat_documents_error.get(&id) {
@@ -3966,6 +3981,37 @@ mod tests {
         harness
             .get_by_label("Telegram is limiting requests right now. Try again in a few minutes.");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "List remote files");
+    }
+
+    #[test]
+    fn a_long_listing_says_it_shows_the_newest_files_and_only_lays_out_the_visible_rows() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.imported_chats = vec![ImportedChatInfo {
+            id: -1001,
+            title: "Archive channel".into(),
+            kind: ChatKind::Channel,
+        }];
+        state.model.chat_documents.insert(
+            -1001,
+            (0..2000)
+                .map(|index| ChatDocumentInfo {
+                    message_id: 2000 - index,
+                    name: format!("file-{index:04}.bin"),
+                    size: 1,
+                })
+                .collect(),
+        );
+        state.model.chat_documents_truncated.insert(-1001);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.run();
+
+        harness.get_by_label("Showing the 2000 most recent files.");
+        harness.get_by_label("file-0000.bin");
+        assert!(
+            harness.query_by_label("file-1999.bin").is_none(),
+            "rows far out of view must not be laid out"
+        );
     }
 
     fn harness_for(state: TestUi, size: egui::Vec2) -> Harness<'static, TestUi> {

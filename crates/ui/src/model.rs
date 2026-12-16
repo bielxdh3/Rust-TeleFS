@@ -520,6 +520,8 @@ pub struct Model {
     pub chat_documents: BTreeMap<i64, Vec<ChatDocumentInfo>>,
     /// Why the last file listing of an imported chat failed; shown under its card until the next try.
     pub chat_documents_error: BTreeMap<i64, String>,
+    /// Chats whose listing shows only the newest files.
+    pub chat_documents_truncated: BTreeSet<i64>,
     pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
     pub conversation_filter: String,
     pub selected_import_chats: BTreeSet<i64>,
@@ -597,6 +599,7 @@ impl Model {
             imported_chats: Vec::new(),
             chat_documents: BTreeMap::new(),
             chat_documents_error: BTreeMap::new(),
+            chat_documents_truncated: BTreeSet::new(),
             folder_channels: BTreeMap::new(),
             conversation_filter: String::new(),
             selected_import_chats: BTreeSet::new(),
@@ -1832,6 +1835,9 @@ impl Model {
                 self.imported_chats.clear();
                 self.chat_documents.clear();
                 self.chat_documents_error.clear();
+                self.chat_documents_truncated.clear();
+                self.busy
+                    .retain(|busy| !matches!(busy, Busy::ChatDocuments(_)));
                 self.folder_channels.clear();
                 self.conversation_filter.clear();
                 self.selected_import_chats.clear();
@@ -2077,9 +2083,21 @@ impl Model {
             }
             (Pending::ChatDocuments(id), r) => {
                 self.busy.remove(&Busy::ChatDocuments(id));
+                // Signed out (or the chat removed) while the listing ran: nothing to show it on.
+                if !self.imported_chats.iter().any(|chat| chat.id == id) {
+                    return;
+                }
                 match r {
-                    Ok(ResponseBody::ChatDocuments { documents }) => {
+                    Ok(ResponseBody::ChatDocuments {
+                        documents,
+                        truncated,
+                    }) => {
                         self.chat_documents_error.remove(&id);
+                        if truncated {
+                            self.chat_documents_truncated.insert(id);
+                        } else {
+                            self.chat_documents_truncated.remove(&id);
+                        }
                         self.chat_documents.insert(id, documents);
                     }
                     Err(e) => {
