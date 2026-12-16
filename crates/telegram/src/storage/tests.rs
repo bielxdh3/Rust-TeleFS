@@ -415,7 +415,7 @@ async fn cancellation_interrupts_a_transport_call_that_never_returns() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancellation_after_document_persist_waits_for_the_message_id() {
+async fn cancellation_after_document_persist_reports_the_accepted_message_id() {
     let (t, s, cancel) = setup_with(StorageConfig::default());
     let channel = s.channel();
     t.set_send_document_response_delay(Duration::from_secs(60));
@@ -427,14 +427,13 @@ async fn cancellation_after_document_persist_waits_for_the_message_id() {
     }
 
     cancel.cancel();
-    tokio::task::yield_now().await;
-    assert!(
-        !task.is_finished(),
-        "a dispatched publication must not be reported cancelled before its result is known"
-    );
-
-    tokio::time::advance(Duration::from_secs(60)).await;
-    let remote = task.await.unwrap().unwrap();
+    // The answer is still 60 s away, but the drive is shutting down: one bounded lookup finds
+    // the accepted document, so the part is reported without waiting and without a second send.
+    let remote = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("a cancelled publication settles with one bounded lookup")
+        .unwrap()
+        .unwrap();
     let (published_channel, message_id) = decode_ref(&remote).unwrap();
     assert_eq!(published_channel, channel);
     assert_eq!(t.message_ids(channel.id), vec![message_id]);
@@ -900,4 +899,51 @@ async fn a_routed_part_whose_answer_was_lost_is_found_in_its_own_channel() {
     assert_eq!(channel, archive);
     assert_eq!(t.message_ids(archive.id), vec![message]);
     assert_eq!(t.calls("send_document"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_during_a_hung_publication_returns_soon_without_sending_again() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.never_answer_next_send_document();
+    let started = tokio::time::Instant::now();
+    let put = tokio::spawn(async move { s.put_part(100, &data(100)[..]).await });
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(10), put)
+        .await
+        .expect("a cancelled publication must not wait for the 60 s publish timeout")
+        .unwrap();
+
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(t.calls("send_document"), 1, "no second send after cancel");
+    // the document was accepted before the answer was lost: the bounded lookup finds it
+    let remote = result.expect("the accepted document is reported, not orphaned");
+    let (_, message) = decode_ref(&remote).unwrap();
+    assert_eq!(t.message_ids(channel.id), vec![message]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_hung_publication_that_is_not_found_gives_a_transient_error() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    t.never_answer_next_send_document();
+    t.hide_next_marker_searches(1);
+    let put = tokio::spawn(async move { s.put_part(100, &data(100)[..]).await });
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(10), put)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    assert!(error.transient, "{error:?}");
+    assert_eq!(t.calls("send_document"), 1);
+    assert_eq!(
+        t.calls("find_document_by_marker"),
+        1,
+        "one lookup, no retries"
+    );
 }

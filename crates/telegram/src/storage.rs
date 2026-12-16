@@ -273,6 +273,20 @@ impl<T: Transport> Inner<T> {
         )))
     }
 
+    /// The drive is shutting down while a publication may be in flight: ask once (bounded, no
+    /// retries, nothing sent again) whether it was accepted, and report it if so.
+    async fn settle_cancelled(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> Result<Message, StorageError> {
+        let lookup = self.t.find_document_by_marker(channel, marker);
+        if let Ok(Ok(Some(message))) = tokio::time::timeout(self.cfg.call_timeout, lookup).await {
+            return Ok(message);
+        }
+        Err(transient("cancelled"))
+    }
+
     /// Once a publish request is dispatched, wait for its result and retry with the same
     /// Telegram random_id so a lost response cannot turn into a second document.
     async fn publish<F, Fut>(
@@ -290,8 +304,19 @@ impl<T: Transport> Inner<T> {
         }
         let mut st = Retry::default();
         loop {
+            if self.cancel.is_cancelled() {
+                return self.settle_cancelled(channel, marker).await;
+            }
             let timeout = self.cfg.publish_timeout;
-            let result = match tokio::time::timeout(timeout, f()).await {
+            let attempt = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => None,
+                result = tokio::time::timeout(timeout, f()) => Some(result),
+            };
+            let Some(attempt) = attempt else {
+                return self.settle_cancelled(channel, marker).await;
+            };
+            let result = match attempt {
                 Ok(result) => result,
                 Err(_) => {
                     tracing::warn!(
@@ -310,12 +335,15 @@ impl<T: Transport> Inner<T> {
                 }) if name == "RANDOM_ID_DUPLICATE" => {
                     return self.find_published(channel, marker).await;
                 }
-                // A FloodWait response proves Telegram rejected this publication, so it is
-                // safe to cancel the wait and avoid retrying. Transport errors remain
-                // uncancellable here because the server may have accepted the document.
+                // Cancelling a wait is safe: a publication that was accepted is found by its
+                // marker afterwards, and nothing is sent again.
                 Err(error) => {
-                    let cancelable = matches!(classify(&error), Action::Flood(_));
-                    self.recover(&error, &mut st, cancelable).await?;
+                    if let Err(e) = self.recover(&error, &mut st, true).await {
+                        if self.cancel.is_cancelled() {
+                            return self.settle_cancelled(channel, marker).await;
+                        }
+                        return Err(e);
+                    }
                 }
             }
         }
