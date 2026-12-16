@@ -79,6 +79,8 @@ struct Inner<T> {
     docs: Mutex<HashMap<(ChannelRef, i32), DocRef>>,
     routes: Mutex<Routing>,
     cancel: CancellationToken,
+    /// Answers of the chunk uploads, to tell a slow uplink from a stuck one.
+    chunk_progress: crate::lanes::Progress,
 }
 
 #[derive(Default)]
@@ -429,21 +431,18 @@ async fn upload_part<T: Transport>(
     big: bool,
     bytes: Vec<u8>,
 ) -> Result<(), StorageError> {
-    // A full chunk gets extra time, so a slow uplink is not taken for a stuck connection.
+    // A full chunk gets extra time, and the clock only runs while nothing is answered at all:
+    // a chunk queued behind many others on a slow uplink is slow, not stuck.
     let timeout = crate::lanes::scaled_for_chunk(inner.cfg.chunk_timeout, bytes.len());
     inner
         .call_with_timeout("save_file_part", None, || {
             let (inner, payload) = (inner.clone(), bytes.clone());
             async move {
                 // A silent request is given up after `timeout`; `call` then retries the chunk.
-                match tokio::time::timeout(
-                    timeout,
-                    inner.t.save_file_part(file_id, idx, total, big, payload),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => {
+                let sent = inner.t.save_file_part(file_id, idx, total, big, payload);
+                match crate::lanes::answer_within(&inner.chunk_progress, timeout, sent).await {
+                    Some(result) => result,
+                    None => {
                         tracing::warn!(
                             "chunk {idx} of {total} got no answer within {timeout:?}; sending it again"
                         );
@@ -493,6 +492,7 @@ impl<T: Transport> TelegramStorage<T> {
                     allowed: HashSet::from([channel]),
                 }),
                 cancel,
+                chunk_progress: crate::lanes::Progress::default(),
             }),
         }
     }

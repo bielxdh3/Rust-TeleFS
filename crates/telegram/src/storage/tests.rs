@@ -971,3 +971,30 @@ async fn a_45_second_flood_wait_on_publish_is_waited_out_without_a_stall() {
     );
     assert!(decode_ref(&remote).is_some());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_uplink_with_64_chunks_in_flight_makes_progress_without_stalls() {
+    // 2 Mbit/s shared by eight connections, eight parts of eight chunks each: the last chunk
+    // waits ~130 s behind the others, but an answer arrives every couple of seconds.
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.set_connection_cap(8, 250_000 / 8);
+    t.set_upload_connections(8);
+    let s = Arc::new(s);
+    let bytes = data(4 * MIB as usize);
+
+    let mut puts = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (s, bytes) = (s.clone(), bytes.clone());
+        puts.spawn(async move { s.put_part(bytes.len() as u64, &bytes[..]).await });
+    }
+    while let Some(done) = puts.join_next().await {
+        done.unwrap().unwrap();
+    }
+
+    assert_eq!(
+        t.calls("save_file_part"),
+        64,
+        "a chunk waiting behind others is slow, not stalled: nothing is sent twice"
+    );
+    assert_eq!(t.lowest_upload_connections(), 8, "no halving");
+}

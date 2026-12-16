@@ -446,6 +446,8 @@ pub struct GrammersTransport {
     /// Handle to the main connection's pool, used to drop that connection when it keeps stalling.
     pool: SenderPoolFatHandle,
     main_stalls: crate::lanes::StallWatch,
+    /// Answers seen per upload connection: a chunk is stuck only when its connection is silent.
+    lane_progress: Vec<crate::lanes::Progress>,
     api_id: i32,
     session: Arc<MemSession>,
     secrets: Arc<dyn SecretStore>,
@@ -484,6 +486,9 @@ impl GrammersTransport {
             upload_control_update: Mutex::new(()),
             pool,
             main_stalls: Default::default(),
+            lane_progress: (0..crate::lanes::MAX_UPLOAD_CONNECTIONS)
+                .map(|_| crate::lanes::Progress::default())
+                .collect(),
             api_id,
             session,
             secrets,
@@ -967,9 +972,11 @@ impl Transport for GrammersTransport {
             // A connection that never answers is parked like one that failed, so the chunk goes to
             // another one; the main connection's stall also counts towards a rebuild.
             let stall = crate::lanes::chunk_stall(bytes.len());
-            let result = match tokio::time::timeout(stall, call).await {
-                Ok(result) => result,
-                Err(_) => {
+            let result = match crate::lanes::answer_within(&self.lane_progress[lane], stall, call)
+                .await
+            {
+                Some(result) => result,
+                None => {
                     tracing::warn!(
                         "upload connection {lane}: chunk {part} got no answer within {stall:?}; sending it on another connection"
                     );

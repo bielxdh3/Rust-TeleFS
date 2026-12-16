@@ -298,3 +298,51 @@ fn one_reset_burst_halves_the_pool_once_and_never_below_two() {
     assert_eq!(controller.connections(), 2);
     assert_eq!(controller.lowest_connections(), 2);
 }
+
+mod answers {
+    use super::*;
+    use tokio::time::sleep;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_on_a_silent_path_stalls_after_the_limit() {
+        let progress = Progress::default();
+        let started = tokio::time::Instant::now();
+        let result = answer_within(&progress, LIMIT, std::future::pending::<()>()).await;
+        assert!(result.is_none());
+        assert!(started.elapsed() >= LIMIT && started.elapsed() < LIMIT * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waiting_behind_answered_ones_is_slow_not_stalled() {
+        let progress = Progress::default();
+        // the path answers every 4 s; the last request answers after 30 s, three times the limit
+        let slow = async {
+            sleep(Duration::from_secs(30)).await;
+            "answered"
+        };
+        let others = async {
+            for _ in 0..7 {
+                let _ = answer_within(&progress, LIMIT, sleep(Duration::from_secs(4))).await;
+            }
+        };
+        let (result, ()) = tokio::join!(answer_within(&progress, LIMIT, slow), others);
+        assert_eq!(result, Some("answered"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_lost_among_answered_ones_still_stalls_at_four_times_the_limit() {
+        let progress = Progress::default();
+        let started = tokio::time::Instant::now();
+        let lost = answer_within(&progress, LIMIT, std::future::pending::<()>());
+        let others = async {
+            loop {
+                let _ = answer_within(&progress, LIMIT, sleep(Duration::from_secs(2))).await;
+            }
+        };
+        let result = tokio::select! { r = lost => r, () = others => unreachable!() };
+        assert!(result.is_none());
+        assert!(started.elapsed() >= LIMIT * 4 && started.elapsed() < LIMIT * 5);
+    }
+}

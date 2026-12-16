@@ -36,6 +36,98 @@ pub fn chunk_stall(len: usize) -> Duration {
     scaled_for_chunk(CHUNK_STALL, len)
 }
 
+/// A request that has waited this many times its limit is stalled even if others are answered:
+/// a request lost on a connection that still answers its neighbours would otherwise wait forever.
+const CEILING_FACTOR: u32 = 4;
+
+fn now() -> Instant {
+    // Follows tokio's clock, so paused-time tests move it.
+    tokio::time::Instant::now().into_std()
+}
+
+/// When a path last answered anything, for telling a slow queue from a stuck one. Many chunks
+/// share one uplink, so a chunk's own wait measures how many are ahead of it; only silence on the
+/// whole path (a lane, or all of a storage's chunk uploads) says it is stuck.
+pub struct Progress {
+    state: Mutex<ProgressState>,
+}
+
+struct ProgressState {
+    in_flight: usize,
+    last_answer: Instant,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(ProgressState {
+                in_flight: 0,
+                last_answer: now(),
+            }),
+        }
+    }
+}
+
+impl Progress {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ProgressState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How long this path has had requests in flight with no answer.
+    fn idle(&self) -> Duration {
+        let state = self.lock();
+        if state.in_flight == 0 {
+            return Duration::ZERO;
+        }
+        now().saturating_duration_since(state.last_answer)
+    }
+
+    fn answered(&self) {
+        self.lock().last_answer = now();
+    }
+}
+
+/// Wait for `fut`, the answer of one request on `progress`'s path. `None` when the request is
+/// stalled: it has waited `limit` and the path has been silent for `limit` too (or it has waited
+/// four times that). The request is dropped then; the caller sends it again somewhere else.
+pub async fn answer_within<F: std::future::Future>(
+    progress: &Progress,
+    limit: Duration,
+    fut: F,
+) -> Option<F::Output> {
+    struct InFlight<'a>(&'a Progress);
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            self.0.lock().in_flight -= 1;
+        }
+    }
+    let started = now();
+    {
+        let mut state = progress.lock();
+        if state.in_flight == 0 {
+            state.last_answer = started;
+        }
+        state.in_flight += 1;
+    }
+    let _in_flight = InFlight(progress);
+    tokio::pin!(fut);
+    let tick = (limit / 10).max(Duration::from_millis(10));
+    loop {
+        tokio::select! {
+            result = &mut fut => {
+                progress.answered();
+                return Some(result);
+            }
+            () = tokio::time::sleep(tick) => {
+                let waited = now().saturating_duration_since(started);
+                if waited >= limit && (progress.idle() >= limit || waited >= limit * CEILING_FACTOR) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// After a reset burst the pool may not grow for this long, so it does not walk straight back
 /// into the connection count that made Telegram reset everything.
 pub const GROWTH_COOLDOWN: Duration = Duration::from_secs(60);
