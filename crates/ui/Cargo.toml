@@ -31,4 +31,6 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Global
 
 [dev-dependencies]
 egui_kittest = { version = "=0.38.0" }
+# The same winit as eframe's, for the Windows event-loop option the real-window test needs.
+winit = { version = "=0.30.13", default-features = false }
 tempfile.workspace = true

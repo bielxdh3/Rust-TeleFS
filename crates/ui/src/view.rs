@@ -2848,21 +2848,30 @@ pub struct DesktopApp {
     platform: PlatformRuntime,
     cache: ViewCache,
     tray_entries: Vec<TrayEntry>,
+    first_frame: crate::window::FirstFrameVisibility,
 }
 
 impl DesktopApp {
-    pub fn new(model: Model, backend: WorkerBackend, platform: PlatformRuntime) -> Self {
+    pub fn new(
+        model: Model,
+        backend: WorkerBackend,
+        platform: PlatformRuntime,
+        start_visible: bool,
+    ) -> Self {
         Self {
             controller: Controller::new(model, backend),
             platform,
             cache: ViewCache::default(),
             tray_entries: Vec::new(),
+            first_frame: crate::window::FirstFrameVisibility::new(start_visible),
         }
     }
 }
 
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // First, so that a show this pass asks for (a tray Show) is queued after the hide.
+        self.first_frame.apply(ui.ctx());
         if self.platform.shutdown_requested() && !self.controller.model.quitting {
             self.controller.model.quit_for_update();
         }
