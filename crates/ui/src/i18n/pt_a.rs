@@ -391,6 +391,30 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Loading files…", "Carregando arquivos…"),
     ("List remote files", "Listar arquivos remotos"),
     (
+        "Telegram is limiting requests right now. Try again in a few minutes.",
+        "O Telegram está limitando os pedidos agora. Tente de novo em alguns minutos.",
+    ),
+    (
+        "Could not reach Telegram to list these files. Check the connection and try again.",
+        "Não foi possível falar com o Telegram para listar estes arquivos. Verifique a conexão e tente de novo.",
+    ),
+    (
+        "Telegram did not list the files of this chat. Try again later.",
+        "O Telegram não listou os arquivos desta conversa. Tente de novo mais tarde.",
+    ),
+    (
+        "The agent sent an answer this window does not understand. Update TeleFS and try again.",
+        "O agente enviou uma resposta que esta janela não entende. Atualize o TeleFS e tente de novo.",
+    ),
+    (
+        "Showing the {} most recent files.",
+        "Mostrando os {} arquivos mais recentes.",
+    ),
+    (
+        "No access to this chat. Open it in Telegram, then try again.",
+        "Sem acesso a este chat. Abra-o no Telegram e tente de novo.",
+    ),
+    (
         "No remote documents were returned for this chat.",
         "Nenhum documento remoto veio desta conversa.",
     ),

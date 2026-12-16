@@ -92,6 +92,14 @@ pub struct ChatDocument {
     pub size: u64,
 }
 
+/// What a chat's file listing found. `truncated` means older files may exist that were not
+/// reached (the limit was hit or Telegram kept asking to wait).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChatListing {
+    pub documents: Vec<ChatDocument>,
+    pub truncated: bool,
+}
+
 /// Everything needed to download a document. `Debug` hides the access hash and file reference.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DocRef {
@@ -181,7 +189,7 @@ pub trait Transport: Send + Sync + 'static {
         &self,
         dialog: i64,
         limit: usize,
-    ) -> impl Future<Output = TgResult<Vec<ChatDocument>>> + Send;
+    ) -> impl Future<Output = TgResult<ChatListing>> + Send;
     /// Delete a channel created by this request when its local registration cannot be committed.
     fn delete_channel(&self, channel: ChannelRef) -> impl Future<Output = TgResult<()>> + Send;
     fn set_about(
