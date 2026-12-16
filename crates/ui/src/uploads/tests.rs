@@ -1168,3 +1168,31 @@ fn hidden_window_does_not_poll_upload_progress() {
         telefs_ipc::protocol::RequestBody::UploadProgress { .. }
     )));
 }
+
+#[test]
+fn the_idle_ring_and_its_caption_are_centred_in_their_card() {
+    for width in [860.0, 1_160.0, 1_280.0] {
+        let harness = harness_with(width, UploadsState::default());
+        let card = header_cards(&harness)[0];
+        let caption = harness.get_by_label("Nothing uploading").rect();
+        assert!(
+            (caption.center().x - card.center().x).abs() <= 2.0,
+            "{width}: the caption is not centred under the ring: {caption:?} in {card:?}"
+        );
+        let mut circles = Vec::new();
+        harness
+            .output()
+            .shapes
+            .iter()
+            .for_each(|clipped| circles_in(&clipped.shape, &mut circles));
+        let ring = circles
+            .iter()
+            .find(|circle| circle.stroke.width == RING_STROKE)
+            .expect("the idle ring");
+        assert!(
+            (ring.center.x - card.center().x).abs() <= 2.0,
+            "{width}: the ring is not centred in its card: {} in {card:?}",
+            ring.center.x
+        );
+    }
+}

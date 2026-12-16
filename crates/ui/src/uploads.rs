@@ -948,10 +948,11 @@ fn progress_card(
     text_measured: &mut f32,
 ) -> f32 {
     header_card(ui, tones, height, |ui| {
-        if ui.available_width() < RING_TEXT_MIN {
-            // Narrow: the ring sits above its text, and shrinks to the width it has.
+        // Narrow, or nothing moving: the ring sits above its text, centred in the card. It
+        // shrinks to the width it has.
+        if ui.available_width() < RING_TEXT_MIN || ring_state(batch) != RingState::Active {
             let size = RING_SIZE.min(ui.available_width());
-            ui.vertical(|ui| {
+            ui.vertical_centered(|ui| {
                 progress_ring(ui, tones, batch, size);
                 ui.add_space(theme::space::S);
                 progress_text(ui, tones, batch, eta);
