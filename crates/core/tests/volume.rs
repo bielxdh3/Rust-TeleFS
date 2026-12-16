@@ -720,25 +720,26 @@ async fn cancelled_upload_is_requeued_and_resumes_without_duplicates() {
     );
 }
 
-/// Regression (review 4901340564): cancellation while waiting for the remote slot must requeue
-/// the claimed job without waiting for the operation currently using that slot.
+/// Regression (review 4901340564): cancellation while waiting for the upload slot must requeue
+/// the claimed job without waiting for the upload currently using that slot. (Uploads have
+/// their own slots, apart from reads: the holder is another file's upload.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
     use tokio_util::sync::CancellationToken;
 
     let mut cfg = config(1000, 1 << 20);
     cfg.max_remote_concurrency = 1;
-    let mut fx = Fx::with_config(cfg);
-    fx.put_file("/read", &pattern(500)).await;
-    fx.upload_all().await;
-    fx.reopen_with_cold_cache();
-
-    let read_handle = fx.vol.open_file("/read").unwrap();
-    // The read holds the only remote slot until the gate opens: no timer to race.
-    fx.storage.close_gate(Op::Get);
-    let read_vol = fx.vol.clone();
-    let read_task = tokio::spawn(async move { read_vol.read(read_handle, 0, 100).await });
-    wait_until(|| fx.storage.max_in_flight(Op::Get) > 0).await;
+    let fx = Fx::with_config(cfg);
+    // The first upload holds the only upload slot until the gate opens: no timer to race.
+    fx.put_file("/busy", &pattern(500)).await;
+    fx.storage.close_gate(Op::Put);
+    let busy_vol = fx.vol.clone();
+    let busy_task = tokio::spawn(async move {
+        busy_vol
+            .process_next_cancellable(&CancellationToken::new())
+            .await
+    });
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
 
     fx.put_file("/pending", &pattern(500)).await;
     let puts_before = fx.storage.calls(Op::Put);
@@ -755,15 +756,16 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     token.cancel();
-    // The worker must return while the read still holds the slot; the bound is only a hang guard.
+    // The worker must return while the other upload still holds the slot; the bound is only a
+    // hang guard.
     let report = tokio::time::timeout(Duration::from_secs(60), worker)
         .await
-        .expect("cancellation must interrupt waiting for the remote slot")
+        .expect("cancellation must interrupt waiting for the upload slot")
         .unwrap()
         .unwrap()
         .unwrap();
     assert!(
-        !read_task.is_finished(),
+        !busy_task.is_finished(),
         "the cancelled upload returned without waiting for the slot holder"
     );
     assert_eq!(report.outcome, UploadOutcome::Cancelled);
@@ -775,10 +777,11 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
         "no remote upload starts before the semaphore is acquired"
     );
 
-    fx.storage.open_gate(Op::Get);
-    read_task.await.unwrap().unwrap();
+    fx.storage.open_gate(Op::Put);
+    busy_task.await.unwrap().unwrap();
     fx.upload_all().await;
     assert_eq!(fx.vol.stat("/pending").unwrap().version, 1);
+    assert_eq!(fx.vol.stat("/busy").unwrap().version, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

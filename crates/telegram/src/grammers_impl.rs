@@ -353,8 +353,50 @@ async fn settle_import(
     out
 }
 
+/// Extra connections (own senders to the home data centre) that only carry file chunks, the way
+/// official clients keep separate upload connections: one connection is capped by Telegram, so
+/// chunks of a large part are spread over several.
+const UPLOAD_SENDERS: usize = 3;
+
+/// The connection a chunk goes to: `0` is the main client, `1..=extra` the upload senders.
+pub(crate) fn upload_lane(part: u32, extra: usize) -> usize {
+    part as usize % (extra + 1)
+}
+
+/// A private copy of the session for one upload sender, or `None` while the home data centre
+/// has no authorization key (not signed in): an upload sender must never create a key of its own.
+///
+/// A sender pool writes the session it runs on (data centre addresses, and a brand new key when
+/// the server forgot the old one). The upload senders run on copies, so nothing they do can reach
+/// the main session, which is the one saved to the secret store.
+fn upload_session(main: &MemSession) -> Option<(MemSession, [u8; 256])> {
+    let key = {
+        let d = main.data();
+        d.dc_options.get(&d.home_dc).and_then(|o| o.auth_key)?
+    };
+    let copy = MemSession::from_bytes(&main.to_bytes()).ok()?;
+    Some((copy, key))
+}
+
+/// The upload senders, built from the session as it was when they were made.
+struct UploadLanes {
+    key: [u8; 256],
+    clients: Vec<Client>,
+}
+
+impl UploadLanes {
+    fn quit(&self) {
+        for client in &self.clients {
+            client.disconnect();
+        }
+    }
+}
+
 pub struct GrammersTransport {
     client: Client,
+    /// Upload-only senders (see [`UPLOAD_SENDERS`]), made on the first chunk once signed in and
+    /// made again when the main session's key changes (a new sign-in).
+    uploaders: Mutex<Option<UploadLanes>>,
     api_id: i32,
     session: Arc<MemSession>,
     secrets: Arc<dyn SecretStore>,
@@ -386,6 +428,7 @@ impl GrammersTransport {
         });
         Self {
             client,
+            uploaders: Mutex::new(None),
             api_id,
             session,
             secrets,
@@ -395,6 +438,53 @@ impl GrammersTransport {
         }
     }
 
+    /// The client that carries chunk `part`: the main one, or an upload sender. Upload senders
+    /// are (re)made here from a copy of the current session; without a key, the main one.
+    fn upload_client(&self, part: u32) -> Client {
+        let lane = upload_lane(part, UPLOAD_SENDERS);
+        if lane == 0 {
+            return self.client.clone();
+        }
+        let mut lanes = self
+            .uploaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = {
+            let d = self.session.data();
+            d.dc_options.get(&d.home_dc).and_then(|o| o.auth_key)
+        };
+        if lanes.as_ref().map(|l| Some(l.key)) != Some(current) {
+            if let Some(old) = lanes.take() {
+                old.quit();
+            }
+            *lanes = self.make_upload_lanes();
+        }
+        match lanes.as_ref() {
+            Some(l) => l.clients[lane - 1].clone(),
+            None => self.client.clone(),
+        }
+    }
+
+    fn make_upload_lanes(&self) -> Option<UploadLanes> {
+        let mut key = None;
+        let mut clients = Vec::new();
+        for _ in 0..UPLOAD_SENDERS {
+            let (session, k) = upload_session(&self.session)?;
+            key = Some(k);
+            let session = Arc::new(session);
+            let SenderPool {
+                runner,
+                handle,
+                mut updates,
+            } = SenderPool::new(session.clone(), self.api_id);
+            tokio::spawn(runner.run());
+            // the pool's update channel is bounded: it must always be drained
+            tokio::spawn(async move { while updates.recv().await.is_some() {} });
+            clients.push(Client::new(handle));
+        }
+        Some(UploadLanes { key: key?, clients })
+    }
+
     /// Write the session (auth keys, home DC) to the secret store.
     pub fn save_session(&self) -> Result<(), SecretError> {
         self.session.save(&*self.secrets)
@@ -402,6 +492,18 @@ impl GrammersTransport {
 
     pub fn disconnect(&self) {
         self.client.disconnect();
+        self.stop_upload_lanes();
+    }
+
+    fn stop_upload_lanes(&self) {
+        if let Some(lanes) = self
+            .uploaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            lanes.quit();
+        }
     }
 }
 
@@ -491,6 +593,8 @@ impl Transport for GrammersTransport {
     }
 
     async fn log_out(&self) -> TgResult<()> {
+        // the upload senders' key dies with the sign-out: they must not linger on it
+        self.stop_upload_lanes();
         let r = self.client.sign_out().await.map_err(map_err).map(|_| ());
         *self.code.lock().await = None;
         *self.password.lock().await = None;
@@ -713,8 +817,9 @@ impl Transport for GrammersTransport {
         big: bool,
         bytes: Vec<u8>,
     ) -> TgResult<()> {
+        let client = &self.upload_client(part);
         let ok = if big {
-            self.client
+            client
                 .invoke(&tl::functions::upload::SaveBigFilePart {
                     file_id,
                     file_part: part as i32,
@@ -723,7 +828,7 @@ impl Transport for GrammersTransport {
                 })
                 .await
         } else {
-            self.client
+            client
                 .invoke(&tl::functions::upload::SaveFilePart {
                     file_id,
                     file_part: part as i32,
@@ -1002,6 +1107,21 @@ impl GrammersTransport {
 
 #[cfg(test)]
 mod tests {
+    use super::upload_lane;
+
+    #[test]
+    fn chunks_spread_evenly_over_the_main_and_the_upload_connections() {
+        let mut per_lane = [0usize; 4];
+        for part in 0..64 {
+            per_lane[upload_lane(part, 3)] += 1;
+        }
+        assert_eq!(per_lane, [16; 4]);
+        assert!(
+            (0..100).all(|p| upload_lane(p, 0) == 0),
+            "no extra senders: main only"
+        );
+    }
+
     use super::*;
     use crate::secrets::MemorySecretStore;
 
@@ -1153,6 +1273,94 @@ mod tests {
         let r = settle_import(&s, 4, Err(TgError::rpc(400, "AUTH_TOKEN_EXPIRED", None))).await;
         assert!(r.is_err());
         assert_eq!(s.home_dc_id().unwrap(), before);
+    }
+
+    fn with_home_key(s: &MemSession, key: u8) {
+        let mut d = s.data();
+        let home = d.home_dc;
+        let option = d.dc_options.get_mut(&home).expect("home DC address");
+        option.auth_key = Some([key; 256]);
+    }
+
+    fn home_key(s: &MemSession) -> Option<[u8; 256]> {
+        let d = s.data();
+        d.dc_options.get(&d.home_dc).and_then(|o| o.auth_key)
+    }
+
+    #[tokio::test]
+    async fn upload_senders_run_on_a_private_copy_of_a_signed_in_session() {
+        let main = MemSession::default();
+        assert!(
+            upload_session(&main).is_none(),
+            "no key: an upload sender would create one of its own"
+        );
+        with_home_key(&main, 7);
+        let (copy, key) = upload_session(&main).expect("a signed-in session");
+        assert_eq!(key, [7; 256]);
+        assert_eq!(home_key(&copy), Some([7; 256]), "the copy reuses the key");
+        // a sender writing its session (a new key, new addresses) never reaches the main one
+        let mut fresh = copy.dc_option(copy.home_dc_id().unwrap()).unwrap().unwrap();
+        fresh.auth_key = Some([9; 256]);
+        copy.set_dc_option(&fresh).await.unwrap();
+        assert_eq!(home_key(&main), Some([7; 256]));
+        assert_eq!(home_key(&copy), Some([9; 256]));
+    }
+
+    #[tokio::test]
+    async fn upload_senders_are_made_once_signed_in_and_follow_a_new_key() {
+        let session = Arc::new(MemSession::default());
+        let t = GrammersTransport::start(1, session.clone(), Arc::new(MemorySecretStore::new()));
+        let lanes_key = |t: &GrammersTransport| {
+            t.uploaders
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|l| (l.key, l.clients.len()))
+        };
+        t.upload_client(1);
+        assert_eq!(
+            lanes_key(&t),
+            None,
+            "not signed in: chunks use the main client"
+        );
+        with_home_key(&session, 1);
+        t.upload_client(0);
+        assert_eq!(lanes_key(&t), None, "the main lane needs no upload sender");
+        t.upload_client(2);
+        assert_eq!(lanes_key(&t), Some(([1; 256], UPLOAD_SENDERS)));
+        with_home_key(&session, 2);
+        t.upload_client(3);
+        assert_eq!(
+            lanes_key(&t),
+            Some(([2; 256], UPLOAD_SENDERS)),
+            "a new sign-in must not keep senders on the old key"
+        );
+        assert_eq!(home_key(&session), Some([2; 256]));
+        t.disconnect();
+        assert_eq!(lanes_key(&t), None, "disconnect stops the upload senders");
+    }
+
+    #[tokio::test]
+    async fn signing_out_stops_the_upload_senders() {
+        let session = Arc::new(MemSession::default());
+        with_home_key(&session, 1);
+        {
+            // no network in tests: the home DC is a closed local port
+            let mut d = session.data();
+            let home = d.home_dc;
+            let option = d.dc_options.get_mut(&home).expect("home DC address");
+            option.ipv4 = "127.0.0.1:9".parse().unwrap();
+            option.ipv6 = "[::1]:9".parse().unwrap();
+        }
+        let t = GrammersTransport::start(1, session, Arc::new(MemorySecretStore::new()));
+        t.upload_client(1);
+        assert!(t.uploaders.lock().unwrap().is_some());
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), t.log_out()).await;
+        assert!(
+            t.uploaders.lock().unwrap().is_none(),
+            "the upload senders outlived the sign-out"
+        );
+        t.disconnect();
     }
 
     #[test]
