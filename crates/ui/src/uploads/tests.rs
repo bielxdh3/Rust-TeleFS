@@ -1274,3 +1274,49 @@ fn the_activity_tile_labels_show_every_line_of_their_text_in_portuguese() {
         }
     }
 }
+
+#[test]
+fn a_single_sample_rises_as_a_hill_not_a_needle() {
+    let mut buckets = vec![None; BUCKETS];
+    buckets[BUCKETS - 1] = Some(1_000_000);
+
+    let profile = speed_profile(&buckets);
+
+    let largest_step = profile
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        largest_step <= 0.5,
+        "one sample jumps {largest_step} of the chart height between two five-second buckets"
+    );
+    let rising = profile.iter().filter(|value| **value > 0.1).count();
+    assert!(rising >= 4, "the rise covers only {rising} buckets");
+    assert_eq!(profile[BUCKETS - 1], 1.0, "the sample is the peak");
+}
+
+#[test]
+fn an_idle_chart_is_a_flat_line_on_the_baseline() {
+    let profile = speed_profile(&vec![None; BUCKETS]);
+    let plot = Rect::from_min_max(Pos2::new(0.0, 10.0), Pos2::new(300.0, 74.0));
+
+    let points = chart_points(&monotone_curve(&profile, CHART_SUBSAMPLES), plot);
+
+    assert!(
+        points.iter().all(|point| point.y == plot.bottom()),
+        "zero is not on the baseline: {:?}",
+        points.iter().find(|point| point.y != plot.bottom())
+    );
+}
+
+#[test]
+fn a_steady_rate_fills_the_chart_evenly_from_end_to_end() {
+    let buckets = vec![Some(4_000_000); BUCKETS];
+
+    let profile = speed_profile(&buckets);
+
+    assert!(
+        profile.iter().all(|value| (value - 1.0).abs() < 1e-6),
+        "the steady rate is not a flat line at the top: {profile:?}"
+    );
+}

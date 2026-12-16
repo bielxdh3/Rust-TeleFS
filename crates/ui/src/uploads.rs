@@ -1225,22 +1225,8 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64) 
     // Five-second averages joined by a monotone curve: a rise eases in over a bucket instead of
     // standing up as a cliff, and the curve never overshoots the averages.
     let buckets = history.bucket_averages(now_ms);
-    let values: Vec<f32> = buckets
-        .iter()
-        .map(|value| value.unwrap_or(0) as f32)
-        .collect();
-    let peak = values.iter().copied().fold(0.0_f32, f32::max).max(1.0);
-    let normalized: Vec<f32> = values.iter().map(|value| value / peak).collect();
-    let curve = monotone_curve(&normalized, CHART_SUBSAMPLES);
-    let last = (curve.len() - 1).max(1) as f32;
-    let points: Vec<Pos2> = curve
-        .iter()
-        .enumerate()
-        .map(|(index, value)| {
-            let x = plot.left() + plot.width() * index as f32 / last;
-            Pos2::new(x, plot.bottom() - plot.height() * value)
-        })
-        .collect();
+    let curve = monotone_curve(&speed_profile(&buckets), CHART_SUBSAMPLES);
+    let points = chart_points(&curve, plot);
     // The area fades from the line down to the baseline: one mesh with a colour per vertex.
     let top = fade(tones.accent, 96);
     let bottom = fade(tones.accent, 0);
@@ -1261,6 +1247,49 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64) 
             Stroke::new(CHART_LINE_WIDTH, tones.accent),
         ));
     }
+}
+
+/// The chart's line through the curve's values, from the bottom of the plot (zero) to its top.
+fn chart_points(curve: &[f32], plot: Rect) -> Vec<Pos2> {
+    let last = (curve.len() - 1).max(1) as f32;
+    curve
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let x = plot.left() + plot.width() * index as f32 / last;
+            Pos2::new(x, plot.bottom() - plot.height() * value)
+        })
+        .collect()
+}
+
+/// Weights of the window that smooths the speed chart: a triangle, so a single sample spreads
+/// over a few buckets and rises as a hill instead of a needle.
+const SPEED_WEIGHTS: [f32; 9] = [1.0, 2.0, 3.0, 4.0, 5.0, 4.0, 3.0, 2.0, 1.0];
+
+/// The speed chart's values, each from 0 to 1 of the highest one, one per five-second bucket.
+/// Each bucket is averaged with its neighbours under `SPEED_WEIGHTS`; at the ends the window
+/// only uses the buckets that exist, so a steady rate stays flat from end to end.
+pub fn speed_profile(buckets: &[Option<u64>]) -> Vec<f32> {
+    let values: Vec<f32> = buckets
+        .iter()
+        .map(|value| value.unwrap_or(0) as f32)
+        .collect();
+    let half = (SPEED_WEIGHTS.len() / 2) as isize;
+    let smoothed: Vec<f32> = (0..values.len() as isize)
+        .map(|index| {
+            let (mut sum, mut weight) = (0.0_f32, 0.0_f32);
+            for (offset, &w) in SPEED_WEIGHTS.iter().enumerate() {
+                let at = index + offset as isize - half;
+                if let Some(&value) = usize::try_from(at).ok().and_then(|at| values.get(at)) {
+                    sum += w * value;
+                    weight += w;
+                }
+            }
+            if weight > 0.0 { sum / weight } else { 0.0 }
+        })
+        .collect();
+    let peak = smoothed.iter().copied().fold(0.0_f32, f32::max).max(1.0);
+    smoothed.iter().map(|value| value / peak).collect()
 }
 
 /// The colour at another alpha, for fading an area down to nothing.
