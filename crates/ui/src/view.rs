@@ -2061,6 +2061,11 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     .color(palette.danger),
                 );
                 ui.label(tr("Uses up to 1 MB of memory per active upload."));
+                if mode == telefs_ipc::protocol::WriteMode::SaferPowerLoss {
+                    ui.label(tr(
+                        "People with a hard disk can use this: it does not wear out the disk, the only possible downside is slower copies :)",
+                    ));
+                }
             });
             ui.add_space(theme::space::S);
             ui.label(tr(
@@ -2071,7 +2076,9 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 egui::ComboBox::from_label(tr("RAM buffer limit"))
                     .selected_text(format!("{buffer_limit_mb} MB"))
                     .show_ui(ui, |ui| {
-                        for mb in [8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024] {
+                        for mb in crate::settings::write_buffer_choices(
+                            telefs_ipc::write_buffer::machine_cap_mb(),
+                        ) {
                             ui.selectable_value(
                                 &mut buffer_limit_mb,
                                 mb,
@@ -2079,10 +2086,11 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                             );
                         }
                     });
-                if model.prefs.write_buffer_mb >= 1024 {
+                if model.prefs.write_buffer_mb >= 2048 {
                     ui.label(
-                        egui::RichText::new(tr(
-                            "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit.",
+                        egui::RichText::new(tf!(
+                            "This uses {} GB of memory. If the computer gets slow, pick a smaller limit.",
+                            model.prefs.write_buffer_mb / 1024
                         ))
                         .color(palette.danger)
                         .strong(),
@@ -4501,7 +4509,7 @@ mod tests {
     }
 
     #[test]
-    fn a_1024_mb_ram_buffer_is_offered_and_warns_that_it_uses_1_gb() {
+    fn a_1024_mb_ram_buffer_is_offered_and_a_2_gb_one_warns_about_the_memory_it_uses() {
         let mut state = logged_in_ui();
         state.model.page = Page::Settings;
         state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
@@ -4536,8 +4544,56 @@ mod tests {
                     "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit."
                 )
                 .count(),
-            1
+            0,
+            "1 GiB is the default and needs no warning"
         );
+
+        if telefs_ipc::write_buffer::machine_cap_mb() >= 2048 {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Settings;
+            state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+            state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+            state.model.prefs.write_buffer_mb = 2048;
+            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+            assert_eq!(
+                harness
+                    .query_all_by_label(
+                        "This uses 2 GB of memory. If the computer gets slow, pick a smaller limit."
+                    )
+                    .count(),
+                1
+            );
+        }
+    }
+
+    /// The note for people with a hard disk shows only when the disk mode is the one picked.
+    #[test]
+    fn the_hard_disk_note_shows_only_for_the_disk_mode() {
+        const NOTE_PT: &str = "Usuários com HD podem usar: não gasta a vida útil do disco, o único problema possível seria a lentidão :)";
+        const NOTE_EN: &str = "People with a hard disk can use this: it does not wear out the disk, the only possible downside is slower copies :)";
+        for (mode, shown) in [
+            (telefs_ipc::protocol::WriteMode::SaferPowerLoss, true),
+            (telefs_ipc::protocol::WriteMode::SaveSsd, false),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Settings;
+            state.model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+            state.model.prefs.write_mode = mode;
+            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+            assert_eq!(
+                harness.query_all_by_label(NOTE_PT).count(),
+                usize::from(shown)
+            );
+            let mut state = logged_in_ui();
+            state.model.page = Page::Settings;
+            state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+            state.model.prefs.write_mode = mode;
+            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+            assert_eq!(
+                harness.query_all_by_label(NOTE_EN).count(),
+                usize::from(shown)
+            );
+        }
     }
 
     #[test]

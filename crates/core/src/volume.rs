@@ -31,8 +31,10 @@ use tokio_util::sync::CancellationToken;
 /// Largest supported file (1 PiB); keeps offsets, sizes and part counts far from overflow.
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
 /// RAM staging is capped at 1024 MiB even when an internal caller supplies a larger limit.
-pub const MAX_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
-pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 256 << 20;
+pub const MAX_MEMORY_STAGING_BYTES: u64 = 4096 << 20;
+pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
+
+pub use crate::cache::FreeSpace;
 
 #[derive(Debug, Clone)]
 pub struct VolumeConfig {
@@ -79,6 +81,11 @@ pub struct VolumeConfig {
     /// the last open means a reboot, after which unflushed data is `unverified`. `None` means
     /// unknown: no reboot is ever detected.
     pub boot_id: Option<String>,
+    /// Share (percent) of the cache disk that dirty data on disk must leave free; `0` = no
+    /// reserve. Needs `free_space`.
+    pub disk_free_reserve_percent: u8,
+    /// How to read the free and total bytes of the cache folder's disk.
+    pub free_space: Option<FreeSpace>,
 }
 
 impl Default for VolumeConfig {
@@ -98,6 +105,8 @@ impl Default for VolumeConfig {
             purge_grace: Duration::from_secs(7 * 24 * 3600),
             direct_mode: false,
             boot_id: None,
+            disk_free_reserve_percent: 0,
+            free_space: None,
         }
     }
 }
@@ -415,6 +424,9 @@ impl<S: RemoteStorage> Volume<S> {
             .with_read_cache(cfg.read_cache && !cfg.direct_mode);
         if let Some(limit) = cfg.staging_limit {
             cache = cache.with_staging_limit(limit);
+        }
+        if let Some(space) = &cfg.free_space {
+            cache = cache.with_disk_reserve(cfg.disk_free_reserve_percent, space.clone());
         }
         if cfg.memory_staging {
             cache = cache.with_memory_staging(write_buffer_stats.clone());

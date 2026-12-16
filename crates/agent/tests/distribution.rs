@@ -425,13 +425,13 @@ fn simulate_installer_buffer_clamp(installer: &str, raw: Option<&str>) -> u32 {
         .unwrap()
         .0;
     let Some(raw) = raw else {
-        return 256;
+        return 1024;
     };
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return 256;
+        return 1024;
     }
     let Ok(value) = raw.parse::<u32>() else {
-        return 256;
+        return 1024;
     };
     let lower = read_buffer
         .lines()
@@ -443,11 +443,11 @@ fn simulate_installer_buffer_clamp(installer: &str, raw: Option<&str>) -> u32 {
         "read_write_buffer_compare_max" => {
             let upper = read_buffer
                 .lines()
-                .find(|line| line.trim_start().starts_with("IntCmp $R8 1024 "))
+                .find(|line| line.trim_start().starts_with("IntCmp $R8 4096 "))
                 .unwrap()
                 .trim();
-            match nsis_intcmp_target(upper, value, 1024) {
-                "read_write_buffer_max" => 1024,
+            match nsis_intcmp_target(upper, value, 4096) {
+                "read_write_buffer_max" => 4096,
                 "read_write_buffer_set" => value,
                 target => panic!("unexpected upper RAM clamp target {target}"),
             }
@@ -482,21 +482,22 @@ fn installer_preserves_silent_mode_and_bounds_ram_preferences() {
         "IntCmp $R8 8 read_write_buffer_min read_write_buffer_min read_write_buffer_compare_max"
     ));
     assert!(read_buffer.contains(
-        "IntCmp $R8 1024 read_write_buffer_set read_write_buffer_set read_write_buffer_max"
+        "IntCmp $R8 4096 read_write_buffer_set read_write_buffer_set read_write_buffer_max"
     ));
     assert!(read_buffer.contains("Goto read_write_buffer_invalid"));
-    assert!(read_buffer.contains("StrCpy $R1 \"256\""));
+    assert!(read_buffer.contains("StrCpy $R1 \"1024\""));
 
     for (raw, expected) in [
-        (None, 256),
+        (None, 1024),
         (Some("64"), 64),
         (Some("96"), 96),
         (Some("4"), 8),
         (Some("512"), 512),
         (Some("1024"), 1024),
-        (Some("1025"), 1024),
-        (Some("65535"), 1024),
-        (Some("invalid"), 256),
+        (Some("4096"), 4096),
+        (Some("4097"), 4096),
+        (Some("65535"), 4096),
+        (Some("invalid"), 1024),
     ] {
         assert_eq!(
             simulate_installer_buffer_clamp(installer, raw),
@@ -596,10 +597,10 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
             || compact_settings.contains(&ram_copy_pair_with_comma)
     );
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory (default; change it in the app), plus 1 MB per upload.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory at most (never more than 20% of this PC memory; change it in the app), plus 1 MB per upload.\""
     ));
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória (padrão; muda no app), mais 1 MB por envio.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória no máximo (nunca mais de 20% da memória do PC; muda no app), mais 1 MB por envio.\""
     ));
 }
 
