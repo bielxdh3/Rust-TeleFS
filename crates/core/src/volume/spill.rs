@@ -10,6 +10,9 @@ use super::*;
 use std::collections::HashSet;
 use std::time::Instant;
 
+/// Parts that always start at once (see [`Volume::part_starts`]).
+const TOGETHER: usize = 2;
+
 /// Largest part uploaded while its blocks live in RAM.
 const MEMORY_STAGING_PART_CAP: u64 = 32 << 20;
 
@@ -331,8 +334,10 @@ impl<S: RemoteStorage> Volume<S> {
     /// at `last_start`, and how long until one more may if none may now. Parts started together
     /// finish together (each spreads its chunks over every connection), and then the link idles
     /// through their common tail, publication and journal write. So once the time a part takes
-    /// is known, starts are spaced by that time over the concurrency: the parts in flight then
-    /// keep the connections busy while one of them finishes.
+    /// is known, starts beyond the first [`TOGETHER`] are spaced by that time over the
+    /// concurrency: the parts in flight then keep the connections busy while one finishes. The
+    /// first ones always start at once, since a single part may not have enough chunks in
+    /// flight to fill a fast link with a long round trip.
     fn part_starts(
         &self,
         in_flight: usize,
@@ -347,7 +352,10 @@ impl<S: RemoteStorage> Volume<S> {
         if millis == 0 {
             return (room, None); // nothing measured yet
         }
-        let Some(last) = last_start.filter(|_| in_flight > 0) else {
+        if in_flight < TOGETHER {
+            return ((TOGETHER - in_flight).min(room), None);
+        }
+        let Some(last) = last_start else {
             return (1, None);
         };
         let gap = Duration::from_millis(millis / max as u64);

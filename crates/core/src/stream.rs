@@ -22,21 +22,54 @@ pub(crate) struct NodeState {
     pub staged: bool,
     /// The dirty cache file has bytes written since its last fsync (mirrors the durable flag).
     pub unsynced: bool,
-    /// Recent mutations as `(epoch after it, first byte, end)`, oldest first.
+    /// Recent mutations as `(epoch after the last of them, first byte, end)`, oldest first.
+    /// Mutations inside one [`WRITE_GRAIN`] in a row share an entry.
     writes: Vec<(u64, u64, u64)>,
+    /// Mutations up to this epoch are forgotten: a question about them answers "changed".
+    forgotten: u64,
+    /// See [`WRITE_GRAIN`]; 0 means that default.
+    grain: u64,
 }
 
-/// Most mutations remembered before they collapse into "everything changed".
-const WRITE_LOG: usize = 1024;
+/// Mutations remembered; past it, the older half is forgotten. A long copy keeps going while
+/// its parts upload, and forgetting everything at once made every part in flight look changed
+/// (and be sent again).
+const WRITE_LOG: usize = 8192;
+
+/// Consecutive mutations inside one aligned grain (by default a mebibyte; a volume uses its block
+/// size) share a log entry, so small sequential writes cost one entry per grain. Parts are whole
+/// blocks, so a part is never reported changed by a write outside it.
+const WRITE_GRAIN: u64 = 1 << 20;
 
 impl NodeState {
+    /// A state whose write log merges mutations within `grain` bytes (the volume's block size).
+    pub fn with_grain(grain: u64) -> Self {
+        Self {
+            grain,
+            ..Self::default()
+        }
+    }
+
     /// A content mutation of `[from, to)`.
     pub fn bump(&mut self, from: u64, to: u64) {
         self.epoch += 1;
+        let g = if self.grain == 0 {
+            WRITE_GRAIN
+        } else {
+            self.grain
+        };
+        let grain = |a: u64, b: u64| (b > a && a / g == (b - 1) / g).then_some(a / g);
+        if let Some(last) = self.writes.last_mut() {
+            if grain(from, to).is_some() && grain(last.1, last.2) == grain(from, to) {
+                *last = (self.epoch, last.1.min(from), last.2.max(to));
+                return;
+            }
+        }
         self.writes.push((self.epoch, from, to));
         if self.writes.len() > WRITE_LOG {
-            self.writes.clear();
-            self.writes.push((self.epoch, 0, u64::MAX));
+            let half = self.writes.len() / 2;
+            self.forgotten = self.writes[half - 1].0;
+            self.writes.drain(..half);
         }
     }
 
@@ -48,12 +81,13 @@ impl NodeState {
     /// Did a mutation after epoch `since` touch `[start, end)`?
     pub fn changed(&self, since: u64, start: u64, end: u64) -> bool {
         self.epoch != since
-            && self
-                .writes
-                .iter()
-                .rev()
-                .take_while(|w| w.0 > since)
-                .any(|w| w.1 < end && w.2 > start)
+            && (since < self.forgotten
+                || self
+                    .writes
+                    .iter()
+                    .rev()
+                    .take_while(|w| w.0 > since)
+                    .any(|w| w.1 < end && w.2 > start))
     }
 }
 
@@ -405,5 +439,67 @@ mod tests {
         r.read_exact(&mut buf).await.unwrap();
         st.lock().unwrap().bump_all();
         assert!(r.read_exact(&mut buf).await.is_err());
+    }
+
+    #[test]
+    fn a_long_copy_does_not_make_a_part_uploaded_meanwhile_look_changed() {
+        const MIB: u64 = 1 << 20;
+        let mut st = NodeState::default();
+        for b in 0..64 {
+            st.bump(b * MIB, (b + 1) * MIB);
+        }
+        // a part of the first 32 MiB goes out; the copy goes on past it (in 1 MiB writes and in
+        // 64 KiB ones) far longer than the part takes to upload
+        let since = st.epoch;
+        for b in 64..2048 {
+            st.bump(b * MIB, (b + 1) * MIB);
+        }
+        for k in 0..32 * 1024 {
+            let at = 2048 * MIB + k * (64 << 10);
+            st.bump(at, at + (64 << 10));
+        }
+        assert!(
+            !st.changed(since, 0, 32 * MIB),
+            "an untouched part looked changed"
+        );
+        assert!(st.changed(since, 2048 * MIB, 2080 * MIB));
+        // a write inside the part after it went out is still seen, however much follows
+        st.bump(5 * MIB, 5 * MIB + 10);
+        for b in 4096..6000 {
+            st.bump(b * MIB, (b + 1) * MIB);
+        }
+        assert!(st.changed(since, 0, 32 * MIB));
+        assert!(!st.changed(since, 6 * MIB, 32 * MIB));
+        // once the history of that time is forgotten, the answer is "changed", never "not"
+        for b in 6000..20_000 {
+            st.bump(b * MIB, (b + 1) * MIB);
+        }
+        assert!(st.changed(since, 6 * MIB, 32 * MIB));
+        let recent = st.epoch;
+        st.bump(30_000 * MIB, 30_001 * MIB);
+        assert!(!st.changed(recent, 0, 32 * MIB));
+    }
+
+    #[test]
+    fn writes_in_one_mebibyte_merge_but_stay_exact_for_whole_blocks() {
+        const MIB: u64 = 1 << 20;
+        let mut st = NodeState::default();
+        st.bump(0, 64 << 10);
+        let since = st.epoch;
+        st.bump(64 << 10, 128 << 10); // same mebibyte: merged with the write before
+        assert!(st.changed(since, 0, MIB));
+        assert!(!st.changed(since, MIB, 2 * MIB));
+        st.bump(MIB, MIB + 1);
+        assert!(st.changed(since, MIB, 2 * MIB));
+        assert!(!st.changed(st.epoch, 0, u64::MAX));
+        // a volume with small blocks merges within a block only
+        let mut st = NodeState::with_grain(256);
+        st.bump(0, 100);
+        let since = st.epoch;
+        st.bump(256, 300);
+        assert!(!st.changed(since, 0, 256));
+        st.bump(300, 400);
+        assert!(!st.changed(since, 0, 256));
+        assert!(st.changed(since, 256, 512));
     }
 }

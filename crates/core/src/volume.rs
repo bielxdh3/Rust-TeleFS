@@ -895,7 +895,10 @@ impl<S: RemoteStorage> Volume<S> {
         if map.len() > 4096 {
             map.retain(|_, g| Arc::strong_count(g) > 1);
         }
-        map.entry(id).or_default().clone()
+        let grain = self.inner.cfg.block_size;
+        map.entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(NodeState::with_grain(grain))))
+            .clone()
     }
 
     /// Last block of the run of uncached blocks starting at `k` (block `k` itself is uncached),
