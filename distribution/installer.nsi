@@ -169,12 +169,12 @@ install_check_current_agent:
   IfFileExists "$INSTDIR\telefs-agent.exe" 0 install_agent_stopped
   StrCpy $4 "$INSTDIR\telefs-agent.exe"
 install_stop_agent:
-  ClearErrors
-  ExecWait '"$4" --shutdown' $0
-  IfErrors install_stop_failed
+  nsExec::ExecToStack '"$4" --shutdown'
+  Pop $0
+  Pop $R9
   StrCmp $0 0 install_agent_stopped install_stop_failed
 install_stop_failed:
-  MessageBox MB_ICONSTOP|MB_OK "$(MSG_INSTALL_AGENT_STOP_FAILED)"
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_INSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9"
   Abort
 install_agent_stopped:
   SetOutPath "$INSTDIR"
@@ -707,9 +707,9 @@ un_ui_stopped:
 un_current_install_owner:
   StrCpy $IsInstallOwner 1
   IfFileExists "$INSTDIR\telefs-agent.exe" 0 un_agent_stopped
-  ClearErrors
-  ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0
-  IfErrors un_stop_failed
+  nsExec::ExecToStack '"$INSTDIR\telefs-agent.exe" --shutdown'
+  Pop $0
+  Pop $R9
   StrCmp $0 0 un_agent_stopped un_stop_failed
 
 un_agent_stopped:
@@ -760,7 +760,7 @@ un_data_removed:
   Goto un_files_removed
 
 un_stop_failed:
-  MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_AGENT_STOP_FAILED)"
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9"
   Abort
 
 un_files_locked:
