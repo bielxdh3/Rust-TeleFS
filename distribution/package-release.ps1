@@ -12,6 +12,14 @@ $artifacts = Join-Path $staging 'artifacts'
 
 New-Item -ItemType Directory -Path $payload -Force | Out-Null
 New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
+$winFspMsi = Join-Path $staging 'winfsp.msi'
+$winFspMsiUrl = 'https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-2.1.25156.msi'
+$winFspSha256 = '073A70E00F77423E34BED98B86E600DEF93393BA5822204FAC57A29324DB9F7A'
+Invoke-WebRequest -Uri $winFspMsiUrl -OutFile $winFspMsi
+$actualWinFspHash = (Get-FileHash -LiteralPath $winFspMsi -Algorithm SHA256).Hash.ToUpperInvariant()
+if ($actualWinFspHash -ne $winFspSha256) {
+    throw 'WinFsp MSI SHA-256 mismatch'
+}
 Copy-Item -LiteralPath (Join-Path $root 'target/release/telefs-agent.exe') -Destination $payload
 Copy-Item -LiteralPath (Join-Path $root 'target/release/telefs.exe') -Destination $payload
 Copy-Item -LiteralPath (Join-Path $root 'target/release/telefs-fs-host.exe') -Destination $payload
@@ -19,7 +27,7 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.txt') -Destination $payl
 Copy-Item -LiteralPath (Join-Path $root 'vendor/LICENSE-winfsp.txt') -Destination (Join-Path $payload 'LICENSE-winfsp.txt')
 
 $installer = Join-Path $PSScriptRoot 'installer.nsi'
-& makensis.exe "/DVERSION=$Version" "/DPAYLOAD_DIR=$payload" "/DOUTPUT_DIR=$artifacts" $installer
+& makensis.exe "/DVERSION=$Version" "/DPAYLOAD_DIR=$payload" "/DWINFSP_MSI=$winFspMsi" "/DOUTPUT_DIR=$artifacts" $installer
 if ($LASTEXITCODE -ne 0) {
     throw "makensis failed with exit code $LASTEXITCODE"
 }
