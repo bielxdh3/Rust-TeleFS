@@ -46,6 +46,8 @@ const CARD_GAP: f32 = 16.0;
 const CARD_RADIUS: u8 = 14;
 const CARD_STROKE: f32 = 1.0;
 const TILE_RADIUS: u8 = 10;
+/// Narrow enough that the longest word of a tile label fits at the least window width.
+const TILE_PADDING_X: i8 = 8;
 const CARD_PADDING: i8 = 22;
 const PANEL_PADDING_X: i8 = 28;
 const PANEL_PADDING_Y: i8 = 26;
@@ -54,6 +56,8 @@ const STEP_GAP: f32 = 10.0;
 const CANCEL_HEIGHT: f32 = 44.0;
 /// From this width the file list sits beside the details; narrower, it stacks above them.
 const SIDE_BY_SIDE_MIN: f32 = 720.0;
+/// The three header cards share a row from this page width up; narrower, they stack.
+const HEADER_ROW_MIN: f32 = 760.0;
 /// Page padding: 32 px from the top edge, 40 px from the sides.
 const PAGE_PADDING_TOP: i8 = 32;
 const PAGE_PADDING_X: i8 = 40;
@@ -68,6 +72,8 @@ const TEXT_CAPTION: f32 = 13.0;
 const TEXT_TILE: f32 = 13.0;
 /// Room for two lines of a tile label, so that every tile in a row is as tall as the longest.
 const TILE_LABEL_HEIGHT: f32 = 34.0;
+/// The heading row of the speed and activity cards.
+const CARD_HEADING_HEIGHT: f32 = 24.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartState {
@@ -680,31 +686,50 @@ fn page(ui: &mut Ui, state: &mut UploadsState, drives: &[DriveInfo], now_ms: i64
     let mut measured = [0.0_f32; 3];
     let ring_text_before = state.ring_text_height;
     let mut ring_text_measured = 0.0_f32;
+    // Three cards in a row need room for the words in their tiles; narrower, they stack.
+    let stacked = ui.available_width() < HEADER_ROW_MIN;
+    let counts = ActivityCounts {
+        sending,
+        queued,
+        confirmed: confirmed_today,
+        retrying,
+    };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = CARD_GAP;
-        ui.columns(3, |columns| {
+        if stacked {
+            let natural = CardHeight {
+                tallest: 0.0,
+                before: 0.0,
+            };
             measured[0] = progress_card(
-                &mut columns[0],
+                ui,
                 &tones,
                 &batch,
                 eta,
-                height(0),
+                natural,
                 ring_text_before,
                 &mut ring_text_measured,
             );
-            measured[1] = speed_card(&mut columns[1], &tones, history, &figure, now_ms, height(1));
-            measured[2] = activity_card(
-                &mut columns[2],
-                &tones,
-                ActivityCounts {
-                    sending,
-                    queued,
-                    confirmed: confirmed_today,
-                    retrying,
-                },
-                height(2),
-            );
-        });
+            ui.add_space(CARD_GAP);
+            measured[1] = speed_card(ui, &tones, history, &figure, now_ms, natural);
+            ui.add_space(CARD_GAP);
+            measured[2] = activity_card(ui, &tones, counts, natural);
+        } else {
+            ui.columns(3, |columns| {
+                measured[0] = progress_card(
+                    &mut columns[0],
+                    &tones,
+                    &batch,
+                    eta,
+                    height(0),
+                    ring_text_before,
+                    &mut ring_text_measured,
+                );
+                measured[1] =
+                    speed_card(&mut columns[1], &tones, history, &figure, now_ms, height(1));
+                measured[2] = activity_card(&mut columns[2], &tones, counts, height(2));
+            });
+        }
     });
     ui.add_space(theme::space::L);
 
@@ -846,6 +871,29 @@ fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
         .x
 }
 
+/// The text with a line break where a word no longer fits in `width`. egui itself breaks a
+/// line before a space that does not fit, which starts the next line with that space.
+fn break_lines(ui: &Ui, text: &str, size: f32, width: f32) -> String {
+    let mut out = String::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line} {word}")
+        };
+        if !line.is_empty() && text_width(ui, &candidate, size) > width {
+            out.push_str(&line);
+            out.push('\n');
+            line = word.to_owned();
+        } else {
+            line = candidate;
+        }
+    }
+    out.push_str(&line);
+    out
+}
+
 /// A line of muted text at a fixed size. The default small text is too small on this page.
 fn caption(ui: &mut Ui, text: &str, size: f32, color: Color32) {
     ui.add(Label::new(
@@ -976,10 +1024,16 @@ fn progress_card(
             } else {
                 0.0
             };
+            // The ring and its text as a whole sit in the middle of the card.
+            // The item spacing after the ring is part of the gap to the text.
+            let gap = ui.spacing().item_spacing.x;
+            let row = RING_SIZE + gap + theme::space::L + ring_text_width(ui, batch, eta);
+            let side = ((ui.available_width() - row) / 2.0).max(0.0);
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), RING_SIZE),
                 Layout::left_to_right(Align::Center),
                 |ui| {
+                    ui.add_space(side);
                     progress_ring(ui, tones, batch, RING_SIZE);
                     ui.add_space(theme::space::L);
                     let text = ui.vertical(|ui| {
@@ -991,6 +1045,26 @@ fn progress_card(
             );
         }
     })
+}
+
+/// The width of the widest line beside the ring, as `progress_text` draws it (the active state).
+fn ring_text_width(ui: &Ui, batch: &Batch, eta: Option<u64>) -> f32 {
+    let measure = |text: &str, font: egui::FontId| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let sent = sent_of_total(batch.sent_bytes, batch.total_bytes);
+    let mut widest = measure(
+        &tr("All in progress"),
+        egui::FontId::proportional(TEXT_CAPTION),
+    )
+    .max(measure(&sent, widgets::semibold(18.0)));
+    if let Some(text) = eta_text(eta) {
+        widest = widest.max(measure(&text, egui::FontId::proportional(TEXT_BODY)));
+    }
+    widest
 }
 
 /// The lines beside the ring: the sent amount and the time left, or the finished or empty state.
@@ -1231,6 +1305,26 @@ fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
     }
 }
 
+/// The heading row of a header card, with an optional figure at the right. The row has one
+/// height in every card, so the headings of neighbouring cards line up.
+fn card_heading(ui: &mut Ui, label: &str, figure: Option<&str>) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), CARD_HEADING_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            widgets::muted(ui, label);
+            if let Some(figure) = figure {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    widgets::title(ui, figure, 18.0);
+                });
+            }
+        },
+    );
+}
+
+/// The speed card. Its chart takes the height the other cards leave it, so its heading starts on
+/// the line of the others and its caption ends on theirs. Returns the content height the card
+/// would have at the chart's least height, which is what the card height is measured from.
 fn speed_card(
     ui: &mut Ui,
     tones: &Tones,
@@ -1239,23 +1333,24 @@ fn speed_card(
     now_ms: i64,
     height: CardHeight,
 ) -> f32 {
-    header_card(ui, tones, height, |ui| {
-        ui.horizontal(|ui| {
-            widgets::muted(ui, "Speed");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                widgets::title(ui, figure, 18.0);
-            });
-        });
+    // `before` is the height at the least chart height, so the rest is what is not chart.
+    let chart_height = (height.tallest - (height.before - CHART_HEIGHT)).max(CHART_HEIGHT);
+    let fill = CardHeight {
+        tallest: height.tallest,
+        before: height.tallest,
+    };
+    let content = header_card(ui, tones, fill, |ui| {
+        card_heading(ui, "Speed", Some(figure));
         ui.add_space(theme::space::S);
-        speed_chart(ui, tones, history, now_ms);
+        speed_chart(ui, tones, history, now_ms, chart_height);
         ui.add_space(theme::space::XS);
         caption(ui, "Last 5 minutes", TEXT_CAPTION, tones.muted);
-    })
+    });
+    content - chart_height + CHART_HEIGHT
 }
 
-fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64) {
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), CHART_HEIGHT), Sense::hover());
+fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let plot = rect.shrink2(vec2(0.0, 6.0));
     let painter = ui.painter();
     painter.line_segment(
@@ -1342,7 +1437,7 @@ fn fade(color: Color32, alpha: u8) -> Color32 {
 
 fn activity_card(ui: &mut Ui, tones: &Tones, counts: ActivityCounts, height: CardHeight) -> f32 {
     header_card(ui, tones, height, |ui| {
-        widgets::muted(ui, "Activity");
+        card_heading(ui, "Activity", None);
         ui.add_space(theme::space::S);
         ui.columns(2, |columns| {
             count_tile(&mut columns[0], tones, "Sending", counts.sending);
@@ -1360,7 +1455,7 @@ fn count_tile(ui: &mut Ui, tones: &Tones, label: &str, value: impl std::fmt::Dis
     Frame::new()
         .fill(tones.tile)
         .corner_radius(CornerRadius::same(TILE_RADIUS))
-        .inner_margin(Margin::same(12))
+        .inner_margin(Margin::symmetric(TILE_PADDING_X, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             // The label wraps onto a second line when the tile is narrow, never cut off.
@@ -1371,15 +1466,26 @@ fn count_tile(ui: &mut Ui, tones: &Tones, label: &str, value: impl std::fmt::Dis
                 |ui| {
                     // The area is at least two lines tall, whatever the label needs.
                     ui.set_min_height(TILE_LABEL_HEIGHT);
+                    let name = tr(label).into_owned();
+                    let text = break_lines(ui, &name, TEXT_TILE, ui.available_width());
                     ui.add(Label::new(
-                        RichText::new(tr(label).into_owned())
-                            .size(TEXT_TILE)
-                            .color(tones.muted),
-                    ));
+                        RichText::new(text).size(TEXT_TILE).color(tones.muted),
+                    ))
+                    // Screen readers get the label without the line break.
+                    .widget_info(|| WidgetInfo::labeled(Role::Label, true, &name));
                 },
             );
             widgets::title(ui, &value.to_string(), 18.0);
         });
+}
+
+/// The message of an empty card, centred in the card's `height`.
+fn empty_message(ui: &mut Ui, text: &str, height: f32) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| widgets::muted(ui, text),
+    );
 }
 
 /// The file list card, as tall as the details panel (`column_height`, from the last frame).
@@ -1397,7 +1503,7 @@ fn file_list(
         (column_height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE)).max(LIST_MIN_HEIGHT);
     card(ui, tones, Margin::same(CARD_PADDING), inner, |ui| {
         if files.is_empty() {
-            widgets::muted(ui, "No uploads yet");
+            empty_message(ui, "No uploads yet", inner);
             return;
         }
         egui::ScrollArea::vertical()
@@ -1508,7 +1614,7 @@ fn detail_panel(
         min_inner,
         |ui| {
             let Some(file) = detail.file else {
-                widgets::muted(ui, "No file selected");
+                empty_message(ui, "No file selected", min_inner);
                 return;
             };
             detail_header(ui, tones, file, &detail, actions);

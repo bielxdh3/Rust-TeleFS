@@ -1445,3 +1445,138 @@ fn the_activity_tiles_in_a_row_are_as_tall_as_each_other() {
         );
     }
 }
+
+fn moving_state() -> UploadsState {
+    let mut state = UploadsState::default();
+    let mut moving = parts(7, "moving.bin", UploadFileState::Sending, 4, 2, 1);
+    moving.size = 4_800_000_000;
+    moving.bytes_sent = 1_300_000_000;
+    state.files.insert(("d1".into(), 7), moving);
+    state.selected = Some(("d1".into(), 7));
+    state.history.push(sample(120_000, 1_000_000), 120_000);
+    state
+}
+
+#[test]
+fn the_speed_and_activity_cards_start_on_one_line_and_end_on_one_line() {
+    let tones = Tones::for_theme(egui::Theme::Dark);
+    for name in ["idle", "moving"] {
+        for width in [860.0, 1_160.0, 1_280.0] {
+            let state = if name == "idle" {
+                UploadsState::default()
+            } else {
+                moving_state()
+            };
+            let harness = harness_with(width, state);
+            let speed = harness.get_by_label("Speed").rect();
+            let activity = harness.get_by_label("Activity").rect();
+            assert!(
+                (speed.top() - activity.top()).abs() <= 1.0,
+                "{name} {width}: Speed starts at {} but Activity at {}",
+                speed.top(),
+                activity.top()
+            );
+            let caption = harness.get_by_label("Last 5 minutes").rect();
+            let tiles = tile_rects(&harness, tones.tile);
+            let tiles_bottom = tiles.iter().map(|tile| tile.bottom()).fold(0.0, f32::max);
+            assert!(
+                (caption.bottom() - tiles_bottom).abs() <= 1.0,
+                "{name} {width}: the chart caption ends at {} but the tiles at {tiles_bottom}",
+                caption.bottom()
+            );
+        }
+    }
+}
+
+/// Every row of text drawn on the page, including inside groups of shapes.
+fn text_rows_in(shape: &egui::Shape, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Text(text) => out.extend(text.galley.rows.iter().map(|row| row.text())),
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| text_rows_in(shape, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn a_wrapped_label_never_starts_its_second_line_with_a_space() {
+    crate::i18n::set_lang(Lang::PtBr);
+    for width in (860..=1_300).step_by(10).map(|width| width as f32) {
+        let harness = harness_with(width, UploadsState::default());
+        let mut rows = Vec::new();
+        for clipped in &harness.output().shapes {
+            text_rows_in(&clipped.shape, &mut rows);
+        }
+        assert!(rows.iter().any(|row| row.contains("hoje")), "{width}");
+        for row in rows {
+            assert!(
+                !row.starts_with(char::is_whitespace),
+                "{width}: a line of text starts with a space: {row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_empty_cards_centre_their_message() {
+    for width in [860.0, 1_160.0, 1_280.0] {
+        let harness = harness_with(width, UploadsState::default());
+        let cards = card_rects(&harness);
+        for label in ["No uploads yet", "No file selected"] {
+            let text = harness.get_by_label(label).rect();
+            let card = cards
+                .iter()
+                .find(|card| card.contains_rect(text))
+                .unwrap_or_else(|| panic!("{width}: no card holds {label:?}"));
+            assert!(
+                (text.center().x - card.center().x).abs() <= 1.5
+                    && (text.center().y - card.center().y).abs() <= 1.5,
+                "{width}: {label:?} at {text:?} is off the centre of {card:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn in_a_narrow_window_the_header_cards_stack_and_no_word_is_cut() {
+    crate::i18n::set_lang(Lang::PtBr);
+    // The page is about 600 px wide in the least window size.
+    let harness = harness_with(620.0, moving_state());
+    let mut rows = Vec::new();
+    for clipped in &harness.output().shapes {
+        text_rows_in(&clipped.shape, &mut rows);
+    }
+    for word in ["Confirmados hoje", "Tentando novamente", "Velocidade"] {
+        assert!(
+            rows.iter().any(|row| row.trim() == word),
+            "\"{word}\" is cut or overlapped: {rows:?}"
+        );
+    }
+    let cards = header_cards(&harness);
+    assert_eq!(cards.len(), 1, "the header cards do not stack: {cards:?}");
+}
+
+#[test]
+fn a_wide_ring_card_centres_the_ring_and_its_text_side_to_side() {
+    let harness = harness_with(1_700.0, moving_state());
+    let card = header_cards(&harness)[0];
+    let mut circles = Vec::new();
+    harness
+        .output()
+        .shapes
+        .iter()
+        .for_each(|clipped| circles_in(&clipped.shape, &mut circles));
+    let ring = circles
+        .iter()
+        .find(|circle| circle.stroke.width == RING_STROKE)
+        .expect("the ring");
+    let left = ring.center.x - RING_SIZE / 2.0 - card.left();
+    let text_right = ["All in progress", "1.3 of 4.8 GB"]
+        .iter()
+        .map(|label| harness.get_by_label(label).rect().right())
+        .fold(0.0, f32::max);
+    let right = card.right() - text_right;
+    assert!(
+        (left - right).abs() <= 3.0,
+        "the ring and text sit {left} px from the left edge but {right} px from the right"
+    );
+}
