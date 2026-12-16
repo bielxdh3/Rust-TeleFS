@@ -643,17 +643,21 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                                         ..egui::Margin::ZERO
                                     })
                                     .show(ui, |ui| {
-                                        ui.add_space(theme::space::L);
+                                        // The uploads page sets its own top padding.
+                                        if model.page != Page::Uploads {
+                                            ui.add_space(theme::space::L);
+                                        }
                                         match model.page {
                                             Page::Drives => drives_page(ui, model, actions),
-                                            Page::Transfers => transfers_page(ui, model, actions),
                                             Page::Uploads => {
                                                 actions.extend(crate::uploads::render(
                                                     ui,
                                                     &mut model.uploads,
                                                     &model.drives,
                                                     model.unix_now.saturating_mul(1_000),
-                                                ))
+                                                ));
+                                                ui.add_space(theme::space::XL);
+                                                transfer_cards(ui, model, actions);
                                             }
                                             Page::Backup => backup_page(ui, model, actions),
                                             Page::Settings => settings_page(ui, model, actions),
@@ -809,7 +813,6 @@ fn render_sidebar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>, h
 fn page_icon(page: Page) -> &'static str {
     match page {
         Page::Drives => widgets::icon::DRIVE,
-        Page::Transfers => widgets::icon::UPLOAD,
         Page::Uploads => widgets::icon::UPLOAD,
         Page::Backup => widgets::icon::HISTORY,
         Page::Settings => widgets::icon::SETTINGS,
@@ -1177,12 +1180,8 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
     });
 }
 
-fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
-    page_heading(
-        ui,
-        "Transfers",
-        "See staged changes, remote confirmations, retries, and recovered files.",
-    );
+/// Per-drive transfer and disk-write cards, shown under the uploads screen on the same page.
+fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     let total = model.total_transfers();
     let card_width = summary_card_width(ui, 3);
     ui.with_layout(
@@ -1252,18 +1251,6 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     },
                 );
             });
-            ui.add_space(theme::space::S);
-            if widgets::button(
-                ui,
-                widgets::Kind::Ghost,
-                Some(widgets::icon::UPLOAD),
-                "View upload progress",
-                true,
-            )
-            .clicked()
-            {
-                actions.push(Action::OpenUploads(id.clone()));
-            }
             ui.add_space(theme::space::M);
             block(ui, "Uploads", |ui| {
                 metric_grid(
@@ -2313,6 +2300,9 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 {
                     actions.push(Action::CopyLogs);
                 }
+                if model.log_copy_confirmation_visible() {
+                    widgets::small_muted(ui, "Copied");
+                }
             });
         });
         ui.add_space(theme::space::S);
@@ -2845,21 +2835,30 @@ pub struct DesktopApp {
     platform: PlatformRuntime,
     cache: ViewCache,
     tray_entries: Vec<TrayEntry>,
+    first_frame: crate::window::FirstFrameVisibility,
 }
 
 impl DesktopApp {
-    pub fn new(model: Model, backend: WorkerBackend, platform: PlatformRuntime) -> Self {
+    pub fn new(
+        model: Model,
+        backend: WorkerBackend,
+        platform: PlatformRuntime,
+        start_visible: bool,
+    ) -> Self {
         Self {
             controller: Controller::new(model, backend),
             platform,
             cache: ViewCache::default(),
             tray_entries: Vec::new(),
+            first_frame: crate::window::FirstFrameVisibility::new(start_visible),
         }
     }
 }
 
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // First, so that a show this pass asks for (a tray Show) is queued after the hide.
+        self.first_frame.apply(ui.ctx());
         if self.platform.shutdown_requested() && !self.controller.model.quitting {
             self.controller.model.quit_for_update();
         }
@@ -2907,6 +2906,7 @@ impl eframe::App for DesktopApp {
                 self.controller.backend.retry_now();
                 continue;
             }
+            let copying_logs = matches!(effect, crate::model::Effect::CopyText(_));
             let what = effect_name(&effect);
             let turned_off = effect == crate::model::Effect::DisableAutostart;
             let autostart_changed = turned_off
@@ -2923,7 +2923,12 @@ impl eframe::App for DesktopApp {
                         self.controller.model.autostart_off_checked(still_on);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if copying_logs {
+                        self.controller.model.log_copy_succeeded();
+                        ctx.request_repaint();
+                    }
+                }
                 Err(error) => {
                     if autostart_changed {
                         self.controller
@@ -2977,7 +2982,6 @@ fn shortcut_page(key: egui::Key, modifiers: egui::Modifiers) -> Option<Page> {
     }
     match key {
         egui::Key::Num1 => Some(Page::Drives),
-        egui::Key::Num2 => Some(Page::Transfers),
         egui::Key::Num3 => Some(Page::Backup),
         egui::Key::Num4 => Some(Page::Settings),
         egui::Key::Num5 => Some(Page::About),
@@ -3030,6 +3034,20 @@ mod tests {
         assert!(harness.query_by_label("Language / Idioma").is_none());
     }
 
+    #[test]
+    fn successful_log_copy_shows_the_portuguese_confirmation_next_to_its_button() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::About;
+        state.model.logs = vec!["synthetic diagnostic".into()];
+        state.model.prefs.lang = Some(Lang::PtBr);
+        state.model.log_copy_succeeded();
+
+        let harness = harness_for(state, vec2(1_080.0, 900.0));
+        let copy = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Copiar o log");
+        let copied = harness.get_by_label("Copiado");
+        assert!(copied.rect().center().distance(copy.rect().center()) < 220.0);
+    }
+
     fn qr_login_ui() -> TestUi {
         let now = std::time::Instant::now();
         let mut model = Model::new(
@@ -3058,7 +3076,6 @@ mod tests {
         };
         let expected = [
             Page::Drives,
-            Page::Transfers,
             Page::Backup,
             Page::Settings,
             Page::About,
@@ -3066,7 +3083,6 @@ mod tests {
         ];
         let keys = [
             egui::Key::Num1,
-            egui::Key::Num2,
             egui::Key::Num3,
             egui::Key::Num4,
             egui::Key::Num5,
@@ -3075,6 +3091,11 @@ mod tests {
         for (key, page) in keys.into_iter().zip(expected) {
             assert_eq!(shortcut_page(key, control), Some(page));
         }
+        assert_eq!(
+            shortcut_page(egui::Key::Num2, control),
+            None,
+            "the merged uploads page has no second shortcut"
+        );
         assert_eq!(shortcut_page(egui::Key::Num1, Default::default()), None);
         assert_eq!(
             shortcut_page(
@@ -3122,15 +3143,15 @@ mod tests {
                     break;
                 }
             }
-            if focused_page == Some(Page::Transfers) {
+            if focused_page == Some(Page::Backup) {
                 break;
             }
         }
-        assert_eq!(focused_page, Some(Page::Transfers));
+        assert_eq!(focused_page, Some(Page::Backup));
 
         harness.key_press(egui::Key::Enter);
         harness.run();
-        assert_eq!(harness.state().model.page, Page::Transfers);
+        assert_eq!(harness.state().model.page, Page::Backup);
     }
 
     #[test]
@@ -4113,7 +4134,7 @@ mod tests {
     #[test]
     fn transfer_summary_does_not_repeat_the_byte_unit() {
         let mut state = logged_in_ui();
-        state.model.page = Page::Transfers;
+        state.model.page = Page::Uploads;
         state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
         state.model.transfers.insert(
             "a".into(),
@@ -4137,7 +4158,7 @@ mod tests {
     #[test]
     fn transfers_show_the_local_disk_writes_as_an_estimate() {
         let mut state = pt(logged_in_ui());
-        state.model.page = Page::Transfers;
+        state.model.page = Page::Uploads;
         state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
         state.model.transfers.insert(
             "a".into(),
@@ -4174,9 +4195,10 @@ mod tests {
 
     fn transfer_card_harness(width: f32) -> Harness<'static, TestUi> {
         let mut state = pt(logged_in_ui());
-        state.model.page = Page::Transfers;
+        state.model.page = Page::Uploads;
         state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
-        harness_for(state, vec2(width, 1_400.0))
+        // The uploads screen sits above the transfer cards, so the window is taller than before.
+        harness_for(state, vec2(width, 2_200.0))
     }
 
     /// The per-drive transfer card is divided into two blocks (uploads, disk writes), each with
@@ -4186,18 +4208,31 @@ mod tests {
         for width in [860.0, 1_280.0] {
             let harness = transfer_card_harness(width);
             let palette = *theme::Palette::current(&harness.ctx);
-            let blocks = tile_rects(&harness.output().shapes, palette.surface_alt);
-            assert_eq!(blocks.len(), 2, "{width}: {blocks:?}");
-            let (up, disk) = (blocks[0], blocks[1]);
+            // The uploads screen above the card has its own tiles, so the two transfer blocks are
+            // the ones that hold their headings.
+            let shapes = tile_rects(&harness.output().shapes, palette.surface_alt);
+            let disk_heading = harness.get_by_label("Gravação no disco").rect();
+            let retries = harness.get_by_label_contains("Tentativas").rect();
+            let disk = *shapes
+                .iter()
+                .find(|block| block.contains_rect(disk_heading))
+                .expect("the disk-writes block");
+            let up = *shapes
+                .iter()
+                .find(|block| block.contains_rect(retries))
+                .expect("the uploads block");
+            let blocks = [up, disk];
             assert!(
                 disk.top() - up.bottom() >= theme::space::M,
                 "{width}: the blocks touch: {up:?} {disk:?}"
             );
-            let uploads = harness
-                .get_by_role_and_label(egui::accesskit::Role::Label, "Envios")
-                .rect();
-            let disk_heading = harness.get_by_label("Gravação no disco").rect();
-            assert!(up.contains_rect(uploads) && disk.contains_rect(disk_heading));
+            assert!(
+                harness
+                    .query_all_by_label("Envios")
+                    .any(|node| up.contains_rect(node.rect())),
+                "{width}: the uploads heading is not in its block"
+            );
+            assert!(disk.contains_rect(disk_heading));
             let written = harness
                 .get_by_label_contains("Gravado no disco (estimativa)")
                 .rect();
@@ -4239,9 +4274,16 @@ mod tests {
                 "Gravado no disco (estimativa)",
                 "Gravado para o cache de leitura (estimativa)",
             ] {
-                let rect = harness.get_by_label_contains(label).rect();
-                let holders = tiles.iter().filter(|t| t.contains_rect(rect)).count();
-                assert_eq!(holders, 1, "{width}: {label} {rect:?} in {holders} tiles");
+                // "Na fila" also labels the activity card above, so only the label inside a
+                // transfer tile is checked.
+                let inside: Vec<_> = harness
+                    .query_all_by_label_contains(label)
+                    .map(|node| node.rect())
+                    .filter(|rect| tiles.iter().any(|t| t.contains_rect(*rect)))
+                    .collect();
+                assert_eq!(inside.len(), 1, "{width}: {label} inside tiles: {inside:?}");
+                let holders = tiles.iter().filter(|t| t.contains_rect(inside[0])).count();
+                assert_eq!(holders, 1, "{width}: {label} {inside:?} in {holders} tiles");
             }
             let widths: Vec<f32> = tiles[..6].iter().map(|t| t.width().round()).collect();
             assert!(
@@ -4364,7 +4406,7 @@ mod tests {
         state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
         let harness = harness_for(state, vec2(1_080.0, 900.0));
         harness.get_by_label("Adicionar drive");
-        harness.get_by_label("Transferências");
+        harness.get_by_label("Envios");
         harness.get_by_label("Abrir no Explorer");
         assert_eq!(harness.query_all_by_label("Add drive").count(), 0);
     }

@@ -957,6 +957,19 @@ fn opening_a_drive_needs_it_mounted() {
 }
 
 #[test]
+fn tray_open_drive_command_opens_the_mounted_root_without_showing_the_window() {
+    let mut mounted = drive("d1", DriveState::Mounted);
+    mounted.mounted_at = Some("T:".into());
+    let mut r = Rig::logged_in(vec![mounted]);
+
+    r.act(Action::Tray(TrayCommand::OpenDrive("d1".into())));
+
+    let effects = r.effects();
+    assert_eq!(effects, vec![Effect::OpenPath("T:\\".into())]);
+    assert!(!effects.contains(&Effect::ShowWindow));
+}
+
+#[test]
 fn unauthenticated_errors_refresh_the_login_state() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     r.act(Action::Mount("d1".into()));
@@ -1824,8 +1837,23 @@ fn secrets_never_show_in_debug_output() {
 #[test]
 fn navigation_changes_the_page() {
     let mut r = Rig::logged_in(vec![]);
-    r.act(Action::Navigate(Page::Transfers));
-    assert_eq!(r.m().page, Page::Transfers);
+    r.act(Action::Navigate(Page::Settings));
+    assert_eq!(r.m().page, Page::Settings);
+}
+
+#[test]
+fn navigation_has_one_uploads_page_and_no_separate_transfers_page() {
+    let titles: Vec<_> = Page::ALL.iter().map(|page| page.title()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Drives",
+            "Uploads",
+            "Sync & backup",
+            "Settings",
+            "Diagnostics"
+        ]
+    );
 }
 
 // --- first run, language, start with Windows ----------------------------------------------------

@@ -121,6 +121,31 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Loading…", "Carregando…"),
     ("Refresh", "Atualizar"),
     ("Copy log", "Copiar o log"),
+    ("Copied", "Copiado"),
+    (
+        "There is no active window for the clipboard operation",
+        "N\u{00e3}o h\u{00e1} uma janela ativa para acessar a \u{00e1}rea de transfer\u{00ea}ncia",
+    ),
+    (
+        "Windows clipboard operation failed (error {})",
+        "Falha na opera\u{00e7}\u{00e3}o da \u{00e1}rea de transfer\u{00ea}ncia do Windows (erro {})",
+    ),
+    (
+        "Clipboard text is too large",
+        "O texto \u{00e9} grande demais para a \u{00e1}rea de transfer\u{00ea}ncia",
+    ),
+    (
+        "The clipboard does not contain Unicode text",
+        "A \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o cont\u{00e9}m texto Unicode",
+    ),
+    (
+        "Clipboard text is not NUL-terminated",
+        "O texto da \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o termina com NUL",
+    ),
+    (
+        "Clipboard text is not valid Unicode",
+        "O texto da \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o \u{00e9} Unicode v\u{00e1}lido",
+    ),
     (
         "The agent returns at most 200 recent lines. Secrets are redacted by the agent before they reach this window.",
         "O agente devolve no máximo 200 linhas recentes. Os segredos são ocultados pelo agente antes de chegarem a esta janela.",

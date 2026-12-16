@@ -362,6 +362,34 @@ impl Queue {
                     JobState::RemoteConfirmed => {}
                 }
             }
+            // A job whose current version already has parts on the wire is sending, even while its
+            // file is still open for writing (`staged`). Count it as uploading, not as waiting.
+            let mut in_flight = c.prepare(
+                "SELECT j.state, COUNT(*) FROM upload_jobs j
+                 WHERE j.state IN ('staged', 'queued') AND EXISTS (
+                     SELECT 1 FROM upload_attempts a
+                     JOIN nodes n ON n.id = j.node
+                     WHERE a.node = j.node AND a.version = n.version + 1
+                       AND a.publication_id = j.upload_id AND a.dispatched = 1)
+                 GROUP BY j.state",
+            )?;
+            let rows = in_flight.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })?;
+            for row in rows {
+                let (state, count) = row?;
+                match JobState::parse(&state) {
+                    JobState::Staged => {
+                        s.staged = s.staged.saturating_sub(count);
+                        s.uploading += count;
+                    }
+                    JobState::Queued => {
+                        s.queued = s.queued.saturating_sub(count);
+                        s.uploading += count;
+                    }
+                    _ => {}
+                }
+            }
             let meta = |key: &str| -> Result<u64> {
                 Ok(
                     c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| {

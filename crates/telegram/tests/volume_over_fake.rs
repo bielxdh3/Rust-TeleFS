@@ -1,12 +1,73 @@
 //! The core volume running on TelegramStorage over the in-memory fake Telegram.
 
+use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+use telefs_core::error::StorageError;
 use telefs_core::queue::QueueConfig;
+use telefs_core::storage::{RemoteRef, RemoteStorage, UploadId};
 use telefs_core::volume::{UploadOutcome, Volume, VolumeConfig};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
 use tokio_util::sync::CancellationToken;
+
+/// Counts the parts on the network (one per volume-level upload), so a test can see whether
+/// the pipeline keeps some in flight.
+struct CountedStorage<S> {
+    inner: Arc<S>,
+    active_parts: Arc<AtomicUsize>,
+}
+
+struct PartGuard(Arc<AtomicUsize>);
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl<S: RemoteStorage> RemoteStorage for CountedStorage<S> {
+    fn max_part_size(&self) -> u64 {
+        self.inner.max_part_size()
+    }
+
+    fn put_part<R: tokio::io::AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
+        self.inner.put_part(len, data)
+    }
+
+    fn put_part_with_id_to<R: tokio::io::AsyncRead + Send + Unpin>(
+        &self,
+        namespace: Option<String>,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
+        let (inner, active) = (self.inner.clone(), self.active_parts.clone());
+        async move {
+            active.fetch_add(1, Ordering::SeqCst);
+            let _guard = PartGuard(active);
+            inner.put_part_with_id_to(namespace, id, len, data).await
+        }
+    }
+
+    fn get_range(
+        &self,
+        part: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> impl Future<Output = Result<Vec<u8>, StorageError>> + Send {
+        self.inner.get_range(part, offset, len)
+    }
+
+    fn delete(&self, part: &RemoteRef) -> impl Future<Output = Result<(), StorageError>> + Send {
+        self.inner.delete(part)
+    }
+}
 
 fn pattern(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i * 31 % 251) as u8).collect()
@@ -255,5 +316,99 @@ async fn a_mass_reset_recovers_without_stranding_pending_parts() {
     assert!(
         t.connection_resets() >= 4,
         "the fake network did not reset every active lane"
+    );
+}
+
+/// A chunk upload that never gets an answer must not stop a large RAM-staged write, nor the
+/// queue's publication of the file: the chunk is given up after `chunk_timeout` and sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hung_chunk_upload_does_not_stop_a_large_ram_staged_write() {
+    const MIB: u64 = 1 << 20;
+    const SIZE: u64 = 512 * MIB;
+    const BUFFER: u64 = 96 * MIB;
+    const LANES: usize = 8;
+    const RATE: u64 = 8 * MIB;
+    // every chunk upload of the first stretch hangs: three 32 MiB parts fill the 96 MiB buffer
+    const HUNG_CHUNK_UPLOADS: u64 = 200;
+    let bound = Duration::from_secs(90);
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    t.set_latency(Duration::from_millis(5));
+    t.set_connection_cap(LANES, RATE);
+    t.set_upload_connections(LANES);
+    for nth in 1..=HUNG_CHUNK_UPLOADS {
+        t.stall_upload_call(nth, Duration::from_secs(600));
+    }
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let telegram = Arc::new(TelegramStorage::new(
+        t,
+        channel,
+        StorageConfig {
+            chunk_timeout: Duration::from_secs(2),
+            ..StorageConfig::default()
+        },
+        CancellationToken::new(),
+    ));
+    let active_parts = Arc::new(AtomicUsize::new(0));
+    let storage = Arc::new(CountedStorage {
+        inner: telegram,
+        active_parts: active_parts.clone(),
+    });
+    let volume = Volume::open(
+        &dir.path().join("vol"),
+        storage,
+        VolumeConfig {
+            cache_limit: 2 * BUFFER,
+            staging_limit: Some(BUFFER),
+            memory_staging: true,
+            part_size: 2 << 30,
+            stall_timeout: Duration::from_secs(120),
+            max_remote_concurrency: LANES,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+
+    let writer = {
+        let volume = volume.clone();
+        tokio::spawn(async move {
+            let handle = volume.create("/large.iso").unwrap();
+            let block = vec![0x5a; MIB as usize];
+            for offset in (0..SIZE).step_by(MIB as usize) {
+                volume.write(handle, offset, &block).await.unwrap();
+            }
+            volume.close(handle).unwrap();
+        })
+    };
+    let started = Instant::now();
+    let (mut samples, mut busy) = (0usize, 0usize);
+    while !writer.is_finished() && started.elapsed() < bound {
+        samples += 1;
+        busy += usize::from(active_parts.load(Ordering::SeqCst) > 0);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        writer.is_finished(),
+        "the write stalled behind hung chunk uploads: {} parts still in flight after {bound:?}",
+        active_parts.load(Ordering::SeqCst)
+    );
+    writer.await.unwrap();
+    let busy_percent = busy * 100 / samples.max(1);
+    assert!(
+        busy_percent >= 90,
+        "only {busy_percent}% of the write had a part in flight"
+    );
+
+    let reports = tokio::time::timeout(bound, volume.run_uploads(1))
+        .await
+        .expect("the queue could not publish the file")
+        .unwrap();
+    assert!(!reports.is_empty(), "the queue never published the file");
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed),
+        "{reports:?}"
     );
 }
