@@ -92,8 +92,8 @@ LangString WM_SAVE_POWER_WARNING ${LANG_ENGLISH} "If power goes out during a cop
 LangString WM_SAVE_POWER_WARNING ${LANG_PORTUGUESEBR} "Se faltar luz durante uma cópia, você precisa copiá-la de novo."
 LangString WM_SAVE_RAM_PREFIX ${LANG_ENGLISH} "Uses up to"
 LangString WM_SAVE_RAM_PREFIX ${LANG_PORTUGUESEBR} "Usa até"
-LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} "MB of memory (default; change it in the app), plus 1 MB per upload."
-LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória (padrão; muda no app), mais 1 MB por envio."
+LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} "MB of memory at most (never more than 20% of this PC memory; change it in the app), plus 1 MB per upload."
+LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória no máximo (nunca mais de 20% da memória do PC; muda no app), mais 1 MB por envio."
 LangString WM_SAFE_TITLE ${LANG_ENGLISH} "Safer if power fails"
 LangString WM_SAFE_TITLE ${LANG_PORTUGUESEBR} "Mais seguro contra queda de luz"
 LangString WM_SAFE_DETAILS ${LANG_ENGLISH} "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy."
@@ -382,7 +382,7 @@ autostart_disable:
     SectionSetFlags ${SecAutostart} $2
   ${EndIf}
 autostart_done:
-  StrCpy $WriteBufferMb "256"
+  StrCpy $WriteBufferMb "1024"
   Push $UiSettingsFile
   Call ReadWriteBufferPreference
   Pop $WriteBufferMb
@@ -492,7 +492,7 @@ FunctionEnd
 
 Function ReadWriteBufferPreference
   Pop $R0
-  StrCpy $R1 "256"
+  StrCpy $R1 "1024"
   IfFileExists "$R0" 0 read_write_buffer_done
   FileOpen $R2 "$R0" r
   IfErrors read_write_buffer_done
@@ -538,14 +538,14 @@ read_write_buffer_min:
   StrCpy $R8 8
   Goto read_write_buffer_set
 read_write_buffer_compare_max:
-  IntCmp $R8 1024 read_write_buffer_set read_write_buffer_set read_write_buffer_max
+  IntCmp $R8 4096 read_write_buffer_set read_write_buffer_set read_write_buffer_max
 read_write_buffer_max:
-  StrCpy $R8 1024
+  StrCpy $R8 4096
 read_write_buffer_set:
   StrCpy $R1 $R8
   Goto read_write_buffer_close
 read_write_buffer_invalid:
-  StrCpy $R1 "256"
+  StrCpy $R1 "1024"
 read_write_buffer_close:
   FileClose $R2
 read_write_buffer_done:

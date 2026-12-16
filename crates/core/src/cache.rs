@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Platform help for sparse cache files, supplied by the application (the core calls no OS
@@ -213,12 +213,37 @@ impl MemoryReader {
     }
 }
 
+/// Free and total bytes of the disk holding the cache folder, read live.
+#[derive(Clone)]
+pub struct FreeSpace(Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>);
+
+impl FreeSpace {
+    pub fn new(f: impl Fn() -> Option<(u64, u64)> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// `(free, total)` in bytes, or `None` when the disk cannot be asked.
+    pub fn get(&self) -> Option<(u64, u64)> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for FreeSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FreeSpace")
+    }
+}
+
 pub struct Cache {
     db: Db,
     dir: PathBuf,
     limit: u64,
     /// Cap on resident dirty bytes (the write queue), apart from the shared `limit`.
     staging_limit: u64,
+    /// Share (percent) of the cache disk that dirty data must leave free, and how to ask the disk.
+    disk_reserve: Option<(u8, FreeSpace)>,
+    /// The last dirty reservation was refused because it would cut into the disk reserve.
+    reserve_blocked: AtomicBool,
     /// Clean blocks are only stored while the read cache is enabled.
     read_cache: bool,
     sparse: std::sync::Arc<dyn SparseFiles>,
@@ -261,6 +286,8 @@ impl Cache {
             dir,
             limit,
             staging_limit: u64::MAX,
+            disk_reserve: None,
+            reserve_blocked: AtomicBool::new(false),
             read_cache: true,
             sparse: std::sync::Arc::new(PlainFiles),
             fsyncs: Default::default(),
@@ -330,6 +357,20 @@ impl Cache {
 
     pub fn limit(&self) -> u64 {
         self.limit
+    }
+
+    /// Dirty data on disk may fill it only until `percent` of the disk is free; asked live, so
+    /// writes wait at the reserve instead of failing.
+    pub fn with_disk_reserve(mut self, percent: u8, space: FreeSpace) -> Self {
+        self.disk_reserve = (percent > 0).then_some((percent, space));
+        self
+    }
+
+    /// Whether the last dirty reservation was refused by the disk's free-space reserve: writers
+    /// then wait for room to appear (an upload finishing, the user deleting something) instead
+    /// of failing.
+    pub fn at_disk_reserve(&self) -> bool {
+        self.reserve_blocked.load(Ordering::Relaxed)
     }
 
     /// Cap the resident dirty bytes, independently of the shared limit.
@@ -583,6 +624,26 @@ impl Cache {
                 |r| r.get(0),
             )?;
             if others_dirty as u64 + bytes > self.staging_limit {
+                return Err(CoreError::NoSpace);
+            }
+        }
+        if dirty
+            && self.memory_staging.is_none()
+            && let Some((percent, space)) = &self.disk_reserve
+            && let Some((free, total_disk)) = space.get()
+        {
+            let current: i64 = c
+                .query_row(
+                    "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE node = ?1",
+                    [node as i64],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let growth = bytes.saturating_sub(current.max(0) as u64);
+            let reserve = total_disk / 100 * u64::from(*percent);
+            let blocked = free < reserve.saturating_add(growth);
+            self.reserve_blocked.store(blocked, Ordering::Relaxed);
+            if blocked {
                 return Err(CoreError::NoSpace);
             }
         }

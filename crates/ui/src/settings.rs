@@ -25,6 +25,18 @@ pub const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.8..=2.0;
 pub const WRITE_BUFFER_MB_RANGE: std::ops::RangeInclusive<u16> =
     telefs_ipc::protocol::MIN_WRITE_BUFFER_MB..=telefs_ipc::protocol::MAX_WRITE_BUFFER_MB;
 
+/// The RAM buffer sizes offered in settings: the usual steps up to the PC's cap, which is always
+/// the last choice (20% of the memory, at most 4 GiB).
+pub fn write_buffer_choices(cap_mb: u16) -> Vec<u16> {
+    const STEPS: [u16; 16] = [
+        8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
+    ];
+    let mut choices: Vec<u16> = STEPS.into_iter().filter(|mb| *mb < cap_mb).collect();
+    choices.push(cap_mb.max(*WRITE_BUFFER_MB_RANGE.start()));
+    choices.dedup();
+    choices
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
@@ -47,7 +59,7 @@ pub struct UiPrefs {
     pub setup_done: bool,
     /// How Explorer writes stay local until the agent confirms their upload.
     pub write_mode: WriteMode,
-    /// RAM limit for `SaveSsd`; clamped so the staging buffer never exceeds 1024 MiB.
+    /// RAM limit for `SaveSsd`; clamped to 20% of the PC's memory and to 4096 MiB.
     pub write_buffer_mb: u16,
 }
 
@@ -63,7 +75,9 @@ impl Default for UiPrefs {
             start_with_windows: true,
             setup_done: true,
             write_mode: WriteMode::SaferPowerLoss,
-            write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
+            write_buffer_mb: telefs_ipc::write_buffer::default_mb(
+                telefs_ipc::write_buffer::machine_cap_mb(),
+            ),
         }
     }
 }
@@ -92,8 +106,14 @@ impl UiPrefs {
         self
     }
 
-    /// Values a hand-edited file could put out of range are brought back into it.
-    pub fn sanitized(mut self) -> Self {
+    /// Values a hand-edited file could put out of range are brought back into it. The RAM buffer
+    /// never exceeds 20% of this PC's memory.
+    pub fn sanitized(self) -> Self {
+        self.sanitized_with_cap(telefs_ipc::write_buffer::machine_cap_mb())
+    }
+
+    /// [`UiPrefs::sanitized`] for a PC whose RAM buffer may be at most `cap_mb`.
+    pub fn sanitized_with_cap(mut self, cap_mb: u16) -> Self {
         self.zoom = if self.zoom.is_finite() {
             self.zoom.clamp(*ZOOM_RANGE.start(), *ZOOM_RANGE.end())
         } else {
@@ -101,7 +121,8 @@ impl UiPrefs {
         };
         self.write_buffer_mb = self
             .write_buffer_mb
-            .clamp(*WRITE_BUFFER_MB_RANGE.start(), *WRITE_BUFFER_MB_RANGE.end());
+            .clamp(*WRITE_BUFFER_MB_RANGE.start(), *WRITE_BUFFER_MB_RANGE.end())
+            .min(cap_mb.max(*WRITE_BUFFER_MB_RANGE.start()));
         self
     }
 }
@@ -160,14 +181,26 @@ impl PrefsFile {
     /// The saved preferences; the backup if the main file is unreadable; the first-run state if
     /// there is none.
     pub fn load(&self) -> UiPrefs {
-        [self.path.clone(), self.backup()]
-            .iter()
-            .find_map(|p| {
-                let bytes = std::fs::read(p).ok()?;
-                serde_json::from_slice::<UiPrefs>(&bytes).ok()
-            })
-            .unwrap_or_else(UiPrefs::first_run)
-            .sanitized()
+        self.load_for(telefs_ipc::write_buffer::machine_cap_mb())
+    }
+
+    /// [`PrefsFile::load`] for a PC whose RAM buffer may be at most `cap_mb`. The old 256 MiB
+    /// default moves up to the new one until a save leaves the migration marker.
+    pub fn load_for(&self, cap_mb: u16) -> UiPrefs {
+        let found = [self.path.clone(), self.backup()].iter().find_map(|p| {
+            let bytes = std::fs::read(p).ok()?;
+            serde_json::from_slice::<UiPrefs>(&bytes).ok()
+        });
+        let Some(mut prefs) = found else {
+            return UiPrefs::first_run().sanitized_with_cap(cap_mb);
+        };
+        let migrated = self
+            .path
+            .parent()
+            .is_some_and(|d| d.join(telefs_ipc::write_buffer::MIGRATION_MARKER).exists());
+        prefs.write_buffer_mb =
+            telefs_ipc::write_buffer::effective_mb(prefs.write_buffer_mb, migrated, cap_mb);
+        prefs.sanitized_with_cap(cap_mb)
     }
 
     /// Write atomically: temp file, flush, keep the current file as `.bak`, rename into place.
@@ -188,9 +221,17 @@ impl PrefsFile {
                 std::fs::copy(&self.path, self.backup())?;
             }
         }
-        std::fs::rename(&tmp, &self.path)
+        std::fs::rename(&tmp, &self.path)?;
+        // From now on the stored buffer size is a choice, not the old default.
+        if let Some(dir) = self.path.parent() {
+            std::fs::write(dir.join(telefs_ipc::write_buffer::MIGRATION_MARKER), b"")?;
+        }
+        Ok(())
     }
 }
+
+#[cfg(test)]
+mod write_buffer_tests;
 
 #[cfg(test)]
 mod tests {
