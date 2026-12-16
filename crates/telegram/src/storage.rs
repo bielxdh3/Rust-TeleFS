@@ -25,6 +25,9 @@ use tokio_util::sync::CancellationToken;
 /// Every caption we write starts with this tag; deletion refuses messages without it.
 pub const CAPTION_TAG: &str = "telefs:1";
 
+/// How many times the marker search is asked after RANDOM_ID_DUPLICATE before giving up.
+pub const MARKER_LOOKUPS: u32 = 4;
+
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
     pub upload_parallelism: usize,
@@ -41,6 +44,14 @@ pub struct StorageConfig {
     /// again. A request the server never answers would otherwise hold its part's memory and
     /// the file's upload lock for as long as it hangs.
     pub chunk_timeout: Duration,
+    /// How long one document publication may go without an answer before it is sent again with
+    /// the same random_id (Telegram answers a repeat with RANDOM_ID_DUPLICATE if the first one
+    /// was accepted). Without it, a lost answer parks every part of the file in "uploading".
+    pub publish_timeout: Duration,
+    /// How long one metadata call (get, delete, marker search) may go without an answer before
+    /// it is sent again. A FLOOD_WAIT comes back as an error (the connection does not sleep it),
+    /// so its wait happens outside this timeout.
+    pub call_timeout: Duration,
 }
 
 impl Default for StorageConfig {
@@ -54,6 +65,8 @@ impl Default for StorageConfig {
             flood_cap: Duration::from_secs(120),
             max_floods: 8,
             chunk_timeout: Duration::from_secs(30),
+            publish_timeout: Duration::from_secs(60),
+            call_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -66,6 +79,8 @@ struct Inner<T> {
     docs: Mutex<HashMap<(ChannelRef, i32), DocRef>>,
     routes: Mutex<Routing>,
     cancel: CancellationToken,
+    /// Answers of the chunk uploads, to tell a slow uplink from a stuck one.
+    chunk_progress: crate::lanes::Progress,
 }
 
 #[derive(Default)]
@@ -185,18 +200,47 @@ impl<T: Transport> Inner<T> {
         }
     }
 
-    /// Run a call with the retry policy above.
-    async fn call<R, F, Fut>(&self, mut f: F) -> Result<R, StorageError>
+    /// Run a metadata call with the retry policy above; each attempt gets `call_timeout`.
+    async fn call<R, F, Fut>(&self, op: &'static str, f: F) -> Result<R, StorageError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<R, TgError>>,
+    {
+        self.call_with_timeout(op, Some(self.cfg.call_timeout), f)
+            .await
+    }
+
+    /// Run a call with the retry policy above. An attempt that gets no answer within `timeout`
+    /// is logged with `op` and sent again; `None` leaves the attempt untimed (the caller bounds it).
+    async fn call_with_timeout<R, F, Fut>(
+        &self,
+        op: &'static str,
+        timeout: Option<Duration>,
+        mut f: F,
+    ) -> Result<R, StorageError>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<R, TgError>>,
     {
         let mut st = Retry::default();
         loop {
+            let attempt = async {
+                let Some(limit) = timeout else {
+                    return f().await;
+                };
+                match tokio::time::timeout(limit, f()).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        tracing::warn!("{op} got no answer within {limit:?}; sending it again");
+                        self.t.main_call_stalled();
+                        Err(TgError::Io(format!("{op} got no answer within {limit:?}")))
+                    }
+                }
+            };
             let response = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return Err(transient("cancelled")),
-                response = f() => response,
+                response = attempt => response,
             };
             match response {
                 Ok(v) => return Ok(v),
@@ -205,9 +249,55 @@ impl<T: Transport> Inner<T> {
         }
     }
 
+    /// After RANDOM_ID_DUPLICATE the document exists; find it by its marker. A search can lag
+    /// behind the publication, so an empty answer is asked again a few times with a growing wait
+    /// before the part is given back to the queue (which would send the whole file again).
+    async fn find_published(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> Result<Message, StorageError> {
+        for lookup in 0..MARKER_LOOKUPS {
+            let found = self
+                .call("find_document_by_marker", || {
+                    self.t.find_document_by_marker(channel, marker)
+                })
+                .await?;
+            if let Some(message) = found {
+                return Ok(message);
+            }
+            if lookup + 1 < MARKER_LOOKUPS {
+                let wait = self.cfg.backoff_base * 2u32.pow(lookup + 1);
+                self.sleep(wait.min(self.cfg.backoff_max), true).await?;
+            }
+        }
+        Err(transient(format!(
+            "Telegram reported a duplicate publication but marker {marker} is not searchable yet"
+        )))
+    }
+
+    /// The drive is shutting down while a publication may be in flight: ask once (bounded, no
+    /// retries, nothing sent again) whether it was accepted, and report it if so.
+    async fn settle_cancelled(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+    ) -> Result<Message, StorageError> {
+        let lookup = self.t.find_document_by_marker(channel, marker);
+        if let Ok(Ok(Some(message))) = tokio::time::timeout(self.cfg.call_timeout, lookup).await {
+            return Ok(message);
+        }
+        Err(transient("cancelled"))
+    }
+
     /// Once a publish request is dispatched, wait for its result and retry with the same
     /// Telegram random_id so a lost response cannot turn into a second document.
-    async fn publish<F, Fut>(&self, marker: &str, mut f: F) -> Result<Message, StorageError>
+    async fn publish<F, Fut>(
+        &self,
+        channel: ChannelRef,
+        marker: &str,
+        mut f: F,
+    ) -> Result<Message, StorageError>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<Message, TgError>>,
@@ -217,27 +307,46 @@ impl<T: Transport> Inner<T> {
         }
         let mut st = Retry::default();
         loop {
-            match f().await {
+            if self.cancel.is_cancelled() {
+                return self.settle_cancelled(channel, marker).await;
+            }
+            let timeout = self.cfg.publish_timeout;
+            let attempt = tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => None,
+                result = tokio::time::timeout(timeout, f()) => Some(result),
+            };
+            let Some(attempt) = attempt else {
+                return self.settle_cancelled(channel, marker).await;
+            };
+            let result = match attempt {
+                Ok(result) => result,
+                Err(_) => {
+                    tracing::warn!(
+                        "publication {marker} got no answer within {timeout:?}; sending it again with the same random_id"
+                    );
+                    self.t.main_call_stalled();
+                    Err(TgError::Io(format!(
+                        "publication {marker} got no answer within {timeout:?}"
+                    )))
+                }
+            };
+            match result {
                 Ok(value) => return Ok(value),
                 Err(TgError::Rpc {
                     code: 500, name, ..
                 }) if name == "RANDOM_ID_DUPLICATE" => {
-                    match self.t.find_document_by_marker(self.channel, marker).await {
-                        Ok(Some(message)) => return Ok(message),
-                        Ok(None) => {
-                            return Err(transient(format!(
-                                "Telegram reported a duplicate publication but marker {marker} is not searchable yet"
-                            )));
-                        }
-                        Err(error) => self.recover(&error, &mut st, true).await?,
-                    }
+                    return self.find_published(channel, marker).await;
                 }
-                // A FloodWait response proves Telegram rejected this publication, so it is
-                // safe to cancel the wait and avoid retrying. Transport errors remain
-                // uncancellable here because the server may have accepted the document.
+                // Cancelling a wait is safe: a publication that was accepted is found by its
+                // marker afterwards, and nothing is sent again.
                 Err(error) => {
-                    let cancelable = matches!(classify(&error), Action::Flood(_));
-                    self.recover(&error, &mut st, cancelable).await?;
+                    if let Err(e) = self.recover(&error, &mut st, true).await {
+                        if self.cancel.is_cancelled() {
+                            return self.settle_cancelled(channel, marker).await;
+                        }
+                        return Err(e);
+                    }
                 }
             }
         }
@@ -261,7 +370,9 @@ impl<T: Transport> Inner<T> {
 
     /// Re-read the message to get its document and a fresh file reference.
     async fn refresh(&self, channel: ChannelRef, id: i32) -> Result<DocRef, StorageError> {
-        let msg = self.call(|| self.t.get_message(channel, id)).await?;
+        let msg = self
+            .call("get_message", || self.t.get_message(channel, id))
+            .await?;
         let doc = msg
             .and_then(|m| m.doc)
             .ok_or_else(|| permanent(format!("message {id} is gone or has no document")))?;
@@ -320,22 +431,25 @@ async fn upload_part<T: Transport>(
     big: bool,
     bytes: Vec<u8>,
 ) -> Result<(), StorageError> {
-    let timeout = inner.cfg.chunk_timeout;
+    // A full chunk gets extra time, and the clock only runs while nothing is answered at all:
+    // a chunk queued behind many others on a slow uplink is slow, not stuck.
+    let timeout = crate::lanes::scaled_for_chunk(inner.cfg.chunk_timeout, bytes.len());
     inner
-        .call(|| {
+        .call_with_timeout("save_file_part", None, || {
             let (inner, payload) = (inner.clone(), bytes.clone());
             async move {
                 // A silent request is given up after `timeout`; `call` then retries the chunk.
-                match tokio::time::timeout(
-                    timeout,
-                    inner.t.save_file_part(file_id, idx, total, big, payload),
-                )
-                .await
-                {
-                    Ok(result) => result,
-                    Err(_) => Err(TgError::Io(format!(
-                        "chunk {idx} got no answer within {timeout:?}"
-                    ))),
+                let sent = inner.t.save_file_part(file_id, idx, total, big, payload);
+                match crate::lanes::answer_within(&inner.chunk_progress, timeout, sent).await {
+                    Some(result) => result,
+                    None => {
+                        tracing::warn!(
+                            "chunk {idx} of {total} got no answer within {timeout:?}; sending it again"
+                        );
+                        Err(TgError::Io(format!(
+                            "chunk {idx} got no answer within {timeout:?}"
+                        )))
+                    }
                 }
             }
         })
@@ -378,6 +492,7 @@ impl<T: Transport> TelegramStorage<T> {
                     allowed: HashSet::from([channel]),
                 }),
                 cancel,
+                chunk_progress: crate::lanes::Progress::default(),
             }),
         }
     }
@@ -559,7 +674,9 @@ impl<T: Transport> TelegramStorage<T> {
             name: &name,
             caption: &caption,
         };
-        let msg = inner.publish(&marker, || inner.t.send_document(up)).await?;
+        let msg = inner
+            .publish(channel, &marker, || inner.t.send_document(up))
+            .await?;
         match &msg.doc {
             Some(doc) if doc.size == len => {
                 inner.remember(channel, msg.id, doc.clone());
@@ -567,7 +684,9 @@ impl<T: Transport> TelegramStorage<T> {
             }
             _ => {
                 let ids = [msg.id];
-                let _ = inner.call(|| inner.t.delete_messages(channel, &ids)).await;
+                let _ = inner
+                    .call("delete_messages", || inner.t.delete_messages(channel, &ids))
+                    .await;
                 Err(permanent("Telegram stored a document of a different size"))
             }
         }
@@ -631,7 +750,9 @@ impl<T: Transport> TelegramStorage<T> {
     ) -> Result<Vec<u8>, SnapshotReadError> {
         let inner = &self.inner;
         let msg = inner
-            .call(|| inner.t.get_message(inner.channel, message))
+            .call("get_message", || {
+                inner.t.get_message(inner.channel, message)
+            })
             .await
             .map_err(SnapshotReadError::Storage)?;
         let doc = msg
@@ -673,7 +794,9 @@ impl<T: Transport> TelegramStorage<T> {
         message: i32,
     ) -> Result<(), StorageError> {
         let inner = &self.inner;
-        let msg = inner.call(|| inner.t.get_message(channel, message)).await?;
+        let msg = inner
+            .call("get_message", || inner.t.get_message(channel, message))
+            .await?;
         let Some(msg) = msg else { return Ok(()) };
         let ids = [message];
         if !msg.text.starts_with(CAPTION_TAG) {
@@ -682,7 +805,7 @@ impl<T: Transport> TelegramStorage<T> {
             ));
         }
         inner
-            .call(|| inner.t.delete_messages(channel, &ids))
+            .call("delete_messages", || inner.t.delete_messages(channel, &ids))
             .await?;
         inner
             .docs
@@ -763,7 +886,9 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         for channel in channels {
             let message = self
                 .inner
-                .call(|| self.inner.t.find_document_by_marker(channel, &marker))
+                .call("find_document_by_marker", || {
+                    self.inner.t.find_document_by_marker(channel, &marker)
+                })
                 .await?;
             match message {
                 Some(message) if message.doc.is_some() => {

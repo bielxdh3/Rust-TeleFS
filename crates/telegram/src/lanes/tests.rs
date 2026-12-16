@@ -108,13 +108,12 @@ fn the_upload_pool_starts_at_four_and_clean_rising_windows_grow_to_eight() {
 }
 
 #[test]
-fn a_reset_burst_halves_the_pool_to_a_minimum_of_one() {
+fn a_reset_burst_halves_the_pool_to_a_minimum_of_two() {
     let controller = UploadController::default();
     assert_eq!(controller.failed(), Some((4, 2)));
-    assert_eq!(controller.failed(), Some((2, 1)));
     assert_eq!(controller.failed(), None);
-    assert_eq!(controller.connections(), 1);
-    assert_eq!(controller.lowest_connections(), 1);
+    assert_eq!(controller.connections(), 2);
+    assert_eq!(controller.lowest_connections(), 2);
 }
 
 #[test]
@@ -132,8 +131,8 @@ fn a_clean_window_after_a_reset_can_grow_from_the_reduced_pool() {
     for _ in 0..2 * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
         controller.succeeded(
             bytes,
-            start + Duration::from_secs(1),
-            start + Duration::from_secs(2),
+            start + Duration::from_secs(61),
+            start + Duration::from_secs(62),
         );
     }
     assert_eq!(
@@ -141,4 +140,209 @@ fn a_clean_window_after_a_reset_can_grow_from_the_reduced_pool() {
         3,
         "a clean post-reset window should establish a fresh throughput baseline"
     );
+}
+
+#[test]
+fn stalls_of_one_freeze_are_one_episode_and_two_episodes_ask_for_a_rebuild() {
+    let watch = StallWatch::default();
+    let now = Instant::now();
+    // eight requests time out together: one episode, no rebuild
+    for i in 0..8 {
+        assert_eq!(
+            watch.episode(now + Duration::from_millis(100 * i)),
+            StallVerdict::Noted
+        );
+    }
+    // a separate episode 30 s later: rebuild
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(30)),
+        StallVerdict::Rebuild
+    );
+    // its own burst of timeouts does not count again
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(31)),
+        StallVerdict::Noted
+    );
+}
+
+#[test]
+fn a_stall_long_after_the_first_episode_starts_over() {
+    let watch = StallWatch::default();
+    let now = Instant::now();
+    assert_eq!(watch.episode(now), StallVerdict::Noted);
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(3600)),
+        StallVerdict::Noted
+    );
+}
+
+#[test]
+fn a_stall_soon_after_a_rebuild_says_the_new_connection_is_stuck_too() {
+    let watch = StallWatch::default();
+    let now = Instant::now();
+    assert_eq!(watch.episode(now), StallVerdict::Noted);
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(20)),
+        StallVerdict::Rebuild
+    );
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(50)),
+        StallVerdict::StillStuck
+    );
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(1000)),
+        StallVerdict::Noted
+    );
+}
+
+#[test]
+fn a_clean_window_at_the_cap_reports_its_rate_once() {
+    let controller = UploadController::default();
+    controller.set_connections(MAX_UPLOAD_CONNECTIONS);
+    let start = Instant::now();
+    let end = start + Duration::from_secs(1);
+    for _ in 0..MAX_UPLOAD_CONNECTIONS * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(1 << 20, start, end);
+    }
+    let (connections, bytes_per_sec) = controller.take_cap_window().expect("a window at the cap");
+    assert_eq!(connections, MAX_UPLOAD_CONNECTIONS);
+    assert!((bytes_per_sec - 64.0 * 1024.0 * 1024.0).abs() < 1.0);
+    assert!(controller.take_cap_window().is_none());
+}
+
+#[test]
+fn a_chunk_with_no_answer_parks_its_connection_like_a_connection_error() {
+    let stall = TgError::Io(format!("chunk 3 got no answer within {CHUNK_STALL:?}"));
+    assert_eq!(park_for(&stall), Some(Duration::from_secs(5)));
+}
+
+#[test]
+fn a_full_chunk_may_take_longer_to_answer_than_a_small_one() {
+    assert_eq!(chunk_stall(0), CHUNK_STALL);
+    assert_eq!(chunk_stall(512 * 1024), Duration::from_secs(36));
+    let timeout = Duration::from_secs(30);
+    assert!(scaled_for_chunk(timeout, 512 * 1024) > chunk_stall(512 * 1024));
+    assert_eq!(
+        scaled_for_chunk(timeout, 1 << 30),
+        scaled_for_chunk(timeout, 512 * 1024)
+    );
+}
+
+#[test]
+fn the_pool_does_not_grow_for_a_minute_after_a_reset_burst() {
+    let controller = UploadController::default();
+    let start = Instant::now();
+    let bytes = 512 * 1024;
+    assert_eq!(controller.failed(), Some((4, 2)));
+
+    for _ in 0..2 * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(
+            bytes,
+            start + Duration::from_secs(29),
+            start + Duration::from_secs(30),
+        );
+    }
+    assert_eq!(controller.connections(), 2, "still cooling down");
+
+    for _ in 0..2 * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(
+            bytes,
+            start + Duration::from_millis(61_500),
+            start + Duration::from_secs(62),
+        );
+    }
+    assert_eq!(
+        controller.connections(),
+        3,
+        "growth resumes after the cool-down"
+    );
+}
+
+#[test]
+fn uploads_connections_do_not_retry_inside_the_library_so_resets_reach_the_controller() {
+    use grammers_mtsender::{InvocationError, RetryContext};
+    let params = crate::grammers_impl::upload_connection_params();
+    let context = |error| RetryContext {
+        fail_count: std::num::NonZeroU32::MIN,
+        slept_so_far: Duration::ZERO,
+        error,
+    };
+    let reset = InvocationError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+    assert!(
+        params.retry_policy.should_retry(&context(reset)).is_break(),
+        "a reset swallowed by the library never lowers the pool"
+    );
+}
+
+#[test]
+fn one_reset_burst_halves_the_pool_once_and_never_below_two() {
+    let controller = UploadController::default();
+    controller.set_connections(8);
+    let t0 = Instant::now();
+
+    // eight connections die within 100 ms: one halving, not eight
+    assert_eq!(controller.failed_at(t0), Some((8, 4)));
+    for i in 1..8 {
+        assert_eq!(
+            controller.failed_at(t0 + Duration::from_millis(12 * i)),
+            None
+        );
+    }
+    assert_eq!(controller.connections(), 4);
+
+    // a second burst after the window halves again, then the floor holds
+    let t1 = t0 + Duration::from_secs(6);
+    assert_eq!(controller.failed_at(t1), Some((4, 2)));
+    assert_eq!(controller.failed_at(t1 + Duration::from_millis(50)), None);
+    assert_eq!(controller.failed_at(t1 + Duration::from_secs(6)), None);
+    assert_eq!(controller.connections(), 2);
+    assert_eq!(controller.lowest_connections(), 2);
+}
+
+mod answers {
+    use super::*;
+    use tokio::time::sleep;
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_on_a_silent_path_stalls_after_the_limit() {
+        let progress = Progress::default();
+        let started = tokio::time::Instant::now();
+        let result = answer_within(&progress, LIMIT, std::future::pending::<()>()).await;
+        assert!(result.is_none());
+        assert!(started.elapsed() >= LIMIT && started.elapsed() < LIMIT * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_waiting_behind_answered_ones_is_slow_not_stalled() {
+        let progress = Progress::default();
+        // the path answers every 4 s; the last request answers after 30 s, three times the limit
+        let slow = async {
+            sleep(Duration::from_secs(30)).await;
+            "answered"
+        };
+        let others = async {
+            for _ in 0..7 {
+                let _ = answer_within(&progress, LIMIT, sleep(Duration::from_secs(4))).await;
+            }
+        };
+        let (result, ()) = tokio::join!(answer_within(&progress, LIMIT, slow), others);
+        assert_eq!(result, Some("answered"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_lost_among_answered_ones_still_stalls_at_four_times_the_limit() {
+        let progress = Progress::default();
+        let started = tokio::time::Instant::now();
+        let lost = answer_within(&progress, LIMIT, std::future::pending::<()>());
+        let others = async {
+            loop {
+                let _ = answer_within(&progress, LIMIT, sleep(Duration::from_secs(2))).await;
+            }
+        };
+        let result = tokio::select! { r = lost => r, () = others => unreachable!() };
+        assert!(result.is_none());
+        assert!(started.elapsed() >= LIMIT * 4 && started.elapsed() < LIMIT * 5);
+    }
 }

@@ -16,6 +16,197 @@ const CONNECTION_ERROR_PARK: Duration = Duration::from_secs(5);
 /// Longest a flood wait parks a connection (the wait itself is Telegram's).
 const MAX_PARK: Duration = Duration::from_secs(300);
 
+/// How long one upload chunk may go without an answer before its connection is parked and the
+/// chunk goes to another one. Shorter than the storage chunk timeout, so the stuck connection is
+/// parked before the chunk is given up.
+pub const CHUNK_STALL: Duration = Duration::from_secs(20);
+
+/// A full upload chunk.
+const FULL_CHUNK: usize = 512 * 1024;
+
+/// `base` stretched for a chunk of `len` bytes: a full chunk gets 80% more time, so a slow
+/// uplink shared by eight connections (a 1 Mbit/s one still answers in 34 s) is not mistaken
+/// for a dead connection. A tiny chunk keeps the base.
+pub fn scaled_for_chunk(base: Duration, len: usize) -> Duration {
+    base + base.mul_f64(0.8 * (len as f64 / FULL_CHUNK as f64).min(1.0))
+}
+
+/// How long a chunk of `len` bytes may go unanswered on one connection before it is parked.
+pub fn chunk_stall(len: usize) -> Duration {
+    scaled_for_chunk(CHUNK_STALL, len)
+}
+
+/// A request that has waited this many times its limit is stalled even if others are answered:
+/// a request lost on a connection that still answers its neighbours would otherwise wait forever.
+const CEILING_FACTOR: u32 = 4;
+
+fn now() -> Instant {
+    // Follows tokio's clock, so paused-time tests move it.
+    tokio::time::Instant::now().into_std()
+}
+
+/// When a path last answered anything, for telling a slow queue from a stuck one. Many chunks
+/// share one uplink, so a chunk's own wait measures how many are ahead of it; only silence on the
+/// whole path (a lane, or all of a storage's chunk uploads) says it is stuck.
+pub struct Progress {
+    state: Mutex<ProgressState>,
+}
+
+struct ProgressState {
+    in_flight: usize,
+    last_answer: Instant,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(ProgressState {
+                in_flight: 0,
+                last_answer: now(),
+            }),
+        }
+    }
+}
+
+impl Progress {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ProgressState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How long this path has had requests in flight with no answer.
+    fn idle(&self) -> Duration {
+        let state = self.lock();
+        if state.in_flight == 0 {
+            return Duration::ZERO;
+        }
+        now().saturating_duration_since(state.last_answer)
+    }
+
+    fn answered(&self) {
+        self.lock().last_answer = now();
+    }
+}
+
+/// Wait for `fut`, the answer of one request on `progress`'s path. `None` when the request is
+/// stalled: it has waited `limit` and the path has been silent for `limit` too (or it has waited
+/// four times that). The request is dropped then; the caller sends it again somewhere else.
+pub async fn answer_within<F: std::future::Future>(
+    progress: &Progress,
+    limit: Duration,
+    fut: F,
+) -> Option<F::Output> {
+    struct InFlight<'a>(&'a Progress);
+    impl Drop for InFlight<'_> {
+        fn drop(&mut self) {
+            self.0.lock().in_flight -= 1;
+        }
+    }
+    let started = now();
+    {
+        let mut state = progress.lock();
+        if state.in_flight == 0 {
+            state.last_answer = started;
+        }
+        state.in_flight += 1;
+    }
+    let _in_flight = InFlight(progress);
+    tokio::pin!(fut);
+    let tick = (limit / 10).max(Duration::from_millis(10));
+    loop {
+        tokio::select! {
+            result = &mut fut => {
+                progress.answered();
+                return Some(result);
+            }
+            () = tokio::time::sleep(tick) => {
+                let waited = now().saturating_duration_since(started);
+                if waited >= limit && (progress.idle() >= limit || waited >= limit * CEILING_FACTOR) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// After a reset burst the pool may not grow for this long, so it does not walk straight back
+/// into the connection count that made Telegram reset everything.
+pub const GROWTH_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Failures never cut the pool below this: a burst that killed every connection says nothing
+/// about how many Telegram tolerates, and one connection is far too slow to climb back from.
+const FAILURE_FLOOR: usize = 2;
+
+/// Errors this close after a decrease belong to the same reset burst and do not halve again.
+const ONE_BURST: Duration = Duration::from_secs(5);
+
+/// Two main-connection stall episodes this close together mean the connection is stuck, not slow.
+const STALL_PAIR: Duration = Duration::from_secs(120);
+
+/// Stalls this close to the start of an episode are the same episode: one network freeze makes
+/// every request in flight time out together.
+const SAME_EPISODE: Duration = Duration::from_secs(10);
+
+/// A stall this soon after a rebuild means the rebuild did not help.
+const REBUILD_GRACE: Duration = Duration::from_secs(60);
+
+/// What a main-connection stall means for the connection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StallVerdict {
+    /// The first of an episode, or one more request of an episode already counted.
+    Noted,
+    /// A second, separate episode soon after the first: drop the connection and reconnect.
+    Rebuild,
+    /// A stall soon after a rebuild: the new connection is stuck too (the pool may be hung
+    /// while reconnecting). Drop it again and say so loudly.
+    StillStuck,
+}
+
+#[derive(Default)]
+struct StallState {
+    episode: Option<Instant>,
+    rebuilt: Option<Instant>,
+}
+
+/// Counts distinct main-connection stall episodes, so a freeze that times out many requests at
+/// once is not mistaken for several failures.
+#[derive(Default)]
+pub struct StallWatch {
+    state: Mutex<StallState>,
+}
+
+impl StallWatch {
+    /// Record a stall at `now`.
+    pub fn episode(&self, now: Instant) -> StallVerdict {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let since = |earlier: Instant| now.saturating_duration_since(earlier);
+        if state
+            .episode
+            .is_some_and(|start| since(start) < SAME_EPISODE)
+        {
+            return StallVerdict::Noted;
+        }
+        if state.rebuilt.is_some_and(|at| since(at) <= REBUILD_GRACE) {
+            *state = StallState {
+                episode: Some(now),
+                rebuilt: Some(now),
+            };
+            return StallVerdict::StillStuck;
+        }
+        if state
+            .episode
+            .is_some_and(|start| since(start) <= STALL_PAIR)
+        {
+            *state = StallState {
+                episode: Some(now),
+                rebuilt: Some(now),
+            };
+            return StallVerdict::Rebuild;
+        }
+        state.episode = Some(now);
+        StallVerdict::Noted
+    }
+}
+
 pub struct LaneBoard {
     /// `parked[lane]` is when the connection is free again; index 0 is never set.
     parked: Mutex<Vec<Option<Instant>>>,
@@ -91,6 +282,12 @@ struct ControllerState {
     connections: usize,
     last_throughput: Option<f64>,
     window: Window,
+    /// Connections and bytes per second of the last clean window that ended at the cap.
+    cap_window: Option<(usize, f64)>,
+    /// No growth before this instant (set by a failure).
+    no_growth_until: Option<Instant>,
+    /// When the pool was last cut.
+    last_decrease: Option<Instant>,
 }
 
 /// Shared AIMD policy for the production and fake upload transports.
@@ -106,6 +303,9 @@ impl Default for UploadController {
                 connections: INITIAL_UPLOAD_CONNECTIONS,
                 last_throughput: None,
                 window: Window::default(),
+                cap_window: None,
+                no_growth_until: None,
+                last_decrease: None,
             }),
             lowest: AtomicUsize::new(INITIAL_UPLOAD_CONNECTIONS),
         }
@@ -130,6 +330,15 @@ impl UploadController {
 
     pub fn lowest_connections(&self) -> usize {
         self.lowest.load(Ordering::Relaxed)
+    }
+
+    /// The last clean window that ended with the pool at its cap, reported once when taken.
+    pub fn take_cap_window(&self) -> Option<(usize, f64)> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .cap_window
+            .take()
     }
 
     /// Record one successful chunk. A clean window grows by one only when its measured
@@ -160,9 +369,13 @@ impl UploadController {
             .last_throughput
             .is_none_or(|previous| throughput > previous * 1.01);
         state.last_throughput = Some(throughput);
+        if state.connections >= MAX_UPLOAD_CONNECTIONS {
+            state.cap_window = Some((state.connections, throughput));
+        }
         state.window = Window::default();
 
-        if rising && state.connections < MAX_UPLOAD_CONNECTIONS {
+        let cooling_down = state.no_growth_until.is_some_and(|until| finished < until);
+        if rising && !cooling_down && state.connections < MAX_UPLOAD_CONNECTIONS {
             let old = state.connections;
             state.connections += 1;
             return Some((old, state.connections));
@@ -170,17 +383,27 @@ impl UploadController {
         None
     }
 
-    /// A connection reset, EOF, or FLOOD_WAIT cuts concurrency in half and clears the
-    /// partial clean-throughput window.
+    /// A connection reset, EOF, or FLOOD_WAIT cuts concurrency in half (once per burst, never below
+    /// two), clears the partial
+    /// clean-throughput window and stops growth for `GROWTH_COOLDOWN`.
     pub fn failed(&self) -> Option<(usize, usize)> {
+        self.failed_at(Instant::now())
+    }
+
+    pub fn failed_at(&self, now: Instant) -> Option<(usize, usize)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.no_growth_until = Some(now + GROWTH_COOLDOWN);
         let old = state.connections;
-        let new = (old / 2).max(MIN_UPLOAD_CONNECTIONS);
+        let new = (old / 2).max(FAILURE_FLOOR).min(old);
         state.window = Window::default();
         state.last_throughput = None;
-        if new == old {
+        let same_burst = state
+            .last_decrease
+            .is_some_and(|last| now.saturating_duration_since(last) < ONE_BURST);
+        if new == old || same_burst {
             return None;
         }
+        state.last_decrease = Some(now);
         state.connections = new;
         self.lowest.fetch_min(new, Ordering::Relaxed);
         Some((old, new))

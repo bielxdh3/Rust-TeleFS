@@ -41,3 +41,4 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Securi
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

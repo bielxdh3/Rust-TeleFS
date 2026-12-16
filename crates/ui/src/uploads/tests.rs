@@ -1034,7 +1034,8 @@ fn both_round_caps_are_drawn_at_the_start_and_the_end_of_the_arc() {
         .iter()
         .find(|circle| circle.stroke.width == RING_STROKE)
         .expect("the track");
-    let (center, radius) = (track.center, track.radius);
+    // The track circle is drawn outside its radius, so its ring is centred half a stroke out.
+    let (center, radius) = (track.center, track.radius + RING_STROKE / 2.0);
     let sweep = std::f32::consts::TAU * 0.45;
     for (end, angle) in [
         ("start", -std::f32::consts::FRAC_PI_2),
@@ -1167,4 +1168,619 @@ fn hidden_window_does_not_poll_upload_progress() {
         request,
         telefs_ipc::protocol::RequestBody::UploadProgress { .. }
     )));
+}
+
+#[test]
+fn the_idle_ring_and_its_caption_are_centred_in_their_card() {
+    for width in [860.0, 1_160.0, 1_280.0] {
+        let harness = harness_with(width, UploadsState::default());
+        let card = header_cards(&harness)[0];
+        let caption = harness.get_by_label("Nothing uploading").rect();
+        assert!(
+            (caption.center().x - card.center().x).abs() <= 2.0,
+            "{width}: the caption is not centred under the ring: {caption:?} in {card:?}"
+        );
+        let mut circles = Vec::new();
+        harness
+            .output()
+            .shapes
+            .iter()
+            .for_each(|clipped| circles_in(&clipped.shape, &mut circles));
+        let ring = circles
+            .iter()
+            .find(|circle| circle.stroke.width == RING_STROKE)
+            .expect("the idle ring");
+        assert!(
+            (ring.center.x - card.center().x).abs() <= 2.0,
+            "{width}: the ring is not centred in its card: {} in {card:?}",
+            ring.center.x
+        );
+    }
+}
+
+#[test]
+fn the_file_list_and_the_details_share_one_top_edge_under_one_files_heading() {
+    let harness = uploads_harness(1_280.0);
+
+    let title = harness.get_by_label("Files").rect();
+    let row = harness
+        .get_by_role_and_label(Role::Button, "notes.txt")
+        .rect();
+    let step = harness.get_by_label("Sending to Telegram").rect();
+    let cards = card_rects(&harness);
+    let list = cards
+        .iter()
+        .find(|card| card.contains_rect(row))
+        .expect("the file card");
+    let details = cards
+        .iter()
+        .find(|card| card.contains_rect(step))
+        .expect("the details card");
+    assert!(
+        (list.top() - details.top()).abs() <= 1.0,
+        "the file card and the details start at different heights: {list:?} {details:?}"
+    );
+    assert!(
+        title.bottom() <= list.top().min(details.top()),
+        "the Files heading is not above both columns: {title:?}"
+    );
+}
+
+#[test]
+fn an_empty_file_list_and_an_empty_details_card_match_in_height_and_top() {
+    let harness = harness_with(1_280.0, UploadsState::default());
+
+    let cards = card_rects(&harness);
+    let list = cards
+        .iter()
+        .find(|card| card.contains_rect(harness.get_by_label("No uploads yet").rect()))
+        .expect("the empty file card");
+    let details = cards
+        .iter()
+        .find(|card| card.contains_rect(harness.get_by_label("No file selected").rect()))
+        .expect("the empty details card");
+    assert!(
+        (list.top() - details.top()).abs() <= 1.0,
+        "{list:?} {details:?}"
+    );
+    assert!(
+        (list.height() - details.height()).abs() <= 1.0,
+        "the empty cards differ in height: {list:?} {details:?}"
+    );
+}
+
+#[test]
+fn the_activity_tile_labels_show_every_line_of_their_text_in_portuguese() {
+    crate::i18n::set_lang(Lang::PtBr);
+    for width in [860.0, 1_160.0] {
+        let harness = harness_with(width, UploadsState::default());
+        for label in ["Sending", "Queued", "Confirmed today", "Retrying"] {
+            let text = tr(label).into_owned();
+            let rect = harness.get_by_label(&text).rect();
+            let (natural, line) = harness.ctx.fonts_mut(|fonts| {
+                let galley = fonts.layout_no_wrap(
+                    text.clone(),
+                    egui::FontId::proportional(TEXT_TILE),
+                    Color32::WHITE,
+                );
+                (galley.size().x, galley.size().y)
+            });
+            // The text wraps to as many lines as its width needs; every line must be drawn.
+            let lines = (natural / rect.width().max(1.0)).ceil().max(1.0);
+            assert!(
+                rect.height() + 0.5 >= lines * line,
+                "{width}: \"{text}\" is cut: {} lines need {} px, the label is {rect:?}",
+                lines,
+                lines * line
+            );
+        }
+    }
+}
+
+#[test]
+fn every_activity_tile_has_the_same_spacing_from_its_label_to_its_value() {
+    crate::i18n::set_lang(Lang::PtBr);
+    let tones = Tones::for_theme(egui::Theme::Dark);
+    for width in [900.0, 1_160.0, 1_280.0] {
+        let harness = harness_with(width, UploadsState::default());
+        let tiles = tile_rects(&harness, tones.tile);
+        let values: Vec<egui::Rect> = harness
+            .get_all_by_label("0")
+            .map(|node| node.rect())
+            .collect();
+        assert_eq!((tiles.len(), values.len()), (4, 4), "{width}");
+        let mut gaps = Vec::new();
+        let mut below = Vec::new();
+        for (tile, label) in tiles.iter().zip([
+            "Enviando",
+            "Na fila",
+            "Confirmados hoje",
+            "Tentando novamente",
+        ]) {
+            let label = harness.get_by_label(label).rect();
+            let value = values
+                .iter()
+                .find(|value| tile.contains_rect(**value))
+                .expect("the value of a tile");
+            gaps.push(value.top() - label.bottom());
+            below.push(tile.bottom() - value.bottom());
+        }
+        for (name, list) in [("label to value", &gaps), ("value to tile bottom", &below)] {
+            let (low, high) = list.iter().fold((f32::MAX, f32::MIN), |(low, high), x| {
+                (low.min(*x), high.max(*x))
+            });
+            assert!(
+                high - low <= 1.0,
+                "{width}: the {name} spacing differs between tiles: {list:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_single_sample_ramps_up_gently_over_about_a_tenth_of_the_chart() {
+    let mut buckets = vec![None; BUCKETS];
+    buckets[BUCKETS - 1] = Some(1_000_000);
+
+    let profile = speed_profile(&buckets);
+
+    let largest_step = profile
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        largest_step <= 0.25,
+        "one sample still climbs {largest_step} of the height in one bucket"
+    );
+    let ramp = profile.iter().filter(|value| **value > 0.05).count() as f32 / BUCKETS as f32;
+    assert!(
+        (0.08..=0.16).contains(&ramp),
+        "the ramp covers {:.0}% of the width",
+        ramp * 100.0
+    );
+}
+
+#[test]
+fn a_single_sample_rises_as_a_hill_not_a_needle() {
+    let mut buckets = vec![None; BUCKETS];
+    buckets[BUCKETS - 1] = Some(1_000_000);
+
+    let profile = speed_profile(&buckets);
+
+    let largest_step = profile
+        .windows(2)
+        .map(|pair| (pair[1] - pair[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        largest_step <= 0.5,
+        "one sample jumps {largest_step} of the chart height between two five-second buckets"
+    );
+    let rising = profile.iter().filter(|value| **value > 0.1).count();
+    assert!(rising >= 4, "the rise covers only {rising} buckets");
+    assert_eq!(profile[BUCKETS - 1], 1.0, "the sample is the peak");
+}
+
+#[test]
+fn an_idle_chart_is_a_flat_line_on_the_baseline() {
+    let profile = speed_profile(&vec![None; BUCKETS]);
+    let plot = Rect::from_min_max(Pos2::new(0.0, 10.0), Pos2::new(300.0, 74.0));
+
+    let points = chart_points(&monotone_curve(&profile, CHART_SUBSAMPLES), plot);
+
+    assert!(
+        points.iter().all(|point| point.y == plot.bottom()),
+        "zero is not on the baseline: {:?}",
+        points.iter().find(|point| point.y != plot.bottom())
+    );
+}
+
+#[test]
+fn a_steady_rate_fills_the_chart_evenly_from_end_to_end() {
+    let buckets = vec![Some(4_000_000); BUCKETS];
+
+    let profile = speed_profile(&buckets);
+
+    assert!(
+        profile.iter().all(|value| (value - 1.0).abs() < 1e-6),
+        "the steady rate is not a flat line at the top: {profile:?}"
+    );
+}
+
+/// The progress ring drawn by egui, rasterised on the CPU at `ppp` pixels per point: the card
+/// colour first, then every mesh over it. Only flat-coloured meshes (no text) matter here.
+struct Raster {
+    size: usize,
+    pixels: Vec<[f32; 4]>,
+}
+
+fn rasterise_ring(batch: &Batch, ppp: f32) -> (Raster, Pos2) {
+    let tones = Tones::for_theme(egui::Theme::Dark);
+    let harness = Harness::builder()
+        .with_size(vec2(160.0, 160.0))
+        .with_pixels_per_point(ppp)
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui(|ui| progress_ring(ui, &tones, batch, RING_SIZE));
+    let mut circles = Vec::new();
+    harness
+        .output()
+        .shapes
+        .iter()
+        .for_each(|clipped| circles_in(&clipped.shape, &mut circles));
+    let center = circles
+        .iter()
+        .find(|circle| circle.stroke.width == RING_STROKE)
+        .expect("the track")
+        .center;
+    let shapes = harness.output().shapes.clone();
+    let size = (160.0 * ppp) as usize;
+    let mut raster = Raster {
+        size,
+        pixels: vec![[27.0 / 255.0, 27.0 / 255.0, 27.0 / 255.0, 1.0]; size * size],
+    };
+    for clipped in harness.ctx.tessellate(shapes, ppp) {
+        let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive else {
+            continue;
+        };
+        for triangle in mesh.indices.chunks_exact(3) {
+            let v = [
+                mesh.vertices[triangle[0] as usize],
+                mesh.vertices[triangle[1] as usize],
+                mesh.vertices[triangle[2] as usize],
+            ];
+            raster.fill(v, ppp);
+        }
+    }
+    (raster, center)
+}
+
+impl Raster {
+    fn fill(&mut self, v: [egui::epaint::Vertex; 3], ppp: f32) {
+        let p = v.map(|vertex| vertex.pos * ppp);
+        let area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y);
+        if area.abs() < 1e-6 {
+            return;
+        }
+        let low_x = p
+            .iter()
+            .map(|q| q.x)
+            .fold(f32::MAX, f32::min)
+            .floor()
+            .max(0.0) as usize;
+        let low_y = p
+            .iter()
+            .map(|q| q.y)
+            .fold(f32::MAX, f32::min)
+            .floor()
+            .max(0.0) as usize;
+        let high_x =
+            (p.iter().map(|q| q.x).fold(f32::MIN, f32::max).ceil() as usize).min(self.size);
+        let high_y =
+            (p.iter().map(|q| q.y).fold(f32::MIN, f32::max).ceil() as usize).min(self.size);
+        for y in low_y..high_y {
+            for x in low_x..high_x {
+                let at = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let w0 =
+                    ((p[1].x - at.x) * (p[2].y - at.y) - (p[2].x - at.x) * (p[1].y - at.y)) / area;
+                let w1 =
+                    ((p[2].x - at.x) * (p[0].y - at.y) - (p[0].x - at.x) * (p[2].y - at.y)) / area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                    continue;
+                }
+                let mut src = [0.0_f32; 4];
+                for (weight, vertex) in [w0, w1, w2].iter().zip(&v) {
+                    let c = vertex.color;
+                    for (out, channel) in src.iter_mut().zip([c.r(), c.g(), c.b(), c.a()]) {
+                        *out += weight * f32::from(channel) / 255.0;
+                    }
+                }
+                let dst = &mut self.pixels[y * self.size + x];
+                for channel in 0..4 {
+                    dst[channel] = src[channel] + dst[channel] * (1.0 - src[3]);
+                }
+            }
+        }
+    }
+
+    /// Pixels that are mostly the accent colour (blue), as (radius in points, angle in
+    /// degrees from the ring's centre) of the pixel centres.
+    fn polar(&self, center: Pos2, ppp: f32, blue: bool) -> Vec<(f32, f32)> {
+        let mut out = Vec::new();
+        for y in 0..self.size {
+            for x in 0..self.size {
+                let pixel = self.pixels[y * self.size + x];
+                let is_blue = pixel[2] > 0.6;
+                // Anything that is not the card colour: the track or the arc.
+                let is_ink = (pixel[2] - 27.0 / 255.0).abs() > 0.06;
+                if (blue && is_blue) || (!blue && is_ink) {
+                    let d = Pos2::new((x as f32 + 0.5) / ppp, (y as f32 + 0.5) / ppp) - center;
+                    out.push((d.length(), d.y.atan2(d.x).to_degrees()));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// (least, greatest) radius of the pixels within a degree of `angle`.
+fn radial_extent(pixels: &[(f32, f32)], angle: f32) -> (f32, f32) {
+    let radii: Vec<f32> = pixels
+        .iter()
+        .filter(|(radius, at)| *radius > 30.0 && (at - angle).abs() <= 1.0)
+        .map(|(radius, _)| *radius)
+        .collect();
+    (
+        radii.iter().copied().fold(f32::MAX, f32::min),
+        radii.iter().copied().fold(f32::MIN, f32::max),
+    )
+}
+
+#[test]
+fn the_five_percent_arc_is_a_clean_segment_on_the_track() {
+    const PPP: f32 = 4.0;
+    let batch = Batch {
+        sent_bytes: 5,
+        total_bytes: 100,
+        active: 1,
+        ..Batch::default()
+    };
+    let (raster, center) = rasterise_ring(&batch, PPP);
+    // The "5%" in the middle is white text, not part of the ring.
+    let blue: Vec<_> = raster
+        .polar(center, PPP, true)
+        .into_iter()
+        .filter(|(radius, _)| *radius > 30.0)
+        .collect();
+    let ink = raster.polar(center, PPP, false);
+    let pixel = 1.0 / PPP;
+    let radius = (RING_SIZE - RING_STROKE) / 2.0;
+    let (inner, outer) = (radius - RING_STROKE / 2.0, radius + RING_STROKE / 2.0);
+
+    // The track's own thickness, far from the arc.
+    let (track_in, track_out) = radial_extent(&ink, 90.0);
+    let track = track_out - track_in;
+    assert!(
+        (track - RING_STROKE).abs() <= pixel * 1.5,
+        "the track is {track} pt thick ({track_in}..{track_out})"
+    );
+    // The arc, at the middle of its sweep: as thick as the track, on the same circle.
+    let middle = -90.0 + 0.05 * 360.0 / 2.0;
+    let (arc_in, arc_out) = radial_extent(&blue, middle);
+    assert!(
+        ((arc_out - arc_in) - track).abs() <= pixel
+            && (arc_in - track_in).abs() <= pixel
+            && (arc_out - track_out).abs() <= pixel,
+        "the arc spans {arc_in}..{arc_out} pt, the track {track_in}..{track_out} pt"
+    );
+    // No blue pixel outside the track's ring, caps included.
+    let (least, greatest) = blue
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(low, high), (r, _)| {
+            (low.min(*r), high.max(*r))
+        });
+    assert!(
+        least >= inner - pixel / 2.0 && greatest <= outer + pixel / 2.0,
+        "blue pixels reach {least}..{greatest} pt, outside the ring {inner}..{outer} pt"
+    );
+    // The two round caps are the same: each reaches half a stroke past its end of the sweep,
+    // measured along the centre line.
+    let (first, last) = blue
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(low, high), (_, at)| {
+            (low.min(*at), high.max(*at))
+        });
+    let along = |degrees: f32| degrees.to_radians() * radius;
+    let start_cap = along(-90.0 - first);
+    let end_cap = along(last - (-90.0 + 0.05 * 360.0));
+    assert!(
+        (start_cap - end_cap).abs() <= pixel * 2.0
+            && (start_cap - RING_STROKE / 2.0).abs() <= pixel * 2.0,
+        "the caps reach {start_cap} and {end_cap} pt past the arc, a half stroke is {}",
+        RING_STROKE / 2.0
+    );
+}
+
+#[test]
+fn a_wrapped_tile_label_is_left_aligned_and_not_stretched() {
+    crate::i18n::set_lang(Lang::PtBr);
+    let harness = harness_with(860.0, UploadsState::default());
+
+    let text = tr("Retrying").into_owned();
+    let rect = harness.get_by_label(&text).rect();
+    let widest_word = harness.ctx.fonts_mut(|fonts| {
+        text.split(' ')
+            .map(|word| {
+                fonts
+                    .layout_no_wrap(
+                        word.to_owned(),
+                        egui::FontId::proportional(TEXT_TILE),
+                        Color32::WHITE,
+                    )
+                    .size()
+                    .x
+            })
+            .fold(0.0_f32, f32::max)
+    });
+    assert!(
+        rect.width() <= widest_word + 1.0,
+        "\"{text}\" is stretched to {} px across its line, the widest word is {widest_word} px",
+        rect.width()
+    );
+}
+
+/// The count tiles of the activity card, by their fill and corner radius.
+fn tile_rects(harness: &Harness<'static, UploadsState>, fill: Color32) -> Vec<egui::Rect> {
+    fn walk(shape: &egui::Shape, fill: Color32, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(rect)
+                if rect.fill == fill
+                    && rect.corner_radius == egui::CornerRadius::same(TILE_RADIUS) =>
+            {
+                out.push(rect.rect);
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, fill, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    harness
+        .output()
+        .shapes
+        .iter()
+        .for_each(|clipped| walk(&clipped.shape, fill, &mut out));
+    out
+}
+
+#[test]
+fn the_activity_tiles_in_a_row_are_as_tall_as_each_other() {
+    crate::i18n::set_lang(Lang::PtBr);
+    let tones = Tones::for_theme(egui::Theme::Dark);
+    for width in [860.0, 1_160.0, 1_280.0] {
+        let harness = harness_with(width, UploadsState::default());
+        let tiles = tile_rects(&harness, tones.tile);
+        assert_eq!(tiles.len(), 4, "{width}: {tiles:?}");
+        let heights: Vec<f32> = tiles.iter().map(|tile| tile.height()).collect();
+        let first = heights[0];
+        assert!(
+            heights.iter().all(|height| (height - first).abs() <= 1.0),
+            "{width}: the tiles differ in height: {heights:?}"
+        );
+    }
+}
+
+fn moving_state() -> UploadsState {
+    let mut state = UploadsState::default();
+    let mut moving = parts(7, "moving.bin", UploadFileState::Sending, 4, 2, 1);
+    moving.size = 4_800_000_000;
+    moving.bytes_sent = 1_300_000_000;
+    state.files.insert(("d1".into(), 7), moving);
+    state.selected = Some(("d1".into(), 7));
+    state.history.push(sample(120_000, 1_000_000), 120_000);
+    state
+}
+
+#[test]
+fn the_speed_and_activity_cards_start_on_one_line_and_end_on_one_line() {
+    let tones = Tones::for_theme(egui::Theme::Dark);
+    for name in ["idle", "moving"] {
+        for width in [860.0, 1_160.0, 1_280.0] {
+            let state = if name == "idle" {
+                UploadsState::default()
+            } else {
+                moving_state()
+            };
+            let harness = harness_with(width, state);
+            let speed = harness.get_by_label("Speed").rect();
+            let activity = harness.get_by_label("Activity").rect();
+            assert!(
+                (speed.top() - activity.top()).abs() <= 1.0,
+                "{name} {width}: Speed starts at {} but Activity at {}",
+                speed.top(),
+                activity.top()
+            );
+            let caption = harness.get_by_label("Last 5 minutes").rect();
+            let tiles = tile_rects(&harness, tones.tile);
+            let tiles_bottom = tiles.iter().map(|tile| tile.bottom()).fold(0.0, f32::max);
+            assert!(
+                (caption.bottom() - tiles_bottom).abs() <= 1.0,
+                "{name} {width}: the chart caption ends at {} but the tiles at {tiles_bottom}",
+                caption.bottom()
+            );
+        }
+    }
+}
+
+/// Every row of text drawn on the page, including inside groups of shapes.
+fn text_rows_in(shape: &egui::Shape, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Text(text) => out.extend(text.galley.rows.iter().map(|row| row.text())),
+        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| text_rows_in(shape, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn a_wrapped_label_never_starts_its_second_line_with_a_space() {
+    crate::i18n::set_lang(Lang::PtBr);
+    for width in (860..=1_300).step_by(10).map(|width| width as f32) {
+        let harness = harness_with(width, UploadsState::default());
+        let mut rows = Vec::new();
+        for clipped in &harness.output().shapes {
+            text_rows_in(&clipped.shape, &mut rows);
+        }
+        assert!(rows.iter().any(|row| row.contains("hoje")), "{width}");
+        for row in rows {
+            assert!(
+                !row.starts_with(char::is_whitespace),
+                "{width}: a line of text starts with a space: {row:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_empty_cards_centre_their_message() {
+    for width in [860.0, 1_160.0, 1_280.0] {
+        let harness = harness_with(width, UploadsState::default());
+        let cards = card_rects(&harness);
+        for label in ["No uploads yet", "No file selected"] {
+            let text = harness.get_by_label(label).rect();
+            let card = cards
+                .iter()
+                .find(|card| card.contains_rect(text))
+                .unwrap_or_else(|| panic!("{width}: no card holds {label:?}"));
+            assert!(
+                (text.center().x - card.center().x).abs() <= 1.5
+                    && (text.center().y - card.center().y).abs() <= 1.5,
+                "{width}: {label:?} at {text:?} is off the centre of {card:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn in_a_narrow_window_the_header_cards_stack_and_no_word_is_cut() {
+    crate::i18n::set_lang(Lang::PtBr);
+    // The page is about 600 px wide in the least window size.
+    let harness = harness_with(620.0, moving_state());
+    let mut rows = Vec::new();
+    for clipped in &harness.output().shapes {
+        text_rows_in(&clipped.shape, &mut rows);
+    }
+    for word in ["Confirmados hoje", "Tentando novamente", "Velocidade"] {
+        assert!(
+            rows.iter().any(|row| row.trim() == word),
+            "\"{word}\" is cut or overlapped: {rows:?}"
+        );
+    }
+    let cards = header_cards(&harness);
+    assert_eq!(cards.len(), 1, "the header cards do not stack: {cards:?}");
+}
+
+#[test]
+fn a_wide_ring_card_centres_the_ring_and_its_text_side_to_side() {
+    let harness = harness_with(1_700.0, moving_state());
+    let card = header_cards(&harness)[0];
+    let mut circles = Vec::new();
+    harness
+        .output()
+        .shapes
+        .iter()
+        .for_each(|clipped| circles_in(&clipped.shape, &mut circles));
+    let ring = circles
+        .iter()
+        .find(|circle| circle.stroke.width == RING_STROKE)
+        .expect("the ring");
+    let left = ring.center.x - RING_SIZE / 2.0 - card.left();
+    let text_right = ["All in progress", "1.3 of 4.8 GB"]
+        .iter()
+        .map(|label| harness.get_by_label(label).rect().right())
+        .fold(0.0, f32::max);
+    let right = card.right() - text_right;
+    assert!(
+        (left - right).abs() <= 3.0,
+        "the ring and text sit {left} px from the left edge but {right} px from the right"
+    );
 }

@@ -8,7 +8,7 @@ use telefs_core::error::StorageError;
 use telefs_core::queue::QueueConfig;
 use telefs_core::storage::{RemoteRef, RemoteStorage, UploadId};
 use telefs_core::volume::{UploadOutcome, Volume, VolumeConfig};
-use telefs_telegram::storage::{StorageConfig, TelegramStorage};
+use telefs_telegram::storage::{MARKER_LOOKUPS, StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
 use tokio_util::sync::CancellationToken;
 
@@ -182,7 +182,10 @@ async fn lost_response_and_duplicate_retry_keep_one_document_across_restart() {
     let storage = Arc::new(TelegramStorage::new(
         t.clone(),
         ch,
-        StorageConfig::default(),
+        StorageConfig {
+            backoff_base: Duration::from_millis(1),
+            ..StorageConfig::default()
+        },
         CancellationToken::new(),
     ));
     let root = dir.path().join("vol");
@@ -202,7 +205,7 @@ async fn lost_response_and_duplicate_retry_keep_one_document_across_restart() {
 
     t.lose_next_send_document_response();
     t.duplicate_reused_random_ids();
-    t.hide_next_marker_searches(1);
+    t.hide_next_marker_searches(MARKER_LOOKUPS);
     assert_eq!(
         vol.process_next().await.unwrap().unwrap().outcome,
         UploadOutcome::Retry,
@@ -221,7 +224,11 @@ async fn lost_response_and_duplicate_retry_keep_one_document_across_restart() {
         1,
         "the durable job identity reconciles the accepted message after restart"
     );
-    assert_eq!(t.calls("find_document_by_marker"), 2);
+    assert_eq!(
+        t.calls("find_document_by_marker"),
+        u64::from(MARKER_LOOKUPS) + 1,
+        "a full round of lookups, then the one after the restart"
+    );
     assert_eq!(
         t.document_bytes(ch.id, t.message_ids(ch.id)[0]).unwrap(),
         data
@@ -306,7 +313,7 @@ async fn a_mass_reset_recovers_without_stranding_pending_parts() {
     );
     assert_eq!(
         t.lowest_upload_connections(),
-        1,
+        2,
         "the reset burst should halve the pool"
     );
     assert!(
