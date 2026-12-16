@@ -5,7 +5,8 @@
 //! idle gaps between parts.
 //!
 //! `cargo run -p telefs-telegram --release --example pipeline_bench --
-//!     [rtt_ms] [cap_mib_s per connection] [connections] [ram|disk] [file_mib] [part_mib]`
+//!     [rtt_ms] [cap_mib_s per connection] [connections] [ram|disk] [file_mib] [part_mib]
+//!     [reset_threshold] [reconnect_ms]`
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,12 +33,17 @@ async fn main() {
     let mode: String = arg(&args, 3, "ram".to_string());
     let file_mib: u64 = arg(&args, 4, 512);
     let part_mib: u64 = arg(&args, 5, 2000);
+    let reset_threshold = args.get(6).and_then(|v| v.parse::<usize>().ok());
+    let reconnect_ms: u64 = arg(&args, 7, 5000);
     let trace = std::env::var_os("TRACE").is_some();
 
     let dir = tempfile::tempdir().expect("temporary volume directory");
     let t = Arc::new(FakeTransport::new());
     t.set_latency(Duration::from_millis(rtt_ms));
     t.set_connection_cap(lanes, (cap * MIB as f64) as u64);
+    if let Some(threshold) = reset_threshold {
+        t.set_connection_reset_threshold(threshold, Duration::from_millis(reconnect_ms));
+    }
     let ch = t.seed_channel("vol", "telefs-volume:1:abc").channel;
     let storage = Arc::new(TelegramStorage::new(
         t.clone(),
@@ -144,9 +150,11 @@ async fn main() {
     println!(
         "rtt={rtt_ms}ms cap={cap}MiB/s x{lanes} {mode} file={file_mib}MiB: {rate:.2} MiB/s \
          ({:.0}% of the link), writes done at {:.0}s, seconds under half rate: {idle}, \
-         max chunks in flight {}",
+         max chunks in flight {}, active upload connections {}, resets {}",
         100.0 * rate / link,
         written.as_secs_f64(),
         t.max_in_flight("save_file_part"),
+        t.current_upload_connections(),
+        t.connection_resets(),
     );
 }

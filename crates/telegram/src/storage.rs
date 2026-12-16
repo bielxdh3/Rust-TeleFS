@@ -42,7 +42,7 @@ pub struct StorageConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            upload_parallelism: 16,
+            upload_parallelism: 8,
             download_parallelism: 4,
             max_retries: 5,
             backoff_base: Duration::from_millis(500),
