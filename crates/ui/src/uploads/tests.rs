@@ -1196,3 +1196,51 @@ fn the_idle_ring_and_its_caption_are_centred_in_their_card() {
         );
     }
 }
+
+#[test]
+fn the_file_list_and_the_details_share_one_top_edge_under_one_files_heading() {
+    let harness = uploads_harness(1_280.0);
+
+    let title = harness.get_by_label("Files").rect();
+    let row = harness
+        .get_by_role_and_label(Role::Button, "notes.txt")
+        .rect();
+    let step = harness.get_by_label("Sending to Telegram").rect();
+    let cards = card_rects(&harness);
+    let list = cards
+        .iter()
+        .find(|card| card.contains_rect(row))
+        .expect("the file card");
+    let details = cards
+        .iter()
+        .find(|card| card.contains_rect(step))
+        .expect("the details card");
+    assert!(
+        (list.top() - details.top()).abs() <= 1.0,
+        "the file card and the details start at different heights: {list:?} {details:?}"
+    );
+    assert!(
+        title.bottom() <= list.top().min(details.top()),
+        "the Files heading is not above both columns: {title:?}"
+    );
+}
+
+#[test]
+fn an_empty_file_list_and_an_empty_details_card_match_in_height_and_top() {
+    let harness = harness_with(1_280.0, UploadsState::default());
+
+    let cards = card_rects(&harness);
+    let list = cards
+        .iter()
+        .find(|card| card.contains_rect(harness.get_by_label("No uploads yet").rect()))
+        .expect("the empty file card");
+    let details = cards
+        .iter()
+        .find(|card| card.contains_rect(harness.get_by_label("No file selected").rect()))
+        .expect("the empty details card");
+    assert!((list.top() - details.top()).abs() <= 1.0, "{list:?} {details:?}");
+    assert!(
+        (list.height() - details.height()).abs() <= 1.0,
+        "the empty cards differ in height: {list:?} {details:?}"
+    );
+}

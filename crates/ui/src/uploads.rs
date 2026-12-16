@@ -741,6 +741,15 @@ fn page(ui: &mut Ui, state: &mut UploadsState, drives: &[DriveInfo], now_ms: i64
         eta: file_eta,
         now_ms,
     };
+    // One heading above both columns, so the file card and the details card start on one line.
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), LIST_HEADING_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            widgets::title(ui, "Files", 16.0);
+        },
+    );
+    ui.add_space(ui.spacing().item_spacing.y);
     // The file card fills the height of the details panel measured in the last frame.
     let column_height = state.detail_height;
     if ui.available_width() >= SIDE_BY_SIDE_MIN {
@@ -1293,8 +1302,7 @@ fn count_tile(ui: &mut Ui, tones: &Tones, label: &str, value: impl std::fmt::Dis
         });
 }
 
-/// The file list: its heading sits above the card, and the card takes the rest of the column,
-/// so that the list is as tall as the details panel (`column_height`, from the last frame).
+/// The file list card, as tall as the details panel (`column_height`, from the last frame).
 fn file_list(
     ui: &mut Ui,
     tones: &Tones,
@@ -1303,19 +1311,9 @@ fn file_list(
     now_ms: i64,
     column_height: f32,
 ) {
-    ui.allocate_ui_with_layout(
-        vec2(LIST_WIDTH, LIST_HEADING_HEIGHT),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            widgets::title(ui, "Files", 16.0);
-        },
-    );
-    // The card follows the heading after the item spacing. Its frame adds the padding and the
-    // stroke on both sides, so the column comes out as tall as the details panel.
-    let gap = ui.spacing().item_spacing.y;
-    let inner =
-        (column_height - LIST_HEADING_HEIGHT - gap - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE))
-            .max(LIST_MIN_HEIGHT);
+    // The frame adds the padding and the stroke on both sides, so the column comes out as tall
+    // as the details panel.
+    let inner = (column_height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE)).max(LIST_MIN_HEIGHT);
     card(ui, tones, Margin::same(CARD_PADDING), inner, |ui| {
         if files.is_empty() {
             widgets::muted(ui, "No uploads yet");
@@ -1420,11 +1418,13 @@ fn detail_panel(
     grid_columns: &mut usize,
     actions: &mut Vec<Action>,
 ) -> f32 {
+    // Never shorter than the file card's minimum, so an empty pair of cards matches in height.
+    let min_inner = LIST_MIN_HEIGHT + 2.0 * (f32::from(CARD_PADDING) - f32::from(PANEL_PADDING_Y));
     let (_, rect) = card(
         ui,
         tones,
         Margin::symmetric(PANEL_PADDING_X, PANEL_PADDING_Y),
-        0.0,
+        min_inner,
         |ui| {
             let Some(file) = detail.file else {
                 widgets::muted(ui, "No file selected");
