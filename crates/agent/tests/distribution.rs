@@ -92,6 +92,19 @@ fn installer_section_flag_references_follow_their_declarations() {
     }
 }
 
+/// The agent is a console program: run by `ExecWait` it opened a black window mid-install, and
+/// closing that window killed the shutdown and failed the update. `nsExec` runs it hidden and keeps
+/// its message for the error box.
+#[test]
+fn installer_stops_the_agent_without_a_console_window() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    assert!(!installer.contains(r#"ExecWait '"$4" --shutdown'"#));
+    assert!(!installer.contains(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown'"#));
+    assert_eq!(installer.matches("nsExec::ExecToStack").count(), 2);
+    assert!(installer.contains(r#"MessageBox MB_ICONSTOP|MB_OK "$(MSG_INSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9""#));
+    assert!(installer.contains(r#"MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9""#));
+}
+
 #[test]
 fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
     let installer = include_str!("../../../distribution/installer.nsi");
@@ -641,7 +654,7 @@ fn installer_stops_the_registered_agent_before_replacing_binaries() {
         )
         .unwrap();
     let stop_desktop = install.find(r#"ExecWait '"$5" --shutdown' $0"#).unwrap();
-    let stop_agent = install.find(r#"ExecWait '"$4" --shutdown' $0"#).unwrap();
+    let stop_agent = install.find(r#"nsExec::ExecToStack '"$4" --shutdown'"#).unwrap();
     let replace_files = install.find("SetOutPath \"$INSTDIR\"").unwrap();
     let copy_desktop = install.find(r#"File "${PAYLOAD_DIR}\telefs.exe""#).unwrap();
     let copy_agent = install
@@ -822,7 +835,7 @@ fn an_old_uninstaller_skips_shutdown_when_a_new_install_owns_the_agent() {
     );
     let ownership_guard = ownership_guard.unwrap();
     let shutdown = uninstall
-        .find(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0"#)
+        .find(r#"nsExec::ExecToStack '"$INSTDIR\telefs-agent.exe" --shutdown'"#)
         .unwrap();
 
     assert!(
@@ -937,7 +950,7 @@ fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
         .find(r#"ExecWait '"$INSTDIR\telefs.exe" --shutdown' $0"#)
         .unwrap();
     let stop_agent = uninstall
-        .find(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0"#)
+        .find(r#"nsExec::ExecToStack '"$INSTDIR\telefs-agent.exe" --shutdown'"#)
         .unwrap();
     assert!(!uninstall.contains("--shutdown --data-dir \"$APPDATA\\TeleFS\""));
     let desktop = uninstall.find("Delete \"$INSTDIR\\telefs.exe\"").unwrap();
@@ -968,7 +981,12 @@ fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
     assert!(
         uninstaller < files_removed && files_removed < run_entry && run_entry < uninstall_entry
     );
-    assert!(uninstall.contains("IfErrors un_stop_failed"));
+    // nsExec leaves "error" when the agent cannot start, so any non-zero result still aborts.
+    let result = uninstall.find("Pop $0").unwrap();
+    let guard = uninstall
+        .find("StrCmp $0 0 un_agent_stopped un_stop_failed")
+        .unwrap();
+    assert!(stop_agent < result && result < guard);
     assert!(uninstall.matches("IfErrors un_files_locked").count() >= 4);
     let stop_failure = uninstall
         .split_once("un_stop_failed:")
