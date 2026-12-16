@@ -1244,3 +1244,33 @@ fn an_empty_file_list_and_an_empty_details_card_match_in_height_and_top() {
         "the empty cards differ in height: {list:?} {details:?}"
     );
 }
+
+
+
+#[test]
+fn the_activity_tile_labels_show_every_line_of_their_text_in_portuguese() {
+    crate::i18n::set_lang(Lang::PtBr);
+    for width in [860.0, 1_160.0] {
+        let harness = harness_with(width, UploadsState::default());
+        for label in ["Sending", "Queued", "Confirmed today", "Retrying"] {
+            let text = tr(label).into_owned();
+            let rect = harness.get_by_label(&text).rect();
+            let (natural, line) = harness.ctx.fonts_mut(|fonts| {
+                let galley = fonts.layout_no_wrap(
+                    text.clone(),
+                    egui::FontId::proportional(TEXT_TILE),
+                    Color32::WHITE,
+                );
+                (galley.size().x, galley.size().y)
+            });
+            // The text wraps to as many lines as its width needs; every line must be drawn.
+            let lines = (natural / rect.width().max(1.0)).ceil().max(1.0);
+            assert!(
+                rect.height() + 0.5 >= lines * line,
+                "{width}: \"{text}\" is cut: {} lines need {} px, the label is {rect:?}",
+                lines,
+                lines * line
+            );
+        }
+    }
+}

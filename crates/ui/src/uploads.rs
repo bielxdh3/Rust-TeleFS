@@ -65,7 +65,9 @@ const LIST_MIN_HEIGHT: f32 = 120.0;
 const TEXT_STEP: f32 = 15.0;
 const TEXT_BODY: f32 = 14.0;
 const TEXT_CAPTION: f32 = 13.0;
-const TEXT_TILE: f32 = 12.0;
+const TEXT_TILE: f32 = 13.0;
+/// Room for two lines of a tile label, so that every tile in a row is as tall as the longest.
+const TILE_LABEL_HEIGHT: f32 = 34.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartState {
@@ -1289,15 +1291,15 @@ fn count_tile(ui: &mut Ui, tones: &Tones, label: &str, value: impl std::fmt::Dis
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            // Truncated rather than broken inside a word when the tile is narrow.
-            ui.add(
-                Label::new(
+            // The label wraps onto a second line when the tile is narrow, never cut off.
+            ui.scope(|ui| {
+                ui.set_min_height(TILE_LABEL_HEIGHT);
+                ui.add(Label::new(
                     RichText::new(tr(label).into_owned())
                         .size(TEXT_TILE)
                         .color(tones.muted),
-                )
-                .truncate(),
-            );
+                ));
+            });
             widgets::title(ui, &value.to_string(), 18.0);
         });
 }
