@@ -53,6 +53,12 @@ struct Inner {
     lane_bytes_per_sec: u64,
     /// Bytes of file chunks accepted so far.
     saved_bytes: u64,
+    fixed_upload_connections: bool,
+    /// Fake network connections above this concurrent lane count reset and reconnect slowly.
+    connection_reset_threshold: Option<usize>,
+    connection_reconnect_delay: std::time::Duration,
+    lane_reconnect_until: HashMap<usize, std::time::Instant>,
+    connection_resets: u64,
     send_document_response_delay: std::time::Duration,
     lose_next_send_document_response: bool,
     duplicate_reused_random_ids: bool,
@@ -65,6 +71,7 @@ struct Inner {
 
 pub struct FakeTransport {
     inner: Mutex<Inner>,
+    upload_control: crate::lanes::UploadController,
     update: Notify,
 }
 
@@ -85,6 +92,7 @@ impl FakeTransport {
         };
         Self {
             inner: Mutex::new(inner),
+            upload_control: crate::lanes::UploadController::default(),
             update: Notify::new(),
         }
     }
@@ -174,6 +182,38 @@ impl FakeTransport {
             .map(|_| Arc::new(tokio::sync::Mutex::new(())))
             .collect();
         g.lane_bytes_per_sec = bytes_per_sec;
+    }
+
+    /// Pin the active pool size in throughput tests that compare fixed lane counts.
+    pub fn set_upload_connections(&self, connections: usize) {
+        self.upload_control.set_connections(connections);
+        self.g().fixed_upload_connections = true;
+    }
+
+    /// Reset every request assigned above `threshold` concurrent connections, and keep each
+    /// reset lane unavailable for `reconnect_delay`.
+    pub fn set_connection_reset_threshold(
+        &self,
+        threshold: usize,
+        reconnect_delay: std::time::Duration,
+    ) {
+        let mut g = self.g();
+        g.connection_reset_threshold = Some(threshold);
+        g.connection_reconnect_delay = reconnect_delay;
+        g.lane_reconnect_until.clear();
+        g.connection_resets = 0;
+    }
+
+    pub fn current_upload_connections(&self) -> usize {
+        self.upload_control.connections()
+    }
+
+    pub fn lowest_upload_connections(&self) -> usize {
+        self.upload_control.lowest_connections()
+    }
+
+    pub fn connection_resets(&self) -> u64 {
+        self.g().connection_resets
     }
 
     pub fn set_send_document_response_delay(&self, delay: std::time::Duration) {
@@ -568,22 +608,61 @@ impl Transport for FakeTransport {
         _big: bool,
         bytes: Vec<u8>,
     ) -> TgResult<()> {
+        let started = std::time::Instant::now();
         self.enter("save_file_part").await?;
-        let lane = {
-            let g = self.g();
-            (!g.lanes.is_empty()).then(|| {
-                (
-                    g.lanes[part as usize % g.lanes.len()].clone(),
-                    g.lane_bytes_per_sec,
-                )
-            })
-        };
-        if let Some((lane, rate)) = lane {
-            let _sending = lane.lock().await;
-            tokio::time::sleep(std::time::Duration::from_secs_f64(
-                bytes.len() as f64 / rate.max(1) as f64,
-            ))
-            .await;
+        let byte_count = bytes.len();
+        loop {
+            let connections = self.upload_control.connections().max(1);
+            let now = std::time::Instant::now();
+            let (cap, reset) = {
+                let mut g = self.g();
+                let lane_idx = part as usize % connections;
+                let reconnecting = g
+                    .lane_reconnect_until
+                    .get(&lane_idx)
+                    .is_some_and(|until| *until > now);
+                let already_reset = g.lane_reconnect_until.contains_key(&lane_idx);
+                let threshold = g.connection_reset_threshold;
+                let reconnect_delay = g.connection_reconnect_delay;
+                let above_threshold =
+                    threshold.is_some_and(|limit| connections > limit && lane_idx >= limit);
+                let reset = if reconnecting || (above_threshold && !already_reset) {
+                    g.connection_resets += 1;
+                    if !reconnecting {
+                        g.lane_reconnect_until
+                            .insert(lane_idx, now + reconnect_delay);
+                    }
+                    threshold.map(|limit| (lane_idx, limit))
+                } else {
+                    None
+                };
+                let physical_connections = g.lanes.len().min(connections);
+                let cap = (physical_connections > 0).then(|| {
+                    (
+                        g.lanes[part as usize % physical_connections].clone(),
+                        g.lane_bytes_per_sec,
+                    )
+                });
+                (cap, reset)
+            };
+            if let Some((lane, threshold)) = reset {
+                let changed = self.upload_control.failed();
+                if let Some((old, new)) = changed {
+                    crate::lanes::log_connection_change(old, new, "fake connection reset");
+                    continue;
+                }
+                return Err(TgError::Io(format!(
+                    "connection {lane} reset above {threshold} concurrent connections"
+                )));
+            }
+            if let Some((lane, rate)) = cap {
+                let _sending = lane.lock().await;
+                tokio::time::sleep(std::time::Duration::from_secs_f64(
+                    byte_count as f64 / rate.max(1) as f64,
+                ))
+                .await;
+            }
+            break;
         }
         if bytes.is_empty() {
             return Err(rpc(400, "FILE_PART_EMPTY"));
@@ -597,6 +676,15 @@ impl Transport for FakeTransport {
         let mut g = self.g();
         g.saved_bytes += bytes.len() as u64;
         g.parts.entry(file_id).or_default().insert(part, bytes);
+        let fixed_upload_connections = g.fixed_upload_connections;
+        drop(g);
+        if !fixed_upload_connections
+            && let Some((old, new)) =
+                self.upload_control
+                    .succeeded(byte_count, started, std::time::Instant::now())
+        {
+            crate::lanes::log_connection_change(old, new, "clean throughput window");
+        }
         Ok(())
     }
 

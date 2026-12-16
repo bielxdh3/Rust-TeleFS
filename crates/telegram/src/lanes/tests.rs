@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 #[test]
 fn chunks_go_round_robin_over_all_the_connections() {
     let board = LaneBoard::new(7);
+    board.set_connections(8);
     let now = Instant::now();
     let mut per_lane = [0usize; 8];
     for part in 0..64 {
@@ -16,6 +17,7 @@ fn chunks_go_round_robin_over_all_the_connections() {
 #[test]
 fn a_flood_wait_on_one_connection_parks_only_that_one() {
     let board = LaneBoard::new(7);
+    board.set_connections(8);
     let now = Instant::now();
     board.park(3, now + Duration::from_secs(30));
     assert_eq!(board.parked(now), 1);
@@ -31,6 +33,7 @@ fn a_flood_wait_on_one_connection_parks_only_that_one() {
 #[test]
 fn a_parked_connection_comes_back_when_its_wait_is_over() {
     let board = LaneBoard::new(7);
+    board.set_connections(8);
     let now = Instant::now();
     board.park(5, now + Duration::from_secs(10));
     assert_ne!(board.pick(5, now), 5);
@@ -73,4 +76,69 @@ fn only_flood_waits_and_connection_errors_park_a_connection() {
 fn without_upload_senders_everything_goes_over_the_main_connection() {
     let board = LaneBoard::new(0);
     assert!((0..100).all(|part| board.pick(part, Instant::now()) == 0));
+}
+
+#[test]
+fn the_upload_pool_starts_at_four_and_clean_rising_windows_grow_to_eight() {
+    let controller = UploadController::default();
+    assert_eq!(controller.connections(), 4);
+
+    let start = Instant::now();
+    let mut seconds = 1;
+    while controller.connections() < 8 {
+        let samples = controller.connections() * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART;
+        for _ in 0..samples {
+            controller.succeeded(
+                512 * 1024,
+                start + Duration::from_secs(seconds - 1),
+                start + Duration::from_secs(seconds),
+            );
+        }
+        seconds += 1;
+    }
+    let samples = 8 * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART;
+    for _ in 0..samples {
+        controller.succeeded(
+            512 * 1024,
+            start + Duration::from_secs(seconds - 1),
+            start + Duration::from_secs(seconds),
+        );
+    }
+    assert_eq!(controller.connections(), 8, "the hard maximum is eight");
+}
+
+#[test]
+fn a_reset_burst_halves_the_pool_to_a_minimum_of_one() {
+    let controller = UploadController::default();
+    assert_eq!(controller.failed(), Some((4, 2)));
+    assert_eq!(controller.failed(), Some((2, 1)));
+    assert_eq!(controller.failed(), None);
+    assert_eq!(controller.connections(), 1);
+    assert_eq!(controller.lowest_connections(), 1);
+}
+
+#[test]
+fn a_clean_window_after_a_reset_can_grow_from_the_reduced_pool() {
+    let controller = UploadController::default();
+    let start = Instant::now();
+    let bytes = 512 * 1024;
+
+    for _ in 0..4 * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(bytes, start, start + Duration::from_secs(1));
+    }
+    assert_eq!(controller.connections(), 5);
+    assert_eq!(controller.failed(), Some((5, 2)));
+
+    for _ in 0..2 * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(
+            bytes,
+            start + Duration::from_secs(1),
+            start + Duration::from_secs(2),
+        );
+    }
+    assert_eq!(
+        controller.connections(),
+        3,
+        "a clean post-reset window should establish a fresh throughput baseline"
+    );
 }

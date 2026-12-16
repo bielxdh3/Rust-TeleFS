@@ -162,16 +162,30 @@ async fn upload_parallelism_is_bounded() {
     assert!((2..=4).contains(&peak), "peak {peak}");
 }
 
-/// One large part keeps 16 chunks of 512 KiB in flight (8 MiB, bounded memory) and never more:
-/// with only 4 in flight every round trip to the data centre capped the upload speed.
 #[tokio::test(start_paused = true)]
-async fn a_large_part_uploads_sixteen_chunks_at_once() {
-    assert_eq!(StorageConfig::default().upload_parallelism, 16);
+async fn a_clean_network_grows_the_upload_pool_from_four_connections() {
+    let (t, s) = setup();
+    assert_eq!(StorageConfig::default().upload_parallelism, 8);
+    assert_eq!(t.current_upload_connections(), 4);
+    t.set_connection_cap(8, 1024 * 1024);
+
+    put(&s, &data(16 * 1024 * 1024)).await;
+
+    assert!(
+        t.current_upload_connections() > 4,
+        "a clean throughput window should add one connection"
+    );
+}
+
+/// One large part keeps eight chunks of 512 KiB in flight (4 MiB, bounded memory) and never more.
+#[tokio::test(start_paused = true)]
+async fn a_large_part_uploads_eight_chunks_at_once() {
+    assert_eq!(StorageConfig::default().upload_parallelism, 8);
     let (t, s) = setup();
     t.set_latency(Duration::from_millis(50));
     put(&s, &data(40 * 512 * 1024)).await;
     assert_eq!(t.calls("save_file_part"), 40);
-    assert_eq!(t.max_in_flight("save_file_part"), 16);
+    assert_eq!(t.max_in_flight("save_file_part"), 8);
 }
 
 /// Telegram caps what one connection carries. With a 300 ms round trip and 2 MiB/s per
@@ -182,8 +196,10 @@ async fn chunks_spread_over_four_connections_upload_about_four_times_faster() {
         let (t, s) = setup();
         t.set_latency(Duration::from_millis(300));
         t.set_connection_cap(lanes, 2 * 1024 * 1024);
+        t.set_upload_connections(lanes);
         let start = tokio::time::Instant::now();
         put(&s, &data(16 * 1024 * 1024)).await;
+        assert_eq!(t.current_upload_connections(), lanes);
         start.elapsed().as_secs_f64()
     }
     let (one, four) = (seconds(1).await, seconds(4).await);
@@ -196,10 +212,12 @@ async fn chunks_spread_over_four_connections_upload_about_four_times_faster() {
 async fn eight_connections_upload_about_twice_as_fast_as_four() {
     async fn seconds(lanes: usize) -> f64 {
         let (t, s) = setup();
-        t.set_latency(Duration::from_millis(300));
+        t.set_latency(Duration::from_millis(50));
         t.set_connection_cap(lanes, 1024 * 1024);
+        t.set_upload_connections(lanes);
         let start = tokio::time::Instant::now();
         put(&s, &data(32 * 1024 * 1024)).await;
+        assert_eq!(t.current_upload_connections(), lanes);
         start.elapsed().as_secs_f64()
     }
     let (four, eight) = (seconds(4).await, seconds(8).await);
@@ -207,14 +225,15 @@ async fn eight_connections_upload_about_twice_as_fast_as_four() {
     assert!(eight * 1.7 < four, "four {four:.1}s vs eight {eight:.1}s");
 }
 
-/// Sixteen connections carry the 8 parts the volume sends at once about twice as fast as eight
+/// Eight connections carry the 8 parts the volume sends at once about twice as fast as four
 /// (the same cap per connection).
 #[tokio::test(start_paused = true)]
-async fn sixteen_connections_upload_about_twice_as_fast_as_eight() {
+async fn eight_connections_upload_about_twice_as_fast_as_four_across_parts() {
     async fn seconds(lanes: usize) -> f64 {
         let (t, s) = setup();
         t.set_latency(Duration::from_millis(300));
         t.set_connection_cap(lanes, 1024 * 1024);
+        t.set_upload_connections(lanes);
         let s = Arc::new(s);
         let start = tokio::time::Instant::now();
         let mut parts = Vec::new();
@@ -227,18 +246,16 @@ async fn sixteen_connections_upload_about_twice_as_fast_as_eight() {
         for p in parts {
             p.await.unwrap();
         }
+        assert_eq!(t.current_upload_connections(), lanes);
         start.elapsed().as_secs_f64()
     }
-    let (eight, sixteen) = (seconds(8).await, seconds(16).await);
-    eprintln!("eight connections {eight:.1}s, sixteen connections {sixteen:.1}s");
-    assert!(
-        sixteen * 1.7 < eight,
-        "eight {eight:.1}s vs sixteen {sixteen:.1}s"
-    );
+    let (four, eight) = (seconds(4).await, seconds(8).await);
+    eprintln!("four connections {four:.1}s, eight connections {eight:.1}s");
+    assert!(eight * 1.7 < four, "four {four:.1}s vs eight {eight:.1}s");
 }
 
-/// Memory held by chunks in flight is bounded: parts in flight times the window of 16 chunks
-/// of 512 KiB (8 MiB per part, 64 MiB for the 8 parts the volume sends at once).
+/// Memory held by chunks in flight is bounded: parts in flight times the window of 8 chunks
+/// of 512 KiB (4 MiB per part, 32 MiB for the 8 parts the volume sends at once).
 #[tokio::test(start_paused = true)]
 async fn chunks_in_flight_stay_within_parts_times_the_window() {
     let (t, s) = setup();
@@ -255,8 +272,8 @@ async fn chunks_in_flight_stay_within_parts_times_the_window() {
         p.await.unwrap();
     }
     let peak = t.max_in_flight("save_file_part");
-    assert!(peak <= 8 * 16, "{peak} chunks in flight");
-    assert!(peak >= 8 * 16 - 8, "the parts did not overlap: {peak}");
+    assert!(peak <= 8 * 8, "{peak} chunks in flight");
+    assert!(peak >= 8 * 8 - 8, "the parts did not overlap: {peak}");
 }
 
 #[tokio::test(start_paused = true)]
