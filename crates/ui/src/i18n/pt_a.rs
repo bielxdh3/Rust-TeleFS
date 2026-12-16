@@ -391,6 +391,18 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Loading files…", "Carregando arquivos…"),
     ("List remote files", "Listar arquivos remotos"),
     (
+        "Telegram did not share the access data for this channel. Open it in the Telegram app, then try again.",
+        "O Telegram não enviou os dados de acesso deste canal. Abra o canal no app do Telegram e tente de novo.",
+    ),
+    (
+        "selected dialog is no longer accessible",
+        "A conversa escolhida não está mais acessível.",
+    ),
+    (
+        "invalid selected dialog",
+        "A conversa escolhida é inválida.",
+    ),
+    (
         "No remote documents were returned for this chat.",
         "Nenhum documento remoto veio desta conversa.",
     ),

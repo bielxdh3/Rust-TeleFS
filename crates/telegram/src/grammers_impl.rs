@@ -253,6 +253,14 @@ where
     Ok(documents)
 }
 
+const NO_ACCESS_DATA: &str = "Telegram did not share the access data for this channel. Open it in the Telegram app, then try again.";
+
+/// Telegram may send a channel without the access hash needed to read it. Report that instead of
+/// panicking.
+fn with_access<T>(resolved: Option<T>) -> TgResult<T> {
+    resolved.ok_or_else(|| other(NO_ACCESS_DATA))
+}
+
 const PINNED_SEARCH_LIMIT: i32 = 20;
 
 fn collect_owned_channels(
@@ -781,16 +789,23 @@ impl Transport for GrammersTransport {
                 return Err(other("selected dialog is no longer accessible"));
             };
             if entry.peer_id() == id {
-                break entry.peer_ref();
+                let resolved = entry
+                    .peer()
+                    .to_ref()
+                    .await
+                    .map_err(|e| other(&e.to_string()))?;
+                break with_access(resolved)?;
             }
         };
         collect_document_pages(
             limit,
             DOCUMENT_PAGE_SIZE,
             |offset_id, page_size| async move {
+                // Telegram filters for files itself, so text messages cost no calls.
                 let mut messages = self
                     .client
-                    .iter_messages(peer)
+                    .search_messages(peer)
+                    .filter(tl::enums::MessagesFilter::InputMessagesFilterDocument)
                     .offset_id(offset_id)
                     .limit(page_size);
                 let mut documents = Vec::new();
@@ -1201,6 +1216,15 @@ mod tests {
 
         assert_eq!(documents.len(), 2001);
         assert_eq!(*requests.lock().unwrap(), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_channel_without_access_data_is_an_answer_not_a_panic() {
+        assert_eq!(with_access(Some(7)).unwrap(), 7);
+        assert_eq!(
+            with_access::<i32>(None).unwrap_err(),
+            TgError::Other(NO_ACCESS_DATA.into())
+        );
     }
 
     #[tokio::test]
