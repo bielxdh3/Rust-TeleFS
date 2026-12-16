@@ -558,6 +558,14 @@ impl<S: RemoteStorage> Volume<S> {
             .await
             .map_err(|_| CoreError::Cancelled)?;
         let started = Instant::now();
+        // an earlier try under this identity may already have been accepted by the remote
+        let earlier_try: bool = self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM upload_attempts WHERE upload_id = ?1)",
+                [upload_id.as_bytes().as_slice()],
+                |r| r.get(0),
+            )?)
+        })?;
         self.inner.db.tx_durable(|c| {
             c.execute(
                 "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
@@ -595,14 +603,19 @@ impl<S: RemoteStorage> Volume<S> {
             Err(e) => {
                 let changed = lock(&guard).changed(epoch, offset, end);
                 if changed {
-                    // nothing was accepted for the stale content; a later attempt starts over
-                    self.inner.db.tx(|c| {
-                        c.execute(
-                            "DELETE FROM upload_attempts WHERE upload_id = ?1",
-                            [upload_id.as_bytes().as_slice()],
-                        )?;
-                        Ok(())
-                    })?;
+                    // Only a put that never took the whole stream (and no earlier try) is
+                    // known not to have been accepted. A lost answer is not a rejection: the
+                    // row stays so the reconciliation pass finds and collects the object.
+                    let sent = hashes.lock().unwrap_or_else(PoisonError::into_inner).read;
+                    if !earlier_try && sent < remote_len {
+                        self.inner.db.tx(|c| {
+                            c.execute(
+                                "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                                [upload_id.as_bytes().as_slice()],
+                            )?;
+                            Ok(())
+                        })?;
+                    }
                     return Ok(Spilled::Superseded);
                 }
                 return Err(e.into());
