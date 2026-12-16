@@ -873,6 +873,23 @@ mod tray_support {
         menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     };
 
+    /// Only a left click or a double-click opens the window. A right click belongs to the tray
+    /// menu, which the icon shows by itself.
+    fn window_command_for_tray_event(event: &TrayIconEvent) -> Option<TrayCommand> {
+        let opens_window = matches!(
+            event,
+            TrayIconEvent::DoubleClick {
+                button: tray_icon::MouseButton::Left,
+                ..
+            } | TrayIconEvent::Click {
+                button: tray_icon::MouseButton::Left,
+                button_state: tray_icon::MouseButtonState::Up,
+                ..
+            }
+        );
+        opens_window.then_some(TrayCommand::Show)
+    }
+
     pub struct Tray {
         icon: TrayIcon,
         rx: mpsc::Receiver<TrayCommand>,
@@ -909,19 +926,8 @@ mod tray_support {
             let click_tx = tx.clone();
             let click_ctx = ctx;
             TrayIconEvent::set_event_handler(Some(move |event| {
-                let show = matches!(
-                    event,
-                    TrayIconEvent::DoubleClick {
-                        button: tray_icon::MouseButton::Left,
-                        ..
-                    } | TrayIconEvent::Click {
-                        button: tray_icon::MouseButton::Left,
-                        button_state: tray_icon::MouseButtonState::Up,
-                        ..
-                    }
-                );
-                if show {
-                    let _ = click_tx.send(TrayCommand::Show);
+                if let Some(command) = window_command_for_tray_event(&event) {
+                    let _ = click_tx.send(command);
                     click_ctx.request_repaint();
                 }
             }));
@@ -983,5 +989,71 @@ mod tray_support {
             }
         }
         Icon::from_rgba(rgba, SIDE as u32, SIDE as u32).map_err(|e| e.to_string())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::window_command_for_tray_event;
+        use crate::model::TrayCommand;
+        use tray_icon::{
+            MouseButton, MouseButtonState, Rect, TrayIconEvent, TrayIconId,
+            dpi::{PhysicalPosition, PhysicalSize},
+        };
+
+        fn click(button: MouseButton, button_state: MouseButtonState) -> TrayIconEvent {
+            TrayIconEvent::Click {
+                id: TrayIconId::from("telefs-test-tray"),
+                position: PhysicalPosition::new(0.0, 0.0),
+                rect: Rect {
+                    size: PhysicalSize::new(0, 0),
+                    position: PhysicalPosition::new(0.0, 0.0),
+                },
+                button,
+                button_state,
+            }
+        }
+
+        fn double_click(button: MouseButton) -> TrayIconEvent {
+            TrayIconEvent::DoubleClick {
+                id: TrayIconId::from("telefs-test-tray"),
+                position: PhysicalPosition::new(0.0, 0.0),
+                rect: Rect::default(),
+                button,
+            }
+        }
+
+        #[test]
+        fn left_click_release_opens_the_window() {
+            let event = click(MouseButton::Left, MouseButtonState::Up);
+            assert_eq!(
+                window_command_for_tray_event(&event),
+                Some(TrayCommand::Show)
+            );
+        }
+
+        #[test]
+        fn left_double_click_opens_the_window() {
+            let event = double_click(MouseButton::Left);
+            assert_eq!(
+                window_command_for_tray_event(&event),
+                Some(TrayCommand::Show)
+            );
+        }
+
+        #[test]
+        fn right_click_only_belongs_to_the_menu() {
+            for state in [MouseButtonState::Down, MouseButtonState::Up] {
+                let event = click(MouseButton::Right, state);
+                assert_eq!(window_command_for_tray_event(&event), None);
+            }
+            let event = double_click(MouseButton::Right);
+            assert_eq!(window_command_for_tray_event(&event), None);
+        }
+
+        #[test]
+        fn middle_click_does_not_open_the_window() {
+            let event = click(MouseButton::Middle, MouseButtonState::Up);
+            assert_eq!(window_command_for_tray_event(&event), None);
+        }
     }
 }
