@@ -214,6 +214,39 @@ fn messages_of(m: tl::enums::messages::Messages) -> Vec<tl::enums::Message> {
 }
 
 const DOCUMENT_PAGE_SIZE: usize = 100;
+/// Longest single FLOOD_WAIT a listing sits out, and how many it sits out per page. Anything
+/// longer is reported so the window can say so.
+const MAX_LISTING_FLOOD_SECS: u32 = 300;
+const MAX_LISTING_FLOOD_WAITS: u32 = 3;
+
+type DocumentPage = (Vec<ChatDocument>, usize, Option<i32>);
+
+async fn fetch_waiting_out_floods<F, Fut>(
+    fetch: &mut F,
+    offset_id: i32,
+    page_size: usize,
+) -> crate::transport::TgResult<DocumentPage>
+where
+    F: FnMut(i32, usize) -> Fut,
+    Fut: std::future::Future<Output = crate::transport::TgResult<DocumentPage>>,
+{
+    let mut waits = 0;
+    loop {
+        match fetch(offset_id, page_size).await {
+            Err(e) => match crate::error::classify(&e) {
+                crate::error::Action::Flood(secs)
+                    if secs <= MAX_LISTING_FLOOD_SECS && waits < MAX_LISTING_FLOOD_WAITS =>
+                {
+                    waits += 1;
+                    tracing::info!("listing files: Telegram asked to wait {secs}s");
+                    tokio::time::sleep(std::time::Duration::from_secs(u64::from(secs) + 1)).await;
+                }
+                _ => return Err(e),
+            },
+            page => return page,
+        }
+    }
+}
 
 async fn collect_document_pages<F, Fut>(
     limit: usize,
@@ -233,13 +266,16 @@ where
     let mut documents = Vec::new();
     let mut offset_id = 0;
     while documents.len() < limit {
-        let (mut page, message_count, last_message_id) = fetch(offset_id, page_size).await?;
+        let (mut page, message_count, last_message_id) =
+            fetch_waiting_out_floods(&mut fetch, offset_id, page_size).await?;
         documents.append(&mut page);
         if documents.len() >= limit {
             documents.truncate(limit);
             break;
         }
-        if message_count < page_size {
+        // A filtered search may answer with fewer messages than asked for while older ones
+        // remain, so only an empty page ends the history.
+        if message_count == 0 {
             break;
         }
         let Some(next_offset) = last_message_id else {
@@ -1216,6 +1252,69 @@ mod tests {
 
         assert_eq!(documents.len(), 2001);
         assert_eq!(*requests.lock().unwrap(), vec![0, 1]);
+    }
+
+    fn doc(id: i32) -> ChatDocument {
+        ChatDocument {
+            message_id: id,
+            name: format!("doc-{id}"),
+            size: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_short_page_does_not_end_the_listing() {
+        // Telegram may answer a filtered search with fewer messages than asked for while older
+        // ones remain; only an empty page means the history is over.
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let documents = collect_document_pages(2000, 100, move |offset, _| {
+            recorded.lock().unwrap().push(offset);
+            let page = match offset {
+                0 => (vec![doc(30), doc(20)], 2, Some(20)),
+                20 => (vec![doc(10)], 1, Some(10)),
+                _ => (Vec::new(), 0, None),
+            };
+            async move { Ok(page) }
+        })
+        .await
+        .unwrap();
+
+        let ids: Vec<i32> = documents.iter().map(|d| d.message_id).collect();
+        assert_eq!(ids, vec![30, 20, 10]);
+        assert_eq!(*requests.lock().unwrap(), vec![0, 20, 10]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_wait_pauses_the_listing_instead_of_failing_it() {
+        let calls = Arc::new(Mutex::new(0));
+        let counted = calls.clone();
+        let started = tokio::time::Instant::now();
+        let documents = collect_document_pages(2000, 100, move |offset, _| {
+            let mut calls = counted.lock().unwrap();
+            *calls += 1;
+            let answer = match (*calls, offset) {
+                (1, _) => Err(TgError::rpc(420, "FLOOD_WAIT", Some(90))),
+                (_, 0) => Ok((vec![doc(5)], 1, Some(5))),
+                _ => Ok((Vec::new(), 0, None)),
+            };
+            async move { answer }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(documents.len(), 1);
+        assert!(started.elapsed() >= std::time::Duration::from_secs(90));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_wait_that_never_ends_is_reported() {
+        let error = collect_document_pages(2000, 100, |_, _| async {
+            Err(TgError::rpc(420, "FLOOD_WAIT", Some(90)))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error, TgError::rpc(420, "FLOOD_WAIT", Some(90)));
     }
 
     #[test]

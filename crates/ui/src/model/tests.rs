@@ -1350,6 +1350,78 @@ fn selected_chat_import_and_document_listing_use_agent_replies() {
     assert_eq!(r.m().chat_documents[&-1001][0].name, "notes.txt");
 }
 
+fn rig_with_imported_chat() -> Rig {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.imported_chats = vec![ImportedChatInfo {
+        id: -1001,
+        title: "Archive channel".into(),
+        kind: ChatKind::Channel,
+    }];
+    r
+}
+
+fn listing(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::ListImportedChatDocuments { chat_id: -1001 }
+    )
+}
+
+#[test]
+fn a_failed_file_listing_stays_visible_under_the_chat_until_the_next_try() {
+    let mut r = rig_with_imported_chat();
+    r.act(Action::LoadChatDocuments(-1001));
+    r.reply(
+        listing,
+        server(
+            ErrorCode::Internal,
+            "Telegram is limiting requests right now. Try again in a few minutes.",
+        ),
+    );
+
+    assert!(!r.m().is_busy(&Busy::ChatDocuments(-1001)));
+    assert_eq!(
+        r.m().chat_documents_error.get(&-1001).map(String::as_str),
+        Some("Telegram is limiting requests right now. Try again in a few minutes.")
+    );
+
+    // Trying again clears the old message, and a good answer replaces the list.
+    r.act(Action::LoadChatDocuments(-1001));
+    assert!(r.m().chat_documents_error.is_empty());
+    r.reply(
+        listing,
+        Ok(ResponseBody::ChatDocuments { documents: vec![] }),
+    );
+    assert!(r.m().chat_documents_error.is_empty());
+    assert!(r.m().chat_documents[&-1001].is_empty());
+}
+
+#[test]
+fn a_file_listing_the_agent_never_answered_is_reported_under_the_chat() {
+    let mut r = rig_with_imported_chat();
+    r.act(Action::LoadChatDocuments(-1001));
+    r.reply(
+        listing,
+        Err(ReplyError::Transport("The agent request timed out.".into())),
+    );
+
+    assert_eq!(
+        r.m().chat_documents_error.get(&-1001).map(String::as_str),
+        Some("The agent request timed out.")
+    );
+}
+
+#[test]
+fn an_unexpected_answer_to_a_file_listing_is_reported_not_swallowed() {
+    let mut r = rig_with_imported_chat();
+    r.act(Action::LoadChatDocuments(-1001));
+    r.reply(listing, Ok(ResponseBody::Ack));
+
+    assert!(!r.m().is_busy(&Busy::ChatDocuments(-1001)));
+    assert!(r.m().chat_documents_error.contains_key(&-1001));
+    assert!(!r.m().chat_documents.contains_key(&-1001));
+}
+
 #[test]
 fn folder_channel_selection_sends_the_mapping_and_shows_the_saved_reply() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
@@ -1609,6 +1681,9 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
         kind: ChatKind::Channel,
     }];
     r.c.model.chat_documents.insert(-1001, vec![]);
+    r.c.model
+        .chat_documents_error
+        .insert(-1001, "old failure".into());
     r.c.model.folder_channels.insert(
         "d1".into(),
         vec![FolderChannelInfo {
@@ -1630,6 +1705,7 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
     assert!(r.m().available_chats.is_empty());
     assert!(r.m().imported_chats.is_empty());
     assert!(r.m().chat_documents.is_empty());
+    assert!(r.m().chat_documents_error.is_empty());
     assert!(r.m().folder_channels.is_empty());
     assert!(r.m().conversation_filter.is_empty());
     assert!(r.m().selected_import_chats.is_empty());

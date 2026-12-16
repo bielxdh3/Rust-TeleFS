@@ -518,6 +518,8 @@ pub struct Model {
     pub available_chats_error: Option<String>,
     pub imported_chats: Vec<ImportedChatInfo>,
     pub chat_documents: BTreeMap<i64, Vec<ChatDocumentInfo>>,
+    /// Why the last file listing of an imported chat failed; shown under its card until the next try.
+    pub chat_documents_error: BTreeMap<i64, String>,
     pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
     pub conversation_filter: String,
     pub selected_import_chats: BTreeSet<i64>,
@@ -594,6 +596,7 @@ impl Model {
             available_chats_error: None,
             imported_chats: Vec::new(),
             chat_documents: BTreeMap::new(),
+            chat_documents_error: BTreeMap::new(),
             folder_channels: BTreeMap::new(),
             conversation_filter: String::new(),
             selected_import_chats: BTreeSet::new(),
@@ -1352,6 +1355,7 @@ impl Model {
             }
             Action::LoadChatDocuments(chat_id) => {
                 if self.busy.insert(Busy::ChatDocuments(chat_id)) {
+                    self.chat_documents_error.remove(&chat_id);
                     self.request(
                         RequestBody::ListImportedChatDocuments { chat_id },
                         Pending::ChatDocuments(chat_id),
@@ -1827,6 +1831,7 @@ impl Model {
                 self.available_chats_error = None;
                 self.imported_chats.clear();
                 self.chat_documents.clear();
+                self.chat_documents_error.clear();
                 self.folder_channels.clear();
                 self.conversation_filter.clear();
                 self.selected_import_chats.clear();
@@ -2074,10 +2079,22 @@ impl Model {
                 self.busy.remove(&Busy::ChatDocuments(id));
                 match r {
                     Ok(ResponseBody::ChatDocuments { documents }) => {
+                        self.chat_documents_error.remove(&id);
                         self.chat_documents.insert(id, documents);
                     }
-                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
-                    Ok(_) => {}
+                    Err(e) => {
+                        // The card keeps the reason on screen; a toast alone is gone in seconds.
+                        let message = e.message().to_owned();
+                        self.toast(ToastKind::Error, message.clone());
+                        self.chat_documents_error.insert(id, message);
+                    }
+                    Ok(_) => {
+                        self.chat_documents_error.insert(
+                            id,
+                            "The agent sent an answer this window does not understand. Update TeleFS and try again."
+                                .to_owned(),
+                        );
+                    }
                 }
             }
             (Pending::SetSnapshotInterval(id, interval_secs), r) => {

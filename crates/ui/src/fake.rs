@@ -19,6 +19,8 @@ pub struct FakeAgent {
     events: broadcast::Sender<Event>,
     /// How long a mount takes (to exercise busy states).
     pub mount_delay: Duration,
+    /// How long listing an imported chat's files takes (it walks the whole history).
+    pub listing_delay: Duration,
 }
 
 struct State {
@@ -73,6 +75,7 @@ impl FakeAgent {
             state: Mutex::new(state),
             events: broadcast::channel(64).0,
             mount_delay: Duration::ZERO,
+            listing_delay: Duration::ZERO,
         }
     }
 
@@ -623,6 +626,11 @@ impl Handler for FakeAgent {
     async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
         if matches!(body, RequestBody::Mount { .. }) && !self.mount_delay.is_zero() {
             tokio::time::sleep(self.mount_delay).await;
+        }
+        if matches!(body, RequestBody::ListImportedChatDocuments { .. })
+            && !self.listing_delay.is_zero()
+        {
+            tokio::time::sleep(self.listing_delay).await;
         }
         self.handle_now(body)
     }

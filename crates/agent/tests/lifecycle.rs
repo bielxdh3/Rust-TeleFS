@@ -779,6 +779,55 @@ async fn snapshot_restore_does_not_replace_or_discard_incomplete_local_state() {
 }
 
 #[tokio::test]
+async fn a_chat_listing_telegram_refuses_is_explained_in_plain_words() {
+    let fx = fixture(fast(), true).await;
+    let chat = fx
+        .transport
+        .seed_channel("Archive", "ordinary user channel");
+    ok(
+        &fx.agent,
+        RequestBody::ImportChat {
+            chat_id: chat.channel.id,
+        },
+    )
+    .await;
+    let listing = || RequestBody::ListImportedChatDocuments {
+        chat_id: chat.channel.id,
+    };
+
+    fx.transport.fail_next(
+        "list_documents",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(90)),
+    );
+    let limited = fx.agent.handle(listing()).await.unwrap_err();
+    assert_eq!(limited.code, ErrorCode::Internal);
+    assert_eq!(
+        limited.message,
+        "Telegram is limiting requests right now. Try again in a few minutes."
+    );
+
+    fx.transport.fail_next(
+        "list_documents",
+        1,
+        TgError::rpc(400, "CHANNEL_PRIVATE", None),
+    );
+    let refused = fx.agent.handle(listing()).await.unwrap_err();
+    assert_eq!(
+        refused.message,
+        "Telegram did not list the files of this chat. Try again later."
+    );
+
+    fx.transport
+        .fail_next("list_documents", 1, TgError::Io("offline".into()));
+    let offline = fx.agent.handle(listing()).await.unwrap_err();
+    assert_eq!(
+        offline.message,
+        "Could not reach Telegram to list these files. Check the connection and try again."
+    );
+}
+
+#[tokio::test]
 async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
     let fx = fixture(fast(), true).await;
     let chat = fx

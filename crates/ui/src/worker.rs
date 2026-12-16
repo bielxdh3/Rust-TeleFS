@@ -31,6 +31,15 @@ const POOL: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(not(test))]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Listing a chat's files walks its whole history and sits out FLOOD_WAIT, so it gets longer.
+const LISTING_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+fn request_timeout(body: &RequestBody) -> Duration {
+    match body {
+        RequestBody::ListImportedChatDocuments { .. } => LISTING_TIMEOUT,
+        _ => REQUEST_TIMEOUT,
+    }
+}
 
 /// Opens a byte stream to the agent.
 pub trait Connector: Send + Sync + 'static {
@@ -291,7 +300,7 @@ async fn call<C: Connector>(
     };
     let result = match client {
         Err(e) => Err(ReplyError::Transport(e.to_string())),
-        Ok(mut cl) => match tokio::time::timeout(REQUEST_TIMEOUT, cl.call(body)).await {
+        Ok(mut cl) => match tokio::time::timeout(request_timeout(&body), cl.call(body)).await {
             Ok(Ok(b)) => {
                 give_back(cl);
                 Ok(b)
@@ -541,6 +550,30 @@ mod tests {
             reply_of(&got, 31),
             Some(Err(ReplyError::Transport(message))) if message.contains("timed out")
         ));
+    }
+
+    #[test]
+    fn listing_a_chats_files_may_take_longer_than_an_ordinary_request() {
+        // The agent walks the whole history and sits out FLOOD_WAIT; the window must wait for
+        // the answer instead of giving up as it does for an ordinary request.
+        let mut agent = FakeAgent::demo();
+        agent.listing_delay = REQUEST_TIMEOUT + Duration::from_secs(1);
+        let mut b = spawn(Duplex::new(agent, 0));
+        wait_for(&mut b, |messages| messages.contains(&Incoming::Connected));
+        b.send(
+            32,
+            RequestBody::ListImportedChatDocuments { chat_id: -1001 },
+        );
+
+        let got = wait_for(&mut b, |messages| reply_of(messages, 32).is_some());
+        assert!(
+            matches!(
+                reply_of(&got, 32),
+                Some(Err(ReplyError::Server(e))) if e.code == ErrorCode::NotFound
+            ),
+            "{:?}",
+            reply_of(&got, 32)
+        );
     }
 
     #[test]

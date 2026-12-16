@@ -403,6 +403,22 @@ pub static PT_A: &[(&str, &str)] = &[
         "A conversa escolhida é inválida.",
     ),
     (
+        "Telegram is limiting requests right now. Try again in a few minutes.",
+        "O Telegram está limitando os pedidos agora. Tente de novo em alguns minutos.",
+    ),
+    (
+        "Could not reach Telegram to list these files. Check the connection and try again.",
+        "Não foi possível falar com o Telegram para listar estes arquivos. Verifique a conexão e tente de novo.",
+    ),
+    (
+        "Telegram did not list the files of this chat. Try again later.",
+        "O Telegram não listou os arquivos desta conversa. Tente de novo mais tarde.",
+    ),
+    (
+        "The agent sent an answer this window does not understand. Update TeleFS and try again.",
+        "O agente enviou uma resposta que esta janela não entende. Atualize o TeleFS e tente de novo.",
+    ),
+    (
         "No remote documents were returned for this chat.",
         "Nenhum documento remoto veio desta conversa.",
     ),

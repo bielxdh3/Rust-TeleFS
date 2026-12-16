@@ -29,6 +29,7 @@ use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthError, AuthState};
 use telefs_telegram::channel::ChannelManager;
+use telefs_telegram::error::{TgError, classify};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
@@ -875,6 +876,28 @@ fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
     ErrorBody::new(code, m)
 }
 
+/// What the window shows when Telegram cannot list a chat's files. The raw error goes to the log.
+fn documents_error(e: TgError) -> ErrorBody {
+    tracing::warn!("listing a chat's files failed: {e}");
+    if matches!(classify(&e), telefs_telegram::error::Action::Flood(_)) {
+        return err(
+            ErrorCode::Internal,
+            "Telegram is limiting requests right now. Try again in a few minutes.",
+        );
+    }
+    match e {
+        TgError::Other(message) => err(ErrorCode::Internal, message),
+        TgError::Io(_) => err(
+            ErrorCode::Internal,
+            "Could not reach Telegram to list these files. Check the connection and try again.",
+        ),
+        TgError::Rpc { .. } => err(
+            ErrorCode::Internal,
+            "Telegram did not list the files of this chat. Try again later.",
+        ),
+    }
+}
+
 fn core_err(e: CoreError) -> ErrorBody {
     let code = match e.kind() {
         ErrorKind::NotFound => ErrorCode::NotFound,
@@ -1298,7 +1321,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .transport
             .list_documents(chat_id, 2000)
             .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .map_err(documents_error)?
             .into_iter()
             .map(|document| ChatDocumentInfo {
                 message_id: document.message_id,

@@ -1648,6 +1648,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     }
                 }
             }
+            if let Some(error) = model.chat_documents_error.get(&id) {
+                ui.add_space(theme::space::S);
+                error_message(ui, error);
+            }
         });
         ui.add_space(theme::space::S);
     }
@@ -3941,6 +3945,27 @@ mod tests {
         harness.run();
         assert!(harness.state().actions.contains(&Action::RefreshSyncData));
         assert!(harness.state().model.is_busy(&Busy::AvailableChats));
+    }
+
+    #[test]
+    fn a_failed_file_listing_is_explained_under_the_imported_chat() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.imported_chats = vec![ImportedChatInfo {
+            id: -1001,
+            title: "Archive channel".into(),
+            kind: ChatKind::Channel,
+        }];
+        state.model.chat_documents_error.insert(
+            -1001,
+            "Telegram is limiting requests right now. Try again in a few minutes.".into(),
+        );
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.run();
+
+        harness
+            .get_by_label("Telegram is limiting requests right now. Try again in a few minutes.");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "List remote files");
     }
 
     fn harness_for(state: TestUi, size: egui::Vec2) -> Harness<'static, TestUi> {
