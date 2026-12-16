@@ -174,6 +174,23 @@ async fn a_large_part_uploads_sixteen_chunks_at_once() {
     assert_eq!(t.max_in_flight("save_file_part"), 16);
 }
 
+/// Telegram caps what one connection carries. With a 300 ms round trip and 2 MiB/s per
+/// connection a 16 MiB part takes ~8 s on one connection and about a quarter of that on four.
+#[tokio::test(start_paused = true)]
+async fn chunks_spread_over_four_connections_upload_about_four_times_faster() {
+    async fn seconds(lanes: usize) -> f64 {
+        let (t, s) = setup();
+        t.set_latency(Duration::from_millis(300));
+        t.set_connection_cap(lanes, 2 * 1024 * 1024);
+        let start = tokio::time::Instant::now();
+        put(&s, &data(16 * 1024 * 1024)).await;
+        start.elapsed().as_secs_f64()
+    }
+    let (one, four) = (seconds(1).await, seconds(4).await);
+    eprintln!("one connection {one:.1}s, four connections {four:.1}s");
+    assert!(four * 3.0 < one, "one {one:.1}s vs four {four:.1}s");
+}
+
 #[tokio::test(start_paused = true)]
 async fn flood_wait_is_slept_then_retried() {
     let (t, s) = setup();

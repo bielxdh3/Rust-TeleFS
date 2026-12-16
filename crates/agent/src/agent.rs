@@ -1820,6 +1820,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let upload_budget = deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(500));
+            // parts a writer left on the network finish or stop before the RAM writes are saved
+            vol.stop_part_uploads(upload_budget).await;
+            let upload_budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(500));
             let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
             let volume = vol.clone();
             let spill =

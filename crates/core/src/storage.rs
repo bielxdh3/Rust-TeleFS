@@ -181,6 +181,8 @@ struct Inner {
     rendezvous: Option<(Op, u64, u64)>,
     /// Per-op gate: calls wait here (still counted as in flight) while it is closed.
     gates: [Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>; 3],
+    /// Per-op turnstile: each call waits (still counted as in flight) for one pass.
+    turnstiles: [Option<std::sync::Arc<tokio::sync::Semaphore>>; 3],
 }
 
 /// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
@@ -302,6 +304,20 @@ impl MemoryStorage {
         gate.send_replace(false);
     }
 
+    /// Make every call of `op` wait, still counted as in flight, for a pass given by
+    /// [`let_through`](MemoryStorage::let_through): tests finish calls one at a time.
+    pub fn hold_each(&self, op: Op) {
+        self.inner().turnstiles[op as usize] =
+            Some(std::sync::Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+
+    /// Let `n` calls held by [`hold_each`](MemoryStorage::hold_each) go on.
+    pub fn let_through(&self, op: Op, n: usize) {
+        if let Some(t) = self.inner().turnstiles[op as usize].as_ref() {
+            t.add_permits(n);
+        }
+    }
+
     /// Release every call held by [`close_gate`](MemoryStorage::close_gate).
     pub fn open_gate(&self, op: Op) {
         if let Some(gate) = self.inner().gates[op as usize].as_ref() {
@@ -332,7 +348,7 @@ impl MemoryStorage {
 
     /// Count the call, sleep the configured latency, and return the injected fault if any.
     async fn enter(&self, op: Op) -> Result<(), StorageError> {
-        let (latency, fault, hold, gate) = {
+        let (latency, fault, hold, gate, turnstile) = {
             let mut i = self.inner();
             i.calls[op as usize] += 1;
             i.inflight[op as usize] += 1;
@@ -363,8 +379,14 @@ impl MemoryStorage {
                 hold = Some(*n);
             }
             let gate = i.gates[op as usize].as_ref().map(|g| g.subscribe());
-            (i.latency, hit, hold, gate)
+            let turnstile = i.turnstiles[op as usize].clone();
+            (i.latency, hit, hold, gate, turnstile)
         };
+        if let Some(t) = turnstile {
+            if let Ok(pass) = t.acquire().await {
+                pass.forget();
+            }
+        }
         if let Some(n) = hold {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while self.inner().inflight[op as usize] < n && std::time::Instant::now() < deadline {

@@ -304,10 +304,20 @@ struct Inner<S> {
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
     /// Held while a node's parts are being uploaded (by the uploader or by a spilling writer).
     upload_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Parts a waiting writer sent out and that go on without it (see `spill.rs`).
+    spill_windows: Mutex<HashMap<NodeId, Arc<spill::SpillWindow>>>,
+    /// The parts writers left on the network (see [`Volume::stop_part_uploads`]).
+    spill_tasks: Mutex<JoinSet<()>>,
+    /// Running average of the milliseconds a whole part takes to upload (0 = none yet).
+    part_millis: AtomicU64,
     /// Cancelled when the node is deleted or replaced, so an upload of its parts that is in
     /// flight stops at once instead of finishing a part nobody wants.
     node_cancels: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
+    /// Remote reads and deletes.
     remote: Semaphore,
+    /// Part uploads, apart from `remote`: parts take a long time each, and when they held the
+    /// same slots a read of any other file waited for whole parts to finish.
+    uploads: Semaphore,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
@@ -469,6 +479,7 @@ impl<S: RemoteStorage> Volume<S> {
                 queue,
                 storage,
                 remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
+                uploads: Semaphore::new(cfg.max_remote_concurrency.max(1)),
                 recent_runs: Mutex::default(),
                 cfg,
                 cipher,
@@ -476,6 +487,9 @@ impl<S: RemoteStorage> Volume<S> {
                 next_handle: AtomicU64::new(1),
                 guards: Mutex::default(),
                 upload_locks: Mutex::default(),
+                spill_windows: Mutex::default(),
+                spill_tasks: Mutex::default(),
+                part_millis: AtomicU64::new(0),
                 node_cancels: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
                 reconcile_sweep_end: AtomicI64::new(0),
@@ -881,7 +895,10 @@ impl<S: RemoteStorage> Volume<S> {
         if map.len() > 4096 {
             map.retain(|_, g| Arc::strong_count(g) > 1);
         }
-        map.entry(id).or_default().clone()
+        let grain = self.inner.cfg.block_size;
+        map.entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(NodeState::with_grain(grain))))
+            .clone()
     }
 
     /// Last block of the run of uncached blocks starting at `k` (block `k` itself is uncached),
@@ -1169,6 +1186,16 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     async fn upload(&self, id: NodeId, token: &CancellationToken) -> Result<UploadOutcome> {
+        // Parts a writer left on the network hold the upload lock: join them (and send the
+        // other complete parts with them) instead of waiting idle for them to end.
+        while !token.is_cancelled() && self.writer_parts_in_flight(id) {
+            match self.spill_some(id, &[]).await {
+                Ok(spill::Spilled::Uploaded) => {}
+                Ok(spill::Spilled::Superseded) => return self.superseded(id),
+                Ok(spill::Spilled::Nothing) => break,
+                Err(e) => return Err(e),
+            }
+        }
         // one uploader per node: a writer spilling a part of this file waits for it
         let upload_lock = self.upload_lock(id);
         let _uploading = upload_lock.lock().await;
@@ -1192,6 +1219,19 @@ impl<S: RemoteStorage> Volume<S> {
             return self.drop_job(id);
         };
         self.sync_before_upload(id, epoch0)?;
+        // Complete resident parts go out several at a time; the loop below then only has the
+        // tail and whatever was already uploaded to settle.
+        while !token.is_cancelled() {
+            match self
+                .spill_some_locked(id, &[], node_cancel.clone(), token)
+                .await
+            {
+                Ok(spill::Spilled::Uploaded) => {}
+                Ok(spill::Spilled::Superseded) => return self.superseded(id),
+                Ok(spill::Spilled::Nothing) => break,
+                Err(e) => return Err(e),
+            }
+        }
         let publication_id = self.inner.queue.upload_id(id)?;
         let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
             return self.superseded(id);
@@ -1345,7 +1385,7 @@ impl<S: RemoteStorage> Volume<S> {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
                     }
-                    permit = self.inner.remote.acquire() => {
+                    permit = self.inner.uploads.acquire() => {
                         permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
@@ -1517,7 +1557,7 @@ impl<S: RemoteStorage> Volume<S> {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
                     }
-                    permit = self.inner.remote.acquire() => {
+                    permit = self.inner.uploads.acquire() => {
                         permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
