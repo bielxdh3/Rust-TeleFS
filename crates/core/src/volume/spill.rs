@@ -8,6 +8,7 @@
 use super::dirty::Backoff;
 use super::*;
 use std::collections::HashSet;
+use std::time::Instant;
 
 /// Largest part uploaded while its blocks live in RAM.
 const MEMORY_STAGING_PART_CAP: u64 = 32 << 20;
@@ -33,6 +34,7 @@ pub(super) struct SpillWindow {
 #[derive(Default)]
 struct WindowState {
     in_flight: HashSet<u64>,
+    last_start: Option<Instant>,
     /// What finished parts reported, for the next writer that waits.
     results: std::collections::VecDeque<Result<Spilled>>,
 }
@@ -236,60 +238,15 @@ impl<S: RemoteStorage> Volume<S> {
     /// tail of its slowest part. The parts in flight hold the node's upload lock together.
     async fn spill_some(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
         let window = self.spill_window(id);
-        let held = window
-            .lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .upgrade();
-        let held = match held {
-            Some(held) => held,
-            None => {
-                let guard = Arc::new(self.upload_lock(id).lock_owned().await);
-                let mut lock_slot = window.lock.lock().unwrap_or_else(PoisonError::into_inner);
-                *lock_slot = Arc::downgrade(&guard);
-                // whatever earlier parts reported is settled: unrecorded parts are planned again
-                lock(&window.state).results.clear();
-                guard
-            }
-        };
-        // taken before the plan, so a delete from here on cannot slip past the upload
-        let node_cancel = self.node_cancel(id);
-        if !node_cancel.is_cancelled() {
-            let busy = lock(&window.state).in_flight.clone();
-            let room = self
-                .inner
-                .cfg
-                .max_remote_concurrency
-                .max(1)
-                .saturating_sub(busy.len());
-            if let Some(plan) = self.plan_parts(id, keep, &busy, room)? {
-                let mut state = lock(&window.state);
-                for idx in plan.parts {
-                    state.in_flight.insert(idx);
-                    let (volume, node, node_cancel) =
-                        (self.clone(), plan.node.clone(), node_cancel.clone());
-                    let (window, held) = (window.clone(), held.clone());
-                    let (epoch, publication_id) = (plan.epoch, plan.publication_id);
-                    tokio::spawn(async move {
-                        let r = volume
-                            .spill_part(id, node, idx, epoch, publication_id, node_cancel)
-                            .await;
-                        {
-                            let mut state = lock(&window.state);
-                            state.in_flight.remove(&idx);
-                            state.results.push_back(r);
-                        }
-                        window.done.notify_waiters();
-                        drop(held);
-                    });
-                }
-            }
-        }
-        drop(held);
         loop {
             let notified = window.done.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // a part that finished meanwhile already made room
+            if let Some(r) = lock(&window.state).results.pop_front() {
+                return r;
+            }
+            let next_start = self.top_up_window(id, keep, &window).await?;
             {
                 let mut state = lock(&window.state);
                 if let Some(r) = state.results.pop_front() {
@@ -299,8 +256,112 @@ impl<S: RemoteStorage> Volume<S> {
                     return Ok(Spilled::Nothing);
                 }
             }
-            notified.await;
+            match next_start {
+                Some(wait) => {
+                    let _ = tokio::time::timeout(wait, notified).await;
+                }
+                None => notified.await,
+            }
         }
+    }
+
+    /// Start what [`Volume::part_starts`] allows of the file's complete parts in the writer's
+    /// window. Returns how long until another part may start, if one is waiting for that.
+    async fn top_up_window(
+        &self,
+        id: NodeId,
+        keep: &[u64],
+        window: &Arc<SpillWindow>,
+    ) -> Result<Option<Duration>> {
+        let held = window
+            .lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        let held = match held {
+            Some(held) => held,
+            None => {
+                let guard = Arc::new(self.upload_lock(id).lock_owned().await);
+                *window.lock.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Arc::downgrade(&guard);
+                guard
+            }
+        };
+        // taken before the plan, so a delete from here on cannot slip past the upload
+        let node_cancel = self.node_cancel(id);
+        if node_cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let (busy, last_start) = {
+            let state = lock(&window.state);
+            (state.in_flight.clone(), state.last_start)
+        };
+        let (allowed, wait) = self.part_starts(busy.len(), last_start);
+        let Some(plan) = self.plan_parts(id, keep, &busy, allowed)? else {
+            // nothing may start yet: look again when something may
+            return Ok(if allowed == 0 { wait } else { None });
+        };
+        let mut state = lock(&window.state);
+        for idx in plan.parts {
+            state.in_flight.insert(idx);
+            state.last_start = Some(Instant::now());
+            let (volume, node, node_cancel) =
+                (self.clone(), plan.node.clone(), node_cancel.clone());
+            let (window, held) = (window.clone(), held.clone());
+            let (epoch, publication_id) = (plan.epoch, plan.publication_id);
+            tokio::spawn(async move {
+                let r = volume
+                    .spill_part(id, node, idx, epoch, publication_id, node_cancel)
+                    .await;
+                {
+                    let mut state = lock(&window.state);
+                    state.in_flight.remove(&idx);
+                    state.results.push_back(r);
+                }
+                window.done.notify_waiters();
+                drop(held);
+            });
+        }
+        Ok(wait.or_else(|| self.part_starts(state.in_flight.len(), state.last_start).1))
+    }
+
+    /// How many more parts may start now with `in_flight` on the network, the last one started
+    /// at `last_start`, and how long until one more may if none may now. Parts started together
+    /// finish together (each spreads its chunks over every connection), and then the link idles
+    /// through their common tail, publication and journal write. So once the time a part takes
+    /// is known, starts are spaced by that time over the concurrency: the parts in flight then
+    /// keep the connections busy while one of them finishes.
+    fn part_starts(
+        &self,
+        in_flight: usize,
+        last_start: Option<Instant>,
+    ) -> (usize, Option<Duration>) {
+        let max = self.inner.cfg.max_remote_concurrency.max(1);
+        let room = max.saturating_sub(in_flight);
+        let millis = self.inner.part_millis.load(Ordering::Relaxed);
+        if room == 0 {
+            return (0, None);
+        }
+        if millis == 0 {
+            return (room, None); // nothing measured yet
+        }
+        let Some(last) = last_start.filter(|_| in_flight > 0) else {
+            return (1, None);
+        };
+        let gap = Duration::from_millis(millis / max as u64);
+        match gap.checked_sub(last.elapsed()) {
+            Some(wait) if !wait.is_zero() => (0, Some(wait)),
+            _ => (1, None),
+        }
+    }
+
+    /// Keep a running average of how long a whole part takes on the network.
+    fn note_part_time(&self, took: Duration) {
+        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX).max(1);
+        let avg = &self.inner.part_millis;
+        let old = avg.load(Ordering::Relaxed);
+        let new = if old == 0 { ms } else { (old * 3 + ms) / 4 };
+        avg.store(new, Ordering::Relaxed);
     }
 
     fn spill_window(&self, id: NodeId) -> Arc<SpillWindow> {
@@ -323,22 +384,26 @@ impl<S: RemoteStorage> Volume<S> {
         node_cancel: Arc<CancellationToken>,
         stop: &CancellationToken,
     ) -> Result<Spilled> {
-        let max = self.inner.cfg.max_remote_concurrency.max(1);
         let mut set = tokio::task::JoinSet::new();
         let mut busy = HashSet::new();
+        let mut last_start = None;
         let mut outcome = Spilled::Nothing;
         let mut failure = None;
         let mut superseded = false;
         loop {
+            let mut next_start = None;
             if failure.is_none()
                 && !superseded
                 && !stop.is_cancelled()
                 && !node_cancel.is_cancelled()
             {
-                match self.plan_parts(id, keep, &busy, max - busy.len()) {
+                let (allowed, wait) = self.part_starts(busy.len(), last_start);
+                next_start = wait;
+                match self.plan_parts(id, keep, &busy, allowed) {
                     Ok(Some(plan)) => {
                         for idx in plan.parts {
                             busy.insert(idx);
+                            last_start = Some(Instant::now());
                             let (volume, node, node_cancel) =
                                 (self.clone(), plan.node.clone(), node_cancel.clone());
                             let (epoch, publication_id) = (plan.epoch, plan.publication_id);
@@ -349,14 +414,23 @@ impl<S: RemoteStorage> Volume<S> {
                                 (idx, r)
                             });
                         }
+                        next_start = next_start.or(self.part_starts(busy.len(), last_start).1);
                     }
+                    Ok(None) if allowed > 0 => next_start = None,
                     Ok(None) => {}
                     Err(e) => {
                         failure.get_or_insert(e);
                     }
                 }
             }
-            let Some(done) = set.join_next().await else {
+            let done = match next_start {
+                Some(wait) => match tokio::time::timeout(wait, set.join_next()).await {
+                    Ok(done) => done,
+                    Err(_) => continue, // time for the next part to start
+                },
+                None => set.join_next().await,
+            };
+            let Some(done) = done else {
                 break;
             };
             match done {
@@ -436,6 +510,7 @@ impl<S: RemoteStorage> Volume<S> {
             .acquire()
             .await
             .map_err(|_| CoreError::Cancelled)?;
+        let started = Instant::now();
         self.inner.db.tx_durable(|c| {
             c.execute(
                 "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
@@ -494,6 +569,7 @@ impl<S: RemoteStorage> Volume<S> {
             return Err(CoreError::Integrity("the part stream ended early".into()));
         }
         self.hook("spill.sent");
+        self.note_part_time(started.elapsed());
         // Record the part and, only if nothing changed it meanwhile, forget its blocks'
         // residency in one durable transaction; the bytes go afterwards.
         let st = lock(&guard);

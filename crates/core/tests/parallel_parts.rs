@@ -158,3 +158,47 @@ async fn a_finished_part_makes_room_for_the_next_one_without_waiting_for_the_oth
         bytes(0, 16 * 1024)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn once_a_part_time_is_known_part_starts_are_spread_out() {
+    // Parts started together finish together, and the link then idles through their common
+    // tail; spaced starts keep the other parts on the network while one finishes.
+    let fx = Fx::with_config(config_for(8, 4));
+    fx.storage.set_latency(Duration::from_millis(400));
+    let writer = spawn_writer(&fx, 32 * 1024);
+    let began = std::time::Instant::now();
+    let mut starts = Vec::new();
+    let mut seen = 0;
+    while !writer.is_finished() {
+        let now = fx.storage.calls(Op::Put);
+        for _ in seen..now {
+            starts.push(began.elapsed());
+        }
+        seen = now;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    writer.await.unwrap().unwrap();
+    // the first parts start together: nothing was measured yet
+    let later: Vec<Duration> = starts
+        .into_iter()
+        .filter(|t| *t > Duration::from_millis(1000))
+        .collect();
+    assert!(
+        later.len() >= 8,
+        "too few parts after the first round: {later:?}"
+    );
+    // three starts in a row are never bunched (the sampling above may lag a little under load,
+    // so two starts can look closer than they were)
+    let closest = later.windows(3).map(|w| w[2] - w[0]).min().unwrap();
+    assert!(
+        closest >= Duration::from_millis(30),
+        "parts still start in bunches: {later:?}"
+    );
+    fx.storage.set_latency(Duration::ZERO);
+    fx.upload_all().await;
+    let h = fx.vol.open_file("/copy").unwrap();
+    assert_eq!(
+        fx.vol.read(h, 0, 32 * 1024).await.unwrap(),
+        bytes(0, 32 * 1024)
+    );
+}
