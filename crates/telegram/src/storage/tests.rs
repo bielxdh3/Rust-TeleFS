@@ -752,3 +752,26 @@ async fn stalls_are_logged_with_what_stalled() {
     assert!(text.contains("publication tfspub"), "{text}");
     assert!(text.contains("get_message got no answer"), "{text}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_publication_whose_answer_never_came_is_confirmed_once() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.never_answer_next_send_document();
+    t.duplicate_reused_random_ids();
+
+    let remote = tokio::time::timeout(Duration::from_secs(600), s.put_part(100, &data(100)[..]))
+        .await
+        .expect("the part must be confirmed, not left in flight")
+        .unwrap();
+
+    let (published_channel, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(published_channel, channel);
+    assert_eq!(
+        t.message_ids(channel.id),
+        vec![message_id],
+        "one document, not two"
+    );
+    assert_eq!(t.document_bytes(channel.id, message_id).unwrap(), data(100));
+    assert_eq!(t.calls("find_document_by_marker"), 1);
+}

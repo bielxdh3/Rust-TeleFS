@@ -289,6 +289,15 @@ where
     Ok(messages)
 }
 
+/// The id Telegram gave the message sent with `random_id`: the answer ties the two together in
+/// an UpdateMessageID, so another message in the same answer is never taken for ours.
+fn sent_message_id(updates: &[tl::enums::Update], random_id: i64) -> Option<i32> {
+    updates.iter().find_map(|u| match u {
+        tl::enums::Update::MessageId(m) if m.random_id == random_id => Some(m.id),
+        _ => None,
+    })
+}
+
 fn updates_list(u: tl::enums::Updates) -> Vec<tl::enums::Update> {
     match u {
         tl::enums::Updates::Updates(u) => u.updates,
@@ -1010,13 +1019,22 @@ impl Transport for GrammersTransport {
             })
             .await
             .map_err(map_err)?;
-        updates_list(updates)
+        let updates = updates_list(updates);
+        let sent = sent_message_id(&updates, up.random_id);
+        updates
             .into_iter()
             .find_map(|u| match u {
-                tl::enums::Update::NewChannelMessage(m) => message_from(m.message),
+                tl::enums::Update::NewChannelMessage(m) => {
+                    message_from(m.message).filter(|message| match sent {
+                        Some(id) => message.id == id,
+                        None => message.text == up.caption,
+                    })
+                }
                 _ => None,
             })
-            .ok_or_else(|| other("sendMedia returned no message"))
+            // An answer that names no message of ours (or names another one) counts as lost: the
+            // publication is sent again with the same random_id and found by RANDOM_ID_DUPLICATE.
+            .ok_or_else(|| TgError::Io("sendMedia answer named no message of ours".into()))
     }
 
     async fn send_text(&self, channel: ChannelRef, text: &str) -> TgResult<Message> {
@@ -1464,5 +1482,24 @@ mod tests {
             },
         )));
         assert_eq!(e, TgError::rpc(420, "FLOOD_WAIT", Some(31)));
+    }
+}
+
+#[cfg(test)]
+mod sent_message_tests {
+    use super::*;
+
+    #[test]
+    fn the_sent_message_is_the_one_tied_to_our_random_id_not_the_first_one_in_the_answer() {
+        let ours = tl::enums::Update::MessageId(tl::types::UpdateMessageId {
+            id: 12,
+            random_id: 7,
+        });
+        let other = tl::enums::Update::MessageId(tl::types::UpdateMessageId {
+            id: 11,
+            random_id: 6,
+        });
+        assert_eq!(sent_message_id(&[other.clone(), ours], 7), Some(12));
+        assert_eq!(sent_message_id(&[other], 7), None);
     }
 }
