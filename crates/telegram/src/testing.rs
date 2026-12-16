@@ -51,6 +51,8 @@ struct Inner {
     /// bytes per second each can send; a connection sends one chunk at a time.
     lanes: Vec<Arc<tokio::sync::Mutex<()>>>,
     lane_bytes_per_sec: u64,
+    /// Bytes of file chunks accepted so far.
+    saved_bytes: u64,
     send_document_response_delay: std::time::Duration,
     lose_next_send_document_response: bool,
     duplicate_reused_random_ids: bool,
@@ -210,6 +212,11 @@ impl FakeTransport {
 
     pub fn calls(&self, op: &'static str) -> u64 {
         self.g().calls.get(op).copied().unwrap_or(0)
+    }
+
+    /// Bytes of file chunks the fake accepted so far (a chunk counts once it was sent).
+    pub fn saved_bytes(&self) -> u64 {
+        self.g().saved_bytes
     }
 
     pub fn in_flight(&self, op: &'static str) -> u64 {
@@ -587,11 +594,9 @@ impl Transport for FakeTransport {
         if part >= total_parts || u64::from(total_parts) > ranges::MAX_PARTS_PREMIUM {
             return Err(rpc(400, "FILE_PART_INVALID"));
         }
-        self.g()
-            .parts
-            .entry(file_id)
-            .or_default()
-            .insert(part, bytes);
+        let mut g = self.g();
+        g.saved_bytes += bytes.len() as u64;
+        g.parts.entry(file_id).or_default().insert(part, bytes);
         Ok(())
     }
 

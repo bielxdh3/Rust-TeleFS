@@ -281,7 +281,7 @@ impl<S: RemoteStorage> Volume<S> {
         let remote_len = len + len.div_ceil(bs) * overhead;
         let _permit = self
             .inner
-            .remote
+            .uploads
             .acquire()
             .await
             .map_err(|_| CoreError::Cancelled)?;

@@ -102,3 +102,30 @@ async fn parallel_parts_still_make_the_exact_file() {
     let got = fx.vol.read(h, 0, total as usize + 10).await.unwrap();
     assert_eq!(got, bytes(0, total as usize));
 }
+
+#[tokio::test]
+async fn reads_of_other_files_are_not_starved_by_parts_in_flight() {
+    let mut cfg = config_for(8, 4);
+    cfg.read_cache = false;
+    let fx = Fx::with_config(cfg);
+    let old = bytes(7, 3000);
+    fx.put_file("/old", &old).await;
+    fx.upload_all().await;
+    let gets = fx.storage.calls(Op::Get);
+    fx.storage.close_gate(Op::Put);
+    let writer = spawn_writer(&fx, 16 * 1024);
+    wait_until(|| fx.storage.max_in_flight(Op::Put) >= 4).await;
+    // every part upload is stuck on the network: a read must still get through at once
+    let h = fx.vol.open_file("/old").unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(2), fx.vol.read(h, 0, 3000)).await;
+    fx.storage.open_gate(Op::Put);
+    assert_eq!(
+        read.expect("the read waited for the part uploads").unwrap(),
+        old
+    );
+    assert!(
+        fx.storage.calls(Op::Get) > gets,
+        "the read did not go to the remote"
+    );
+    writer.await.unwrap().unwrap();
+}

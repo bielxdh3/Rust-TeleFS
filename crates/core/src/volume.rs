@@ -307,7 +307,11 @@ struct Inner<S> {
     /// Cancelled when the node is deleted or replaced, so an upload of its parts that is in
     /// flight stops at once instead of finishing a part nobody wants.
     node_cancels: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
+    /// Remote reads and deletes.
     remote: Semaphore,
+    /// Part uploads, apart from `remote`: parts take a long time each, and when they held the
+    /// same slots a read of any other file waited for whole parts to finish.
+    uploads: Semaphore,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
@@ -469,6 +473,7 @@ impl<S: RemoteStorage> Volume<S> {
                 queue,
                 storage,
                 remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
+                uploads: Semaphore::new(cfg.max_remote_concurrency.max(1)),
                 recent_runs: Mutex::default(),
                 cfg,
                 cipher,
@@ -1355,7 +1360,7 @@ impl<S: RemoteStorage> Volume<S> {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
                     }
-                    permit = self.inner.remote.acquire() => {
+                    permit = self.inner.uploads.acquire() => {
                         permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
@@ -1527,7 +1532,7 @@ impl<S: RemoteStorage> Volume<S> {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
                     }
-                    permit = self.inner.remote.acquire() => {
+                    permit = self.inner.uploads.acquire() => {
                         permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
