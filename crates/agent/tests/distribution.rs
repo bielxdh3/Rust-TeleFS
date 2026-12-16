@@ -124,6 +124,8 @@ fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
         .0;
     assert!(autostart.contains("WriteRegStr HKCU"));
     assert!(autostart.contains("telefs.exe"));
+    // A sign-in start must open TeleFS hidden in the tray, never as a window.
+    assert!(autostart.contains(r#"'"$INSTDIR\telefs.exe" --background'"#));
     assert!(!autostart.contains("Section /o"));
 
     let clear_unchecked = installer
