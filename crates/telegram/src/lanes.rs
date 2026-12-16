@@ -47,23 +47,71 @@ const FAILURE_FLOOR: usize = 2;
 /// Errors this close after a decrease belong to the same reset burst and do not halve again.
 const ONE_BURST: Duration = Duration::from_secs(5);
 
-/// Two main-connection stalls this close together mean the connection is stuck, not slow.
+/// Two main-connection stall episodes this close together mean the connection is stuck, not slow.
 const STALL_PAIR: Duration = Duration::from_secs(120);
 
-/// Remembers the last main-connection stall, so a second one soon after can ask for a rebuild.
+/// Stalls this close to the start of an episode are the same episode: one network freeze makes
+/// every request in flight time out together.
+const SAME_EPISODE: Duration = Duration::from_secs(10);
+
+/// A stall this soon after a rebuild means the rebuild did not help.
+const REBUILD_GRACE: Duration = Duration::from_secs(60);
+
+/// What a main-connection stall means for the connection.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StallVerdict {
+    /// The first of an episode, or one more request of an episode already counted.
+    Noted,
+    /// A second, separate episode soon after the first: drop the connection and reconnect.
+    Rebuild,
+    /// A stall soon after a rebuild: the new connection is stuck too (the pool may be hung
+    /// while reconnecting). Drop it again and say so loudly.
+    StillStuck,
+}
+
+#[derive(Default)]
+struct StallState {
+    episode: Option<Instant>,
+    rebuilt: Option<Instant>,
+}
+
+/// Counts distinct main-connection stall episodes, so a freeze that times out many requests at
+/// once is not mistaken for several failures.
 #[derive(Default)]
 pub struct StallWatch {
-    last: Mutex<Option<Instant>>,
+    state: Mutex<StallState>,
 }
 
 impl StallWatch {
-    /// Record a stall at `now`. True when it is the second one within two minutes; the pair is
-    /// then forgotten, so a third stall starts over.
-    pub fn second_in_a_row(&self, now: Instant) -> bool {
-        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        let second = last.is_some_and(|prev| now.saturating_duration_since(prev) <= STALL_PAIR);
-        *last = if second { None } else { Some(now) };
-        second
+    /// Record a stall at `now`.
+    pub fn episode(&self, now: Instant) -> StallVerdict {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let since = |earlier: Instant| now.saturating_duration_since(earlier);
+        if state
+            .episode
+            .is_some_and(|start| since(start) < SAME_EPISODE)
+        {
+            return StallVerdict::Noted;
+        }
+        if state.rebuilt.is_some_and(|at| since(at) <= REBUILD_GRACE) {
+            *state = StallState {
+                episode: Some(now),
+                rebuilt: Some(now),
+            };
+            return StallVerdict::StillStuck;
+        }
+        if state
+            .episode
+            .is_some_and(|start| since(start) <= STALL_PAIR)
+        {
+            *state = StallState {
+                episode: Some(now),
+                rebuilt: Some(now),
+            };
+            return StallVerdict::Rebuild;
+        }
+        state.episode = Some(now);
+        StallVerdict::Noted
     }
 }
 

@@ -612,13 +612,22 @@ impl Transport for GrammersTransport {
     }
 
     fn main_call_stalled(&self) {
-        if self.main_stalls.second_in_a_row(std::time::Instant::now()) {
-            // Dropping the connection makes the next request open a fresh one.
-            let home = self.session.data().home_dc;
-            tracing::warn!(
-                "main connection stalled twice within two minutes; dropping it (dc {home}) to reconnect"
-            );
-            self.pool.thin.disconnect_from_dc(home);
+        let home = self.session.data().home_dc;
+        match self.main_stalls.episode(std::time::Instant::now()) {
+            crate::lanes::StallVerdict::Noted => {}
+            crate::lanes::StallVerdict::Rebuild => {
+                // Dropping the connection makes the next request open a fresh one.
+                tracing::warn!(
+                    "main connection stalled in two separate episodes within two minutes; dropping it (dc {home}) to reconnect"
+                );
+                self.pool.thin.disconnect_from_dc(home);
+            }
+            crate::lanes::StallVerdict::StillStuck => {
+                tracing::warn!(
+                    "main connection stalled again right after a rebuild (dc {home}); the sender pool may be stuck reconnecting. Dropping it again"
+                );
+                self.pool.thin.disconnect_from_dc(home);
+            }
         }
     }
 

@@ -143,14 +143,55 @@ fn a_clean_window_after_a_reset_can_grow_from_the_reduced_pool() {
 }
 
 #[test]
-fn a_second_main_stall_soon_after_the_first_asks_for_a_rebuild() {
+fn stalls_of_one_freeze_are_one_episode_and_two_episodes_ask_for_a_rebuild() {
     let watch = StallWatch::default();
     let now = Instant::now();
-    assert!(!watch.second_in_a_row(now));
-    assert!(watch.second_in_a_row(now + Duration::from_secs(5)));
-    assert!(
-        !watch.second_in_a_row(now + Duration::from_secs(3600)),
-        "a stall long after the pair starts over"
+    // eight requests time out together: one episode, no rebuild
+    for i in 0..8 {
+        assert_eq!(
+            watch.episode(now + Duration::from_millis(100 * i)),
+            StallVerdict::Noted
+        );
+    }
+    // a separate episode 30 s later: rebuild
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(30)),
+        StallVerdict::Rebuild
+    );
+    // its own burst of timeouts does not count again
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(31)),
+        StallVerdict::Noted
+    );
+}
+
+#[test]
+fn a_stall_long_after_the_first_episode_starts_over() {
+    let watch = StallWatch::default();
+    let now = Instant::now();
+    assert_eq!(watch.episode(now), StallVerdict::Noted);
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(3600)),
+        StallVerdict::Noted
+    );
+}
+
+#[test]
+fn a_stall_soon_after_a_rebuild_says_the_new_connection_is_stuck_too() {
+    let watch = StallWatch::default();
+    let now = Instant::now();
+    assert_eq!(watch.episode(now), StallVerdict::Noted);
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(20)),
+        StallVerdict::Rebuild
+    );
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(50)),
+        StallVerdict::StillStuck
+    );
+    assert_eq!(
+        watch.episode(now + Duration::from_secs(1000)),
+        StallVerdict::Noted
     );
 }
 
