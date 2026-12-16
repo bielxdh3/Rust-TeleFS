@@ -71,7 +71,6 @@ impl fmt::Debug for SecretText {
 pub enum Page {
     #[default]
     Drives,
-    Transfers,
     Uploads,
     Backup,
     Settings,
@@ -79,9 +78,8 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 5] = [
         Page::Drives,
-        Page::Transfers,
         Page::Uploads,
         Page::Backup,
         Page::Settings,
@@ -91,7 +89,6 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Drives => "Drives",
-            Page::Transfers => "Transfers",
             Page::Uploads => "Uploads",
             Page::Backup => "Sync & backup",
             Page::Settings => "Settings",

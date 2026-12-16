@@ -45,6 +45,38 @@ impl Fx {
 }
 
 #[test]
+fn a_staged_file_with_parts_on_the_wire_counts_as_uploading() {
+    // The file is still open for writing (state `staged`), but one of its parts is already dispatched.
+    let f = fx(Duration::ZERO, 3);
+    let sending = f.node("windows.iso", 100);
+    let idle = f.node("idle.txt", 10);
+    f.db.tx(|c| Queue::stage_tx(c, sending)).unwrap();
+    f.db.tx(|c| Queue::stage_tx(c, idle)).unwrap();
+    f.db.with(|c| {
+        c.execute(
+            "UPDATE upload_jobs SET upload_id = zeroblob(16) WHERE node = ?1",
+            [sending],
+        )?;
+        c.execute(
+            "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
+             SELECT zeroblob(16), zeroblob(16), j.node, n.version + 1, 0, 0, 5, 5, 0, 1
+             FROM upload_jobs j JOIN nodes n ON n.id = j.node WHERE j.node = ?1",
+            [sending],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let s = f.q.stats().unwrap();
+
+    assert_eq!(
+        (s.staged, s.queued, s.uploading),
+        (1, 0, 1),
+        "the dispatched file is sending; only the idle file still waits"
+    );
+}
+
+#[test]
 fn staged_job_is_not_claimable_until_promoted() {
     let f = fx(Duration::ZERO, 3);
     let n = f.node("a", 10);
