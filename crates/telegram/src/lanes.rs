@@ -13,8 +13,9 @@ pub const UPLOAD_CHUNKS_IN_FLIGHT_PER_PART: usize = 8;
 /// How long a connection-level error parks the connection that returned it.
 const CONNECTION_ERROR_PARK: Duration = Duration::from_secs(5);
 
-/// Longest a flood wait parks a connection (the wait itself is Telegram's).
-const MAX_PARK: Duration = Duration::from_secs(300);
+/// Longest a flood wait pauses a connection. Telegram's wait is honoured in full; this only
+/// keeps `now + wait` far from overflowing an `Instant` (a flood wait is a `u32` of seconds).
+const MAX_PARK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// How long one upload chunk may go without an answer before its connection is parked and the
 /// chunk goes to another one. Shorter than the storage chunk timeout, so the stuck connection is
@@ -210,6 +211,9 @@ impl StallWatch {
 pub struct LaneBoard {
     /// `parked[lane]` is when the connection is free again; index 0 is never set.
     parked: Mutex<Vec<Option<Instant>>>,
+    /// A flood wait whose scope is unknown (per connection, per account, per method) pauses
+    /// every connection, the main one included, until this instant.
+    paused_until: Mutex<Option<Instant>>,
     connections: AtomicUsize,
     max_connections: usize,
 }
@@ -220,6 +224,7 @@ impl LaneBoard {
         let max_connections = extra.saturating_add(1).clamp(1, MAX_UPLOAD_CONNECTIONS);
         Self {
             parked: Mutex::new(vec![None; max_connections]),
+            paused_until: Mutex::new(None),
             connections: AtomicUsize::new(INITIAL_UPLOAD_CONNECTIONS.min(max_connections)),
             max_connections,
         }
@@ -257,6 +262,36 @@ impl LaneBoard {
         if let Some(slot) = parked.get_mut(lane) {
             *slot = Some(slot.map_or(until, |old| old.max(until)));
         }
+    }
+
+    /// Pause every connection until `until`; a later call never shortens an earlier pause.
+    pub fn pause_all(&self, until: Instant) {
+        let mut paused = self
+            .paused_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *paused = Some(paused.map_or(until, |old| old.max(until)));
+    }
+
+    /// How much of the shared pause is left at `now`.
+    pub fn pause_left(&self, now: Instant) -> Option<Duration> {
+        let until = (*self
+            .paused_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner))?;
+        until.checked_duration_since(now).filter(|d| !d.is_zero())
+    }
+
+    /// While the shared pause lasts, the flood wait that remains (rounded up to whole seconds)
+    /// to answer in place of a request: nothing is sent before the deadline.
+    pub fn pause_error(&self, now: Instant) -> Option<TgError> {
+        let left = self.pause_left(now)?;
+        let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+        Some(TgError::rpc(
+            420,
+            "FLOOD_WAIT",
+            Some(secs.min(u64::from(u32::MAX)) as u32),
+        ))
     }
 
     /// How many active connections are parked at `now`.
@@ -414,9 +449,31 @@ pub fn log_connection_change(old: usize, new: usize, reason: &str) {
     tracing::info!("upload connections {old} -> {new}: {reason}");
 }
 
+/// The sender that really carries a chunk planned for `lane`, given how many upload senders
+/// exist (`None`: the session has no key to make them with). A chunk that falls back to the
+/// main connection must be counted, parked and judged as the main connection's.
+pub fn effective_lane(lane: usize, senders: Option<usize>) -> usize {
+    match senders {
+        Some(n) if lane <= n => lane,
+        _ => 0,
+    }
+}
+
+/// How long a failure of a chunk on `lane` parks that connection: `None` when it must reach
+/// the caller (the main connection cannot be parked, and a rejected chunk is not about the
+/// connection).
+pub fn on_chunk_failure(lane: usize, error: &TgError) -> Option<Duration> {
+    if lane == 0 { None } else { park_for(error) }
+}
+
 /// How long an error parks the connection it happened on, or `None` when it is not about the
 /// connection (a rejected chunk, say) and must surface as usual.
 pub fn park_for(error: &TgError) -> Option<Duration> {
+    flood_wait(error).or_else(|| matches!(error, TgError::Io(_)).then_some(CONNECTION_ERROR_PARK))
+}
+
+/// The wait a FLOOD_WAIT asks for, in full (Telegram's wait is never shortened).
+pub fn flood_wait(error: &TgError) -> Option<Duration> {
     match error {
         TgError::Rpc {
             code: 420,
@@ -425,7 +482,6 @@ pub fn park_for(error: &TgError) -> Option<Duration> {
         } if name == "FLOOD_WAIT" => {
             Some(Duration::from_secs(u64::from(value.unwrap_or(5))).min(MAX_PARK))
         }
-        TgError::Io(_) => Some(CONNECTION_ERROR_PARK),
         _ => None,
     }
 }
