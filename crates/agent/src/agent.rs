@@ -3016,11 +3016,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 mode,
                 buffer_limit_mb,
             } => {
+                let cap = telefs_ipc::write_buffer::machine_cap_mb();
                 if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(&buffer_limit_mb) {
                     return Err(err(
                         ErrorCode::BadRequest,
                         format!(
                             "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB."
+                        ),
+                    ));
+                }
+                if buffer_limit_mb > cap {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "RAM write buffer cannot be above {cap} MB: 20% of this PC's memory."
                         ),
                     ));
                 }

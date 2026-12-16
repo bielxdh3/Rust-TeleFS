@@ -7,10 +7,8 @@ use telefs_core::cache::Cache;
 use telefs_core::crypto::KeyStore;
 use telefs_core::db::Db;
 use telefs_core::error::{CoreError, Result as CoreResult};
-use telefs_ipc::protocol::{
-    DEFAULT_SNAPSHOT_INTERVAL_SECS, DEFAULT_WRITE_BUFFER_MB, DriveOptions, MAX_WRITE_BUFFER_MB,
-    MIN_WRITE_BUFFER_MB, WriteMode,
-};
+use telefs_ipc::protocol::{DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, WriteMode};
+use telefs_ipc::write_buffer::{MIGRATION_MARKER, default_mb, effective_mb, machine_cap_mb};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute};
 
 fn default_snapshot_interval_secs() -> u64 {
@@ -136,11 +134,16 @@ pub fn volume_config(
     root: &Path,
     drive_id: &str,
 ) -> telefs_core::volume::VolumeConfig {
+    let cache_dir = cache_dir_for_drive(options, root, drive_id);
     telefs_core::volume::VolumeConfig {
         cache_limit: options.cache_limit,
         staging_limit: Some(staging_limit(options.cache_limit)),
         read_cache: options.read_cache,
-        cache_dir: Some(cache_dir_for_drive(options, root, drive_id)),
+        cache_dir: Some(cache_dir.clone()),
+        disk_free_reserve_percent: DISK_FREE_RESERVE_PERCENT,
+        free_space: Some(telefs_core::volume::FreeSpace::new(move || {
+            disk_space(&cache_dir)
+        })),
         sparse: Some(telefs_sparse::platform()),
         boot_id: telefs_boot::current_boot_id(),
         ..Default::default()
@@ -157,7 +160,7 @@ impl Default for WriteSettings {
     fn default() -> Self {
         Self {
             mode: WriteMode::SaferPowerLoss,
-            buffer_limit_mb: DEFAULT_WRITE_BUFFER_MB,
+            buffer_limit_mb: default_mb(machine_cap_mb()),
         }
     }
 }
@@ -181,17 +184,29 @@ impl Default for UiWriteSettings {
 
 /// The UI settings file is the persistent source for the global write mode.
 pub fn load_write_settings(path: &Path) -> WriteSettings {
+    load_write_settings_for(path, machine_cap_mb())
+}
+
+/// [`load_write_settings`] for a PC whose RAM buffer may be at most `cap_mb`. The old 256 MiB
+/// default moves up to the new default until the migration marker next to the file exists; a
+/// value above the cap is brought down to it.
+pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> WriteSettings {
+    let fresh = WriteSettings {
+        buffer_limit_mb: default_mb(cap_mb),
+        ..WriteSettings::default()
+    };
     let Ok(bytes) = std::fs::read(path) else {
-        return WriteSettings::default();
+        return fresh;
     };
     let Ok(settings) = serde_json::from_slice::<UiWriteSettings>(&bytes) else {
-        return WriteSettings::default();
+        return fresh;
     };
+    let migrated = path
+        .parent()
+        .is_some_and(|dir| dir.join(MIGRATION_MARKER).exists());
     WriteSettings {
         mode: settings.write_mode,
-        buffer_limit_mb: settings
-            .write_buffer_mb
-            .clamp(MIN_WRITE_BUFFER_MB, MAX_WRITE_BUFFER_MB),
+        buffer_limit_mb: effective_mb(settings.write_buffer_mb, migrated, cap_mb),
     }
 }
 
@@ -202,11 +217,33 @@ pub fn apply_write_settings(cfg: &mut telefs_core::volume::VolumeConfig, setting
     }
 }
 
-/// Share of the cache the durable write queue may use: half of it, between 4 MiB and 2 GiB. A
-/// file of any size goes through a queue of this size: complete parts are uploaded while the
-/// file is still being written and their local bytes are released once confirmed.
+/// The durable write queue may use the whole cache; what really stops it is the free-space
+/// reserve of the cache disk (see [`DISK_FREE_RESERVE_PERCENT`]). A file of any size goes through
+/// it: complete parts are uploaded while the file is still being written and their local bytes
+/// are released once confirmed.
 pub fn staging_limit(cache_limit: u64) -> u64 {
-    (cache_limit / 2).clamp(4 << 20, 2 << 30)
+    cache_limit
+}
+
+/// Dirty data on disk may fill the cache folder's disk until this share of it is free.
+pub const DISK_FREE_RESERVE_PERCENT: u8 = 10;
+
+/// `(free, total)` bytes of the disk holding `path` (or its nearest existing parent).
+#[cfg(windows)]
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let existing = path.ancestors().find(|p| p.exists())?;
+    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut free, mut total, mut total_free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated and the three outputs are valid u64 locations.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut total_free) };
+    (ok != 0 && total > 0).then_some((free, total))
+}
+
+#[cfg(not(windows))]
+pub fn disk_space(_path: &Path) -> Option<(u64, u64)> {
+    None
 }
 
 /// New drive id: 16 random bytes in lowercase hex (valid per `valid_drive_id`).

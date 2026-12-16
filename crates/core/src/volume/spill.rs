@@ -135,7 +135,7 @@ impl<S: RemoteStorage> Volume<S> {
         }
         // 4. uploads under way (here or elsewhere) will free space
         let q = self.inner.queue.stats()?;
-        if q.queued + q.uploading > 0 && wait.wait().await {
+        if (q.queued + q.uploading > 0 || self.inner.cache.at_disk_reserve()) && wait.wait().await {
             return Ok(());
         }
         Err(CoreError::NoSpace)

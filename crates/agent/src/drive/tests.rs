@@ -109,7 +109,7 @@ fn old_settings_keep_disk_staging_and_invalid_ram_limits_are_clamped() {
     .unwrap();
     let settings = load_write_settings(&settings_path);
     assert_eq!(settings.mode, WriteMode::SaferPowerLoss);
-    assert_eq!(settings.buffer_limit_mb, MAX_WRITE_BUFFER_MB);
+    assert_eq!(settings.buffer_limit_mb, machine_cap_mb());
 
     let drive = rec("safe-mode");
     let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
