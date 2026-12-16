@@ -6,7 +6,7 @@ use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
 use crate::transport::*;
 use grammers_client::client::{LoginToken as CodeToken, PasswordToken};
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::{InvocationError, SenderPool, SenderPoolFatHandle};
+use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, SenderPoolFatHandle};
 use grammers_session::types::{
     ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
 };
@@ -298,6 +298,16 @@ fn sent_message_id(updates: &[tl::enums::Update], random_id: i64) -> Option<i32>
     })
 }
 
+/// Settings of the upload connections. The library's own retry would swallow the first reset
+/// (it sleeps a second and sends the request again), so the pool controller would never see it;
+/// here errors come straight back and the lane is parked and the pool halved.
+pub fn upload_connection_params() -> ConnectionParams {
+    ConnectionParams {
+        retry_policy: Box::new(grammers_mtsender::NoRetries),
+        ..Default::default()
+    }
+}
+
 fn updates_list(u: tl::enums::Updates) -> Vec<tl::enums::Update> {
     match u {
         tl::enums::Updates::Updates(u) => u.updates,
@@ -495,7 +505,11 @@ impl GrammersTransport {
                 runner,
                 handle,
                 mut updates,
-            } = SenderPool::new(session.clone(), self.api_id);
+            } = SenderPool::with_configuration(
+                session.clone(),
+                self.api_id,
+                upload_connection_params(),
+            );
             tokio::spawn(runner.run());
             // the pool's update channel is bounded: it must always be drained
             tokio::spawn(async move { while updates.recv().await.is_some() {} });
@@ -534,7 +548,11 @@ impl GrammersTransport {
             && let Some((old, new)) = self.upload_control.failed()
         {
             self.lanes.set_connections(new);
-            crate::lanes::log_connection_change(old, new, &format!("{error}"));
+            crate::lanes::log_connection_change(
+                old,
+                new,
+                &format!("{error}; no growth for {:?}", crate::lanes::GROWTH_COOLDOWN),
+            );
         }
     }
 

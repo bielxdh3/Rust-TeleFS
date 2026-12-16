@@ -36,6 +36,10 @@ pub fn chunk_stall(len: usize) -> Duration {
     scaled_for_chunk(CHUNK_STALL, len)
 }
 
+/// After a reset burst the pool may not grow for this long, so it does not walk straight back
+/// into the connection count that made Telegram reset everything.
+pub const GROWTH_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// Two main-connection stalls this close together mean the connection is stuck, not slow.
 const STALL_PAIR: Duration = Duration::from_secs(120);
 
@@ -133,6 +137,8 @@ struct ControllerState {
     window: Window,
     /// Connections and bytes per second of the last clean window that ended at the cap.
     cap_window: Option<(usize, f64)>,
+    /// No growth before this instant (set by a failure).
+    no_growth_until: Option<Instant>,
 }
 
 /// Shared AIMD policy for the production and fake upload transports.
@@ -149,6 +155,7 @@ impl Default for UploadController {
                 last_throughput: None,
                 window: Window::default(),
                 cap_window: None,
+                no_growth_until: None,
             }),
             lowest: AtomicUsize::new(INITIAL_UPLOAD_CONNECTIONS),
         }
@@ -217,7 +224,8 @@ impl UploadController {
         }
         state.window = Window::default();
 
-        if rising && state.connections < MAX_UPLOAD_CONNECTIONS {
+        let cooling_down = state.no_growth_until.is_some_and(|until| finished < until);
+        if rising && !cooling_down && state.connections < MAX_UPLOAD_CONNECTIONS {
             let old = state.connections;
             state.connections += 1;
             return Some((old, state.connections));
@@ -225,10 +233,11 @@ impl UploadController {
         None
     }
 
-    /// A connection reset, EOF, or FLOOD_WAIT cuts concurrency in half and clears the
-    /// partial clean-throughput window.
+    /// A connection reset, EOF, or FLOOD_WAIT cuts concurrency in half, clears the partial
+    /// clean-throughput window and stops growth for `GROWTH_COOLDOWN`.
     pub fn failed(&self) -> Option<(usize, usize)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.no_growth_until = Some(Instant::now() + GROWTH_COOLDOWN);
         let old = state.connections;
         let new = (old / 2).max(MIN_UPLOAD_CONNECTIONS);
         state.window = Window::default();

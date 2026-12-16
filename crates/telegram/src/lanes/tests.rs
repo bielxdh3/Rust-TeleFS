@@ -132,8 +132,8 @@ fn a_clean_window_after_a_reset_can_grow_from_the_reduced_pool() {
     for _ in 0..2 * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
         controller.succeeded(
             bytes,
-            start + Duration::from_secs(1),
-            start + Duration::from_secs(2),
+            start + Duration::from_secs(61),
+            start + Duration::from_secs(62),
         );
     }
     assert_eq!(
@@ -185,5 +185,51 @@ fn a_full_chunk_may_take_longer_to_answer_than_a_small_one() {
     assert_eq!(
         scaled_for_chunk(timeout, 1 << 30),
         scaled_for_chunk(timeout, 512 * 1024)
+    );
+}
+
+#[test]
+fn the_pool_does_not_grow_for_a_minute_after_a_reset_burst() {
+    let controller = UploadController::default();
+    let start = Instant::now();
+    let bytes = 512 * 1024;
+    assert_eq!(controller.failed(), Some((4, 2)));
+
+    for _ in 0..2 * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(
+            bytes,
+            start + Duration::from_secs(29),
+            start + Duration::from_secs(30),
+        );
+    }
+    assert_eq!(controller.connections(), 2, "still cooling down");
+
+    for _ in 0..2 * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(
+            bytes,
+            start + Duration::from_millis(61_500),
+            start + Duration::from_secs(62),
+        );
+    }
+    assert_eq!(
+        controller.connections(),
+        3,
+        "growth resumes after the cool-down"
+    );
+}
+
+#[test]
+fn uploads_connections_do_not_retry_inside_the_library_so_resets_reach_the_controller() {
+    use grammers_mtsender::{InvocationError, RetryContext};
+    let params = crate::grammers_impl::upload_connection_params();
+    let context = |error| RetryContext {
+        fail_count: std::num::NonZeroU32::MIN,
+        slept_so_far: Duration::ZERO,
+        error,
+    };
+    let reset = InvocationError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
+    assert!(
+        params.retry_policy.should_retry(&context(reset)).is_break(),
+        "a reset swallowed by the library never lowers the pool"
     );
 }

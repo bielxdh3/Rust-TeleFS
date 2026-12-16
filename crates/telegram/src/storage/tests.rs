@@ -845,3 +845,28 @@ async fn a_full_chunk_on_a_slow_uplink_gets_more_time_than_the_base_timeout() {
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn after_a_reset_burst_the_pool_stays_down_while_clean_uploads_continue() {
+    let (t, s, _) = setup_with(StorageConfig {
+        backoff_base: Duration::from_millis(1),
+        ..StorageConfig::default()
+    });
+    t.set_connection_reset_threshold(2, Duration::from_millis(50));
+    let burst = data(4 * MIB as usize);
+    s.put_part(burst.len() as u64, &burst[..]).await.unwrap();
+    assert_eq!(
+        t.lowest_upload_connections(),
+        2,
+        "the burst halves the pool"
+    );
+
+    let more = data(8 * MIB as usize);
+    s.put_part(more.len() as u64, &more[..]).await.unwrap();
+
+    assert_eq!(
+        t.current_upload_connections(),
+        2,
+        "clean windows right after a burst must not grow the pool"
+    );
+}
