@@ -355,13 +355,8 @@ async fn settle_import(
 
 /// Extra connections (own senders to the home data centre) that only carry file chunks, the way
 /// official clients keep separate upload connections: one connection is capped by Telegram, so
-/// chunks of a large part are spread over several.
-const UPLOAD_SENDERS: usize = 3;
-
-/// The connection a chunk goes to: `0` is the main client, `1..=extra` the upload senders.
-pub(crate) fn upload_lane(part: u32, extra: usize) -> usize {
-    part as usize % (extra + 1)
-}
+/// chunks of a large part are spread over several (see [`crate::lanes`]).
+const UPLOAD_SENDERS: usize = crate::lanes::UPLOAD_CONNECTIONS - 1;
 
 /// A private copy of the session for one upload sender, or `None` while the home data centre
 /// has no authorization key (not signed in): an upload sender must never create a key of its own.
@@ -397,6 +392,8 @@ pub struct GrammersTransport {
     /// Upload-only senders (see [`UPLOAD_SENDERS`]), made on the first chunk once signed in and
     /// made again when the main session's key changes (a new sign-in).
     uploaders: Mutex<Option<UploadLanes>>,
+    /// Which upload senders are parked after a flood wait or a connection error.
+    lanes: crate::lanes::LaneBoard,
     api_id: i32,
     session: Arc<MemSession>,
     secrets: Arc<dyn SecretStore>,
@@ -429,6 +426,7 @@ impl GrammersTransport {
         Self {
             client,
             uploaders: Mutex::new(None),
+            lanes: crate::lanes::LaneBoard::new(UPLOAD_SENDERS),
             api_id,
             session,
             secrets,
@@ -440,8 +438,7 @@ impl GrammersTransport {
 
     /// The client that carries chunk `part`: the main one, or an upload sender. Upload senders
     /// are (re)made here from a copy of the current session; without a key, the main one.
-    fn upload_client(&self, part: u32) -> Client {
-        let lane = upload_lane(part, UPLOAD_SENDERS);
+    fn upload_client(&self, lane: usize) -> Client {
         if lane == 0 {
             return self.client.clone();
         }
@@ -458,6 +455,9 @@ impl GrammersTransport {
                 old.quit();
             }
             *lanes = self.make_upload_lanes();
+            if let Some(made) = lanes.as_ref() {
+                tracing::info!("uploading over {} connections", made.clients.len() + 1);
+            }
         }
         match lanes.as_ref() {
             Some(l) => l.clients[lane - 1].clone(),
@@ -817,26 +817,45 @@ impl Transport for GrammersTransport {
         big: bool,
         bytes: Vec<u8>,
     ) -> TgResult<()> {
-        let client = &self.upload_client(part);
-        let ok = if big {
-            client
-                .invoke(&tl::functions::upload::SaveBigFilePart {
-                    file_id,
-                    file_part: part as i32,
-                    file_total_parts: total_parts as i32,
-                    bytes,
-                })
-                .await
-        } else {
-            client
-                .invoke(&tl::functions::upload::SaveFilePart {
-                    file_id,
-                    file_part: part as i32,
-                    bytes,
-                })
-                .await
-        }
-        .map_err(map_err)?;
+        // A throttled or failing upload sender is parked and the chunk goes to the next free
+        // connection; only the main connection's errors reach the caller (which sleeps flood
+        // waits itself), so one slow extra connection never fails the upload.
+        let ok = loop {
+            let lane = self.lanes.pick(part, std::time::Instant::now());
+            let client = self.upload_client(lane);
+            let result = if big {
+                client
+                    .invoke(&tl::functions::upload::SaveBigFilePart {
+                        file_id,
+                        file_part: part as i32,
+                        file_total_parts: total_parts as i32,
+                        bytes: bytes.clone(),
+                    })
+                    .await
+            } else {
+                client
+                    .invoke(&tl::functions::upload::SaveFilePart {
+                        file_id,
+                        file_part: part as i32,
+                        bytes: bytes.clone(),
+                    })
+                    .await
+            };
+            match result.map_err(map_err) {
+                Ok(ok) => break ok,
+                Err(e) if lane != 0 => match crate::lanes::park_for(&e) {
+                    Some(wait) => {
+                        tracing::info!(
+                            "upload connection {lane} parked for {wait:?}: {e:?}; {} parked",
+                            self.lanes.parked(std::time::Instant::now()) + 1
+                        );
+                        self.lanes.park(lane, std::time::Instant::now() + wait);
+                    }
+                    None => return Err(e),
+                },
+                Err(e) => return Err(e),
+            }
+        };
         ok.then_some(())
             .ok_or_else(|| other("the server refused a file part"))
     }
@@ -1107,21 +1126,6 @@ impl GrammersTransport {
 
 #[cfg(test)]
 mod tests {
-    use super::upload_lane;
-
-    #[test]
-    fn chunks_spread_evenly_over_the_main_and_the_upload_connections() {
-        let mut per_lane = [0usize; 4];
-        for part in 0..64 {
-            per_lane[upload_lane(part, 3)] += 1;
-        }
-        assert_eq!(per_lane, [16; 4]);
-        assert!(
-            (0..100).all(|p| upload_lane(p, 0) == 0),
-            "no extra senders: main only"
-        );
-    }
-
     use super::*;
     use crate::secrets::MemorySecretStore;
 

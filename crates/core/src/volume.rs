@@ -94,7 +94,7 @@ impl Default for VolumeConfig {
             part_size: 2000 << 20,
             block_size: 1 << 20,
             queue: QueueConfig::default(),
-            max_remote_concurrency: 4,
+            max_remote_concurrency: 8,
             purge_grace: Duration::from_secs(7 * 24 * 3600),
             direct_mode: false,
             boot_id: None,
