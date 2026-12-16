@@ -37,6 +37,10 @@ pub struct StorageConfig {
     pub flood_cap: Duration,
     /// Flood waits tolerated in a row for one call.
     pub max_floods: u32,
+    /// How long one chunk upload may go without an answer before it is given up and sent
+    /// again. A request the server never answers would otherwise hold its part's memory and
+    /// the file's upload lock for as long as it hangs.
+    pub chunk_timeout: Duration,
 }
 
 impl Default for StorageConfig {
@@ -49,6 +53,7 @@ impl Default for StorageConfig {
             backoff_max: Duration::from_secs(30),
             flood_cap: Duration::from_secs(120),
             max_floods: 8,
+            chunk_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -315,11 +320,24 @@ async fn upload_part<T: Transport>(
     big: bool,
     bytes: Vec<u8>,
 ) -> Result<(), StorageError> {
+    let timeout = inner.cfg.chunk_timeout;
     inner
         .call(|| {
-            inner
-                .t
-                .save_file_part(file_id, idx, total, big, bytes.clone())
+            let (inner, payload) = (inner.clone(), bytes.clone());
+            async move {
+                // A silent request is given up after `timeout`; `call` then retries the chunk.
+                match tokio::time::timeout(
+                    timeout,
+                    inner.t.save_file_part(file_id, idx, total, big, payload),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(TgError::Io(format!(
+                        "chunk {idx} got no answer within {timeout:?}"
+                    ))),
+                }
+            }
         })
         .await
 }
