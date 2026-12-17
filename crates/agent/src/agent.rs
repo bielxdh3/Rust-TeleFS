@@ -2403,7 +2403,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         dest: String,
         replace: bool,
     ) -> Result<ResponseBody, ErrorBody> {
-        let (_, vol) = self.volume_of(&drive).await?;
+        let d = self.need_drive(&drive)?;
+        // An import belongs to its drive: it is cancelled when the drive stops, and the stop waits
+        // for its task. A drive that is not mounted (or already stopping) takes no import.
+        let mut run = d.run.lock().await;
+        let vol = run
+            .volume
+            .clone()
+            .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
+        let drive_cancel = run
+            .cancel
+            .clone()
+            .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
         let src = PathBuf::from(&source);
         let meta = std::fs::metadata(&src)
             .map_err(|e| err(ErrorCode::NotFound, format!("cannot read the source: {e}")))?;
@@ -2420,7 +2431,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 total_bytes: 0,
                 message: None,
             }),
-            cancel: self.shutting_down.child_token(),
+            cancel: drive_cancel.child_token(),
         });
         {
             let mut jobs = lock(&self.imports);
@@ -2440,7 +2451,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let events = self.events.clone();
         let task_job = job.clone();
-        tokio::spawn(async move {
+        let is_dir = meta.is_dir();
+        let task = tokio::spawn(async move {
             let job = task_job;
             let total = {
                 let src = src.clone();
@@ -2484,7 +2496,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 Err(CoreError::Cancelled) => {
                     info.state = ImportState::Cancelled;
-                    info.message = Some("cancelled; nothing of it was published".into());
+                    info.message = Some(if is_dir {
+                        "cancelled; the files that finished before the cancel stay published".into()
+                    } else {
+                        "cancelled; nothing of it was published".into()
+                    });
                 }
                 Err(e) => {
                     info.state = ImportState::Failed;
@@ -2496,6 +2512,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
         });
+        // The drive keeps the task, so stopping the drive waits for the import to finish.
+        run.tasks.retain(|t| !t.is_finished());
+        run.tasks.push(task);
+        drop(run);
         let info = lock(&job.info).clone();
         Ok(ResponseBody::Import(info))
     }

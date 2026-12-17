@@ -442,6 +442,147 @@ async fn manual_unmount_reports_and_keeps_ram_if_disk_fallback_fails() {
 }
 
 #[tokio::test]
+async fn an_unmount_does_not_report_done_while_an_import_is_still_publishing() {
+    // An import blocked on the network belongs to its drive: when the drive reports that it is
+    // down, no import may still be running against it.
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "imp3", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = src_dir.path().join("held.bin");
+    std::fs::write(&src, vec![3u8; 600_000]).unwrap();
+
+    fx.transport.close_gate("save_file_part");
+    let ResponseBody::Import(started) = ok(
+        &fx.agent,
+        RequestBody::ImportPath {
+            drive: d.id.clone(),
+            source: src.display().to_string(),
+            dest: "/held.bin".into(),
+            replace: false,
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    eventually("the import publication to be in flight", || async {
+        fx.transport.in_flight("save_file_part") > 0
+    })
+    .await;
+
+    let unmount = fx
+        .agent
+        .handle(RequestBody::Unmount {
+            drive: d.id.clone(),
+        })
+        .await;
+    let still_running = matches!(
+        ok(&fx.agent, RequestBody::ImportStatus { id: started.id }).await,
+        ResponseBody::Import(info) if info.state == ImportState::Running
+    );
+    assert!(
+        unmount.is_err() || !still_running,
+        "the drive reported itself unmounted while its import was still running"
+    );
+
+    // release the held publication: the import observes its cancel and both sides finish
+    fx.transport.open_gate("save_file_part");
+    let done = wait_import(&fx.agent, started.id).await;
+    assert_ne!(done.state, ImportState::Running);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_shutdown_request_stops_the_imports_of_the_drives_it_unmounts() {
+    // The shutdown request unmounts every drive. An import still uploading into a drive must be
+    // stopped with it; otherwise it keeps writing after the drive reported itself down.
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "imp4", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = src_dir.path().join("held.bin");
+    std::fs::write(&src, vec![4u8; 600_000]).unwrap();
+
+    fx.transport.close_gate("save_file_part");
+    let ResponseBody::Import(started) = ok(
+        &fx.agent,
+        RequestBody::ImportPath {
+            drive: d.id.clone(),
+            source: src.display().to_string(),
+            dest: "/held.bin".into(),
+            replace: false,
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    eventually("the import upload to be in flight", || async {
+        fx.transport.in_flight("save_file_part") > 0
+    })
+    .await;
+
+    let shutdown = fx.agent.handle(RequestBody::Shutdown).await;
+    let still_running = matches!(
+        ok(&fx.agent, RequestBody::ImportStatus { id: started.id }).await,
+        ResponseBody::Import(info) if info.state == ImportState::Running
+    );
+    assert!(
+        shutdown.is_err() || !still_running,
+        "the shutdown unmounted the drive while its import was still running"
+    );
+
+    fx.transport.open_gate("save_file_part");
+    let done = wait_import(&fx.agent, started.id).await;
+    assert_ne!(done.state, ImportState::Running);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cancelled_folder_import_does_not_claim_nothing_was_published_after_a_file_landed() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "imp5", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let src_dir = tempfile::tempdir().unwrap();
+    std::fs::write(src_dir.path().join("a.txt"), b"first").unwrap();
+    std::fs::write(src_dir.path().join("b.bin"), vec![5u8; 600_000]).unwrap();
+    // every remote call takes a while, so the cancel lands while the second file is still going
+    fx.transport.set_latency(Duration::from_millis(200));
+    let ResponseBody::Import(started) = ok(
+        &fx.agent,
+        RequestBody::ImportPath {
+            drive: d.id.clone(),
+            source: src_dir.path().display().to_string(),
+            dest: "/folder".into(),
+            replace: false,
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    eventually("the first file of the folder to be published", || async {
+        matches!(
+            ok(&fx.agent, RequestBody::ImportStatus { id: started.id }).await,
+            ResponseBody::Import(info) if info.files >= 1
+        )
+    })
+    .await;
+    ok(&fx.agent, RequestBody::CancelImport { id: started.id }).await;
+    let done = wait_import(&fx.agent, started.id).await;
+    fx.agent.shutdown().await;
+
+    assert_eq!(done.state, ImportState::Cancelled, "{done:?}");
+    let message = done.message.clone().unwrap_or_default();
+    assert!(
+        done.files == 0 || !message.contains("nothing of it was published"),
+        "{} file(s) stayed published, yet the message says nothing was: {message}",
+        done.files
+    );
+}
+
+#[tokio::test]
 async fn upload_progress_reports_confirmed_and_total_parts_while_publication_is_pending() {
     let fx = fixture(fast(), true).await;
     let drive = add(&fx.agent, "Progress", "X:").await;
