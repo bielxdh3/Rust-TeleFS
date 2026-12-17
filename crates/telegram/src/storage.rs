@@ -750,11 +750,13 @@ impl<T: Transport> TelegramStorage<T> {
         for idx in 0..total {
             let size = PART_SIZE.min(len - u64::from(idx) * PART_SIZE) as usize;
             // wait for a free slot *before* reading: memory stays bounded by the parallelism
+            let permit_started = std::time::Instant::now();
             let permit = slots
                 .clone()
                 .acquire_owned()
                 .await
                 .map_err(|_| transient("cancelled"))?;
+            inner.t.record_chunk_permit_wait(permit_started.elapsed());
             while let Some(done) = tasks.try_join_next() {
                 if let Err(e) = done.map_err(|e| transient(e.to_string())).and_then(|r| r) {
                     failure = Some(e);

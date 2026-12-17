@@ -23,7 +23,7 @@ use telefs_core::crypto::{
 use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::volume::{
     ImportOptions, UploadFileProgress as CoreUploadFileProgress,
-    UploadFileState as CoreUploadFileState, Volume, VolumeStats,
+    UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
 };
 use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data};
 use telefs_ipc::conn::Handler;
@@ -1076,6 +1076,32 @@ fn upload_file_info(file: CoreUploadFileProgress) -> UploadFileProgress {
     }
 }
 
+fn queued_upload_parts(files: &[CoreUploadFileProgress]) -> u64 {
+    files
+        .iter()
+        .filter(|file| {
+            matches!(
+                file.state,
+                CoreUploadFileState::Queued | CoreUploadFileState::Sending
+            )
+        })
+        .map(|file| {
+            u64::from(
+                file.total_parts
+                    .saturating_sub(file.confirmed_parts.saturating_add(file.in_flight_parts)),
+            )
+        })
+        .sum()
+}
+
+fn confirmed_upload_mb_s(bytes: u64, elapsed: Duration) -> f64 {
+    if elapsed.is_zero() {
+        0.0
+    } else {
+        bytes as f64 / elapsed.as_secs_f64() / 1_000_000.0
+    }
+}
+
 impl<T: Transport> Running<T> {
     fn empty() -> Self {
         Self {
@@ -1189,7 +1215,106 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let _ = ev.send(Event::Auth(map_auth(&rx.borrow())));
             }
         });
+        Self::spawn_upload_diagnostics(&agent);
         Ok(agent)
+    }
+
+    fn spawn_upload_diagnostics(agent: &Arc<Self>) {
+        let weak = Arc::downgrade(agent);
+        let stop = agent.shutting_down.clone();
+        let initial = agent.transport.upload_stats();
+        tokio::spawn(async move {
+            let mut previous_at = tokio::time::Instant::now();
+            let mut previous_bytes = initial.confirmed_bytes;
+            let mut previous_flood_waits = initial.flood_waits;
+            let mut previous_chunk_permit_wait = initial.chunk_permit_wait;
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    _ = interval.tick() => {}
+                }
+                let Some(agent) = weak.upgrade() else {
+                    return;
+                };
+                let drives: Vec<_> = lock(&agent.drives).values().cloned().collect();
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |time| time.as_millis().min(i64::MAX as u128) as i64);
+                let day_start_ms = now_ms.div_euclid(86_400_000) * 86_400_000;
+                let mut queued_parts = 0u64;
+                let mut in_flight_parts = 0u64;
+                let mut upload_buffers = 0u64;
+                let mut work = UploadWorkTimings::default();
+                for drive in drives {
+                    let volume = drive.run.lock().await.volume.clone();
+                    let Some(volume) = volume else {
+                        continue;
+                    };
+                    if let Ok((files, _)) = volume.upload_progress(day_start_ms) {
+                        queued_parts = queued_parts.saturating_add(queued_upload_parts(&files));
+                        in_flight_parts = in_flight_parts.saturating_add(
+                            files
+                                .iter()
+                                .map(|file| u64::from(file.in_flight_parts))
+                                .sum(),
+                        );
+                    }
+                    upload_buffers = upload_buffers.saturating_add(volume.write_buffer_stats().0);
+                    let timings = volume.take_upload_work_timings();
+                    work.source_read += timings.source_read;
+                    work.source_wait += timings.source_wait;
+                    work.buffer_wait += timings.buffer_wait;
+                    work.hash_encrypt += timings.hash_encrypt;
+                    work.permit_wait += timings.permit_wait;
+                }
+                let stats = agent.transport.upload_stats();
+                let sampled_at = tokio::time::Instant::now();
+                let elapsed = sampled_at.saturating_duration_since(previous_at);
+                let confirmed_bytes = stats.confirmed_bytes.saturating_sub(previous_bytes);
+                let confirmed_mb_s = confirmed_upload_mb_s(confirmed_bytes, elapsed);
+                let flood_waits = stats.flood_waits.saturating_sub(previous_flood_waits);
+                let chunk_permit_wait = stats
+                    .chunk_permit_wait
+                    .saturating_sub(previous_chunk_permit_wait);
+                previous_at = sampled_at;
+                previous_bytes = stats.confirmed_bytes;
+                previous_flood_waits = stats.flood_waits;
+                previous_chunk_permit_wait = stats.chunk_permit_wait;
+
+                if stats.chunks_in_flight == 0
+                    && queued_parts == 0
+                    && in_flight_parts == 0
+                    && confirmed_bytes == 0
+                {
+                    continue;
+                }
+                let permit_wait = work.permit_wait + chunk_permit_wait;
+                tracing::info!(
+                    confirmed_mb_s,
+                    chunks_in_flight = stats.chunks_in_flight,
+                    busy_connections = stats.busy_connections,
+                    total_connections = stats.total_connections,
+                    median_chunk_rtt_ms = stats.median_chunk_rtt.as_secs_f64() * 1000.0,
+                    p95_chunk_rtt_ms = stats.p95_chunk_rtt.as_secs_f64() * 1000.0,
+                    queued_parts,
+                    in_flight_parts,
+                    ram_buffer_used_mb = agent.ram_budget.used() as f64 / 1_000_000.0,
+                    ram_buffer_limit_mb = agent.ram_budget.limit() as f64 / 1_000_000.0,
+                    upload_buffers_mb = upload_buffers as f64 / 1_000_000.0,
+                    source_read_ms = work.source_read.as_secs_f64() * 1000.0,
+                    source_wait_ms = work.source_wait.as_secs_f64() * 1000.0,
+                    buffer_wait_ms = work.buffer_wait.as_secs_f64() * 1000.0,
+                    hash_encrypt_ms = work.hash_encrypt.as_secs_f64() * 1000.0,
+                    permit_wait_ms = permit_wait.as_secs_f64() * 1000.0,
+                    flood_waits_5s = flood_waits,
+                    flood_wait_remaining_ms = stats.flood_wait_remaining.as_secs_f64() * 1000.0,
+                    "upload diagnostics"
+                );
+            }
+        });
     }
 
     /// Fired when a `Shutdown` request arrives; the process should then call [`Agent::shutdown`].

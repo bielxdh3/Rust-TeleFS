@@ -173,7 +173,7 @@ async fn a_clean_network_grows_the_upload_pool_from_four_connections() {
 
     assert!(
         t.current_upload_connections() > 4,
-        "a clean throughput window should add one connection"
+        "a higher-throughput chunk batch should add one connection"
     );
 }
 
@@ -1137,7 +1137,7 @@ async fn after_a_reset_burst_the_pool_stays_down_while_clean_uploads_continue() 
     assert_eq!(
         t.current_upload_connections(),
         2,
-        "clean windows right after a burst must not grow the pool"
+        "chunk batches right after a burst must not grow the pool"
     );
 }
 

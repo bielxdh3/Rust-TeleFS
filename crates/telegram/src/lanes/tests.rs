@@ -15,6 +15,20 @@ fn chunks_go_round_robin_over_all_the_connections() {
 }
 
 #[test]
+fn chunk_rtt_percentiles_use_the_recent_completed_requests() {
+    let progress = Progress::default();
+    for millis in [10, 20, 30, 40, 100] {
+        progress.answered(Duration::from_millis(millis));
+    }
+    let mut samples = progress.take_round_trip_samples();
+    assert_eq!(
+        percentiles(&mut samples),
+        Some((Duration::from_millis(30), Duration::from_millis(100)))
+    );
+    assert!(progress.take_round_trip_samples().is_empty());
+}
+
+#[test]
 fn a_flood_wait_on_one_connection_parks_only_that_one() {
     let board = LaneBoard::new(7);
     board.set_connections(8);
@@ -141,7 +155,7 @@ fn without_upload_senders_everything_goes_over_the_main_connection() {
 }
 
 #[test]
-fn the_upload_pool_starts_at_four_and_clean_rising_windows_grow_to_eight() {
+fn the_upload_pool_starts_at_four_and_rising_chunk_batches_grow_to_eight() {
     let controller = UploadController::default();
     assert_eq!(controller.connections(), 4);
 
@@ -195,12 +209,12 @@ async fn the_growth_cooldown_is_timed_on_the_clock_the_lanes_use() {
     assert_eq!(
         controller.connections(),
         2,
-        "a clean window 30s after the cut is still inside the cooldown"
+        "the cooldown still applies 30s after the cut"
     );
 }
 
 #[test]
-fn a_clean_window_after_a_reset_can_grow_from_the_reduced_pool() {
+fn a_chunk_batch_after_a_reset_can_grow_from_the_reduced_pool() {
     let controller = UploadController::default();
     let start = Instant::now();
     let bytes = 512 * 1024;
@@ -221,7 +235,7 @@ fn a_clean_window_after_a_reset_can_grow_from_the_reduced_pool() {
     assert_eq!(
         controller.connections(),
         3,
-        "a clean post-reset window should establish a fresh throughput baseline"
+        "a post-reset chunk batch should establish a fresh throughput baseline"
     );
 }
 
@@ -279,7 +293,7 @@ fn a_stall_soon_after_a_rebuild_says_the_new_connection_is_stuck_too() {
 }
 
 #[test]
-fn a_clean_window_at_the_cap_reports_its_rate_once() {
+fn a_chunk_batch_at_the_cap_reports_its_rate_once() {
     let controller = UploadController::default();
     controller.set_connections(MAX_UPLOAD_CONNECTIONS);
     let start = Instant::now();
@@ -287,10 +301,10 @@ fn a_clean_window_at_the_cap_reports_its_rate_once() {
     for _ in 0..MAX_UPLOAD_CONNECTIONS * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
         controller.succeeded(1 << 20, start, end);
     }
-    let (connections, bytes_per_sec) = controller.take_cap_window().expect("a window at the cap");
+    let (connections, bytes_per_sec) = controller.take_cap_batch().expect("a batch at the cap");
     assert_eq!(connections, MAX_UPLOAD_CONNECTIONS);
     assert!((bytes_per_sec - 64.0 * 1024.0 * 1024.0).abs() < 1.0);
-    assert!(controller.take_cap_window().is_none());
+    assert!(controller.take_cap_batch().is_none());
 }
 
 #[test]

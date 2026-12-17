@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, ReadBuf};
 
 /// Per-node state shared by writers and the uploader.
@@ -116,9 +117,21 @@ pub(crate) struct WriteBufferStats {
     staging_bytes: AtomicU64,
     streaming_bytes: AtomicU64,
     peak_bytes: AtomicU64,
+    source_read_ns: AtomicU64,
+    source_wait_ns: AtomicU64,
+    buffer_wait_ns: AtomicU64,
+    hash_encrypt_ns: AtomicU64,
+    permit_wait_ns: AtomicU64,
 }
 
 impl WriteBufferStats {
+    fn add_time(counter: &AtomicU64, time: Duration) {
+        counter.fetch_add(
+            time.as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
     fn update_peak(&self) {
         let current = self.staging_bytes.load(Ordering::Relaxed)
             + self.streaming_bytes.load(Ordering::Relaxed);
@@ -148,6 +161,36 @@ impl WriteBufferStats {
             self.staging_bytes.load(Ordering::Relaxed)
                 + self.streaming_bytes.load(Ordering::Relaxed),
             self.peak_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn add_source_read(&self, time: Duration) {
+        Self::add_time(&self.source_read_ns, time);
+    }
+
+    pub(crate) fn add_source_wait(&self, time: Duration) {
+        Self::add_time(&self.source_wait_ns, time);
+    }
+
+    pub(crate) fn add_buffer_wait(&self, time: Duration) {
+        Self::add_time(&self.buffer_wait_ns, time);
+    }
+
+    pub(crate) fn add_hash_encrypt(&self, time: Duration) {
+        Self::add_time(&self.hash_encrypt_ns, time);
+    }
+
+    pub(crate) fn add_permit_wait(&self, time: Duration) {
+        Self::add_time(&self.permit_wait_ns, time);
+    }
+
+    pub(crate) fn take_work_timing_nanos(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.source_read_ns.swap(0, Ordering::Relaxed),
+            self.source_wait_ns.swap(0, Ordering::Relaxed),
+            self.buffer_wait_ns.swap(0, Ordering::Relaxed),
+            self.hash_encrypt_ns.swap(0, Ordering::Relaxed),
+            self.permit_wait_ns.swap(0, Ordering::Relaxed),
         )
     }
 }
@@ -191,6 +234,7 @@ pub(crate) struct PartReader {
     produced: u64,
     buffer_stats: Option<Arc<WriteBufferStats>>,
     current_buffer_bytes: u64,
+    source_wait_started: Option<Instant>,
 }
 
 impl PartReader {
@@ -246,6 +290,7 @@ impl PartReader {
             produced: 0,
             buffer_stats: None,
             current_buffer_bytes: 0,
+            source_wait_started: None,
         };
         (r, out)
     }
@@ -276,24 +321,49 @@ impl PartReader {
         let n = self.block_size.min(self.end - self.pos) as usize;
         let plain = match &mut self.source {
             Source::File(f) => {
+                let started = Instant::now();
                 let mut buf = vec![0u8; n];
-                read_into_zero_filled(f, &mut buf, self.pos)?;
+                let result = read_into_zero_filled(f, &mut buf, self.pos);
+                if let Some(stats) = &self.buffer_stats {
+                    stats.add_source_read(started.elapsed());
+                }
+                result?;
                 buf
             }
-            Source::Memory(reader) => reader.read_range(self.pos, n)?,
-            Source::Blocks(rx) => match rx.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(b))) if b.len() == n => b,
-                Poll::Ready(Some(Ok(_))) => {
-                    return Poll::Ready(Err(io::Error::other("block of the wrong size")));
+            Source::Memory(reader) => {
+                let started = Instant::now();
+                let result = reader.read_range(self.pos, n);
+                if let Some(stats) = &self.buffer_stats {
+                    stats.add_source_read(started.elapsed());
                 }
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                result?
+            }
+            Source::Blocks(rx) => {
+                let block = rx.poll_recv(cx);
+                if block.is_pending() {
+                    self.source_wait_started.get_or_insert_with(Instant::now);
+                    return Poll::Pending;
                 }
-            },
+                if let Some(started) = self.source_wait_started.take()
+                    && let Some(stats) = &self.buffer_stats
+                {
+                    stats.add_source_wait(started.elapsed());
+                }
+                match block {
+                    Poll::Ready(Some(Ok(b))) if b.len() == n => b,
+                    Poll::Ready(Some(Ok(_))) => {
+                        return Poll::Ready(Err(io::Error::other("block of the wrong size")));
+                    }
+                    Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
+                    Poll::Ready(None) => {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    Poll::Pending => unreachable!(),
+                }
+            }
         };
         self.pos += n as u64;
+        let transformed = Instant::now();
         let stored = match &self.crypt {
             Some(c) => {
                 let meta = BlockMeta {
@@ -324,6 +394,9 @@ impl PartReader {
             out.whole = *self.whole.finalize().as_bytes();
             out.read = self.produced;
         }
+        if let Some(stats) = &self.buffer_stats {
+            stats.add_hash_encrypt(transformed.elapsed());
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -351,6 +424,11 @@ impl PartReader {
 
 impl Drop for PartReader {
     fn drop(&mut self) {
+        if let Some(started) = self.source_wait_started.take()
+            && let Some(stats) = &self.buffer_stats
+        {
+            stats.add_source_wait(started.elapsed());
+        }
         if let Some(stats) = &self.buffer_stats {
             stats.remove_streaming_bytes(self.current_buffer_bytes);
         }
@@ -406,6 +484,27 @@ mod tests {
 
     fn state() -> Arc<Mutex<NodeState>> {
         Arc::default()
+    }
+
+    #[test]
+    fn part_reader_reports_source_and_hash_transform_time() {
+        let data = vec![0x5a; 1 << 20];
+        let (_dir, file) = file_with(&data);
+        let stats = Arc::new(WriteBufferStats::default());
+        let (reader, _) = PartReader::new(
+            file,
+            0,
+            data.len() as u64,
+            data.len() as u64,
+            state(),
+            0,
+            None,
+        );
+        reader.with_buffer_stats(stats.clone()).drain().unwrap();
+
+        let timings = stats.take_work_timing_nanos();
+        assert!(timings.0 > 0);
+        assert!(timings.3 > 0);
     }
 
     #[tokio::test]

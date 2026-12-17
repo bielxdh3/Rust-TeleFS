@@ -2,6 +2,71 @@ use super::*;
 use telefs_telegram::auth::AuthError;
 
 #[test]
+fn upload_diagnostics_count_only_parts_waiting_to_start() {
+    let files = [
+        CoreUploadFileProgress {
+            node: 1,
+            publication_id: [1; 16],
+            path: "/private/a".into(),
+            name: "a".into(),
+            size: 10,
+            part_size_bytes: 1,
+            total_parts: 10,
+            confirmed_parts: 3,
+            in_flight_parts: 2,
+            started_at_ms: Some(1),
+            finished_at_ms: None,
+            bytes_sent: 5,
+            state: CoreUploadFileState::Sending,
+            retries: 0,
+        },
+        CoreUploadFileProgress {
+            node: 2,
+            publication_id: [2; 16],
+            path: "/private/b".into(),
+            name: "b".into(),
+            size: 4,
+            part_size_bytes: 1,
+            total_parts: 4,
+            confirmed_parts: 0,
+            in_flight_parts: 0,
+            started_at_ms: None,
+            finished_at_ms: None,
+            bytes_sent: 0,
+            state: CoreUploadFileState::Queued,
+            retries: 0,
+        },
+        CoreUploadFileProgress {
+            node: 3,
+            publication_id: [3; 16],
+            path: "/private/c".into(),
+            name: "c".into(),
+            size: 5,
+            part_size_bytes: 1,
+            total_parts: 5,
+            confirmed_parts: 5,
+            in_flight_parts: 0,
+            started_at_ms: None,
+            finished_at_ms: Some(2),
+            bytes_sent: 5,
+            state: CoreUploadFileState::Confirmed,
+            retries: 0,
+        },
+    ];
+
+    assert_eq!(queued_upload_parts(&files), 9);
+}
+
+#[test]
+fn upload_diagnostics_rate_uses_confirmed_bytes_over_the_sample_interval() {
+    assert_eq!(
+        confirmed_upload_mb_s(25_000_000, Duration::from_secs(5)),
+        5.0
+    );
+    assert_eq!(confirmed_upload_mb_s(10, Duration::ZERO), 0.0);
+}
+
+#[test]
 fn a_qr_sign_in_stopped_on_purpose_shows_no_failure() {
     // Switching to the phone tab cancels the QR run; that is not a failure.
     assert_eq!(qr_failure_notice(&AuthError::Cancelled), None);
