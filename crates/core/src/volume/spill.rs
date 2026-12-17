@@ -39,8 +39,9 @@ pub(super) struct WindowState {
     in_flight: HashSet<u64>,
     last_start: Option<Instant>,
     /// What finished parts reported, for the next writer that waits.
-    /// Each result with the epoch of the content its part was cut from (`None` for a cancel).
-    pub(super) results: std::collections::VecDeque<(Option<u64>, Result<Spilled>)>,
+    /// Each result with the epoch and byte range of the content its part was cut from (`None`
+    /// for a cancel).
+    pub(super) results: std::collections::VecDeque<(Option<(u64, u64, u64)>, Result<Spilled>)>,
 }
 
 /// What one attempt to upload a part early did.
@@ -334,6 +335,9 @@ impl<S: RemoteStorage> Volume<S> {
                 (self.clone(), plan.node.clone(), node_cancel.clone());
             let (window, held) = (window.clone(), held.clone());
             let (epoch, publication_id) = (plan.epoch, plan.publication_id);
+            // the bytes spill_part cuts for this index (complete parts only)
+            let (_, _, ps) = self.part_geometry();
+            let (start, end) = (idx * ps, idx * ps + ps);
             let mut tasks = lock(&self.inner.spill_tasks);
             while tasks.try_join_next().is_some() {} // reap the finished ones
             tasks.spawn(async move {
@@ -343,7 +347,7 @@ impl<S: RemoteStorage> Volume<S> {
                 {
                     let mut state = lock(&window.state);
                     state.in_flight.remove(&idx);
-                    state.results.push_back((Some(epoch), r));
+                    state.results.push_back((Some((epoch, start, end)), r));
                 }
                 window.done.notify_waiters();
                 drop(held);
@@ -433,22 +437,23 @@ impl<S: RemoteStorage> Volume<S> {
             > 0
     }
 
-    /// A finished part's result reaches a writer only while the file still has the content the
-    /// part was cut from. An older failure says nothing about the bytes now in the file, and
-    /// `Superseded` makes the writer plan again instead (B5).
+    /// A finished part's result reaches a writer only while no write has touched the part's
+    /// bytes since it was cut. A failure of bytes that were replaced says nothing about the file
+    /// now, so `Superseded` makes the writer plan again instead (B5). Writes elsewhere in the
+    /// file do not count: they leave the part, and its result, as they were.
     fn fresh_result(
         &self,
         id: NodeId,
-        (epoch, r): (Option<u64>, Result<Spilled>),
+        (part, r): (Option<(u64, u64, u64)>, Result<Spilled>),
     ) -> Result<Spilled> {
-        let Some(epoch) = epoch else {
+        let Some((epoch, start, end)) = part else {
             return r;
         };
         let guard = self.guard(id);
-        if lock(&guard).epoch == epoch {
-            r
-        } else {
+        if lock(&guard).changed(epoch, start, end) {
             Ok(Spilled::Superseded)
+        } else {
+            r
         }
     }
 

@@ -278,16 +278,40 @@ async fn a_stale_spill_failure_is_not_handed_to_the_next_writer() {
     let id = v.stat("/f").unwrap().id;
     let epoch = lock(&v.guard(id)).epoch;
     lock(&v.spill_window(id).state).results.push_back((
-        Some(epoch),
+        Some((epoch, 0, 3)),
         Err(crate::error::CoreError::Storage(
             crate::error::StorageError::permanent("old"),
         )),
     ));
-    v.write(h, 0, b"xyz").await.unwrap(); // the file changed after that part was cut
+    v.write(h, 0, b"xyz").await.unwrap(); // the bytes of that part were replaced after it was cut
     let got = v.spill_some(id, &[]).await;
     assert!(
         matches!(got, Ok(super::spill::Spilled::Superseded)),
         "a stale failure reached the next writer"
+    );
+}
+
+/// B5, the other side: a failure of bytes that no write touched since they were cut is still
+/// the file's current state, so it reaches the writer as before.
+#[tokio::test]
+async fn a_failure_of_bytes_no_write_touched_is_still_delivered() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, b"abc").await.unwrap();
+    let id = v.stat("/f").unwrap().id;
+    let epoch = lock(&v.guard(id)).epoch;
+    lock(&v.spill_window(id).state).results.push_back((
+        Some((epoch, 512, 1024)),
+        Err(crate::error::CoreError::Storage(
+            crate::error::StorageError::permanent("kept"),
+        )),
+    ));
+    v.write(h, 0, b"xyz").await.unwrap(); // elsewhere in the file
+    let got = v.spill_some(id, &[]).await;
+    assert!(
+        matches!(got, Err(crate::error::CoreError::Storage(_))),
+        "a failure of untouched bytes was dropped"
     );
 }
 
