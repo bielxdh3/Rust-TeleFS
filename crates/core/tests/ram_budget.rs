@@ -8,11 +8,16 @@ use std::time::Duration;
 use telefs_core::cache::RamBudget;
 use telefs_core::error::{CoreError, Result};
 use telefs_core::queue::QueueConfig;
-use telefs_core::storage::{MemoryStorage, Op};
+use telefs_core::storage::{Fault, MemoryStorage, Op};
 use telefs_core::volume::{UploadOutcome, Volume, VolumeConfig};
 use tokio::task::JoinHandle;
 
 const MIB: u64 = 1 << 20;
+const SMALL_LIMIT: u64 = MIB;
+const SMALL_PART: u64 = 256 << 10;
+const SMALL_BLOCK: u64 = 64 << 10;
+const SMALL_FILE: u64 = 32 << 10;
+const SMALL_FILE_COUNT: usize = 224;
 /// The shared budget. Either volume could take all of it on its own.
 const LIMIT: u64 = 3 * MIB;
 /// Longest a test waits for a writer that the held uploads keep back.
@@ -38,12 +43,25 @@ fn config(budget: &Arc<RamBudget>) -> VolumeConfig {
     }
 }
 
+fn small_config(budget: &Arc<RamBudget>) -> VolumeConfig {
+    VolumeConfig {
+        staging_limit: Some(SMALL_LIMIT),
+        part_size: SMALL_PART,
+        block_size: SMALL_BLOCK,
+        ..config(budget)
+    }
+}
+
 /// A volume whose remote holds every upload until its gate opens.
 fn held_volume(root: &Path, budget: &Arc<RamBudget>) -> (Vol, Arc<MemoryStorage>) {
     let storage = Arc::new(MemoryStorage::new());
     storage.close_gate(Op::Put);
     let vol = Volume::open(root, storage.clone(), config(budget)).unwrap();
     (vol, storage)
+}
+
+fn small_volume(root: &Path, budget: &Arc<RamBudget>, storage: Arc<MemoryStorage>) -> Vol {
+    Volume::open(root, storage, small_config(budget)).unwrap()
 }
 
 fn ram(vol: &Vol) -> u64 {
@@ -418,7 +436,7 @@ async fn concurrent_large_writes_share_the_ram_limit_and_all_finish() {
 }
 
 #[tokio::test]
-async fn queued_files_without_complete_parts_do_not_hold_a_writer_on_a_quiet_timer() {
+async fn queued_files_without_complete_parts_are_uploaded_to_make_room() {
     let budget = RamBudget::new(LIMIT);
     let dir = tempfile::tempdir().unwrap();
     let storage = Arc::new(MemoryStorage::new());
@@ -427,28 +445,42 @@ async fn queued_files_without_complete_parts_do_not_hold_a_writer_on_a_quiet_tim
     cfg.stall_timeout = Duration::from_secs(30);
     let vol = Volume::open(&dir.path().join("volume"), storage.clone(), cfg).unwrap();
 
+    let mut files = Vec::new();
     for i in 0..6 {
-        let handle = vol.create(&format!("/partial-{i}.bin")).unwrap();
-        vol.write(handle, 0, &vec![i as u8; (MIB / 2) as usize])
-            .await
-            .unwrap();
+        let path = format!("/partial-{i}.bin");
+        let handle = vol.create(&path).unwrap();
+        let data = vec![i as u8; (MIB / 2) as usize];
+        vol.write(handle, 0, &data).await.unwrap();
         vol.close(handle).unwrap();
+        files.push((path, data));
     }
     assert_eq!(ram(&vol), LIMIT);
     let handle = vol.create("/blocked.bin").unwrap();
     let started = std::time::Instant::now();
-    let error = vol
-        .write(handle, 0, &vec![0xff; (MIB / 2) as usize])
+    let data = vec![0xff; (MIB / 2) as usize];
+    vol.write(handle, 0, &data)
         .await
-        .unwrap_err();
+        .expect("queued small files must be sent before returning NoSpace");
 
-    assert_eq!(error.kind(), telefs_core::error::ErrorKind::NoSpace);
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert_eq!(
-        storage.calls(Op::Put),
-        0,
-        "no part is complete enough to upload"
+    assert!(
+        storage.calls(Op::Put) > 0,
+        "pressure starts queued uploads at once"
     );
+    assert!(ram(&vol) <= LIMIT);
+    assert!(vol.memory_staging_stats().1 <= LIMIT);
+    vol.close(handle).unwrap();
+    let reports = vol.run_uploads(8).await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    files.push(("/blocked.bin".to_owned(), data));
+    for (path, expected) in files {
+        let handle = vol.open_file(&path).unwrap();
+        assert_eq!(vol.read(handle, 0, expected.len()).await.unwrap(), expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -579,4 +611,287 @@ async fn quiescing_cancels_a_buffer_wait_and_does_not_block_reads() {
     assert!(ram(&vol) <= LIMIT);
     assert!(vol.memory_staging_stats().1 <= LIMIT);
     assert_eq!(vol.stats().unwrap().storage.local_write_staging_bytes, 0);
+}
+
+#[tokio::test]
+async fn many_closed_small_files_are_uploaded_to_make_ram_room() {
+    let budget = RamBudget::new(SMALL_LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    storage.fail_next(Op::Put, 6, Fault::Transient);
+    let vol = small_volume(&dir.path().join("volume"), &budget, storage.clone());
+    let mut files = Vec::new();
+
+    for index in 0..SMALL_FILE_COUNT {
+        let path = format!("/small-{index}.bin");
+        let handle = vol.create(&path).unwrap();
+        let data = vec![index as u8; SMALL_FILE as usize];
+        vol.write(handle, 0, &data)
+            .await
+            .expect("closed small files must drain the RAM queue");
+        vol.close(handle).unwrap();
+        files.push((path, data));
+    }
+
+    assert!(
+        storage.calls(Op::Put) > 0,
+        "buffer pressure starts queued uploads"
+    );
+    assert!(ram(&vol) <= SMALL_LIMIT);
+    assert!(vol.memory_staging_stats().1 <= SMALL_LIMIT);
+    let reports = vol.run_uploads(8).await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    for (path, expected) in files {
+        let handle = vol.open_file(&path).unwrap();
+        assert_eq!(vol.read(handle, 0, expected.len()).await.unwrap(), expected);
+    }
+    assert_eq!(vol.stats().unwrap().storage.local_write_staging_bytes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn several_writers_can_close_many_small_files_under_ram_pressure() {
+    let budget = RamBudget::new(SMALL_LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    let vol = small_volume(&dir.path().join("volume"), &budget, storage.clone());
+    let ready = Arc::new(tokio::sync::Barrier::new(5));
+    let mut writers = tokio::task::JoinSet::new();
+
+    for worker in 0..4usize {
+        let (vol, ready) = (vol.clone(), ready.clone());
+        writers.spawn(async move {
+            ready.wait().await;
+            let mut files = Vec::new();
+            for index in 0..(SMALL_FILE_COUNT / 4) {
+                let path = format!("/small-{worker}-{index}.bin");
+                let handle = vol.create(&path)?;
+                let byte = (worker * 56 + index) as u8;
+                let data = vec![byte; SMALL_FILE as usize];
+                vol.write(handle, 0, &data).await?;
+                vol.close(handle)?;
+                files.push((path, data));
+            }
+            Ok::<_, CoreError>(files)
+        });
+    }
+    ready.wait().await;
+
+    let mut files = Vec::new();
+    for _ in 0..4 {
+        let outcome = tokio::time::timeout(Duration::from_secs(10), writers.join_next())
+            .await
+            .expect("concurrent small-file writers must make progress")
+            .expect("a writer remains in the set")
+            .unwrap()
+            .unwrap();
+        files.extend(outcome);
+    }
+    assert_eq!(files.len(), SMALL_FILE_COUNT);
+    assert!(storage.calls(Op::Put) > 0);
+    assert!(ram(&vol) <= SMALL_LIMIT);
+    assert!(vol.memory_staging_stats().1 <= SMALL_LIMIT);
+
+    let reports = vol.run_uploads(8).await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    for (path, expected) in files {
+        let handle = vol.open_file(&path).unwrap();
+        assert_eq!(vol.read(handle, 0, expected.len()).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_volumes_do_not_deadlock_when_both_have_uploadable_parts() {
+    let budget = RamBudget::new(SMALL_LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage_a = Arc::new(MemoryStorage::new());
+    let storage_b = Arc::new(MemoryStorage::new());
+    let a = small_volume(&dir.path().join("a"), &budget, storage_a.clone());
+    let b = small_volume(&dir.path().join("b"), &budget, storage_b.clone());
+    let len = 7 * SMALL_LIMIT;
+    let prefix = SMALL_LIMIT / 2;
+    let data_a = vec![0x31; len as usize];
+    let data_b = vec![0x72; len as usize];
+    let ha = a.create("/large.bin").unwrap();
+    let hb = b.create("/large.bin").unwrap();
+    a.truncate(ha, len).await.unwrap();
+    b.truncate(hb, len).await.unwrap();
+    a.write(ha, 0, &data_a[..prefix as usize]).await.unwrap();
+    b.write(hb, 0, &data_b[..prefix as usize]).await.unwrap();
+    assert_eq!(budget.used(), SMALL_LIMIT);
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let mut writers = tokio::task::JoinSet::new();
+    for (vol, handle, data) in [
+        (a.clone(), ha, data_a.clone()),
+        (b.clone(), hb, data_b.clone()),
+    ] {
+        let barrier = barrier.clone();
+        writers.spawn(async move {
+            barrier.wait().await;
+            vol.write(handle, prefix, &data[prefix as usize..]).await
+        });
+    }
+    barrier.wait().await;
+    let joined = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(result) = writers.join_next().await {
+            result.unwrap().unwrap();
+        }
+    })
+    .await;
+    if joined.is_err() {
+        a.quiesce();
+        b.quiesce();
+        writers.abort_all();
+        while writers.join_next().await.is_some() {}
+        a.stop_part_uploads(Duration::from_secs(1)).await;
+        b.stop_part_uploads(Duration::from_secs(1)).await;
+        panic!(
+            "both volumes waited for the other to release shared RAM; puts a={} b={}, RAM a={} b={}, shared={}",
+            storage_a.calls(Op::Put),
+            storage_b.calls(Op::Put),
+            ram(&a),
+            ram(&b),
+            budget.used()
+        );
+    }
+    assert!(storage_a.calls(Op::Put) > 0 || storage_b.calls(Op::Put) > 0);
+    assert!(budget.used() <= SMALL_LIMIT);
+    assert!(a.memory_staging_stats().1 <= SMALL_LIMIT);
+    assert!(b.memory_staging_stats().1 <= SMALL_LIMIT);
+
+    a.close(ha).unwrap();
+    b.close(hb).unwrap();
+    let reports_a = a.run_uploads(4).await.unwrap();
+    let reports_b = b.run_uploads(4).await.unwrap();
+    assert!(
+        reports_a
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    assert!(
+        reports_b
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    let ha = a.open_file("/large.bin").unwrap();
+    let hb = b.open_file("/large.bin").unwrap();
+    assert_eq!(a.read(ha, 0, len as usize).await.unwrap(), data_a);
+    assert_eq!(b.read(hb, 0, len as usize).await.unwrap(), data_b);
+}
+
+#[tokio::test]
+async fn a_volume_spills_its_complete_parts_while_another_volume_holds_idle_ram() {
+    let budget = RamBudget::new(SMALL_LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage_a = Arc::new(MemoryStorage::new());
+    let storage_b = Arc::new(MemoryStorage::new());
+    let a = small_volume(&dir.path().join("a"), &budget, storage_a.clone());
+    let b = small_volume(&dir.path().join("b"), &budget, storage_b.clone());
+    let idle = a.create("/idle.bin").unwrap();
+    a.truncate(idle, 8 * SMALL_PART).await.unwrap();
+    for part in 0..8 {
+        a.write(
+            idle,
+            part * SMALL_PART,
+            &vec![part as u8; SMALL_BLOCK as usize],
+        )
+        .await
+        .unwrap();
+    }
+    let len = 7 * SMALL_LIMIT;
+    let prefix = SMALL_LIMIT / 2;
+    let handle = b.create("/large.bin").unwrap();
+    let expected = vec![0xb4; len as usize];
+    b.truncate(handle, len).await.unwrap();
+    b.write(handle, 0, &expected[..prefix as usize])
+        .await
+        .unwrap();
+    assert_eq!(budget.used(), SMALL_LIMIT);
+    assert_eq!(
+        storage_a.calls(Op::Put),
+        0,
+        "the other file stays open and idle"
+    );
+
+    let suffix = expected.clone();
+    let b_writer = b.clone();
+    let mut write = tokio::spawn(async move {
+        b_writer
+            .write(handle, prefix, &suffix[prefix as usize..])
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), &mut write)
+        .await
+        .expect("the writer spills its own complete parts despite the other holder")
+        .unwrap()
+        .unwrap();
+
+    assert!(storage_b.calls(Op::Put) > 0);
+    assert!(budget.used() <= SMALL_LIMIT);
+    b.close(handle).unwrap();
+    a.close(idle).unwrap();
+    let reports_b = b.run_uploads(4).await.unwrap();
+    let reports_a = a.run_uploads(4).await.unwrap();
+    assert!(
+        reports_a
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    assert!(
+        reports_b
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    let handle = b.open_file("/large.bin").unwrap();
+    assert_eq!(b.read(handle, 0, len as usize).await.unwrap(), expected);
+}
+
+#[tokio::test]
+async fn a_full_shared_budget_of_incomplete_open_parts_waits_until_cancelled() {
+    let budget = RamBudget::new(SMALL_LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage_a = Arc::new(MemoryStorage::new());
+    let storage_b = Arc::new(MemoryStorage::new());
+    let a = small_volume(&dir.path().join("a"), &budget, storage_a.clone());
+    let b = small_volume(&dir.path().join("b"), &budget, storage_b.clone());
+    let idle = a.create("/incomplete.bin").unwrap();
+    a.truncate(idle, 16 * SMALL_PART).await.unwrap();
+    for part in 0..16 {
+        a.write(
+            idle,
+            part * SMALL_PART,
+            &vec![part as u8; SMALL_BLOCK as usize],
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(budget.used(), SMALL_LIMIT);
+    assert_eq!(storage_a.calls(Op::Put) + storage_b.calls(Op::Put), 0);
+
+    let handle = b.create("/blocked.bin").unwrap();
+    let data = vec![0x2d; SMALL_BLOCK as usize];
+    let b_writer = b.clone();
+    let write = tokio::spawn(async move { b_writer.write(handle, 0, &data).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !write.is_finished(),
+        "no part can release the occupied budget"
+    );
+    b.quiesce();
+    let error = tokio::time::timeout(Duration::from_secs(1), write)
+        .await
+        .expect("the unreleasable wait remains cancellable")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), telefs_core::error::ErrorKind::Cancelled);
+    assert_eq!(budget.used(), SMALL_LIMIT);
+    a.close(idle).unwrap();
 }

@@ -100,6 +100,32 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// Spill a local part while listening for shared RAM returned by another volume. Either
+    /// event is useful: a slow or offline local upload must not hide a release that lets this
+    /// writer continue.
+    async fn spill_or_shared_release(
+        &self,
+        id: NodeId,
+        keep: &[u64],
+        need: u64,
+        ram_released: &mut Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<Option<Spilled>> {
+        if self.inner.cfg.memory_staging
+            && self.inner.cache.ram_held_elsewhere(need)
+            && let Some(released) = ram_released.as_mut()
+        {
+            return tokio::select! {
+                biased;
+                () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+                changed = released.changed() => {
+                    if changed.is_ok() { Ok(None) } else { Err(CoreError::NoSpace) }
+                }
+                spilled = self.spill_some(id, keep) => spilled.map(Some),
+            };
+        }
+        self.spill_some(id, keep).await.map(Some)
+    }
+
     /// The write queue is full: make room, or wait for the uploads to do so. Fails with
     /// `NoSpace` when nothing can free space (or the wait ran out); a network that stays down
     /// past the wait surfaces as its own transient error. `keep`: blocks the caller is about
@@ -146,26 +172,13 @@ impl<S: RemoteStorage> Volume<S> {
         if self.inner.cache.ram_reservation_fits(refusal.need) {
             return Ok(());
         }
-        // If another volume can return the shared RAM, give its in-flight uploads the chance
-        // before starting this file's part upload. The release subscription was installed
-        // before the first reservation check, and quiesce still cancels this wait.
-        let may_release_ram = self.inner.cache.ram_held_elsewhere(refusal.need);
-        if self.inner.cfg.memory_staging
-            && may_release_ram
-            && let Some(released) = ram_released.as_mut()
-        {
-            return tokio::select! {
-                biased;
-                () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
-                changed = released.changed() => {
-                    if changed.is_ok() { Ok(()) } else { Err(CoreError::NoSpace) }
-                }
-            };
-        }
         // 3. send a complete part of this file
-        match self.spill_some(id, keep).await {
-            Ok(Spilled::Uploaded | Spilled::Superseded) => return Ok(()),
-            Ok(Spilled::Nothing) => {}
+        match self
+            .spill_or_shared_release(id, keep, refusal.need, &mut ram_released)
+            .await
+        {
+            Ok(None | Some(Spilled::Uploaded | Spilled::Superseded)) => return Ok(()),
+            Ok(Some(Spilled::Nothing)) => {}
             Err(CoreError::Storage(e)) if e.transient => {
                 // A RAM-backed writer keeps retrying while the network may recover.
                 let retry = if self.inner.cfg.memory_staging {
@@ -185,9 +198,12 @@ impl<S: RemoteStorage> Volume<S> {
         if self.inner.cfg.memory_staging {
             let mut permanent_failure = None;
             for &other in &others {
-                match self.spill_some(other, &[]).await {
-                    Ok(Spilled::Uploaded | Spilled::Superseded) => return Ok(()),
-                    Ok(Spilled::Nothing) => {}
+                match self
+                    .spill_or_shared_release(other, &[], refusal.need, &mut ram_released)
+                    .await
+                {
+                    Ok(None | Some(Spilled::Uploaded | Spilled::Superseded)) => return Ok(()),
+                    Ok(Some(Spilled::Nothing)) => {}
                     Err(CoreError::Storage(e)) if e.transient => {
                         let retry = wait.retry().await;
                         return if retry {
@@ -206,6 +222,45 @@ impl<S: RemoteStorage> Volume<S> {
                 return Err(error);
             }
         }
+        // Closed small files can be uploadable only through the queue: they are shorter than a
+        // part, so neither the writer's spill window nor the other-file scan above can send them.
+        let mut q = self.inner.queue.stats()?;
+        if self.inner.cfg.memory_staging && q.queued > 0 {
+            let reports = self.run_uploads_cancellable(1, &self.inner.quiesce).await?;
+            if self.inner.cache.ram_reservation_fits(refusal.need) {
+                return Ok(());
+            }
+            let mut transient_failure = false;
+            for report in reports
+                .iter()
+                .filter(|r| r.outcome == UploadOutcome::Failed)
+            {
+                let Some(job) = self.inner.queue.job(report.node)? else {
+                    continue;
+                };
+                let Some(message) = job.last_error else {
+                    return Err(CoreError::Storage(StorageError::permanent(
+                        "queued upload failed while freeing RAM",
+                    )));
+                };
+                if message.strip_prefix("transient storage error: ").is_some() {
+                    self.inner.queue.retry_failed_node(report.node)?;
+                    transient_failure = true;
+                } else if let Some(message) = message.strip_prefix("permanent storage error: ") {
+                    return Err(CoreError::Storage(StorageError::permanent(message)));
+                } else {
+                    return Err(CoreError::Storage(StorageError::permanent(message)));
+                }
+            }
+            if transient_failure || !reports.is_empty() {
+                return if wait.retry().await {
+                    Ok(())
+                } else {
+                    Err(self.stopped_waiting(CoreError::Cancelled))
+                };
+            }
+            q = self.inner.queue.stats()?;
+        }
         // 5. uploads under way (here or elsewhere) will free space, and so will the RAM that
         // another volume holds under the shared budget once its uploads confirm
         let may_release_ram = self.inner.cache.ram_held_elsewhere(refusal.need);
@@ -216,9 +271,8 @@ impl<S: RemoteStorage> Volume<S> {
         // parts above. Only another volume can now release useful RAM; queued jobs with no
         // complete part must not turn the buffer wait into an unbounded quiet-timer wait.
         let can_make_room = if self.inner.cfg.memory_staging {
-            may_release_ram
+            q.queued + q.uploading > 0 || may_release_ram
         } else {
-            let q = self.inner.queue.stats()?;
             q.queued + q.uploading > 0 || self.inner.cache.at_disk_reserve()
         };
         if can_make_room {
