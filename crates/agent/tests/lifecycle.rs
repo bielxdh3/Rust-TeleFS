@@ -583,6 +583,32 @@ async fn a_cancelled_folder_import_does_not_claim_nothing_was_published_after_a_
 }
 
 #[tokio::test]
+async fn a_sign_out_stops_the_drives_and_keeps_the_session_from_being_written_back() {
+    // The local session is wiped even when the server cannot be told. Until then no drive may
+    // keep uploading with the session being revoked, and shutdown must not write it back.
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "logout", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    fx.transport
+        .fail_next("log_out", 1, TgError::Io("offline".into()));
+
+    let outcome = fx.agent.handle(RequestBody::AuthLogout).await;
+    assert!(outcome.is_err(), "an unreachable server must be reported");
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert!(
+        drives.iter().all(|d| d.mounted_at.is_none()),
+        "a drive stayed mounted through the sign-out: {drives:?}"
+    );
+    assert!(
+        !fx.agent.may_save_session(),
+        "the signed-out session would be written back at shutdown"
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn upload_progress_reports_confirmed_and_total_parts_while_publication_is_pending() {
     let fx = fixture(fast(), true).await;
     let drive = add(&fx.agent, "Progress", "X:").await;

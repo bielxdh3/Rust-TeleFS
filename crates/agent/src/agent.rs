@@ -839,6 +839,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     request_gate: Arc<RequestGate>,
     /// Ensures an older QR task has stopped before another auth flow changes the state.
     auth_transition: AsyncMutex<()>,
+    /// Set by a sign-out in this process: shutdown must not write the revoked session back.
+    signed_out: std::sync::atomic::AtomicBool,
     qr: Mutex<Option<QrRun>>,
     /// Direct imports started through IPC (the newest few are kept for status queries).
     imports: Mutex<BTreeMap<u64, Arc<ImportJob>>>,
@@ -1122,6 +1124,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             session_pending: std::sync::atomic::AtomicBool::new(false),
             request_gate: Arc::new(RequestGate::new()),
             auth_transition: AsyncMutex::new(()),
+            signed_out: std::sync::atomic::AtomicBool::new(false),
             qr: Mutex::new(None),
             imports: Mutex::new(BTreeMap::new()),
             next_import: std::sync::atomic::AtomicU64::new(1),
@@ -2028,6 +2031,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     /// Prepare every mounted drive before acknowledging a normal agent shutdown. If a local
     /// fallback cannot be written, the caller sees an error and the process stays available.
     async fn prepare_shutdown(&self) -> Result<(), ErrorBody> {
+        self.stop_all_drives("shutdown").await
+    }
+
+    /// Stop every drive before a step that must not run beside them (shutdown, sign-out). A drive
+    /// that cannot stop is reported as an error, never skipped.
+    async fn stop_all_drives(&self, action: &str) -> Result<(), ErrorBody> {
         let all: Vec<_> = lock(&self.drives).values().cloned().collect();
         for drive in all {
             match Self::stop_drive(&drive, self.timings.shutdown_timeout).await {
@@ -2035,7 +2044,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Stop::InProgress => {
                     return Err(err(
                         ErrorCode::Conflict,
-                        "a drive is still unmounting; retry shutdown after it finishes",
+                        format!("a drive is still unmounting; retry {action} after it finishes"),
                     ));
                 }
                 Stop::Blocked(message) => {
@@ -2049,6 +2058,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         }
         Ok(())
+    }
+
+    /// Whether shutdown may write the session back to the secret store. After a sign-out in this
+    /// process it may not: the sign-out wipes the local session even when the server is unreachable.
+    pub fn may_save_session(&self) -> bool {
+        let signed_out = self.signed_out.load(std::sync::atomic::Ordering::SeqCst);
+        !(signed_out && self.auth.state() == AuthState::LoggedOut)
     }
 
     /// Graceful shutdown: stop background work and wait until every drive is unmounted.
@@ -3076,10 +3092,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             AuthLogout => {
                 let _auth_transition = self.auth_transition.lock().await;
                 self.stop_qr().await;
-                self.auth
-                    .logout()
-                    .await
-                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                // Fence: a mounted drive would keep uploading with the session being revoked. A
+                // drive that cannot stop keeps the session, so nothing is wiped from under it.
+                self.stop_all_drives("sign-out").await?;
+                let outcome = self.auth.logout().await;
+                self.signed_out
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                outcome.map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
                 Ok(ResponseBody::Auth(self.auth_info()))
             }
             Transfers { drive } => self.transfers(drive).await,
