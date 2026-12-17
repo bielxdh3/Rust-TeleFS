@@ -43,6 +43,16 @@ pub const BACKGROUND_ARG: &str = "--background";
 pub fn background_command(exe: &std::path::Path) -> String {
     format!("\"{}\" {BACKGROUND_ARG}", exe.display())
 }
+
+/// The executable a start command runs: the quoted path, or the first word when it is unquoted.
+/// Windows paths ignore letter case, so callers compare the result case-insensitively.
+fn started_executable(command: &str) -> &str {
+    let command = command.trim_start();
+    match command.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next().unwrap_or_default(),
+        None => command.split_whitespace().next().unwrap_or_default(),
+    }
+}
 pub const OPT_OUT_VALUE: &str = "AutostartOptOut";
 pub const LANGUAGE_VALUE: &str = "Language";
 
@@ -139,10 +149,16 @@ impl<S: StartupStore> Startup<S> {
     }
 
     /// Keep an existing Run value pointing at `command` (e.g. after the start command gained
-    /// `--background`). Never switches it on: returns whether the value was rewritten.
+    /// `--background`). Only an entry that starts the same executable as `command` is moved: an
+    /// entry that starts another install's executable belongs to that install. Never switches it
+    /// on: returns whether the value was rewritten.
     pub fn refresh_command(&mut self, command: &str) -> Result<bool, String> {
         match self.store.reg_get(&self.paths.run_key, RUN_NAME)? {
-            Some(current) if current != command => {
+            Some(current)
+                if current != command
+                    && started_executable(&current)
+                        .eq_ignore_ascii_case(started_executable(command)) =>
+            {
                 self.store.reg_set(&self.paths.run_key, RUN_NAME, command)?;
                 Ok(true)
             }
@@ -527,6 +543,54 @@ mod tests {
         let mut off = logic(Fake::default());
         assert!(!off.refresh_command(new).unwrap(), "off stays off");
         assert!(off.store.reg.is_empty());
+    }
+
+    #[test]
+    fn an_entry_for_another_install_is_left_alone() {
+        // a portable copy must not repoint the Run value of an installed copy at itself
+        let run = Paths::default().run_key;
+        let installed = r#""C:\Program Files\TeleFS\telefs.exe" --background"#;
+        let mut fake = Fake::default();
+        fake.reg
+            .insert((run.clone(), "TeleFS".into()), installed.into());
+        let mut portable = logic(fake);
+        let command = background_command(std::path::Path::new(r"D:\Portable\telefs.exe"));
+
+        assert!(
+            !portable.refresh_command(&command).unwrap(),
+            "another install's entry is not ours to move"
+        );
+        assert_eq!(
+            portable
+                .store
+                .reg
+                .get(&(run, "TeleFS".into()))
+                .map(String::as_str),
+            Some(installed)
+        );
+    }
+
+    #[test]
+    fn an_entry_for_the_same_executable_moves_whatever_the_letter_case() {
+        // Windows paths ignore case, so the same copy spelled differently is still ours to move
+        let run = Paths::default().run_key;
+        let mut fake = Fake::default();
+        fake.reg.insert(
+            (run.clone(), "TeleFS".into()),
+            r#""c:\telefs\TELEFS.exe""#.into(),
+        );
+        let mut startup = logic(fake);
+        let command = background_command(std::path::Path::new(r"C:\TeleFS\telefs.exe"));
+
+        assert!(startup.refresh_command(&command).unwrap());
+        assert_eq!(
+            startup
+                .store
+                .reg
+                .get(&(run, "TeleFS".into()))
+                .map(String::as_str),
+            Some(command.as_str())
+        );
     }
 
     #[test]
