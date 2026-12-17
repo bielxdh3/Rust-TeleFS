@@ -3,7 +3,7 @@
 use super::{Volume, lock};
 use crate::error::Result;
 use crate::queue::JobState;
-use crate::storage::RemoteStorage;
+use crate::storage::{RemoteStorage, UploadId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadFileState {
@@ -16,6 +16,8 @@ pub enum UploadFileState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UploadFileProgress {
     pub node: u64,
+    /// Stable identity of the current publication, unchanged across retries.
+    pub publication_id: [u8; 16],
     pub path: String,
     pub name: String,
     pub size: u64,
@@ -70,7 +72,8 @@ impl<S: RemoteStorage> Volume<S> {
                         COALESCE((SELECT SUM(a.len) FROM upload_attempts a
                                   WHERE a.node = j.node
                                     AND a.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
-                                    AND a.publication_id = j.upload_id AND a.dispatched = 1), 0)
+                                    AND a.publication_id = j.upload_id AND a.dispatched = 1), 0),
+                        j.upload_id
                  FROM jobs j JOIN paths ON paths.node = j.node AND paths.parent = 1
                  ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node",
             )?;
@@ -87,6 +90,7 @@ impl<S: RemoteStorage> Volume<S> {
                     row.get::<_, i64>(8)? as u64,
                     row.get::<_, i64>(9)? as u32,
                     row.get::<_, i64>(10)? as u64,
+                    row.get::<_, Vec<u8>>(11)?,
                 ))
             })?;
             let mut files = Vec::new();
@@ -103,7 +107,10 @@ impl<S: RemoteStorage> Volume<S> {
                     confirmed_bytes,
                     in_flight_parts,
                     in_flight_bytes,
+                    publication_id,
                 ) = row?;
+                let publication_id = UploadId::from_bytes(&publication_id)
+                    .ok_or_else(|| crate::error::CoreError::Integrity("invalid upload publication identity".into()))?;
                 let state = match raw_state.as_str() {
                     "staged" | "queued" | "unverified" => UploadFileState::Queued,
                     "uploading" => UploadFileState::Sending,
@@ -113,6 +120,7 @@ impl<S: RemoteStorage> Volume<S> {
                 let total_parts = size.div_ceil(part_size).min(u64::from(u32::MAX)) as u32;
                 files.push(UploadFileProgress {
                     node,
+                    publication_id: *publication_id.as_bytes(),
                     path,
                     name,
                     size,

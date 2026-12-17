@@ -557,6 +557,22 @@ async fn ram_staging_cap_includes_released_blocks_until_punch_across_nodes() {
 
 const MIB: u64 = 1 << 20;
 
+#[tokio::test]
+async fn upload_progress_reports_the_current_publication_identity() {
+    let fx = Fx::new(64 * MIB);
+    let v = fx.open("A");
+    let h = v.create("/a.bin").unwrap();
+    v.write(h, 0, b"payload").await.unwrap();
+    v.close(h).unwrap();
+    let node = v.resolve("/a.bin").unwrap().id;
+    let expected = v.inner.queue.upload_id(node).unwrap();
+
+    let (files, _) = v.upload_progress(0).unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].publication_id, *expected.as_bytes());
+}
+
 /// A volume that stages its dirty 1 MiB blocks in RAM under `budget`, which volumes may share.
 fn ram_fx(budget: &Arc<crate::cache::RamBudget>) -> Fx {
     let mut fx = Fx::new(64 * MIB);

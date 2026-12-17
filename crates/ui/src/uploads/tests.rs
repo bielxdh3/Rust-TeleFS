@@ -16,6 +16,7 @@ const MINUTE_MS: i64 = 60_000;
 fn file(state: UploadFileState) -> UploadFileProgress {
     UploadFileProgress {
         node: 7,
+        publication_id: [1; 16],
         path: "/notes.txt".into(),
         name: "notes.txt".into(),
         size: 1_000,
@@ -41,6 +42,7 @@ fn parts(
 ) -> UploadFileProgress {
     UploadFileProgress {
         node,
+        publication_id: [1; 16],
         path: format!("/{name}"),
         name: name.into(),
         size: 1_000,
@@ -284,6 +286,37 @@ fn step_states_follow_the_confirmed_parts() {
             StepState::Waiting
         ]
     );
+}
+
+#[test]
+fn a_retry_never_moves_upload_progress_backwards_until_a_new_publication() {
+    let key = ("d1".to_owned(), 7);
+    let mut state = UploadsState::default();
+    let mut sending = file(UploadFileState::Sending);
+    sending.bytes_sent = 100;
+    state.update(vec![drive("d1", vec![sending.clone()])], 1_000);
+    let before = percent(state.files.get(&key).expect("active upload"));
+
+    sending.bytes_sent = 90;
+    sending.retries = 1;
+    state.update(vec![drive("d1", vec![sending])], 2_000);
+    let after = percent(state.files.get(&key).expect("retried upload"));
+
+    assert_eq!(before, 10);
+    assert_eq!(after, before, "retry lowered the displayed percentage");
+    assert_eq!(state.real_progress.get(&key), Some(&([1; 16], 90)));
+
+    let mut restarted = file(UploadFileState::Sending);
+    restarted.publication_id = [2; 16];
+    restarted.bytes_sent = 20;
+    state.update(vec![drive("d1", vec![restarted])], 3_000);
+
+    assert_eq!(
+        percent(state.files.get(&key).expect("new publication")),
+        2,
+        "a new publication starts its own progress"
+    );
+    assert_eq!(state.real_progress.get(&key), Some(&([2; 16], 20)));
 }
 
 #[test]

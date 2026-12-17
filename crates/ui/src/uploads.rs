@@ -157,6 +157,8 @@ impl SpeedHistory {
 #[derive(Debug, Default)]
 pub struct UploadsState {
     pub files: BTreeMap<(DriveId, u64), UploadFileProgress>,
+    /// Current bytes from the core journal, kept separately from the monotonic UI projection.
+    real_progress: BTreeMap<(DriveId, u64), ([u8; 16], u64)>,
     pub selected: Option<(DriveId, u64)>,
     pub drive_filter: Option<DriveId>,
     pub history: SpeedHistory,
@@ -207,13 +209,25 @@ impl UploadsState {
 
             for mut file in drive.files {
                 let key = (id.clone(), file.node);
-                if let Some(previous) = self.files.get(&key) {
+                let previous = self.files.get(&key).cloned();
+                let mut preserve_cancelled = false;
+                if let Some(previous) = &previous {
                     if file.started_at_ms.is_none() {
                         file.started_at_ms = previous.started_at_ms;
                     }
                     if previous.state == UploadFileState::Cancelled {
                         file = previous.clone();
+                        preserve_cancelled = true;
                     }
+                }
+                if !preserve_cancelled {
+                    self.real_progress
+                        .insert(key.clone(), (file.publication_id, file.bytes_sent));
+                }
+                if let Some(previous) = &previous
+                    && previous.publication_id == file.publication_id
+                {
+                    file.bytes_sent = file.bytes_sent.max(previous.bytes_sent);
                 }
                 if matches!(
                     file.state,

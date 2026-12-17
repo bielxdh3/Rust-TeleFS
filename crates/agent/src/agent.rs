@@ -1055,6 +1055,7 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
 fn upload_file_info(file: CoreUploadFileProgress) -> UploadFileProgress {
     UploadFileProgress {
         node: file.node,
+        publication_id: file.publication_id,
         path: file.path,
         name: file.name,
         size: file.size,
