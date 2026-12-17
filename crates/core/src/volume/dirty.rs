@@ -35,28 +35,36 @@ pub(super) enum Fetched {
     NoRoom,
 }
 
-/// Waits between retries of a stalled writer, up to a deadline.
+/// Waits between retries of a stalled writer, up to a deadline and not past `cancel`.
 pub(super) struct Backoff {
     deadline: std::time::Instant,
     step: Duration,
+    cancel: CancellationToken,
 }
 
 impl Backoff {
-    pub(super) fn new(limit: Duration) -> Self {
+    pub(super) fn new(limit: Duration, cancel: CancellationToken) -> Self {
         Self {
             deadline: std::time::Instant::now() + limit,
             step: Duration::from_millis(1),
+            cancel,
         }
     }
 
-    /// Sleep before the next try; `false` once the deadline passed.
+    /// Sleep before the next try; `false` once the deadline passed or the volume is quiesced.
     pub(super) async fn wait(&mut self) -> bool {
-        if std::time::Instant::now() >= self.deadline {
+        if self.cancel.is_cancelled() || std::time::Instant::now() >= self.deadline {
             return false;
         }
-        tokio::time::sleep(self.step).await;
-        self.step = (self.step * 2).min(Duration::from_millis(200));
-        true
+        let slept = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => false,
+            () = tokio::time::sleep(self.step) => true,
+        };
+        if slept {
+            self.step = (self.step * 2).min(Duration::from_millis(200));
+        }
+        slept
     }
 }
 
@@ -111,6 +119,14 @@ fn subtract(range: (u64, u64), cut: &[(u64, u64)]) -> Vec<(u64, u64)> {
         out.push((a, b));
     }
     out
+}
+
+/// Whether staged part `p` has exactly the geometry the upload plans for its index (`ps` bytes
+/// per part, `bs` plaintext per block, `overhead` bytes of encryption per block).
+pub(super) fn planned_geometry(p: &PartRec, size: u64, ps: u64, bs: u64, overhead: u64) -> bool {
+    let off = u64::from(p.idx) * ps;
+    off < size
+        && (p.offset, p.len, p.block_size, p.overhead) == (off, ps.min(size - off), bs, overhead)
 }
 
 impl<S: RemoteStorage> Volume<S> {
@@ -238,6 +254,10 @@ impl<S: RemoteStorage> Volume<S> {
         let guard = self.guard(id);
         let mut st = lock(&guard);
         let node = self.file(id)?;
+        if st.importing {
+            // the import's staged parts are not this write's to compose with (F15)
+            return Err(CoreError::AlreadyExists);
+        }
         let cache = &self.inner.cache;
         self.ensure_dirty(&node, &mut st)?;
         let ent = cache
@@ -299,7 +319,7 @@ impl<S: RemoteStorage> Volume<S> {
             self.note_unsynced(id, &mut st)?;
             self.hook("dirty.bytes");
             for p in &touched {
-                self.obsolete_staged(id, p.idx)?;
+                self.obsolete_staged_row(id, p)?;
             }
             cache.write_bytes(id, offset, data)?;
             self.inner.catalog.set_size(id, new_size)
@@ -312,18 +332,91 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(Step::Done)
     }
 
-    /// The staged part `idx` of the publication in progress is no longer valid.
-    pub(super) fn obsolete_staged(&self, id: NodeId, idx: u32) -> Result<()> {
+    /// The staged part `p` of the publication in progress is no longer valid. Only that row
+    /// goes: another staged part may share its index with a different range.
+    pub(super) fn obsolete_staged_row(&self, id: NodeId, p: &PartRec) -> Result<()> {
         let node = self.inner.catalog.get(id)?;
         self.inner.db.tx(|c| {
             let at = next_retention_timestamp_tx(c)?;
             c.execute(
-                "UPDATE parts SET state = 'obsolete', obsolete_at = ?4
-                 WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
-                (id as i64, (node.version + 1) as i64, idx, at),
+                "UPDATE parts SET state = 'obsolete', obsolete_at = ?6
+                 WHERE node = ?1 AND version = ?2 AND idx = ?3 AND offset = ?4 AND len = ?5
+                 AND state = 'staged'",
+                (
+                    id as i64,
+                    (node.version + 1) as i64,
+                    p.idx,
+                    p.offset as i64,
+                    p.len as i64,
+                    at,
+                ),
             )?;
             Ok(())
         })
+    }
+
+    /// Make the staged parts of the publication in progress match the geometry the upload plans
+    /// for it. An index is unique per version, so a staged part of another geometry (left by a
+    /// run with other part sizes) can only stay by keeping its index from a planned part. Its
+    /// bytes exist only on the remote, so they come back to disk whole and the planned parts
+    /// upload them again. Returns `false` when the file changed meanwhile.
+    pub(super) async fn regularize_staged(
+        &self,
+        id: NodeId,
+        node: &Node,
+        epoch: u64,
+        (ps, bs, overhead): (u64, u64, u64),
+    ) -> Result<bool> {
+        let target = node.version + 1;
+        let staged = self
+            .inner
+            .db
+            .with(|c| parts_in(c, id, target, "staged", 0, u64::MAX))?;
+        let Some(r) = self
+            .inner
+            .cache
+            .entry(id)?
+            .filter(|e| e.dirty)
+            .map(|e| e.res_block.max(1))
+        else {
+            return Ok(false);
+        };
+        for p in staged
+            .iter()
+            .filter(|p| !planned_geometry(p, node.size, ps, bs, overhead))
+        {
+            let (lo, hi) = (p.offset / r, (p.offset + p.len - 1) / r);
+            let have = self.inner.cache.resident_in(id, lo, hi)?;
+            let blocks: Vec<u64> = (lo..=hi).filter(|b| !have.contains(b)).collect();
+            match self.fetch_blocks(id, &blocks, epoch).await? {
+                Fetched::Done => {}
+                Fetched::Stale => return Ok(false),
+                Fetched::NoRoom => return Err(CoreError::NoSpace),
+            }
+            let guard = self.guard(id);
+            let st = lock(&guard);
+            if st.epoch != epoch {
+                return Ok(false);
+            }
+            self.inner.db.tx(|c| {
+                let at = next_retention_timestamp_tx(c)?;
+                c.execute(
+                    "UPDATE parts SET state = 'obsolete', obsolete_at = ?6
+                     WHERE node = ?1 AND version = ?2 AND idx = ?3 AND offset = ?4 AND len = ?5
+                     AND state = 'staged'",
+                    (
+                        id as i64,
+                        target as i64,
+                        p.idx,
+                        p.offset as i64,
+                        p.len as i64,
+                        at,
+                    ),
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(true)
     }
 
     /// Forget blocks' residency (durably) and give their disk space back.
@@ -445,7 +538,7 @@ impl<S: RemoteStorage> Volume<S> {
             });
             Source::Blocks(rx)
         } else if ent.volatile {
-            Source::Memory(self.inner.cache.memory_reader(id)?)
+            Source::Memory(self.inner.cache.memory_reader(id, resident)?)
         } else {
             Source::File(self.inner.cache.open_read(id)?)
         };
@@ -571,10 +664,13 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// One synchronous attempt to change the length of a file.
-    pub(super) fn truncate_step(&self, id: NodeId, len: u64) -> Result<Step> {
+    pub(super) fn truncate_step(&self, id: NodeId, len: u64, by_import: bool) -> Result<Step> {
         let guard = self.guard(id);
         let mut st = lock(&guard);
         let node = self.file(id)?;
+        if st.importing && !by_import {
+            return Err(CoreError::AlreadyExists); // as for a write: see `write_step` (F15)
+        }
         if len == node.size {
             return Ok(Step::Done); // already that long
         }
@@ -633,7 +729,7 @@ impl<S: RemoteStorage> Volume<S> {
         self.note_unsynced(id, &mut st)?;
         self.hook("dirty.bytes");
         for p in rv.staged.iter().filter(|p| p.offset + p.len > len) {
-            self.obsolete_staged(id, p.idx)?;
+            self.obsolete_staged_row(id, p)?;
         }
         let first_gone = len.div_ceil(r);
         cache.truncate_resident(id, first_gone, len)?;

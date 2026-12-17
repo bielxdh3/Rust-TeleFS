@@ -74,7 +74,7 @@ impl Default for UiPrefs {
             lang: None,
             start_with_windows: true,
             setup_done: true,
-            write_mode: WriteMode::SaferPowerLoss,
+            write_mode: WriteMode::SaveSsd,
             write_buffer_mb: telefs_ipc::write_buffer::default_mb(
                 telefs_ipc::write_buffer::machine_cap_mb(),
             ),
@@ -241,6 +241,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
         (dir, f)
+    }
+
+    #[test]
+    fn the_ram_buffer_is_the_default_write_mode() {
+        assert_eq!(UiPrefs::default().write_mode, WriteMode::SaveSsd);
+        assert_eq!(UiPrefs::first_run().write_mode, WriteMode::SaveSsd);
     }
 
     #[test]

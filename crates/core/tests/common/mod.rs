@@ -108,11 +108,17 @@ impl Fx {
         self.vol = self.open_vol();
     }
 
-    /// Write `data` to a new file and flush it; returns the open handle.
+    /// Write `data` to a new file and flush it; returns the open handle. In RAM mode the data is
+    /// queued but not durable, so the flush reports that instead of succeeding (F01).
     pub async fn put_file(&self, path: &str, data: &[u8]) -> Handle {
         let h = self.vol.create(path).unwrap();
         self.vol.write(h, 0, data).await.unwrap();
-        self.vol.flush(h).unwrap();
+        if self.cfg.memory_staging {
+            let e = self.vol.flush(h).unwrap_err();
+            assert_eq!(e.kind(), telefs_core::error::ErrorKind::Io);
+        } else {
+            self.vol.flush(h).unwrap();
+        }
         h
     }
 

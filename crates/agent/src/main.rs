@@ -267,7 +267,11 @@ mod app {
             }
             serving.abort();
             agent.shutdown().await;
-            if let Err(e) = transport.save_session() {
+            // A session revoked by a sign-out in this run must stay wiped: writing it back here
+            // would bring it to life again when the server could not be told about the sign-out.
+            if !agent.may_save_session() {
+                tracing::info!("signed out in this run: the session is not saved again");
+            } else if let Err(e) = transport.save_session() {
                 tracing::warn!("cannot save the session: {e}");
             }
             0

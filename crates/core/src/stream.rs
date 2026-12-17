@@ -20,6 +20,8 @@ pub(crate) struct NodeState {
     pub epoch: u64,
     /// An upload job in staged/queued/uploading state exists for the current dirty data.
     pub staged: bool,
+    /// An import is replacing the file: writes and truncations are refused until it ends (F15).
+    pub importing: bool,
     /// The dirty cache file has bytes written since its last fsync (mirrors the durable flag).
     pub unsynced: bool,
     /// Recent mutations as `(epoch after the last of them, first byte, end)`, oldest first.

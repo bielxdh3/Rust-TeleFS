@@ -203,6 +203,9 @@ struct Running<T: Transport> {
     storage_cancel: Option<CancellationToken>,
     tasks: Vec<JoinHandle<()>>,
     last_error: Option<String>,
+    /// The volume was opened with the RAM write buffer: its unsaved edits may be saved by upload
+    /// only, so a stop must never write them to disk.
+    ram_buffer: bool,
     /// Set (under this lock) when the drive leaves the registry: a request that looked the drive
     /// up before that must not bring it back to life.
     removed: bool,
@@ -839,6 +842,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     request_gate: Arc<RequestGate>,
     /// Ensures an older QR task has stopped before another auth flow changes the state.
     auth_transition: AsyncMutex<()>,
+    /// Set by a sign-out in this process: shutdown must not write the revoked session back.
+    signed_out: std::sync::atomic::AtomicBool,
     qr: Mutex<Option<QrRun>>,
     /// Direct imports started through IPC (the newest few are kept for status queries).
     imports: Mutex<BTreeMap<u64, Arc<ImportJob>>>,
@@ -1044,6 +1049,7 @@ impl<T: Transport> Running<T> {
             storage_cancel: None,
             tasks: Vec::new(),
             last_error: None,
+            ram_buffer: false,
             removed: false,
         }
     }
@@ -1122,6 +1128,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             session_pending: std::sync::atomic::AtomicBool::new(false),
             request_gate: Arc::new(RequestGate::new()),
             auth_transition: AsyncMutex::new(()),
+            signed_out: std::sync::atomic::AtomicBool::new(false),
             qr: Mutex::new(None),
             imports: Mutex::new(BTreeMap::new()),
             next_import: std::sync::atomic::AtomicU64::new(1),
@@ -1756,6 +1763,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let key = run.key.clone();
         let st = storage.clone();
+        let ram_buffer = cfg.memory_staging;
         let volume = tokio::task::spawn_blocking(move || match &key {
             Some(k) => Volume::open_encrypted(&root, Arc::new(st), cfg, k),
             None => Volume::open(&root, Arc::new(st), cfg),
@@ -1797,6 +1805,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             d.snapshot_interval.subscribe(),
         );
         run.volume = Some(volume);
+        run.ram_buffer = ram_buffer;
         run.storage = Some(storage);
         run.mount = Some(mount);
         run.cancel = Some(cancel);
@@ -1987,33 +1996,71 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .min(Duration::from_millis(500));
             // parts a writer left on the network finish or stop before the RAM writes are saved
             vol.stop_part_uploads(upload_budget).await;
-            let upload_budget = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(500));
-            let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
-            let volume = vol.clone();
-            let spill =
-                tokio::task::spawn_blocking(move || volume.persist_pending_writes_to_disk()).await;
-            match spill {
-                Ok(Ok(bytes)) => {
-                    if bytes > 0 {
-                        tracing::info!("saved {bytes} pending RAM bytes to disk before unmount");
+            if run.ram_buffer {
+                // The RAM buffer never reaches the disk: its edits are saved by upload alone, so the
+                // stop waits for the uploads within its budget and otherwise is refused. A drain still
+                // running at the deadline is cancelled, which requeues its jobs; it is kept and awaited
+                // by the next stop instead of being dropped mid-job (that would leave a job claimed).
+                let budget = deadline.saturating_duration_since(Instant::now());
+                let token = CancellationToken::new();
+                let drain_vol = vol.clone();
+                let drain_token = token.clone();
+                let mut drain = tokio::spawn(async move {
+                    let _ = drain_vol.run_uploads_cancellable(2, &drain_token).await;
+                });
+                let mut kept = None;
+                if tokio::time::timeout(budget, &mut drain).await.is_err() {
+                    token.cancel();
+                    kept = Some(drain);
+                }
+                // Unknown is treated as unsaved: the stop must never drop edits it cannot see.
+                let unsaved = match vol.stats() {
+                    Ok(stats) => stats.queue.pending_bytes > 0 || stats.queue.failed_bytes > 0,
+                    Err(_) => true,
+                };
+                if let Some(drain) = kept {
+                    run.tasks.push(drain);
+                }
+                if unsaved {
+                    let message = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.".to_owned();
+                    run.last_error = Some(message.clone());
+                    return Stop::Blocked(message);
+                }
+                run.last_error = None;
+            } else {
+                let upload_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500));
+                let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
+                let volume = vol.clone();
+                let spill =
+                    tokio::task::spawn_blocking(move || volume.persist_pending_writes_to_disk())
+                        .await;
+                match spill {
+                    Ok(Ok(bytes)) => {
+                        if bytes > 0 {
+                            tracing::info!(
+                                "saved {bytes} pending RAM bytes to disk before unmount"
+                            );
+                        }
+                        run.last_error = None;
                     }
-                    run.last_error = None;
-                }
-                Ok(Err(error)) => {
-                    tracing::error!("could not save pending RAM writes before unmount: {error}");
-                    let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
-                    run.last_error = Some(message.clone());
-                    return Stop::Blocked(message);
-                }
-                Err(error) => {
-                    tracing::error!(
-                        "could not finish saving pending RAM writes before unmount: {error}"
-                    );
-                    let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
-                    run.last_error = Some(message.clone());
-                    return Stop::Blocked(message);
+                    Ok(Err(error)) => {
+                        tracing::error!(
+                            "could not save pending RAM writes before unmount: {error}"
+                        );
+                        let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
+                        run.last_error = Some(message.clone());
+                        return Stop::Blocked(message);
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            "could not finish saving pending RAM writes before unmount: {error}"
+                        );
+                        let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
+                        run.last_error = Some(message.clone());
+                        return Stop::Blocked(message);
+                    }
                 }
             }
             run.volume = None;
@@ -2028,6 +2075,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     /// Prepare every mounted drive before acknowledging a normal agent shutdown. If a local
     /// fallback cannot be written, the caller sees an error and the process stays available.
     async fn prepare_shutdown(&self) -> Result<(), ErrorBody> {
+        self.stop_all_drives("shutdown").await
+    }
+
+    /// Stop every drive before a step that must not run beside them (shutdown, sign-out). A drive
+    /// that cannot stop is reported as an error, never skipped.
+    async fn stop_all_drives(&self, action: &str) -> Result<(), ErrorBody> {
         let all: Vec<_> = lock(&self.drives).values().cloned().collect();
         for drive in all {
             match Self::stop_drive(&drive, self.timings.shutdown_timeout).await {
@@ -2035,7 +2088,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Stop::InProgress => {
                     return Err(err(
                         ErrorCode::Conflict,
-                        "a drive is still unmounting; retry shutdown after it finishes",
+                        format!("a drive is still unmounting; retry {action} after it finishes"),
                     ));
                 }
                 Stop::Blocked(message) => {
@@ -2049,6 +2102,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         }
         Ok(())
+    }
+
+    /// Whether shutdown may write the session back to the secret store. After a sign-out in this
+    /// process it may not: the sign-out wipes the local session even when the server is unreachable.
+    pub fn may_save_session(&self) -> bool {
+        let signed_out = self.signed_out.load(std::sync::atomic::Ordering::SeqCst);
+        !(signed_out && self.auth.state() == AuthState::LoggedOut)
     }
 
     /// Graceful shutdown: stop background work and wait until every drive is unmounted.
@@ -2403,7 +2463,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         dest: String,
         replace: bool,
     ) -> Result<ResponseBody, ErrorBody> {
-        let (_, vol) = self.volume_of(&drive).await?;
+        let d = self.need_drive(&drive)?;
+        // An import belongs to its drive: it is cancelled when the drive stops, and the stop waits
+        // for its task. A drive that is not mounted (or already stopping) takes no import.
+        let mut run = d.run.lock().await;
+        let vol = run
+            .volume
+            .clone()
+            .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
+        let drive_cancel = run
+            .cancel
+            .clone()
+            .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
         let src = PathBuf::from(&source);
         let meta = std::fs::metadata(&src)
             .map_err(|e| err(ErrorCode::NotFound, format!("cannot read the source: {e}")))?;
@@ -2420,7 +2491,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 total_bytes: 0,
                 message: None,
             }),
-            cancel: self.shutting_down.child_token(),
+            cancel: drive_cancel.child_token(),
         });
         {
             let mut jobs = lock(&self.imports);
@@ -2440,7 +2511,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let events = self.events.clone();
         let task_job = job.clone();
-        tokio::spawn(async move {
+        let is_dir = meta.is_dir();
+        let task = tokio::spawn(async move {
             let job = task_job;
             let total = {
                 let src = src.clone();
@@ -2484,7 +2556,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 Err(CoreError::Cancelled) => {
                     info.state = ImportState::Cancelled;
-                    info.message = Some("cancelled; nothing of it was published".into());
+                    info.message = Some(if is_dir {
+                        "cancelled; the files that finished before the cancel stay published".into()
+                    } else {
+                        "cancelled; nothing of it was published".into()
+                    });
                 }
                 Err(e) => {
                     info.state = ImportState::Failed;
@@ -2496,6 +2572,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
         });
+        // The drive keeps the task, so stopping the drive waits for the import to finish.
+        run.tasks.retain(|t| !t.is_finished());
+        run.tasks.push(task);
+        drop(run);
         let info = lock(&job.info).clone();
         Ok(ResponseBody::Import(info))
     }
@@ -3056,10 +3136,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             AuthLogout => {
                 let _auth_transition = self.auth_transition.lock().await;
                 self.stop_qr().await;
-                self.auth
-                    .logout()
-                    .await
-                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                // Fence: a mounted drive would keep uploading with the session being revoked. A
+                // drive that cannot stop keeps the session, so nothing is wiped from under it.
+                self.stop_all_drives("sign-out").await?;
+                let outcome = self.auth.logout().await;
+                self.signed_out
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                outcome.map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
                 Ok(ResponseBody::Auth(self.auth_info()))
             }
             Transfers { drive } => self.transfers(drive).await,
@@ -3273,7 +3356,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
         }
     }
 
-    fn shutdown_ack_sent(&self) {
+    fn shutdown_prepared(&self) {
         self.shutting_down.cancel();
     }
 

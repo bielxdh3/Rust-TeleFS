@@ -255,6 +255,29 @@ fn after_a_reboot_staged_jobs_become_unverified_but_uploading_ones_are_requeued(
     assert_eq!(f.state(b), JobState::Queued);
 }
 
+/// F16: a job that failed before the reboot still holds data written after its last fsync.
+/// The reboot must mark that data unverified too, so `retry_failed` cannot queue it blindly.
+#[test]
+fn after_a_reboot_a_failed_job_with_unsynced_data_is_unverified() {
+    let f = fx(Duration::ZERO, 1);
+    let a = f.queued("a", 1);
+    f.q.claim_next().unwrap();
+    f.q.fail_attempt(a, &StorageError::permanent("bad"))
+        .unwrap();
+    assert_eq!(f.state(a), JobState::Failed);
+    f.db.with(|c| {
+        c.execute(
+            "INSERT INTO cache_entries(node, dirty, bytes, version, last_access, unsynced, volatile)
+             VALUES (?1, 1, 1, 0, 0, 1, 0)",
+            [a as i64],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    f.q.recover(true).unwrap();
+    assert_eq!(f.state(a), JobState::Unverified);
+}
+
 #[test]
 fn after_a_reboot_any_job_with_unsynced_data_is_unverified_whatever_its_state() {
     let f = fx(Duration::ZERO, 3);

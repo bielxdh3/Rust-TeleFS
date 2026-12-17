@@ -204,7 +204,7 @@ impl Queue {
                 // data written after its last fsync may be damaged, whatever the job's state
                 c.execute(
                     "UPDATE upload_jobs SET state = 'unverified', updated_at = ?1
-                     WHERE state IN ('staged', 'queued', 'uploading')
+                     WHERE state IN ('staged', 'queued', 'uploading', 'failed')
                        AND node IN (SELECT node FROM cache_entries WHERE dirty = 1 AND unsynced = 1)",
                     [now_ms()],
                 )?;

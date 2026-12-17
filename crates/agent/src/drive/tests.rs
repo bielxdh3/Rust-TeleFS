@@ -99,7 +99,15 @@ fn the_ui_write_mode_and_buffer_configure_new_volumes() {
 }
 
 #[test]
-fn old_settings_keep_disk_staging_and_invalid_ram_limits_are_clamped() {
+fn a_missing_settings_file_uses_the_ram_buffer() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings = load_write_settings(&temp.path().join("ui-settings.json"));
+    assert_eq!(settings.mode, WriteMode::SaveSsd);
+    assert_eq!(WriteSettings::default().mode, WriteMode::SaveSsd);
+}
+
+#[test]
+fn settings_without_a_write_mode_use_the_ram_buffer_and_invalid_limits_are_clamped() {
     let temp = tempfile::tempdir().unwrap();
     let settings_path = temp.path().join("ui-settings.json");
     std::fs::write(
@@ -108,17 +116,14 @@ fn old_settings_keep_disk_staging_and_invalid_ram_limits_are_clamped() {
     )
     .unwrap();
     let settings = load_write_settings(&settings_path);
-    assert_eq!(settings.mode, WriteMode::SaferPowerLoss);
+    assert_eq!(settings.mode, WriteMode::SaveSsd);
     assert_eq!(settings.buffer_limit_mb, machine_cap_mb());
 
-    let drive = rec("safe-mode");
+    let drive = rec("ram-mode");
     let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
     apply_write_settings(&mut cfg, settings);
-    assert!(!cfg.memory_staging);
-    assert_eq!(
-        cfg.staging_limit,
-        Some(staging_limit(drive.options.cache_limit))
-    );
+    assert!(cfg.memory_staging);
+    assert_eq!(cfg.staging_limit, Some(u64::from(machine_cap_mb()) << 20));
 }
 
 #[test]
