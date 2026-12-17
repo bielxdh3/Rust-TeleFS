@@ -1004,6 +1004,32 @@ async fn after_a_reset_burst_the_pool_stays_down_while_clean_uploads_continue() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_second_reset_burst_after_recovery_and_cooldown_is_simulated_again() {
+    // a connection that reset once must be able to reset again: the pool recovers, the growth
+    // cooldown ends, the pool grows back above the threshold, and the burst comes again
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.set_connection_cap(8, 1024 * 1024);
+    t.set_connection_reset_threshold(2, Duration::from_millis(50));
+    put(&s, &data(4 * MIB as usize)).await;
+    let first = t.connection_resets();
+    assert!(first > 0, "the first burst resets");
+    assert_eq!(
+        t.current_upload_connections(),
+        2,
+        "the burst halves the pool"
+    );
+
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    put(&s, &data(64 * MIB as usize)).await;
+
+    assert!(
+        t.connection_resets() > first,
+        "a second burst must be simulated, not spared for good (resets: {first} then {})",
+        t.connection_resets()
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_routed_part_whose_answer_was_lost_is_found_in_its_own_channel() {
     use crate::transport::ChannelRoute;
     use std::collections::BTreeMap;
@@ -1195,6 +1221,21 @@ async fn a_refreshed_reference_goes_to_the_documents_new_data_center() {
         3,
         "FILE_MIGRATE, a stale reference, then straight to the new data center"
     );
+}
+
+#[tokio::test]
+async fn a_document_on_another_data_center_is_read_after_importing_our_authorization() {
+    // a data center that does not know the account answers AUTH_KEY_UNREGISTERED until the
+    // authorization is exported from the home data center and imported there
+    let (t, s) = setup();
+    let channel = s.channel().id;
+    let remote = put(&s, &data(100)).await;
+    let (_, id) = decode_ref(&remote).unwrap();
+    t.set_message_dc(channel, id, 4);
+    t.require_dc_authorization();
+
+    assert_eq!(s.get_range(&remote, 0, 100).await.unwrap(), data(100));
+    assert_eq!(t.calls("import_authorization"), 1);
 }
 
 #[tokio::test(start_paused = true)]

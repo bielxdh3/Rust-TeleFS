@@ -77,7 +77,14 @@ struct Inner {
     gates: HashMap<&'static str, Arc<tokio::sync::watch::Sender<bool>>>,
     /// `(channel, message)` -> the data center its document moves to on the next lookup.
     dc_on_lookup: HashMap<(i64, i32), i32>,
+    /// When set, data centers other than the account's home one answer AUTH_KEY_UNREGISTERED
+    /// until our authorization has been imported there.
+    dc_authorization_required: bool,
+    imported_dcs: Vec<i32>,
 }
+
+/// The data center the fake account lives on.
+const ACCOUNT_HOME_DC: i32 = 2;
 
 pub struct FakeTransport {
     inner: Mutex<Inner>,
@@ -86,6 +93,20 @@ pub struct FakeTransport {
     upload_chunks_in_flight: AtomicU64,
     max_upload_chunks_in_flight: AtomicU64,
     main_stalls: AtomicU64,
+}
+
+/// Counts one call of `op` as in flight until it is dropped.
+struct InFlight<'a> {
+    fake: &'a FakeTransport,
+    op: &'static str,
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if let Some(n) = self.fake.g().inflight.get_mut(self.op) {
+            *n -= 1;
+        }
+    }
 }
 
 struct UploadChunkGuard<'a>(&'a FakeTransport);
@@ -354,6 +375,11 @@ impl FakeTransport {
         }
     }
 
+    /// Other data centers refuse the account until its authorization is imported there.
+    pub fn require_dc_authorization(&self) {
+        self.g().dc_authorization_required = true;
+    }
+
     /// The document of message `id` moves to `dc` when it is next looked up (a refetch).
     pub fn move_message_on_next_lookup(&self, channel: i64, id: i32, dc: i32) {
         self.g().dc_on_lookup.insert((channel, id), dc);
@@ -519,14 +545,13 @@ impl FakeTransport {
             let gate = g.gates.get(op).map(|gate| gate.subscribe());
             (g.latency, fault, gate)
         };
+        // released however the call ends, including when it is dropped while it waits
+        let _in_flight = InFlight { fake: self, op };
         if let Some(mut gate) = gate {
             let _ = gate.wait_for(|open| *open).await;
         }
         if !latency.is_zero() {
             tokio::time::sleep(latency).await;
-        }
-        if let Some(n) = self.g().inflight.get_mut(op) {
-            *n -= 1;
         }
         fault.map_or(Ok(()), Err)
     }
@@ -728,7 +753,7 @@ impl Transport for FakeTransport {
         self.max_upload_chunks_in_flight
             .fetch_max(now, Ordering::SeqCst);
         let _upload = UploadChunkGuard(self);
-        let started = std::time::Instant::now();
+        let started = crate::lanes::now();
         let stall = {
             let mut g = self.g();
             g.upload_part_calls += 1;
@@ -745,20 +770,21 @@ impl Transport for FakeTransport {
         let byte_count = bytes.len();
         loop {
             let connections = self.upload_control.connections().max(1);
-            let now = std::time::Instant::now();
+            let now = crate::lanes::now();
             let (cap, reset) = {
                 let mut g = self.g();
                 let lane_idx = part as usize % connections;
+                // a reset episode lasts until its reconnect window ends; once the pool has
+                // recovered and grown back above the threshold, the same connection can reset again
                 let reconnecting = g
                     .lane_reconnect_until
                     .get(&lane_idx)
                     .is_some_and(|until| *until > now);
-                let already_reset = g.lane_reconnect_until.contains_key(&lane_idx);
                 let threshold = g.connection_reset_threshold;
                 let reconnect_delay = g.connection_reconnect_delay;
                 let above_threshold =
                     threshold.is_some_and(|limit| connections > limit && lane_idx >= limit);
-                let reset = if reconnecting || (above_threshold && !already_reset) {
+                let reset = if reconnecting || above_threshold {
                     g.connection_resets += 1;
                     if !reconnecting {
                         g.lane_reconnect_until
@@ -813,7 +839,7 @@ impl Transport for FakeTransport {
         if !fixed_upload_connections
             && let Some((old, new)) =
                 self.upload_control
-                    .succeeded(byte_count, started, std::time::Instant::now())
+                    .succeeded(byte_count, started, crate::lanes::now())
         {
             crate::lanes::log_connection_change(old, new, "clean throughput window");
         }
@@ -992,6 +1018,15 @@ impl Transport for FakeTransport {
             .collect())
     }
 
+    async fn import_authorization(&self, dc: i32) -> TgResult<()> {
+        self.enter("import_authorization").await?;
+        let mut g = self.g();
+        if !g.imported_dcs.contains(&dc) {
+            g.imported_dcs.push(dc);
+        }
+        Ok(())
+    }
+
     async fn get_file(
         &self,
         doc: &DocRef,
@@ -1015,6 +1050,10 @@ impl Transport for FakeTransport {
         let home = g.doc_dc.get(&doc.id).copied().unwrap_or(2);
         if dc.unwrap_or(doc.dc) != home {
             return Err(TgError::rpc(303, "FILE_MIGRATE", Some(home as u32)));
+        }
+        if g.dc_authorization_required && home != ACCOUNT_HOME_DC && !g.imported_dcs.contains(&home)
+        {
+            return Err(rpc(401, "AUTH_KEY_UNREGISTERED"));
         }
         if g.refs
             .get(&doc.id)
@@ -1047,5 +1086,25 @@ mod tests {
 
         let listing = Transport::list_documents(&fake, 7, 2001).await.unwrap();
         assert_eq!(listing.documents.len(), 2001);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_call_is_not_left_counted_in_flight() {
+        // a call abandoned while it waits at a gate ends the same way as a finished one
+        let fake = Arc::new(FakeTransport::new());
+        fake.close_gate("list_dialogs");
+        let waiting = fake.clone();
+        let task = tokio::spawn(async move { Transport::list_dialogs(&*waiting).await });
+        while fake.in_flight("list_dialogs") == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            fake.in_flight("list_dialogs"),
+            0,
+            "an abandoned call must not count as in flight"
+        );
     }
 }

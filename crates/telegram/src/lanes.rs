@@ -41,8 +41,8 @@ pub fn chunk_stall(len: usize) -> Duration {
 /// a request lost on a connection that still answers its neighbours would otherwise wait forever.
 const CEILING_FACTOR: u32 = 4;
 
-fn now() -> Instant {
-    // Follows tokio's clock, so paused-time tests move it.
+/// The clock of every upload-side timing. It follows tokio's, so paused-time tests move it.
+pub(crate) fn now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
@@ -422,7 +422,7 @@ impl UploadController {
     /// two), clears the partial
     /// clean-throughput window and stops growth for `GROWTH_COOLDOWN`.
     pub fn failed(&self) -> Option<(usize, usize)> {
-        self.failed_at(Instant::now())
+        self.failed_at(now())
     }
 
     pub fn failed_at(&self, now: Instant) -> Option<(usize, usize)> {

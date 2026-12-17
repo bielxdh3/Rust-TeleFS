@@ -1462,6 +1462,26 @@ impl Transport for GrammersTransport {
         .await
     }
 
+    async fn import_authorization(&self, dc: i32) -> TgResult<()> {
+        // the same export/import grammers does for its own downloads on AUTH_KEY_UNREGISTERED
+        let tl::enums::auth::ExportedAuthorization::Authorization(exported) = self
+            .client
+            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: dc })
+            .await
+            .map_err(map_err)?;
+        self.client
+            .invoke_in_dc(
+                dc,
+                &tl::functions::auth::ImportAuthorization {
+                    id: exported.id,
+                    bytes: exported.bytes,
+                },
+            )
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
     async fn get_file(
         &self,
         doc: &DocRef,

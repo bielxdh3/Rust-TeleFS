@@ -86,6 +86,9 @@ struct Inner<T> {
     cancel: CancellationToken,
     /// Answers of the chunk uploads, to tell a slow uplink from a stuck one.
     chunk_progress: crate::lanes::Progress,
+    /// Data centers that already accept the account's copied authorization. Held across the
+    /// import, so concurrent reads on one data center copy it once.
+    dc_auth: tokio::sync::Mutex<HashSet<i32>>,
 }
 
 #[derive(Default)]
@@ -431,6 +434,19 @@ impl<T: Transport> Inner<T> {
         Ok(doc)
     }
 
+    /// Make data center `dc` accept the account: its authorization is copied once, and copied
+    /// again only when `reimport` says the last copy did not take.
+    async fn authorize_dc(&self, dc: i32, reimport: bool) -> Result<(), StorageError> {
+        let mut imported = self.dc_auth.lock().await;
+        if imported.contains(&dc) && !reimport {
+            return Ok(());
+        }
+        self.call("import_authorization", || self.t.import_authorization(dc))
+            .await?;
+        imported.insert(dc);
+        Ok(())
+    }
+
     async fn doc(&self, channel: ChannelRef, id: i32) -> Result<DocRef, StorageError> {
         match self.cached(channel, id) {
             Some(d) => Ok(d),
@@ -446,7 +462,7 @@ async fn fetch_cell<T: Transport>(
     offset: u64,
     limit: u64,
 ) -> Result<Vec<u8>, StorageError> {
-    let (mut st, mut refreshed, mut migrations) = (Retry::default(), false, 0);
+    let (mut st, mut refreshed, mut migrations, mut reauths) = (Retry::default(), false, 0, 0);
     let mut doc = inner.doc(channel, id).await?;
     let mut dc = None;
     // a getFile the server never answers is cut at this time and sent again, like the metadata calls
@@ -481,6 +497,14 @@ async fn fetch_cell<T: Transport>(
                     doc = inner.refresh(channel, id).await?;
                     // the refetched document names its data center; an explicit one from before is stale
                     dc = None;
+                }
+                // the data center does not know the account: copy our authorization there. A second
+                // refusal after a fresh copy is final.
+                Action::ReauthDc if reauths < 2 => {
+                    inner
+                        .authorize_dc(dc.unwrap_or(doc.dc), reauths == 1)
+                        .await?;
+                    reauths += 1;
                 }
                 _ => inner.recover(&e, &mut st, true).await?,
             },
@@ -577,6 +601,7 @@ impl<T: Transport> TelegramStorage<T> {
                 }),
                 cancel,
                 chunk_progress: crate::lanes::Progress::default(),
+                dc_auth: tokio::sync::Mutex::new(HashSet::new()),
             }),
         }
     }
