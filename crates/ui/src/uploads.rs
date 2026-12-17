@@ -1792,6 +1792,15 @@ fn cancel_button(ui: &mut Ui, tones: &Tones, enabled: bool) -> egui::Response {
             widgets::semibold(14.0),
             color,
         );
+        if response.has_focus() {
+            // the 2 px outline of a focused file row, so the keyboard position stays visible
+            painter.rect_stroke(
+                rect.expand(2.0),
+                CornerRadius::same(TILE_RADIUS.saturating_add(2)),
+                Stroke::new(2.0, tones.focus),
+                StrokeKind::Outside,
+            );
+        }
     }
     response
 }
