@@ -17,10 +17,12 @@ const CONNECTION_ERROR_PARK: Duration = Duration::from_secs(5);
 /// keeps `now + wait` far from overflowing an `Instant` (a flood wait is a `u32` of seconds).
 const MAX_PARK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
-/// How long one upload chunk may go without an answer before its connection is parked and the
-/// chunk goes to another one. Shorter than the storage chunk timeout, so the stuck connection is
-/// parked before the chunk is given up.
-pub const CHUNK_STALL: Duration = Duration::from_secs(20);
+/// Lowest timeout before a connection has enough answers to estimate its round trip time.
+pub const CHUNK_STALL_FLOOR: Duration = Duration::from_secs(5);
+/// Give a lane time to produce its first sample on a slow link.
+const CHUNK_STALL_INITIAL: Duration = Duration::from_secs(20);
+/// Bound the retry delay when the observed round trip is unusually slow or noisy.
+pub const CHUNK_STALL_CEILING: Duration = Duration::from_secs(120);
 
 /// A full upload chunk.
 const FULL_CHUNK: usize = 512 * 1024;
@@ -33,8 +35,17 @@ pub fn scaled_for_chunk(base: Duration, len: usize) -> Duration {
 }
 
 /// How long a chunk of `len` bytes may go unanswered on one connection before it is parked.
-pub fn chunk_stall(len: usize) -> Duration {
-    scaled_for_chunk(CHUNK_STALL, len)
+pub fn chunk_stall(progress: &Progress, len: usize) -> Duration {
+    let base = progress
+        .round_trip_time()
+        .map_or(CHUNK_STALL_INITIAL, |rtt| {
+            rtt.checked_mul(4)
+                .unwrap_or(CHUNK_STALL_CEILING)
+                .max(CHUNK_STALL_FLOOR)
+        });
+    scaled_for_chunk(base, len)
+        .min(CHUNK_STALL_CEILING)
+        .max(CHUNK_STALL_FLOOR)
 }
 
 /// A request that has waited this many times its limit is stalled even if others are answered:
@@ -56,6 +67,7 @@ pub struct Progress {
 struct ProgressState {
     in_flight: usize,
     last_answer: Instant,
+    round_trip_time: Option<Duration>,
 }
 
 impl Default for Progress {
@@ -64,6 +76,7 @@ impl Default for Progress {
             state: Mutex::new(ProgressState {
                 in_flight: 0,
                 last_answer: now(),
+                round_trip_time: None,
             }),
         }
     }
@@ -83,8 +96,16 @@ impl Progress {
         now().saturating_duration_since(state.last_answer)
     }
 
-    fn answered(&self) {
-        self.lock().last_answer = now();
+    fn answered(&self, round_trip_time: Duration) {
+        let mut state = self.lock();
+        state.last_answer = now();
+        state.round_trip_time = Some(state.round_trip_time.map_or(round_trip_time, |current| {
+            current.saturating_mul(7).saturating_add(round_trip_time) / 8
+        }));
+    }
+
+    fn round_trip_time(&self) -> Option<Duration> {
+        self.lock().round_trip_time
     }
 }
 
@@ -116,7 +137,7 @@ pub async fn answer_within<F: std::future::Future>(
     loop {
         tokio::select! {
             result = &mut fut => {
-                progress.answered();
+                progress.answered(now().saturating_duration_since(started));
                 return Some(result);
             }
             () = tokio::time::sleep(tick) => {

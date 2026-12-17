@@ -53,6 +53,8 @@ struct Inner {
     /// `(n, pause)`: the `n`th chunk upload hangs for `pause` before it reaches a connection,
     /// the way a request the server never answers does.
     stalled_upload_calls: Vec<(u64, std::time::Duration)>,
+    /// One upload part index to pause, with a signal for tests to observe and release it.
+    paused_upload_parts: HashMap<u32, (Arc<Notify>, Arc<Notify>)>,
     /// Connections that carry file chunks (chunk `n` goes through `n % lanes`) and how many
     /// bytes per second each can send; a connection sends one chunk at a time.
     lanes: Vec<Arc<tokio::sync::Mutex<()>>>,
@@ -228,6 +230,13 @@ impl FakeTransport {
     /// request whose answer never comes.
     pub fn stall_upload_call(&self, nth: u64, pause: std::time::Duration) {
         self.g().stalled_upload_calls.push((nth, pause));
+    }
+
+    /// Hold the first chunk with this part index until the test releases it.
+    pub fn pause_upload_part(&self, part: u32) -> (Arc<Notify>, Arc<Notify>) {
+        let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        self.g().paused_upload_parts.insert(part, gates.clone());
+        gates
     }
 
     /// Model Telegram's per-connection cap: `connections` lanes, each sending one chunk at a time
@@ -758,15 +767,22 @@ impl Transport for FakeTransport {
             .fetch_max(now, Ordering::SeqCst);
         let _upload = UploadChunkGuard(self);
         let started = crate::lanes::now();
-        let stall = {
+        let (stall, part_pause) = {
             let mut g = self.g();
             g.upload_part_calls += 1;
             let seq = g.upload_part_calls;
-            g.stalled_upload_calls
+            let stall = g
+                .stalled_upload_calls
                 .iter()
                 .find(|(nth, _)| *nth == seq)
-                .map(|(_, pause)| *pause)
+                .map(|(_, pause)| *pause);
+            let part_pause = g.paused_upload_parts.remove(&part);
+            (stall, part_pause)
         };
+        if let Some((reached, release)) = part_pause {
+            reached.notify_one();
+            release.notified().await;
+        }
         if let Some(pause) = stall {
             tokio::time::sleep(pause).await;
         }

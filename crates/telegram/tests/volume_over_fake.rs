@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use telefs_core::error::StorageError;
 use telefs_core::queue::QueueConfig;
 use telefs_core::storage::{RemoteRef, RemoteStorage, UploadId};
-use telefs_core::volume::{UploadOutcome, Volume, VolumeConfig};
+use telefs_core::volume::{ImportOptions, UploadOutcome, Volume, VolumeConfig};
 use telefs_telegram::storage::{MARKER_LOOKUPS, StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
 use tokio_util::sync::CancellationToken;
@@ -124,6 +124,92 @@ async fn files_survive_a_cold_restart_through_the_telegram_storage() {
         t.file_requests()
             .iter()
             .all(|(o, l, _)| o % 524_288 == 0 && *l == 524_288)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_keeps_upload_lanes_busy_while_a_part_tail_is_slow_within_the_memory_window() {
+    const CHUNK: usize = 512 * 1024;
+    const PART_SIZE: usize = 8 * CHUNK;
+    const MAX_PARTS_IN_FLIGHT: usize = 2;
+    const UPLOAD_PARALLELISM: usize = 8;
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.bin");
+    std::fs::File::create(&source)
+        .unwrap()
+        .set_len((2 * PART_SIZE) as u64)
+        .unwrap();
+
+    let t = Arc::new(FakeTransport::new());
+    let ch = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    t.set_upload_connections(8);
+    t.set_connection_cap(8, CHUNK as u64);
+    let (tail_reached, release_tail) = t.pause_upload_part(7);
+    let storage = Arc::new(TelegramStorage::new(
+        t.clone(),
+        ch,
+        StorageConfig {
+            upload_parallelism: UPLOAD_PARALLELISM,
+            ..StorageConfig::default()
+        },
+        CancellationToken::new(),
+    ));
+    let volume = Volume::open(
+        &dir.path().join("vol"),
+        storage,
+        VolumeConfig {
+            part_size: PART_SIZE as u64,
+            max_remote_concurrency: MAX_PARTS_IN_FLIGHT,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let options = ImportOptions {
+        cancel: cancel.clone(),
+        ..ImportOptions::default()
+    };
+    let import = {
+        let volume = volume.clone();
+        tokio::spawn(async move { volume.import_file(&source, "/slow.bin", &options).await })
+    };
+
+    let reached = tokio::time::timeout(Duration::from_secs(5), tail_reached.notified())
+        .await
+        .is_ok();
+    let calls_at_tail = t.calls("save_file_part");
+    let other_parts_kept_lanes_busy = if reached {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if t.calls("save_file_part") > calls_at_tail
+                    && t.upload_chunks_in_flight() > UPLOAD_PARALLELISM as u64
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    } else {
+        false
+    };
+    let peak = t.max_upload_chunks_in_flight();
+    cancel.cancel();
+    release_tail.notify_one();
+    let _ = tokio::time::timeout(Duration::from_secs(3), import)
+        .await
+        .expect("cancelling the import should stop its held requests");
+
+    assert!(reached, "the fake transport did not hold the final chunk");
+    assert!(
+        other_parts_kept_lanes_busy,
+        "the next part did not start while the previous part tail was held; peak={peak}"
+    );
+    assert!(
+        peak <= (MAX_PARTS_IN_FLIGHT * UPLOAD_PARALLELISM) as u64,
+        "in-flight chunks exceeded the bounded upload window: {peak}"
     );
 }
 
