@@ -144,8 +144,16 @@ mod host {
         loop {
             match rx.recv_timeout(wd.remaining()) {
                 Ok(Command::Uploads) => {
-                    let n = rt.block_on(vol.run_uploads(2)).map_or(0, |r| r.len());
-                    say(&format!("UPLOADS {n}"));
+                    match rt.block_on(host::bounded_uploads(wd.remaining(), vol.run_uploads(2))) {
+                        host::UploadsReply::Done(n) => say(&format!("UPLOADS {n}")),
+                        host::UploadsReply::Failed(message) => {
+                            say(&format!("UPLOADS_FAILED {message}"));
+                        }
+                        host::UploadsReply::OutOfBudget => {
+                            eprintln!("uploads ran past the watchdog: unmounting");
+                            break;
+                        }
+                    }
                 }
                 Ok(Command::Puts) => {
                     say(&format!(

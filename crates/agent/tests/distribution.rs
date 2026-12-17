@@ -101,8 +101,12 @@ fn installer_stops_the_agent_without_a_console_window() {
     assert!(!installer.contains(r#"ExecWait '"$4" --shutdown'"#));
     assert!(!installer.contains(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown'"#));
     assert_eq!(installer.matches("nsExec::ExecToStack").count(), 2);
-    assert!(installer.contains(r#"MessageBox MB_ICONSTOP|MB_OK "$(MSG_INSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9""#));
-    assert!(installer.contains(r#"MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9""#));
+    assert!(installer.contains(
+        r#"MessageBox MB_ICONSTOP|MB_OK "$(MSG_INSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9""#
+    ));
+    assert!(installer.contains(
+        r#"MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9""#
+    ));
 }
 
 #[test]
@@ -654,7 +658,9 @@ fn installer_stops_the_registered_agent_before_replacing_binaries() {
         )
         .unwrap();
     let stop_desktop = install.find(r#"ExecWait '"$5" --shutdown' $0"#).unwrap();
-    let stop_agent = install.find(r#"nsExec::ExecToStack '"$4" --shutdown'"#).unwrap();
+    let stop_agent = install
+        .find(r#"nsExec::ExecToStack '"$4" --shutdown'"#)
+        .unwrap();
     let replace_files = install.find("SetOutPath \"$INSTDIR\"").unwrap();
     let copy_desktop = install.find(r#"File "${PAYLOAD_DIR}\telefs.exe""#).unwrap();
     let copy_agent = install

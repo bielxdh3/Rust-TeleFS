@@ -127,6 +127,17 @@ pub trait RemoteStorage: Send + Sync + 'static {
         }
     }
 
+    /// Like [`RemoteStorage::resolve_part_upload`], for an identity whose upload is being decided
+    /// now. A backend whose search can lag behind a publication may look again over its own search
+    /// window before it reports `None`, so that a part the remote never took is not kept back for
+    /// ever. The default is the plain lookup.
+    fn settle_part_upload(
+        &self,
+        id: UploadId,
+    ) -> impl Future<Output = Result<Option<RemoteRef>, StorageError>> + Send {
+        self.resolve_part_upload(id)
+    }
+
     fn get_range(
         &self,
         r: &RemoteRef,

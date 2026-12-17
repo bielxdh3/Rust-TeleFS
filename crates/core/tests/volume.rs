@@ -276,6 +276,39 @@ async fn part_size_is_capped_by_the_storage_limit() {
     assert_eq!(fx.storage.part_count(), 4);
 }
 
+/// F09: bytes spilled to remote parts under one part geometry must survive a restart that plans
+/// the same range as one base-sized part. The base part has exactly the planned geometry, but
+/// it is stale: reusing it would silently drop the spilled edit.
+#[tokio::test]
+async fn reupload_keeps_bytes_spilled_under_another_part_geometry() {
+    let mut fx = Fx::new(2048, 1 << 20);
+    fx.put_file("/f", &pattern(2048)).await;
+    fx.upload_all().await;
+
+    // Smaller parts with a staging limit: the rewritten bytes leave the disk as remote parts.
+    fx.cfg = config(1 << 20, 1 << 20);
+    fx.cfg.staging_limit = Some(2048);
+    fx.reopen();
+    let edited: Vec<u8> = pattern(16 * 1024)
+        .iter()
+        .map(|b| b.wrapping_add(7))
+        .collect();
+    let h = fx.vol.open_file("/f").unwrap();
+    for (i, c) in edited.chunks(512).enumerate() {
+        fx.vol.write(h, (i * 512) as u64, c).await.unwrap();
+    }
+    fx.vol.flush(h).unwrap();
+    fx.vol.close(h).unwrap();
+
+    // The next restart plans the first 2048 bytes as the base part again.
+    fx.cfg = config(2048, 1 << 20);
+    fx.reopen();
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, edited.len()).await.unwrap(), edited);
+}
+
 #[tokio::test]
 async fn partial_overwrite_of_remote_file_hydrates_then_uploads_a_new_version() {
     let mut fx = Fx::new(1024, 1 << 20);
@@ -1260,6 +1293,8 @@ struct AcceptedGeometryPublish {
     accepted: std::sync::Mutex<HashMap<UploadId, RemoteRef>>,
     lost: std::sync::Mutex<Option<(UploadId, RemoteRef)>>,
     deleted: std::sync::Mutex<Vec<RemoteRef>>,
+    /// Each lookup of an identity, with the number of puts made before it.
+    lookups: std::sync::Mutex<Vec<(UploadId, usize)>>,
 }
 
 impl RemoteStorage for AcceptedGeometryPublish {
@@ -1328,6 +1363,8 @@ impl RemoteStorage for AcceptedGeometryPublish {
     }
 
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        let puts = self.attempts.lock().unwrap().len();
+        self.lookups.lock().unwrap().push((id, puts));
         match self.accepted.lock().unwrap().get(&id).cloned() {
             Some(remote) => Ok(Some(remote)),
             None => Err(StorageError::transient(
@@ -1712,11 +1749,18 @@ async fn accepted_part_with_lost_response_and_changed_geometry_is_queued_for_cle
         vol.process_next().await.unwrap().unwrap().outcome,
         UploadOutcome::Confirmed
     );
+    // The lost identity is looked up before any part of the new geometry is sent, and the remote,
+    // which holds it, is not sent its bytes again (F05 asks to resolve the original publication
+    // before re-sending content; M1 the same for a dispatched part).
     assert!(
-        storage.attempts.lock().unwrap()[3..]
+        storage.lookups.lock().unwrap().contains(&(lost_id, 3)),
+        "retry must reconcile the uncertain identity before using new geometry"
+    );
+    assert!(
+        !storage.attempts.lock().unwrap()[3..]
             .iter()
             .any(|(attempt_id, _, _)| *attempt_id == lost_id),
-        "retry must reconcile the uncertain identity before using new geometry"
+        "the remote holds the lost part: its bytes must not be sent again"
     );
     assert_eq!(
         vol.stats().unwrap().queue.obsolete_parts,
@@ -2537,4 +2581,64 @@ async fn truncates_after_a_flush_are_unverified_after_a_reboot() {
         JobState::Unverified
     );
     assert_eq!(fx.vol.stat("/f").unwrap().version, 1);
+}
+
+/// F11: a gap in a file that lives only in RAM reads as zeros. A write past the end leaves a
+/// stretch that never had bytes; the upload must send it as zeros, not fail on a cache file that
+/// a RAM-only file never created.
+#[tokio::test]
+async fn a_gap_in_a_file_kept_in_ram_uploads_as_zeros() {
+    let mut cfg = config(1 << 20, 1 << 20);
+    cfg.staging_limit = Some(1 << 20);
+    cfg.memory_staging = true;
+    cfg.read_cache = false;
+    let mut fx = Fx::with_config(cfg);
+    let h = fx.vol.create("/sparse").unwrap();
+    fx.vol.write(h, 3000, b"tail").await.unwrap();
+    // RAM-only bytes are queued by a flush but not made durable, so the flush says so (F01)
+    assert_eq!(fx.vol.flush(h).unwrap_err().kind(), ErrorKind::Io);
+    let before = fx.vol.read(h, 0, 3004).await.unwrap();
+    assert!(
+        before[..3000].iter().all(|&b| b == 0) && &before[3000..] == b"tail",
+        "a gap reads as zeros before the upload too"
+    );
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/sparse").unwrap();
+    let data = fx.vol.read(h, 0, 3004).await.unwrap();
+    assert_eq!(data.len(), 3004);
+    assert!(
+        data[..3000].iter().all(|&b| b == 0),
+        "the gap reads as zeros"
+    );
+    assert_eq!(&data[3000..], b"tail");
+}
+
+/// F29: a cache file that lost the bytes of a block the index still names is repaired by the next
+/// fetch of that block; the read after it is served from the cache, with no remote fetch.
+#[tokio::test]
+async fn a_cache_file_that_lost_a_block_is_repaired_by_the_next_fetch() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let data = pattern(1000);
+    fx.put_file("/f", &data).await;
+    fx.upload_all().await;
+    fx.reopen();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 1000).await.unwrap(), data);
+    fx.reopen();
+    // only the cache files lose their bytes; the index keeps naming their blocks
+    for e in std::fs::read_dir(fx.root().join("cache")).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 1000).await.unwrap(), data);
+    fx.reopen();
+    let h = fx.vol.open_file("/f").unwrap();
+    let gets = fx.storage.calls(Op::Get);
+    assert_eq!(fx.vol.read(h, 0, 1000).await.unwrap(), data);
+    assert_eq!(
+        fx.storage.calls(Op::Get),
+        gets,
+        "the repaired blocks are read from the cache, not from the remote"
+    );
 }

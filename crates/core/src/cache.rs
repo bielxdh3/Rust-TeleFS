@@ -169,13 +169,17 @@ impl MemoryStaging {
     }
 }
 
-/// Read a dirty block from RAM when present, or from an older disk-backed staging file.
+/// Read a dirty block from RAM when present, or from the cache file when it was written there.
+/// A block that was never written is a gap in the file and reads as zeros (F11).
 #[derive(Clone)]
 pub(crate) struct MemoryReader {
     node: NodeId,
     block_size: u64,
     path: PathBuf,
     staging: Arc<Mutex<MemoryStaging>>,
+    /// The written blocks. Only these may be missing from RAM and be read from the file: a block
+    /// missing from both is lost data, not a gap.
+    resident: HashSet<u64>,
 }
 
 impl MemoryReader {
@@ -200,13 +204,16 @@ impl MemoryReader {
                 }
                 out[(pos - offset) as usize..(stop - offset) as usize]
                     .copy_from_slice(&bytes[within..within + n]);
-            } else {
+            } else if self.resident.contains(&block) {
+                // Written, but not in RAM: its bytes went to the cache file. A missing file fails
+                // the read rather than reading as zeros.
                 if file.is_none() {
                     file = Some(OpenOptions::new().read(true).open(&self.path)?);
                 }
                 let bytes = read_zero_filled(file.as_ref().expect("opened above"), pos, n)?;
                 out[(pos - offset) as usize..(stop - offset) as usize].copy_from_slice(&bytes);
             }
+            // Otherwise the block was never written: `out` already holds its zeros.
             pos = stop;
         }
         Ok(out)
@@ -422,7 +429,13 @@ impl Cache {
         (bytes, self.memory_peak_bytes.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn memory_reader(&self, node: NodeId) -> Result<MemoryReader> {
+    /// A reader of the node's dirty RAM blocks. `resident` lists the written blocks of the range
+    /// the reader will cover (see [`MemoryReader`]).
+    pub(crate) fn memory_reader(
+        &self,
+        node: NodeId,
+        resident: HashSet<u64>,
+    ) -> Result<MemoryReader> {
         let staging = self.memory_staging.clone().ok_or_else(|| {
             CoreError::Integrity("RAM staging was not enabled for this volume".into())
         })?;
@@ -438,6 +451,7 @@ impl Cache {
             block_size,
             path: self.dir.join(self.file_name(node)),
             staging,
+            resident,
         })
     }
 
@@ -732,16 +746,37 @@ impl Cache {
             }
             let file = match self.open_file(node, false) {
                 Ok(f) => f,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.forget_clean_block(c, node, off, end)?;
+                    return Ok(None);
+                }
                 Err(e) => return Err(e.into()),
             };
             // a file shorter than the block would be read as invented zeros
             if file.metadata()?.len() < end {
+                self.forget_clean_block(c, node, off, end)?;
                 return Ok(None);
             }
             Self::touch(c, node)?;
             Ok(Some(file))
         })
+    }
+
+    /// The cache file does not hold the clean block `[off, end)` that the index names (F29): forget
+    /// its row and its accounted bytes. The next fetch then stores the block again, instead of
+    /// reporting it as cached while its bytes are missing.
+    fn forget_clean_block(&self, c: &Connection, node: NodeId, off: u64, end: u64) -> Result<()> {
+        let removed = c.execute(
+            "DELETE FROM cache_blocks WHERE node = ?1 AND off = ?2",
+            (node as i64, off as i64),
+        )?;
+        if removed > 0 {
+            c.execute(
+                "UPDATE cache_entries SET bytes = MAX(bytes - ?1, 0) WHERE node = ?2 AND dirty = 0",
+                ((end - off) as i64, node as i64),
+            )?;
+        }
+        Ok(())
     }
 
     /// Number of blocks of the published `version` present in the cache.
@@ -763,7 +798,13 @@ impl Cache {
             return Ok(None);
         };
         if e.dirty && e.volatile {
-            return match self.memory_reader(node)?.read_range(offset, len) {
+            let resident = if len == 0 {
+                HashSet::new()
+            } else {
+                let r = e.res_block.max(1);
+                self.resident_in(node, offset / r, (offset + len as u64 - 1) / r)?
+            };
+            return match self.memory_reader(node, resident)?.read_range(offset, len) {
                 Ok(data) => Ok(Some(data)),
                 Err(err) if err.kind() == ErrorKind::NotFound => Err(CoreError::Integrity(
                     format!("dirty cache data of node {node} is missing"),

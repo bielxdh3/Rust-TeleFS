@@ -5,7 +5,7 @@
 //! the journal recorded that part (a durable transaction that also forgets the block's
 //! residency). A crash in between leaves the block resident, never missing.
 
-use super::dirty::Backoff;
+use super::dirty::{Backoff, planned_geometry};
 use super::*;
 use std::collections::HashSet;
 use std::time::Instant;
@@ -30,16 +30,20 @@ pub(super) struct SpillWindow {
     /// The node's upload lock, held by the parts in flight (each owns a clone): it is released
     /// when the last of them finishes, whoever waits on it.
     lock: Mutex<std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>>,
-    state: Mutex<WindowState>,
+    pub(super) state: Mutex<WindowState>,
     done: tokio::sync::Notify,
 }
 
+/// A finished part's result, with the epoch and byte range of the content it was cut from
+/// (`None` for a cancel).
+pub(super) type FinishedPart = (Option<(u64, u64, u64)>, Result<Spilled>);
+
 #[derive(Default)]
-struct WindowState {
+pub(super) struct WindowState {
     in_flight: HashSet<u64>,
     last_start: Option<Instant>,
     /// What finished parts reported, for the next writer that waits.
-    results: std::collections::VecDeque<Result<Spilled>>,
+    pub(super) results: std::collections::VecDeque<FinishedPart>,
 }
 
 /// What one attempt to upload a part early did.
@@ -86,6 +90,16 @@ impl<S: RemoteStorage> Volume<S> {
         (overhead, bs, ps)
     }
 
+    /// The error of a writer that stopped waiting for room: `Cancelled` once the volume is
+    /// quiesced (the caller is going away, so a full queue is not the answer), else `err`.
+    fn stopped_waiting(&self, err: CoreError) -> CoreError {
+        if self.inner.quiesce.is_cancelled() {
+            CoreError::Cancelled
+        } else {
+            err
+        }
+    }
+
     /// The write queue is full: make room, or wait for the uploads to do so. Fails with
     /// `NoSpace` when nothing can free space (or the wait ran out); a network that stays down
     /// past the wait surfaces as its own transient error. `keep`: blocks the caller is about
@@ -112,7 +126,7 @@ impl<S: RemoteStorage> Volume<S> {
                 return if wait.wait().await {
                     Ok(())
                 } else {
-                    Err(CoreError::Storage(e))
+                    Err(self.stopped_waiting(CoreError::Storage(e)))
                 };
             }
             Err(e) => return Err(e),
@@ -135,8 +149,12 @@ impl<S: RemoteStorage> Volume<S> {
         }
         // 4. uploads under way (here or elsewhere) will free space
         let q = self.inner.queue.stats()?;
-        if (q.queued + q.uploading > 0 || self.inner.cache.at_disk_reserve()) && wait.wait().await {
-            return Ok(());
+        if q.queued + q.uploading > 0 || self.inner.cache.at_disk_reserve() {
+            return if wait.wait().await {
+                Ok(())
+            } else {
+                Err(self.stopped_waiting(CoreError::NoSpace))
+            };
         }
         Err(CoreError::NoSpace)
     }
@@ -189,7 +207,7 @@ impl<S: RemoteStorage> Volume<S> {
         if max == 0 {
             return Ok(None);
         }
-        let (_, _, ps) = self.part_geometry();
+        let (overhead, bs, ps) = self.part_geometry();
         let guard = self.guard(id);
         let st = lock(&guard);
         let Ok(node) = self.file(id) else {
@@ -204,6 +222,14 @@ impl<S: RemoteStorage> Volume<S> {
         }
         let resident: HashSet<u64> = self.inner.cache.resident_all(id)?.into_iter().collect();
         let rv = self.remote_view(&node, ent.base_len)?;
+        // an index held by a staged part of another geometry is not free until the upload
+        // has regularized that part (see `regularize_staged`)
+        let held: HashSet<u32> = rv
+            .staged
+            .iter()
+            .filter(|p| !planned_geometry(p, node.size, ps, bs, overhead))
+            .map(|p| p.idx)
+            .collect();
         let done = |idx: u64| {
             rv.staged
                 .iter()
@@ -216,6 +242,7 @@ impl<S: RemoteStorage> Volume<S> {
             .into_iter()
             .filter(|&idx| {
                 (idx + 1) * ps <= node.size
+                    && !held.contains(&u32::try_from(idx).unwrap_or(u32::MAX))
                     && !busy.contains(&idx)
                     && !done(idx)
                     && !(idx * ps / r..=((idx + 1) * ps - 1) / r).any(|b| keep.contains(&b))
@@ -246,24 +273,38 @@ impl<S: RemoteStorage> Volume<S> {
             tokio::pin!(notified);
             notified.as_mut().enable();
             // a part that finished meanwhile already made room
-            if let Some(r) = lock(&window.state).results.pop_front() {
-                return r;
+            let popped = lock(&window.state).results.pop_front();
+            if let Some(r) = popped {
+                return self.fresh_result(id, r);
             }
             let next_start = self.top_up_window(id, keep, &window).await?;
-            {
+            let (popped, idle) = {
                 let mut state = lock(&window.state);
-                if let Some(r) = state.results.pop_front() {
-                    return r;
-                }
-                if state.in_flight.is_empty() {
-                    return Ok(Spilled::Nothing);
-                }
+                (state.results.pop_front(), state.in_flight.is_empty())
+            };
+            if let Some(r) = popped {
+                return self.fresh_result(id, r);
             }
+            if idle {
+                return Ok(Spilled::Nothing);
+            }
+            // The parts in flight go on without this writer; the writer itself stops waiting
+            // for them once the volume is quiesced.
             match next_start {
                 Some(wait) => {
-                    let _ = tokio::time::timeout(wait, notified).await;
+                    tokio::select! {
+                        biased;
+                        () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                        _ = tokio::time::timeout(wait, notified) => {}
+                    }
                 }
-                None => notified.await,
+                None => {
+                    tokio::select! {
+                        biased;
+                        () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                        () = notified => {}
+                    }
+                }
             }
         }
     }
@@ -284,7 +325,13 @@ impl<S: RemoteStorage> Volume<S> {
         let held = match held {
             Some(held) => held,
             None => {
-                let guard = Arc::new(self.upload_lock(id).lock_owned().await);
+                // an upload of this file holds the lock for as long as its remote takes
+                let lock = self.upload_lock(id).lock_owned();
+                let guard = tokio::select! {
+                    biased;
+                    () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                    guard = lock => Arc::new(guard),
+                };
                 *window.lock.lock().unwrap_or_else(PoisonError::into_inner) =
                     Arc::downgrade(&guard);
                 guard
@@ -304,14 +351,27 @@ impl<S: RemoteStorage> Volume<S> {
             // nothing may start yet: look again when something may
             return Ok(if allowed == 0 { wait } else { None });
         };
+        self.hook("spill.planned");
         let mut state = lock(&window.state);
+        // Another writer may have planned this window meanwhile: the room and the parts left
+        // are decided here, under the lock that records what is in flight (F02).
+        let (mut room, _) = self.part_starts(state.in_flight.len(), state.last_start);
         for idx in plan.parts {
-            state.in_flight.insert(idx);
+            if room == 0 {
+                break;
+            }
+            if !state.in_flight.insert(idx) {
+                continue; // already in flight: started by the other writer
+            }
+            room -= 1;
             state.last_start = Some(Instant::now());
             let (volume, node, node_cancel) =
                 (self.clone(), plan.node.clone(), node_cancel.clone());
             let (window, held) = (window.clone(), held.clone());
             let (epoch, publication_id) = (plan.epoch, plan.publication_id);
+            // the bytes spill_part cuts for this index (complete parts only)
+            let (_, _, ps) = self.part_geometry();
+            let (start, end) = (idx * ps, idx * ps + ps);
             let mut tasks = lock(&self.inner.spill_tasks);
             while tasks.try_join_next().is_some() {} // reap the finished ones
             tasks.spawn(async move {
@@ -321,7 +381,7 @@ impl<S: RemoteStorage> Volume<S> {
                 {
                     let mut state = lock(&window.state);
                     state.in_flight.remove(&idx);
-                    state.results.push_back(r);
+                    state.results.push_back((Some((epoch, start, end)), r));
                 }
                 window.done.notify_waiters();
                 drop(held);
@@ -382,7 +442,7 @@ impl<S: RemoteStorage> Volume<S> {
             let mut state = lock(&window.state);
             if !state.in_flight.is_empty() {
                 state.in_flight.clear();
-                state.results.push_back(Err(CoreError::Cancelled));
+                state.results.push_back((None, Err(CoreError::Cancelled)));
             }
             drop(state);
             window.done.notify_waiters();
@@ -411,7 +471,27 @@ impl<S: RemoteStorage> Volume<S> {
             > 0
     }
 
-    fn spill_window(&self, id: NodeId) -> Arc<SpillWindow> {
+    /// A finished part's result reaches a writer only while no write has touched the part's
+    /// bytes since it was cut. A failure of bytes that were replaced says nothing about the file
+    /// now, so `Superseded` makes the writer plan again instead (B5). Writes elsewhere in the
+    /// file do not count: they leave the part, and its result, as they were.
+    fn fresh_result(
+        &self,
+        id: NodeId,
+        (part, r): (Option<(u64, u64, u64)>, Result<Spilled>),
+    ) -> Result<Spilled> {
+        let Some((epoch, start, end)) = part else {
+            return r;
+        };
+        let guard = self.guard(id);
+        if lock(&guard).changed(epoch, start, end) {
+            Ok(Spilled::Superseded)
+        } else {
+            r
+        }
+    }
+
+    pub(super) fn spill_window(&self, id: NodeId) -> Arc<SpillWindow> {
         let mut map = lock(&self.inner.spill_windows);
         if map.len() > 4096 {
             map.retain(|_, w| Arc::strong_count(w) > 1);
@@ -521,6 +601,8 @@ impl<S: RemoteStorage> Volume<S> {
         node_cancel: Arc<CancellationToken>,
     ) -> Result<Spilled> {
         let (overhead, bs, ps) = self.part_geometry();
+        // the part's put is in flight under this publication until it ends (F13)
+        let _live = LiveHold::new(&self.inner.live, publication_id);
         let guard = self.guard(id);
         let (offset, len) = (idx * ps, ps);
         let (end, target) = (offset + len, node.version + 1);
@@ -587,11 +669,12 @@ impl<S: RemoteStorage> Volume<S> {
         })?;
         // A deleted or replaced file stops its in-flight part at once; the journal row stays so
         // a part the remote committed anyway is settled by the reconciliation pass.
-        let put = self.inner.storage.put_part_with_id_to(
+        let put = self.put_part_once(
             upload_namespace(&self.inner.catalog, &node)?,
             upload_id,
             remote_len,
             reader,
+            earlier_try,
         );
         let put = tokio::select! {
             biased;
