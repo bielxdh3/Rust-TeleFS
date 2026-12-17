@@ -159,7 +159,7 @@ pub struct WriteSettings {
 impl Default for WriteSettings {
     fn default() -> Self {
         Self {
-            mode: WriteMode::SaferPowerLoss,
+            mode: WriteMode::SaveSsd,
             buffer_limit_mb: default_mb(machine_cap_mb()),
         }
     }

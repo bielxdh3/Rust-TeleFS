@@ -348,6 +348,37 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[tokio::test]
+async fn the_default_write_mode_keeps_its_edits_in_ram_and_stages_nothing_on_disk() {
+    // No settings file: the default write mode applies.
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "RAM by default", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let data = vec![0x5a; 128 << 10];
+    write_file(&volume, "/default-ram.bin", &data).await;
+
+    assert!(
+        volume.memory_staging_stats().0 > 0,
+        "the default write mode must hold its edits in RAM"
+    );
+    assert_eq!(
+        volume.stats().unwrap().storage.local_write_staging_bytes,
+        0,
+        "the default write mode must not stage bytes on disk"
+    );
+    assert!(
+        files_under(&cache_folder(&fx, &drive.id)).is_empty(),
+        "the default write mode must not write to disk"
+    );
+
+    release_uploads(&fx.transport);
+    settled(&fx.agent, &drive.id).await;
+    assert!(remote_contains(&fx, &data));
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn manual_unmount_keeps_queued_ram_writes_when_telegram_is_unavailable() {
     let fx = fixture_with_write_settings(
         short_stop(),
@@ -4171,7 +4202,9 @@ async fn wait_import(a: &Ag, id: u64) -> ImportInfo {
 
 #[tokio::test]
 async fn importing_a_path_uploads_it_without_a_local_copy_and_reports_the_diagnostics() {
-    let fx = fixture(fast(), true).await;
+    // The local-write diagnostics below measure the disk staging queue: pin that mode (the default
+    // is the RAM buffer).
+    let fx = fixture_with_write_settings(fast(), r#"{"write_mode":"safer_power_loss"}"#).await;
     let d = add(&fx.agent, "imp", "X:").await;
     mount(&fx.agent, &d.id).await;
     let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -4373,7 +4406,8 @@ async fn removing_a_confirmed_drive_deletes_only_its_own_folder() {
 
 #[tokio::test]
 async fn removing_a_drive_with_files_still_waiting_to_upload_deletes_nothing() {
-    let fx = fixture(fast(), true).await;
+    // The disk staging queue is what this test measures: pin that mode (the default is the RAM buffer).
+    let fx = fixture_with_write_settings(fast(), r#"{"write_mode":"safer_power_loss"}"#).await;
     let d = drive_with_a_file(&fx, "v", false).await;
 
     let error = fx

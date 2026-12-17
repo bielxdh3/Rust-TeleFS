@@ -27,10 +27,12 @@ pub const DEFAULT_WRITE_BUFFER_MB: u16 = 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteMode {
-    /// Keep the current disk-backed staging queue so a power loss can be recovered.
-    #[default]
+    /// Keep the current disk-backed staging queue so a power loss can be recovered. Only when the
+    /// person picks it: nothing else writes staged data to disk.
     SaferPowerLoss,
-    /// Keep staged write blocks in a bounded RAM queue and stream them to storage.
+    /// Keep staged write blocks in a bounded RAM queue and stream them to storage. The default:
+    /// edits not uploaded yet stay in RAM and are never written to disk.
+    #[default]
     SaveSsd,
 }
 
@@ -1030,6 +1032,11 @@ mod tests {
     fn ram_buffer_defaults_to_1024_mb_and_allows_up_to_4096_mb() {
         assert_eq!(DEFAULT_WRITE_BUFFER_MB, 1024);
         assert_eq!(MAX_WRITE_BUFFER_MB, 4096);
+    }
+
+    #[test]
+    fn the_ram_buffer_is_the_default_write_mode() {
+        assert_eq!(WriteMode::default(), WriteMode::SaveSsd);
     }
 
     #[test]
