@@ -96,6 +96,19 @@ fn a_stall_parks_its_connection_but_does_not_cut_the_pool() {
 }
 
 #[test]
+fn a_refused_key_on_an_upload_connection_rebuilds_that_connection() {
+    // an upload connection works on its own copy of the session: when Telegram refuses that copy,
+    // the connection is rebuilt from the session; the main connection's key is the session's own
+    let refused = TgError::rpc(401, "AUTH_KEY_UNREGISTERED", None);
+    assert!(rebuilds_upload_connection(2, &refused));
+    assert!(!rebuilds_upload_connection(0, &refused));
+    assert!(!rebuilds_upload_connection(
+        2,
+        &TgError::rpc(400, "FILE_PART_INVALID", None)
+    ));
+}
+
+#[test]
 fn a_second_stall_episode_on_one_upload_connection_rebuilds_only_that_one() {
     let stalls = LaneStalls::new();
     let t0 = Instant::now();

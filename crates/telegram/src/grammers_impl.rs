@@ -1251,6 +1251,13 @@ impl Transport for GrammersTransport {
                         started = std::time::Instant::now();
                     }
                     None => {
+                        if crate::lanes::rebuilds_upload_connection(lane, &e) {
+                            // the senders are made again from the session on the next chunk
+                            self.stop_upload_lanes();
+                            return Err(TgError::Io(format!(
+                                "upload connection {lane} lost its authorization; it is rebuilt from the session"
+                            )));
+                        }
                         self.note_upload_failure(&e, stalled);
                         self.pause_on_flood(&e);
                         return Err(e);

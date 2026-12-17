@@ -472,6 +472,12 @@ pub fn cuts_pool(error: &TgError, stalled: bool) -> bool {
     !stalled && park_for(error).is_some()
 }
 
+/// Whether a refused key on upload connection `lane` means its copy of the session is stale: the
+/// connection is then rebuilt from the session. The main connection uses the session's own key.
+pub fn rebuilds_upload_connection(lane: usize, error: &TgError) -> bool {
+    lane != 0 && error.name() == Some("AUTH_KEY_UNREGISTERED")
+}
+
 /// Stall episodes of each upload connection, counted the way the main connection's are.
 pub struct LaneStalls {
     watches: Vec<StallWatch>,
