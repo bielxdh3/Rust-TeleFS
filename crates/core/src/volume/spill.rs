@@ -34,14 +34,16 @@ pub(super) struct SpillWindow {
     done: tokio::sync::Notify,
 }
 
+/// A finished part's result, with the epoch and byte range of the content it was cut from
+/// (`None` for a cancel).
+pub(super) type FinishedPart = (Option<(u64, u64, u64)>, Result<Spilled>);
+
 #[derive(Default)]
 pub(super) struct WindowState {
     in_flight: HashSet<u64>,
     last_start: Option<Instant>,
     /// What finished parts reported, for the next writer that waits.
-    /// Each result with the epoch and byte range of the content its part was cut from (`None`
-    /// for a cancel).
-    pub(super) results: std::collections::VecDeque<(Option<(u64, u64, u64)>, Result<Spilled>)>,
+    pub(super) results: std::collections::VecDeque<FinishedPart>,
 }
 
 /// What one attempt to upload a part early did.

@@ -129,7 +129,11 @@ fn journal_rows(root: &std::path::Path) -> i64 {
 fn staged_rows(root: &std::path::Path) -> i64 {
     rusqlite::Connection::open(root.join("catalog.db"))
         .unwrap()
-        .query_row("SELECT COUNT(*) FROM parts WHERE state = 'staged'", [], |r| r.get(0))
+        .query_row(
+            "SELECT COUNT(*) FROM parts WHERE state = 'staged'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap()
 }
 
