@@ -204,6 +204,8 @@ impl<S: RemoteStorage> Volume<S> {
         }
         let target = node.version + 1;
         let publication_id = UploadId::new_random()?;
+        // its parts are in flight under this publication until the import ends (F13)
+        let _live = LiveHold::new(&self.inner.live, publication_id);
         let namespace = upload_namespace(&self.inner.catalog, &node)?;
         // nothing may write to the file through the volume while it is being replaced
         let epoch = lock(&guard).epoch;

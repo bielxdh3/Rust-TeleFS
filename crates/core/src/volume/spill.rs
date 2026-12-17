@@ -569,6 +569,8 @@ impl<S: RemoteStorage> Volume<S> {
         node_cancel: Arc<CancellationToken>,
     ) -> Result<Spilled> {
         let (overhead, bs, ps) = self.part_geometry();
+        // the part's put is in flight under this publication until it ends (F13)
+        let _live = LiveHold::new(&self.inner.live, publication_id);
         let guard = self.guard(id);
         let (offset, len) = (idx * ps, ps);
         let (end, target) = (offset + len, node.version + 1);

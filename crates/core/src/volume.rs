@@ -310,6 +310,9 @@ struct Inner<S> {
     storage: Arc<S>,
     cfg: VolumeConfig,
     cipher: Option<Arc<BlockCipher>>,
+    /// Publications with a put in flight (an import, a spill part). Their journal rows are not
+    /// orphans, whatever the file's current publication has become (F13).
+    live: Live,
     handles: Mutex<HashMap<u64, NodeId>>,
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
@@ -347,6 +350,38 @@ struct Inner<S> {
 impl<S> Drop for Inner<S> {
     fn drop(&mut self) {
         let _ = self.cache.flush_counters();
+    }
+}
+
+/// Count of puts in flight per publication (see [`Inner::live`]).
+type Live = Arc<Mutex<HashMap<UploadId, u32>>>;
+
+/// Keeps a publication live while one of its puts is in flight. Dropping it, also when the
+/// future that holds it is cancelled, releases the publication again.
+struct LiveHold {
+    live: Live,
+    id: UploadId,
+}
+
+impl LiveHold {
+    fn new(live: &Live, id: UploadId) -> Self {
+        *lock(live).entry(id).or_default() += 1;
+        Self {
+            live: live.clone(),
+            id,
+        }
+    }
+}
+
+impl Drop for LiveHold {
+    fn drop(&mut self) {
+        let mut live = lock(&self.live);
+        if let Some(n) = live.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                live.remove(&self.id);
+            }
+        }
     }
 }
 
@@ -507,6 +542,7 @@ impl<S: RemoteStorage> Volume<S> {
                 node_cancels: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
                 reconcile_sweep_end: AtomicI64::new(0),
+                live: Arc::default(),
                 #[cfg(test)]
                 hook: Mutex::default(),
             }),
@@ -1824,6 +1860,10 @@ impl<S: RemoteStorage> Volume<S> {
         id: NodeId,
         attempt: &PendingUploadAttempt,
     ) -> Result<()> {
+        // A put in flight is not an orphan (F13): the put settles its own row when it ends.
+        if lock(&self.inner.live).contains_key(&attempt.publication_id) {
+            return Ok(());
+        }
         let remote = if attempt.dispatched {
             match self
                 .inner

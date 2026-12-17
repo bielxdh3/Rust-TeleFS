@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use telefs_core::error::StorageError;
 use telefs_core::storage::{RemoteRef, RemoteStorage, UploadId};
-use telefs_core::volume::{UploadOutcome, Volume};
+use telefs_core::volume::{ImportOptions, UploadOutcome, Volume};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
@@ -192,6 +192,69 @@ impl RemoteStorage for HeldAnswer {
         self.stored.lock().unwrap().remove(&remote.0);
         Ok(())
     }
+
+    /// Nothing is recorded under any identity: a lookup answers "not held".
+    async fn resolve_part_upload(&self, _id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        Ok(None)
+    }
+}
+
+/// F13: a spill part in flight is not an orphan, even after a write rotated the publication it was
+/// cut under: the sweep keeps its journal row until the put settles it.
+#[tokio::test]
+async fn a_sweep_during_a_spill_keeps_the_journal_row_after_a_write_rotated_the_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(HeldAnswer::default());
+    let vol = Volume::open(&root, storage.clone(), config(1024, 1 << 20)).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &pattern(1024)).await.unwrap(); // one complete part
+    vol.flush(h).unwrap();
+    let uploader = {
+        let vol = vol.clone();
+        tokio::spawn(async move { vol.process_next().await })
+    };
+    tokio::time::timeout(Duration::from_secs(20), storage.entered.notified())
+        .await
+        .expect("the spill's put started");
+    vol.write(h, 5, &[0xEE]).await.unwrap(); // rotates the publication the part was cut under
+    vol.process_deletions(100).await.unwrap();
+    assert_eq!(
+        journal_rows(&root),
+        1,
+        "a sweep took a spill part in flight for an orphan"
+    );
+    storage.release.notify_one();
+    uploader.await.unwrap().unwrap().unwrap();
+}
+
+/// F13: a put of an import still in flight is not an orphan. A reconciliation pass during the
+/// import must keep its journal row; a row taken for an orphan would let the part be settled as
+/// obsolete before the import records it.
+#[tokio::test]
+async fn a_sweep_during_an_import_keeps_the_journal_row_of_the_part_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(HeldAnswer::default());
+    let vol = Volume::open(&root, storage.clone(), config(1024, 1 << 20)).unwrap();
+    let src = dir.path().join("src.bin");
+    std::fs::write(&src, pattern(1000)).unwrap();
+    let importer = {
+        let vol = vol.clone();
+        let src = src.clone();
+        tokio::spawn(async move { vol.import_file(&src, "/f", &ImportOptions::default()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(20), storage.entered.notified())
+        .await
+        .expect("the import's put started");
+    vol.process_deletions(100).await.unwrap();
+    assert_eq!(
+        journal_rows(&root),
+        1,
+        "a sweep took the import's in-flight part for an orphan"
+    );
+    storage.release.notify_one();
+    importer.await.unwrap().unwrap();
 }
 
 /// F14: a put whose bytes were all read is overtaken by a write to them before its answer
