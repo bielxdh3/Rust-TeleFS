@@ -148,6 +148,9 @@ pub trait Transport: Send + Sync + 'static {
         None
     }
 
+    /// The account has just signed in: a session that a sign-out wiped may be stored again.
+    fn signed_in(&self) {}
+
     /// A call on the main connection got no answer in time. Implementations may use this to
     /// rebuild that connection when it keeps stalling.
     fn main_call_stalled(&self) {}

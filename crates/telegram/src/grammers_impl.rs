@@ -16,6 +16,7 @@ use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
 
@@ -32,37 +33,50 @@ struct Snapshot {
     updates_state: UpdatesState,
 }
 
+/// The bytes [`MemSession::save`] stores for `d`.
+fn snapshot_bytes(d: &SessionData) -> Vec<u8> {
+    let snap = Snapshot {
+        home_dc: d.home_dc,
+        dc_options: d.dc_options.values().cloned().collect(),
+        peers: d.peer_infos.values().cloned().collect(),
+        updates_state: d.updates_state.clone(),
+    };
+    serde_json::to_vec(&snap).expect("session state is serializable")
+}
+
 #[derive(Default)]
-pub struct MemSession(Mutex<SessionData>);
+pub struct MemSession {
+    data: Mutex<SessionData>,
+    /// Set while a sign-out runs ([`MemSession::retire`]) and after it ([`MemSession::wipe`]), and
+    /// cleared by [`MemSession::revive`]. While it is set, nothing is stored and no upload sender
+    /// is made, so the key of a signed-out account cannot come back.
+    signed_out: AtomicBool,
+}
 
 impl MemSession {
     fn data(&self) -> std::sync::MutexGuard<'_, SessionData> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.data.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let d = self.data();
-        let snap = Snapshot {
-            home_dc: d.home_dc,
-            dc_options: d.dc_options.values().cloned().collect(),
-            peers: d.peer_infos.values().cloned().collect(),
-            updates_state: d.updates_state.clone(),
-        };
-        serde_json::to_vec(&snap).expect("session state is serializable")
+        snapshot_bytes(&self.data())
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self, serde_json::Error> {
         let s: Snapshot = serde_json::from_slice(b)?;
-        Ok(Self(Mutex::new(SessionData {
-            home_dc: s.home_dc,
-            dc_options: s
-                .dc_options
-                .into_iter()
-                .map(|o| (o.id, o))
-                .collect::<HashMap<_, _>>(),
-            peer_infos: s.peers.into_iter().map(|p| (p.id(), p)).collect(),
-            updates_state: s.updates_state,
-        })))
+        Ok(Self {
+            data: Mutex::new(SessionData {
+                home_dc: s.home_dc,
+                dc_options: s
+                    .dc_options
+                    .into_iter()
+                    .map(|o| (o.id, o))
+                    .collect::<HashMap<_, _>>(),
+                peer_infos: s.peers.into_iter().map(|p| (p.id(), p)).collect(),
+                updates_state: s.updates_state,
+            }),
+            signed_out: AtomicBool::new(false),
+        })
     }
 
     /// Load the saved session, or start a fresh one when none is stored.
@@ -73,8 +87,39 @@ impl MemSession {
         }
     }
 
+    /// Store the session, or remove the stored one while the session is wiped. The lock is held
+    /// over the store write, so a wipe cannot land between the check and the write.
     pub fn save(&self, store: &dyn SecretStore) -> Result<(), SecretError> {
-        store.put(KEY_SESSION, &self.to_bytes())
+        let data = self.data();
+        if self.is_signed_out() {
+            store.remove(KEY_SESSION)
+        } else {
+            store.put(KEY_SESSION, &snapshot_bytes(&data))
+        }
+    }
+
+    /// Sign the account out locally: the session becomes a fresh one (no auth keys, no peers, no
+    /// updates state) and is not stored again until [`MemSession::revive`].
+    pub fn wipe(&self) {
+        let mut data = self.data();
+        *data = SessionData::default();
+        self.signed_out.store(true, Ordering::SeqCst);
+    }
+
+    /// A sign-out has started. Until it ends the session keeps its keys, which the sign-out
+    /// request still needs, but nothing is stored and no upload sender is made from it.
+    pub fn retire(&self) {
+        self.signed_out.store(true, Ordering::SeqCst);
+    }
+
+    fn is_signed_out(&self) -> bool {
+        self.signed_out.load(Ordering::SeqCst)
+    }
+
+    /// A sign-in has completed: the session may be stored again.
+    pub fn revive(&self) {
+        let _data = self.data();
+        self.signed_out.store(false, Ordering::SeqCst);
     }
 }
 
@@ -563,6 +608,9 @@ const UPLOAD_SENDERS: usize = crate::lanes::MAX_UPLOAD_CONNECTIONS - 1;
 /// the server forgot the old one). The upload senders run on copies, so nothing they do can reach
 /// the main session, which is the one saved to the secret store.
 fn upload_session(main: &MemSession) -> Option<(MemSession, [u8; 256])> {
+    if main.is_signed_out() {
+        return None;
+    }
     let key = {
         let d = main.data();
         d.dc_options.get(&d.home_dc).and_then(|o| o.auth_key)?
@@ -705,7 +753,8 @@ impl GrammersTransport {
         Some(UploadLanes { key: key?, clients })
     }
 
-    /// Write the session (auth keys, home DC) to the secret store.
+    /// Write the session (auth keys, home DC) to the secret store, or remove the stored one after
+    /// a sign-out.
     pub fn save_session(&self) -> Result<(), SecretError> {
         self.session.save(&*self.secrets)
     }
@@ -776,6 +825,10 @@ impl GrammersTransport {
 impl Transport for GrammersTransport {
     fn session_bytes(&self) -> Option<Vec<u8>> {
         Some(self.session.to_bytes())
+    }
+
+    fn signed_in(&self) {
+        self.session.revive();
     }
 
     fn main_call_stalled(&self) {
@@ -879,9 +932,15 @@ impl Transport for GrammersTransport {
     }
 
     async fn log_out(&self) -> TgResult<()> {
+        // from here on nothing is stored and no upload sender is made, whatever the outcome
+        self.session.retire();
         // the upload senders' key dies with the sign-out: they must not linger on it
         self.stop_upload_lanes();
         let r = self.client.sign_out().await.map_err(map_err).map(|_| ());
+        // after the request, which still needs the home DC and its key. The local session goes even
+        // when the server could not be told (offline): a session that kept the key could be stored
+        // again at shutdown.
+        self.session.wipe();
         *self.code.lock().await = None;
         *self.password.lock().await = None;
         r
@@ -1835,6 +1894,87 @@ mod tests {
             t.uploaders.lock().unwrap().is_none(),
             "the upload senders outlived the sign-out"
         );
+        t.disconnect();
+    }
+
+    #[test]
+    fn a_wiped_session_is_never_written_back() {
+        let store = MemorySecretStore::new();
+        let session = MemSession::default();
+        with_home_key(&session, 7);
+        session.save(&store).unwrap();
+        assert!(store.get(KEY_SESSION).unwrap().is_some());
+        session.wipe();
+        session.save(&store).unwrap();
+        assert_eq!(
+            store.get(KEY_SESSION).unwrap(),
+            None,
+            "a signed-out session was written back to the store"
+        );
+        assert!(
+            upload_session(&session).is_none(),
+            "upload senders would sign in with the signed-out key"
+        );
+    }
+
+    #[test]
+    fn a_session_being_signed_out_is_neither_stored_nor_used_by_upload_senders() {
+        let store = MemorySecretStore::new();
+        let session = MemSession::default();
+        with_home_key(&session, 7);
+        // the sign-out request is still in flight: it needs the key, but a save must not store it
+        session.retire();
+        session.save(&store).unwrap();
+        assert_eq!(
+            store.get(KEY_SESSION).unwrap(),
+            None,
+            "a session being signed out was stored while its request was in flight"
+        );
+        assert!(
+            upload_session(&session).is_none(),
+            "upload senders would sign in while the account is being signed out"
+        );
+    }
+
+    #[test]
+    fn a_sign_in_after_a_sign_out_is_stored_again() {
+        let store = MemorySecretStore::new();
+        let session = MemSession::default();
+        session.wipe();
+        session.revive();
+        with_home_key(&session, 9);
+        session.save(&store).unwrap();
+        assert!(
+            store.get(KEY_SESSION).unwrap().is_some(),
+            "the session of a new sign-in was not stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sign_out_the_server_cannot_hear_still_wipes_the_session() {
+        let session = Arc::new(MemSession::default());
+        with_home_key(&session, 1);
+        {
+            // no network in tests: the home DC is a closed local port
+            let mut d = session.data();
+            let home = d.home_dc;
+            let option = d.dc_options.get_mut(&home).expect("home DC address");
+            option.ipv4 = "127.0.0.1:9".parse().unwrap();
+            option.ipv6 = "[::1]:9".parse().unwrap();
+        }
+        let store = Arc::new(MemorySecretStore::new());
+        let t = GrammersTransport::start(1, session.clone(), store.clone());
+        let r = tokio::time::timeout(std::time::Duration::from_secs(10), t.log_out())
+            .await
+            .expect("a sign-out to a closed port gives up");
+        assert!(r.is_err(), "the server was not reached");
+        t.save_session().unwrap();
+        assert_eq!(
+            store.get(KEY_SESSION).unwrap(),
+            None,
+            "the key of a sign-out the server did not hear was stored"
+        );
+        assert!(upload_session(&session).is_none());
         t.disconnect();
     }
 
