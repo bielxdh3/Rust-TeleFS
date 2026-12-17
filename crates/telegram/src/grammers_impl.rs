@@ -238,6 +238,11 @@ fn listing_filter(index: usize) -> tl::enums::MessagesFilter {
 type DocumentPage = (Vec<ChatDocument>, usize, Option<i32>);
 
 /// A flood wait, or the deadline: the listing stops here but keeps what it already has.
+/// The listing reached its deadline while a request was still pending: the walk stops there.
+fn listing_too_slow() -> TgError {
+    TgError::Io(LISTING_TOO_SLOW.into())
+}
+
 fn ends_listing_early(e: &TgError) -> bool {
     matches!(crate::error::classify(e), crate::error::Action::Flood(_))
         || *e == TgError::Io(LISTING_TOO_SLOW.into())
@@ -257,7 +262,11 @@ where
         if tokio::time::Instant::now() >= deadline {
             return Err(TgError::Io(LISTING_TOO_SLOW.into()));
         }
-        match fetch(offset_id, page_size).await {
+        // a page still pending at the deadline is given up there, not after it
+        let answer = tokio::time::timeout_at(deadline, fetch(offset_id, page_size))
+            .await
+            .unwrap_or_else(|_| Err(listing_too_slow()));
+        match answer {
             Err(e) => match crate::error::classify(&e) {
                 crate::error::Action::Flood(secs) => {
                     let wait = std::time::Duration::from_secs(u64::from(secs) + 1);
@@ -1027,10 +1036,20 @@ impl Transport for GrammersTransport {
     }
 
     async fn list_dialogs(&self) -> TgResult<Vec<DialogInfo>> {
+        let deadline = tokio::time::Instant::now() + LISTING_DEADLINE;
         let mut out = Vec::new();
         let mut dialogs = self.client.iter_dialogs();
         for _ in 0..2000 {
-            let Some(dialog) = dialogs.next().await.map_err(map_err)? else {
+            let next = match tokio::time::timeout_at(deadline, dialogs.next()).await {
+                Ok(next) => next.map_err(map_err)?,
+                Err(_) if out.is_empty() => return Err(listing_too_slow()),
+                // the dialogs read so far are kept; the list says where it stopped
+                Err(_) => {
+                    tracing::warn!("listing dialogs: stopped at the deadline");
+                    break;
+                }
+            };
+            let Some(dialog) = next else {
                 break;
             };
             let kind = match dialog.peer() {
@@ -1070,17 +1089,19 @@ impl Transport for GrammersTransport {
             .ok_or_else(|| other("invalid selected dialog"))?;
         let mut dialogs = self.client.iter_dialogs();
         let peer = loop {
-            let Some(entry) = dialogs.next().await.map_err(map_err)? else {
+            let next = tokio::time::timeout_at(deadline, dialogs.next())
+                .await
+                .map_err(|_| listing_too_slow())?;
+            let Some(entry) = next.map_err(map_err)? else {
                 tracing::warn!(
                     "listing files: the selected dialog is no longer in the dialog list"
                 );
                 return Err(no_access());
             };
             if entry.peer_id() == id {
-                let resolved = entry
-                    .peer()
-                    .to_ref()
+                let resolved = tokio::time::timeout_at(deadline, entry.peer().to_ref())
                     .await
+                    .map_err(|_| listing_too_slow())?
                     .map_err(|e| other(&e.to_string()))?;
                 break with_access(resolved)?;
             }
@@ -1599,6 +1620,30 @@ mod tests {
         let ids: Vec<i32> = walk.documents.iter().map(|d| d.message_id).collect();
         assert_eq!(ids, vec![30, 20, 10]);
         assert_eq!(*requests.lock().unwrap(), vec![0, 20, 10]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_never_answers_ends_the_listing_at_its_deadline() {
+        // a page request still pending at the deadline is cut there; the documents already
+        // found are kept and the walk reports that it stopped early
+        let started = tokio::time::Instant::now();
+        let walk = tokio::time::timeout(LISTING_DEADLINE * 2, async {
+            collect_document_pages(2000, 100, soon(), |offset, _| async move {
+                if offset == 0 {
+                    Ok((vec![doc(5)], 1, Some(5)))
+                } else {
+                    std::future::pending::<TgResult<DocumentPage>>().await
+                }
+            })
+            .await
+        })
+        .await
+        .expect("the listing must not wait past its deadline")
+        .unwrap();
+
+        assert_eq!(walk.documents.len(), 1);
+        assert!(walk.cut.is_some(), "the walk must say it stopped early");
+        assert!(started.elapsed() <= LISTING_DEADLINE + std::time::Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]
