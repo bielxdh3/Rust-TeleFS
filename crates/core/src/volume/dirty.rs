@@ -526,7 +526,7 @@ impl<S: RemoteStorage> Volume<S> {
             });
             Source::Blocks(rx)
         } else if ent.volatile {
-            Source::Memory(self.inner.cache.memory_reader(id)?)
+            Source::Memory(self.inner.cache.memory_reader(id, resident)?)
         } else {
             Source::File(self.inner.cache.open_read(id)?)
         };

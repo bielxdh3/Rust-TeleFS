@@ -169,13 +169,17 @@ impl MemoryStaging {
     }
 }
 
-/// Read a dirty block from RAM when present, or from an older disk-backed staging file.
+/// Read a dirty block from RAM when present, or from the cache file when it was written there.
+/// A block that was never written is a gap in the file and reads as zeros (F11).
 #[derive(Clone)]
 pub(crate) struct MemoryReader {
     node: NodeId,
     block_size: u64,
     path: PathBuf,
     staging: Arc<Mutex<MemoryStaging>>,
+    /// The written blocks. Only these may be missing from RAM and be read from the file: a block
+    /// missing from both is lost data, not a gap.
+    resident: HashSet<u64>,
 }
 
 impl MemoryReader {
@@ -200,13 +204,16 @@ impl MemoryReader {
                 }
                 out[(pos - offset) as usize..(stop - offset) as usize]
                     .copy_from_slice(&bytes[within..within + n]);
-            } else {
+            } else if self.resident.contains(&block) {
+                // Written, but not in RAM: its bytes went to the cache file. A missing file fails
+                // the read rather than reading as zeros.
                 if file.is_none() {
                     file = Some(OpenOptions::new().read(true).open(&self.path)?);
                 }
                 let bytes = read_zero_filled(file.as_ref().expect("opened above"), pos, n)?;
                 out[(pos - offset) as usize..(stop - offset) as usize].copy_from_slice(&bytes);
             }
+            // Otherwise the block was never written: `out` already holds its zeros.
             pos = stop;
         }
         Ok(out)
@@ -422,7 +429,13 @@ impl Cache {
         (bytes, self.memory_peak_bytes.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn memory_reader(&self, node: NodeId) -> Result<MemoryReader> {
+    /// A reader of the node's dirty RAM blocks. `resident` lists the written blocks of the range
+    /// the reader will cover (see [`MemoryReader`]).
+    pub(crate) fn memory_reader(
+        &self,
+        node: NodeId,
+        resident: HashSet<u64>,
+    ) -> Result<MemoryReader> {
         let staging = self.memory_staging.clone().ok_or_else(|| {
             CoreError::Integrity("RAM staging was not enabled for this volume".into())
         })?;
@@ -438,6 +451,7 @@ impl Cache {
             block_size,
             path: self.dir.join(self.file_name(node)),
             staging,
+            resident,
         })
     }
 
@@ -763,7 +777,13 @@ impl Cache {
             return Ok(None);
         };
         if e.dirty && e.volatile {
-            return match self.memory_reader(node)?.read_range(offset, len) {
+            let resident = if len == 0 {
+                HashSet::new()
+            } else {
+                let r = e.res_block.max(1);
+                self.resident_in(node, offset / r, (offset + len as u64 - 1) / r)?
+            };
+            return match self.memory_reader(node, resident)?.read_range(offset, len) {
                 Ok(data) => Ok(Some(data)),
                 Err(err) if err.kind() == ErrorKind::NotFound => Err(CoreError::Integrity(
                     format!("dirty cache data of node {node} is missing"),

@@ -571,3 +571,50 @@ fn clear_clean_frees_only_clean_entries_and_keeps_dirty_data() {
     // nothing left to free
     assert_eq!(f.cache.clear_clean().unwrap(), 0);
 }
+
+/// A dirty entry kept in RAM only, as a volume with memory staging writes it.
+fn ram_fx(limit: u64) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("c.db")).unwrap();
+    let cache = Cache::open(db.clone(), dir.path().join("cache"), limit)
+        .unwrap()
+        .with_staging_limit(limit)
+        .with_memory_staging(Arc::new(Default::default()));
+    Fx {
+        cat: Catalog::new(db.clone()),
+        db,
+        cache,
+        sizes: Default::default(),
+        _dir: dir,
+    }
+}
+
+/// F11: a RAM-only entry has no cache file, so a stretch that was never written must read as zeros
+/// rather than fail to open that file.
+#[test]
+fn a_gap_in_a_ram_only_entry_reads_as_zeros() {
+    let f = ram_fx(1 << 20);
+    let n = f.node("a");
+    f.write(n, 10, b"abc").unwrap();
+    assert!(f.cache.entry(n).unwrap().unwrap().volatile);
+    assert!(!f.cache.dir.join(f.cache.file_name(n)).exists());
+    assert_eq!(
+        f.cache.read(n, 0, 13).unwrap().unwrap(),
+        b"\0\0\0\0\0\0\0\0\0\0abc"
+    );
+}
+
+/// F11: a written block that is gone from RAM, with no cache file to hold it, is lost data.
+/// Reading it must fail; it must not turn into zeros.
+#[test]
+fn a_written_block_missing_from_ram_fails_instead_of_reading_as_zeros() {
+    let f = ram_fx(1 << 20);
+    let n = f.node("a");
+    f.write(n, 10, b"abc").unwrap();
+    let staging = f.cache.memory_staging.clone().unwrap();
+    staging.lock().unwrap().blocks.remove(&(n, 11));
+    assert_eq!(
+        f.cache.read(n, 10, 3).unwrap_err().kind(),
+        ErrorKind::Integrity
+    );
+}

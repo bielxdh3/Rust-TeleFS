@@ -2582,3 +2582,33 @@ async fn truncates_after_a_flush_are_unverified_after_a_reboot() {
     );
     assert_eq!(fx.vol.stat("/f").unwrap().version, 1);
 }
+
+/// F11: a gap in a file that lives only in RAM reads as zeros. A write past the end leaves a
+/// stretch that never had bytes; the upload must send it as zeros, not fail on a cache file that
+/// a RAM-only file never created.
+#[tokio::test]
+async fn a_gap_in_a_file_kept_in_ram_uploads_as_zeros() {
+    let mut cfg = config(1 << 20, 1 << 20);
+    cfg.staging_limit = Some(1 << 20);
+    cfg.memory_staging = true;
+    cfg.read_cache = false;
+    let mut fx = Fx::with_config(cfg);
+    let h = fx.vol.create("/sparse").unwrap();
+    fx.vol.write(h, 3000, b"tail").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    let before = fx.vol.read(h, 0, 3004).await.unwrap();
+    assert!(
+        before[..3000].iter().all(|&b| b == 0) && &before[3000..] == b"tail",
+        "a gap reads as zeros before the upload too"
+    );
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/sparse").unwrap();
+    let data = fx.vol.read(h, 0, 3004).await.unwrap();
+    assert_eq!(data.len(), 3004);
+    assert!(
+        data[..3000].iter().all(|&b| b == 0),
+        "the gap reads as zeros"
+    );
+    assert_eq!(&data[3000..], b"tail");
+}
