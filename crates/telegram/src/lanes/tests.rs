@@ -96,6 +96,15 @@ fn a_stall_parks_its_connection_but_does_not_cut_the_pool() {
 }
 
 #[test]
+fn cutting_the_pool_leaves_the_senders_above_it_idle_to_close() {
+    // a smaller pool only stops picking the senders above it: they keep their sockets open
+    // unless they are closed, so they are named here to be closed
+    assert_eq!(idle_upload_lanes(4, 7), 3..7);
+    assert_eq!(idle_upload_lanes(8, 7), 7..7);
+    assert_eq!(idle_upload_lanes(1, 7), 0..7);
+}
+
+#[test]
 fn a_refused_key_on_an_upload_connection_rebuilds_that_connection() {
     // an upload connection works on its own copy of the session: when Telegram refuses that copy,
     // the connection is rebuilt from the session; the main connection's key is the session's own

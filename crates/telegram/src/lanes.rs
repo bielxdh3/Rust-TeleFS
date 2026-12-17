@@ -472,6 +472,13 @@ pub fn cuts_pool(error: &TgError, stalled: bool) -> bool {
     !stalled && park_for(error).is_some()
 }
 
+/// The upload senders (indexes into the sender list, where index 0 is lane 1) that a pool of
+/// `connections` never picks. They are closed, not only skipped.
+pub fn idle_upload_lanes(connections: usize, upload_senders: usize) -> std::ops::Range<usize> {
+    let used = connections.saturating_sub(1).min(upload_senders);
+    used..upload_senders
+}
+
 /// Whether a refused key on upload connection `lane` means its copy of the session is stale: the
 /// connection is then rebuilt from the session. The main connection uses the session's own key.
 pub fn rebuilds_upload_connection(lane: usize, error: &TgError) -> bool {

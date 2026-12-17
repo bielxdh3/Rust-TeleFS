@@ -780,6 +780,22 @@ impl GrammersTransport {
         }
     }
 
+    /// A smaller pool stops picking the senders above it; close them so their sockets are freed.
+    /// They are made again when the pool grows back to them.
+    fn close_idle_upload_lanes(&self, connections: usize) {
+        let lanes = self
+            .uploaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(lanes) = lanes.as_ref() {
+            let home = self.session.data().home_dc;
+            let idle = crate::lanes::idle_upload_lanes(connections, lanes.pools.len());
+            for pool in &lanes.pools[idle] {
+                pool.thin.disconnect_from_dc(home);
+            }
+        }
+    }
+
     fn note_upload_failure(&self, error: &TgError, stalled: bool) {
         let _update = self
             .upload_control_update
@@ -789,6 +805,7 @@ impl GrammersTransport {
             && let Some((old, new)) = self.upload_control.failed()
         {
             self.lanes.set_connections(new);
+            self.close_idle_upload_lanes(new);
             crate::lanes::log_connection_change(
                 old,
                 new,
