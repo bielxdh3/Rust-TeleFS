@@ -725,6 +725,118 @@ async fn a_dispatched_part_of_another_geometry_is_sent_under_its_folders_route()
     );
 }
 
+/// A backend that cannot find a part by a plain lookup ("not searchable yet", as the Telegram
+/// adapter reports it). Its first send fails before the remote takes the part, so nothing is
+/// published; only the settled lookup, which waits out the backend's own search window, reports
+/// the part as absent.
+#[derive(Default)]
+struct SearchLags {
+    inner: MemoryStorage,
+    sends: Mutex<u32>,
+}
+
+impl RemoteStorage for SearchLags {
+    fn max_part_size(&self) -> u64 {
+        self.inner.max_part_size()
+    }
+
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.inner.put_part(len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.inner.put_part_with_id(id, len, data).await
+    }
+
+    async fn put_part_with_id_to<R: AsyncRead + Send + Unpin>(
+        &self,
+        namespace: Option<String>,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let first = {
+            let mut sends = self.sends.lock().unwrap();
+            *sends += 1;
+            *sends == 1
+        };
+        if first {
+            return Err(StorageError::transient(
+                "the send failed before the remote took it",
+            ));
+        }
+        self.inner
+            .put_part_with_id_to(namespace, id, len, data)
+            .await
+    }
+
+    async fn resolve_part_upload(&self, _id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        Err(StorageError::transient(
+            "upload marker is not searchable yet",
+        ))
+    }
+
+    async fn settle_part_upload(&self, _id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        // the search window has passed without a match: the part is absent
+        Ok(None)
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.inner.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, remote: &RemoteRef) -> Result<(), StorageError> {
+        self.inner.delete(remote).await
+    }
+}
+
+/// A part whose send failed before the remote took it is not published, so a later pass must
+/// send it again once the backend has searched through its own window and found nothing.
+#[tokio::test]
+async fn a_part_the_remote_never_took_is_sent_again_once_its_search_settles_it_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(SearchLags::default());
+    let vol = Volume::open(
+        &dir.path().join("vol"),
+        storage.clone(),
+        config(1024, 1 << 20),
+    )
+    .unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &pattern(1024)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    let mut confirmed = false;
+    for _ in 0..8 {
+        if let Some(report) = vol.process_next().await.unwrap()
+            && report.outcome == UploadOutcome::Confirmed
+        {
+            confirmed = true;
+            break;
+        }
+    }
+    assert!(confirmed, "an absent part was never sent again");
+    assert_eq!(
+        *storage.sends.lock().unwrap(),
+        2,
+        "one failed send and one resend"
+    );
+}
+
 /// M1: a lookup that cannot answer yet must not lead to sending the bytes again. The attempt
 /// stays dispatched, and a later pass asks again and settles the part.
 #[tokio::test]

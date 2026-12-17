@@ -28,6 +28,17 @@ pub const CAPTION_TAG: &str = "telefs:1";
 /// How many times the marker search is asked after RANDOM_ID_DUPLICATE before giving up.
 pub const MARKER_LOOKUPS: u32 = 4;
 
+/// What one search for a part's upload marker found.
+enum PartSearch {
+    /// The part is published in this channel.
+    Found(RemoteRef),
+    /// Every channel answered and none holds the marker, yet: a search can lag behind a
+    /// publication. Carries the marker, for the message.
+    Absent(String),
+    /// A channel refused the search, so the part is unaccounted for.
+    Unknown(StorageError),
+}
+
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
     pub upload_parallelism: usize,
@@ -891,6 +902,67 @@ impl<T: Transport> TelegramStorage<T> {
     }
 }
 
+impl<T: Transport> TelegramStorage<T> {
+    /// One search of every channel this drive may write to, for the part's marker.
+    async fn search_part(&self, id: UploadId) -> Result<PartSearch, StorageError> {
+        let marker = format!("tfspub{}", hex(id.as_bytes()));
+        // The folder routes may have changed since the attempt, so look in every channel this
+        // drive may write to: the primary one first, then the routed ones.
+        let mut channels = vec![self.inner.channel];
+        {
+            let routes = self
+                .inner
+                .routes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut routed: Vec<ChannelRef> = routes
+                .allowed
+                .iter()
+                .copied()
+                .filter(|channel| *channel != self.inner.channel)
+                .collect();
+            routed.sort_by_key(|channel| channel.id);
+            channels.extend(routed);
+        }
+        // The first channel that refuses the search does not end it: the part may be in another.
+        let mut refused = None;
+        for channel in channels {
+            let found = match self
+                .inner
+                .call("find_document_by_marker", || {
+                    self.inner.t.find_document_by_marker(channel, &marker)
+                })
+                .await
+            {
+                Ok(found) => found,
+                Err(e) => {
+                    tracing::warn!("searching channel {} for {marker} failed: {e}", channel.id);
+                    refused.get_or_insert(e);
+                    continue;
+                }
+            };
+            // Only a part's own caption counts. This lookup does not know the part's size or
+            // hash, so it cannot check them the way a publication does.
+            if let Some(message) = found.into_iter().find(|m| {
+                m.doc.is_some() && {
+                    let mut words = m.text.split_ascii_whitespace();
+                    words.next() == Some(CAPTION_TAG) && words.next() == Some("kind=part")
+                }
+            }) {
+                return Ok(PartSearch::Found(encode_ref(channel, message.id)));
+            }
+        }
+        // Absence is only proven when every channel answered. A channel that refused us (revoked
+        // access, say) leaves the part unaccounted for, so the caller must ask again later.
+        if let Some(e) = refused {
+            return Ok(PartSearch::Unknown(transient(format!(
+                "upload marker {marker} could not be searched in every channel: {e}"
+            ))));
+        }
+        Ok(PartSearch::Absent(marker))
+    }
+}
+
 impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     fn max_part_size(&self) -> u64 {
         ranges::max_file_size(self.inner.premium.load(Ordering::Relaxed))
@@ -939,63 +1011,32 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     }
 
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
-        let marker = format!("tfspub{}", hex(id.as_bytes()));
-        // The folder routes may have changed since the attempt, so look in every channel this
-        // drive may write to: the primary one first, then the routed ones.
-        let mut channels = vec![self.inner.channel];
-        {
-            let routes = self
-                .inner
-                .routes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let mut routed: Vec<ChannelRef> = routes
-                .allowed
-                .iter()
-                .copied()
-                .filter(|channel| *channel != self.inner.channel)
-                .collect();
-            routed.sort_by_key(|channel| channel.id);
-            channels.extend(routed);
+        match self.search_part(id).await? {
+            PartSearch::Found(remote) => Ok(Some(remote)),
+            PartSearch::Absent(marker) => Err(transient(format!(
+                "upload marker {marker} is not searchable yet"
+            ))),
+            PartSearch::Unknown(e) => Err(e),
         }
-        // The first channel that refuses the search does not end it: the part may be in another.
-        let mut refused = None;
-        for channel in channels {
-            let found = match self
-                .inner
-                .call("find_document_by_marker", || {
-                    self.inner.t.find_document_by_marker(channel, &marker)
-                })
-                .await
-            {
-                Ok(found) => found,
-                Err(e) => {
-                    tracing::warn!("searching channel {} for {marker} failed: {e}", channel.id);
-                    refused.get_or_insert(e);
-                    continue;
+    }
+
+    async fn settle_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        // A search can lag behind a publication, so an absence is searched for again over the same
+        // growing waits as a duplicate publication (find_published) before it counts as absence.
+        for lookup in 0..MARKER_LOOKUPS {
+            match self.search_part(id).await? {
+                PartSearch::Found(remote) => return Ok(Some(remote)),
+                PartSearch::Unknown(e) => return Err(e),
+                PartSearch::Absent(_) if lookup + 1 == MARKER_LOOKUPS => return Ok(None),
+                PartSearch::Absent(_) => {
+                    let wait = self.inner.cfg.backoff_base * 2u32.pow(lookup + 1);
+                    self.inner
+                        .sleep(wait.min(self.inner.cfg.backoff_max), true)
+                        .await?;
                 }
-            };
-            // Only a part's own caption counts. This lookup does not know the part's size or
-            // hash, so it cannot check them the way a publication does.
-            if let Some(message) = found.into_iter().find(|m| {
-                m.doc.is_some() && {
-                    let mut words = m.text.split_ascii_whitespace();
-                    words.next() == Some(CAPTION_TAG) && words.next() == Some("kind=part")
-                }
-            }) {
-                return Ok(Some(encode_ref(channel, message.id)));
             }
         }
-        // Absence is only proven when every channel answered. A channel that refused us (revoked
-        // access, say) leaves the part unaccounted for, so the caller must ask again later.
-        if let Some(e) = refused {
-            return Err(transient(format!(
-                "upload marker {marker} could not be searched in every channel: {e}"
-            )));
-        }
-        Err(transient(format!(
-            "upload marker {marker} is not searchable yet"
-        )))
+        Ok(None)
     }
 
     async fn get_range(

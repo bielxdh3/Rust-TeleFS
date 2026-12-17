@@ -1272,7 +1272,7 @@ impl<S: RemoteStorage> Volume<S> {
         dispatched_before: bool,
     ) -> std::result::Result<RemoteRef, StorageError> {
         if dispatched_before {
-            match self.inner.storage.resolve_part_upload(upload_id).await {
+            match self.inner.storage.settle_part_upload(upload_id).await {
                 Ok(Some(remote)) => {
                     tokio::io::copy(&mut reader, &mut tokio::io::sink())
                         .await

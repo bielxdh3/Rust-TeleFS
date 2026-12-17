@@ -505,6 +505,25 @@ async fn prior_part_identity_resolves_by_marker_without_reuploading_bytes() {
     );
 }
 
+#[tokio::test]
+async fn a_part_the_search_never_finds_is_settled_as_absent_after_its_lookups() {
+    let (t, s, _cancel) = setup_with(StorageConfig {
+        backoff_base: Duration::from_millis(1),
+        backoff_max: Duration::from_millis(2),
+        ..StorageConfig::default()
+    });
+    let absent = UploadId::new_random().unwrap();
+    // one lookup is not authoritative; the upload path settles the identity over the whole
+    // search window, which is what lets a part the remote never took be sent again
+    assert!(s.resolve_part_upload(absent).await.unwrap_err().transient);
+    assert_eq!(s.settle_part_upload(absent).await.unwrap(), None);
+    assert_eq!(
+        t.calls("find_document_by_marker"),
+        1 + u64::from(MARKER_LOOKUPS),
+        "the search window was not used"
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancellation_interrupts_a_pending_file_download() {
     let (t, s, cancel) = setup_with(StorageConfig::default());
