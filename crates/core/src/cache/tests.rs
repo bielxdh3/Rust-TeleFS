@@ -618,3 +618,55 @@ fn a_written_block_missing_from_ram_fails_instead_of_reading_as_zeros() {
         ErrorKind::Integrity
     );
 }
+
+/// F29: a clean block the index names but the cache file no longer holds is forgotten when a read
+/// finds it missing. The next fetch stores it again instead of reporting it as cached.
+#[test]
+fn a_clean_block_the_cache_file_lost_is_stored_again_when_fetched() {
+    let f = fx(1000);
+    let n = f.node("a");
+    assert!(f.clean(n, 0, 100));
+    std::fs::remove_file(f.cache.dir.join(f.cache.file_name(n))).unwrap();
+    assert!(f.cache.open_clean_block(n, 1, 0, 100).unwrap().is_none());
+    assert!(
+        f.clean(n, 0, 100),
+        "fetched again, the block is stored again"
+    );
+    assert!(
+        f.cache.open_clean_block(n, 1, 0, 100).unwrap().is_some(),
+        "and it reads from the cache file"
+    );
+    assert_eq!(
+        f.cache.entry(n).unwrap().unwrap().bytes,
+        100,
+        "the block is accounted once"
+    );
+}
+
+/// F29: the same for a cache file cut short below the block.
+#[test]
+fn a_clean_block_the_cache_file_no_longer_reaches_is_stored_again_when_fetched() {
+    let f = fx(1000);
+    let n = f.node("a");
+    assert!(f.clean(n, 0, 100));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(f.cache.dir.join(f.cache.file_name(n)))
+        .unwrap();
+    file.set_len(50).unwrap();
+    drop(file);
+    assert!(f.cache.open_clean_block(n, 1, 0, 100).unwrap().is_none());
+    assert!(
+        f.clean(n, 0, 100),
+        "fetched again, the block is stored again"
+    );
+    assert!(
+        f.cache.open_clean_block(n, 1, 0, 100).unwrap().is_some(),
+        "and it reads from the cache file"
+    );
+    assert_eq!(
+        f.cache.entry(n).unwrap().unwrap().bytes,
+        100,
+        "the block is accounted once"
+    );
+}

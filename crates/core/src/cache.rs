@@ -746,16 +746,37 @@ impl Cache {
             }
             let file = match self.open_file(node, false) {
                 Ok(f) => f,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.forget_clean_block(c, node, off, end)?;
+                    return Ok(None);
+                }
                 Err(e) => return Err(e.into()),
             };
             // a file shorter than the block would be read as invented zeros
             if file.metadata()?.len() < end {
+                self.forget_clean_block(c, node, off, end)?;
                 return Ok(None);
             }
             Self::touch(c, node)?;
             Ok(Some(file))
         })
+    }
+
+    /// The cache file does not hold the clean block `[off, end)` that the index names (F29): forget
+    /// its row and its accounted bytes. The next fetch then stores the block again, instead of
+    /// reporting it as cached while its bytes are missing.
+    fn forget_clean_block(&self, c: &Connection, node: NodeId, off: u64, end: u64) -> Result<()> {
+        let removed = c.execute(
+            "DELETE FROM cache_blocks WHERE node = ?1 AND off = ?2",
+            (node as i64, off as i64),
+        )?;
+        if removed > 0 {
+            c.execute(
+                "UPDATE cache_entries SET bytes = MAX(bytes - ?1, 0) WHERE node = ?2 AND dirty = 0",
+                ((end - off) as i64, node as i64),
+            )?;
+        }
+        Ok(())
     }
 
     /// Number of blocks of the published `version` present in the cache.

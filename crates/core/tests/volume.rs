@@ -2612,3 +2612,32 @@ async fn a_gap_in_a_file_kept_in_ram_uploads_as_zeros() {
     );
     assert_eq!(&data[3000..], b"tail");
 }
+
+/// F29: a cache file that lost the bytes of a block the index still names is repaired by the next
+/// fetch of that block; the read after it is served from the cache, with no remote fetch.
+#[tokio::test]
+async fn a_cache_file_that_lost_a_block_is_repaired_by_the_next_fetch() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let data = pattern(1000);
+    fx.put_file("/f", &data).await;
+    fx.upload_all().await;
+    fx.reopen();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 1000).await.unwrap(), data);
+    fx.reopen();
+    // only the cache files lose their bytes; the index keeps naming their blocks
+    for e in std::fs::read_dir(fx.root().join("cache")).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 1000).await.unwrap(), data);
+    fx.reopen();
+    let h = fx.vol.open_file("/f").unwrap();
+    let gets = fx.storage.calls(Op::Get);
+    assert_eq!(fx.vol.read(h, 0, 1000).await.unwrap(), data);
+    assert_eq!(
+        fx.storage.calls(Op::Get),
+        gets,
+        "the repaired blocks are read from the cache, not from the remote"
+    );
+}
