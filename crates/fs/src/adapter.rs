@@ -13,7 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use telefs_core::catalog::{Node, NodeKind};
-use telefs_core::error::CoreError;
+use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::{Handle, Volume};
 use winfsp_sys as w;
@@ -109,7 +109,17 @@ fn run(f: impl FnOnce() -> NTSTATUS) -> NTSTATUS {
 }
 
 fn st(e: &CoreError) -> NTSTATUS {
+    if e.kind() == ErrorKind::NoSpace {
+        tracing::warn!(reason = %e, "returning STATUS_DISK_FULL to Windows");
+    }
     status::status_of(e.kind())
+}
+
+fn st_for_create(e: &CoreError) -> NTSTATUS {
+    if e.kind() == ErrorKind::NoSpace {
+        tracing::warn!(reason = %e, "returning STATUS_DISK_FULL to Windows");
+    }
+    status::status_of_for_create(e.kind())
 }
 
 fn requests_write_access(access: u32) -> bool {
@@ -318,7 +328,7 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                         st(&e)
                     }
                 },
-                Err(e) => status::status_of_for_create(e.kind()),
+                Err(e) => st_for_create(&e),
             }
         } else {
             let made = open_with_node(
@@ -348,7 +358,7 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                     *out_ctx = new_ctx(sh, h, false);
                     w::STATUS_SUCCESS
                 }
-                Err(e) => status::status_of_for_create(e.kind()),
+                Err(e) => st_for_create(&e),
             }
         }
     })
@@ -709,7 +719,7 @@ unsafe extern "C" fn rename<S: RemoteStorage>(
             Ok(_) => w::STATUS_SUCCESS,
             // Replacing a directory (or a directory by a file) is refused by Windows semantics.
             Err(CoreError::AlreadyExists) if replace != 0 => w::STATUS_ACCESS_DENIED,
-            Err(e) => status::status_of_for_create(e.kind()),
+            Err(e) => st_for_create(&e),
         }
     })
 }

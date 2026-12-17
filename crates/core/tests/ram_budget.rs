@@ -237,3 +237,346 @@ async fn a_small_write_that_makes_a_whole_block_resident_waits_for_that_blocks_r
     upload_all(&b, &store_b).await;
     assert_eq!(budget.used(), 0);
 }
+
+#[tokio::test]
+async fn a_large_single_write_after_preallocation_streams_through_the_ram_budget() {
+    let budget = RamBudget::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    let vol = Volume::open(&dir.path().join("volume"), storage.clone(), config(&budget)).unwrap();
+    let handle = vol.create("/large.bin").unwrap();
+    let len = 7 * LIMIT;
+    let data = vec![0x5a; len as usize];
+
+    vol.truncate(handle, len).await.unwrap();
+    assert_eq!(ram(&vol), 0, "pre-sizing must not reserve RAM");
+    vol.write(handle, 0, &data)
+        .await
+        .expect("a large write is back-pressured until uploads free RAM");
+
+    assert!(
+        storage.calls(Op::Put) > 0,
+        "writing starts uploads before close"
+    );
+    assert!(ram(&vol) <= LIMIT);
+    assert!(
+        vol.memory_staging_stats().1 <= LIMIT,
+        "RAM peak exceeds the configured buffer"
+    );
+    assert_eq!(vol.stats().unwrap().storage.local_write_staging_bytes, 0);
+    assert_eq!(vol.sync_counters().file_fsyncs, 0);
+
+    vol.close(handle).unwrap();
+    let reports = vol.run_uploads(2).await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    let handle = vol.open_file("/large.bin").unwrap();
+    assert_eq!(vol.read(handle, 0, data.len()).await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn a_slow_upload_can_take_longer_than_stall_timeout_without_failing_the_write() {
+    let budget = RamBudget::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    storage.set_throughput(8 * MIB);
+    let mut cfg = config(&budget);
+    cfg.stall_timeout = Duration::from_millis(10);
+    cfg.max_remote_concurrency = 1;
+    let vol = Volume::open(&dir.path().join("volume"), storage.clone(), cfg).unwrap();
+    let handle = vol.create("/slow.bin").unwrap();
+    let len = 7 * LIMIT;
+    let data = vec![0x37; len as usize];
+    vol.truncate(handle, len).await.unwrap();
+
+    let started = std::time::Instant::now();
+    vol.write(handle, 0, &data)
+        .await
+        .expect("progressing uploads must not be limited by total stall time");
+    assert!(started.elapsed() > Duration::from_millis(10));
+    assert!(ram(&vol) <= LIMIT);
+    assert!(vol.memory_staging_stats().1 <= LIMIT);
+
+    vol.close(handle).unwrap();
+    let reports = vol.run_uploads(1).await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    let handle = vol.open_file("/slow.bin").unwrap();
+    assert_eq!(vol.read(handle, 0, data.len()).await.unwrap(), data);
+}
+
+#[tokio::test]
+async fn a_writer_waits_through_a_temporary_network_outage_and_resumes() {
+    let budget = RamBudget::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    storage.close_gate(Op::Put);
+    let mut cfg = config(&budget);
+    cfg.stall_timeout = Duration::from_millis(10);
+    let vol = Volume::open(&dir.path().join("volume"), storage.clone(), cfg).unwrap();
+    let handle = vol.create("/recover.bin").unwrap();
+    let len = 7 * LIMIT;
+    let data = vec![0x68; len as usize];
+    vol.truncate(handle, len).await.unwrap();
+
+    let writer = {
+        let vol = vol.clone();
+        let write_data = data.clone();
+        tokio::spawn(async move { vol.write(handle, 0, &write_data).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while storage.calls(Op::Put) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("a complete part starts uploading before the buffer fills");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !writer.is_finished(),
+        "the writer waits while the remote is down"
+    );
+
+    storage.open_gate(Op::Put);
+    tokio::time::timeout(Duration::from_secs(10), writer)
+        .await
+        .expect("the write resumes when the network returns")
+        .unwrap()
+        .unwrap();
+    assert!(ram(&vol) <= LIMIT);
+    assert!(vol.memory_staging_stats().1 <= LIMIT);
+
+    vol.close(handle).unwrap();
+    let reports = vol.run_uploads(2).await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    let handle = vol.open_file("/recover.bin").unwrap();
+    assert_eq!(vol.read(handle, 0, data.len()).await.unwrap(), data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_large_writes_share_the_ram_limit_and_all_finish() {
+    let budget = RamBudget::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    let vol = Volume::open(&dir.path().join("volume"), storage.clone(), config(&budget)).unwrap();
+    let len = 7 * LIMIT;
+    let mut files = Vec::new();
+    for i in 0..4u8 {
+        let path = format!("/concurrent-{i}.bin");
+        let handle = vol.create(&path).unwrap();
+        let data = vec![0x20 + i; len as usize];
+        vol.truncate(handle, len).await.unwrap();
+        files.push((path, handle, data));
+    }
+
+    let writers: Vec<_> = files
+        .iter()
+        .map(|(_, handle, data)| {
+            let vol = vol.clone();
+            let handle = *handle;
+            let data = data.clone();
+            tokio::spawn(async move { vol.write(handle, 0, &data).await })
+        })
+        .collect();
+    for writer in writers {
+        tokio::time::timeout(Duration::from_secs(20), writer)
+            .await
+            .expect("each concurrent write eventually gets RAM room")
+            .unwrap()
+            .unwrap();
+    }
+    assert!(ram(&vol) <= LIMIT);
+    assert!(vol.memory_staging_stats().1 <= LIMIT);
+
+    for (_, handle, _) in &files {
+        vol.close(*handle).unwrap();
+    }
+    let reports = vol.run_uploads(4).await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    for (path, _, data) in files {
+        let handle = vol.open_file(&path).unwrap();
+        assert_eq!(
+            vol.read(handle, 0, data.len()).await.unwrap(),
+            data,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn queued_files_without_complete_parts_do_not_hold_a_writer_on_a_quiet_timer() {
+    let budget = RamBudget::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    let mut cfg = config(&budget);
+    cfg.block_size = MIB / 2;
+    cfg.stall_timeout = Duration::from_secs(30);
+    let vol = Volume::open(&dir.path().join("volume"), storage.clone(), cfg).unwrap();
+
+    for i in 0..6 {
+        let handle = vol.create(&format!("/partial-{i}.bin")).unwrap();
+        vol.write(handle, 0, &vec![i as u8; (MIB / 2) as usize])
+            .await
+            .unwrap();
+        vol.close(handle).unwrap();
+    }
+    assert_eq!(ram(&vol), LIMIT);
+    let handle = vol.create("/blocked.bin").unwrap();
+    let started = std::time::Instant::now();
+    let error = vol
+        .write(handle, 0, &vec![0xff; (MIB / 2) as usize])
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.kind(), telefs_core::error::ErrorKind::NoSpace);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        storage.calls(Op::Put),
+        0,
+        "no part is complete enough to upload"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_overlapping_writes_to_one_file_remain_whole_operations() {
+    let budget = RamBudget::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    let vol = Volume::open(&dir.path().join("volume"), storage.clone(), config(&budget)).unwrap();
+    let handle = vol.create("/overlap.bin").unwrap();
+    let len = 7 * LIMIT;
+    let first = vec![0x17; len as usize];
+    let second = vec![0xa6; len as usize];
+    vol.truncate(handle, len).await.unwrap();
+
+    let ready = Arc::new(tokio::sync::Barrier::new(3));
+    let writes: Vec<_> = [first.clone(), second.clone()]
+        .into_iter()
+        .map(|data| {
+            let (vol, ready) = (vol.clone(), ready.clone());
+            tokio::spawn(async move {
+                ready.wait().await;
+                vol.write(handle, 0, &data).await
+            })
+        })
+        .collect();
+    ready.wait().await;
+    for write in writes {
+        tokio::time::timeout(Duration::from_secs(20), write)
+            .await
+            .expect("the per-file writer finishes")
+            .unwrap()
+            .unwrap();
+    }
+
+    vol.close(handle).unwrap();
+    let reports = vol.run_uploads(4).await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    let handle = vol.open_file("/overlap.bin").unwrap();
+    let got = vol.read(handle, 0, len as usize).await.unwrap();
+    assert!(
+        got == first || got == second,
+        "overlapping writes were interleaved"
+    );
+    assert!(ram(&vol) <= LIMIT);
+    assert!(vol.memory_staging_stats().1 <= LIMIT);
+}
+
+#[tokio::test]
+async fn a_permanent_upload_failure_keeps_the_accepted_prefix_and_its_error_kind() {
+    let budget = RamBudget::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    storage.fail_next(Op::Put, 1, telefs_core::storage::Fault::Permanent);
+    let vol = Volume::open(&dir.path().join("volume"), storage, config(&budget)).unwrap();
+    let handle = vol.create("/failed.bin").unwrap();
+    let len = 7 * LIMIT;
+    let data = vec![0x4c; len as usize];
+    vol.truncate(handle, len).await.unwrap();
+
+    let error = vol.write(handle, 0, &data).await.unwrap_err();
+    assert_eq!(
+        error.kind(),
+        telefs_core::error::ErrorKind::StoragePermanent
+    );
+    let mut expected = vec![0; len as usize];
+    expected[..(3 * MIB) as usize].fill(0x4c);
+    assert_eq!(vol.read(handle, 0, len as usize).await.unwrap(), expected);
+    assert!(ram(&vol) <= LIMIT);
+    assert!(vol.memory_staging_stats().1 <= LIMIT);
+}
+
+#[tokio::test]
+async fn quiescing_cancels_a_buffer_wait_and_does_not_block_reads() {
+    let budget = RamBudget::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    storage.close_gate(Op::Put);
+    let mut cfg = config(&budget);
+    cfg.stall_timeout = Duration::from_millis(10);
+    let vol = Volume::open(&dir.path().join("volume"), storage.clone(), cfg).unwrap();
+    let handle = vol.create("/cancel.bin").unwrap();
+    let len = 7 * LIMIT;
+    let data = vec![0x73; len as usize];
+    vol.truncate(handle, len).await.unwrap();
+    let writing = {
+        let vol = vol.clone();
+        tokio::spawn(async move { vol.write(handle, 0, &data).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while storage.calls(Op::Put) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the writer reaches upload backpressure");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), vol.read(handle, len - 512, 512))
+            .await
+            .expect("a buffer wait does not hold the read path")
+            .unwrap(),
+        vec![0; 512]
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), vol.read(handle, 0, 512))
+            .await
+            .expect("a waiting write does not hold the read path")
+            .unwrap(),
+        vec![0x73; 512]
+    );
+
+    vol.quiesce();
+    let error = tokio::time::timeout(Duration::from_secs(2), writing)
+        .await
+        .expect("quiesce releases the waiting write")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), telefs_core::error::ErrorKind::Cancelled);
+    assert!(
+        ram(&vol) > 0,
+        "unconfirmed partial write bytes remain in RAM"
+    );
+    storage.open_gate(Op::Put);
+    vol.stop_part_uploads(Duration::from_secs(5)).await;
+    assert!(ram(&vol) <= LIMIT);
+    assert!(vol.memory_staging_stats().1 <= LIMIT);
+    assert_eq!(vol.stats().unwrap().storage.local_write_staging_bytes, 0);
+}
