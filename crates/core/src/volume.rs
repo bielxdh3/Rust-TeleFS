@@ -917,14 +917,14 @@ impl<S: RemoteStorage> Volume<S> {
                     epoch,
                     keep,
                 } => {
-                    if let Fetched::NoRoom { need } =
+                    if let Fetched::NoRoom { refusal } =
                         self.fetch_blocks_or_quiesce(id, &blocks, epoch).await?
                     {
-                        self.make_room(id, &mut wait, &keep, need).await?;
+                        self.make_room(id, &mut wait, &keep, refusal).await?;
                     }
                 }
-                Step::NeedSpace { keep, need } => {
-                    self.make_room(id, &mut wait, &keep, need).await?;
+                Step::NeedSpace { keep, refusal } => {
+                    self.make_room(id, &mut wait, &keep, refusal).await?;
                 }
             }
         }
@@ -970,14 +970,14 @@ impl<S: RemoteStorage> Volume<S> {
                     epoch,
                     keep,
                 } => {
-                    if let Fetched::NoRoom { need } =
+                    if let Fetched::NoRoom { refusal } =
                         self.fetch_blocks_or_quiesce(id, &blocks, epoch).await?
                     {
-                        self.make_room(id, &mut wait, &keep, need).await?;
+                        self.make_room(id, &mut wait, &keep, refusal).await?;
                     }
                 }
-                Step::NeedSpace { keep, need } => {
-                    self.make_room(id, &mut wait, &keep, need).await?;
+                Step::NeedSpace { keep, refusal } => {
+                    self.make_room(id, &mut wait, &keep, refusal).await?;
                 }
             }
         }

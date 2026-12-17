@@ -5,7 +5,7 @@
 //! the journal recorded that part (a durable transaction that also forgets the block's
 //! residency). A crash in between leaves the block resident, never missing.
 
-use super::dirty::{Backoff, planned_geometry};
+use super::dirty::{Backoff, Refusal, planned_geometry};
 use super::*;
 use std::collections::HashSet;
 use std::time::Instant;
@@ -103,16 +103,25 @@ impl<S: RemoteStorage> Volume<S> {
     /// The write queue is full: make room, or wait for the uploads to do so. Fails with
     /// `NoSpace` when nothing can free space (or the wait ran out); a network that stays down
     /// past the wait surfaces as its own transient error. `keep`: blocks the caller is about
-    /// to use, which must stay on disk. `need`: RAM the write still has to hold (0 for none).
+    /// to use, which must stay on disk. `refusal`: the RAM the write still has to hold, and the
+    /// room seen when it was refused (see [`Refusal`]).
     pub(super) async fn make_room(
         &self,
         id: NodeId,
         wait: &mut Backoff,
         keep: &[u64],
-        need: u64,
+        refusal: Refusal,
     ) -> Result<()> {
+        self.hook("make_room.decide");
         if self.inner.cfg.staging_limit.is_none() {
             return Err(CoreError::NoSpace);
+        }
+        // 0. RAM was given back since the refusal (another volume's uploads, a larger budget):
+        // try the reservation again at once. A refusal that left the room where it was, such as
+        // the dirty limit, gets no such retry, so it cannot loop.
+        let room = self.inner.cache.ram_room();
+        if room > refusal.room && room >= refusal.need {
+            return Ok(());
         }
         // 1. bytes the remote already holds can simply leave the disk
         if self.release_confirmed(id, keep)? > 0 {
@@ -153,7 +162,7 @@ impl<S: RemoteStorage> Volume<S> {
         let q = self.inner.queue.stats()?;
         if q.queued + q.uploading > 0
             || self.inner.cache.at_disk_reserve()
-            || self.inner.cache.ram_held_elsewhere(need)
+            || self.inner.cache.ram_held_elsewhere(refusal.need)
         {
             return if wait.wait().await {
                 Ok(())
