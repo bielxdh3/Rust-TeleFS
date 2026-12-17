@@ -37,6 +37,8 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub contexts: ContextRegistry,
     /// Makes write-to-end-of-file atomic per file.
     pub append_locks: AppendLocks,
+    /// Set when the mount starts to stop: reads waiting on remote data give up at once.
+    pub reads_stop: tokio::sync::watch::Sender<bool>,
 }
 
 pub(crate) struct FileCtx {
@@ -183,6 +185,20 @@ fn open_with_node(
             close(handle);
             Err(error)
         }
+    }
+}
+
+/// Waits for a callback's remote work, unless the mount has started to stop. A read blocked on a
+/// remote that never answers would otherwise keep its dispatcher thread, and `StopDispatcher`
+/// waits for that thread: the stop could then only finish after a cancel that comes too late.
+async fn until_stopped<T>(
+    stop: &tokio::sync::watch::Sender<bool>,
+    work: impl std::future::Future<Output = Result<T, CoreError>>,
+) -> Result<T, CoreError> {
+    let mut stopping = stop.subscribe();
+    tokio::select! {
+        out = work => out,
+        _ = stopping.wait_for(|stopped| *stopped) => Err(CoreError::Cancelled),
     }
 }
 
@@ -475,7 +491,8 @@ unsafe extern "C" fn read<S: RemoteStorage>(
         if c.is_dir() {
             return w::STATUS_INVALID_DEVICE_REQUEST;
         }
-        match sh.rt.block_on(sh.vol.read(c.handle, offset, len as usize)) {
+        let read = until_stopped(&sh.reads_stop, sh.vol.read(c.handle, offset, len as usize));
+        match sh.rt.block_on(read) {
             Ok(data) if data.is_empty() && len > 0 => w::STATUS_END_OF_FILE,
             Ok(data) => {
                 let n = data.len().min(len as usize);
@@ -872,6 +889,47 @@ mod tests {
             vec![handle],
             "the handle outlived the failed open"
         );
+    }
+
+    #[test]
+    fn a_read_that_never_answers_gives_up_once_the_mount_stops() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let trigger = stop.clone();
+        let outcome = rt.block_on(async {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                trigger.send_replace(true);
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                until_stopped(&stop, std::future::pending::<Result<Vec<u8>, CoreError>>()),
+            )
+            .await
+        });
+        match outcome {
+            Ok(result) => assert!(
+                matches!(result, Err(CoreError::Cancelled)),
+                "a stopped mount must cancel the read, got {result:?}"
+            ),
+            Err(_) => panic!("a read kept its callback after the mount started to stop"),
+        }
+    }
+
+    #[test]
+    fn a_read_that_finishes_before_the_stop_keeps_its_data() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let data = rt.block_on(until_stopped(&stop, async {
+            Ok::<Vec<u8>, CoreError>(vec![7, 8])
+        }));
+        assert_eq!(data.unwrap(), vec![7, 8]);
     }
 
     #[test]

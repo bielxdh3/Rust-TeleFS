@@ -168,6 +168,7 @@ impl<S: RemoteStorage> Mount<S> {
             open_count: AtomicUsize::new(0),
             contexts: adapter::ContextRegistry::default(),
             append_locks: Default::default(),
+            reads_stop: tokio::sync::watch::channel(false).0,
         });
 
         let mut vp = w::VolumeParams::zeroed();
@@ -275,6 +276,9 @@ impl<S: RemoteStorage> Mount<S> {
             };
         }
         self.stopped = true;
+        // Reads still waiting on a remote give up now, so their callbacks return and the drain
+        // and the dispatcher stop can finish; the drive's own cancel comes only after this.
+        self.shared.reads_stop.send_replace(true);
         let deadline = Instant::now() + self.drain_timeout;
         while self.open_handles() > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
