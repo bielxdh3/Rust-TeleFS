@@ -2595,7 +2595,8 @@ async fn a_gap_in_a_file_kept_in_ram_uploads_as_zeros() {
     let mut fx = Fx::with_config(cfg);
     let h = fx.vol.create("/sparse").unwrap();
     fx.vol.write(h, 3000, b"tail").await.unwrap();
-    fx.vol.flush(h).unwrap();
+    // RAM-only bytes are queued by a flush but not made durable, so the flush says so (F01)
+    assert_eq!(fx.vol.flush(h).unwrap_err().kind(), ErrorKind::Io);
     let before = fx.vol.read(h, 0, 3004).await.unwrap();
     assert!(
         before[..3000].iter().all(|&b| b == 0) && &before[3000..] == b"tail",

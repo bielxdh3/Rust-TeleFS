@@ -652,22 +652,24 @@ impl<S: RemoteStorage> Volume<S> {
         } else {
             false
         };
-        let source_is_ram_staged = replacing_file
-            && self
+        let (moved, replaced) = if replacing_file {
+            // A RAM-only source cannot replace a published file: the catalog would then name bytes
+            // that a crash discards, and nothing is staged on disk in RAM mode. The replacement
+            // waits until the source has been uploaded. The check and the catalog change run under
+            // the node lock, the one writers take, so no write can make the source RAM-only between.
+            let guard = self.guard(node.id);
+            let _lock = lock(&guard);
+            let ram_only = self
                 .inner
                 .cache
                 .entry(node.id)?
                 .is_some_and(|entry| entry.dirty && entry.volatile);
-        let (moved, replaced) = if source_is_ram_staged {
-            let guard = self.guard(node.id);
-            let mut st = lock(&guard);
-            self.inner.cache.spill_volatile_entry_to_disk(node.id)?;
-            let result = self
-                .inner
+            if ram_only {
+                return Err(CoreError::AlreadyExists);
+            }
+            self.inner
                 .catalog
-                .rename_replacing(node.id, parent.id, &name, replace)?;
-            st.bump_all();
-            result
+                .rename_replacing(node.id, parent.id, &name, replace)?
         } else {
             self.inner
                 .catalog
@@ -755,13 +757,23 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Make the file's staged data durable locally (one cache fsync and one durable commit)
     /// and queue it for upload. Does not wait for the remote: see [`Volume::stats`].
+    /// Make the file's content durable locally. RAM-only data cannot be made durable that way: it
+    /// is queued for upload, and the call fails rather than report a durable flush (F01).
     pub fn flush(&self, h: Handle) -> Result<()> {
         let id = self.node_of(h)?;
         if self.inner.catalog.get(id)?.kind == NodeKind::Dir {
             return Ok(());
         }
-        if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+        if let Some(entry) = self.inner.cache.entry(id)?.filter(|e| e.dirty) {
             let guard = self.guard(id);
+            if entry.volatile {
+                let _lock = lock(&guard);
+                self.inner.queue.promote(id)?;
+                return Err(std::io::Error::other(
+                    "the data is only in RAM: it is not durable until it is uploaded",
+                )
+                .into());
+            }
             let epoch = lock(&guard).epoch;
             self.inner.cache.fsync(id)?;
             // data written while we were fsyncing is not covered: leave its flag alone

@@ -438,7 +438,7 @@ async fn crash_mid_ram_copy_restores_the_previous_published_file() {
 }
 
 #[tokio::test]
-async fn ram_staged_rename_over_published_destination_succeeds_and_survives_restart() {
+async fn ram_staged_rename_over_published_destination_waits_for_the_source_upload() {
     let mut fx = Fx::new(1 << 20, 32 << 20);
     let committed = chunk(0, 32 << 10);
     let handle = fx.vol.create("/destination.bin").unwrap();
@@ -456,17 +456,46 @@ async fn ram_staged_rename_over_published_destination_succeeds_and_survives_rest
     assert!(fx.vol.memory_staging_stats().0 > 0);
 
     let source = fx.vol.stat("/temporary-copy.bin").unwrap();
+    let cache_file = fx
+        .root()
+        .join("cache")
+        .join(format!("{:016x}.dat", source.id));
+    // A RAM-only source cannot replace a published file: the catalog would then name bytes that
+    // a crash discards. Nothing is staged on disk, so the replacement waits for the upload.
+    assert_eq!(
+        fx.vol
+            .rename("/temporary-copy.bin", "/destination.bin", true)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AlreadyExists
+    );
+    assert!(
+        fx.vol.memory_staging_stats().0 > 0,
+        "the refused source stays in RAM"
+    );
+    assert!(
+        !cache_file.exists(),
+        "nothing of the source is staged on disk"
+    );
+    let destination = fx.vol.open_file("/destination.bin").unwrap();
+    assert_eq!(
+        fx.vol.read(destination, 0, committed.len()).await.unwrap(),
+        committed,
+        "the published destination is untouched"
+    );
+    let source_handle = fx.vol.open_file("/temporary-copy.bin").unwrap();
+    assert_eq!(
+        fx.vol.flush(source_handle).unwrap_err().kind(),
+        ErrorKind::Io,
+        "RAM-only bytes are not durable locally"
+    );
+    fx.upload_all().await;
     let moved = fx
         .vol
         .rename("/temporary-copy.bin", "/destination.bin", true)
         .unwrap();
     assert_eq!(moved.id, source.id);
     assert_eq!(fx.vol.stat("/destination.bin").unwrap().id, source.id);
-    assert_eq!(
-        fx.vol.memory_staging_stats().0,
-        0,
-        "overwriting a published file must persist its RAM source before replacing the catalog entry"
-    );
     let destination = fx.vol.open_file("/destination.bin").unwrap();
     assert_eq!(
         fx.vol.read(destination, 0, pending.len()).await.unwrap(),
@@ -521,8 +550,8 @@ async fn failed_ram_staged_replacement_keeps_published_destination_readable_afte
             .rename("/temporary-copy.bin", "/destination.bin", true)
             .unwrap_err()
             .kind(),
-        ErrorKind::Io,
-        "a replacement must stop when its RAM source cannot be persisted locally"
+        ErrorKind::AlreadyExists,
+        "a RAM-only source cannot replace a published file, whatever the local disk holds"
     );
     assert!(fx.vol.memory_staging_stats().0 > 0);
     let source = fx.vol.open_file("/temporary-copy.bin").unwrap();
@@ -550,6 +579,29 @@ async fn failed_ram_staged_replacement_keeps_published_destination_readable_afte
         0,
         "the interrupted source returns to its last committed state"
     );
+}
+
+/// F01: RAM-only data cannot be made durable locally, so a flush of it must not report success.
+/// The data is still queued by the flush: the next upload makes it durable remotely.
+#[tokio::test]
+async fn a_flush_of_ram_only_data_fails_but_still_queues_it_for_upload() {
+    let mut fx = Fx::new(1 << 20, 32 << 20);
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(8 << 20);
+    fx.reopen();
+    let data = chunk(0, 4 << 10);
+    let handle = fx.vol.create("/ram.bin").unwrap();
+    fx.vol.write(handle, 0, &data).await.unwrap();
+    assert_eq!(
+        fx.vol.flush(handle).unwrap_err().kind(),
+        ErrorKind::Io,
+        "a flush of RAM-only data must not report success"
+    );
+    fx.upload_all().await;
+    fx.cfg.memory_staging = false;
+    fx.reopen();
+    let handle = fx.vol.open_file("/ram.bin").unwrap();
+    assert_eq!(fx.vol.read(handle, 0, data.len()).await.unwrap(), data);
 }
 
 #[tokio::test]
