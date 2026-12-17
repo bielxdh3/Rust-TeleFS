@@ -557,6 +557,22 @@ async fn ram_staging_cap_includes_released_blocks_until_punch_across_nodes() {
 
 const MIB: u64 = 1 << 20;
 
+#[tokio::test]
+async fn upload_progress_reports_the_current_publication_identity() {
+    let fx = Fx::new(64 * MIB);
+    let v = fx.open("A");
+    let h = v.create("/a.bin").unwrap();
+    v.write(h, 0, b"payload").await.unwrap();
+    v.close(h).unwrap();
+    let node = v.resolve("/a.bin").unwrap().id;
+    let expected = v.inner.queue.upload_id(node).unwrap();
+
+    let (files, _) = v.upload_progress(0).unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].publication_id, *expected.as_bytes());
+}
+
 /// A volume that stages its dirty 1 MiB blocks in RAM under `budget`, which volumes may share.
 fn ram_fx(budget: &Arc<crate::cache::RamBudget>) -> Fx {
     let mut fx = Fx::new(64 * MIB);
@@ -570,10 +586,9 @@ fn ram_fx(budget: &Arc<crate::cache::RamBudget>) -> Fx {
 }
 
 /// B's write is refused for RAM that volume A holds: A's 2 MiB leave too little of the 2.5 MiB
-/// budget for B's 1 MiB block. A's uploads free that RAM while B is paused at its decision, so B
-/// must try its reservation again instead of failing with `NoSpace`.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_release_between_a_refused_reservation_and_its_decision_is_retried() {
+/// budget for B's 1 MiB block. A's uploads free that RAM while B is paused at `point`, so B must
+/// try its reservation again instead of failing with `NoSpace`.
+async fn a_release_while_a_write_is_paused_at(point: &'static str) {
     let budget = crate::cache::RamBudget::new(5 * MIB / 2);
     let (fa, fb) = (ram_fx(&budget), ram_fx(&budget));
     let (a, b) = (fa.open("A"), fb.open("B"));
@@ -591,7 +606,7 @@ async fn a_release_between_a_refused_reservation_and_its_decision_is_retried() {
     b.truncate(hb, MIB).await.unwrap();
     let (paused_tx, paused) = mpsc::channel();
     let (resume_tx, resume) = mpsc::channel();
-    once_at(&b, "make_room.decide", move || {
+    once_at(&b, point, move || {
         paused_tx.send(()).unwrap();
         resume.recv().unwrap();
     });
@@ -621,6 +636,19 @@ async fn a_release_between_a_refused_reservation_and_its_decision_is_retried() {
     );
     upload_all(&b).await;
     assert_eq!(budget.used(), 0, "B's upload gave back its RAM too");
+}
+
+/// A release that lands before B's first check, while B is paused at its decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_between_a_refused_reservation_and_its_decision_is_retried() {
+    a_release_while_a_write_is_paused_at("make_room.decide").await;
+}
+
+/// A release that lands after B's spill and scans and before its final decision: the last look
+/// at RAM must still see it, since the first check came earlier.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_after_the_first_check_is_seen_by_the_final_decision() {
+    a_release_while_a_write_is_paused_at("make_room.final").await;
 }
 
 /// Settings offer up to 4096 MB of RAM buffer (default 1024 MB); the volume must honor that

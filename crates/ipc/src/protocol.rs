@@ -689,6 +689,9 @@ pub enum UploadFileState {
 pub struct UploadFileProgress {
     /// Stable catalog node id, unique for the lifetime of the catalog.
     pub node: u64,
+    /// Stable identity of this upload publication; retries keep it, new publications change it.
+    #[serde(default)]
+    pub publication_id: [u8; 16],
     pub path: String,
     pub name: String,
     pub size: u64,
