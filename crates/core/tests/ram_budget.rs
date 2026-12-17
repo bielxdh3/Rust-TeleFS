@@ -195,3 +195,45 @@ async fn a_writer_short_of_the_shared_budget_waits_even_when_the_budget_is_not_f
     upload_all(&b, &store_b).await;
     assert_eq!(budget.used(), 0);
 }
+
+/// A write that makes a whole block resident takes that block's RAM, not only the bytes written:
+/// B's 100 bytes make a 1 MiB block resident, and the 0.5 MiB left in the budget cannot take it.
+/// B must wait for A's uploads, which free RAM, rather than fail with NoSpace.
+#[tokio::test]
+async fn a_small_write_that_makes_a_whole_block_resident_waits_for_that_blocks_ram() {
+    let budget = RamBudget::new(LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let (a, store_a) = held_volume(&dir.path().join("a"), &budget);
+    let (b, store_b) = held_volume(&dir.path().join("b"), &budget);
+    write_in_background(&a, "/a.bin", 1, 2 * MIB + MIB / 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        ram(&a),
+        2 * MIB + MIB / 2,
+        "A holds 2.5 MiB of the 3 MiB budget, its uploads held"
+    );
+
+    // One whole block long and not in RAM: the 100 bytes written make that block resident.
+    let handle = b.create("/b.bin").unwrap();
+    let writing_b = {
+        let b = b.clone();
+        tokio::spawn(async move {
+            b.truncate(handle, MIB).await?;
+            b.write(handle, 0, &[2u8; 100]).await?;
+            b.close(handle)
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    upload_all(&a, &store_a).await;
+    assert_eq!(ram(&a), 0, "A's confirmed uploads gave its RAM back");
+    tokio::time::timeout(PATIENCE, writing_b)
+        .await
+        .expect("B's write ends")
+        .unwrap()
+        .expect("B waits for RAM for the whole block instead of failing with NoSpace");
+    upload_all(&b, &store_b).await;
+    assert_eq!(budget.used(), 0);
+}

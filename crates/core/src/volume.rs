@@ -908,7 +908,6 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(()); // nothing to change: no download, no dirty data
         }
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
-        let need = data.len() as u64;
         for _ in 0..512 {
             self.ensure_not_quiesced()?;
             match self.write_step(id, offset, end, data)? {
@@ -918,11 +917,13 @@ impl<S: RemoteStorage> Volume<S> {
                     epoch,
                     keep,
                 } => {
-                    if self.fetch_blocks_or_quiesce(id, &blocks, epoch).await? == Fetched::NoRoom {
+                    if let Fetched::NoRoom { need } =
+                        self.fetch_blocks_or_quiesce(id, &blocks, epoch).await?
+                    {
                         self.make_room(id, &mut wait, &keep, need).await?;
                     }
                 }
-                Step::NeedSpace { keep } => {
+                Step::NeedSpace { keep, need } => {
                     self.make_room(id, &mut wait, &keep, need).await?;
                 }
             }
@@ -969,12 +970,14 @@ impl<S: RemoteStorage> Volume<S> {
                     epoch,
                     keep,
                 } => {
-                    if self.fetch_blocks_or_quiesce(id, &blocks, epoch).await? == Fetched::NoRoom {
-                        self.make_room(id, &mut wait, &keep, 0).await?;
+                    if let Fetched::NoRoom { need } =
+                        self.fetch_blocks_or_quiesce(id, &blocks, epoch).await?
+                    {
+                        self.make_room(id, &mut wait, &keep, need).await?;
                     }
                 }
-                Step::NeedSpace { keep } => {
-                    self.make_room(id, &mut wait, &keep, 0).await?;
+                Step::NeedSpace { keep, need } => {
+                    self.make_room(id, &mut wait, &keep, need).await?;
                 }
             }
         }

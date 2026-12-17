@@ -881,6 +881,40 @@ fn lock<X>(m: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Save a write mode request and size the RAM budget that the mounted volumes share to match it.
+fn store_write_mode(
+    settings: &Mutex<WriteSettings>,
+    budget: &RamBudget,
+    mode: WriteMode,
+    buffer_limit_mb: u16,
+) {
+    // held until the budget is sized, so a concurrent request cannot leave the two disagreeing
+    let mut saved = lock(settings);
+    *saved = WriteSettings {
+        mode,
+        buffer_limit_mb,
+    };
+    #[cfg(test)]
+    write_mode_gap();
+    // the volumes already mounted share this budget, so they follow the new size now
+    budget.set_limit(u64::from(buffer_limit_mb) << 20);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: a step that runs once on this thread between saving a write mode request and
+    /// sizing the budget, so a test can make a second request land in that gap.
+    static WRITE_MODE_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn write_mode_gap() {
+    if let Some(gap) = WRITE_MODE_GAP.with(|gap| gap.borrow_mut().take()) {
+        gap();
+    }
+}
+
 fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
     ErrorBody::new(code, m)
 }
@@ -3302,12 +3336,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                         ),
                     ));
                 }
-                *lock(&self.write_settings) = WriteSettings {
+                store_write_mode(
+                    &self.write_settings,
+                    &self.ram_budget,
                     mode,
                     buffer_limit_mb,
-                };
-                // the volumes already mounted share this budget, so they follow the new size now
-                self.ram_budget.set_limit(u64::from(buffer_limit_mb) << 20);
+                );
                 Ok(ResponseBody::Ack)
             }
             SetEncryption {

@@ -19,9 +19,11 @@ pub(super) enum Step {
         epoch: u64,
         keep: Vec<u64>,
     },
-    /// The write queue is full: make room, then retry.
+    /// The write queue is full: make room, then retry. `need`: the RAM that the blocks of this
+    /// step take once they are resident, which the shared budget must have room for.
     NeedSpace {
         keep: Vec<u64>,
+        need: u64,
     },
 }
 
@@ -31,8 +33,10 @@ pub(super) enum Fetched {
     Done,
     /// The file changed meanwhile: plan again.
     Stale,
-    /// The write queue has no room for the blocks.
-    NoRoom,
+    /// The write queue has no room for the blocks. `need`: the RAM the refused block takes.
+    NoRoom {
+        need: u64,
+    },
 }
 
 /// Waits between retries of a stalled writer, up to a deadline and not past `cancel`.
@@ -310,7 +314,8 @@ impl<S: RemoteStorage> Volume<S> {
         match cache.mark_resident(id, &new_blocks, new_size) {
             Ok(()) => {}
             Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
-                return Ok(Step::NeedSpace { keep });
+                let need = cache.ram_growth(id, new_size, &new_blocks)?;
+                return Ok(Step::NeedSpace { keep, need });
             }
             Err(e) => return Err(e),
         }
@@ -391,7 +396,7 @@ impl<S: RemoteStorage> Volume<S> {
             match self.fetch_blocks(id, &blocks, epoch).await? {
                 Fetched::Done => {}
                 Fetched::Stale => return Ok(false),
-                Fetched::NoRoom => return Err(CoreError::NoSpace),
+                Fetched::NoRoom { .. } => return Err(CoreError::NoSpace),
             }
             let guard = self.guard(id);
             let st = lock(&guard);
@@ -480,7 +485,8 @@ impl<S: RemoteStorage> Volume<S> {
             match self.inner.cache.mark_resident(id, &[b], size) {
                 Ok(()) => {}
                 Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
-                    return Ok(Fetched::NoRoom);
+                    let need = self.inner.cache.ram_growth(id, size, &[b])?;
+                    return Ok(Fetched::NoRoom { need });
                 }
                 Err(e) => return Err(e),
             }
@@ -687,7 +693,11 @@ impl<S: RemoteStorage> Volume<S> {
             match cache.recount(id, len) {
                 Ok(()) => {}
                 Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
-                    return Ok(Step::NeedSpace { keep: Vec::new() });
+                    let need = cache.ram_growth(id, len, &[])?;
+                    return Ok(Step::NeedSpace {
+                        keep: Vec::new(),
+                        need,
+                    });
                 }
                 Err(e) => return Err(e),
             }

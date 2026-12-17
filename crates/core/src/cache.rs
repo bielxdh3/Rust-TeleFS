@@ -167,6 +167,20 @@ impl MemoryStaging {
         }
     }
 
+    /// The RAM that keeping `blocks` in memory takes beyond what they hold, with the file at
+    /// `size`: the amount the shared budget is asked for before any of them moves.
+    fn growth(&self, node: NodeId, block_size: u64, size: u64, blocks: &[u64]) -> u64 {
+        blocks.iter().fold(0, |grown, &block| {
+            let start = block * block_size;
+            let len = block_size.min(size.saturating_sub(start));
+            let held = self
+                .blocks
+                .get(&(node, block))
+                .map_or(0, |bytes| bytes.capacity() as u64);
+            grown + len.saturating_sub(held)
+        })
+    }
+
     /// Give `bytes` of this volume's blocks back: to its own count and to the shared budget.
     fn release_bytes(&mut self, bytes: u64) {
         self.bytes -= bytes;
@@ -464,6 +478,27 @@ impl Cache {
             let used = budget.used();
             own_room && used > staging.bytes && used.saturating_add(need) > budget.limit()
         })
+    }
+
+    /// The RAM that making `added` blocks resident takes with the file at `size`: the amount the
+    /// shared budget is asked for when they are made resident. Zero without RAM staging.
+    pub(crate) fn ram_growth(&self, node: NodeId, size: u64, added: &[u64]) -> Result<u64> {
+        let Some(staging) = &self.memory_staging else {
+            return Ok(0);
+        };
+        let Some(entry) = self
+            .entry(node)?
+            .filter(|entry| entry.dirty && entry.volatile)
+        else {
+            return Ok(0);
+        };
+        let block_size = entry.res_block.max(1);
+        let mut blocks = self.resident_all(node)?;
+        blocks.extend_from_slice(added);
+        blocks.sort_unstable();
+        blocks.dedup();
+        let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(staging.growth(node, block_size, size, &blocks))
     }
 
     pub fn memory_staging_stats(&self) -> (u64, u64) {
@@ -1154,26 +1189,12 @@ impl Cache {
         let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
         self.test_hook("sync.staging_locked");
         let before = staging.bytes;
-        let mut projected = before;
-        for &block in &residents {
-            let start = block * block_size;
-            let len = block_size.min(size.saturating_sub(start)) as usize;
-            if len == 0 {
-                continue;
-            }
-            let key = (node, block);
-            let old_capacity = staging
-                .blocks
-                .get(&key)
-                .map_or(0, |bytes| bytes.capacity() as u64);
-            projected = projected - old_capacity + old_capacity.max(len as u64);
-            if projected > staging.limit {
-                return Err(CoreError::NoSpace);
-            }
-        }
         // The shared budget takes the whole growth before any block moves, so a refusal leaves
         // nothing half applied. What the blocks end up taking is settled once they have moved.
-        let reserved = projected.saturating_sub(before);
+        let reserved = staging.growth(node, block_size, size, &residents);
+        if before.saturating_add(reserved) > staging.limit {
+            return Err(CoreError::NoSpace);
+        }
         if let Some(budget) = &staging.budget
             && !budget.reserve(reserved)
         {
