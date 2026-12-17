@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::watch;
 
 /// RAM for dirty write blocks, shared by every volume that holds one. Each volume with RAM
 /// staging charges its blocks here as well as against its own limit, so volumes mounted together
@@ -11,14 +12,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct RamBudget {
     limit: AtomicU64,
     used: AtomicU64,
+    released: watch::Sender<u64>,
 }
 
 impl RamBudget {
     pub fn new(limit: u64) -> Arc<Self> {
+        let (released, _) = watch::channel(0);
         Arc::new(Self {
             limit: AtomicU64::new(limit),
             used: AtomicU64::new(0),
+            released,
         })
+    }
+
+    /// Listen for released RAM. Subscribe before retrying a refused reservation so a release
+    /// between the retry and its decision cannot be missed.
+    pub(crate) fn releases(&self) -> watch::Receiver<u64> {
+        self.released.subscribe()
     }
 
     pub fn limit(&self) -> u64 {
@@ -57,6 +67,21 @@ impl RamBudget {
         }
     }
 
+    /// Check an all-or-nothing reservation without announcing a real release to waiters.
+    pub(crate) fn probe_reservation(&self, bytes: u64) -> bool {
+        if !self.reserve(bytes) {
+            return false;
+        }
+        if bytes > 0 {
+            let before = self.used.fetch_sub(bytes, Ordering::AcqRel);
+            debug_assert!(
+                before >= bytes,
+                "the RAM budget probe released more than it held"
+            );
+        }
+        true
+    }
+
     /// Give back `bytes` that no volume holds any more.
     pub(crate) fn release(&self, bytes: u64) {
         if bytes > 0 {
@@ -73,6 +98,9 @@ impl RamBudget {
                 }
             }
             debug_assert!(before >= bytes, "the RAM budget released more than it held");
+            self.released.send_modify(|generation| {
+                *generation = generation.wrapping_add(1);
+            });
         }
     }
 

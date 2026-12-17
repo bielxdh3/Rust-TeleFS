@@ -480,19 +480,33 @@ impl Cache {
         })
     }
 
-    /// The RAM this volume may still take: the smaller of its own staging headroom and the
-    /// shared budget's, the two limits a reservation is tested against. Read before a
-    /// reservation is tried, so that a refusal can tell later whether this room has grown.
-    /// Zero without RAM staging.
-    pub(crate) fn ram_room(&self) -> u64 {
+    /// Register for shared-budget releases before a refused write makes its final reservation
+    /// retry. `watch` remembers a change until it is observed, closing the check/wait race.
+    pub(crate) fn ram_release_listener(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        let staging = self.memory_staging.as_ref()?;
+        staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .budget
+            .as_ref()
+            .map(|budget| budget.releases())
+    }
+
+    /// Probe the same all-or-nothing reservation as `sync_staging`, then return it immediately.
+    /// The caller retries the write step if room exists; the real reservation still happens
+    /// there, under the staging lock.
+    pub(crate) fn ram_reservation_fits(&self, need: u64) -> bool {
         let Some(staging) = &self.memory_staging else {
-            return 0;
+            return false;
         };
         let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
-        let own = staging.limit.saturating_sub(staging.bytes);
-        staging.budget.as_ref().map_or(own, |budget| {
-            own.min(budget.limit().saturating_sub(budget.used()))
-        })
+        if staging.bytes.saturating_add(need) > staging.limit {
+            return false;
+        }
+        let Some(budget) = &staging.budget else {
+            return true;
+        };
+        budget.probe_reservation(need)
     }
 
     /// The RAM that making `added` blocks resident takes with the file at `size`: the amount the
