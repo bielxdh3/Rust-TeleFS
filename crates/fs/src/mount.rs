@@ -4,10 +4,16 @@ use std::ffi::c_void;
 use std::os::windows::io::AsRawHandle;
 use std::ptr::{NonNull, null_mut};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::Volume;
+use windows_sys::Win32::UI::Shell::{
+    SHCNE_DRIVEADD, SHCNE_DRIVEREMOVED, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNF_FLUSHNOWAIT,
+    SHCNF_PATHW, SHChangeNotify,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 use winfsp_sys as w;
 use winfsp_sys::{Api, FspFileSystem};
 
@@ -91,6 +97,170 @@ pub struct UnmountReport {
     pub open_handles_left: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellChange {
+    DriveAdded,
+    DriveRemoved,
+    UpdateDirectory,
+    UpdateItem,
+}
+
+trait ShellChangeNotifier: Send + Sync {
+    fn notify(&self, event: ShellChange, path: &str);
+}
+
+struct WindowsShellChangeNotifier;
+
+impl ShellChangeNotifier for WindowsShellChangeNotifier {
+    fn notify(&self, event: ShellChange, path: &str) {
+        let event = match event {
+            ShellChange::DriveAdded => SHCNE_DRIVEADD,
+            ShellChange::DriveRemoved => SHCNE_DRIVEREMOVED,
+            ShellChange::UpdateDirectory => SHCNE_UPDATEDIR,
+            ShellChange::UpdateItem => SHCNE_UPDATEITEM,
+        };
+        let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: `path` is NUL-terminated and remains alive through the nonblocking call.
+        unsafe {
+            SHChangeNotify(
+                event as i32,
+                SHCNF_PATHW | SHCNF_FLUSHNOWAIT,
+                path.as_ptr().cast(),
+                std::ptr::null(),
+            );
+        }
+    }
+}
+
+fn drive_root(mount_point: &str) -> Option<String> {
+    let point = mount_point.strip_suffix('\\').unwrap_or(mount_point);
+    let bytes = point.as_bytes();
+    (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        .then(|| format!("{point}\\"))
+}
+
+fn notify_mount_point(mount_point: &str, notifier: &dyn ShellChangeNotifier) {
+    if let Some(root) = drive_root(mount_point) {
+        notifier.notify(ShellChange::DriveAdded, &root);
+        notifier.notify(ShellChange::UpdateItem, &root);
+    } else {
+        notifier.notify(ShellChange::UpdateDirectory, mount_point);
+    }
+}
+
+fn notify_unmount_point(mount_point: &str, notifier: &dyn ShellChangeNotifier) {
+    if let Some(root) = drive_root(mount_point) {
+        notifier.notify(ShellChange::DriveRemoved, &root);
+    } else {
+        notifier.notify(ShellChange::UpdateDirectory, mount_point);
+    }
+}
+
+fn mount_and_notify<T, E>(
+    start: impl FnOnce() -> Result<(T, String), E>,
+    notifier: &dyn ShellChangeNotifier,
+    after_mount: impl FnOnce(&mut T, &str),
+) -> Result<T, E> {
+    let (mut mount, mount_point) = start()?;
+    after_mount(&mut mount, &mount_point);
+    notify_mount_point(&mount_point, notifier);
+    Ok(mount)
+}
+
+fn notify_after_unmount<T>(
+    unmount: impl FnOnce() -> T,
+    mount_point: &str,
+    notifier: &dyn ShellChangeNotifier,
+) -> T {
+    let result = unmount();
+    notify_unmount_point(mount_point, notifier);
+    result
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShellIdentity {
+    window: isize,
+    process_id: u32,
+}
+
+fn shell_identity() -> Option<ShellIdentity> {
+    // SAFETY: these APIs inspect the current interactive Windows shell.
+    let window = unsafe { GetShellWindow() };
+    if window.is_null() {
+        return None;
+    }
+    let mut process_id = 0;
+    unsafe { GetWindowThreadProcessId(window, &mut process_id) };
+    (process_id != 0).then_some(ShellIdentity {
+        window: window as isize,
+        process_id,
+    })
+}
+
+fn shell_needs_mount_refresh(
+    previous: Option<ShellIdentity>,
+    current: Option<ShellIdentity>,
+) -> bool {
+    current.is_some() && current != previous
+}
+
+fn notify_if_shell_changed(
+    previous: Option<ShellIdentity>,
+    current: Option<ShellIdentity>,
+    mount_point: &str,
+    notifier: &dyn ShellChangeNotifier,
+) {
+    if shell_needs_mount_refresh(previous, current) {
+        notify_mount_point(mount_point, notifier);
+    }
+}
+
+struct ShellRestartWatcher {
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ShellRestartWatcher {
+    fn start(mount_point: String, notifier: Arc<dyn ShellChangeNotifier>) -> Option<Self> {
+        // SHChangeNotify is not durable for a shell that starts after this mount.
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+        let mut previous = shell_identity();
+        let worker = thread::Builder::new()
+            .name("telefs-shell-notify".into())
+            .spawn(move || {
+                while !worker_stop.load(Ordering::Acquire) {
+                    thread::park_timeout(Duration::from_secs(1));
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let current = shell_identity();
+                    notify_if_shell_changed(previous, current, &mount_point, notifier.as_ref());
+                    previous = current;
+                }
+            })
+            .ok()?;
+        Some(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for ShellRestartWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 /// Whether the WinFsp DLL can be loaded (integration tests skip when it cannot).
 pub fn winfsp_available() -> bool {
     Api::load().is_ok()
@@ -103,6 +273,8 @@ pub struct Mount<S: RemoteStorage> {
     mount_point: String,
     drain_timeout: Duration,
     rt: Option<tokio::runtime::Runtime>,
+    notifier: Arc<dyn ShellChangeNotifier>,
+    shell_watcher: Option<ShellRestartWatcher>,
     stopped: bool,
 }
 
@@ -136,6 +308,24 @@ impl<S: RemoteStorage> Mount<S> {
         rt: Option<tokio::runtime::Handle>,
         opts: MountOptions,
     ) -> Result<Self, MountError> {
+        let notifier: Arc<dyn ShellChangeNotifier> = Arc::new(WindowsShellChangeNotifier);
+        let start_notifier = Arc::clone(&notifier);
+        mount_and_notify(
+            move || Self::start_unnotified(vol, rt, opts, start_notifier),
+            notifier.as_ref(),
+            |mount, mount_point| {
+                mount.shell_watcher =
+                    ShellRestartWatcher::start(mount_point.to_owned(), Arc::clone(&notifier));
+            },
+        )
+    }
+
+    fn start_unnotified(
+        vol: Volume<S>,
+        rt: Option<tokio::runtime::Handle>,
+        opts: MountOptions,
+        notifier: Arc<dyn ShellChangeNotifier>,
+    ) -> Result<(Self, String), MountError> {
         let api = Api::load().map_err(|e| match e {
             w::LoadError::NotInstalled => MountError::NotInstalled,
             other => MountError::Load(other.to_string()),
@@ -246,15 +436,19 @@ impl<S: RemoteStorage> Mount<S> {
             }
             String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
         };
-        Ok(Self {
+        let notification_mount_point = mount_point.clone();
+        let mount = Self {
             fs,
             shared,
             interface: Some(interface),
             mount_point,
             drain_timeout: opts.drain_timeout,
             rt: own_rt,
+            notifier,
+            shell_watcher: None,
             stopped: false,
-        })
+        };
+        Ok((mount, notification_mount_point))
     }
 
     /// The mount point actually used (`"Y:"`, or the directory).
@@ -276,41 +470,54 @@ impl<S: RemoteStorage> Mount<S> {
             };
         }
         self.stopped = true;
-        // Reads still waiting on a remote give up now, so their callbacks return and the drain
-        // and the dispatcher stop can finish; the drive's own cancel comes only after this.
-        self.shared.reads_stop.send_replace(true);
-        let deadline = Instant::now() + self.drain_timeout;
-        while self.open_handles() > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        if let Some(mut watcher) = self.shell_watcher.take() {
+            watcher.stop();
         }
-        let left = self.open_handles();
-        let interface = self.interface.take();
-        // SAFETY: StopDispatcher waits for in-flight callbacks and bars new ones.
-        let user = unsafe { (*self.fs).UserContext as *const Shared<S> };
-        unsafe {
-            (self.shared.api.FspFileSystemStopDispatcher)(self.fs);
-        }
-        self.shared.contexts.drain_with(|context| {
-            adapter::release_ctx(
-                &self.shared.vol,
-                &self.shared.open_count,
-                context,
-                |buffer| unsafe { (self.shared.api.FspFileSystemDeleteDirectoryBuffer)(buffer) },
-            );
-        });
-        // SAFETY: no callbacks can access the contexts or UserContext after the dispatcher stops.
-        unsafe {
-            (self.shared.api.FspFileSystemDelete)(self.fs);
-            drop(Arc::from_raw(user));
-        }
-        drop(interface);
-        if let Some(rt) = self.rt.take() {
-            rt.shutdown_timeout(Duration::from_secs(2));
-        }
-        UnmountReport {
-            drained: left == 0,
-            open_handles_left: left,
-        }
+        let mount_point = self.mount_point.clone();
+        let notifier = Arc::clone(&self.notifier);
+        notify_after_unmount(
+            || {
+                // Reads still waiting on a remote give up now, so their callbacks return and the drain
+                // and the dispatcher stop can finish; the drive's own cancel comes only after this.
+                self.shared.reads_stop.send_replace(true);
+                let deadline = Instant::now() + self.drain_timeout;
+                while self.open_handles() > 0 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let left = self.open_handles();
+                let interface = self.interface.take();
+                // SAFETY: StopDispatcher waits for in-flight callbacks and bars new ones.
+                let user = unsafe { (*self.fs).UserContext as *const Shared<S> };
+                unsafe {
+                    (self.shared.api.FspFileSystemStopDispatcher)(self.fs);
+                }
+                self.shared.contexts.drain_with(|context| {
+                    adapter::release_ctx(
+                        &self.shared.vol,
+                        &self.shared.open_count,
+                        context,
+                        |buffer| unsafe {
+                            (self.shared.api.FspFileSystemDeleteDirectoryBuffer)(buffer)
+                        },
+                    );
+                });
+                // SAFETY: no callbacks can access the contexts or UserContext after the dispatcher stops.
+                unsafe {
+                    (self.shared.api.FspFileSystemDelete)(self.fs);
+                    drop(Arc::from_raw(user));
+                }
+                drop(interface);
+                if let Some(rt) = self.rt.take() {
+                    rt.shutdown_timeout(Duration::from_secs(2));
+                }
+                UnmountReport {
+                    drained: left == 0,
+                    open_handles_left: left,
+                }
+            },
+            &mount_point,
+            notifier.as_ref(),
+        )
     }
 }
 
@@ -358,5 +565,151 @@ mod tests {
             assert_eq!(LIVE_INTERFACES.load(Ordering::SeqCst), before + 1);
         }
         assert_eq!(LIVE_INTERFACES.load(Ordering::SeqCst), before);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum RecordedShellEvent {
+        MountFinished,
+        MountFailed,
+        WatcherStarted,
+        Change(ShellChange, String),
+        UnmountFinished,
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingShellNotifier(Arc<std::sync::Mutex<Vec<RecordedShellEvent>>>);
+
+    impl ShellChangeNotifier for RecordingShellNotifier {
+        fn notify(&self, event: ShellChange, path: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(RecordedShellEvent::Change(event, path.to_owned()));
+        }
+    }
+
+    #[test]
+    fn drive_mount_notifies_after_success_and_unmount_notifies_after_removal() {
+        let notifier = RecordingShellNotifier::default();
+        let mounted = mount_and_notify(
+            || {
+                notifier
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(RecordedShellEvent::MountFinished);
+                Ok::<_, ()>(("mounted", "Y:".to_owned()))
+            },
+            &notifier,
+            |_, _| {
+                notifier
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(RecordedShellEvent::WatcherStarted);
+            },
+        )
+        .unwrap();
+        assert_eq!(mounted, "mounted");
+        assert_eq!(
+            *notifier.0.lock().unwrap(),
+            [
+                RecordedShellEvent::MountFinished,
+                RecordedShellEvent::WatcherStarted,
+                RecordedShellEvent::Change(ShellChange::DriveAdded, "Y:\\".into()),
+                RecordedShellEvent::Change(ShellChange::UpdateItem, "Y:\\".into()),
+            ]
+        );
+
+        notifier.0.lock().unwrap().clear();
+        notifier
+            .0
+            .lock()
+            .unwrap()
+            .push(RecordedShellEvent::UnmountFinished);
+        assert_eq!(
+            notify_after_unmount(|| "unmounted", "Y:", &notifier),
+            "unmounted"
+        );
+        assert_eq!(
+            *notifier.0.lock().unwrap(),
+            [
+                RecordedShellEvent::UnmountFinished,
+                RecordedShellEvent::Change(ShellChange::DriveRemoved, "Y:\\".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_mount_is_never_notified_and_folder_mounts_only_update_the_directory() {
+        let notifier = RecordingShellNotifier::default();
+        notifier
+            .0
+            .lock()
+            .unwrap()
+            .push(RecordedShellEvent::MountFailed);
+        assert_eq!(
+            mount_and_notify(
+                || Err::<((), String), _>("failed"),
+                &notifier,
+                |_, _| panic!("failed mount must not start the shell watcher"),
+            ),
+            Err("failed")
+        );
+        assert_eq!(
+            *notifier.0.lock().unwrap(),
+            [RecordedShellEvent::MountFailed]
+        );
+
+        notifier.0.lock().unwrap().clear();
+        mount_and_notify(
+            || Ok::<_, ()>(((), r"C:\mount".to_owned())),
+            &notifier,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(
+            *notifier.0.lock().unwrap(),
+            [RecordedShellEvent::Change(
+                ShellChange::UpdateDirectory,
+                r"C:\mount".into()
+            )]
+        );
+    }
+
+    #[test]
+    fn a_new_or_restarted_shell_replays_the_active_mount() {
+        let notifier = RecordingShellNotifier::default();
+        let original = ShellIdentity {
+            window: 100,
+            process_id: 7,
+        };
+        let restarted = ShellIdentity {
+            window: 200,
+            process_id: 8,
+        };
+        notify_if_shell_changed(None, Some(original), "Y:", &notifier);
+        assert_eq!(
+            *notifier.0.lock().unwrap(),
+            [
+                RecordedShellEvent::Change(ShellChange::DriveAdded, "Y:\\".into()),
+                RecordedShellEvent::Change(ShellChange::UpdateItem, "Y:\\".into()),
+            ]
+        );
+
+        notifier.0.lock().unwrap().clear();
+        notify_if_shell_changed(Some(original), Some(restarted), "Y:", &notifier);
+        assert_eq!(
+            *notifier.0.lock().unwrap(),
+            [
+                RecordedShellEvent::Change(ShellChange::DriveAdded, "Y:\\".into()),
+                RecordedShellEvent::Change(ShellChange::UpdateItem, "Y:\\".into()),
+            ]
+        );
+
+        notifier.0.lock().unwrap().clear();
+        notify_if_shell_changed(Some(original), None, "Y:", &notifier);
+        notify_if_shell_changed(Some(original), Some(original), "Y:", &notifier);
+        assert!(notifier.0.lock().unwrap().is_empty());
     }
 }
