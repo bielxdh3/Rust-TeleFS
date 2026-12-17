@@ -766,6 +766,22 @@ fn winfsp_install_accepts_reboot_required_and_surfaces_declined_uac() {
 }
 
 #[test]
+fn installer_start_never_warns_about_winfsp_before_the_prerequisite_section_runs() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let on_init = installer_function(installer, ".onInit");
+
+    assert!(
+        !on_init.contains("MSG_WINFSP"),
+        "setup start has not looked for WinFsp yet, so it must not claim it is missing"
+    );
+    assert_eq!(
+        installer.matches("\"$(MSG_WINFSP)\"").count(),
+        1,
+        "only a failed prerequisite install may show the warning"
+    );
+}
+
+#[test]
 fn winfsp_uninstaller_never_removes_the_dependency() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let uninstall = installer

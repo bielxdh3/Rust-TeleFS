@@ -381,11 +381,6 @@ install_dir_done:
   IfFileExists "$INSTDIR\Uninstall.exe" 0 install_path_ready
   StrCpy $IsExistingInstall 1
 install_path_ready:
-  StrCmp $0 "" winfsp_missing
-  IfFileExists "$0\bin\winfsp-x64.dll" winfsp_done winfsp_missing
-winfsp_missing:
-  MessageBox MB_ICONINFORMATION|MB_OK "$(MSG_WINFSP)"
-winfsp_done:
   ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
   Push $UiSettingsFile
   Call ReadStartupPreference
