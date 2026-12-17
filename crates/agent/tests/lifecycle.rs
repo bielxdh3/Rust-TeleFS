@@ -108,8 +108,8 @@ impl Handler for ObservedShutdownHandler {
         self.agent.subscribe()
     }
 
-    fn shutdown_ack_sent(&self) {
-        self.agent.shutdown_ack_sent();
+    fn shutdown_prepared(&self) {
+        self.agent.shutdown_prepared();
     }
 }
 

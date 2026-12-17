@@ -3273,7 +3273,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
         }
     }
 
-    fn shutdown_ack_sent(&self) {
+    fn shutdown_prepared(&self) {
         self.shutting_down.cancel();
     }
 
