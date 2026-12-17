@@ -44,6 +44,15 @@ impl TgError {
             _ => None,
         }
     }
+
+    /// The server lost a part of an upload. grammers reports `FILE_PART_17_MISSING` as
+    /// `FILE_PART_MISSING` with value 17, so both spellings count.
+    pub fn is_missing_part(&self) -> bool {
+        matches!(
+            self.name(),
+            Some("FILE_PART_X_MISSING" | "FILE_PART_MISSING")
+        )
+    }
 }
 
 /// What the transfer layer must do about an error.

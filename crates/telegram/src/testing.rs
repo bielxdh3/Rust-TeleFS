@@ -75,6 +75,8 @@ struct Inner {
     max_inflight: HashMap<&'static str, u64>,
     create_channel_pause: Option<(Arc<Notify>, Arc<Notify>)>,
     gates: HashMap<&'static str, Arc<tokio::sync::watch::Sender<bool>>>,
+    /// `(channel, message)` -> the data center its document moves to on the next lookup.
+    dc_on_lookup: HashMap<(i64, i32), i32>,
 }
 
 pub struct FakeTransport {
@@ -337,6 +339,24 @@ impl FakeTransport {
     /// Serve this document from `dc`; requests to other data centers get FILE_MIGRATE.
     pub fn set_document_dc(&self, doc_id: i64, dc: i32) {
         self.g().doc_dc.insert(doc_id, dc);
+    }
+
+    /// Serve the document of message `id` from `dc` (other data centers get FILE_MIGRATE).
+    pub fn set_message_dc(&self, channel: i64, id: i32, dc: i32) {
+        let mut g = self.g();
+        if let Some(doc_id) = g
+            .messages
+            .get(&(channel, id))
+            .and_then(|m| m.doc.as_ref())
+            .map(|d| d.0)
+        {
+            g.doc_dc.insert(doc_id, dc);
+        }
+    }
+
+    /// The document of message `id` moves to `dc` when it is next looked up (a refetch).
+    pub fn move_message_on_next_lookup(&self, channel: i64, id: i32, dc: i32) {
+        self.g().dc_on_lookup.insert((channel, id), dc);
     }
 
     pub fn corrupt_document(&self, doc_id: i64, at: usize) {
@@ -895,6 +915,10 @@ impl Transport for FakeTransport {
 
     async fn get_message(&self, channel: ChannelRef, id: i32) -> TgResult<Option<Message>> {
         self.enter("get_message").await?;
+        let moved = self.g().dc_on_lookup.remove(&(channel.id, id));
+        if let Some(dc) = moved {
+            self.set_message_dc(channel.id, id, dc);
+        }
         let mut g = self.g();
         // a refetch hands out the *current* file reference
         Ok(Self::doc_for(&mut g, channel.id, id))
