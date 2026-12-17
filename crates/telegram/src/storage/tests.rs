@@ -294,7 +294,11 @@ async fn flood_wait_is_slept_then_retried() {
 
 #[tokio::test(start_paused = true)]
 async fn long_flood_waits_are_surfaced_as_transient_without_sleeping() {
-    let (t, s) = setup();
+    // A wait longer than the configured cap is handed back at once, without a sleep.
+    let (t, s, _) = setup_with(StorageConfig {
+        flood_cap: Duration::from_secs(120),
+        ..StorageConfig::default()
+    });
     t.fail_next(
         "send_document",
         1,
@@ -304,6 +308,121 @@ async fn long_flood_waits_are_surfaced_as_transient_without_sleeping() {
     let e = s.put_part(10, &data(10)[..]).await.unwrap_err();
     assert!(e.transient && e.message.contains("3600"), "{e}");
     assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+/// Telegram's wait is not the operation's to shorten: the refused publication is not sent again
+/// before the wait is over, and it goes through afterwards. Handing the wait back at once would
+/// spend the queue's attempts on refusals and fail the upload minutes before the wait ends.
+#[tokio::test(start_paused = true)]
+async fn an_hour_long_flood_wait_is_sat_out_before_the_publication_is_sent_again() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(3600)),
+    );
+    let started = tokio::time::Instant::now();
+    let upload = s.clone();
+    let put = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+
+    tokio::time::sleep(Duration::from_secs(3599)).await;
+    assert_eq!(
+        t.calls("send_document"),
+        1,
+        "nothing is sent again before the wait is over"
+    );
+
+    let remote = put
+        .await
+        .unwrap()
+        .expect("the part goes through once the wait is over");
+    assert!(
+        started.elapsed() >= Duration::from_secs(3600),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        t.calls("send_document"),
+        2,
+        "the refused send and the accepted one"
+    );
+    let (published, message) = decode_ref(&remote).unwrap();
+    assert_eq!(published, channel);
+    assert_eq!(t.message_ids(channel.id), vec![message]);
+}
+
+/// Parts refused by the same hour-long wait wait it out together, and each one goes through.
+#[tokio::test(start_paused = true)]
+async fn parts_refused_by_an_hour_long_flood_wait_all_resume_after_it() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    let s = Arc::new(s);
+    t.fail_next(
+        "send_document",
+        3,
+        TgError::rpc(420, "FLOOD_WAIT", Some(3600)),
+    );
+    let mut puts = Vec::new();
+    for _ in 0..3 {
+        let s = s.clone();
+        puts.push(tokio::spawn(async move {
+            s.put_part(100, &data(100)[..]).await
+        }));
+    }
+    let mut published = Vec::new();
+    for put in puts {
+        let remote = put
+            .await
+            .unwrap()
+            .expect("each part resumes after the wait");
+        published.push(decode_ref(&remote).unwrap().1);
+    }
+
+    assert_eq!(
+        t.calls("send_document"),
+        6,
+        "three refused sends and three accepted ones"
+    );
+    published.sort_unstable();
+    let mut stored = t.message_ids(channel.id);
+    stored.sort_unstable();
+    assert_eq!(stored, published);
+}
+
+/// A wait that does not fit in what the operation has left of its active-time budget is still sat
+/// out, and the operation then carries on with a fresh budget rather than giving up.
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_does_not_fit_the_remaining_budget_is_sat_out_and_the_budget_starts_over() {
+    let (_t, s, _) = setup_with(StorageConfig::default());
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = tokio::time::Instant::now();
+
+    let result: Result<(), StorageError> = s
+        .inner
+        .call_with_timeout("get_message", Some(Duration::from_secs(30)), {
+            let attempts = attempts.clone();
+            move || {
+                let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    match n {
+                        // four attempts without an answer: two minutes of the five-minute budget
+                        0..=3 => std::future::pending::<Result<(), TgError>>().await,
+                        4 => Err(TgError::rpc(420, "FLOOD_WAIT", Some(3600))),
+                        _ => Ok(()),
+                    }
+                }
+            }
+        })
+        .await;
+
+    result.expect("the operation resumes once the wait is over");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert!(
+        started.elapsed() >= Duration::from_secs(3600 + 120),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test(start_paused = true)]

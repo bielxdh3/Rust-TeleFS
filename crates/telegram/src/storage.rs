@@ -47,7 +47,9 @@ pub struct StorageConfig {
     pub max_retries: u32,
     pub backoff_base: Duration,
     pub backoff_max: Duration,
-    /// FLOOD_WAIT up to this long is slept here; longer waits are surfaced as transient.
+    /// The longest FLOOD_WAIT slept here before the request is sent again; a longer one is surfaced
+    /// as transient. An hour: the longest an upload attempt may run (the queue cuts an attempt after
+    /// that), so a wait within it is one the attempt can still sit out.
     pub flood_cap: Duration,
     /// Flood waits tolerated in a row for one call.
     pub max_floods: u32,
@@ -63,9 +65,11 @@ pub struct StorageConfig {
     /// it is sent again. A FLOOD_WAIT comes back as an error (the connection does not sleep it),
     /// so its wait happens outside this timeout.
     pub call_timeout: Duration,
-    /// Active time one operation may spend before it gives up with a transient error: its
-    /// attempts (each cut at its timeout) and its flood waits count, backoff sleeps do not. Without
-    /// it, timeouts and flood waits alternating would multiply until the retry counts ran out.
+    /// Active time one operation may spend before it gives up with a transient error: its attempts
+    /// (each cut at its timeout) and the flood waits that fit in what is left count; backoff sleeps
+    /// do not. A flood wait that does not fit is still sat out, and the budget starts over after it.
+    /// Without the budget, timeouts and flood waits alternating would multiply until the retry
+    /// counts ran out.
     pub operation_deadline: Duration,
 }
 
@@ -77,7 +81,7 @@ impl Default for StorageConfig {
             max_retries: 5,
             backoff_base: Duration::from_millis(500),
             backoff_max: Duration::from_secs(30),
-            flood_cap: Duration::from_secs(120),
+            flood_cap: Duration::from_secs(60 * 60),
             max_floods: 8,
             chunk_timeout: Duration::from_secs(30),
             publish_timeout: Duration::from_secs(60),
@@ -159,7 +163,7 @@ pub fn decode_ref(r: &RemoteRef) -> Option<(ChannelRef, i32)> {
 struct Retry {
     attempts: u32,
     floods: u32,
-    /// Active time spent so far: attempts and the flood waits, not the backoff.
+    /// Active time spent so far: attempts and the flood waits that fit the budget, not the backoff.
     active: Duration,
 }
 
@@ -198,12 +202,14 @@ impl<T: Transport> Inner<T> {
                 if wait > self.cfg.flood_cap || st.floods > self.cfg.max_floods {
                     return Err(transient(format!("flood wait of {secs} s: {e}")));
                 }
+                // The wait is Telegram's, not work the operation can do faster. Giving up before it
+                // ends only spends the caller's attempts on refusals, so a wait that does not fit
+                // the budget is sat out too, and the budget starts over once it has passed.
                 if st.active + wait > self.cfg.operation_deadline {
-                    return Err(transient(format!(
-                        "flood wait of {secs} s would pass the operation deadline: {e}"
-                    )));
+                    st.active = Duration::ZERO;
+                } else {
+                    st.active += wait;
                 }
-                st.active += wait;
                 self.sleep(wait + jitter(1000), cancelable).await
             }
             Action::RetryNow => {
