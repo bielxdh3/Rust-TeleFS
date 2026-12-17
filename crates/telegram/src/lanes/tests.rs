@@ -73,6 +73,46 @@ fn only_flood_waits_and_connection_errors_park_a_connection() {
 }
 
 #[test]
+fn a_premium_flood_wait_parks_the_connection_for_its_full_wait() {
+    // FLOOD_PREMIUM_WAIT is the same throttle for accounts without Premium: it parks like FLOOD_WAIT
+    let error = TgError::rpc(420, "FLOOD_PREMIUM_WAIT", Some(30));
+    assert_eq!(flood_wait(&error), Some(Duration::from_secs(30)));
+    assert_eq!(park_for(&error), Some(Duration::from_secs(30)));
+}
+
+#[test]
+fn a_stall_parks_its_connection_but_does_not_cut_the_pool() {
+    // a silent connection (or a saturated uplink) is not a reset: it is parked, and only a reset,
+    // a connection error or a flood wait halves the pool
+    let stall = TgError::Io("chunk 3 got no answer within 36s".into());
+    assert_eq!(park_for(&stall), Some(Duration::from_secs(5)));
+    assert!(!cuts_pool(&stall, true));
+    assert!(cuts_pool(&TgError::Io("connection reset".into()), false));
+    assert!(cuts_pool(&TgError::rpc(420, "FLOOD_WAIT", Some(9)), false));
+    assert!(!cuts_pool(
+        &TgError::rpc(400, "FILE_PART_INVALID", None),
+        false
+    ));
+}
+
+#[test]
+fn a_second_stall_episode_on_one_upload_connection_rebuilds_only_that_one() {
+    let stalls = LaneStalls::new();
+    let t0 = Instant::now();
+    assert_eq!(stalls.stalled(2, t0), StallVerdict::Noted);
+    assert_eq!(
+        stalls.stalled(3, t0 + Duration::from_secs(1)),
+        StallVerdict::Noted,
+        "another connection's first stall is its own episode"
+    );
+    assert_eq!(
+        stalls.stalled(2, t0 + Duration::from_secs(30)),
+        StallVerdict::Rebuild,
+        "a second, separate episode within two minutes asks for the rebuild of connection 2"
+    );
+}
+
+#[test]
 fn without_upload_senders_everything_goes_over_the_main_connection() {
     let board = LaneBoard::new(0);
     assert!((0..100).all(|part| board.pick(part, Instant::now()) == 0));

@@ -97,7 +97,8 @@ pub fn classify(e: &TgError) -> Action {
             Action::RefreshFileReference
         }
         TgError::Rpc { name, .. } if name == "AUTH_KEY_UNREGISTERED" => Action::ReauthDc,
-        TgError::Rpc { code: 500, .. } => Action::RetryNow, // INTERNAL / server hiccup
+        // INTERNAL (500), -503 Timeout and the other server-side answers: the request may succeed later
+        TgError::Rpc { code, .. } if *code >= 500 || *code == -503 => Action::RetryNow,
         TgError::Io(_) => Action::RetryNow,
         _ => Action::Fatal,
     }
@@ -146,6 +147,15 @@ mod tests {
             TgError::rpc(400, "PHONE_CODE_INVALID", None).name(),
             Some("PHONE_CODE_INVALID")
         );
+    }
+
+    #[test]
+    fn server_timeouts_are_transient_like_an_internal_error() {
+        // -503 Timeout and the other 5xx answers say the server did not finish, not that the request is wrong
+        let c = |code, name, v| classify(&TgError::rpc(code, name, v));
+        assert_eq!(c(-503, "Timeout", None), Action::RetryNow);
+        assert_eq!(c(503, "SERVER_UNAVAILABLE", None), Action::RetryNow);
+        assert_eq!(c(400, "PHONE_CODE_INVALID", None), Action::Fatal);
     }
 
     #[test]

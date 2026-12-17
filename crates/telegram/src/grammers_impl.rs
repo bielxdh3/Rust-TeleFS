@@ -575,6 +575,8 @@ fn upload_session(main: &MemSession) -> Option<(MemSession, [u8; 256])> {
 struct UploadLanes {
     key: [u8; 256],
     clients: Vec<Client>,
+    /// The pool behind each client, to drop one connection that keeps stalling.
+    pools: Vec<SenderPoolFatHandle>,
 }
 
 impl UploadLanes {
@@ -597,6 +599,8 @@ pub struct GrammersTransport {
     /// Handle to the main connection's pool, used to drop that connection when it keeps stalling.
     pool: SenderPoolFatHandle,
     main_stalls: crate::lanes::StallWatch,
+    /// Stall episodes of each upload connection; a connection that stalls twice is rebuilt.
+    lane_stalls: crate::lanes::LaneStalls,
     /// Answers seen per upload connection: a chunk is stuck only when its connection is silent.
     lane_progress: Vec<crate::lanes::Progress>,
     api_id: i32,
@@ -637,6 +641,7 @@ impl GrammersTransport {
             upload_control_update: Mutex::new(()),
             pool,
             main_stalls: Default::default(),
+            lane_stalls: Default::default(),
             lane_progress: (0..crate::lanes::MAX_UPLOAD_CONNECTIONS)
                 .map(|_| crate::lanes::Progress::default())
                 .collect(),
@@ -684,6 +689,7 @@ impl GrammersTransport {
     fn make_upload_lanes(&self) -> Option<UploadLanes> {
         let mut key = None;
         let mut clients = Vec::new();
+        let mut pools = Vec::new();
         for _ in 0..UPLOAD_SENDERS {
             let (session, k) = upload_session(&self.session)?;
             key = Some(k);
@@ -700,9 +706,14 @@ impl GrammersTransport {
             tokio::spawn(runner.run());
             // the pool's update channel is bounded: it must always be drained
             tokio::spawn(async move { while updates.recv().await.is_some() {} });
+            pools.push(handle.clone());
             clients.push(Client::new(handle));
         }
-        Some(UploadLanes { key: key?, clients })
+        Some(UploadLanes {
+            key: key?,
+            clients,
+            pools,
+        })
     }
 
     /// Write the session (auth keys, home DC) to the secret store.
@@ -734,12 +745,38 @@ impl GrammersTransport {
         }
     }
 
-    fn note_upload_failure(&self, error: &TgError) {
+    /// A chunk on `lane` got no answer. The main connection's stalls count towards its rebuild;
+    /// an upload connection that stalls twice in separate episodes is dropped, so it reconnects.
+    fn stalled_connection(&self, lane: usize) {
+        if lane == 0 {
+            self.main_call_stalled();
+            return;
+        }
+        let verdict = self.lane_stalls.stalled(lane, std::time::Instant::now());
+        if matches!(
+            verdict,
+            crate::lanes::StallVerdict::Rebuild | crate::lanes::StallVerdict::StillStuck
+        ) {
+            let home = self.session.data().home_dc;
+            tracing::warn!(
+                "upload connection {lane} stalled in two separate episodes; dropping it (dc {home}) to reconnect"
+            );
+            let lanes = self
+                .uploaders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(pool) = lanes.as_ref().and_then(|l| l.pools.get(lane - 1)) {
+                pool.thin.disconnect_from_dc(home);
+            }
+        }
+    }
+
+    fn note_upload_failure(&self, error: &TgError, stalled: bool) {
         let _update = self
             .upload_control_update
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if crate::lanes::park_for(error).is_some()
+        if crate::lanes::cuts_pool(error, stalled)
             && let Some((old, new)) = self.upload_control.failed()
         {
             self.lanes.set_connections(new);
@@ -1152,20 +1189,25 @@ impl Transport for GrammersTransport {
             // A connection that never answers is parked like one that failed, so the chunk goes to
             // another one; the main connection's stall also counts towards a rebuild.
             let stall = crate::lanes::chunk_stall(bytes.len());
-            let result = match crate::lanes::answer_within(&self.lane_progress[lane], stall, call)
-                .await
+            let (result, stalled) = match crate::lanes::answer_within(
+                &self.lane_progress[lane],
+                stall,
+                call,
+            )
+            .await
             {
-                Some(result) => result,
+                Some(result) => (result, false),
                 None => {
                     tracing::warn!(
                         "upload connection {lane}: chunk {part} got no answer within {stall:?}; sending it on another connection"
                     );
-                    if lane == 0 {
-                        self.main_call_stalled();
-                    }
-                    Err(TgError::Io(format!(
-                        "chunk {part} got no answer within {stall:?}"
-                    )))
+                    self.stalled_connection(lane);
+                    (
+                        Err(TgError::Io(format!(
+                            "chunk {part} got no answer within {stall:?}"
+                        ))),
+                        true,
+                    )
                 }
             };
             match result {
@@ -1177,7 +1219,7 @@ impl Transport for GrammersTransport {
                 }
                 Err(e) => match crate::lanes::on_chunk_failure(lane, &e) {
                     Some(wait) => {
-                        self.note_upload_failure(&e);
+                        self.note_upload_failure(&e, stalled);
                         let now = std::time::Instant::now();
                         self.lanes.park(lane, now + wait);
                         self.pause_on_flood(&e);
@@ -1188,7 +1230,7 @@ impl Transport for GrammersTransport {
                         started = std::time::Instant::now();
                     }
                     None => {
-                        self.note_upload_failure(&e);
+                        self.note_upload_failure(&e, stalled);
                         self.pause_on_flood(&e);
                         return Err(e);
                     }
