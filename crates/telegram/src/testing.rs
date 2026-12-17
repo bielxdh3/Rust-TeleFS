@@ -4,7 +4,7 @@
 use crate::error::TgError;
 use crate::ranges::{self, PART_SIZE};
 use crate::transport::*;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
@@ -64,6 +64,9 @@ struct Inner {
     connection_reset_threshold: Option<usize>,
     connection_reconnect_delay: std::time::Duration,
     lane_reconnect_until: HashMap<usize, std::time::Instant>,
+    /// Lanes that reset in the current reset burst, so each lane resets once per burst. A burst
+    /// ends when the pool is back at the threshold; growth above the threshold starts a new one.
+    lanes_reset: HashSet<usize>,
     connection_resets: u64,
     send_document_response_delay: std::time::Duration,
     lose_next_send_document_response: bool,
@@ -254,6 +257,7 @@ impl FakeTransport {
         g.connection_reset_threshold = Some(threshold);
         g.connection_reconnect_delay = reconnect_delay;
         g.lane_reconnect_until.clear();
+        g.lanes_reset.clear();
         g.connection_resets = 0;
     }
 
@@ -774,18 +778,24 @@ impl Transport for FakeTransport {
             let (cap, reset) = {
                 let mut g = self.g();
                 let lane_idx = part as usize % connections;
-                // a reset episode lasts until its reconnect window ends; once the pool has
-                // recovered and grown back above the threshold, the same connection can reset again
+                // a lane resets once per burst: it stays unavailable for its reconnect window, then
+                // carries parts for the rest of the burst. The burst ends when the pool is back at
+                // the threshold, so growth above the threshold again can reset the lanes once more.
                 let reconnecting = g
                     .lane_reconnect_until
                     .get(&lane_idx)
                     .is_some_and(|until| *until > now);
                 let threshold = g.connection_reset_threshold;
                 let reconnect_delay = g.connection_reconnect_delay;
+                if threshold.is_some_and(|limit| connections <= limit) {
+                    g.lanes_reset.clear();
+                }
                 let above_threshold =
                     threshold.is_some_and(|limit| connections > limit && lane_idx >= limit);
-                let reset = if reconnecting || above_threshold {
+                let already_reset = g.lanes_reset.contains(&lane_idx);
+                let reset = if reconnecting || (above_threshold && !already_reset) {
                     g.connection_resets += 1;
+                    g.lanes_reset.insert(lane_idx);
                     if !reconnecting {
                         g.lane_reconnect_until
                             .insert(lane_idx, now + reconnect_delay);
@@ -1106,5 +1116,24 @@ mod tests {
             0,
             "an abandoned call must not count as in flight"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lane_that_reset_carries_the_part_once_its_window_has_passed() {
+        // a burst that never drops back to the threshold (here 0) resets each lane once: after
+        // its reconnect window the same lane must carry the part, not reset again forever
+        let fake = FakeTransport::new();
+        fake.set_connection_reset_threshold(0, std::time::Duration::from_millis(50));
+
+        assert!(
+            Transport::save_file_part(&fake, 1, 0, 1, false, vec![7; 16])
+                .await
+                .is_err(),
+            "the first send lands in the reset burst"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        Transport::save_file_part(&fake, 1, 0, 1, false, vec![7; 16])
+            .await
+            .expect("the lane should carry the part once its reconnect window has passed");
     }
 }
