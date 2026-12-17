@@ -1293,6 +1293,8 @@ struct AcceptedGeometryPublish {
     accepted: std::sync::Mutex<HashMap<UploadId, RemoteRef>>,
     lost: std::sync::Mutex<Option<(UploadId, RemoteRef)>>,
     deleted: std::sync::Mutex<Vec<RemoteRef>>,
+    /// Each lookup of an identity, with the number of puts made before it.
+    lookups: std::sync::Mutex<Vec<(UploadId, usize)>>,
 }
 
 impl RemoteStorage for AcceptedGeometryPublish {
@@ -1361,6 +1363,8 @@ impl RemoteStorage for AcceptedGeometryPublish {
     }
 
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        let puts = self.attempts.lock().unwrap().len();
+        self.lookups.lock().unwrap().push((id, puts));
         match self.accepted.lock().unwrap().get(&id).cloned() {
             Some(remote) => Ok(Some(remote)),
             None => Err(StorageError::transient(
@@ -1745,11 +1749,18 @@ async fn accepted_part_with_lost_response_and_changed_geometry_is_queued_for_cle
         vol.process_next().await.unwrap().unwrap().outcome,
         UploadOutcome::Confirmed
     );
+    // The lost identity is looked up before any part of the new geometry is sent, and the remote,
+    // which holds it, is not sent its bytes again (F05 asks to resolve the original publication
+    // before re-sending content; M1 the same for a dispatched part).
     assert!(
-        storage.attempts.lock().unwrap()[3..]
+        storage.lookups.lock().unwrap().contains(&(lost_id, 3)),
+        "retry must reconcile the uncertain identity before using new geometry"
+    );
+    assert!(
+        !storage.attempts.lock().unwrap()[3..]
             .iter()
             .any(|(attempt_id, _, _)| *attempt_id == lost_id),
-        "retry must reconcile the uncertain identity before using new geometry"
+        "the remote holds the lost part: its bytes must not be sent again"
     );
     assert_eq!(
         vol.stats().unwrap().queue.obsolete_parts,
