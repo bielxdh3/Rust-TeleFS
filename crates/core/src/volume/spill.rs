@@ -796,12 +796,16 @@ impl<S: RemoteStorage> Volume<S> {
         )?;
         let reader = reader.watch_range(offset, end);
         let remote_len = len + len.div_ceil(bs) * overhead;
+        let permit_started = Instant::now();
         let _permit = self
             .inner
             .uploads
             .acquire()
             .await
             .map_err(|_| CoreError::Cancelled)?;
+        self.inner
+            .write_buffer_stats
+            .add_permit_wait(permit_started.elapsed());
         let started = Instant::now();
         // an earlier try under this identity may already have been accepted by the remote
         let earlier_try: bool = self.inner.db.with(|c| {

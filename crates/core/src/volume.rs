@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -166,6 +166,17 @@ pub struct StorageDiagnostics {
     pub local_write_read_cache_bytes: u64,
     /// Cumulative bytes written locally for the upload queue (staging).
     pub local_write_staging_bytes: u64,
+}
+
+/// Upload preparation and backpressure time since the previous diagnostic sample.
+/// Durations may exceed the sample interval because concurrent parts add their work time together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadWorkTimings {
+    pub source_read: Duration,
+    pub source_wait: Duration,
+    pub buffer_wait: Duration,
+    pub hash_encrypt: Duration,
+    pub permit_wait: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -816,6 +827,19 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.write_buffer_stats.snapshot()
     }
 
+    /// Snapshot and clear the upload preparation and backpressure timers.
+    pub fn take_upload_work_timings(&self) -> UploadWorkTimings {
+        let (source_read, source_wait, buffer_wait, hash_encrypt, permit_wait) =
+            self.inner.write_buffer_stats.take_work_timing_nanos();
+        UploadWorkTimings {
+            source_read: Duration::from_nanos(source_read),
+            source_wait: Duration::from_nanos(source_wait),
+            buffer_wait: Duration::from_nanos(buffer_wait),
+            hash_encrypt: Duration::from_nanos(hash_encrypt),
+            permit_wait: Duration::from_nanos(permit_wait),
+        }
+    }
+
     /// Persist pending writes before a normal unmount or shutdown. RAM-only writes are copied
     /// to disk; disk-backed writes since their last fsync are synced in place.
     pub fn persist_pending_writes_to_disk(&self) -> Result<u64> {
@@ -947,7 +971,12 @@ impl<S: RemoteStorage> Volume<S> {
                                 tracing::info!("writer waiting for RAM buffer room");
                                 waiting_logged = true;
                             }
-                            self.make_room(id, &mut wait, &keep, refusal).await?;
+                            let started = Instant::now();
+                            let result = self.make_room(id, &mut wait, &keep, refusal).await;
+                            self.inner
+                                .write_buffer_stats
+                                .add_buffer_wait(started.elapsed());
+                            result?;
                         }
                     },
                     Step::NeedSpace { keep, refusal } => {
@@ -955,7 +984,12 @@ impl<S: RemoteStorage> Volume<S> {
                             tracing::info!("writer waiting for RAM buffer room");
                             waiting_logged = true;
                         }
-                        self.make_room(id, &mut wait, &keep, refusal).await?;
+                        let started = Instant::now();
+                        let result = self.make_room(id, &mut wait, &keep, refusal).await;
+                        self.inner
+                            .write_buffer_stats
+                            .add_buffer_wait(started.elapsed());
+                        result?;
                     }
                 }
             }
@@ -1610,6 +1644,7 @@ impl<S: RemoteStorage> Volume<S> {
             let remote_len =
                 attempt.len + attempt.len.div_ceil(attempt.block_size) * attempt.overhead;
             let remote = {
+                let permit_started = Instant::now();
                 let permit = tokio::select! {
                     biased;
                     () = token.cancelled() => {
@@ -1620,6 +1655,9 @@ impl<S: RemoteStorage> Volume<S> {
                         permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
+                self.inner
+                    .write_buffer_stats
+                    .add_permit_wait(permit_started.elapsed());
                 if token.is_cancelled() {
                     drop(permit);
                     self.inner.queue.requeue(id)?;

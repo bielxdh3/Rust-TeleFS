@@ -16,8 +16,9 @@ use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 // ---------------------------------------------------------------------------------------------
@@ -686,6 +687,9 @@ pub struct GrammersTransport {
     lane_stalls: crate::lanes::LaneStalls,
     /// Answers seen per upload connection: a chunk is stuck only when its connection is silent.
     lane_progress: Vec<crate::lanes::Progress>,
+    confirmed_upload_bytes: AtomicU64,
+    flood_waits: AtomicU64,
+    chunk_permit_wait_ns: AtomicU64,
     api_id: i32,
     session: Arc<MemSession>,
     secrets: Arc<dyn SecretStore>,
@@ -714,6 +718,9 @@ impl GrammersTransport {
             lane_progress: (0..crate::lanes::MAX_UPLOAD_CONNECTIONS)
                 .map(|_| crate::lanes::Progress::default())
                 .collect(),
+            confirmed_upload_bytes: AtomicU64::new(0),
+            flood_waits: AtomicU64::new(0),
+            chunk_permit_wait_ns: AtomicU64::new(0),
             api_id,
             session,
             secrets,
@@ -834,7 +841,11 @@ impl GrammersTransport {
     /// wait is applied to every connection.
     fn pause_on_flood(&self, error: &TgError) {
         if let Some(wait) = crate::lanes::flood_wait(error) {
-            self.lanes.pause_all(crate::lanes::now() + wait);
+            let now = crate::lanes::now();
+            if self.lanes.pause_left(now).is_none() {
+                self.flood_waits.fetch_add(1, Ordering::Relaxed);
+            }
+            self.lanes.pause_all(now + wait);
         }
     }
 
@@ -899,6 +910,8 @@ impl GrammersTransport {
     }
 
     fn note_upload_success(&self, bytes: usize, started: std::time::Instant) {
+        self.confirmed_upload_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
         let _update = self
             .upload_control_update
             .lock()
@@ -908,14 +921,7 @@ impl GrammersTransport {
             .succeeded(bytes, started, crate::lanes::now())
         {
             self.lanes.set_connections(new);
-            crate::lanes::log_connection_change(old, new, "clean throughput window");
-        }
-        // Silence in the log at the cap is otherwise ambiguous: this line shows the pool is moving.
-        if let Some((connections, bytes_per_sec)) = self.upload_control.take_cap_window() {
-            tracing::info!(
-                "upload connections at the cap of {connections}: a clean window at {:.1} MB/s",
-                bytes_per_sec / (1024.0 * 1024.0)
-            );
+            crate::lanes::log_connection_change(old, new, "higher-throughput chunk batch");
         }
     }
 }
@@ -946,6 +952,45 @@ impl Transport for GrammersTransport {
                 self.rebuild_main();
             }
         }
+    }
+
+    fn upload_stats(&self) -> UploadTransportStats {
+        let total_connections = self.upload_control.connections().clamp(
+            crate::lanes::MIN_UPLOAD_CONNECTIONS,
+            crate::lanes::MAX_UPLOAD_CONNECTIONS,
+        );
+        let lanes = &self.lane_progress[..total_connections];
+        let chunks_in_flight = lanes.iter().map(crate::lanes::Progress::in_flight).sum();
+        let busy_connections = lanes.iter().filter(|lane| lane.in_flight() > 0).count();
+        let mut round_trips: Vec<_> = lanes
+            .iter()
+            .flat_map(crate::lanes::Progress::take_round_trip_samples)
+            .collect();
+        let (median_chunk_rtt, p95_chunk_rtt) =
+            crate::lanes::percentiles(&mut round_trips).unwrap_or_default();
+        UploadTransportStats {
+            confirmed_bytes: self.confirmed_upload_bytes.load(Ordering::Relaxed),
+            chunks_in_flight,
+            busy_connections,
+            total_connections,
+            median_chunk_rtt,
+            p95_chunk_rtt,
+            flood_waits: self.flood_waits.load(Ordering::Relaxed),
+            flood_wait_remaining: self
+                .lanes
+                .pause_left(crate::lanes::now())
+                .unwrap_or_default(),
+            chunk_permit_wait: Duration::from_nanos(
+                self.chunk_permit_wait_ns.load(Ordering::Relaxed),
+            ),
+        }
+    }
+
+    fn record_chunk_permit_wait(&self, wait: Duration) {
+        self.chunk_permit_wait_ns.fetch_add(
+            wait.as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
     }
 
     async fn is_authorized(&self) -> TgResult<bool> {
