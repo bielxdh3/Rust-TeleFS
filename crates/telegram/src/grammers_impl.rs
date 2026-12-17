@@ -6,7 +6,7 @@ use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
 use crate::transport::*;
 use grammers_client::client::{LoginToken as CodeToken, PasswordToken};
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, SenderPoolFatHandle};
+use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool};
 use grammers_session::types::{
     ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
 };
@@ -633,8 +633,36 @@ impl UploadLanes {
     }
 }
 
-pub struct GrammersTransport {
+/// The main connection's pool: the client that talks through it, and the task that runs it.
+struct MainPool {
     client: Client,
+    runner: tokio::task::JoinHandle<()>,
+}
+
+/// Start a pool for the main connection on `session`, with the task that runs it and the task that
+/// drains its updates. Nothing connects until the first request.
+fn spawn_main_pool(api_id: i32, session: Arc<MemSession>, login_update: Arc<Notify>) -> MainPool {
+    let SenderPool {
+        runner,
+        handle,
+        mut updates,
+    } = SenderPool::with_configuration(session, api_id, main_connection_params());
+    let client = Client::new(handle);
+    let runner = tokio::spawn(runner.run());
+    tokio::spawn(async move {
+        // the pool's update channel is bounded: it must always be drained
+        while let Some(u) = updates.recv().await {
+            if is_login_token_update(&u) {
+                login_update.notify_one();
+            }
+        }
+    });
+    MainPool { client, runner }
+}
+
+pub struct GrammersTransport {
+    /// The main connection's pool. A pool whose connection is stuck is replaced (`rebuild_main`).
+    main: Mutex<MainPool>,
     /// Upload-only senders (see [`UPLOAD_SENDERS`]), made on the first chunk once signed in and
     /// made again when the main session's key changes (a new sign-in).
     uploaders: Mutex<Option<UploadLanes>>,
@@ -642,8 +670,6 @@ pub struct GrammersTransport {
     lanes: crate::lanes::LaneBoard,
     upload_control: crate::lanes::UploadController,
     upload_control_update: Mutex<()>,
-    /// Handle to the main connection's pool, used to drop that connection when it keeps stalling.
-    pool: SenderPoolFatHandle,
     main_stalls: crate::lanes::StallWatch,
     /// Answers seen per upload connection: a chunk is stuck only when its connection is silent.
     lane_progress: Vec<crate::lanes::Progress>,
@@ -659,31 +685,17 @@ impl GrammersTransport {
     /// Start the connection pool. Must be called inside a Tokio runtime. Nothing connects
     /// until the first request.
     pub fn start(api_id: i32, session: Arc<MemSession>, secrets: Arc<dyn SecretStore>) -> Self {
-        let SenderPool {
-            runner,
-            handle,
-            mut updates,
-        } = SenderPool::with_configuration(session.clone(), api_id, main_connection_params());
-        let pool = handle.clone();
-        let client = Client::new(handle);
-        tokio::spawn(runner.run());
         let login_update = Arc::new(Notify::new());
-        let notify = login_update.clone();
-        tokio::spawn(async move {
-            // the pool's update channel is bounded: it must always be drained
-            while let Some(u) = updates.recv().await {
-                if is_login_token_update(&u) {
-                    notify.notify_one();
-                }
-            }
-        });
         Self {
-            client,
+            main: Mutex::new(spawn_main_pool(
+                api_id,
+                session.clone(),
+                login_update.clone(),
+            )),
             uploaders: Mutex::new(None),
             lanes: crate::lanes::LaneBoard::new(UPLOAD_SENDERS),
             upload_control: crate::lanes::UploadController::default(),
             upload_control_update: Mutex::new(()),
-            pool,
             main_stalls: Default::default(),
             lane_progress: (0..crate::lanes::MAX_UPLOAD_CONNECTIONS)
                 .map(|_| crate::lanes::Progress::default())
@@ -697,13 +709,36 @@ impl GrammersTransport {
         }
     }
 
+    /// The main connection's client, through its current pool.
+    fn client(&self) -> Client {
+        self.main
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .client
+            .clone()
+    }
+
+    /// Replace the main connection's pool with a fresh one. The old runner is aborted, which drops
+    /// its connections and every request it still holds, so their callers get an error and try
+    /// again on the fresh pool. Aborting is what makes this work when the old runner is stuck in a
+    /// connect or a handshake: it serves its queue one request at a time, so a disconnect sent to
+    /// it would wait behind the stuck connect and never be served.
+    fn rebuild_main(&self) {
+        let fresh = spawn_main_pool(self.api_id, self.session.clone(), self.login_update.clone());
+        let stuck = std::mem::replace(
+            &mut *self.main.lock().unwrap_or_else(PoisonError::into_inner),
+            fresh,
+        );
+        stuck.runner.abort();
+    }
+
     /// The connection that carries a chunk planned for `lane`, and the lane it really is: the
     /// main one (0) or an upload sender. Upload senders are (re)made here from a copy of the
     /// current session; without a key the chunk goes over the main connection and is counted,
     /// parked and judged as the main connection's.
     fn upload_client(&self, lane: usize) -> (usize, Client) {
         if lane == 0 {
-            return (0, self.client.clone());
+            return (0, self.client());
         }
         let mut lanes = self
             .uploaders
@@ -725,7 +760,7 @@ impl GrammersTransport {
         let lane = crate::lanes::effective_lane(lane, lanes.as_ref().map(|l| l.clients.len()));
         match lanes.as_ref() {
             Some(l) if lane != 0 => (lane, l.clients[lane - 1].clone()),
-            _ => (0, self.client.clone()),
+            _ => (0, self.client()),
         }
     }
 
@@ -760,7 +795,7 @@ impl GrammersTransport {
     }
 
     pub fn disconnect(&self) {
-        self.client.disconnect();
+        self.client().disconnect();
         self.stop_upload_lanes();
     }
 
@@ -836,28 +871,27 @@ impl Transport for GrammersTransport {
         match self.main_stalls.episode(std::time::Instant::now()) {
             crate::lanes::StallVerdict::Noted => {}
             crate::lanes::StallVerdict::Rebuild => {
-                // Dropping the connection makes the next request open a fresh one.
                 tracing::warn!(
-                    "main connection stalled in two separate episodes within two minutes; dropping it (dc {home}) to reconnect"
+                    "main connection stalled in two separate episodes within two minutes; replacing its pool (dc {home}) to reconnect"
                 );
-                self.pool.thin.disconnect_from_dc(home);
+                self.rebuild_main();
             }
             crate::lanes::StallVerdict::StillStuck => {
                 tracing::warn!(
-                    "main connection stalled again right after a rebuild (dc {home}); the sender pool may be stuck reconnecting. Dropping it again"
+                    "main connection stalled again right after a rebuild (dc {home}); its new pool may be stuck too. Replacing it again"
                 );
-                self.pool.thin.disconnect_from_dc(home);
+                self.rebuild_main();
             }
         }
     }
 
     async fn is_authorized(&self) -> TgResult<bool> {
-        self.client.is_authorized().await.map_err(map_err)
+        self.client().is_authorized().await.map_err(map_err)
     }
 
     async fn export_login_token(&self, api_id: i32, api_hash: &str) -> TgResult<LoginToken> {
         let r = self
-            .client
+            .client()
             .invoke(&tl::functions::auth::ExportLoginToken {
                 api_id,
                 api_hash: api_hash.to_owned(),
@@ -870,7 +904,7 @@ impl Transport for GrammersTransport {
 
     async fn import_login_token(&self, dc: i32, token: Vec<u8>) -> TgResult<LoginToken> {
         let r = self
-            .client
+            .client()
             .invoke_in_dc(dc, &tl::functions::auth::ImportLoginToken { token })
             .await
             .map_err(map_err);
@@ -883,7 +917,7 @@ impl Transport for GrammersTransport {
 
     async fn request_code(&self, phone: &str, api_hash: &str) -> TgResult<()> {
         let t = self
-            .client
+            .client()
             .request_login_code(phone, api_hash)
             .await
             .map_err(map_err)?;
@@ -896,7 +930,7 @@ impl Transport for GrammersTransport {
         let token = guard
             .as_ref()
             .ok_or_else(|| other("no login code was requested"))?;
-        match self.client.sign_in(token, code).await {
+        match self.client().sign_in(token, code).await {
             Ok(_) => Ok(SignIn::Done),
             Err(SignInError::PasswordRequired(t)) => {
                 let hint = t.hint().map(str::to_owned);
@@ -920,7 +954,7 @@ impl Transport for GrammersTransport {
             // QR login with 2FA: fetch the SRP parameters now
             None => PasswordToken::new(self.fetch_password_info().await?),
         };
-        match self.client.check_password(token, password).await {
+        match self.client().check_password(token, password).await {
             Ok(_) => Ok(()),
             Err(SignInError::InvalidPassword(t)) => {
                 *self.password.lock().await = Some(t);
@@ -936,7 +970,7 @@ impl Transport for GrammersTransport {
         self.session.retire();
         // the upload senders' key dies with the sign-out: they must not linger on it
         self.stop_upload_lanes();
-        let r = self.client.sign_out().await.map_err(map_err).map(|_| ());
+        let r = self.client().sign_out().await.map_err(map_err).map(|_| ());
         // after the request, which still needs the home DC and its key. The local session goes even
         // when the server could not be told (offline): a session that kept the key could be stored
         // again at shutdown.
@@ -948,7 +982,7 @@ impl Transport for GrammersTransport {
 
     async fn is_premium(&self) -> TgResult<bool> {
         let users = self
-            .client
+            .client()
             .invoke(&tl::functions::users::GetUsers {
                 id: vec![tl::enums::InputUser::UserSelf],
             })
@@ -961,7 +995,7 @@ impl Transport for GrammersTransport {
 
     async fn create_channel(&self, title: &str, about: &str) -> TgResult<ChannelInfo> {
         let upd = self
-            .client
+            .client()
             .invoke(&tl::functions::channels::CreateChannel {
                 broadcast: true,
                 megagroup: false,
@@ -999,7 +1033,8 @@ impl Transport for GrammersTransport {
     async fn owned_channels(&self) -> TgResult<Vec<ChannelInfo>> {
         // Only the dialog list's channel entries are read, and only those we created.
         let mut candidate_dialogs = Vec::new();
-        let mut dialogs = self.client.iter_dialogs();
+        let client = self.client();
+        let mut dialogs = client.iter_dialogs();
         while let Some(d) = dialogs.next().await.map_err(map_err)? {
             candidate_dialogs.push(
                 if let grammers_client::peer::Peer::Channel(ch) = d.peer()
@@ -1020,7 +1055,7 @@ impl Transport for GrammersTransport {
         let mut out = Vec::new();
         for c in mine {
             let full = self
-                .client
+                .client()
                 .invoke(&tl::functions::channels::GetFullChannel {
                     channel: input_channel(c),
                 })
@@ -1050,7 +1085,8 @@ impl Transport for GrammersTransport {
 
     async fn list_dialogs(&self) -> TgResult<Vec<DialogInfo>> {
         let mut out = Vec::new();
-        let mut dialogs = self.client.iter_dialogs();
+        let client = self.client();
+        let mut dialogs = client.iter_dialogs();
         for _ in 0..2000 {
             let Some(dialog) = dialogs.next().await.map_err(map_err)? else {
                 break;
@@ -1090,7 +1126,8 @@ impl Transport for GrammersTransport {
         let deadline = tokio::time::Instant::now() + LISTING_DEADLINE;
         let id = PeerId::from_bot_api_dialog_id(dialog)
             .ok_or_else(|| other("invalid selected dialog"))?;
-        let mut dialogs = self.client.iter_dialogs();
+        let client = self.client();
+        let mut dialogs = client.iter_dialogs();
         let peer = loop {
             let Some(entry) = dialogs.next().await.map_err(map_err)? else {
                 tracing::warn!(
@@ -1115,7 +1152,7 @@ impl Transport for GrammersTransport {
             |filter, offset_id, page_size| async move {
                 // Telegram filters for files itself, so text messages cost no calls.
                 let mut messages = self
-                    .client
+                    .client()
                     .search_messages(peer)
                     .filter(listing_filter(filter))
                     .offset_id(offset_id)
@@ -1147,7 +1184,7 @@ impl Transport for GrammersTransport {
     }
 
     async fn delete_channel(&self, channel: ChannelRef) -> TgResult<()> {
-        self.client
+        self.client()
             .invoke(&tl::functions::channels::DeleteChannel {
                 channel: input_channel(channel),
             })
@@ -1157,7 +1194,7 @@ impl Transport for GrammersTransport {
     }
 
     async fn set_about(&self, channel: ChannelRef, about: &str) -> TgResult<()> {
-        self.client
+        self.client()
             .invoke(&tl::functions::messages::EditChatAbout {
                 peer: input_peer(channel),
                 about: about.to_owned(),
@@ -1294,7 +1331,7 @@ impl Transport for GrammersTransport {
             ttl_seconds: None,
         };
         let updates = self
-            .client
+            .client()
             .invoke(&tl::functions::messages::SendMedia {
                 silent: false,
                 background: false,
@@ -1336,7 +1373,7 @@ impl Transport for GrammersTransport {
         let mut rid = [0u8; 8];
         getrandom::fill(&mut rid).map_err(|e| TgError::Other(e.to_string()))?;
         let updates = self
-            .client
+            .client()
             .invoke(&tl::functions::messages::SendMessage {
                 no_webpage: true,
                 silent: true,
@@ -1374,7 +1411,7 @@ impl Transport for GrammersTransport {
 
     async fn get_message(&self, channel: ChannelRef, id: i32) -> TgResult<Option<Message>> {
         let r = self
-            .client
+            .client()
             .invoke(&tl::functions::channels::GetMessages {
                 channel: input_channel(channel),
                 id: vec![tl::types::InputMessageId { id }.into()],
@@ -1390,7 +1427,7 @@ impl Transport for GrammersTransport {
         marker: &str,
     ) -> TgResult<Vec<Message>> {
         let r = self
-            .client
+            .client()
             .invoke(&tl::functions::messages::Search {
                 peer: input_peer(channel),
                 q: marker.to_owned(),
@@ -1424,7 +1461,7 @@ impl Transport for GrammersTransport {
     }
 
     async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {
-        self.client
+        self.client()
             .invoke(&tl::functions::channels::DeleteMessages {
                 channel: input_channel(channel),
                 id: ids.to_vec(),
@@ -1435,7 +1472,7 @@ impl Transport for GrammersTransport {
     }
 
     async fn pin_message(&self, channel: ChannelRef, id: i32) -> TgResult<()> {
-        self.client
+        self.client()
             .invoke(&tl::functions::messages::UpdatePinnedMessage {
                 silent: true,
                 unpin: false,
@@ -1451,7 +1488,7 @@ impl Transport for GrammersTransport {
     async fn pinned_messages(&self, channel: ChannelRef) -> TgResult<Vec<Message>> {
         collect_pinned_pages(PINNED_SEARCH_LIMIT as usize, |offset_id| async move {
             let r = self
-                .client
+                .client()
                 .invoke(&tl::functions::messages::Search {
                     peer: input_peer(channel),
                     q: String::new(),
@@ -1500,7 +1537,7 @@ impl Transport for GrammersTransport {
             limit: limit as i32,
         };
         match self
-            .client
+            .client()
             .invoke_in_dc(dc.unwrap_or(doc.dc), &req)
             .await
             .map_err(map_err)?
@@ -1514,7 +1551,7 @@ impl Transport for GrammersTransport {
 impl GrammersTransport {
     async fn fetch_password_info(&self) -> TgResult<tl::types::account::Password> {
         let tl::enums::account::Password::Password(p) = self
-            .client
+            .client()
             .invoke(&tl::functions::account::GetPassword {})
             .await
             .map_err(map_err)?;
@@ -1894,6 +1931,112 @@ mod tests {
             t.uploaders.lock().unwrap().is_none(),
             "the upload senders outlived the sign-out"
         );
+        t.disconnect();
+    }
+
+    /// What a [`black_hole`] reports about its connections, numbered in the order they opened.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Connection {
+        Opened(usize),
+        Closed(usize),
+    }
+
+    /// A local listener that takes every connection and never answers one, so a handshake that
+    /// reaches it stays stuck for as long as its connection stays open. Reports each connection as
+    /// it opens and as it closes.
+    fn black_hole() -> (
+        std::net::SocketAddrV4,
+        tokio::sync::mpsc::UnboundedReceiver<Connection>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+        let std::net::SocketAddr::V4(address) = listener.local_addr().expect("the bound port")
+        else {
+            unreachable!("the listener is bound to an IPv4 address")
+        };
+        let (events, reports) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            for (number, stream) in listener.incoming().flatten().enumerate() {
+                let number = number + 1;
+                let _ = events.send(Connection::Opened(number));
+                let events = events.clone();
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut buf = [0u8; 1024];
+                    // nothing is written back; the connection ends when the client drops it
+                    while matches!(std::io::Read::read(&mut stream, &mut buf), Ok(n) if n > 0) {}
+                    let _ = events.send(Connection::Closed(number));
+                });
+            }
+        });
+        (address, reports)
+    }
+
+    async fn next_connection_event(
+        reports: &mut tokio::sync::mpsc::UnboundedReceiver<Connection>,
+    ) -> Connection {
+        tokio::time::timeout(std::time::Duration::from_secs(10), reports.recv())
+            .await
+            .expect("no connection event within 10 s")
+            .expect("the listener stopped")
+    }
+
+    #[tokio::test]
+    async fn a_main_connection_stuck_in_its_handshake_is_replaced_by_a_fresh_pool() {
+        let (address, mut reports) = black_hole();
+        let session = Arc::new(MemSession::default());
+        {
+            // no network in tests: the home DC is the local black hole
+            let mut d = session.data();
+            let home = d.home_dc;
+            let option = d.dc_options.get_mut(&home).expect("home DC address");
+            option.ipv4 = address;
+            option.ipv6 = "[::1]:9".parse().unwrap();
+        }
+        let t = Arc::new(GrammersTransport::start(
+            1,
+            session,
+            Arc::new(MemorySecretStore::new()),
+        ));
+        let stuck = {
+            let t = t.clone();
+            tokio::spawn(async move { t.is_authorized().await })
+        };
+        assert_eq!(
+            next_connection_event(&mut reports).await,
+            Connection::Opened(1),
+            "the handshake reaches the black hole"
+        );
+
+        // Two stall episodes apart: the second one replaces the pool.
+        t.main_call_stalled();
+        tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+        t.main_call_stalled();
+
+        assert_eq!(
+            next_connection_event(&mut reports).await,
+            Connection::Closed(1),
+            "the stuck connection is dropped with its pool"
+        );
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), stuck)
+            .await
+            .expect("the stuck request is given up, not left pending")
+            .expect("the request task did not panic");
+        assert!(
+            outcome.is_err(),
+            "a request of the replaced pool is not answered by the fresh one"
+        );
+
+        // The next request goes through the fresh pool, which opens its own connection.
+        let retry = {
+            let t = t.clone();
+            tokio::spawn(async move { t.is_authorized().await })
+        };
+        assert_eq!(
+            next_connection_event(&mut reports).await,
+            Connection::Opened(2),
+            "the fresh pool connects for the next request"
+        );
+        retry.abort();
         t.disconnect();
     }
 
