@@ -310,7 +310,8 @@ async fn ssd_saving_mode_does_not_write_a_64_mib_copy_to_local_staging() {
             .await
             .unwrap();
     }
-    fx.vol.flush(h).unwrap();
+    // RAM-only data is queued for upload but not durable: the flush says so (F01)
+    assert_eq!(fx.vol.flush(h).unwrap_err().kind(), ErrorKind::Io);
     fx.vol.close(h).unwrap();
     fx.upload_all().await;
 
@@ -697,7 +698,8 @@ async fn restarting_after_a_volatile_file_was_tombstoned_does_not_block_mount() 
     let mut fx = Fx::with_config(cfg);
     let handle = fx.vol.create("/deleted.bin").unwrap();
     fx.vol.write(handle, 0, &chunk(0, 512)).await.unwrap();
-    fx.vol.flush(handle).unwrap();
+    // RAM-only data is queued but not durable, so the flush reports that (F01)
+    assert_eq!(fx.vol.flush(handle).unwrap_err().kind(), ErrorKind::Io);
     fx.vol.close(handle).unwrap();
 
     let conn = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
