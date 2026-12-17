@@ -9,6 +9,15 @@
 use super::*;
 use crate::stream::{PartHashes, Source};
 
+/// What a refused RAM reservation leaves for the writer: the RAM it needed, and the room it saw
+/// before it was tried. Room that has grown since then (another volume's uploads, a larger
+/// budget) may let the same reservation through at once; see `make_room`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Refusal {
+    pub(super) need: u64,
+    pub(super) room: u64,
+}
+
 /// Outcome of one synchronous attempt of a content change.
 pub(super) enum Step {
     Done,
@@ -19,11 +28,11 @@ pub(super) enum Step {
         epoch: u64,
         keep: Vec<u64>,
     },
-    /// The write queue is full: make room, then retry. `need`: the RAM that the blocks of this
-    /// step take once they are resident, which the shared budget must have room for.
+    /// The write queue is full: make room, then retry. `refusal`: the RAM that the blocks of
+    /// this step take once they are resident, and the room seen before they were refused.
     NeedSpace {
         keep: Vec<u64>,
-        need: u64,
+        refusal: Refusal,
     },
 }
 
@@ -33,9 +42,10 @@ pub(super) enum Fetched {
     Done,
     /// The file changed meanwhile: plan again.
     Stale,
-    /// The write queue has no room for the blocks. `need`: the RAM the refused block takes.
+    /// The write queue has no room for the blocks. `refusal`: the RAM the refused block takes,
+    /// and the room seen before it was refused.
     NoRoom {
-        need: u64,
+        refusal: Refusal,
     },
 }
 
@@ -311,11 +321,15 @@ impl<S: RemoteStorage> Volume<S> {
 
         let new_blocks: Vec<u64> = (b0..=b1).filter(|b| !resident.contains(b)).collect();
         let new_size = node.size.max(end);
+        let room = cache.ram_room(); // read before the reservation is tried: see `Refusal`
         match cache.mark_resident(id, &new_blocks, new_size) {
             Ok(()) => {}
             Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
                 let need = cache.ram_growth(id, new_size, &new_blocks)?;
-                return Ok(Step::NeedSpace { keep, need });
+                return Ok(Step::NeedSpace {
+                    keep,
+                    refusal: Refusal { need, room },
+                });
             }
             Err(e) => return Err(e),
         }
@@ -482,11 +496,14 @@ impl<S: RemoteStorage> Volume<S> {
                 return Ok(Fetched::Stale); // the caller plans again
             }
             let size = self.inner.catalog.get(id)?.size;
+            let room = self.inner.cache.ram_room(); // read before the reservation is tried
             match self.inner.cache.mark_resident(id, &[b], size) {
                 Ok(()) => {}
                 Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
                     let need = self.inner.cache.ram_growth(id, size, &[b])?;
-                    return Ok(Fetched::NoRoom { need });
+                    return Ok(Fetched::NoRoom {
+                        refusal: Refusal { need, room },
+                    });
                 }
                 Err(e) => return Err(e),
             }
@@ -690,13 +707,14 @@ impl<S: RemoteStorage> Volume<S> {
             st.bump(node.size, len);
             self.note_unsynced(id, &mut st)?;
             self.hook("dirty.bytes");
+            let room = cache.ram_room(); // read before the reservation is tried: see `Refusal`
             match cache.recount(id, len) {
                 Ok(()) => {}
                 Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
                     let need = cache.ram_growth(id, len, &[])?;
                     return Ok(Step::NeedSpace {
                         keep: Vec::new(),
-                        need,
+                        refusal: Refusal { need, room },
                     });
                 }
                 Err(e) => return Err(e),

@@ -555,6 +555,74 @@ async fn ram_staging_cap_includes_released_blocks_until_punch_across_nodes() {
     assert!(peak <= 2048, "peak allocated RAM reached {peak} bytes");
 }
 
+const MIB: u64 = 1 << 20;
+
+/// A volume that stages its dirty 1 MiB blocks in RAM under `budget`, which volumes may share.
+fn ram_fx(budget: &Arc<crate::cache::RamBudget>) -> Fx {
+    let mut fx = Fx::new(64 * MIB);
+    fx.cfg.part_size = MIB;
+    fx.cfg.block_size = MIB;
+    fx.cfg.staging_limit = Some(3 * MIB);
+    fx.cfg.memory_staging = true;
+    fx.cfg.ram_budget = Some(budget.clone());
+    fx.cfg.stall_timeout = Duration::from_secs(10);
+    fx
+}
+
+/// B's write is refused for RAM that volume A holds: A's 2 MiB leave too little of the 2.5 MiB
+/// budget for B's 1 MiB block. A's uploads free that RAM while B is paused at its decision, so B
+/// must try its reservation again instead of failing with `NoSpace`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_between_a_refused_reservation_and_its_decision_is_retried() {
+    let budget = crate::cache::RamBudget::new(5 * MIB / 2);
+    let (fa, fb) = (ram_fx(&budget), ram_fx(&budget));
+    let (a, b) = (fa.open("A"), fb.open("B"));
+    let ha = a.create("/a.bin").unwrap();
+    a.write(ha, 0, &pattern((2 * MIB) as usize)).await.unwrap();
+    a.close(ha).unwrap();
+    assert_eq!(
+        budget.used(),
+        2 * MIB,
+        "A holds 2 MiB of the 2.5 MiB budget"
+    );
+
+    // B's block is a whole MiB and only its first 100 bytes are written: the block needs 1 MiB.
+    let hb = b.create("/b.bin").unwrap();
+    b.truncate(hb, MIB).await.unwrap();
+    let (paused_tx, paused) = mpsc::channel();
+    let (resume_tx, resume) = mpsc::channel();
+    once_at(&b, "make_room.decide", move || {
+        paused_tx.send(()).unwrap();
+        resume.recv().unwrap();
+    });
+    let outcome = Arc::new(Mutex::new(None));
+    let (o, b2) = (outcome.clone(), b.clone());
+    let (writer, done) = spawn_op(async move {
+        let result = match b2.write(hb, 0, &[2u8; 100]).await {
+            Ok(()) => b2.close(hb),
+            Err(e) => Err(e),
+        };
+        *lock(&o) = Some(result.map_err(|e| e.kind()));
+    });
+
+    paused
+        .recv_timeout(Duration::from_secs(20))
+        .expect("B reached its decision");
+    upload_all(&a).await;
+    assert_eq!(budget.used(), 0, "A's confirmed uploads gave back its RAM");
+    resume_tx.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(20))
+        .expect("B's write ends");
+    writer.join().unwrap();
+    assert_eq!(
+        lock(&outcome).take(),
+        Some(Ok(())),
+        "B tries its reservation again once the RAM is free, instead of failing with NoSpace"
+    );
+    upload_all(&b).await;
+    assert_eq!(budget.used(), 0, "B's upload gave back its RAM too");
+}
+
 /// Settings offer up to 4096 MB of RAM buffer (default 1024 MB); the volume must honor that
 /// range instead of silently capping it lower.
 #[tokio::test(flavor = "multi_thread")]

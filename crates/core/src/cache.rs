@@ -480,6 +480,21 @@ impl Cache {
         })
     }
 
+    /// The RAM this volume may still take: the smaller of its own staging headroom and the
+    /// shared budget's, the two limits a reservation is tested against. Read before a
+    /// reservation is tried, so that a refusal can tell later whether this room has grown.
+    /// Zero without RAM staging.
+    pub(crate) fn ram_room(&self) -> u64 {
+        let Some(staging) = &self.memory_staging else {
+            return 0;
+        };
+        let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = staging.limit.saturating_sub(staging.bytes);
+        staging.budget.as_ref().map_or(own, |budget| {
+            own.min(budget.limit().saturating_sub(budget.used()))
+        })
+    }
+
     /// The RAM that making `added` blocks resident takes with the file at `size`: the amount the
     /// shared budget is asked for when they are made resident. Zero without RAM staging.
     pub(crate) fn ram_growth(&self, node: NodeId, size: u64, added: &[u64]) -> Result<u64> {
