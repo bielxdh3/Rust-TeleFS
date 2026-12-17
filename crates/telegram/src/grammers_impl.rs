@@ -1322,7 +1322,7 @@ impl Transport for GrammersTransport {
             };
             // A connection that never answers is parked like one that failed, so the chunk goes to
             // another one; the main connection's stall also counts towards a rebuild.
-            let stall = crate::lanes::chunk_stall(bytes.len());
+            let stall = crate::lanes::chunk_stall(&self.lane_progress[lane], bytes.len());
             let (result, stalled) = match crate::lanes::answer_within(
                 &self.lane_progress[lane],
                 stall,

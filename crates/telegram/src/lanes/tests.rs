@@ -295,16 +295,19 @@ fn a_clean_window_at_the_cap_reports_its_rate_once() {
 
 #[test]
 fn a_chunk_with_no_answer_parks_its_connection_like_a_connection_error() {
-    let stall = TgError::Io(format!("chunk 3 got no answer within {CHUNK_STALL:?}"));
+    let stall = TgError::Io(format!(
+        "chunk 3 got no answer within {CHUNK_STALL_FLOOR:?}"
+    ));
     assert_eq!(park_for(&stall), Some(Duration::from_secs(5)));
 }
 
 #[test]
-fn a_full_chunk_may_take_longer_to_answer_than_a_small_one() {
-    assert_eq!(chunk_stall(0), CHUNK_STALL);
-    assert_eq!(chunk_stall(512 * 1024), Duration::from_secs(36));
+fn an_initial_chunk_timeout_keeps_the_slow_path_bootstrap_limit() {
+    let progress = Progress::default();
+    assert_eq!(chunk_stall(&progress, 0), Duration::from_secs(20));
+    assert_eq!(chunk_stall(&progress, 512 * 1024), Duration::from_secs(36));
     let timeout = Duration::from_secs(30);
-    assert!(scaled_for_chunk(timeout, 512 * 1024) > chunk_stall(512 * 1024));
+    assert!(scaled_for_chunk(timeout, 512 * 1024) > chunk_stall(&progress, 512 * 1024));
     assert_eq!(
         scaled_for_chunk(timeout, 1 << 30),
         scaled_for_chunk(timeout, 512 * 1024)
@@ -387,6 +390,40 @@ mod answers {
     use tokio::time::sleep;
 
     const LIMIT: Duration = Duration::from_secs(10);
+
+    #[tokio::test(start_paused = true)]
+    async fn chunk_stall_tracks_the_observed_round_trip_with_floor_and_ceiling() {
+        let fast = Progress::default();
+        assert_eq!(chunk_stall(&fast, 512 * 1024), Duration::from_secs(36));
+        assert_eq!(
+            answer_within(&fast, LIMIT, sleep(Duration::from_millis(500))).await,
+            Some(())
+        );
+        assert_eq!(fast.round_trip_time(), Some(Duration::from_millis(500)));
+        assert_eq!(chunk_stall(&fast, 512 * 1024), Duration::from_secs(9));
+
+        let typical = Progress::default();
+        assert_eq!(
+            answer_within(&typical, LIMIT, sleep(Duration::from_secs(2))).await,
+            Some(())
+        );
+        assert_eq!(
+            chunk_stall(&typical, 512 * 1024),
+            Duration::from_millis(14_400)
+        );
+
+        let slow = Progress::default();
+        assert_eq!(
+            answer_within(
+                &slow,
+                Duration::from_secs(301),
+                sleep(Duration::from_secs(300)),
+            )
+            .await,
+            Some(())
+        );
+        assert_eq!(chunk_stall(&slow, 512 * 1024), CHUNK_STALL_CEILING);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn a_request_on_a_silent_path_stalls_after_the_limit() {
