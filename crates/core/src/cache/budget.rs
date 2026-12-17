@@ -40,22 +40,38 @@ impl RamBudget {
         if bytes == 0 {
             return true;
         }
-        self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(bytes).filter(|next| *next <= self.limit())
-            })
-            .is_ok()
+        // A compare-and-swap loop: `fetch_update` is deprecated in newer toolchains, and CI denies
+        // warnings.
+        let mut used = self.used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = used.checked_add(bytes).filter(|next| *next <= self.limit()) else {
+                return false;
+            };
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(current) => used = current,
+            }
+        }
     }
 
     /// Give back `bytes` that no volume holds any more.
     pub(crate) fn release(&self, bytes: u64) {
         if bytes > 0 {
-            let before = self
-                .used
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                    Some(used.saturating_sub(bytes))
-                })
-                .unwrap_or_default();
+            let mut before = self.used.load(Ordering::Acquire);
+            loop {
+                match self.used.compare_exchange_weak(
+                    before,
+                    before.saturating_sub(bytes),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(current) => before = current,
+                }
+            }
             debug_assert!(before >= bytes, "the RAM budget released more than it held");
         }
     }
