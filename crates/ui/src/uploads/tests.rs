@@ -194,7 +194,7 @@ fn chart_buckets_hold_the_average_of_each_five_second_window() {
     history.push(sample(4_000, 30), 4_000);
     history.push(sample(299_000, 50), 299_000);
 
-    let buckets = history.bucket_averages(300_000);
+    let buckets = history.bucket_averages(299_999);
 
     assert_eq!(buckets.len(), 60);
     assert_eq!(
@@ -204,6 +204,25 @@ fn chart_buckets_hold_the_average_of_each_five_second_window() {
     );
     assert_eq!(buckets[1], None);
     assert_eq!(buckets[59], Some(50));
+}
+
+#[test]
+fn closed_chart_points_keep_their_values_as_the_visible_window_advances() {
+    let mut history = SpeedHistory::default();
+    for slot in 1..BUCKETS as i64 {
+        let at = slot * BUCKET_MS + 500;
+        history.push(sample(at, slot as u64 * 1_000_000), at);
+    }
+    let before = speed_profile(&history.bucket_averages(300_000));
+
+    history.push(sample(301_000, 99_000_000), 301_000);
+    let after = speed_profile(&history.bucket_averages(301_000));
+
+    assert_eq!(
+        &after[..BUCKETS - 1],
+        &before[..BUCKETS - 1],
+        "a new sample changed a point whose absolute time bucket had closed"
+    );
 }
 
 #[test]
@@ -882,7 +901,7 @@ fn the_chart_keeps_the_last_five_minutes_of_activity_once_uploads_go_idle() {
     let buckets = history.bucket_averages(120_000);
 
     assert_eq!(
-        buckets[48],
+        buckets[47],
         Some(20_000_000),
         "the burst from a minute ago is still charted"
     );
@@ -1395,46 +1414,23 @@ fn every_activity_tile_has_the_same_spacing_from_its_label_to_its_value() {
 }
 
 #[test]
-fn a_single_sample_ramps_up_gently_over_about_a_tenth_of_the_chart() {
+fn a_single_sample_only_changes_its_bucket() {
     let mut buckets = vec![None; BUCKETS];
     buckets[BUCKETS - 1] = Some(1_000_000);
 
     let profile = speed_profile(&buckets);
 
-    let largest_step = profile
-        .windows(2)
-        .map(|pair| (pair[1] - pair[0]).abs())
-        .fold(0.0_f32, f32::max);
-    assert!(
-        largest_step <= 0.25,
-        "one sample still climbs {largest_step} of the height in one bucket"
-    );
-    let ramp = profile.iter().filter(|value| **value > 0.05).count() as f32 / BUCKETS as f32;
-    assert!(
-        (0.08..=0.16).contains(&ramp),
-        "the ramp covers {:.0}% of the width",
-        ramp * 100.0
-    );
+    assert!(profile[..BUCKETS - 1].iter().all(|value| *value == 0.0));
+    assert_eq!(profile[BUCKETS - 1], 0.5);
 }
 
 #[test]
-fn a_single_sample_rises_as_a_hill_not_a_needle() {
-    let mut buckets = vec![None; BUCKETS];
-    buckets[BUCKETS - 1] = Some(1_000_000);
+fn a_new_peak_does_not_rescale_earlier_rates() {
+    let earlier = speed_profile(&[Some(1_000_000)]);
+    let with_peak = speed_profile(&[Some(1_000_000), Some(10_000_000)]);
 
-    let profile = speed_profile(&buckets);
-
-    let largest_step = profile
-        .windows(2)
-        .map(|pair| (pair[1] - pair[0]).abs())
-        .fold(0.0_f32, f32::max);
-    assert!(
-        largest_step <= 0.5,
-        "one sample jumps {largest_step} of the chart height between two five-second buckets"
-    );
-    let rising = profile.iter().filter(|value| **value > 0.1).count();
-    assert!(rising >= 4, "the rise covers only {rising} buckets");
-    assert_eq!(profile[BUCKETS - 1], 1.0, "the sample is the peak");
+    assert_eq!(earlier[0], with_peak[0]);
+    assert!(with_peak[1] > with_peak[0]);
 }
 
 #[test]
@@ -1442,7 +1438,7 @@ fn an_idle_chart_is_a_flat_line_on_the_baseline() {
     let profile = speed_profile(&vec![None; BUCKETS]);
     let plot = Rect::from_min_max(Pos2::new(0.0, 10.0), Pos2::new(300.0, 74.0));
 
-    let points = chart_points(&monotone_curve(&profile, CHART_SUBSAMPLES), plot);
+    let points = chart_points(&profile, plot);
 
     assert!(
         points.iter().all(|point| point.y == plot.bottom()),
@@ -1452,14 +1448,14 @@ fn an_idle_chart_is_a_flat_line_on_the_baseline() {
 }
 
 #[test]
-fn a_steady_rate_fills_the_chart_evenly_from_end_to_end() {
+fn a_steady_rate_stays_flat_on_the_fixed_scale() {
     let buckets = vec![Some(4_000_000); BUCKETS];
 
     let profile = speed_profile(&buckets);
 
     assert!(
-        profile.iter().all(|value| (value - 1.0).abs() < 1e-6),
-        "the steady rate is not a flat line at the top: {profile:?}"
+        profile.iter().all(|value| (value - 0.8).abs() < 1e-6),
+        "the steady rate is not flat on the fixed scale: {profile:?}"
     );
 }
 
