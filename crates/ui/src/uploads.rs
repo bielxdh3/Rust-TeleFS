@@ -450,19 +450,55 @@ fn status_line(file: &UploadFileProgress, now_ms: i64) -> String {
                 .iter()
                 .position(|state| *state == StepState::Current)
                 .map_or(4, |index| index + 1);
-            trf(
+            let progress = trf(
                 "Step {} of {} · {}%",
                 &[step.to_string(), "4".into(), percent(file).to_string()],
-            )
+            );
+            match state_timer(file, now_ms) {
+                Some(timer) => format!("{progress} · {timer}"),
+                None => progress,
+            }
         }
-        UploadFileState::Queued => tr("Queued").into_owned(),
+        UploadFileState::Queued => {
+            state_timer(file, now_ms).unwrap_or_else(|| tr("Queued").into_owned())
+        }
         UploadFileState::Confirmed => finished_line(file, now_ms),
         UploadFileState::Failed => tr("Failed").into_owned(),
         UploadFileState::Cancelled => tr("Cancelled by you").into_owned(),
     }
 }
 
+/// The agent's transition time is the queue entry while queued and the claim time while sending.
+fn state_timer(file: &UploadFileProgress, now_ms: i64) -> Option<String> {
+    let since =
+        |started: i64| format_duration(now_ms.saturating_sub(started).max(0) as u64 / 1_000);
+    match effective_state(file) {
+        UploadFileState::Queued => file
+            .started_at_ms
+            .map(|started| trf("Queued for {}", &[since(started)])),
+        UploadFileState::Sending => file
+            .started_at_ms
+            .map(|started| trf("Sending for {}", &[since(started)])),
+        UploadFileState::Confirmed => {
+            file.started_at_ms
+                .zip(file.finished_at_ms)
+                .map(|(started, finished)| {
+                    trf(
+                        "Finished in {}",
+                        &[format_duration(
+                            finished.saturating_sub(started).max(0) as u64 / 1_000,
+                        )],
+                    )
+                })
+        }
+        UploadFileState::Failed | UploadFileState::Cancelled => None,
+    }
+}
+
 fn finished_line(file: &UploadFileProgress, now_ms: i64) -> String {
+    if let Some(total) = state_timer(file, now_ms) {
+        return total;
+    }
     match file.finished_at_ms {
         Some(finished) => trf(
             "Finished {} ago",
@@ -1685,17 +1721,9 @@ fn detail_header(
             )
             .on_hover_text(file.name.as_str());
             let size = size_text(file.size);
-            let line = match file.started_at_ms {
-                Some(started) => trf(
-                    "{} · Started {} ago",
-                    &[
-                        size,
-                        format_duration(
-                            detail.now_ms.saturating_sub(started).max(0) as u64 / 1_000,
-                        ),
-                    ],
-                ),
-                None => size,
+            let line = match (effective_state(file), state_timer(file, detail.now_ms)) {
+                (UploadFileState::Confirmed, _) | (_, None) => size,
+                (_, Some(timer)) => trf("{} · {}", &[size, timer]),
             };
             widgets::muted(ui, line);
         });
