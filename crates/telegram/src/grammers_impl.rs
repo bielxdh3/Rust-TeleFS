@@ -750,7 +750,7 @@ impl GrammersTransport {
     /// wait is applied to every connection.
     fn pause_on_flood(&self, error: &TgError) {
         if let Some(wait) = crate::lanes::flood_wait(error) {
-            self.lanes.pause_all(std::time::Instant::now() + wait);
+            self.lanes.pause_all(crate::lanes::now() + wait);
         }
     }
 
@@ -761,7 +761,7 @@ impl GrammersTransport {
             self.main_call_stalled();
             return;
         }
-        let verdict = self.lane_stalls.stalled(lane, std::time::Instant::now());
+        let verdict = self.lane_stalls.stalled(lane, crate::lanes::now());
         if matches!(
             verdict,
             crate::lanes::StallVerdict::Rebuild | crate::lanes::StallVerdict::StillStuck
@@ -819,9 +819,9 @@ impl GrammersTransport {
             .upload_control_update
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some((old, new)) =
-            self.upload_control
-                .succeeded(bytes, started, std::time::Instant::now())
+        if let Some((old, new)) = self
+            .upload_control
+            .succeeded(bytes, started, crate::lanes::now())
         {
             self.lanes.set_connections(new);
             crate::lanes::log_connection_change(old, new, "clean throughput window");
@@ -1193,14 +1193,14 @@ impl Transport for GrammersTransport {
     ) -> TgResult<()> {
         // A throttled or failing upload sender is parked, concurrency is cut, and this chunk is
         // retried on the next free connection. The main connection's errors reach the caller.
-        let mut started = std::time::Instant::now();
+        let mut started = crate::lanes::now();
         let ok = loop {
             // A flood wait pauses every connection: until it is over nothing is sent, and the
             // caller gets the wait that remains.
-            if let Some(wait) = self.lanes.pause_error(std::time::Instant::now()) {
+            if let Some(wait) = self.lanes.pause_error(crate::lanes::now()) {
                 return Err(wait);
             }
-            let planned = self.lanes.pick(part, std::time::Instant::now());
+            let planned = self.lanes.pick(part, crate::lanes::now());
             let (lane, client) = self.upload_client(planned);
             let call = async {
                 if big {
@@ -1258,14 +1258,14 @@ impl Transport for GrammersTransport {
                 Err(e) => match crate::lanes::on_chunk_failure(lane, &e) {
                     Some(wait) => {
                         self.note_upload_failure(&e, stalled);
-                        let now = std::time::Instant::now();
+                        let now = crate::lanes::now();
                         self.lanes.park(lane, now + wait);
                         self.pause_on_flood(&e);
                         tracing::debug!(
                             "upload connection {lane} parked for {wait:?}: {e:?}; {} parked",
                             self.lanes.parked(now) + 1
                         );
-                        started = std::time::Instant::now();
+                        started = crate::lanes::now();
                     }
                     None => {
                         if crate::lanes::rebuilds_upload_connection(lane, &e) {

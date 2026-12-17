@@ -178,6 +178,27 @@ fn a_reset_burst_halves_the_pool_to_a_minimum_of_two() {
     assert_eq!(controller.lowest_connections(), 2);
 }
 
+#[tokio::test(start_paused = true)]
+async fn the_growth_cooldown_is_timed_on_the_clock_the_lanes_use() {
+    // Paused time has moved 100s before the cut. The cut starts a 60s cooldown on the lanes clock,
+    // so growth waits until 160s. A controller that read the real clock would end the cooldown
+    // about 60s after the real cut, which is inside this window.
+    tokio::time::advance(Duration::from_secs(100)).await;
+    let controller = UploadController::default();
+    assert_eq!(controller.failed(), Some((4, 2)));
+    tokio::time::advance(Duration::from_secs(30)).await;
+
+    let started = now();
+    for _ in 0..2 * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(512 * 1024, started, now());
+    }
+    assert_eq!(
+        controller.connections(),
+        2,
+        "a clean window 30s after the cut is still inside the cooldown"
+    );
+}
+
 #[test]
 fn a_clean_window_after_a_reset_can_grow_from_the_reduced_pool() {
     let controller = UploadController::default();
