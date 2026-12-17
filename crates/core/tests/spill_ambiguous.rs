@@ -7,8 +7,8 @@ use common::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use telefs_core::error::StorageError;
-use telefs_core::storage::{RemoteRef, RemoteStorage, UploadId};
+use telefs_core::error::{ErrorKind, StorageError};
+use telefs_core::storage::{MemoryStorage, RemoteRef, RemoteStorage, UploadId};
 use telefs_core::volume::{ImportOptions, UploadOutcome, Volume};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
@@ -172,6 +172,153 @@ impl RemoteStorage for Routed {
     async fn delete(&self, remote: &RemoteRef) -> Result<(), StorageError> {
         self.inner.delete(remote).await
     }
+}
+
+/// Lets the puts before the `hold_from`th through to an in-memory remote. From then on each put
+/// reads its whole part, then waits for the test to release it before the bytes are sent.
+struct GatedPuts {
+    inner: MemoryStorage,
+    puts: Mutex<usize>,
+    hold_from: usize,
+    entered: Notify,
+    release: Notify,
+}
+
+impl GatedPuts {
+    fn holding_from(hold_from: usize) -> Self {
+        Self {
+            inner: MemoryStorage::new(),
+            puts: Mutex::new(0),
+            hold_from,
+            entered: Notify::new(),
+            release: Notify::new(),
+        }
+    }
+
+    async fn gate<R: AsyncRead + Send + Unpin>(&self, mut data: R) -> Vec<u8> {
+        let index = {
+            let mut puts = self.puts.lock().unwrap();
+            *puts += 1;
+            *puts - 1
+        };
+        let mut bytes = Vec::new();
+        data.read_to_end(&mut bytes)
+            .await
+            .expect("the part is read");
+        if index >= self.hold_from {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        bytes
+    }
+}
+
+impl RemoteStorage for GatedPuts {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let bytes = self.gate(data).await;
+        self.inner.put_part(len, bytes.as_slice()).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let bytes = self.gate(data).await;
+        self.inner.put_part_with_id(id, len, bytes.as_slice()).await
+    }
+
+    async fn put_part_with_id_to<R: AsyncRead + Send + Unpin>(
+        &self,
+        namespace: Option<String>,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let bytes = self.gate(data).await;
+        self.inner
+            .put_part_with_id_to(namespace, id, len, bytes.as_slice())
+            .await
+    }
+
+    async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        self.inner.resolve_part_upload(id).await
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.inner.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, remote: &RemoteRef) -> Result<(), StorageError> {
+        self.inner.delete(remote).await
+    }
+}
+
+/// F15: while an import replaces a file, a write or a truncation of that file is refused. Either
+/// could be composed with the import's staged parts and published under the file's old content.
+/// The import then publishes its own bytes alone, and the file takes writes again afterwards.
+#[tokio::test]
+async fn a_write_to_a_file_being_imported_is_refused_and_the_import_publishes_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(GatedPuts::holding_from(1));
+    let vol = Volume::open(&root, storage.clone(), config(1024, 1 << 20)).unwrap();
+    let old = pattern(1000);
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &old).await.unwrap();
+    vol.flush(h).unwrap();
+    let reports = vol.run_uploads(2).await.unwrap();
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed),
+        "{reports:?}"
+    );
+    vol.close(h).unwrap();
+    let new: Vec<u8> = old.iter().map(|b| b.wrapping_add(1)).collect();
+    let src = dir.path().join("src.bin");
+    std::fs::write(&src, &new).unwrap();
+    let replace = ImportOptions {
+        replace: true,
+        ..ImportOptions::default()
+    };
+    let importer = {
+        let vol = vol.clone();
+        let src = src.clone();
+        tokio::spawn(async move { vol.import_file(&src, "/f", &replace).await })
+    };
+    tokio::time::timeout(Duration::from_secs(20), storage.entered.notified())
+        .await
+        .expect("the import's put started");
+    let h = vol.open_file("/f").unwrap();
+    match vol.write(h, 5, &[0xEE]).await {
+        Err(e) => assert_eq!(e.kind(), ErrorKind::AlreadyExists, "a busy file is refused"),
+        Ok(()) => panic!("a write to a file being imported was accepted"),
+    }
+    match vol.truncate(h, 500).await {
+        Err(e) => assert_eq!(e.kind(), ErrorKind::AlreadyExists, "a busy file is refused"),
+        Ok(()) => panic!("a truncation of a file being imported was accepted"),
+    }
+    storage.release.notify_one();
+    importer.await.unwrap().unwrap();
+    assert_eq!(
+        vol.read(h, 0, 1000).await.unwrap(),
+        new,
+        "the file holds the imported bytes only"
+    );
+    vol.write(h, 5, &[0xEE])
+        .await
+        .expect("writes are accepted once the import has ended");
 }
 
 fn journal_rows(root: &std::path::Path) -> i64 {

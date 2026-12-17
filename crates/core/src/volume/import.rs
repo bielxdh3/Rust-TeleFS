@@ -17,6 +17,28 @@ use std::time::SystemTime;
 /// How many times one part is sent again after the source changed or the network failed.
 const PART_ATTEMPTS: u32 = 4;
 
+/// Holds a file against writes and truncations while an import replaces it (F15). The flag is set
+/// and cleared under the file's node lock, so a write that made the file dirty first is seen by
+/// the import's busy check.
+struct ImportingHold {
+    guard: Arc<Mutex<NodeState>>,
+}
+
+impl ImportingHold {
+    fn new(guard: &Arc<Mutex<NodeState>>) -> Self {
+        lock(guard).importing = true;
+        Self {
+            guard: guard.clone(),
+        }
+    }
+}
+
+impl Drop for ImportingHold {
+    fn drop(&mut self) {
+        lock(&self.guard).importing = false;
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ImportOptions {
     /// Stops the import at once: while waiting for an upload slot, during a part's transfer and
@@ -172,6 +194,7 @@ impl<S: RemoteStorage> Volume<S> {
         let upload_lock = self.upload_lock(id);
         let _uploading = upload_lock.lock().await;
         let guard = self.guard(id);
+        let _importing = ImportingHold::new(&guard);
         let node = self.file(id)?;
         let busy = self.inner.cache.entry(id)?.is_some_and(|e| e.dirty)
             || self
@@ -191,7 +214,7 @@ impl<S: RemoteStorage> Volume<S> {
         if size == 0 {
             if node.size > 0 {
                 let h = self.new_handle(id);
-                let cut = self.truncate(h, 0).await;
+                let cut = self.truncate_node(id, 0, true).await;
                 let _ = self.close(h);
                 cut?;
             }

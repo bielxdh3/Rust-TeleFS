@@ -880,12 +880,18 @@ impl<S: RemoteStorage> Volume<S> {
     /// Set the file length (extending with zeros or discarding the tail).
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         let id = self.node_of(h)?;
+        self.truncate_node(id, len, false).await
+    }
+
+    /// `by_import` is set only by the import that replaces the file, which may cut it while
+    /// writers are refused (F15).
+    async fn truncate_node(&self, id: NodeId, len: u64, by_import: bool) -> Result<()> {
         if len > MAX_FILE_SIZE {
             return Err(CoreError::TooLarge);
         }
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout);
         for _ in 0..512 {
-            match self.truncate_step(id, len)? {
+            match self.truncate_step(id, len, by_import)? {
                 Step::Done => return Ok(()),
                 Step::Fetch {
                     blocks,
