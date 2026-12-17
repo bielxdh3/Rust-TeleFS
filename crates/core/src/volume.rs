@@ -1239,6 +1239,14 @@ impl<S: RemoteStorage> Volume<S> {
             return self.drop_job(id);
         };
         self.sync_before_upload(id, epoch0)?;
+        // Staged parts of another geometry come back to disk first, so no index is planned twice.
+        let (overhead, bs, ps) = self.part_geometry();
+        if !self
+            .regularize_staged(id, &node, epoch0, (ps, bs, overhead))
+            .await?
+        {
+            return self.superseded(id);
+        }
         // Complete resident parts go out several at a time; the loop below then only has the
         // tail and whatever was already uploaded to settle.
         while !token.is_cancelled() {
@@ -1508,7 +1516,14 @@ impl<S: RemoteStorage> Volume<S> {
                 if staged.get(&idx).is_some_and(same_geometry) {
                     continue; // already uploaded (and released) for this publication
                 }
+                // Only a published part no staged part touches is still right: a staged part of
+                // another geometry may hold bytes the base part lacks (F09).
+                let touched = rv
+                    .staged
+                    .iter()
+                    .any(|p| p.offset < offset + len && offset < p.offset + p.len);
                 if offset + len <= ent.base_len
+                    && !touched
                     && let Some(b) = rv.base.iter().find(|b| same_geometry(b))
                 {
                     self.reuse_base_part(id, target, b)?;

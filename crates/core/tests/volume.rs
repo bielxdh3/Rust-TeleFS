@@ -276,6 +276,39 @@ async fn part_size_is_capped_by_the_storage_limit() {
     assert_eq!(fx.storage.part_count(), 4);
 }
 
+/// F09: bytes spilled to remote parts under one part geometry must survive a restart that plans
+/// the same range as one base-sized part. The base part has exactly the planned geometry, but
+/// it is stale: reusing it would silently drop the spilled edit.
+#[tokio::test]
+async fn reupload_keeps_bytes_spilled_under_another_part_geometry() {
+    let mut fx = Fx::new(2048, 1 << 20);
+    fx.put_file("/f", &pattern(2048)).await;
+    fx.upload_all().await;
+
+    // Smaller parts with a staging limit: the rewritten bytes leave the disk as remote parts.
+    fx.cfg = config(1 << 20, 1 << 20);
+    fx.cfg.staging_limit = Some(2048);
+    fx.reopen();
+    let edited: Vec<u8> = pattern(16 * 1024)
+        .iter()
+        .map(|b| b.wrapping_add(7))
+        .collect();
+    let h = fx.vol.open_file("/f").unwrap();
+    for (i, c) in edited.chunks(512).enumerate() {
+        fx.vol.write(h, (i * 512) as u64, c).await.unwrap();
+    }
+    fx.vol.flush(h).unwrap();
+    fx.vol.close(h).unwrap();
+
+    // The next restart plans the first 2048 bytes as the base part again.
+    fx.cfg = config(2048, 1 << 20);
+    fx.reopen();
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, edited.len()).await.unwrap(), edited);
+}
+
 #[tokio::test]
 async fn partial_overwrite_of_remote_file_hydrates_then_uploads_a_new_version() {
     let mut fx = Fx::new(1024, 1 << 20);

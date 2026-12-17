@@ -5,7 +5,7 @@
 //! the journal recorded that part (a durable transaction that also forgets the block's
 //! residency). A crash in between leaves the block resident, never missing.
 
-use super::dirty::Backoff;
+use super::dirty::{Backoff, planned_geometry};
 use super::*;
 use std::collections::HashSet;
 use std::time::Instant;
@@ -189,7 +189,7 @@ impl<S: RemoteStorage> Volume<S> {
         if max == 0 {
             return Ok(None);
         }
-        let (_, _, ps) = self.part_geometry();
+        let (overhead, bs, ps) = self.part_geometry();
         let guard = self.guard(id);
         let st = lock(&guard);
         let Ok(node) = self.file(id) else {
@@ -204,6 +204,14 @@ impl<S: RemoteStorage> Volume<S> {
         }
         let resident: HashSet<u64> = self.inner.cache.resident_all(id)?.into_iter().collect();
         let rv = self.remote_view(&node, ent.base_len)?;
+        // an index held by a staged part of another geometry is not free until the upload
+        // has regularized that part (see `regularize_staged`)
+        let held: HashSet<u32> = rv
+            .staged
+            .iter()
+            .filter(|p| !planned_geometry(p, node.size, ps, bs, overhead))
+            .map(|p| p.idx)
+            .collect();
         let done = |idx: u64| {
             rv.staged
                 .iter()
@@ -216,6 +224,7 @@ impl<S: RemoteStorage> Volume<S> {
             .into_iter()
             .filter(|&idx| {
                 (idx + 1) * ps <= node.size
+                    && !held.contains(&u32::try_from(idx).unwrap_or(u32::MAX))
                     && !busy.contains(&idx)
                     && !done(idx)
                     && !(idx * ps / r..=((idx + 1) * ps - 1) / r).any(|b| keep.contains(&b))
@@ -304,9 +313,19 @@ impl<S: RemoteStorage> Volume<S> {
             // nothing may start yet: look again when something may
             return Ok(if allowed == 0 { wait } else { None });
         };
+        self.hook("spill.planned");
         let mut state = lock(&window.state);
+        // Another writer may have planned this window meanwhile: the room and the parts left
+        // are decided here, under the lock that records what is in flight (F02).
+        let (mut room, _) = self.part_starts(state.in_flight.len(), state.last_start);
         for idx in plan.parts {
-            state.in_flight.insert(idx);
+            if room == 0 {
+                break;
+            }
+            if !state.in_flight.insert(idx) {
+                continue; // already in flight: started by the other writer
+            }
+            room -= 1;
             state.last_start = Some(Instant::now());
             let (volume, node, node_cancel) =
                 (self.clone(), plan.node.clone(), node_cancel.clone());

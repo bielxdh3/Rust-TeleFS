@@ -267,6 +267,64 @@ async fn a_cached_read_racing_an_eviction_and_a_refill_never_returns_invented_ze
     t.join().unwrap();
 }
 
+/// F02: two writers that plan the same window at once must not start a part twice. The second
+/// one joins the upload lock the first one holds, so both plan before either reserves a part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writers_planning_one_window_start_each_part_once() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.staging_limit = Some(1 << 20);
+    fx.cfg.part_size = 2048;
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &pattern(8 * 2048)).await.unwrap();
+    let id = v.stat("/f").unwrap().id;
+
+    // The first planner parks at the hook until a second one plans the same window too.
+    let planners = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    let seen = planners.clone();
+    v.set_hook(move |point| {
+        if point == "spill.planned" {
+            let (count, cv) = &*seen;
+            let mut n = count.lock().unwrap();
+            *n += 1;
+            cv.notify_all();
+            let _ = cv.wait_timeout_while(n, Duration::from_secs(5), |n| *n < 2);
+        }
+    });
+    let first = tokio::spawn({
+        let v = v.clone();
+        async move { v.spill_some(id, &[]).await }
+    });
+    while *planners.0.lock().unwrap() < 1 {
+        tokio::task::yield_now().await;
+    }
+    let second = tokio::spawn({
+        let v = v.clone();
+        async move { v.spill_some(id, &[]).await }
+    });
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    v.stop_part_uploads(Duration::from_secs(10)).await;
+
+    let staged: i64 = v
+        .inner
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM parts WHERE node = ?1 AND state = 'staged'",
+                [id as i64],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(staged > 0, "the window started parts");
+    assert_eq!(
+        fx.storage.calls(crate::storage::Op::Put),
+        staged as u64,
+        "each part was sent exactly once"
+    );
+}
+
 // ---------- the write queue survives a crash at every step of a spill ----------
 
 fn queue_fx(staging: u64) -> Fx {
