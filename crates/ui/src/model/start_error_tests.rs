@@ -8,6 +8,7 @@ fn model() -> Model {
         autostart: false,
         system_lang: crate::i18n::Lang::EnUs,
         can_start_agent: true,
+        pc_memory_bytes: Some(32 << 30),
     };
     Model::new(
         UiPrefs::default(),

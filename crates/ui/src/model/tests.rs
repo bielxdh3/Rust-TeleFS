@@ -25,6 +25,8 @@ fn env() -> Environment {
         autostart: false,
         system_lang: crate::i18n::Lang::EnUs,
         can_start_agent: true,
+        // 32 GiB allows the 4 GiB maximum on any machine, so the tests do not depend on the host
+        pc_memory_bytes: Some(32 << 30),
     }
 }
 
@@ -1936,6 +1938,27 @@ fn tray_menu_follows_the_drive_states() {
     r.incoming(Incoming::Disconnected { reason: "x".into() });
     let menu: Vec<_> = r.m().tray_menu().into_iter().map(|e| e.command).collect();
     assert_eq!(menu, vec![TrayCommand::Show, TrayCommand::Quit]);
+}
+
+#[test]
+fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
+    // 20% of 16 GiB is 3276 MB. The expected value comes from the environment the model is given,
+    // so it holds on any machine that runs the test.
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.set_environment(Environment {
+        pc_memory_bytes: Some(16 << 30),
+        ..env()
+    });
+    r.act(Action::SetWriteBufferMb(
+        telefs_ipc::protocol::MAX_WRITE_BUFFER_MB,
+    ));
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 3276,
+        }]
+    );
 }
 
 #[test]

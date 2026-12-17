@@ -223,6 +223,9 @@ pub struct Environment {
     pub system_lang: Lang,
     /// `telefs-agent.exe` sits next to the window and may be started by it.
     pub can_start_agent: bool,
+    /// The physical memory of this PC, when Windows reports it. The RAM write buffer may be at
+    /// most 20% of it, and at most 4 GiB.
+    pub pc_memory_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1489,7 +1492,10 @@ impl Model {
             }
             Action::SetZoom(z) => {
                 self.prefs.zoom = z;
-                self.prefs = self.prefs.clone().sanitized();
+                self.prefs = self
+                    .prefs
+                    .clone()
+                    .sanitized_with_cap(self.write_buffer_cap_mb());
                 self.zoom_save_at = Some(self.now + ZOOM_SAVE_DELAY);
             }
             Action::SetCloseToTray(b) => {
@@ -1689,6 +1695,11 @@ impl Model {
         self.effects.push(Effect::SaveSettings(self.prefs.clone()));
     }
 
+    /// The most the RAM write buffer may be on this PC: 20% of its memory, at most 4 GiB.
+    fn write_buffer_cap_mb(&self) -> u16 {
+        telefs_ipc::write_buffer::ram_cap_mb(self.env.pc_memory_bytes)
+    }
+
     fn set_write_settings(&mut self, mode: WriteMode, buffer_limit_mb: u16) {
         if self.is_busy(&Busy::WriteMode) {
             return;
@@ -1696,7 +1707,7 @@ impl Model {
         let mut prefs = self.prefs.clone();
         prefs.write_mode = mode;
         prefs.write_buffer_mb = buffer_limit_mb;
-        let prefs = prefs.sanitized();
+        let prefs = prefs.sanitized_with_cap(self.write_buffer_cap_mb());
         if prefs.write_mode == self.prefs.write_mode
             && prefs.write_buffer_mb == self.prefs.write_buffer_mb
         {
