@@ -27,6 +27,8 @@ struct LostAnswer {
     fail_before_reading: bool,
     /// How many lookups of an identity fail transiently before one answers.
     lookups_to_fail: Mutex<u32>,
+    /// Every lookup of an identity, answered or not.
+    lookups: Mutex<u32>,
 }
 
 impl RemoteStorage for LostAnswer {
@@ -86,6 +88,7 @@ impl RemoteStorage for LostAnswer {
     }
 
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        *self.lookups.lock().unwrap() += 1;
         {
             let mut left = self.lookups_to_fail.lock().unwrap();
             if *left > 0 {
@@ -319,6 +322,70 @@ async fn a_write_to_a_file_being_imported_is_refused_and_the_import_publishes_al
     vol.write(h, 5, &[0xEE])
         .await
         .expect("writes are accepted once the import has ended");
+}
+
+/// Journal one dispatched part of a publication that has no job, as a superseded write leaves it.
+fn journal_an_unmarked_orphan(root: &std::path::Path) {
+    let c = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    let (upload, publication) = (
+        UploadId::new_random().unwrap(),
+        UploadId::new_random().unwrap(),
+    );
+    c.execute(
+        "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len,
+                                     block_size, overhead, dispatched)
+         VALUES (?1, ?2, 2, 1, 0, 0, 100, 1024, 0, 1)",
+        (
+            upload.as_bytes().as_slice(),
+            publication.as_bytes().as_slice(),
+        ),
+    )
+    .unwrap();
+}
+
+/// M4/F06: a journal row whose marker the remote cannot give stays journaled, and is searched
+/// again at its deadline. Searching it at every sweep costs a lookup per channel, forever.
+#[tokio::test]
+async fn an_unmarked_orphan_is_searched_at_its_deadline_not_at_every_sweep() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(LostAnswer::default());
+    *storage.lookups_to_fail.lock().unwrap() = u32::MAX;
+    let vol = Volume::open(&root, storage.clone(), config(1024, 1 << 20)).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.close(h).unwrap();
+    journal_an_unmarked_orphan(&root);
+    vol.process_deletions(100).await.unwrap();
+    assert_eq!(
+        *storage.lookups.lock().unwrap(),
+        1,
+        "the first sweep looks the marker up"
+    );
+    // a first miss is retried at the next pass, as any transient failure is
+    vol.process_deletions(100).await.unwrap();
+    let first = *storage.lookups.lock().unwrap();
+    assert_eq!(
+        first, 2,
+        "the retry after a first miss looks the marker up again"
+    );
+    vol.process_deletions(100).await.unwrap();
+    assert_eq!(
+        *storage.lookups.lock().unwrap(),
+        first,
+        "a sweep right after a repeated miss does not look the marker up again"
+    );
+    assert_eq!(journal_rows(&root), 1, "the unanswered row is kept");
+    rusqlite::Connection::open(root.join("catalog.db"))
+        .unwrap()
+        .execute("UPDATE upload_attempts SET reconcile_at = 0", [])
+        .unwrap();
+    vol.process_deletions(100).await.unwrap();
+    assert_eq!(
+        *storage.lookups.lock().unwrap(),
+        first + 1,
+        "past its deadline the marker is searched again"
+    );
+    assert_eq!(journal_rows(&root), 1);
 }
 
 fn journal_rows(root: &std::path::Path) -> i64 {

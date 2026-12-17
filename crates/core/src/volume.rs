@@ -1883,7 +1883,7 @@ impl<S: RemoteStorage> Volume<S> {
                 .await
             {
                 Ok(remote) => remote,
-                Err(_) => return Ok(()),
+                Err(_) => return self.defer_reconcile(attempt.upload_id),
             }
         } else {
             None
@@ -1922,6 +1922,30 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    /// The remote could not give a marker for this row: the row stays journaled. A first miss is
+    /// retried at the next pass, as any transient failure is; a repeated miss waits out a backoff
+    /// that doubles up to a cap, so unmarked rows cost a bounded number of lookups (F06, M4).
+    fn defer_reconcile(&self, upload_id: UploadId) -> Result<()> {
+        const BACKOFF_MS: i64 = 60_000;
+        const BACKOFF_CAP_MS: i64 = 6 * 60 * 60 * 1000;
+        self.inner.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_attempts
+                 SET reconcile_at = CASE WHEN reconcile_misses = 0 THEN 0
+                                         ELSE ?2 + MIN(?3 << MIN(reconcile_misses - 1, 20), ?4) END,
+                     reconcile_misses = reconcile_misses + 1
+                 WHERE upload_id = ?1",
+                (
+                    upload_id.as_bytes().as_slice(),
+                    now_ms(),
+                    BACKOFF_MS,
+                    BACKOFF_CAP_MS,
+                ),
+            )?;
+            Ok(())
+        })
+    }
+
     /// Reconcile journal rows left by publications that are no longer current, without
     /// waiting for another upload of the same file.
     async fn reconcile_pending_attempts(&self, limit: usize) -> Result<()> {
@@ -1942,11 +1966,12 @@ impl<S: RemoteStorage> Volume<S> {
             let mut st = c.prepare(
                 "SELECT upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched, a.rowid
                  FROM upload_attempts a
-                 WHERE a.rowid > ?2 AND a.rowid <= ?3 AND NOT EXISTS (SELECT 1 FROM upload_jobs j
+                 WHERE a.rowid > ?2 AND a.rowid <= ?3 AND a.reconcile_at <= ?4
+                   AND NOT EXISTS (SELECT 1 FROM upload_jobs j
                                    WHERE j.node = a.node AND j.upload_id = a.publication_id)
                  ORDER BY a.rowid LIMIT ?1",
             )?;
-            let rows = st.query_map([limit as i64, after, sweep_end], |r| {
+            let rows = st.query_map([limit as i64, after, sweep_end, now_ms()], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, Vec<u8>>(1)?,
