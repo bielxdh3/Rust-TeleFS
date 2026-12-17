@@ -4,8 +4,31 @@
 use crate::error::TgError;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::time::Duration;
 
 pub type TgResult<T> = Result<T, TgError>;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadTransportStats {
+    /// Chunk bytes the remote confirmed since this transport started.
+    pub confirmed_bytes: u64,
+    /// Upload chunk RPCs currently awaiting a result.
+    pub chunks_in_flight: usize,
+    /// Upload connections with at least one RPC in flight.
+    pub busy_connections: usize,
+    /// Connections available to the upload pool.
+    pub total_connections: usize,
+    /// Median response time of recent chunk RPCs.
+    pub median_chunk_rtt: Duration,
+    /// 95th percentile response time of recent chunk RPCs.
+    pub p95_chunk_rtt: Duration,
+    /// Flood wait episodes observed since the transport started.
+    pub flood_waits: u64,
+    /// Remaining time of a shared flood pause, if one is active.
+    pub flood_wait_remaining: Duration,
+    /// Cumulative time callers spent waiting for TelegramStorage's upload chunk slots.
+    pub chunk_permit_wait: Duration,
+}
 
 /// Result of `auth.exportLoginToken` / `auth.importLoginToken`. `Debug` hides the tokens.
 #[derive(Clone, PartialEq, Eq)]
@@ -154,6 +177,14 @@ pub trait Transport: Send + Sync + 'static {
     /// A call on the main connection got no answer in time. Implementations may use this to
     /// rebuild that connection when it keeps stalling.
     fn main_call_stalled(&self) {}
+
+    /// Snapshot upload connection and timing counters. Byte and wait counters are cumulative.
+    fn upload_stats(&self) -> UploadTransportStats {
+        UploadTransportStats::default()
+    }
+
+    /// Record time spent waiting for a storage-level upload chunk slot.
+    fn record_chunk_permit_wait(&self, _wait: Duration) {}
 
     // ----- authorization -----
     fn is_authorized(&self) -> impl Future<Output = TgResult<bool>> + Send;

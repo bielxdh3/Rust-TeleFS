@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -166,6 +166,17 @@ pub struct StorageDiagnostics {
     pub local_write_read_cache_bytes: u64,
     /// Cumulative bytes written locally for the upload queue (staging).
     pub local_write_staging_bytes: u64,
+}
+
+/// Upload preparation and backpressure time since the previous diagnostic sample.
+/// Durations may exceed the sample interval because concurrent parts add their work time together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadWorkTimings {
+    pub source_read: Duration,
+    pub source_wait: Duration,
+    pub buffer_wait: Duration,
+    pub hash_encrypt: Duration,
+    pub permit_wait: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -320,6 +331,8 @@ struct Inner<S> {
     handles: Mutex<HashMap<u64, NodeId>>,
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
+    /// Serializes one RAM-backed write operation while its chunks wait for buffer room.
+    write_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
     /// Held while a node's parts are being uploaded (by the uploader or by a spilling writer).
     upload_locks: Mutex<HashMap<NodeId, Arc<tokio::sync::Mutex<()>>>>,
     /// Parts a waiting writer sent out and that go on without it (see `spill.rs`).
@@ -541,6 +554,7 @@ impl<S: RemoteStorage> Volume<S> {
                 handles: Mutex::default(),
                 next_handle: AtomicU64::new(1),
                 guards: Mutex::default(),
+                write_locks: Mutex::default(),
                 upload_locks: Mutex::default(),
                 spill_windows: Mutex::default(),
                 spill_tasks: Mutex::default(),
@@ -813,6 +827,19 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.write_buffer_stats.snapshot()
     }
 
+    /// Snapshot and clear the upload preparation and backpressure timers.
+    pub fn take_upload_work_timings(&self) -> UploadWorkTimings {
+        let (source_read, source_wait, buffer_wait, hash_encrypt, permit_wait) =
+            self.inner.write_buffer_stats.take_work_timing_nanos();
+        UploadWorkTimings {
+            source_read: Duration::from_nanos(source_read),
+            source_wait: Duration::from_nanos(source_wait),
+            buffer_wait: Duration::from_nanos(buffer_wait),
+            hash_encrypt: Duration::from_nanos(hash_encrypt),
+            permit_wait: Duration::from_nanos(permit_wait),
+        }
+    }
+
     /// Persist pending writes before a normal unmount or shutdown. RAM-only writes are copied
     /// to disk; disk-backed writes since their last fsync are synced in place.
     pub fn persist_pending_writes_to_disk(&self) -> Result<u64> {
@@ -899,7 +926,7 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
         self.ensure_not_quiesced()?;
         let id = self.node_of(h)?;
-        let end = offset
+        offset
             .checked_add(data.len() as u64)
             .filter(|end| *end <= MAX_FILE_SIZE)
             .ok_or(CoreError::TooLarge)?;
@@ -907,28 +934,68 @@ impl<S: RemoteStorage> Volume<S> {
             self.file(id)?;
             return Ok(()); // nothing to change: no download, no dirty data
         }
+        let _writer = if self.inner.cfg.memory_staging {
+            Some(self.lock_writer(id).await?)
+        } else {
+            None
+        };
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
-        for _ in 0..512 {
+        let mut waiting_logged = false;
+        let part_size = self.part_geometry().2.max(1);
+        let mut written = 0;
+        while written < data.len() {
             self.ensure_not_quiesced()?;
-            match self.write_step(id, offset, end, data)? {
-                Step::Done => return Ok(()),
-                Step::Fetch {
-                    blocks,
-                    epoch,
-                    keep,
-                } => {
-                    if let Fetched::NoRoom { refusal } =
-                        self.fetch_blocks_or_quiesce(id, &blocks, epoch).await?
-                    {
-                        self.make_room(id, &mut wait, &keep, refusal).await?;
+            wait.reset();
+            let write_offset = offset + written as u64;
+            let chunk_len = if self.inner.cfg.memory_staging {
+                let in_part = write_offset % part_size;
+                ((part_size - in_part).min((data.len() - written) as u64)) as usize
+            } else {
+                data.len() - written
+            };
+            let chunk_end = write_offset + chunk_len as u64;
+            let chunk = &data[written..written + chunk_len];
+            loop {
+                self.ensure_not_quiesced()?;
+                match self.write_step(id, write_offset, chunk_end, chunk)? {
+                    Step::Done => break,
+                    Step::Fetch {
+                        blocks,
+                        epoch,
+                        keep,
+                    } => match self.fetch_blocks_or_quiesce(id, &blocks, epoch).await? {
+                        Fetched::Done => {}
+                        Fetched::Stale => tokio::task::yield_now().await,
+                        Fetched::NoRoom { refusal } => {
+                            if self.inner.cfg.memory_staging && !waiting_logged {
+                                tracing::info!("writer waiting for RAM buffer room");
+                                waiting_logged = true;
+                            }
+                            let started = Instant::now();
+                            let result = self.make_room(id, &mut wait, &keep, refusal).await;
+                            self.inner
+                                .write_buffer_stats
+                                .add_buffer_wait(started.elapsed());
+                            result?;
+                        }
+                    },
+                    Step::NeedSpace { keep, refusal } => {
+                        if self.inner.cfg.memory_staging && !waiting_logged {
+                            tracing::info!("writer waiting for RAM buffer room");
+                            waiting_logged = true;
+                        }
+                        let started = Instant::now();
+                        let result = self.make_room(id, &mut wait, &keep, refusal).await;
+                        self.inner
+                            .write_buffer_stats
+                            .add_buffer_wait(started.elapsed());
+                        result?;
                     }
                 }
-                Step::NeedSpace { keep, refusal } => {
-                    self.make_room(id, &mut wait, &keep, refusal).await?;
-                }
             }
+            written += chunk_len;
         }
-        Err(CoreError::NoSpace)
+        Ok(())
     }
 
     /// [`Volume::fetch_blocks`], which a writer stops waiting for once the volume is quiesced: the
@@ -960,8 +1027,13 @@ impl<S: RemoteStorage> Volume<S> {
         if len > MAX_FILE_SIZE {
             return Err(CoreError::TooLarge);
         }
+        let _writer = if !by_import && self.inner.cfg.memory_staging {
+            Some(self.lock_writer(id).await?)
+        } else {
+            None
+        };
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
-        for _ in 0..512 {
+        loop {
             self.ensure_not_quiesced()?;
             match self.truncate_step(id, len, by_import)? {
                 Step::Done => return Ok(()),
@@ -981,7 +1053,6 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
         }
-        Err(CoreError::NoSpace)
     }
 
     // ----- internals: lookup helpers -----
@@ -1018,6 +1089,23 @@ impl<S: RemoteStorage> Volume<S> {
             map.retain(|_, l| Arc::strong_count(l) > 1);
         }
         map.entry(id).or_default().clone()
+    }
+
+    fn write_lock(&self, id: NodeId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = lock(&self.inner.write_locks);
+        if map.len() > 4096 {
+            map.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        map.entry(id).or_default().clone()
+    }
+
+    async fn lock_writer(&self, id: NodeId) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = self.write_lock(id);
+        tokio::select! {
+            biased;
+            () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+            guard = lock.lock_owned() => Ok(guard),
+        }
     }
 
     fn guard(&self, id: NodeId) -> Arc<Mutex<NodeState>> {
@@ -1556,6 +1644,7 @@ impl<S: RemoteStorage> Volume<S> {
             let remote_len =
                 attempt.len + attempt.len.div_ceil(attempt.block_size) * attempt.overhead;
             let remote = {
+                let permit_started = Instant::now();
                 let permit = tokio::select! {
                     biased;
                     () = token.cancelled() => {
@@ -1566,6 +1655,9 @@ impl<S: RemoteStorage> Volume<S> {
                         permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
+                self.inner
+                    .write_buffer_stats
+                    .add_permit_wait(permit_started.elapsed());
                 if token.is_cancelled() {
                     drop(permit);
                     self.inner.queue.requeue(id)?;

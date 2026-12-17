@@ -59,6 +59,7 @@ struct Inner {
     /// bytes per second each can send; a connection sends one chunk at a time.
     lanes: Vec<Arc<tokio::sync::Mutex<()>>>,
     lane_bytes_per_sec: u64,
+    upload_rtts: VecDeque<std::time::Duration>,
     /// Bytes of file chunks accepted so far.
     saved_bytes: u64,
     fixed_upload_connections: bool,
@@ -98,6 +99,7 @@ pub struct FakeTransport {
     upload_chunks_in_flight: AtomicU64,
     max_upload_chunks_in_flight: AtomicU64,
     main_stalls: AtomicU64,
+    chunk_permit_wait_ns: AtomicU64,
 }
 
 /// Counts one call of `op` as in flight until it is dropped.
@@ -146,6 +148,7 @@ impl FakeTransport {
             upload_chunks_in_flight: AtomicU64::new(0),
             max_upload_chunks_in_flight: AtomicU64::new(0),
             main_stalls: AtomicU64::new(0),
+            chunk_permit_wait_ns: AtomicU64::new(0),
         }
     }
 
@@ -603,6 +606,41 @@ impl Transport for FakeTransport {
         Some(b"fake-session-bytes".to_vec())
     }
 
+    fn upload_stats(&self) -> UploadTransportStats {
+        let total_connections = self.upload_control.connections().max(1);
+        let (confirmed_bytes, mut round_trips) = {
+            let mut g = self.g();
+            (
+                g.saved_bytes,
+                std::mem::take(&mut g.upload_rtts)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let chunks_in_flight = self.upload_chunks_in_flight() as usize;
+        let (median_chunk_rtt, p95_chunk_rtt) =
+            crate::lanes::percentiles(&mut round_trips).unwrap_or_default();
+        UploadTransportStats {
+            confirmed_bytes,
+            chunks_in_flight,
+            busy_connections: chunks_in_flight.min(total_connections),
+            total_connections,
+            median_chunk_rtt,
+            p95_chunk_rtt,
+            chunk_permit_wait: std::time::Duration::from_nanos(
+                self.chunk_permit_wait_ns.load(Ordering::Relaxed),
+            ),
+            ..UploadTransportStats::default()
+        }
+    }
+
+    fn record_chunk_permit_wait(&self, wait: std::time::Duration) {
+        self.chunk_permit_wait_ns.fetch_add(
+            wait.as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
     fn main_call_stalled(&self) {
         self.main_stalls.fetch_add(1, Ordering::SeqCst);
     }
@@ -860,6 +898,11 @@ impl Transport for FakeTransport {
         let mut g = self.g();
         g.saved_bytes += bytes.len() as u64;
         g.parts.entry(file_id).or_default().insert(part, bytes);
+        if g.upload_rtts.len() == 256 {
+            g.upload_rtts.pop_front();
+        }
+        g.upload_rtts
+            .push_back(crate::lanes::now().saturating_duration_since(started));
         let fixed_upload_connections = g.fixed_upload_connections;
         drop(g);
         if !fixed_upload_connections
@@ -867,7 +910,7 @@ impl Transport for FakeTransport {
                 self.upload_control
                     .succeeded(byte_count, started, crate::lanes::now())
         {
-            crate::lanes::log_connection_change(old, new, "clean throughput window");
+            crate::lanes::log_connection_change(old, new, "higher-throughput chunk batch");
         }
         Ok(())
     }

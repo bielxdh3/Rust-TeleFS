@@ -335,6 +335,18 @@ impl Queue {
         })
     }
 
+    /// Retry one failed upload job while preserving unrelated failed jobs.
+    pub(crate) fn retry_failed_node(&self, node: NodeId) -> Result<bool> {
+        self.db.tx(|c| {
+            let n = c.execute(
+                "UPDATE upload_jobs SET state = 'queued', attempts = 0, next_attempt_at = 0, updated_at = ?1
+                 WHERE node = ?2 AND state = 'failed'",
+                (now_ms(), node as i64),
+            )?;
+            Ok(n > 0)
+        })
+    }
+
     pub fn stats(&self) -> Result<QueueStats> {
         self.db.with(|c| {
             let mut s = QueueStats::default();
