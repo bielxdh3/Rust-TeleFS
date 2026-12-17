@@ -250,6 +250,9 @@ pub trait Transport: Send + Sync + 'static {
         &self,
         channel: ChannelRef,
     ) -> impl Future<Output = TgResult<Vec<Message>>> + Send;
+    /// Copy the account's authorization from the home data center to `dc`, so requests there are
+    /// accepted (`auth.exportAuthorization` then `auth.importAuthorization`).
+    fn import_authorization(&self, dc: i32) -> impl Future<Output = TgResult<()>> + Send;
     /// `upload.getFile`, non-precise, on `dc` (or the document's own data center when `None`).
     fn get_file(
         &self,

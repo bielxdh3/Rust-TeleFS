@@ -41,8 +41,8 @@ pub fn chunk_stall(len: usize) -> Duration {
 /// a request lost on a connection that still answers its neighbours would otherwise wait forever.
 const CEILING_FACTOR: u32 = 4;
 
-fn now() -> Instant {
-    // Follows tokio's clock, so paused-time tests move it.
+/// The clock of every upload-side timing. It follows tokio's, so paused-time tests move it.
+pub(crate) fn now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
@@ -422,7 +422,7 @@ impl UploadController {
     /// two), clears the partial
     /// clean-throughput window and stops growth for `GROWTH_COOLDOWN`.
     pub fn failed(&self) -> Option<(usize, usize)> {
-        self.failed_at(Instant::now())
+        self.failed_at(now())
     }
 
     pub fn failed_at(&self, now: Instant) -> Option<(usize, usize)> {
@@ -466,6 +466,53 @@ pub fn on_chunk_failure(lane: usize, error: &TgError) -> Option<Duration> {
     if lane == 0 { None } else { park_for(error) }
 }
 
+/// Whether a chunk failure cuts the upload pool. A stall is a silent connection (or a saturated
+/// uplink), not a reset: it parks its connection, and a repeated stall rebuilds that connection.
+pub fn cuts_pool(error: &TgError, stalled: bool) -> bool {
+    !stalled && park_for(error).is_some()
+}
+
+/// The upload senders (indexes into the sender list, where index 0 is lane 1) that a pool of
+/// `connections` never picks. They are closed, not only skipped.
+pub fn idle_upload_lanes(connections: usize, upload_senders: usize) -> std::ops::Range<usize> {
+    let used = connections.saturating_sub(1).min(upload_senders);
+    used..upload_senders
+}
+
+/// Whether a refused key on upload connection `lane` means its copy of the session is stale: the
+/// connection is then rebuilt from the session. The main connection uses the session's own key.
+pub fn rebuilds_upload_connection(lane: usize, error: &TgError) -> bool {
+    lane != 0 && error.name() == Some("AUTH_KEY_UNREGISTERED")
+}
+
+/// Stall episodes of each upload connection, counted the way the main connection's are.
+pub struct LaneStalls {
+    watches: Vec<StallWatch>,
+}
+
+impl LaneStalls {
+    pub fn new() -> Self {
+        Self {
+            watches: (0..MAX_UPLOAD_CONNECTIONS)
+                .map(|_| StallWatch::default())
+                .collect(),
+        }
+    }
+
+    /// Record a stall of upload connection `lane` (1 and up; the main connection has its own watch).
+    pub fn stalled(&self, lane: usize, now: Instant) -> StallVerdict {
+        self.watches
+            .get(lane)
+            .map_or(StallVerdict::Noted, |watch| watch.episode(now))
+    }
+}
+
+impl Default for LaneStalls {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// How long an error parks the connection it happened on, or `None` when it is not about the
 /// connection (a rejected chunk, say) and must surface as usual.
 pub fn park_for(error: &TgError) -> Option<Duration> {
@@ -479,7 +526,7 @@ pub fn flood_wait(error: &TgError) -> Option<Duration> {
             code: 420,
             name,
             value,
-        } if name == "FLOOD_WAIT" => {
+        } if name == "FLOOD_WAIT" || name == "FLOOD_PREMIUM_WAIT" => {
             Some(Duration::from_secs(u64::from(value.unwrap_or(5))).min(MAX_PARK))
         }
         _ => None,

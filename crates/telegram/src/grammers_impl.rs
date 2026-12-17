@@ -6,7 +6,7 @@ use crate::secrets::{KEY_SESSION, SecretError, SecretStore};
 use crate::transport::*;
 use grammers_client::client::{LoginToken as CodeToken, PasswordToken};
 use grammers_client::{Client, SignInError};
-use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool};
+use grammers_mtsender::{ConnectionParams, InvocationError, SenderPool, SenderPoolFatHandle};
 use grammers_session::types::{
     ChannelState, DcOption, PeerId, PeerInfo, UpdateState, UpdatesState,
 };
@@ -283,6 +283,11 @@ fn listing_filter(index: usize) -> tl::enums::MessagesFilter {
 type DocumentPage = (Vec<ChatDocument>, usize, Option<i32>);
 
 /// A flood wait, or the deadline: the listing stops here but keeps what it already has.
+/// The listing reached its deadline while a request was still pending: the walk stops there.
+fn listing_too_slow() -> TgError {
+    TgError::Io(LISTING_TOO_SLOW.into())
+}
+
 fn ends_listing_early(e: &TgError) -> bool {
     matches!(crate::error::classify(e), crate::error::Action::Flood(_))
         || *e == TgError::Io(LISTING_TOO_SLOW.into())
@@ -302,7 +307,11 @@ where
         if tokio::time::Instant::now() >= deadline {
             return Err(TgError::Io(LISTING_TOO_SLOW.into()));
         }
-        match fetch(offset_id, page_size).await {
+        // a page still pending at the deadline is given up there, not after it
+        let answer = tokio::time::timeout_at(deadline, fetch(offset_id, page_size))
+            .await
+            .unwrap_or_else(|_| Err(listing_too_slow()));
+        match answer {
             Err(e) => match crate::error::classify(&e) {
                 crate::error::Action::Flood(secs) => {
                     let wait = std::time::Duration::from_secs(u64::from(secs) + 1);
@@ -623,6 +632,8 @@ fn upload_session(main: &MemSession) -> Option<(MemSession, [u8; 256])> {
 struct UploadLanes {
     key: [u8; 256],
     clients: Vec<Client>,
+    /// The pool behind each client, to drop one connection that keeps stalling.
+    pools: Vec<SenderPoolFatHandle>,
 }
 
 impl UploadLanes {
@@ -671,6 +682,8 @@ pub struct GrammersTransport {
     upload_control: crate::lanes::UploadController,
     upload_control_update: Mutex<()>,
     main_stalls: crate::lanes::StallWatch,
+    /// Stall episodes of each upload connection; a connection that stalls twice is rebuilt.
+    lane_stalls: crate::lanes::LaneStalls,
     /// Answers seen per upload connection: a chunk is stuck only when its connection is silent.
     lane_progress: Vec<crate::lanes::Progress>,
     api_id: i32,
@@ -697,6 +710,7 @@ impl GrammersTransport {
             upload_control: crate::lanes::UploadController::default(),
             upload_control_update: Mutex::new(()),
             main_stalls: Default::default(),
+            lane_stalls: Default::default(),
             lane_progress: (0..crate::lanes::MAX_UPLOAD_CONNECTIONS)
                 .map(|_| crate::lanes::Progress::default())
                 .collect(),
@@ -767,6 +781,7 @@ impl GrammersTransport {
     fn make_upload_lanes(&self) -> Option<UploadLanes> {
         let mut key = None;
         let mut clients = Vec::new();
+        let mut pools = Vec::new();
         for _ in 0..UPLOAD_SENDERS {
             let (session, k) = upload_session(&self.session)?;
             key = Some(k);
@@ -783,9 +798,14 @@ impl GrammersTransport {
             tokio::spawn(runner.run());
             // the pool's update channel is bounded: it must always be drained
             tokio::spawn(async move { while updates.recv().await.is_some() {} });
+            pools.push(handle.clone());
             clients.push(Client::new(handle));
         }
-        Some(UploadLanes { key: key?, clients })
+        Some(UploadLanes {
+            key: key?,
+            clients,
+            pools,
+        })
     }
 
     /// Write the session (auth keys, home DC) to the secret store, or remove the stored one after
@@ -814,19 +834,62 @@ impl GrammersTransport {
     /// wait is applied to every connection.
     fn pause_on_flood(&self, error: &TgError) {
         if let Some(wait) = crate::lanes::flood_wait(error) {
-            self.lanes.pause_all(std::time::Instant::now() + wait);
+            self.lanes.pause_all(crate::lanes::now() + wait);
         }
     }
 
-    fn note_upload_failure(&self, error: &TgError) {
+    /// A chunk on `lane` got no answer. The main connection's stalls count towards its rebuild;
+    /// an upload connection that stalls twice in separate episodes is dropped, so it reconnects.
+    fn stalled_connection(&self, lane: usize) {
+        if lane == 0 {
+            self.main_call_stalled();
+            return;
+        }
+        let verdict = self.lane_stalls.stalled(lane, crate::lanes::now());
+        if matches!(
+            verdict,
+            crate::lanes::StallVerdict::Rebuild | crate::lanes::StallVerdict::StillStuck
+        ) {
+            let home = self.session.data().home_dc;
+            tracing::warn!(
+                "upload connection {lane} stalled in two separate episodes; dropping it (dc {home}) to reconnect"
+            );
+            let lanes = self
+                .uploaders
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(pool) = lanes.as_ref().and_then(|l| l.pools.get(lane - 1)) {
+                pool.thin.disconnect_from_dc(home);
+            }
+        }
+    }
+
+    /// A smaller pool stops picking the senders above it; close them so their sockets are freed.
+    /// They are made again when the pool grows back to them.
+    fn close_idle_upload_lanes(&self, connections: usize) {
+        let lanes = self
+            .uploaders
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(lanes) = lanes.as_ref() {
+            let home = self.session.data().home_dc;
+            let idle = crate::lanes::idle_upload_lanes(connections, lanes.pools.len());
+            for pool in &lanes.pools[idle] {
+                pool.thin.disconnect_from_dc(home);
+            }
+        }
+    }
+
+    fn note_upload_failure(&self, error: &TgError, stalled: bool) {
         let _update = self
             .upload_control_update
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if crate::lanes::park_for(error).is_some()
+        if crate::lanes::cuts_pool(error, stalled)
             && let Some((old, new)) = self.upload_control.failed()
         {
             self.lanes.set_connections(new);
+            self.close_idle_upload_lanes(new);
             crate::lanes::log_connection_change(
                 old,
                 new,
@@ -840,9 +903,9 @@ impl GrammersTransport {
             .upload_control_update
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some((old, new)) =
-            self.upload_control
-                .succeeded(bytes, started, std::time::Instant::now())
+        if let Some((old, new)) = self
+            .upload_control
+            .succeeded(bytes, started, crate::lanes::now())
         {
             self.lanes.set_connections(new);
             crate::lanes::log_connection_change(old, new, "clean throughput window");
@@ -1084,11 +1147,21 @@ impl Transport for GrammersTransport {
     }
 
     async fn list_dialogs(&self) -> TgResult<Vec<DialogInfo>> {
+        let deadline = tokio::time::Instant::now() + LISTING_DEADLINE;
         let mut out = Vec::new();
         let client = self.client();
         let mut dialogs = client.iter_dialogs();
         for _ in 0..2000 {
-            let Some(dialog) = dialogs.next().await.map_err(map_err)? else {
+            let next = match tokio::time::timeout_at(deadline, dialogs.next()).await {
+                Ok(next) => next.map_err(map_err)?,
+                Err(_) if out.is_empty() => return Err(listing_too_slow()),
+                // the dialogs read so far are kept; the list says where it stopped
+                Err(_) => {
+                    tracing::warn!("listing dialogs: stopped at the deadline");
+                    break;
+                }
+            };
+            let Some(dialog) = next else {
                 break;
             };
             let kind = match dialog.peer() {
@@ -1129,17 +1202,19 @@ impl Transport for GrammersTransport {
         let client = self.client();
         let mut dialogs = client.iter_dialogs();
         let peer = loop {
-            let Some(entry) = dialogs.next().await.map_err(map_err)? else {
+            let next = tokio::time::timeout_at(deadline, dialogs.next())
+                .await
+                .map_err(|_| listing_too_slow())?;
+            let Some(entry) = next.map_err(map_err)? else {
                 tracing::warn!(
                     "listing files: the selected dialog is no longer in the dialog list"
                 );
                 return Err(no_access());
             };
             if entry.peer_id() == id {
-                let resolved = entry
-                    .peer()
-                    .to_ref()
+                let resolved = tokio::time::timeout_at(deadline, entry.peer().to_ref())
                     .await
+                    .map_err(|_| listing_too_slow())?
                     .map_err(|e| other(&e.to_string()))?;
                 break with_access(resolved)?;
             }
@@ -1214,14 +1289,14 @@ impl Transport for GrammersTransport {
     ) -> TgResult<()> {
         // A throttled or failing upload sender is parked, concurrency is cut, and this chunk is
         // retried on the next free connection. The main connection's errors reach the caller.
-        let mut started = std::time::Instant::now();
+        let mut started = crate::lanes::now();
         let ok = loop {
             // A flood wait pauses every connection: until it is over nothing is sent, and the
             // caller gets the wait that remains.
-            if let Some(wait) = self.lanes.pause_error(std::time::Instant::now()) {
+            if let Some(wait) = self.lanes.pause_error(crate::lanes::now()) {
                 return Err(wait);
             }
-            let planned = self.lanes.pick(part, std::time::Instant::now());
+            let planned = self.lanes.pick(part, crate::lanes::now());
             let (lane, client) = self.upload_client(planned);
             let call = async {
                 if big {
@@ -1248,20 +1323,25 @@ impl Transport for GrammersTransport {
             // A connection that never answers is parked like one that failed, so the chunk goes to
             // another one; the main connection's stall also counts towards a rebuild.
             let stall = crate::lanes::chunk_stall(bytes.len());
-            let result = match crate::lanes::answer_within(&self.lane_progress[lane], stall, call)
-                .await
+            let (result, stalled) = match crate::lanes::answer_within(
+                &self.lane_progress[lane],
+                stall,
+                call,
+            )
+            .await
             {
-                Some(result) => result,
+                Some(result) => (result, false),
                 None => {
                     tracing::warn!(
                         "upload connection {lane}: chunk {part} got no answer within {stall:?}; sending it on another connection"
                     );
-                    if lane == 0 {
-                        self.main_call_stalled();
-                    }
-                    Err(TgError::Io(format!(
-                        "chunk {part} got no answer within {stall:?}"
-                    )))
+                    self.stalled_connection(lane);
+                    (
+                        Err(TgError::Io(format!(
+                            "chunk {part} got no answer within {stall:?}"
+                        ))),
+                        true,
+                    )
                 }
             };
             match result {
@@ -1273,18 +1353,25 @@ impl Transport for GrammersTransport {
                 }
                 Err(e) => match crate::lanes::on_chunk_failure(lane, &e) {
                     Some(wait) => {
-                        self.note_upload_failure(&e);
-                        let now = std::time::Instant::now();
+                        self.note_upload_failure(&e, stalled);
+                        let now = crate::lanes::now();
                         self.lanes.park(lane, now + wait);
                         self.pause_on_flood(&e);
                         tracing::debug!(
                             "upload connection {lane} parked for {wait:?}: {e:?}; {} parked",
                             self.lanes.parked(now) + 1
                         );
-                        started = std::time::Instant::now();
+                        started = crate::lanes::now();
                     }
                     None => {
-                        self.note_upload_failure(&e);
+                        if crate::lanes::rebuilds_upload_connection(lane, &e) {
+                            // the senders are made again from the session on the next chunk
+                            self.stop_upload_lanes();
+                            return Err(TgError::Io(format!(
+                                "upload connection {lane} lost its authorization; it is rebuilt from the session"
+                            )));
+                        }
+                        self.note_upload_failure(&e, stalled);
                         self.pause_on_flood(&e);
                         return Err(e);
                     }
@@ -1516,6 +1603,27 @@ impl Transport for GrammersTransport {
         .await
     }
 
+    async fn import_authorization(&self, dc: i32) -> TgResult<()> {
+        // the same export/import grammers does for its own downloads on AUTH_KEY_UNREGISTERED
+        // one connection for both calls, so the export and the import reach the same pool
+        let client = self.client();
+        let tl::enums::auth::ExportedAuthorization::Authorization(exported) = client
+            .invoke(&tl::functions::auth::ExportAuthorization { dc_id: dc })
+            .await
+            .map_err(map_err)?;
+        client
+            .invoke_in_dc(
+                dc,
+                &tl::functions::auth::ImportAuthorization {
+                    id: exported.id,
+                    bytes: exported.bytes,
+                },
+            )
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
     async fn get_file(
         &self,
         doc: &DocRef,
@@ -1633,6 +1741,30 @@ mod tests {
         let ids: Vec<i32> = walk.documents.iter().map(|d| d.message_id).collect();
         assert_eq!(ids, vec![30, 20, 10]);
         assert_eq!(*requests.lock().unwrap(), vec![0, 20, 10]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_never_answers_ends_the_listing_at_its_deadline() {
+        // a page request still pending at the deadline is cut there; the documents already
+        // found are kept and the walk reports that it stopped early
+        let started = tokio::time::Instant::now();
+        let walk = tokio::time::timeout(LISTING_DEADLINE * 2, async {
+            collect_document_pages(2000, 100, soon(), |offset, _| async move {
+                if offset == 0 {
+                    Ok((vec![doc(5)], 1, Some(5)))
+                } else {
+                    std::future::pending::<TgResult<DocumentPage>>().await
+                }
+            })
+            .await
+        })
+        .await
+        .expect("the listing must not wait past its deadline")
+        .unwrap();
+
+        assert_eq!(walk.documents.len(), 1);
+        assert!(walk.cut.is_some(), "the walk must say it stopped early");
+        assert!(started.elapsed() <= LISTING_DEADLINE + std::time::Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]
