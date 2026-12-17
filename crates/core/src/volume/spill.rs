@@ -90,6 +90,16 @@ impl<S: RemoteStorage> Volume<S> {
         (overhead, bs, ps)
     }
 
+    /// The error of a writer that stopped waiting for room: `Cancelled` once the volume is
+    /// quiesced (the caller is going away, so a full queue is not the answer), else `err`.
+    fn stopped_waiting(&self, err: CoreError) -> CoreError {
+        if self.inner.quiesce.is_cancelled() {
+            CoreError::Cancelled
+        } else {
+            err
+        }
+    }
+
     /// The write queue is full: make room, or wait for the uploads to do so. Fails with
     /// `NoSpace` when nothing can free space (or the wait ran out); a network that stays down
     /// past the wait surfaces as its own transient error. `keep`: blocks the caller is about
@@ -116,7 +126,7 @@ impl<S: RemoteStorage> Volume<S> {
                 return if wait.wait().await {
                     Ok(())
                 } else {
-                    Err(CoreError::Storage(e))
+                    Err(self.stopped_waiting(CoreError::Storage(e)))
                 };
             }
             Err(e) => return Err(e),
@@ -139,8 +149,12 @@ impl<S: RemoteStorage> Volume<S> {
         }
         // 4. uploads under way (here or elsewhere) will free space
         let q = self.inner.queue.stats()?;
-        if (q.queued + q.uploading > 0 || self.inner.cache.at_disk_reserve()) && wait.wait().await {
-            return Ok(());
+        if q.queued + q.uploading > 0 || self.inner.cache.at_disk_reserve() {
+            return if wait.wait().await {
+                Ok(())
+            } else {
+                Err(self.stopped_waiting(CoreError::NoSpace))
+            };
         }
         Err(CoreError::NoSpace)
     }
@@ -274,11 +288,23 @@ impl<S: RemoteStorage> Volume<S> {
             if idle {
                 return Ok(Spilled::Nothing);
             }
+            // The parts in flight go on without this writer; the writer itself stops waiting
+            // for them once the volume is quiesced.
             match next_start {
                 Some(wait) => {
-                    let _ = tokio::time::timeout(wait, notified).await;
+                    tokio::select! {
+                        biased;
+                        () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                        _ = tokio::time::timeout(wait, notified) => {}
+                    }
                 }
-                None => notified.await,
+                None => {
+                    tokio::select! {
+                        biased;
+                        () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                        () = notified => {}
+                    }
+                }
             }
         }
     }
@@ -299,7 +325,13 @@ impl<S: RemoteStorage> Volume<S> {
         let held = match held {
             Some(held) => held,
             None => {
-                let guard = Arc::new(self.upload_lock(id).lock_owned().await);
+                // an upload of this file holds the lock for as long as its remote takes
+                let lock = self.upload_lock(id).lock_owned();
+                let guard = tokio::select! {
+                    biased;
+                    () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                    guard = lock => Arc::new(guard),
+                };
                 *window.lock.lock().unwrap_or_else(PoisonError::into_inner) =
                     Arc::downgrade(&guard);
                 guard

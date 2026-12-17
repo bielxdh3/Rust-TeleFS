@@ -342,6 +342,8 @@ struct Inner<S> {
     /// Highest journal row when the current sweep began; a sweep ends once it passes this,
     /// so rows added meanwhile cannot postpone revisiting the oldest ones.
     reconcile_sweep_end: AtomicI64,
+    /// Cancelled by [`Volume::quiesce`] and never reset.
+    quiesce: CancellationToken,
     /// Test-only callback run at named points (see [`Volume::hook`]).
     #[cfg(test)]
     hook: Mutex<Option<Hook>>,
@@ -542,6 +544,7 @@ impl<S: RemoteStorage> Volume<S> {
                 node_cancels: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
                 reconcile_sweep_end: AtomicI64::new(0),
+                quiesce: CancellationToken::new(),
                 live: Arc::default(),
                 #[cfg(test)]
                 hook: Mutex::default(),
@@ -814,6 +817,27 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(spilled)
     }
 
+    /// Quiesce the volume before it is unmounted. From now on reads, writes and truncates fail
+    /// with [`CoreError::Cancelled`], and a reader or writer waiting for the remote or for room
+    /// stops waiting and fails the same way. Nothing is dropped: data not yet uploaded stays
+    /// queued, and [`Volume::flush`], [`Volume::close`] and [`Volume::persist_pending_writes_to_disk`]
+    /// keep working, so the caller can persist RAM before it cancels the shared storage. Uploads
+    /// already on the network are not stopped here (see [`Volume::stop_part_uploads`]). Calling
+    /// it again has no further effect.
+    pub fn quiesce(&self) {
+        self.inner.quiesce.cancel();
+    }
+
+    /// Refuses a new write or truncate once the volume is quiesced (reads are refused by
+    /// [`Volume::read`], which also stops a read already waiting for the remote).
+    fn ensure_not_quiesced(&self) -> Result<()> {
+        if self.inner.quiesce.is_cancelled() {
+            Err(CoreError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
     /// Before dirty bytes are written: durably record that the file now has data newer than
     /// its last fsync (once per flush cycle, so the cost is one commit per flush).
     fn note_unsynced(&self, id: NodeId, st: &mut NodeState) -> Result<()> {
@@ -824,7 +848,17 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(())
     }
 
+    /// Read `len` bytes at `offset`. Once the volume is quiesced this fails with `Cancelled`, also
+    /// while the read waits for the remote (see [`Volume::quiesce`]).
     pub async fn read(&self, h: Handle, offset: u64, len: usize) -> Result<Vec<u8>> {
+        tokio::select! {
+            biased;
+            () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+            r = self.read_at(h, offset, len) => r,
+        }
+    }
+
+    async fn read_at(&self, h: Handle, offset: u64, len: usize) -> Result<Vec<u8>> {
         let id = self.node_of(h)?;
         let node = {
             let guard = self.guard(id);
@@ -859,6 +893,7 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
+        self.ensure_not_quiesced()?;
         let id = self.node_of(h)?;
         let end = offset
             .checked_add(data.len() as u64)
@@ -868,8 +903,9 @@ impl<S: RemoteStorage> Volume<S> {
             self.file(id)?;
             return Ok(()); // nothing to change: no download, no dirty data
         }
-        let mut wait = Backoff::new(self.inner.cfg.stall_timeout);
+        let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
         for _ in 0..512 {
+            self.ensure_not_quiesced()?;
             match self.write_step(id, offset, end, data)? {
                 Step::Done => return Ok(()),
                 Step::Fetch {
@@ -877,7 +913,7 @@ impl<S: RemoteStorage> Volume<S> {
                     epoch,
                     keep,
                 } => {
-                    if self.fetch_blocks(id, &blocks, epoch).await? == Fetched::NoRoom {
+                    if self.fetch_blocks_or_quiesce(id, &blocks, epoch).await? == Fetched::NoRoom {
                         self.make_room(id, &mut wait, &keep).await?;
                     }
                 }
@@ -889,6 +925,22 @@ impl<S: RemoteStorage> Volume<S> {
         Err(CoreError::NoSpace)
     }
 
+    /// [`Volume::fetch_blocks`], which a writer stops waiting for once the volume is quiesced: the
+    /// remote read it waits for may never answer. Dropping it is safe, since each block becomes
+    /// resident only after its bytes have arrived.
+    async fn fetch_blocks_or_quiesce(
+        &self,
+        id: NodeId,
+        blocks: &[u64],
+        epoch: u64,
+    ) -> Result<Fetched> {
+        tokio::select! {
+            biased;
+            () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+            fetched = self.fetch_blocks(id, blocks, epoch) => fetched,
+        }
+    }
+
     /// Set the file length (extending with zeros or discarding the tail).
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         let id = self.node_of(h)?;
@@ -898,11 +950,13 @@ impl<S: RemoteStorage> Volume<S> {
     /// `by_import` is set only by the import that replaces the file, which may cut it while
     /// writers are refused (F15).
     async fn truncate_node(&self, id: NodeId, len: u64, by_import: bool) -> Result<()> {
+        self.ensure_not_quiesced()?;
         if len > MAX_FILE_SIZE {
             return Err(CoreError::TooLarge);
         }
-        let mut wait = Backoff::new(self.inner.cfg.stall_timeout);
+        let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
         for _ in 0..512 {
+            self.ensure_not_quiesced()?;
             match self.truncate_step(id, len, by_import)? {
                 Step::Done => return Ok(()),
                 Step::Fetch {
@@ -910,7 +964,7 @@ impl<S: RemoteStorage> Volume<S> {
                     epoch,
                     keep,
                 } => {
-                    if self.fetch_blocks(id, &blocks, epoch).await? == Fetched::NoRoom {
+                    if self.fetch_blocks_or_quiesce(id, &blocks, epoch).await? == Fetched::NoRoom {
                         self.make_room(id, &mut wait, &keep).await?;
                     }
                 }

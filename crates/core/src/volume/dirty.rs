@@ -35,28 +35,36 @@ pub(super) enum Fetched {
     NoRoom,
 }
 
-/// Waits between retries of a stalled writer, up to a deadline.
+/// Waits between retries of a stalled writer, up to a deadline and not past `cancel`.
 pub(super) struct Backoff {
     deadline: std::time::Instant,
     step: Duration,
+    cancel: CancellationToken,
 }
 
 impl Backoff {
-    pub(super) fn new(limit: Duration) -> Self {
+    pub(super) fn new(limit: Duration, cancel: CancellationToken) -> Self {
         Self {
             deadline: std::time::Instant::now() + limit,
             step: Duration::from_millis(1),
+            cancel,
         }
     }
 
-    /// Sleep before the next try; `false` once the deadline passed.
+    /// Sleep before the next try; `false` once the deadline passed or the volume is quiesced.
     pub(super) async fn wait(&mut self) -> bool {
-        if std::time::Instant::now() >= self.deadline {
+        if self.cancel.is_cancelled() || std::time::Instant::now() >= self.deadline {
             return false;
         }
-        tokio::time::sleep(self.step).await;
-        self.step = (self.step * 2).min(Duration::from_millis(200));
-        true
+        let slept = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => false,
+            () = tokio::time::sleep(self.step) => true,
+        };
+        if slept {
+            self.step = (self.step * 2).min(Duration::from_millis(200));
+        }
+        slept
     }
 }
 
