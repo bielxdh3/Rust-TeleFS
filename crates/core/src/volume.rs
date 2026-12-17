@@ -1205,6 +1205,39 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(all)
     }
 
+    /// Send one part under its identity, or adopt the copy the remote already holds. A put that
+    /// was dispatched before may have been accepted with its answer lost, so the remote is asked
+    /// for the identity first and the bytes are sent again only if it holds nothing (M1). Either
+    /// way the local stream is read to its end, so the hashes of the part are known afterwards.
+    pub(super) async fn put_part_once<R: tokio::io::AsyncRead + Send + Unpin>(
+        &self,
+        namespace: Option<String>,
+        upload_id: UploadId,
+        remote_len: u64,
+        mut reader: R,
+        dispatched_before: bool,
+    ) -> std::result::Result<RemoteRef, StorageError> {
+        if dispatched_before {
+            match self.inner.storage.resolve_part_upload(upload_id).await {
+                Ok(Some(remote)) => {
+                    tokio::io::copy(&mut reader, &mut tokio::io::sink())
+                        .await
+                        .map_err(|e| StorageError::transient(e.to_string()))?;
+                    return Ok(remote);
+                }
+                Ok(None) => {}
+                // A backend that cannot look parts up keeps the send-again behaviour.
+                Err(e) if !e.transient => {}
+                // No answer yet: the attempt stays dispatched for a later pass.
+                Err(e) => return Err(e),
+            }
+        }
+        self.inner
+            .storage
+            .put_part_with_id_to(namespace, upload_id, remote_len, reader)
+            .await
+    }
+
     async fn upload(&self, id: NodeId, token: &CancellationToken) -> Result<UploadOutcome> {
         // Parts a writer left on the network hold the upload lock: join them (and send the
         // other complete parts with them) instead of waiting idle for them to end.
@@ -1585,6 +1618,7 @@ impl<S: RemoteStorage> Volume<S> {
             };
             let remote_len = len + len.div_ceil(bs) * overhead;
             let was_pending = retry_attempts.contains_key(&idx);
+            let was_dispatched = retry_attempts.get(&idx).is_some_and(|a| a.dispatched);
             let remote = {
                 let permit = tokio::select! {
                     biased;
@@ -1633,11 +1667,12 @@ impl<S: RemoteStorage> Volume<S> {
                 // Only a deleted or replaced node cancels this future once started: the journal
                 // row (dispatched) stays, so a part the remote committed anyway is settled as
                 // obsolete by the reconciliation pass.
-                let put = self.inner.storage.put_part_with_id_to(
+                let put = self.put_part_once(
                     upload_namespace(&self.inner.catalog, &node)?,
                     upload_id,
                     remote_len,
                     reader,
+                    was_dispatched,
                 );
                 let put = tokio::select! {
                     biased;

@@ -628,11 +628,12 @@ impl<S: RemoteStorage> Volume<S> {
         })?;
         // A deleted or replaced file stops its in-flight part at once; the journal row stays so
         // a part the remote committed anyway is settled by the reconciliation pass.
-        let put = self.inner.storage.put_part_with_id_to(
+        let put = self.put_part_once(
             upload_namespace(&self.inner.catalog, &node)?,
             upload_id,
             remote_len,
             reader,
+            earlier_try,
         );
         let put = tokio::select! {
             biased;

@@ -25,6 +25,8 @@ struct LostAnswer {
     release: Notify,
     /// Fail before reading any byte instead of losing the answer after the full stream.
     fail_before_reading: bool,
+    /// How many lookups of an identity fail transiently before one answers.
+    lookups_to_fail: Mutex<u32>,
 }
 
 impl RemoteStorage for LostAnswer {
@@ -84,6 +86,13 @@ impl RemoteStorage for LostAnswer {
     }
 
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        {
+            let mut left = self.lookups_to_fail.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                return Err(StorageError::transient("lookup unavailable"));
+            }
+        }
         Ok(self.accepted.lock().unwrap().get(&id).cloned())
     }
 
@@ -167,6 +176,120 @@ async fn a_lost_answer_keeps_the_journal_after_the_part_changed_and_the_object_i
     let mut fresh = pattern(1024);
     fresh[5] = 0xEE;
     assert_eq!(vol.read(h, 0, 1024).await.unwrap(), fresh);
+}
+
+/// M1: a retry of a dispatched part first asks the remote whether it holds the part under its
+/// identity. The remote accepted it before the answer was lost, so the bytes are not sent again.
+#[tokio::test]
+async fn a_dispatched_part_the_remote_holds_is_not_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(LostAnswer::default());
+    storage.release.notify_one(); // the lost answer is not held back
+    let vol = Volume::open(
+        &dir.path().join("vol"),
+        storage.clone(),
+        config(1024, 1 << 20),
+    )
+    .unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &pattern(1024)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    let first = vol.process_next().await.unwrap().unwrap();
+    assert_ne!(
+        first.outcome,
+        UploadOutcome::Confirmed,
+        "the answer was lost"
+    );
+    let sent = *storage.calls.lock().unwrap();
+
+    let retry = vol.process_next().await.unwrap().unwrap();
+    assert_eq!(retry.outcome, UploadOutcome::Confirmed);
+    assert_eq!(
+        *storage.calls.lock().unwrap(),
+        sent,
+        "the dispatched part was sent again although the remote holds it"
+    );
+    assert_eq!(vol.read(h, 0, 1024).await.unwrap(), pattern(1024));
+}
+
+/// M1 on the upload path: a partial last part is sent by the upload itself. Its answer lost, the
+/// retry must not send the bytes again while the remote holds them.
+#[tokio::test]
+async fn a_dispatched_tail_part_the_remote_holds_is_not_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(LostAnswer::default());
+    storage.release.notify_one();
+    let vol = Volume::open(
+        &dir.path().join("vol"),
+        storage.clone(),
+        config(1024, 1 << 20),
+    )
+    .unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &pattern(1000)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    let first = vol.process_next().await.unwrap().unwrap();
+    assert_ne!(
+        first.outcome,
+        UploadOutcome::Confirmed,
+        "the answer was lost"
+    );
+    let sent = *storage.calls.lock().unwrap();
+
+    let retry = vol.process_next().await.unwrap().unwrap();
+    assert_eq!(retry.outcome, UploadOutcome::Confirmed);
+    assert_eq!(
+        *storage.calls.lock().unwrap(),
+        sent,
+        "the dispatched tail was sent again although the remote holds it"
+    );
+    assert_eq!(vol.read(h, 0, 1000).await.unwrap(), pattern(1000));
+}
+
+/// M1: a lookup that cannot answer yet must not lead to sending the bytes again. The attempt
+/// stays dispatched, and a later pass asks again and settles the part.
+#[tokio::test]
+async fn an_unanswered_lookup_sends_nothing_and_a_later_pass_settles_the_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(LostAnswer::default());
+    storage.release.notify_one();
+    *storage.lookups_to_fail.lock().unwrap() = 1;
+    let vol = Volume::open(
+        &dir.path().join("vol"),
+        storage.clone(),
+        config(1024, 1 << 20),
+    )
+    .unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &pattern(1024)).await.unwrap();
+    vol.flush(h).unwrap();
+
+    let first = vol.process_next().await.unwrap().unwrap();
+    assert_ne!(
+        first.outcome,
+        UploadOutcome::Confirmed,
+        "the answer was lost"
+    );
+    let sent = *storage.calls.lock().unwrap();
+
+    let unanswered = vol.process_next().await.unwrap().unwrap();
+    assert_ne!(
+        unanswered.outcome,
+        UploadOutcome::Confirmed,
+        "no answer yet"
+    );
+    assert_eq!(
+        *storage.calls.lock().unwrap(),
+        sent,
+        "bytes were sent while the remote could not say whether it holds them"
+    );
+
+    let settled = vol.process_next().await.unwrap().unwrap();
+    assert_eq!(settled.outcome, UploadOutcome::Confirmed);
+    assert_eq!(*storage.calls.lock().unwrap(), sent);
+    assert_eq!(vol.read(h, 0, 1024).await.unwrap(), pattern(1024));
 }
 
 #[tokio::test]
