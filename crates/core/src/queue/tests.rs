@@ -262,7 +262,8 @@ fn after_a_reboot_a_failed_job_with_unsynced_data_is_unverified() {
     let f = fx(Duration::ZERO, 1);
     let a = f.queued("a", 1);
     f.q.claim_next().unwrap();
-    f.q.fail_attempt(a, &StorageError::permanent("bad")).unwrap();
+    f.q.fail_attempt(a, &StorageError::permanent("bad"))
+        .unwrap();
     assert_eq!(f.state(a), JobState::Failed);
     f.db.with(|c| {
         c.execute(

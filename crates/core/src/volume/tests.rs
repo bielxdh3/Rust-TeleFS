@@ -267,6 +267,30 @@ async fn a_cached_read_racing_an_eviction_and_a_refill_never_returns_invented_ze
     t.join().unwrap();
 }
 
+/// B5: a part that failed after its writer had returned waits in the window. Once the file has
+/// changed, that failure describes bytes no longer in the file: the next writer must not fail on it.
+#[tokio::test]
+async fn a_stale_spill_failure_is_not_handed_to_the_next_writer() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, b"abc").await.unwrap();
+    let id = v.stat("/f").unwrap().id;
+    let epoch = lock(&v.guard(id)).epoch;
+    lock(&v.spill_window(id).state).results.push_back((
+        Some(epoch),
+        Err(crate::error::CoreError::Storage(
+            crate::error::StorageError::permanent("old"),
+        )),
+    ));
+    v.write(h, 0, b"xyz").await.unwrap(); // the file changed after that part was cut
+    let got = v.spill_some(id, &[]).await;
+    assert!(
+        matches!(got, Ok(super::spill::Spilled::Superseded)),
+        "a stale failure reached the next writer"
+    );
+}
+
 /// F02: two writers that plan the same window at once must not start a part twice. The second
 /// one joins the upload lock the first one holds, so both plan before either reserves a part.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

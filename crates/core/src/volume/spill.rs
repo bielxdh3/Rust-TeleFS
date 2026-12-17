@@ -30,16 +30,17 @@ pub(super) struct SpillWindow {
     /// The node's upload lock, held by the parts in flight (each owns a clone): it is released
     /// when the last of them finishes, whoever waits on it.
     lock: Mutex<std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>>,
-    state: Mutex<WindowState>,
+    pub(super) state: Mutex<WindowState>,
     done: tokio::sync::Notify,
 }
 
 #[derive(Default)]
-struct WindowState {
+pub(super) struct WindowState {
     in_flight: HashSet<u64>,
     last_start: Option<Instant>,
     /// What finished parts reported, for the next writer that waits.
-    results: std::collections::VecDeque<Result<Spilled>>,
+    /// Each result with the epoch of the content its part was cut from (`None` for a cancel).
+    pub(super) results: std::collections::VecDeque<(Option<u64>, Result<Spilled>)>,
 }
 
 /// What one attempt to upload a part early did.
@@ -255,18 +256,20 @@ impl<S: RemoteStorage> Volume<S> {
             tokio::pin!(notified);
             notified.as_mut().enable();
             // a part that finished meanwhile already made room
-            if let Some(r) = lock(&window.state).results.pop_front() {
-                return r;
+            let popped = lock(&window.state).results.pop_front();
+            if let Some(r) = popped {
+                return self.fresh_result(id, r);
             }
             let next_start = self.top_up_window(id, keep, &window).await?;
-            {
+            let (popped, idle) = {
                 let mut state = lock(&window.state);
-                if let Some(r) = state.results.pop_front() {
-                    return r;
-                }
-                if state.in_flight.is_empty() {
-                    return Ok(Spilled::Nothing);
-                }
+                (state.results.pop_front(), state.in_flight.is_empty())
+            };
+            if let Some(r) = popped {
+                return self.fresh_result(id, r);
+            }
+            if idle {
+                return Ok(Spilled::Nothing);
             }
             match next_start {
                 Some(wait) => {
@@ -340,7 +343,7 @@ impl<S: RemoteStorage> Volume<S> {
                 {
                     let mut state = lock(&window.state);
                     state.in_flight.remove(&idx);
-                    state.results.push_back(r);
+                    state.results.push_back((Some(epoch), r));
                 }
                 window.done.notify_waiters();
                 drop(held);
@@ -401,7 +404,7 @@ impl<S: RemoteStorage> Volume<S> {
             let mut state = lock(&window.state);
             if !state.in_flight.is_empty() {
                 state.in_flight.clear();
-                state.results.push_back(Err(CoreError::Cancelled));
+                state.results.push_back((None, Err(CoreError::Cancelled)));
             }
             drop(state);
             window.done.notify_waiters();
@@ -430,7 +433,26 @@ impl<S: RemoteStorage> Volume<S> {
             > 0
     }
 
-    fn spill_window(&self, id: NodeId) -> Arc<SpillWindow> {
+    /// A finished part's result reaches a writer only while the file still has the content the
+    /// part was cut from. An older failure says nothing about the bytes now in the file, and
+    /// `Superseded` makes the writer plan again instead (B5).
+    fn fresh_result(
+        &self,
+        id: NodeId,
+        (epoch, r): (Option<u64>, Result<Spilled>),
+    ) -> Result<Spilled> {
+        let Some(epoch) = epoch else {
+            return r;
+        };
+        let guard = self.guard(id);
+        if lock(&guard).epoch == epoch {
+            r
+        } else {
+            Ok(Spilled::Superseded)
+        }
+    }
+
+    pub(super) fn spill_window(&self, id: NodeId) -> Arc<SpillWindow> {
         let mut map = lock(&self.inner.spill_windows);
         if map.len() > 4096 {
             map.retain(|_, w| Arc::strong_count(w) > 1);
