@@ -451,7 +451,7 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(last) = last_start else {
             return (1, None);
         };
-        let gap = Duration::from_millis(millis / max as u64);
+        let gap = Duration::from_millis((millis / max as u64).max(1));
         match gap.checked_sub(last.elapsed()) {
             Some(wait) if !wait.is_zero() => (0, Some(wait)),
             _ => (1, None),
