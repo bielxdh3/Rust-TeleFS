@@ -119,6 +119,61 @@ impl RemoteStorage for LostAnswer {
     }
 }
 
+/// Records the route of every put, then lets the wrapped remote take it.
+struct Routed {
+    inner: LostAnswer,
+    /// The route of every put, in order: `None` for the default route.
+    routes: Mutex<Vec<Option<String>>>,
+}
+
+impl RemoteStorage for Routed {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.inner.put_part(len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.routes.lock().unwrap().push(None);
+        self.inner.put_part_with_id(id, len, data).await
+    }
+
+    async fn put_part_with_id_to<R: AsyncRead + Send + Unpin>(
+        &self,
+        namespace: Option<String>,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        self.routes.lock().unwrap().push(namespace);
+        self.inner.put_part_with_id(id, len, data).await
+    }
+
+    async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        self.inner.resolve_part_upload(id).await
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        self.inner.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, remote: &RemoteRef) -> Result<(), StorageError> {
+        self.inner.delete(remote).await
+    }
+}
+
 fn journal_rows(root: &std::path::Path) -> i64 {
     rusqlite::Connection::open(root.join("catalog.db"))
         .unwrap()
@@ -407,6 +462,53 @@ async fn a_dispatched_tail_part_the_remote_holds_is_not_sent_again() {
         "the dispatched tail was sent again although the remote holds it"
     );
     assert_eq!(vol.read(h, 0, 1000).await.unwrap(), pattern(1000));
+}
+
+/// F05: a dispatched part whose geometry changed is sent again under the route of its file's
+/// folder, as the first put was. The default route is another channel, so a put there would
+/// land outside the folder.
+#[tokio::test]
+async fn a_dispatched_part_of_another_geometry_is_sent_under_its_folders_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(Routed {
+        inner: LostAnswer {
+            fail_before_reading: true,
+            ..Default::default()
+        },
+        routes: Mutex::default(),
+    });
+    storage.inner.release.notify_one();
+    let vol = Volume::open(&root, storage.clone(), config(1024, 1 << 20)).unwrap();
+    vol.mkdir("/dir").unwrap();
+    let h = vol.create("/dir/f").unwrap();
+    vol.write(h, 0, &pattern(1000)).await.unwrap();
+    vol.flush(h).unwrap();
+    let first = vol.process_next().await.unwrap().unwrap();
+    assert_ne!(
+        first.outcome,
+        UploadOutcome::Confirmed,
+        "the first put failed"
+    );
+    drop(vol);
+
+    // The part size changes between the runs, so the dispatched part no longer matches the plan.
+    let vol = Volume::open(&root, storage.clone(), config(512, 1 << 20)).unwrap();
+    let retry = vol.process_next().await.unwrap().unwrap();
+    assert_eq!(retry.outcome, UploadOutcome::Confirmed);
+    let h = vol.open_file("/dir/f").unwrap();
+    assert_eq!(vol.read(h, 0, 1000).await.unwrap(), pattern(1000));
+
+    let routes = storage.routes.lock().unwrap().clone();
+    let folder = routes.first().cloned().flatten();
+    assert!(
+        folder.is_some(),
+        "a file in a folder is put under the folder's route"
+    );
+    assert!(
+        routes.iter().all(|r| *r == folder),
+        "a put went to another route than the folder's: {routes:?}"
+    );
 }
 
 /// M1: a lookup that cannot answer yet must not lead to sending the bytes again. The attempt

@@ -1491,10 +1491,15 @@ impl<S: RemoteStorage> Volume<S> {
                     self.inner.queue.requeue(id)?;
                     return Ok(UploadOutcome::Cancelled);
                 }
-                let put =
-                    self.inner
-                        .storage
-                        .put_part_with_id(attempt.upload_id, remote_len, reader);
+                // Routed like the file's other puts, and resolved first: the remote may hold this
+                // dispatched part already (F05, M1).
+                let put = self.put_part_once(
+                    upload_namespace(&self.inner.catalog, &node)?,
+                    attempt.upload_id,
+                    remote_len,
+                    reader,
+                    true,
+                );
                 tokio::select! {
                     biased;
                     () = node_cancel.cancelled() => {
