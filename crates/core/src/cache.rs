@@ -20,6 +20,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+mod budget;
+pub use budget::RamBudget;
+
 /// Platform help for sparse cache files, supplied by the application (the core calls no OS
 /// API). Without it files are plain: gaps cost disk space on some file systems and released
 /// blocks keep their bytes on disk until the file goes away.
@@ -85,6 +88,8 @@ struct MemoryStaging {
     blocks: HashMap<(NodeId, u64), Vec<u8>>,
     bytes: u64,
     limit: u64,
+    /// The RAM shared with the other volumes, charged with `bytes` as well as `limit`.
+    budget: Option<Arc<RamBudget>>,
     stats: Arc<WriteBufferStats>,
 }
 
@@ -92,11 +97,12 @@ struct MemoryStaging {
 type CacheTestHook = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 impl MemoryStaging {
-    fn new(stats: Arc<WriteBufferStats>, limit: u64) -> Self {
+    fn new(stats: Arc<WriteBufferStats>, limit: u64, budget: Option<Arc<RamBudget>>) -> Self {
         Self {
             blocks: HashMap::new(),
             bytes: 0,
             limit,
+            budget,
             stats,
         }
     }
@@ -161,10 +167,27 @@ impl MemoryStaging {
         }
     }
 
+    /// Give `bytes` of this volume's blocks back: to its own count and to the shared budget.
+    fn release_bytes(&mut self, bytes: u64) {
+        self.bytes -= bytes;
+        if let Some(budget) = &self.budget {
+            budget.release(bytes);
+        }
+        self.stats.set_staging_bytes(self.bytes);
+    }
+
     fn remove_block(&mut self, key: (NodeId, u64)) {
         if let Some(block) = self.blocks.remove(&key) {
-            self.bytes -= block.capacity() as u64;
-            self.stats.set_staging_bytes(self.bytes);
+            self.release_bytes(block.capacity() as u64);
+        }
+    }
+}
+
+impl Drop for MemoryStaging {
+    /// The blocks go with the volume: their RAM is no longer held against the shared budget.
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.release(self.bytes);
         }
     }
 }
@@ -410,16 +433,37 @@ impl Cache {
     }
 
     /// Keep dirty write blocks in a bounded RAM store instead of the cache file.
-    pub(crate) fn with_memory_staging(mut self, stats: Arc<WriteBufferStats>) -> Self {
+    pub(crate) fn with_memory_staging(
+        mut self,
+        stats: Arc<WriteBufferStats>,
+        budget: Option<Arc<RamBudget>>,
+    ) -> Self {
         self.memory_staging = Some(Arc::new(Mutex::new(MemoryStaging::new(
             stats,
             self.staging_limit,
+            budget,
         ))));
         self
     }
 
     pub fn memory_staging_enabled(&self) -> bool {
         self.memory_staging.is_some()
+    }
+
+    /// Whether other volumes hold RAM that keeps `need` more bytes of this volume out of the
+    /// shared budget: a writer refused for room may then wait for their uploads, which free that
+    /// RAM, instead of failing. Not when this volume is at its own staging limit, since no other
+    /// volume's uploads free that.
+    pub(crate) fn ram_held_elsewhere(&self, need: u64) -> bool {
+        let Some(staging) = &self.memory_staging else {
+            return false;
+        };
+        let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+        let own_room = staging.bytes.saturating_add(need) <= staging.limit;
+        staging.budget.as_ref().is_some_and(|budget| {
+            let used = budget.used();
+            own_room && used > staging.bytes && used.saturating_add(need) > budget.limit()
+        })
     }
 
     pub fn memory_staging_stats(&self) -> (u64, u64) {
@@ -1109,7 +1153,8 @@ impl Cache {
         let residents = self.resident_all(node)?;
         let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
         self.test_hook("sync.staging_locked");
-        let mut projected = staging.bytes;
+        let before = staging.bytes;
+        let mut projected = before;
         for &block in &residents {
             let start = block * block_size;
             let len = block_size.min(size.saturating_sub(start)) as usize;
@@ -1126,19 +1171,34 @@ impl Cache {
                 return Err(CoreError::NoSpace);
             }
         }
-        for block in residents {
-            let start = block * block_size;
-            let len = block_size.min(size.saturating_sub(start)) as usize;
-            if len == 0 {
-                continue;
-            }
-            let key = (node, block);
-            if staging.blocks.contains_key(&key) || newly_resident.contains(&block) {
-                staging.set_block(key, len, None)?;
-            } else if let Some(file) = &file {
-                staging.set_block(key, len, Some(read_zero_filled(file, start, len)?))?;
-            }
+        // The shared budget takes the whole growth before any block moves, so a refusal leaves
+        // nothing half applied. What the blocks end up taking is settled once they have moved.
+        let reserved = projected.saturating_sub(before);
+        if let Some(budget) = &staging.budget
+            && !budget.reserve(reserved)
+        {
+            return Err(CoreError::NoSpace);
         }
+        let applied = (|| -> Result<()> {
+            for block in residents {
+                let start = block * block_size;
+                let len = block_size.min(size.saturating_sub(start)) as usize;
+                if len == 0 {
+                    continue;
+                }
+                let key = (node, block);
+                if staging.blocks.contains_key(&key) || newly_resident.contains(&block) {
+                    staging.set_block(key, len, None)?;
+                } else if let Some(file) = &file {
+                    staging.set_block(key, len, Some(read_zero_filled(file, start, len)?))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Some(budget) = &staging.budget {
+            budget.settle(staging.bytes as i64 - before as i64 - reserved as i64);
+        }
+        applied?;
         self.memory_peak_bytes
             .fetch_max(staging.bytes, Ordering::Relaxed);
         Ok(())
@@ -1449,8 +1509,8 @@ impl Cache {
                         let old_capacity = block.capacity() as u64;
                         block.truncate(new_len);
                         block.shrink_to_fit();
-                        staging.bytes -= old_capacity - block.capacity() as u64;
-                        staging.stats.set_staging_bytes(staging.bytes);
+                        let freed = old_capacity - block.capacity() as u64;
+                        staging.release_bytes(freed);
                     }
                 }
             }

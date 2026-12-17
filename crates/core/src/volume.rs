@@ -86,6 +86,9 @@ pub struct VolumeConfig {
     pub disk_free_reserve_percent: u8,
     /// How to read the free and total bytes of the cache folder's disk.
     pub free_space: Option<FreeSpace>,
+    /// RAM shared with the other volumes of the agent. A volume with RAM staging keeps its
+    /// blocks within it too, so volumes mounted together cannot hold more than its limit.
+    pub ram_budget: Option<Arc<crate::cache::RamBudget>>,
 }
 
 impl Default for VolumeConfig {
@@ -107,6 +110,7 @@ impl Default for VolumeConfig {
             boot_id: None,
             disk_free_reserve_percent: 0,
             free_space: None,
+            ram_budget: None,
         }
     }
 }
@@ -468,7 +472,7 @@ impl<S: RemoteStorage> Volume<S> {
             cache = cache.with_disk_reserve(cfg.disk_free_reserve_percent, space.clone());
         }
         if cfg.memory_staging {
-            cache = cache.with_memory_staging(write_buffer_stats.clone());
+            cache = cache.with_memory_staging(write_buffer_stats.clone(), cfg.ram_budget.clone());
         }
         if let Some(sparse) = &cfg.sparse {
             cache = cache.with_sparse_files(sparse.clone());
@@ -904,6 +908,7 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(()); // nothing to change: no download, no dirty data
         }
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
+        let need = data.len() as u64;
         for _ in 0..512 {
             self.ensure_not_quiesced()?;
             match self.write_step(id, offset, end, data)? {
@@ -914,11 +919,11 @@ impl<S: RemoteStorage> Volume<S> {
                     keep,
                 } => {
                     if self.fetch_blocks_or_quiesce(id, &blocks, epoch).await? == Fetched::NoRoom {
-                        self.make_room(id, &mut wait, &keep).await?;
+                        self.make_room(id, &mut wait, &keep, need).await?;
                     }
                 }
                 Step::NeedSpace { keep } => {
-                    self.make_room(id, &mut wait, &keep).await?;
+                    self.make_room(id, &mut wait, &keep, need).await?;
                 }
             }
         }
@@ -965,11 +970,11 @@ impl<S: RemoteStorage> Volume<S> {
                     keep,
                 } => {
                     if self.fetch_blocks_or_quiesce(id, &blocks, epoch).await? == Fetched::NoRoom {
-                        self.make_room(id, &mut wait, &keep).await?;
+                        self.make_room(id, &mut wait, &keep, 0).await?;
                     }
                 }
                 Step::NeedSpace { keep } => {
-                    self.make_room(id, &mut wait, &keep).await?;
+                    self.make_room(id, &mut wait, &keep, 0).await?;
                 }
             }
         }
