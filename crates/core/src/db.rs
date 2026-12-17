@@ -181,6 +181,16 @@ impl Db {
         self.durable_commits.load(Ordering::Relaxed)
     }
 
+    /// [`Db::tx_durable`] when `durable`, otherwise [`Db::tx`]: for a commit whose durability
+    /// depends on what the caller is about to discard.
+    pub fn tx_as<R>(&self, durable: bool, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+        if durable {
+            self.tx_durable(f)
+        } else {
+            self.tx(f)
+        }
+    }
+
     /// Like [`Db::tx`] but the commit is fsynced even in WAL/NORMAL mode (used by `flush`).
     pub fn tx_durable<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
         let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);

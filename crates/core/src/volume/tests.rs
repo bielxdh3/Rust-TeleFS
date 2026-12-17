@@ -315,6 +315,42 @@ async fn a_failure_of_bytes_no_write_touched_is_still_delivered() {
     );
 }
 
+/// F10: the publish that makes an upload's content the file's is committed durably before the
+/// cache copy of that content is dropped. A crash between the two must not leave the catalog on
+/// the old content with the new bytes already gone.
+#[tokio::test]
+async fn the_publish_is_durable_before_the_cache_copy_is_dropped() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false; // the cache copy goes right after the publish
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &[7u8; 500]).await.unwrap();
+    v.flush(h).unwrap();
+    let durable_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let verdict = Arc::new(Mutex::new(None::<bool>));
+    {
+        let (v2, before, verdict) = (v.clone(), durable_before.clone(), verdict.clone());
+        v.set_hook(move |point| {
+            let now = v2.inner.db.durable_commits();
+            match point {
+                "upload.publish" => before.store(now, std::sync::atomic::Ordering::SeqCst),
+                "upload.published" => {
+                    let grew = now > before.load(std::sync::atomic::Ordering::SeqCst);
+                    *lock(&verdict) = Some(grew);
+                }
+                _ => {}
+            }
+        });
+    }
+    let report = v.process_next().await.unwrap().unwrap();
+    assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    assert_eq!(
+        *lock(&verdict),
+        Some(true),
+        "the publish was not committed durably before the cache copy was dropped"
+    );
+}
+
 /// F02: two writers that plan the same window at once must not start a part twice. The second
 /// one joins the upload lock the first one holds, so both plan before either reserves a part.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

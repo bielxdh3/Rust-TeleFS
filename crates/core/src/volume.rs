@@ -1754,7 +1754,13 @@ impl<S: RemoteStorage> Volume<S> {
             drop(st);
             return self.superseded(id);
         }
-        self.inner.db.tx(|c| {
+        // The cache copy is dropped right after the publish when no clean copy is kept, so the
+        // publish must be on disk first (F10). Otherwise a lost publish leaves the bytes cached
+        // and queued, and a plain commit is enough.
+        let discards_cache =
+            !self.inner.cache.read_cache_enabled() || self.inner.cache.memory_staging_enabled();
+        self.hook("upload.publish");
+        self.inner.db.tx_as(discards_cache, |c| {
             // shorter than a previous attempt: parts past the end are garbage
             c.execute(
                 "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND state = 'staged' AND idx >= ?3",
@@ -1762,6 +1768,7 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             publish(c, id, node.version, size, nparts as u32)
         })?;
+        self.hook("upload.published");
         st.staged = false;
         st.unsynced = false;
         if !self.inner.cache.read_cache_enabled() || self.inner.cache.memory_staging_enabled() {
