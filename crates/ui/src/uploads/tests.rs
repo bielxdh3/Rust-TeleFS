@@ -339,6 +339,27 @@ fn a_retry_never_moves_upload_progress_backwards_until_a_new_publication() {
 }
 
 #[test]
+fn a_new_publication_after_cancel_starts_fresh_progress() {
+    let key = ("d1".to_owned(), 7);
+    let mut state = UploadsState::default();
+    let mut sending = file(UploadFileState::Sending);
+    sending.bytes_sent = 100;
+    state.update(vec![drive("d1", vec![sending.clone()])], 1_000);
+
+    let mut cancelled = sending;
+    cancelled.state = UploadFileState::Cancelled;
+    state.update(vec![drive("d1", vec![cancelled])], 2_000);
+
+    let mut restarted = file(UploadFileState::Sending);
+    restarted.publication_id = [2; 16];
+    restarted.bytes_sent = 20;
+    state.update(vec![drive("d1", vec![restarted])], 3_000);
+
+    assert_eq!(percent(state.files.get(&key).expect("restarted upload")), 2);
+    assert_eq!(state.real_progress.get(&key), Some(&([2; 16], 20)));
+}
+
+#[test]
 fn finished_uploads_stay_only_for_this_session_or_for_ten_minutes() {
     let mut state = UploadsState::default();
     let start = 1_000_000;

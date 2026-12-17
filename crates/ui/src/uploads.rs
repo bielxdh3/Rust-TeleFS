@@ -219,7 +219,9 @@ impl UploadsState {
                     if file.started_at_ms.is_none() {
                         file.started_at_ms = previous.started_at_ms;
                     }
-                    if previous.state == UploadFileState::Cancelled {
+                    if previous.state == UploadFileState::Cancelled
+                        && previous.publication_id == file.publication_id
+                    {
                         file = previous.clone();
                         preserve_cancelled = true;
                     }
