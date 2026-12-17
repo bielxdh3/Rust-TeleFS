@@ -126,6 +126,100 @@ fn journal_rows(root: &std::path::Path) -> i64 {
         .unwrap()
 }
 
+fn staged_rows(root: &std::path::Path) -> i64 {
+    rusqlite::Connection::open(root.join("catalog.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM parts WHERE state = 'staged'", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// Reads a part's whole stream, then holds its answer until released: a write can reach those
+/// bytes after the last one was read, while the put is still in flight.
+#[derive(Default)]
+struct HeldAnswer {
+    stored: Mutex<HashMap<String, Vec<u8>>>,
+    entered: Notify,
+    release: Notify,
+}
+
+impl RemoteStorage for HeldAnswer {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let id = UploadId::new_random().map_err(|e| StorageError::permanent(e.to_string()))?;
+        self.put_part_with_id(id, len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        _id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, StorageError> {
+        let mut bytes = Vec::new();
+        data.take(len)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| StorageError::transient(e.to_string()))?;
+        self.entered.notify_one();
+        self.release.notified().await;
+        let mut stored = self.stored.lock().unwrap();
+        let remote = RemoteRef(format!("held-{}", stored.len() + 1));
+        stored.insert(remote.0.clone(), bytes);
+        Ok(remote)
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, StorageError> {
+        let stored = self.stored.lock().unwrap();
+        let data = stored
+            .get(&r.0)
+            .ok_or_else(|| StorageError::permanent("part not found"))?;
+        Ok(data[offset as usize..(offset + len) as usize].to_vec())
+    }
+
+    async fn delete(&self, remote: &RemoteRef) -> Result<(), StorageError> {
+        self.stored.lock().unwrap().remove(&remote.0);
+        Ok(())
+    }
+}
+
+/// F14: a put whose bytes were all read is overtaken by a write to them before its answer
+/// comes back. The copy is stale: it must not be recorded as staged, where the next upload
+/// would take it for the new content.
+#[tokio::test]
+async fn a_part_overtaken_after_its_last_byte_leaves_no_staged_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(HeldAnswer::default());
+    let vol = Volume::open(&root, storage.clone(), config(1024, 1 << 20)).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &pattern(500)).await.unwrap();
+    vol.flush(h).unwrap();
+    let uploader = {
+        let vol = vol.clone();
+        tokio::spawn(async move { vol.process_next().await })
+    };
+    tokio::time::timeout(Duration::from_secs(20), storage.entered.notified())
+        .await
+        .expect("the part was read");
+    vol.write(h, 5, &[0xEE]).await.unwrap(); // a byte the part carries is replaced
+    storage.release.notify_one();
+    let report = uploader.await.unwrap().unwrap().unwrap();
+    assert_ne!(report.outcome, UploadOutcome::Confirmed);
+    assert_eq!(
+        staged_rows(&root),
+        0,
+        "a copy cut before the write was recorded as staged"
+    );
+}
+
 /// Upload a one-part file; while its put is held, change the part; then let the put fail.
 async fn change_during_failing_put(
     storage: Arc<LostAnswer>,

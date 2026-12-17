@@ -1705,14 +1705,19 @@ impl<S: RemoteStorage> Volume<S> {
             if h.read != remote_len {
                 return Err(CoreError::Integrity("the part stream ended early".into()));
             }
+            // A write that reached these bytes while the put was in flight made the copy stale:
+            // it is recorded as garbage, never staged, so no later upload can take it (F14).
+            let stale = lock(&guard).changed(epoch0, offset, offset + len);
             self.inner.db.tx(|c| {
                 c.execute(
                     "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
                     (id as i64, target as i64, idx),
                 )?;
+                let state = if stale { "obsolete" } else { "staged" };
+                let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
                 c.execute(
-                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged', ?8, ?9, ?10)",
+                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                     (
                         id as i64,
                         target as i64,
@@ -1721,9 +1726,11 @@ impl<S: RemoteStorage> Volume<S> {
                         len as i64,
                         h.whole.as_slice(),
                         remote.0,
+                        state,
                         bs as i64,
                         h.block_bytes(),
                         overhead as i64,
+                        at,
                     ),
                 )?;
                 c.execute(
@@ -1732,6 +1739,9 @@ impl<S: RemoteStorage> Volume<S> {
                 )?;
                 Ok(())
             })?;
+            if stale {
+                return self.superseded(id);
+            }
         }
 
         if token.is_cancelled() {
