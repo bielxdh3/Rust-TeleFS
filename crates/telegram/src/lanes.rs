@@ -1,6 +1,7 @@
 //! Upload connection selection, parking, and adaptive concurrency.
 
 use crate::error::TgError;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ pub const CHUNK_STALL_FLOOR: Duration = Duration::from_secs(5);
 const CHUNK_STALL_INITIAL: Duration = Duration::from_secs(20);
 /// Bound the retry delay when the observed round trip is unusually slow or noisy.
 pub const CHUNK_STALL_CEILING: Duration = Duration::from_secs(120);
+const RTT_HISTORY: usize = 256;
 
 /// A full upload chunk.
 const FULL_CHUNK: usize = 512 * 1024;
@@ -68,6 +70,7 @@ struct ProgressState {
     in_flight: usize,
     last_answer: Instant,
     round_trip_time: Option<Duration>,
+    round_trips: VecDeque<Duration>,
 }
 
 impl Default for Progress {
@@ -77,6 +80,7 @@ impl Default for Progress {
                 in_flight: 0,
                 last_answer: now(),
                 round_trip_time: None,
+                round_trips: VecDeque::new(),
             }),
         }
     }
@@ -102,11 +106,35 @@ impl Progress {
         state.round_trip_time = Some(state.round_trip_time.map_or(round_trip_time, |current| {
             current.saturating_mul(7).saturating_add(round_trip_time) / 8
         }));
+        if state.round_trips.len() == RTT_HISTORY {
+            state.round_trips.pop_front();
+        }
+        state.round_trips.push_back(round_trip_time);
     }
 
     fn round_trip_time(&self) -> Option<Duration> {
         self.lock().round_trip_time
     }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.lock().in_flight
+    }
+
+    pub(crate) fn take_round_trip_samples(&self) -> Vec<Duration> {
+        self.lock().round_trips.drain(..).collect()
+    }
+}
+
+pub(crate) fn percentiles(samples: &mut [Duration]) -> Option<(Duration, Duration)> {
+    if samples.is_empty() {
+        return None;
+    }
+    samples.sort_unstable();
+    let at = |percent: usize| {
+        let rank = (samples.len() * percent).div_ceil(100).saturating_sub(1);
+        samples[rank.min(samples.len() - 1)]
+    };
+    Some((at(50), at(95)))
 }
 
 /// Wait for `fut`, the answer of one request on `progress`'s path. `None` when the request is
@@ -328,8 +356,8 @@ impl LaneBoard {
 }
 
 #[derive(Default)]
-struct Window {
-    started: Option<Instant>,
+struct ChunkBatch {
+    first_started: Option<Instant>,
     bytes: u64,
     samples: usize,
 }
@@ -337,9 +365,9 @@ struct Window {
 struct ControllerState {
     connections: usize,
     last_throughput: Option<f64>,
-    window: Window,
-    /// Connections and bytes per second of the last clean window that ended at the cap.
-    cap_window: Option<(usize, f64)>,
+    batch: ChunkBatch,
+    /// Connections and bytes per second of the last sample batch that ended at the cap.
+    cap_batch: Option<(usize, f64)>,
     /// No growth before this instant (set by a failure).
     no_growth_until: Option<Instant>,
     /// When the pool was last cut.
@@ -358,8 +386,8 @@ impl Default for UploadController {
             state: Mutex::new(ControllerState {
                 connections: INITIAL_UPLOAD_CONNECTIONS,
                 last_throughput: None,
-                window: Window::default(),
-                cap_window: None,
+                batch: ChunkBatch::default(),
+                cap_batch: None,
                 no_growth_until: None,
                 last_decrease: None,
             }),
@@ -380,7 +408,7 @@ impl UploadController {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.connections = connections.clamp(MIN_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS);
         state.last_throughput = None;
-        state.window = Window::default();
+        state.batch = ChunkBatch::default();
         self.lowest.store(state.connections, Ordering::Relaxed);
     }
 
@@ -388,17 +416,17 @@ impl UploadController {
         self.lowest.load(Ordering::Relaxed)
     }
 
-    /// The last clean window that ended with the pool at its cap, reported once when taken.
-    pub fn take_cap_window(&self) -> Option<(usize, f64)> {
+    /// The last fixed-size chunk batch that ended with the pool at its cap, reported once.
+    pub fn take_cap_batch(&self) -> Option<(usize, f64)> {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .cap_window
+            .cap_batch
             .take()
     }
 
-    /// Record one successful chunk. A clean window grows by one only when its measured
-    /// throughput exceeds the previous clean window.
+    /// Record one successful chunk. Each fixed-size sample batch can grow the pool only when its
+    /// measured throughput exceeds the previous batch.
     pub fn succeeded(
         &self,
         bytes: usize,
@@ -407,28 +435,28 @@ impl UploadController {
     ) -> Option<(usize, usize)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let target_samples = state.connections * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART;
-        let window = &mut state.window;
-        if window.samples == 0 || window.started.is_some_and(|old| started < old) {
-            window.started = Some(started);
+        let batch = &mut state.batch;
+        if batch.samples == 0 || batch.first_started.is_some_and(|old| started < old) {
+            batch.first_started = Some(started);
         }
-        window.bytes = window.bytes.saturating_add(bytes as u64);
-        window.samples += 1;
-        if window.samples < target_samples {
+        batch.bytes = batch.bytes.saturating_add(bytes as u64);
+        batch.samples += 1;
+        if batch.samples < target_samples {
             return None;
         }
 
         let elapsed = finished
-            .saturating_duration_since(window.started.unwrap_or(finished))
+            .saturating_duration_since(batch.first_started.unwrap_or(finished))
             .max(Duration::from_millis(1));
-        let throughput = window.bytes as f64 / elapsed.as_secs_f64();
+        let throughput = batch.bytes as f64 / elapsed.as_secs_f64();
         let rising = state
             .last_throughput
             .is_none_or(|previous| throughput > previous * 1.01);
         state.last_throughput = Some(throughput);
         if state.connections >= MAX_UPLOAD_CONNECTIONS {
-            state.cap_window = Some((state.connections, throughput));
+            state.cap_batch = Some((state.connections, throughput));
         }
-        state.window = Window::default();
+        state.batch = ChunkBatch::default();
 
         let cooling_down = state.no_growth_until.is_some_and(|until| finished < until);
         if rising && !cooling_down && state.connections < MAX_UPLOAD_CONNECTIONS {
@@ -441,7 +469,7 @@ impl UploadController {
 
     /// A connection reset, EOF, or FLOOD_WAIT cuts concurrency in half (once per burst, never below
     /// two), clears the partial
-    /// clean-throughput window and stops growth for `GROWTH_COOLDOWN`.
+    /// partial chunk batch and stops growth for `GROWTH_COOLDOWN`.
     pub fn failed(&self) -> Option<(usize, usize)> {
         self.failed_at(now())
     }
@@ -451,7 +479,7 @@ impl UploadController {
         state.no_growth_until = Some(now + GROWTH_COOLDOWN);
         let old = state.connections;
         let new = (old / 2).max(FAILURE_FLOOR).min(old);
-        state.window = Window::default();
+        state.batch = ChunkBatch::default();
         state.last_throughput = None;
         let same_burst = state
             .last_decrease

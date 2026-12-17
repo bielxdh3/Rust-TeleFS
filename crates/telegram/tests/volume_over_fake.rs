@@ -10,6 +10,7 @@ use telefs_core::storage::{RemoteRef, RemoteStorage, UploadId};
 use telefs_core::volume::{ImportOptions, UploadOutcome, Volume, VolumeConfig};
 use telefs_telegram::storage::{MARKER_LOOKUPS, StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
+use telefs_telegram::transport::Transport;
 use tokio_util::sync::CancellationToken;
 
 /// Counts the parts on the network (one per volume-level upload), so a test can see whether
@@ -124,6 +125,171 @@ async fn files_survive_a_cold_restart_through_the_telegram_storage() {
         t.file_requests()
             .iter()
             .all(|(o, l, _)| o % 524_288 == 0 && *l == 524_288)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn drive_write_path_saturates_the_modeled_eight_connection_uplink() {
+    const MIB: usize = 1 << 20;
+    const CHUNK: usize = 512 * 1024;
+    const PART: usize = 64 * CHUNK;
+    const PARTS: usize = 8;
+    const SIZE: usize = PART * PARTS;
+    const BUFFER: u64 = 512 << 20;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    let ch = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    t.set_upload_connections(8);
+    t.set_latency(Duration::from_millis(650));
+    t.set_connection_cap(8, 2_812_500); // 180 Mbit/s total, shared across eight connections.
+    let storage = Arc::new(TelegramStorage::new(
+        t.clone(),
+        ch,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    ));
+    let volume = Volume::open(
+        &dir.path().join("vol"),
+        storage,
+        VolumeConfig {
+            cache_limit: BUFFER,
+            staging_limit: Some(BUFFER),
+            memory_staging: true,
+            part_size: PART as u64,
+            max_remote_concurrency: 8,
+            ram_budget: Some(telefs_core::cache::RamBudget::new(BUFFER)),
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = volume.create("/drive-write.bin").unwrap();
+    let write = vec![0x5a; MIB];
+    for offset in (0..SIZE).step_by(MIB) {
+        volume.write(handle, offset as u64, &write).await.unwrap();
+    }
+    assert_eq!(volume.memory_staging_stats().0, SIZE as u64);
+    assert!(volume.write_buffer_stats().1 <= BUFFER);
+    volume.close(handle).unwrap();
+
+    let started = tokio::time::Instant::now();
+    let reports = volume.run_uploads(2).await.unwrap();
+    let elapsed = started.elapsed();
+    let bytes_per_second = t.saved_bytes() as f64 / elapsed.as_secs_f64();
+    let window_ceiling = CHUNK as f64 * 8.0 * 8.0 / 0.650;
+    eprintln!(
+        "drive WRITE model: chunk={} B, in-flight/connection=8, connections=8, RTT=650 ms, BDP ceiling={:.1} MB/s, link cap=22.5 MB/s, measured={:.1} MB/s, peak chunks={}",
+        CHUNK,
+        window_ceiling / 1_000_000.0,
+        bytes_per_second / 1_000_000.0,
+        t.max_upload_chunks_in_flight()
+    );
+
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed)
+    );
+    assert_eq!(t.saved_bytes(), SIZE as u64);
+    assert_eq!(
+        t.max_upload_chunks_in_flight(),
+        64,
+        "eight 32 MiB parts should expose eight in-flight chunks on each of eight connections"
+    );
+    assert!(
+        bytes_per_second >= 18_000_000.0,
+        "the modeled 22.5 MB/s uplink only carried {:.1} MB/s in {elapsed:?}",
+        bytes_per_second / 1_000_000.0
+    );
+    let stats = t.upload_stats();
+    assert_eq!(stats.confirmed_bytes, SIZE as u64);
+    assert_eq!(stats.chunks_in_flight, 0);
+    assert_eq!(stats.busy_connections, 0);
+    assert_eq!(stats.total_connections, 8);
+    assert!(stats.median_chunk_rtt > Duration::ZERO);
+    assert!(stats.p95_chunk_rtt >= stats.median_chunk_rtt);
+    assert_eq!(
+        volume.stats().unwrap().storage.local_write_staging_bytes,
+        0,
+        "RAM staging must not write dirty file bytes to disk"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_drive_part_is_limited_by_one_chunk_per_connection_rtt() {
+    const MIB: usize = 1 << 20;
+    const CHUNK: usize = 512 * 1024;
+    const PART: usize = 64 * CHUNK;
+    const BUFFER: u64 = 64 << 20;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    let ch = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    t.set_upload_connections(8);
+    t.set_latency(Duration::from_millis(500));
+    t.set_connection_cap(8, 2_812_500);
+    let storage = Arc::new(TelegramStorage::new(
+        t.clone(),
+        ch,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    ));
+    let volume = Volume::open(
+        &dir.path().join("vol"),
+        storage,
+        VolumeConfig {
+            cache_limit: BUFFER,
+            staging_limit: Some(BUFFER),
+            memory_staging: true,
+            part_size: PART as u64,
+            max_remote_concurrency: 1,
+            ram_budget: Some(telefs_core::cache::RamBudget::new(BUFFER)),
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = volume.create("/one-part.bin").unwrap();
+    let write = vec![0x31; MIB];
+    for offset in (0..PART).step_by(MIB) {
+        volume.write(handle, offset as u64, &write).await.unwrap();
+    }
+    volume.close(handle).unwrap();
+
+    let started = tokio::time::Instant::now();
+    let reports = volume.run_uploads(1).await.unwrap();
+    let elapsed = started.elapsed();
+    let bytes_per_second = t.saved_bytes() as f64 / elapsed.as_secs_f64();
+    let stats = t.upload_stats();
+    let one_chunk_window = CHUNK as f64 * 8.0 / stats.median_chunk_rtt.as_secs_f64();
+
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed)
+    );
+    assert_eq!(t.max_upload_chunks_in_flight(), 8);
+    assert!(
+        (5_500_000.0..=6_500_000.0).contains(&bytes_per_second),
+        "one in-flight chunk per connection carried {:.1} MB/s in {elapsed:?}",
+        bytes_per_second / 1_000_000.0
+    );
+    assert!(
+        bytes_per_second <= one_chunk_window * 1.05,
+        "measured rate {:.1} MB/s exceeded the one-chunk BDP ceiling {:.1} MB/s",
+        bytes_per_second / 1_000_000.0,
+        one_chunk_window / 1_000_000.0
+    );
+    eprintln!(
+        "single-part drive WRITE: chunk={} B, in-flight/connection=1, connections=8, median RTT={:.0} ms, BDP ceiling={:.2} MB/s, measured={:.2} MB/s",
+        CHUNK,
+        stats.median_chunk_rtt.as_secs_f64() * 1000.0,
+        one_chunk_window / 1_000_000.0,
+        bytes_per_second / 1_000_000.0
+    );
+    assert_eq!(
+        volume.stats().unwrap().storage.local_write_staging_bytes,
+        0,
+        "RAM staging must not write dirty file bytes to disk"
     );
 }
 
