@@ -168,6 +168,24 @@ fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Handle, is_dir: bool) -> *m
     })
 }
 
+/// Pairs a freshly opened handle with its metadata, for the callbacks that open a file and then
+/// need its node. When the metadata cannot be read the handle is closed here: nothing else knows
+/// about it yet, so it would otherwise stay open in core with no WinFsp context to release it.
+fn open_with_node(
+    opened: Result<Handle, CoreError>,
+    mut stat: impl FnMut(Handle) -> Result<Node, CoreError>,
+    mut close: impl FnMut(Handle),
+) -> Result<(Handle, Node), CoreError> {
+    let handle = opened?;
+    match stat(handle) {
+        Ok(node) => Ok((handle, node)),
+        Err(error) => {
+            close(handle);
+            Err(error)
+        }
+    }
+}
+
 fn current_info<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<FileInfo, CoreError> {
     let node = if c.is_dir {
         sh.vol.stat_id(sh.vol.node_id(c.handle)?)?
@@ -287,10 +305,13 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                 Err(e) => status::status_of_for_create(e.kind()),
             }
         } else {
-            let made = sh
-                .vol
-                .create(&path)
-                .and_then(|h| sh.vol.fstat(h).map(|n| (h, n)));
+            let made = open_with_node(
+                sh.vol.create(&path),
+                |h| sh.vol.fstat(h),
+                |h| {
+                    let _ = sh.vol.close(h);
+                },
+            );
             match made {
                 Ok((h, _)) => {
                     if attrs & translate::FILE_ATTRIBUTE_READONLY != 0
@@ -358,11 +379,13 @@ unsafe extern "C" fn open<S: RemoteStorage>(
         if node.readonly && requests_write_access(access) {
             return w::STATUS_ACCESS_DENIED;
         }
-        match sh
-            .vol
-            .open_file(&path)
-            .and_then(|h| sh.vol.fstat(h).map(|n| (h, n)))
-        {
+        match open_with_node(
+            sh.vol.open_file(&path),
+            |h| sh.vol.fstat(h),
+            |h| {
+                let _ = sh.vol.close(h);
+            },
+        ) {
             Ok((h, n)) => {
                 *fi = info_of(&n);
                 *out_ctx = new_ctx(sh, h, false);
@@ -822,5 +845,65 @@ mod tests {
         assert!(volume.fstat(handle).is_err());
         assert_eq!(open_count.load(Ordering::SeqCst), 0);
         assert_eq!(deleted_buffers.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_handle_whose_metadata_cannot_be_read_is_closed_before_the_error_returns() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = Volume::open(
+            &root.path().join("vol"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        volume.mkdir("/dir").unwrap();
+        let handle = volume.open_dir("/dir").unwrap();
+        let closed = std::cell::RefCell::new(Vec::new());
+
+        let failed = open_with_node(
+            Ok(handle),
+            |_| Err(CoreError::NotFound),
+            |h| closed.borrow_mut().push(h),
+        );
+
+        assert!(matches!(failed, Err(CoreError::NotFound)));
+        assert_eq!(
+            *closed.borrow(),
+            vec![handle],
+            "the handle outlived the failed open"
+        );
+    }
+
+    #[test]
+    fn a_failed_open_has_no_handle_to_close_and_a_good_one_is_kept_open() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = Volume::open(
+            &root.path().join("vol"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        volume.mkdir("/dir").unwrap();
+        let handle = volume.open_dir("/dir").unwrap();
+        let closed = std::cell::Cell::new(0_u32);
+
+        let none = open_with_node(
+            Err(CoreError::NotFound),
+            |h| volume.fstat(h),
+            |_| closed.set(closed.get() + 1),
+        );
+        assert!(matches!(none, Err(CoreError::NotFound)));
+        assert_eq!(closed.get(), 0);
+
+        let (kept, node) = open_with_node(
+            Ok(handle),
+            |h| volume.fstat(h),
+            |_| closed.set(closed.get() + 1),
+        )
+        .unwrap();
+        assert_eq!(kept, handle);
+        assert_eq!(node.kind, NodeKind::Dir);
+        assert_eq!(closed.get(), 0);
+        volume.close(handle).unwrap();
     }
 }
