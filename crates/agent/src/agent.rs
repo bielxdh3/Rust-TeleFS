@@ -203,6 +203,9 @@ struct Running<T: Transport> {
     storage_cancel: Option<CancellationToken>,
     tasks: Vec<JoinHandle<()>>,
     last_error: Option<String>,
+    /// The volume was opened with the RAM write buffer: its unsaved edits may be saved by upload
+    /// only, so a stop must never write them to disk.
+    ram_buffer: bool,
     /// Set (under this lock) when the drive leaves the registry: a request that looked the drive
     /// up before that must not bring it back to life.
     removed: bool,
@@ -1046,6 +1049,7 @@ impl<T: Transport> Running<T> {
             storage_cancel: None,
             tasks: Vec::new(),
             last_error: None,
+            ram_buffer: false,
             removed: false,
         }
     }
@@ -1759,6 +1763,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let key = run.key.clone();
         let st = storage.clone();
+        let ram_buffer = cfg.memory_staging;
         let volume = tokio::task::spawn_blocking(move || match &key {
             Some(k) => Volume::open_encrypted(&root, Arc::new(st), cfg, k),
             None => Volume::open(&root, Arc::new(st), cfg),
@@ -1800,6 +1805,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             d.snapshot_interval.subscribe(),
         );
         run.volume = Some(volume);
+        run.ram_buffer = ram_buffer;
         run.storage = Some(storage);
         run.mount = Some(mount);
         run.cancel = Some(cancel);
@@ -1990,33 +1996,71 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .min(Duration::from_millis(500));
             // parts a writer left on the network finish or stop before the RAM writes are saved
             vol.stop_part_uploads(upload_budget).await;
-            let upload_budget = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(500));
-            let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
-            let volume = vol.clone();
-            let spill =
-                tokio::task::spawn_blocking(move || volume.persist_pending_writes_to_disk()).await;
-            match spill {
-                Ok(Ok(bytes)) => {
-                    if bytes > 0 {
-                        tracing::info!("saved {bytes} pending RAM bytes to disk before unmount");
+            if run.ram_buffer {
+                // The RAM buffer never reaches the disk: its edits are saved by upload alone, so the
+                // stop waits for the uploads within its budget and otherwise is refused. A drain still
+                // running at the deadline is cancelled, which requeues its jobs; it is kept and awaited
+                // by the next stop instead of being dropped mid-job (that would leave a job claimed).
+                let budget = deadline.saturating_duration_since(Instant::now());
+                let token = CancellationToken::new();
+                let drain_vol = vol.clone();
+                let drain_token = token.clone();
+                let mut drain = tokio::spawn(async move {
+                    let _ = drain_vol.run_uploads_cancellable(2, &drain_token).await;
+                });
+                let mut kept = None;
+                if tokio::time::timeout(budget, &mut drain).await.is_err() {
+                    token.cancel();
+                    kept = Some(drain);
+                }
+                // Unknown is treated as unsaved: the stop must never drop edits it cannot see.
+                let unsaved = match vol.stats() {
+                    Ok(stats) => stats.queue.pending_bytes > 0 || stats.queue.failed_bytes > 0,
+                    Err(_) => true,
+                };
+                if let Some(drain) = kept {
+                    run.tasks.push(drain);
+                }
+                if unsaved {
+                    let message = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.".to_owned();
+                    run.last_error = Some(message.clone());
+                    return Stop::Blocked(message);
+                }
+                run.last_error = None;
+            } else {
+                let upload_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500));
+                let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
+                let volume = vol.clone();
+                let spill =
+                    tokio::task::spawn_blocking(move || volume.persist_pending_writes_to_disk())
+                        .await;
+                match spill {
+                    Ok(Ok(bytes)) => {
+                        if bytes > 0 {
+                            tracing::info!(
+                                "saved {bytes} pending RAM bytes to disk before unmount"
+                            );
+                        }
+                        run.last_error = None;
                     }
-                    run.last_error = None;
-                }
-                Ok(Err(error)) => {
-                    tracing::error!("could not save pending RAM writes before unmount: {error}");
-                    let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
-                    run.last_error = Some(message.clone());
-                    return Stop::Blocked(message);
-                }
-                Err(error) => {
-                    tracing::error!(
-                        "could not finish saving pending RAM writes before unmount: {error}"
-                    );
-                    let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
-                    run.last_error = Some(message.clone());
-                    return Stop::Blocked(message);
+                    Ok(Err(error)) => {
+                        tracing::error!(
+                            "could not save pending RAM writes before unmount: {error}"
+                        );
+                        let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
+                        run.last_error = Some(message.clone());
+                        return Stop::Blocked(message);
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            "could not finish saving pending RAM writes before unmount: {error}"
+                        );
+                        let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
+                        run.last_error = Some(message.clone());
+                        return Stop::Blocked(message);
+                    }
                 }
             }
             run.volume = None;

@@ -1,6 +1,7 @@
 //! Agent lifecycle against `FakeTransport` and a fake mounter: nothing is mounted, no network.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -302,23 +303,92 @@ async fn write_mode_request_configures_the_next_mounted_volume() {
     volume.close(handle).unwrap();
 }
 
+/// Holds every upload call until [`release_uploads`]: the RAM edits stay unsaved meanwhile.
+fn hold_uploads(transport: &FakeTransport) {
+    transport.close_gate("save_file_part");
+    transport.close_gate("send_document");
+}
+
+fn release_uploads(transport: &FakeTransport) {
+    transport.open_gate("save_file_part");
+    transport.open_gate("send_document");
+}
+
+/// A stop budget short enough that a refused unmount answers within the test's time.
+fn short_stop() -> Timings {
+    Timings {
+        shutdown_timeout: Duration::from_millis(400),
+        ..fast()
+    }
+}
+
+/// The folder a disk write would use for a drive: a RAM-buffer stop must leave it empty.
+fn cache_folder(fx: &Fx, drive: &str) -> PathBuf {
+    fx.paths.drive_dir(drive).join("vol").join("cache")
+}
+
+/// Every file below `dir` (none when the folder does not exist).
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(folder) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
 #[tokio::test]
 async fn manual_unmount_keeps_queued_ram_writes_when_telegram_is_unavailable() {
-    let fx =
-        fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
-            .await;
+    let fx = fixture_with_write_settings(
+        short_stop(),
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
     let drive = add(&fx.agent, "RAM writes offline", "X:").await;
     mount(&fx.agent, &drive.id).await;
-    fx.transport
-        .fail_next("save_file_part", 100, TgError::Io("offline".into()));
-    fx.transport
-        .fail_next("send_document", 100, TgError::Io("offline".into()));
+    hold_uploads(&fx.transport);
 
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     let data = vec![0x6d; 128 << 10];
     write_file(&volume, "/pending.bin", &data).await;
     assert!(volume.memory_staging_stats().0 > 0);
 
+    let refused = fx
+        .agent
+        .handle(RequestBody::Unmount {
+            drive: drive.id.clone(),
+        })
+        .await;
+    assert!(
+        matches!(
+            refused,
+            Err(ErrorBody {
+                code: ErrorCode::Conflict,
+                ..
+            })
+        ),
+        "an unmount must not finish while its RAM edits are unsaved: {refused:?}"
+    );
+    assert!(
+        volume.memory_staging_stats().0 > 0,
+        "the refused unmount must keep the edits in RAM"
+    );
+    assert!(
+        files_under(&cache_folder(&fx, &drive.id)).is_empty(),
+        "RAM edits must not reach the disk"
+    );
+
+    release_uploads(&fx.transport);
     let unmounted = ok(
         &fx.agent,
         RequestBody::Unmount {
@@ -327,37 +397,66 @@ async fn manual_unmount_keeps_queued_ram_writes_when_telegram_is_unavailable() {
     )
     .await;
     assert!(matches!(unmounted, ResponseBody::Drive(_)));
+    assert!(
+        remote_contains(&fx, &data),
+        "the edits must be uploaded before the unmount completes"
+    );
 
     mount(&fx.agent, &drive.id).await;
     let remounted = fx.mounter.mounted.lock().unwrap().last().unwrap().1.clone();
     let handle = remounted.open_file("/pending.bin").unwrap();
-    assert!(
-        remounted.read(handle, 0, data.len()).await.unwrap() == data,
-        "normal unmount must preserve queued RAM writes when Telegram is unavailable"
-    );
+    assert!(remounted.read(handle, 0, data.len()).await.unwrap() == data);
     fx.agent.shutdown().await;
 }
 
 #[tokio::test]
-async fn graceful_shutdown_spills_pending_ram_writes_before_the_process_exits() {
-    let fx =
-        fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
-            .await;
+async fn graceful_shutdown_waits_for_pending_ram_writes_and_never_spills_them() {
+    let fx = fixture_with_write_settings(
+        short_stop(),
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
     let drive = add(&fx.agent, "RAM writes on shutdown", "X:").await;
     mount(&fx.agent, &drive.id).await;
-    fx.transport
-        .fail_next("save_file_part", 100, TgError::Io("offline".into()));
-    fx.transport
-        .fail_next("send_document", 100, TgError::Io("offline".into()));
+    hold_uploads(&fx.transport);
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     let data = vec![0x3c; 64 << 10];
     write_file(&volume, "/shutdown-pending.bin", &data).await;
 
-    assert!(matches!(
-        fx.agent.handle(RequestBody::Shutdown).await,
-        Ok(ResponseBody::Ack)
-    ));
-    fx.agent.shutdown().await;
+    // While the edits are unsaved the request is refused, and the agent stays available.
+    match fx.agent.handle(RequestBody::Shutdown).await {
+        Err(error) => {
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(
+                error.message.contains("only in memory"),
+                "{}",
+                error.message
+            );
+        }
+        other => panic!("a shutdown must wait while RAM edits are unsaved: {other:?}"),
+    }
+    let agent = fx.agent.clone();
+    let mut stopping = tokio::spawn(async move { agent.shutdown().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), &mut stopping)
+            .await
+            .is_err(),
+        "the agent must not exit while its RAM edits are unsaved"
+    );
+    assert!(
+        files_under(&cache_folder(&fx, &drive.id)).is_empty(),
+        "RAM edits must not reach the disk while the agent waits"
+    );
+
+    release_uploads(&fx.transport);
+    tokio::time::timeout(Duration::from_secs(20), stopping)
+        .await
+        .expect("the shutdown ends once the edits are uploaded")
+        .unwrap();
+    assert!(
+        remote_contains(&fx, &data),
+        "the edits must be uploaded before the agent exits"
+    );
     let (restarted, mounter) = build(&fx.paths, &fx.transport, fast());
     restarted.start().await;
     mount(&restarted, &drive.id).await;
@@ -365,29 +464,31 @@ async fn graceful_shutdown_spills_pending_ram_writes_before_the_process_exits() 
     let handle = volume.open_file("/shutdown-pending.bin").unwrap();
     assert!(
         volume.read(handle, 0, data.len()).await.unwrap() == data,
-        "graceful shutdown must preserve queued RAM writes on disk when Telegram is unavailable"
+        "the uploaded edits must read back after a restart"
     );
     restarted.shutdown().await;
 }
 
 #[tokio::test]
-async fn manual_unmount_reports_and_keeps_ram_if_disk_fallback_fails() {
-    let fx =
-        fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
-            .await;
-    let drive = add(&fx.agent, "RAM writes fallback error", "X:").await;
+async fn manual_unmount_reports_and_keeps_ram_without_touching_the_disk() {
+    let fx = fixture_with_write_settings(
+        short_stop(),
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "RAM writes stop error", "X:").await;
     mount(&fx.agent, &drive.id).await;
-    fx.transport
-        .fail_next("save_file_part", 100, TgError::Io("offline".into()));
-    fx.transport
-        .fail_next("send_document", 100, TgError::Io("offline".into()));
+    hold_uploads(&fx.transport);
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     let data = vec![0x7e; 4 << 10];
-    write_file(&volume, "/fallback.bin", &data).await;
+    write_file(&volume, "/unsaved.bin", &data).await;
 
-    let cache_dir = fx.paths.drive_dir(&drive.id).join("vol").join("cache");
-    std::fs::remove_dir_all(&cache_dir).unwrap();
-    std::fs::write(&cache_dir, b"block the disk fallback").unwrap();
+    // A broken cache folder must not matter: RAM edits never go there, so the stop must not
+    // blame the disk.
+    let cache = cache_folder(&fx, &drive.id);
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+    std::fs::write(&cache, b"the disk is not used by RAM edits").unwrap();
     match fx
         .agent
         .handle(RequestBody::Unmount {
@@ -397,9 +498,18 @@ async fn manual_unmount_reports_and_keeps_ram_if_disk_fallback_fails() {
     {
         Err(error) => {
             assert_eq!(error.code, ErrorCode::Conflict);
-            assert!(error.message.contains("remain only in memory"));
+            assert!(
+                error.message.contains("only in memory"),
+                "{}",
+                error.message
+            );
+            assert!(
+                !error.message.contains("disk"),
+                "a RAM stop must not blame the disk: {}",
+                error.message
+            );
         }
-        other => panic!("unmount must report that pending RAM writes were not saved: {other:?}"),
+        other => panic!("unmount must report that the RAM edits are not uploaded yet: {other:?}"),
     }
     assert!(matches!(
         fx.agent
@@ -424,8 +534,8 @@ async fn manual_unmount_reports_and_keeps_ram_if_disk_fallback_fails() {
         })
     ));
 
-    std::fs::remove_file(&cache_dir).unwrap();
-    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::remove_file(&cache).unwrap();
+    release_uploads(&fx.transport);
     let unmounted = ok(
         &fx.agent,
         RequestBody::Unmount {
@@ -436,7 +546,7 @@ async fn manual_unmount_reports_and_keeps_ram_if_disk_fallback_fails() {
     assert!(matches!(unmounted, ResponseBody::Drive(_)));
     mount(&fx.agent, &drive.id).await;
     let remounted = fx.mounter.mounted.lock().unwrap().last().unwrap().1.clone();
-    let handle = remounted.open_file("/fallback.bin").unwrap();
+    let handle = remounted.open_file("/unsaved.bin").unwrap();
     assert!(remounted.read(handle, 0, data.len()).await.unwrap() == data);
     fx.agent.shutdown().await;
 }
