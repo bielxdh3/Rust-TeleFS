@@ -103,12 +103,13 @@ impl<S: RemoteStorage> Volume<S> {
     /// The write queue is full: make room, or wait for the uploads to do so. Fails with
     /// `NoSpace` when nothing can free space (or the wait ran out); a network that stays down
     /// past the wait surfaces as its own transient error. `keep`: blocks the caller is about
-    /// to use, which must stay on disk.
+    /// to use, which must stay on disk. `need`: RAM the write still has to hold (0 for none).
     pub(super) async fn make_room(
         &self,
         id: NodeId,
         wait: &mut Backoff,
         keep: &[u64],
+        need: u64,
     ) -> Result<()> {
         if self.inner.cfg.staging_limit.is_none() {
             return Err(CoreError::NoSpace);
@@ -147,9 +148,13 @@ impl<S: RemoteStorage> Volume<S> {
                 return Ok(());
             }
         }
-        // 4. uploads under way (here or elsewhere) will free space
+        // 4. uploads under way (here or elsewhere) will free space, and so will the RAM that
+        // another volume holds under the shared budget once its uploads confirm
         let q = self.inner.queue.stats()?;
-        if q.queued + q.uploading > 0 || self.inner.cache.at_disk_reserve() {
+        if q.queued + q.uploading > 0
+            || self.inner.cache.at_disk_reserve()
+            || self.inner.cache.ram_held_elsewhere(need)
+        {
             return if wait.wait().await {
                 Ok(())
             } else {

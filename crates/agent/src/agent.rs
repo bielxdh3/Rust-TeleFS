@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use telefs_core::cache::RamBudget;
 use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
 };
@@ -825,6 +826,9 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     paths: Paths,
     timings: Timings,
     write_settings: Mutex<WriteSettings>,
+    /// The RAM write buffer that all mounted volumes share: together they hold no more than the
+    /// buffer size, not that much each.
+    ram_budget: Arc<RamBudget>,
     events: broadcast::Sender<Event>,
     /// The saved login could not be checked yet (offline); see [`Agent::start`].
     session_pending: std::sync::atomic::AtomicBool,
@@ -1098,6 +1102,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             telefs_telegram::auth::system_clock(),
         ));
         let write_settings = load_write_settings(&paths.ui_settings_file());
+        let ram_budget = RamBudget::new(u64::from(write_settings.buffer_limit_mb) << 20);
         let mut records = load_drives(&paths.drives_file())?;
         let restore_errors = recover_pending_restores(&paths, &mut records);
         let mut map = BTreeMap::new();
@@ -1118,6 +1123,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             paths,
             timings,
             write_settings: Mutex::new(write_settings),
+            ram_budget,
             events,
             drives: Mutex::new(map),
             imported_chats: Mutex::new(imported_chats),
@@ -1707,6 +1713,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let _ = storage.detect_premium().await; // best effort: only raises the size limit
         let mut cfg = volume_config(&rec.options, &root, &rec.id);
         apply_write_settings(&mut cfg, *lock(&self.write_settings));
+        cfg.ram_budget = Some(Arc::clone(&self.ram_budget));
         if !root.join("catalog.db").exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
@@ -3299,6 +3306,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     mode,
                     buffer_limit_mb,
                 };
+                // the volumes already mounted share this budget, so they follow the new size now
+                self.ram_budget.set_limit(u64::from(buffer_limit_mb) << 20);
                 Ok(ResponseBody::Ack)
             }
             SetEncryption {

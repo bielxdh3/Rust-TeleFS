@@ -303,6 +303,72 @@ async fn write_mode_request_configures_the_next_mounted_volume() {
     volume.close(handle).unwrap();
 }
 
+/// Two drives mounted by one agent share its RAM write buffer. While one drive holds 6 MiB of the
+/// 8 MiB buffer with its uploads held back, the other takes only what is left and waits for those
+/// uploads: the drives never hold more than the buffer together, and both come out whole.
+#[tokio::test]
+async fn mounted_drives_share_one_ram_write_buffer() {
+    const MIB: usize = 1 << 20;
+    let fx = fixture(fast(), true).await;
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 8,
+        },
+    )
+    .await;
+    let first = add(&fx.agent, "first", "X:").await;
+    let second = add(&fx.agent, "second", "Y:").await;
+    mount(&fx.agent, &first.id).await;
+    mount(&fx.agent, &second.id).await;
+    let volume = |mount_point: &str| {
+        fx.mounter
+            .mounted
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(point, _, _)| point.as_str() == mount_point)
+            .map(|(_, vol, _)| vol.clone())
+            .expect("the drive is mounted")
+    };
+    let (one, two) = (volume("X:"), volume("Y:"));
+
+    hold_uploads(&fx.transport);
+    write_file(&one, "/one.bin", &vec![1u8; 6 * MIB]).await;
+    assert_eq!(one.memory_staging_stats().0, 6 * MIB as u64);
+
+    let writing = {
+        let h = two.create("/two.bin").unwrap();
+        let two = two.clone();
+        tokio::spawn(async move {
+            two.write(h, 0, &vec![2u8; 6 * MIB]).await?;
+            two.close(h)
+        })
+    };
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let held = one.memory_staging_stats().0 + two.memory_staging_stats().0;
+        assert!(
+            held <= 8 * MIB as u64,
+            "the drives hold {held} bytes of RAM together, above the 8 MiB buffer"
+        );
+    }
+
+    release_uploads(&fx.transport);
+    tokio::time::timeout(Duration::from_secs(60), writing)
+        .await
+        .expect("the second drive's write ends once the first drive's uploads free RAM")
+        .unwrap()
+        .expect("the second drive's write succeeds");
+    settled(&fx.agent, &first.id).await;
+    settled(&fx.agent, &second.id).await;
+    assert_eq!(
+        one.memory_staging_stats().0 + two.memory_staging_stats().0,
+        0
+    );
+}
+
 /// Holds every upload call until [`release_uploads`]: the RAM edits stay unsaved meanwhile.
 fn hold_uploads(transport: &FakeTransport) {
     transport.close_gate("save_file_part");

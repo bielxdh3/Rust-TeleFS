@@ -32,7 +32,7 @@ fn lock_order_cache() -> (tempfile::TempDir, Arc<Cache>, u64, u64) {
     let cache = Cache::open(db, dir.path().join("cache"), 64)
         .unwrap()
         .with_staging_limit(64)
-        .with_memory_staging(Arc::new(Default::default()));
+        .with_memory_staging(Arc::new(Default::default()), None);
     let (a, b) = (
         cat.create(ROOT_ID, "a").unwrap().id,
         cat.create(ROOT_ID, "b").unwrap().id,
@@ -373,7 +373,7 @@ fn failed_ram_recount_restores_database_accounting_before_punch() {
     f.cache = f
         .cache
         .with_staging_limit(4)
-        .with_memory_staging(Arc::new(Default::default()));
+        .with_memory_staging(Arc::new(Default::default()), None);
     let (a, b) = (f.node("a"), f.node("b"));
     f.cache.begin_dirty(a, 0, 0, 4).unwrap();
     f.cache.begin_dirty(b, 0, 0, 4).unwrap();
@@ -403,7 +403,7 @@ fn failed_ram_residency_restores_database_accounting_before_punch() {
     f.cache = f
         .cache
         .with_staging_limit(4)
-        .with_memory_staging(Arc::new(Default::default()));
+        .with_memory_staging(Arc::new(Default::default()), None);
     let (a, b) = (f.node("a"), f.node("b"));
     f.cache.begin_dirty(a, 0, 0, 4).unwrap();
     f.cache.begin_dirty(b, 0, 0, 4).unwrap();
@@ -579,7 +579,7 @@ fn ram_fx(limit: u64) -> Fx {
     let cache = Cache::open(db.clone(), dir.path().join("cache"), limit)
         .unwrap()
         .with_staging_limit(limit)
-        .with_memory_staging(Arc::new(Default::default()));
+        .with_memory_staging(Arc::new(Default::default()), None);
     Fx {
         cat: Catalog::new(db.clone()),
         db,
