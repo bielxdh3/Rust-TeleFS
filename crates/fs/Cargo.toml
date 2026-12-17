@@ -11,6 +11,7 @@ publish.workspace = true
 telefs-core = { path = "../core", version = "1.0.0" }
 tokio.workspace = true
 thiserror.workspace = true
+tracing = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 telefs-sparse = { path = "../sparse", version = "1.0.0" }
