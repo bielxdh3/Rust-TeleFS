@@ -116,11 +116,10 @@ impl<S: RemoteStorage> Volume<S> {
         if self.inner.cfg.staging_limit.is_none() {
             return Err(CoreError::NoSpace);
         }
-        // 0. RAM was given back since the refusal (another volume's uploads, a larger budget):
-        // try the reservation again at once. A refusal that left the room where it was, such as
-        // the dirty limit, gets no such retry, so it cannot loop.
-        let room = self.inner.cache.ram_room();
-        if room > refusal.room && room >= refusal.need {
+        // Subscribe before retrying so a shared-budget release cannot slip between the failed
+        // reservation and the decision to wait or fail.
+        let mut ram_released = self.inner.cache.ram_release_listener();
+        if self.inner.cache.ram_reservation_fits(refusal.need) {
             return Ok(());
         }
         // 1. bytes the remote already holds can simply leave the disk
@@ -160,15 +159,35 @@ impl<S: RemoteStorage> Volume<S> {
         // 4. uploads under way (here or elsewhere) will free space, and so will the RAM that
         // another volume holds under the shared budget once its uploads confirm
         let q = self.inner.queue.stats()?;
-        if q.queued + q.uploading > 0
-            || self.inner.cache.at_disk_reserve()
-            || self.inner.cache.ram_held_elsewhere(refusal.need)
-        {
+        let may_release_ram = self.inner.cache.ram_held_elsewhere(refusal.need);
+        if self.inner.cache.ram_reservation_fits(refusal.need) {
+            return Ok(());
+        }
+        self.hook("make_room.final");
+        if q.queued + q.uploading > 0 || self.inner.cache.at_disk_reserve() || may_release_ram {
+            if let Some(released) = ram_released.as_mut() {
+                return tokio::select! {
+                    biased;
+                    changed = released.changed() => {
+                        if changed.is_ok() { Ok(()) } else { Err(CoreError::NoSpace) }
+                    }
+                    keep_waiting = wait.wait() => {
+                        if keep_waiting { Ok(()) } else { Err(self.stopped_waiting(CoreError::NoSpace)) }
+                    }
+                };
+            }
             return if wait.wait().await {
                 Ok(())
             } else {
                 Err(self.stopped_waiting(CoreError::NoSpace))
             };
+        }
+        if ram_released
+            .as_ref()
+            .is_some_and(|released| released.has_changed().unwrap_or(false))
+            || self.inner.cache.ram_reservation_fits(refusal.need)
+        {
+            return Ok(());
         }
         Err(CoreError::NoSpace)
     }
@@ -432,7 +451,7 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(last) = last_start else {
             return (1, None);
         };
-        let gap = Duration::from_millis(millis / max as u64);
+        let gap = Duration::from_millis((millis / max as u64).max(1));
         match gap.checked_sub(last.elapsed()) {
             Some(wait) if !wait.is_zero() => (0, Some(wait)),
             _ => (1, None),

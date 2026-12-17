@@ -24,6 +24,8 @@ const SMOOTHING_MS: i64 = 15_000;
 const MIN_ETA_HISTORY_MS: i64 = 15_000;
 const BUCKET_MS: i64 = 5_000;
 const BUCKETS: usize = (HISTORY_MS / BUCKET_MS) as usize;
+#[cfg(test)]
+const CHART_SUBSAMPLES: usize = 8;
 /// A finished upload from an earlier session stays listed for this long.
 const RECENT_FINISHED_MS: i64 = 10 * 60 * 1_000;
 
@@ -32,8 +34,6 @@ const RING_STROKE: f32 = 14.0;
 /// Ring and text side by side need this much width; narrower cards stack them.
 const RING_TEXT_MIN: f32 = RING_SIZE + 16.0 + 170.0;
 const CHART_HEIGHT: f32 = 84.0;
-/// Samples per five-second bucket along the speed curve.
-const CHART_SUBSAMPLES: usize = 8;
 /// Width of the speed line, in pixels.
 const CHART_LINE_WIDTH: f32 = 2.25;
 const PART_HEIGHT: f32 = 10.0;
@@ -135,16 +135,20 @@ impl SpeedHistory {
         })
     }
 
-    /// The average rate of each five-second window of the last five minutes, oldest first.
+    /// The average rate of each absolute five-second slot of the last five minutes, oldest first.
     pub fn bucket_averages(&self, now_ms: i64) -> Vec<Option<u64>> {
-        let start = now_ms.saturating_sub(HISTORY_MS);
+        let newest = now_ms.div_euclid(BUCKET_MS);
+        let first = newest - BUCKETS as i64 + 1;
         let mut sums = vec![(0_u128, 0_u128); BUCKETS];
         for sample in &self.samples {
-            let offset = sample.sampled_at_ms - start;
-            if offset < 0 || sample.sampled_at_ms > now_ms {
+            if sample.sampled_at_ms > now_ms {
                 continue;
             }
-            let index = ((offset / BUCKET_MS) as usize).min(BUCKETS - 1);
+            let slot = sample.sampled_at_ms.div_euclid(BUCKET_MS);
+            if !(first..=newest).contains(&slot) {
+                continue;
+            }
+            let index = (slot - first) as usize;
             sums[index].0 += u128::from(sample.bytes_per_sec);
             sums[index].1 += 1;
         }
@@ -157,6 +161,8 @@ impl SpeedHistory {
 #[derive(Debug, Default)]
 pub struct UploadsState {
     pub files: BTreeMap<(DriveId, u64), UploadFileProgress>,
+    /// Current bytes from the core journal, kept separately from the monotonic UI projection.
+    real_progress: BTreeMap<(DriveId, u64), ([u8; 16], u64)>,
     pub selected: Option<(DriveId, u64)>,
     pub drive_filter: Option<DriveId>,
     pub history: SpeedHistory,
@@ -207,13 +213,27 @@ impl UploadsState {
 
             for mut file in drive.files {
                 let key = (id.clone(), file.node);
-                if let Some(previous) = self.files.get(&key) {
+                let previous = self.files.get(&key).cloned();
+                let mut preserve_cancelled = false;
+                if let Some(previous) = &previous {
                     if file.started_at_ms.is_none() {
                         file.started_at_ms = previous.started_at_ms;
                     }
-                    if previous.state == UploadFileState::Cancelled {
+                    if previous.state == UploadFileState::Cancelled
+                        && previous.publication_id == file.publication_id
+                    {
                         file = previous.clone();
+                        preserve_cancelled = true;
                     }
+                }
+                if !preserve_cancelled {
+                    self.real_progress
+                        .insert(key.clone(), (file.publication_id, file.bytes_sent));
+                }
+                if let Some(previous) = &previous
+                    && previous.publication_id == file.publication_id
+                {
+                    file.bytes_sent = file.bytes_sent.max(previous.bytes_sent);
                 }
                 if matches!(
                     file.state,
@@ -249,6 +269,7 @@ impl UploadsState {
             active || session.contains(key) || finished_recently
         });
         let files = &self.files;
+        self.real_progress.retain(|key, _| files.contains_key(key));
         self.canceling.retain(|key| {
             files.get(key).is_some_and(|file| {
                 matches!(
@@ -1368,11 +1389,9 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, 
         ],
         Stroke::new(1.0, tones.card_border),
     );
-    // Five-second averages joined by a monotone curve: a rise eases in over a bucket instead of
-    // standing up as a cliff, and the curve never overshoots the averages.
+    // Absolute five-second averages use a fixed speed scale, so only the newest slot can change.
     let buckets = history.bucket_averages(now_ms);
-    let curve = monotone_curve(&speed_profile(&buckets), CHART_SUBSAMPLES);
-    let points = chart_points(&curve, plot);
+    let points = chart_points(&speed_profile(&buckets), plot);
     // The area fades from the line down to the baseline: one mesh with a colour per vertex.
     let top = fade(tones.accent, 96);
     let bottom = fade(tones.accent, 0);
@@ -1408,43 +1427,16 @@ fn chart_points(curve: &[f32], plot: Rect) -> Vec<Pos2> {
         .collect()
 }
 
-/// The window that smooths the speed chart is a bell: this wide (in buckets) and reaching three
-/// widths to each side. A single sample then rises over about a tenth of the chart, and
-/// never as a needle.
-const SPEED_SIGMA: f32 = 3.0;
-const SPEED_REACH: isize = 9;
-
-fn speed_weights() -> Vec<f32> {
-    (-SPEED_REACH..=SPEED_REACH)
-        .map(|at| (-(at * at) as f32 / (2.0 * SPEED_SIGMA * SPEED_SIGMA)).exp())
-        .collect()
-}
-
-/// The speed chart's values, each from 0 to 1 of the highest one, one per five-second bucket.
-/// Each bucket is averaged with its neighbours under `speed_weights`; at the ends the window
-/// only uses the buckets that exist, so a steady rate stays flat from end to end.
+/// Convert each bucket through one fixed scale so new or expired peaks cannot rescale old points.
 pub fn speed_profile(buckets: &[Option<u64>]) -> Vec<f32> {
-    let values: Vec<f32> = buckets
+    const SCALE: f64 = 1_000_000.0;
+    buckets
         .iter()
-        .map(|value| value.unwrap_or(0) as f32)
-        .collect();
-    let weights = speed_weights();
-    let half = SPEED_REACH;
-    let smoothed: Vec<f32> = (0..values.len() as isize)
-        .map(|index| {
-            let (mut sum, mut weight) = (0.0_f32, 0.0_f32);
-            for (offset, &w) in weights.iter().enumerate() {
-                let at = index + offset as isize - half;
-                if let Some(&value) = usize::try_from(at).ok().and_then(|at| values.get(at)) {
-                    sum += w * value;
-                    weight += w;
-                }
-            }
-            if weight > 0.0 { sum / weight } else { 0.0 }
+        .map(|value| {
+            let rate = value.unwrap_or(0) as f64;
+            (rate / (rate + SCALE)) as f32
         })
-        .collect();
-    let peak = smoothed.iter().copied().fold(0.0_f32, f32::max).max(1.0);
-    smoothed.iter().map(|value| value / peak).collect()
+        .collect()
 }
 
 /// The colour at another alpha, for fading an area down to nothing.
