@@ -550,6 +550,50 @@ fn cancel_is_offered_only_while_queued_or_sending_and_stays_in_the_panel() {
     }
 }
 
+/// The rectangles drawn as a stroke in `color`: outlines such as focus rings.
+fn outlines_in(harness: &Harness<'static, UploadsState>, color: Color32) -> Vec<egui::Rect> {
+    fn walk(shape: &egui::Shape, color: Color32, out: &mut Vec<egui::Rect>) {
+        match shape {
+            egui::Shape::Rect(rect) if rect.stroke.color == color => out.push(rect.rect),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, color, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    harness
+        .output()
+        .shapes
+        .iter()
+        .for_each(|clipped| walk(&clipped.shape, color, &mut out));
+    out
+}
+
+#[test]
+fn the_cancel_button_draws_a_focus_ring_when_the_keyboard_reaches_it() {
+    let mut harness = uploads_harness(1_280.0);
+    for _ in 0..40 {
+        if harness
+            .get_by_role_and_label(Role::Button, "Cancel upload")
+            .is_focused()
+        {
+            break;
+        }
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+    }
+    let cancel = harness.get_by_role_and_label(Role::Button, "Cancel upload");
+    assert!(cancel.is_focused(), "Tab must reach the Cancel button");
+    let ring = cancel.rect().expand(2.0);
+    let color = Tones::for_theme(harness.ctx.theme()).focus;
+    let drawn = outlines_in(&harness, color).into_iter().any(|found| {
+        (found.min - ring.min).length() < 0.5 && (found.max - ring.max).length() < 0.5
+    });
+    assert!(
+        drawn,
+        "the focused Cancel button draws no focus ring around {ring:?}"
+    );
+}
+
 #[test]
 fn a_long_file_name_stays_on_one_line_with_the_full_name_on_hover() {
     let long =
