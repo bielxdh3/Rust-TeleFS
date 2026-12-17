@@ -57,7 +57,7 @@ fn a_saved_value_above_the_pc_cap_is_brought_down_to_it() {
     let big = settings_file(&dir("big"), r#"{"write_buffer_mb":4096}"#, true);
     let got: WriteSettings = load_write_settings_for(&big, 819);
     assert_eq!(got.buffer_limit_mb, 819);
-    assert_eq!(got.mode, WriteMode::SaferPowerLoss);
+    assert_eq!(got.mode, WriteMode::SaveSsd);
 }
 
 #[test]
