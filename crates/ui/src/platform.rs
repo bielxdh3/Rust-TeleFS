@@ -667,6 +667,7 @@ fn detect_environment() -> Environment {
             autostart: startup().is_enabled(),
             system_lang: system_language(),
             can_start_agent,
+            pc_memory_bytes: telefs_ipc::write_buffer::physical_ram_bytes(),
         }
     }
     #[cfg(not(windows))]

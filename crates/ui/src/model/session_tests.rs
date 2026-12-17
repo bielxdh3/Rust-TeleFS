@@ -8,6 +8,7 @@ fn a_saved_login_still_being_checked_shows_the_loading_screen_not_the_login() {
         autostart: false,
         system_lang: crate::i18n::Lang::EnUs,
         can_start_agent: true,
+        pc_memory_bytes: Some(32 << 30),
     };
     let prefs = UiPrefs {
         setup_done: true,

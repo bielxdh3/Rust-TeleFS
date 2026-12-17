@@ -53,6 +53,12 @@ fn started_executable(command: &str) -> &str {
         None => command.split_whitespace().next().unwrap_or_default(),
     }
 }
+
+/// Whether a Run value starts the executable that `command` starts.
+fn starts_same_executable(entry: &str, command: &str) -> bool {
+    started_executable(entry).eq_ignore_ascii_case(started_executable(command))
+}
+
 pub const OPT_OUT_VALUE: &str = "AutostartOptOut";
 pub const LANGUAGE_VALUE: &str = "Language";
 
@@ -154,11 +160,7 @@ impl<S: StartupStore> Startup<S> {
     /// on: returns whether the value was rewritten.
     pub fn refresh_command(&mut self, command: &str) -> Result<bool, String> {
         match self.store.reg_get(&self.paths.run_key, RUN_NAME)? {
-            Some(current)
-                if current != command
-                    && started_executable(&current)
-                        .eq_ignore_ascii_case(started_executable(command)) =>
-            {
+            Some(current) if current != command && starts_same_executable(&current, command) => {
                 self.store.reg_set(&self.paths.run_key, RUN_NAME, command)?;
                 Ok(true)
             }
@@ -166,13 +168,19 @@ impl<S: StartupStore> Startup<S> {
         }
     }
 
-    /// Switch on by default (first run). Does nothing, and says so, after an opt-out.
+    /// Switch on by default (first run). Does nothing, and says so, after an opt-out. An entry
+    /// that starts another executable belongs to another install, so it is left as it is.
     pub fn enable_unless_opted_out(&mut self, command: &str) -> Result<bool, String> {
         if self.opted_out() {
             return Ok(false);
         }
-        self.store.reg_set(&self.paths.run_key, RUN_NAME, command)?;
-        Ok(true)
+        match self.store.reg_get(&self.paths.run_key, RUN_NAME)? {
+            Some(current) if !starts_same_executable(&current, command) => Ok(false),
+            _ => {
+                self.store.reg_set(&self.paths.run_key, RUN_NAME, command)?;
+                Ok(true)
+            }
+        }
     }
 
     /// Remove every mechanism, remember the opt-out, then read Windows again. `Ok` carries what
@@ -583,6 +591,53 @@ mod tests {
         let command = background_command(std::path::Path::new(r"C:\TeleFS\telefs.exe"));
 
         assert!(startup.refresh_command(&command).unwrap());
+        assert_eq!(
+            startup
+                .store
+                .reg
+                .get(&(run, "TeleFS".into()))
+                .map(String::as_str),
+            Some(command.as_str())
+        );
+    }
+
+    #[test]
+    fn switching_on_by_default_never_replaces_another_executables_entry() {
+        // a portable copy on its first run must not take over the Run value of an installed copy
+        let run = Paths::default().run_key;
+        let installed = r#""C:\Program Files\TeleFS\telefs.exe" --background"#;
+        let mut fake = Fake::default();
+        fake.reg
+            .insert((run.clone(), "TeleFS".into()), installed.into());
+        let mut portable = logic(fake);
+        let command = background_command(std::path::Path::new(r"D:\Portable\telefs.exe"));
+
+        assert!(
+            !portable.enable_unless_opted_out(&command).unwrap(),
+            "another install's entry is not ours to replace"
+        );
+        assert_eq!(
+            portable
+                .store
+                .reg
+                .get(&(run, "TeleFS".into()))
+                .map(String::as_str),
+            Some(installed)
+        );
+    }
+
+    #[test]
+    fn switching_on_by_default_rewrites_an_entry_for_the_same_executable() {
+        let run = Paths::default().run_key;
+        let mut fake = Fake::default();
+        fake.reg.insert(
+            (run.clone(), "TeleFS".into()),
+            r#""c:\telefs\TELEFS.exe""#.into(),
+        );
+        let mut startup = logic(fake);
+        let command = background_command(std::path::Path::new(r"C:\TeleFS\telefs.exe"));
+
+        assert!(startup.enable_unless_opted_out(&command).unwrap());
         assert_eq!(
             startup
                 .store

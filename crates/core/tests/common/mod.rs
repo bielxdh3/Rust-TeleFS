@@ -39,6 +39,7 @@ pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
         max_remote_concurrency: 4,
         disk_free_reserve_percent: 0,
         free_space: None,
+        ram_budget: None,
     }
 }
 
