@@ -488,9 +488,7 @@ impl Cache {
         let own_room = staging.bytes.saturating_add(need) <= staging.limit;
         staging.budget.as_ref().is_some_and(|budget| {
             let used = budget.staging_used();
-            own_room
-                && used > staging.bytes
-                && used.saturating_add(need) > budget.staging_limit()
+            own_room && used > staging.bytes && used.saturating_add(need) > budget.staging_limit()
         })
     }
 
