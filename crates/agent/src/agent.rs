@@ -1171,7 +1171,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             telefs_telegram::auth::system_clock(),
         ));
         let write_settings = load_write_settings(&paths.ui_settings_file());
-        let ram_budget = RamBudget::new(u64::from(write_settings.buffer_limit_mb) << 20);
+        let write_buffer_limit = u64::from(write_settings.buffer_limit_mb) << 20;
+        // One maximum chunk's two payload copies must fit while write staging is full.
+        let upload_headroom = 2 * telefs_telegram::ranges::PART_SIZE;
+        let ram_budget = RamBudget::with_upload_headroom(write_buffer_limit, upload_headroom);
         let mut records = load_drives(&paths.drives_file())?;
         let restore_errors = recover_pending_restores(&paths, &mut records);
         let mut map = BTreeMap::new();

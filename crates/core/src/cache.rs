@@ -185,7 +185,7 @@ impl MemoryStaging {
     fn release_bytes(&mut self, bytes: u64) {
         self.bytes -= bytes;
         if let Some(budget) = &self.budget {
-            budget.release(bytes);
+            budget.release_staging(bytes);
         }
         self.stats.set_staging_bytes(self.bytes);
     }
@@ -201,7 +201,7 @@ impl Drop for MemoryStaging {
     /// The blocks go with the volume: their RAM is no longer held against the shared budget.
     fn drop(&mut self) {
         if let Some(budget) = &self.budget {
-            budget.release(self.bytes);
+            budget.release_staging(self.bytes);
         }
     }
 }
@@ -487,8 +487,10 @@ impl Cache {
         let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
         let own_room = staging.bytes.saturating_add(need) <= staging.limit;
         staging.budget.as_ref().is_some_and(|budget| {
-            let used = budget.used();
-            own_room && used > staging.bytes && used.saturating_add(need) > budget.limit()
+            let used = budget.staging_used();
+            own_room
+                && used > staging.bytes
+                && used.saturating_add(need) > budget.staging_limit()
         })
     }
 
@@ -518,7 +520,7 @@ impl Cache {
         let Some(budget) = &staging.budget else {
             return true;
         };
-        budget.probe_reservation(need)
+        budget.probe_staging_reservation(need)
     }
 
     /// The RAM that making `added` blocks resident takes with the file at `size`: the amount the
@@ -1285,7 +1287,7 @@ impl Cache {
             return Err(CoreError::NoSpace);
         }
         if let Some(budget) = &staging.budget
-            && !budget.reserve(reserved)
+            && !budget.reserve_staging(reserved)
         {
             return Err(CoreError::NoSpace);
         }
@@ -1306,7 +1308,7 @@ impl Cache {
             Ok(())
         })();
         if let Some(budget) = &staging.budget {
-            budget.settle(staging.bytes as i64 - before as i64 - reserved as i64);
+            budget.settle_staging(staging.bytes as i64 - before as i64 - reserved as i64);
         }
         applied?;
         self.memory_peak_bytes
