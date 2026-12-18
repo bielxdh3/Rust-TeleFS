@@ -165,7 +165,10 @@ impl RamBudget {
     pub(crate) fn release_staging(&self, bytes: u64) {
         if bytes > 0 {
             let before = self.staging_used.fetch_sub(bytes, Ordering::AcqRel);
-            debug_assert!(before >= bytes, "the staging budget released more than it held");
+            debug_assert!(
+                before >= bytes,
+                "the staging budget released more than it held"
+            );
             self.release(bytes);
         }
     }
@@ -175,7 +178,10 @@ impl RamBudget {
         if diff < 0 {
             let bytes = diff.unsigned_abs();
             let before = self.staging_used.fetch_sub(bytes, Ordering::AcqRel);
-            debug_assert!(before >= bytes, "the staging budget settled more than it held");
+            debug_assert!(
+                before >= bytes,
+                "the staging budget settled more than it held"
+            );
         } else if diff > 0 {
             self.staging_used.fetch_add(diff as u64, Ordering::AcqRel);
         }
