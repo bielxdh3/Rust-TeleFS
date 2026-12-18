@@ -25,7 +25,9 @@ pub struct UploadFileProgress {
     pub total_parts: u32,
     pub confirmed_parts: u32,
     pub in_flight_parts: u32,
+    /// First byte accepted for this publication. Kept in the legacy IPC start field.
     pub started_at_ms: Option<i64>,
+    /// Final remote confirmation time. Kept in the legacy IPC finish field.
     pub finished_at_ms: Option<i64>,
     pub bytes_sent: u64,
     pub state: UploadFileState,
@@ -52,8 +54,8 @@ impl<S: RemoteStorage> Volume<S> {
                 |row| row.get::<_, i64>(0),
             )? as u64;
             let mut statement = c.prepare(
-                "WITH RECURSIVE jobs(node, state, attempts, updated_at, size, version, upload_id, name, parent) AS (
-                     SELECT n.id, j.state, j.attempts, j.updated_at, n.size, n.version, j.upload_id, n.name, n.parent
+                "WITH RECURSIVE jobs(node, state, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent) AS (
+                     SELECT n.id, j.state, j.attempts, j.updated_at, j.first_byte_at, j.remote_confirmed_at, n.size, n.version, j.upload_id, n.name, n.parent
                      FROM upload_jobs j JOIN nodes n ON n.id = j.node
                      WHERE n.deleted = 0 AND n.kind = 1
                        AND (j.state <> 'remote_confirmed' OR j.updated_at >= ?1)
@@ -65,6 +67,7 @@ impl<S: RemoteStorage> Volume<S> {
                      WHERE paths.parent <> 1
                  )
                  SELECT j.node, '/' || paths.path, j.name, j.size, j.state, j.attempts, j.updated_at,
+                        j.first_byte_at, j.remote_confirmed_at,
                         COALESCE((SELECT COUNT(*) FROM parts p
                                   WHERE p.node = j.node
                                     AND p.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
@@ -94,11 +97,13 @@ impl<S: RemoteStorage> Volume<S> {
                     row.get::<_, String>(4)?,
                     row.get::<_, i64>(5)? as u32,
                     row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)? as u32,
-                    row.get::<_, i64>(8)? as u64,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
                     row.get::<_, i64>(9)? as u32,
                     row.get::<_, i64>(10)? as u64,
-                    row.get::<_, Vec<u8>>(11)?,
+                    row.get::<_, i64>(11)? as u32,
+                    row.get::<_, i64>(12)? as u64,
+                    row.get::<_, Vec<u8>>(13)?,
                 ))
             })?;
             let mut files = Vec::new();
@@ -111,6 +116,8 @@ impl<S: RemoteStorage> Volume<S> {
                     raw_state,
                     retries,
                     updated_at_ms,
+                    first_byte_at_ms,
+                    remote_confirmed_at_ms,
                     confirmed_parts,
                     confirmed_bytes,
                     in_flight_parts,
@@ -136,9 +143,13 @@ impl<S: RemoteStorage> Volume<S> {
                     total_parts,
                     confirmed_parts,
                     in_flight_parts,
-                    started_at_ms: (state == UploadFileState::Sending).then_some(updated_at_ms),
-                    finished_at_ms: matches!(state, UploadFileState::Confirmed | UploadFileState::Failed)
-                        .then_some(updated_at_ms),
+                    started_at_ms: first_byte_at_ms.or_else(|| {
+                        (state == UploadFileState::Sending).then_some(updated_at_ms)
+                    }),
+                    finished_at_ms: remote_confirmed_at_ms.or_else(|| {
+                        matches!(state, UploadFileState::Confirmed | UploadFileState::Failed)
+                            .then_some(updated_at_ms)
+                    }),
                     bytes_sent: confirmed_bytes.saturating_add(in_flight_bytes).min(size),
                     state,
                     retries,

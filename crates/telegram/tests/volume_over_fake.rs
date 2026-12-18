@@ -1,8 +1,11 @@
 //! The core volume running on TelegramStorage over the in-memory fake Telegram.
 
 use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use telefs_core::error::StorageError;
 use telefs_core::queue::QueueConfig;
@@ -88,6 +91,177 @@ fn cfg() -> VolumeConfig {
         part_size: 1_500_000,
         ..VolumeConfig::default()
     }
+}
+
+struct ZeroReader {
+    remaining: u64,
+}
+
+impl tokio::io::AsyncRead for ZeroReader {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let count = self.remaining.min(out.remaining() as u64) as usize;
+        out.initialize_unfilled_to(count).fill(0);
+        out.advance(count);
+        self.remaining -= count as u64;
+        Poll::Ready(Ok(()))
+    }
+}
+
+async fn shared_link_upload(
+    fixed_connections_and_window: Option<(usize, usize)>,
+    link_bytes_per_sec: u64,
+) -> (f64, u64, u64, u64, usize) {
+    const CHUNK: u64 = 512 * 1024;
+    const CHUNKS: u64 = 384;
+    const RAM_LIMIT: u64 = 128 * CHUNK * 2;
+
+    let transport = Arc::new(FakeTransport::new());
+    let channel = transport
+        .seed_channel("vol", "telefs-volume:1:shared")
+        .channel;
+    transport.set_connection_cap(8, 100_000_000);
+    transport.set_shared_upload_cap(link_bytes_per_sec);
+    transport.set_latency(Duration::from_secs(2));
+    if let Some((connections, chunks)) = fixed_connections_and_window {
+        transport.set_upload_connections(connections);
+        transport.set_upload_window_limit(chunks);
+    }
+    let ram = telefs_core::cache::RamBudget::new(RAM_LIMIT);
+    let storage = TelegramStorage::new(
+        transport.clone(),
+        channel,
+        StorageConfig {
+            upload_parallelism: CHUNKS as usize,
+            upload_ram_budget: Some(ram.clone()),
+            ..StorageConfig::default()
+        },
+        CancellationToken::new(),
+    );
+
+    let started = tokio::time::Instant::now();
+    storage
+        .put_part_with_id(
+            UploadId::new_random().unwrap(),
+            CHUNK * CHUNKS,
+            ZeroReader {
+                remaining: CHUNK * CHUNKS,
+            },
+        )
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    let rate = transport.saved_bytes() as f64 / elapsed.as_secs_f64();
+    let peak_chunks = transport.max_upload_chunks_in_flight();
+    let peak_ram = ram.peak_upload_used();
+    let stats = transport.upload_stats();
+    assert_eq!(ram.used(), 0, "every upload chunk released its RAM charge");
+    assert!(
+        peak_ram <= ram.limit(),
+        "upload payloads exceeded {RAM_LIMIT} bytes: {peak_ram}"
+    );
+    (
+        rate,
+        peak_chunks,
+        peak_ram,
+        stats.flood_waits,
+        stats.total_connections,
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_128_chunk_window_raises_throughput_on_a_shared_high_rtt_link() {
+    let (fixed_rate, fixed_peak, _, fixed_floods, fixed_connections) =
+        shared_link_upload(Some((8, 64)), 100_000_000).await;
+    let (wide_rate, wide_peak, _, wide_floods, wide_connections) =
+        shared_link_upload(Some((8, 128)), 100_000_000).await;
+
+    assert_eq!(fixed_peak, 64, "the baseline holds the previous window");
+    assert_eq!(wide_peak, 128, "the wider window is capped at 128 chunks");
+    assert_eq!((fixed_connections, wide_connections), (8, 8));
+    assert!(
+        wide_rate > fixed_rate * 1.10,
+        "a shared 800 Mbps link with 2 s RTT rose only from {:.1} to {:.1} MB/s",
+        fixed_rate / 1_000_000.0,
+        wide_rate / 1_000_000.0
+    );
+    assert_eq!(fixed_floods, 0);
+    assert_eq!(wide_floods, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_128_chunk_shared_window_charges_both_payload_copies_to_ram() {
+    let (_, peak_chunks, peak_ram, floods, connections) =
+        shared_link_upload(Some((8, 128)), 1_000_000_000).await;
+
+    assert_eq!(
+        peak_chunks, 128,
+        "the fast shared link should allow the full window"
+    );
+    assert_eq!(connections, 8);
+    assert!(peak_ram > 0);
+    assert!(peak_ram <= 128 * 512 * 1024 * 2);
+    assert_eq!(floods, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fake_rtt_peak_reduces_the_window_without_flood_wait() {
+    const CHUNK: u64 = 512 * 1024;
+    const CHUNKS: u64 = 192;
+
+    let transport = Arc::new(FakeTransport::new());
+    let channel = transport
+        .seed_channel("vol", "telefs-volume:1:rtt-spike")
+        .channel;
+    transport.set_connection_cap(8, 100_000_000);
+    transport.set_shared_upload_cap(22_500_000);
+    transport.set_latency(Duration::from_millis(100));
+    let window = Transport::adaptive_upload_window(&*transport);
+    let change_latency = transport.clone();
+    let spike = tokio::spawn(async move {
+        while window.limit() <= 64 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        change_latency.set_latency(Duration::from_secs(4));
+    });
+
+    let ram = telefs_core::cache::RamBudget::new(128 * CHUNK * 2);
+    let storage = TelegramStorage::new(
+        transport.clone(),
+        channel,
+        StorageConfig {
+            upload_parallelism: CHUNKS as usize,
+            upload_ram_budget: Some(ram),
+            ..StorageConfig::default()
+        },
+        CancellationToken::new(),
+    );
+    storage
+        .put_part_with_id(
+            UploadId::new_random().unwrap(),
+            CHUNK * CHUNKS,
+            ZeroReader {
+                remaining: CHUNK * CHUNKS,
+            },
+        )
+        .await
+        .unwrap();
+    spike.await.unwrap();
+
+    let peak_chunks = transport.max_upload_chunks_in_flight();
+    let final_window = Transport::adaptive_upload_window(&*transport).limit();
+    assert!(
+        peak_chunks > 64,
+        "the initial window never grew: {peak_chunks}"
+    );
+    assert!(
+        final_window < peak_chunks as usize,
+        "RTT rose, but the window stayed at {final_window} after {peak_chunks} active chunks"
+    );
+    assert_eq!(Transport::upload_stats(&*transport).flood_waits, 0);
 }
 
 #[tokio::test]

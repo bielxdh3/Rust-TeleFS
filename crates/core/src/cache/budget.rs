@@ -12,6 +12,7 @@ use tokio::sync::watch;
 pub struct RamBudget {
     limit: AtomicU64,
     used: AtomicU64,
+    peak_upload_used: AtomicU64,
     released: watch::Sender<u64>,
 }
 
@@ -21,6 +22,7 @@ impl RamBudget {
         Arc::new(Self {
             limit: AtomicU64::new(limit),
             used: AtomicU64::new(0),
+            peak_upload_used: AtomicU64::new(0),
             released,
         })
     }
@@ -43,6 +45,39 @@ impl RamBudget {
     /// The bytes held by every volume sharing this budget.
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
+    }
+
+    /// Highest shared-RAM usage observed when an upload payload reservation was admitted.
+    pub fn peak_upload_used(&self) -> u64 {
+        self.peak_upload_used.load(Ordering::Acquire)
+    }
+
+    /// Reserve bytes for a short lived payload and return a guard that releases them on drop.
+    /// The peak includes already charged staging bytes, so diagnostics can verify the total.
+    pub fn try_reserve_owned(self: &Arc<Self>, bytes: u64) -> Option<RamBudgetReservation> {
+        if !self.reserve(bytes) {
+            return None;
+        }
+        self.peak_upload_used
+            .fetch_max(self.used(), Ordering::AcqRel);
+        Some(RamBudgetReservation {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+
+    /// Wait for enough shared RAM to be released, then reserve `bytes` atomically. A reservation
+    /// larger than the current limit can never succeed and returns `None` immediately.
+    pub async fn reserve_owned_wait(self: &Arc<Self>, bytes: u64) -> Option<RamBudgetReservation> {
+        let mut released = self.releases();
+        loop {
+            if let Some(reservation) = self.try_reserve_owned(bytes) {
+                return Some(reservation);
+            }
+            if bytes > self.limit() || released.changed().await.is_err() {
+                return None;
+            }
+        }
     }
 
     /// Charge `bytes` if they fit under the limit, all or nothing. Reserving nothing always works.
@@ -116,6 +151,19 @@ impl RamBudget {
     }
 }
 
+/// An all-or-nothing shared RAM charge that lasts as long as one upload payload is held.
+#[derive(Debug)]
+pub struct RamBudgetReservation {
+    budget: Arc<RamBudget>,
+    bytes: u64,
+}
+
+impl Drop for RamBudgetReservation {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +198,30 @@ mod tests {
         assert_eq!(budget.used(), 20);
         budget.settle(3);
         assert_eq!(budget.used(), 23);
+    }
+
+    #[tokio::test]
+    async fn an_upload_payload_waits_for_shared_ram_and_releases_its_charge_on_drop() {
+        let budget = RamBudget::new(10);
+        let staging = budget.try_reserve_owned(6).unwrap();
+        let waiting_budget = budget.clone();
+        let waiting = tokio::spawn(async move { waiting_budget.reserve_owned_wait(5).await });
+
+        tokio::task::yield_now().await;
+        assert_eq!(
+            budget.used(),
+            6,
+            "a refused payload reservation takes no bytes"
+        );
+        drop(staging);
+        let payload = waiting.await.unwrap().expect("the released bytes fit");
+        assert_eq!(budget.used(), 5);
+
+        drop(payload);
+        assert_eq!(
+            budget.used(),
+            0,
+            "dropping a chunk returns its shared charge"
+        );
     }
 }

@@ -2,6 +2,12 @@ use super::*;
 use telefs_telegram::auth::AuthError;
 
 #[test]
+fn build_suffix_is_part_of_the_displayed_agent_version() {
+    assert_eq!(agent_version_with_suffix("1.0.0", "r"), "1.0.0-r");
+    assert_eq!(agent_version_with_suffix("1.0.0", "s"), "1.0.0-s");
+}
+
+#[test]
 fn upload_diagnostics_count_only_parts_waiting_to_start() {
     let files = [
         CoreUploadFileProgress {

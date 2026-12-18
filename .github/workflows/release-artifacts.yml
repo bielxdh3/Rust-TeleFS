@@ -28,6 +28,7 @@ jobs:
         env:
           TELEFS_API_ID: ${{ secrets.TELEFS_API_ID }}
           TELEFS_API_HASH: ${{ secrets.TELEFS_API_HASH }}
+          TELEFS_BUILD_SUFFIX: ${{ vars.TELEFS_BUILD_SUFFIX || 'r' }}
         run: cargo build --release --locked --workspace
       - name: Package per-user installer and portable archive
         shell: pwsh

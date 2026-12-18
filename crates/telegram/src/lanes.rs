@@ -10,8 +10,90 @@ pub const MIN_UPLOAD_CONNECTIONS: usize = 1;
 pub const INITIAL_UPLOAD_CONNECTIONS: usize = 4;
 pub const MAX_UPLOAD_CONNECTIONS: usize = 8;
 pub const UPLOAD_CHUNKS_IN_FLIGHT_PER_PART: usize = 8;
+pub const MAX_UPLOAD_CHUNKS_PER_CONNECTION: usize = 16;
 pub const MAX_UPLOAD_CHUNKS_IN_FLIGHT: usize =
-    MAX_UPLOAD_CONNECTIONS * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART;
+    MAX_UPLOAD_CONNECTIONS * MAX_UPLOAD_CHUNKS_PER_CONNECTION;
+const INITIAL_UPLOAD_CHUNK_WINDOW: usize =
+    INITIAL_UPLOAD_CONNECTIONS * MAX_UPLOAD_CHUNKS_PER_CONNECTION;
+const MIN_UPLOAD_CHUNK_WINDOW: usize = MIN_UPLOAD_CONNECTIONS * MAX_UPLOAD_CHUNKS_PER_CONNECTION;
+const UPLOAD_WINDOW_STEP: usize = 16;
+const RTT_BACKOFF_RATIO: u128 = 5;
+const RTT_BACKOFF_DENOMINATOR: u128 = 4;
+const STALL_BACKOFF_EPISODE: Duration = Duration::from_secs(10);
+
+/// The shared request gate for all upload parts on one transport. It shrinks without dropping
+/// existing work: active chunks finish, and no new chunk starts until the smaller limit allows it.
+pub struct UploadWindow {
+    state: Mutex<UploadWindowState>,
+    changed: tokio::sync::Notify,
+}
+
+struct UploadWindowState {
+    limit: usize,
+    active: usize,
+}
+
+impl UploadWindow {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::new(UploadWindowState {
+                limit: limit.clamp(1, MAX_UPLOAD_CHUNKS_IN_FLIGHT),
+                active: 0,
+            }),
+            changed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn set_limit(&self, limit: usize) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .limit = limit.clamp(1, MAX_UPLOAD_CHUNKS_IN_FLIGHT);
+        self.changed.notify_waiters();
+    }
+
+    pub fn limit(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .limit
+    }
+
+    pub async fn acquire_owned(self: &Arc<Self>) -> UploadWindowPermit {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.active < state.limit {
+                    state.active += 1;
+                    return UploadWindowPermit {
+                        window: self.clone(),
+                    };
+                }
+            }
+            changed.await;
+        }
+    }
+}
+
+pub struct UploadWindowPermit {
+    window: Arc<UploadWindow>,
+}
+
+impl Drop for UploadWindowPermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .window
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.active = state.active.saturating_sub(1);
+        drop(state);
+        self.window.changed.notify_one();
+    }
+}
 
 /// How long a connection-level error parks the connection that returned it.
 const CONNECTION_ERROR_PARK: Duration = Duration::from_secs(5);
@@ -570,16 +652,30 @@ impl Drop for LaneProbe {
     }
 }
 
-#[derive(Default)]
 struct ChunkBatch {
-    first_started: Option<Instant>,
+    window_start: Option<Instant>,
     bytes: u64,
     samples: usize,
+    rtt_nanos: u128,
+}
+
+impl Default for ChunkBatch {
+    fn default() -> Self {
+        Self {
+            window_start: None,
+            bytes: 0,
+            samples: 0,
+            rtt_nanos: 0,
+        }
+    }
 }
 
 struct ControllerState {
     connections: usize,
+    window: usize,
     last_throughput: Option<f64>,
+    last_rtt: Option<Duration>,
+    last_window_end: Option<Instant>,
     batch: ChunkBatch,
     /// Connections and bytes per second of the last sample batch that ended at the cap.
     cap_batch: Option<(usize, f64)>,
@@ -587,12 +683,15 @@ struct ControllerState {
     no_growth_until: Option<Instant>,
     /// When the pool was last cut.
     last_decrease: Option<Instant>,
+    /// Last independent timeout episode that cut the request window.
+    last_stall_backoff: Option<Instant>,
 }
 
 /// Shared AIMD policy for the production and fake upload transports.
 pub struct UploadController {
     state: Mutex<ControllerState>,
     lowest: AtomicUsize,
+    window: Arc<UploadWindow>,
 }
 
 impl Default for UploadController {
@@ -600,13 +699,18 @@ impl Default for UploadController {
         Self {
             state: Mutex::new(ControllerState {
                 connections: INITIAL_UPLOAD_CONNECTIONS,
+                window: INITIAL_UPLOAD_CHUNK_WINDOW,
                 last_throughput: None,
+                last_rtt: None,
+                last_window_end: None,
                 batch: ChunkBatch::default(),
                 cap_batch: None,
                 no_growth_until: None,
                 last_decrease: None,
+                last_stall_backoff: None,
             }),
             lowest: AtomicUsize::new(INITIAL_UPLOAD_CONNECTIONS),
+            window: Arc::new(UploadWindow::new(INITIAL_UPLOAD_CHUNK_WINDOW)),
         }
     }
 }
@@ -619,12 +723,44 @@ impl UploadController {
             .connections
     }
 
+    pub fn window(&self) -> Arc<UploadWindow> {
+        self.window.clone()
+    }
+
+    pub fn window_limit(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .window
+            .min(state.connections * MAX_UPLOAD_CHUNKS_PER_CONNECTION)
+    }
+
     pub(crate) fn set_connections(&self, connections: usize) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.connections = connections.clamp(MIN_UPLOAD_CONNECTIONS, MAX_UPLOAD_CONNECTIONS);
+        state.window = state
+            .connections
+            .saturating_mul(MAX_UPLOAD_CHUNKS_PER_CONNECTION)
+            .min(MAX_UPLOAD_CHUNKS_IN_FLIGHT);
         state.last_throughput = None;
+        state.last_rtt = None;
+        state.last_window_end = None;
         state.batch = ChunkBatch::default();
         self.lowest.store(state.connections, Ordering::Relaxed);
+        self.window.set_limit(state.window);
+    }
+
+    pub(crate) fn set_window_limit(&self, limit: usize) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.window = limit.clamp(MIN_UPLOAD_CHUNK_WINDOW, MAX_UPLOAD_CHUNKS_IN_FLIGHT);
+        state.batch = ChunkBatch::default();
+        state.last_throughput = None;
+        state.last_rtt = None;
+        state.last_window_end = None;
+        self.window.set_limit(
+            state
+                .window
+                .min(state.connections * MAX_UPLOAD_CHUNKS_PER_CONNECTION),
+        );
     }
 
     pub fn lowest_connections(&self) -> usize {
@@ -647,37 +783,95 @@ impl UploadController {
         bytes: usize,
         started: Instant,
         finished: Instant,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<UploadAdjustment> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let target_samples = state.connections * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART;
-        let batch = &mut state.batch;
-        if batch.samples == 0 || batch.first_started.is_some_and(|old| started < old) {
-            batch.first_started = Some(started);
-        }
-        batch.bytes = batch.bytes.saturating_add(bytes as u64);
-        batch.samples += 1;
-        if batch.samples < target_samples {
-            return None;
+        let previous_window_end = state.last_window_end;
+        {
+            let batch = &mut state.batch;
+            if batch.samples == 0 {
+                batch.window_start =
+                    Some(previous_window_end.map_or(started, |previous| started.max(previous)));
+            }
+            batch.bytes = batch.bytes.saturating_add(bytes as u64);
+            batch.samples += 1;
+            batch.rtt_nanos = batch
+                .rtt_nanos
+                .saturating_add(finished.saturating_duration_since(started).as_nanos());
+            if batch.samples < target_samples {
+                return None;
+            }
         }
 
-        let elapsed = finished
-            .saturating_duration_since(batch.first_started.unwrap_or(finished))
+        let window_start = state.batch.window_start.unwrap_or(finished);
+        let window_end = previous_window_end.map_or(finished, |previous| finished.max(previous));
+        let batch_bytes = state.batch.bytes;
+        let batch_samples = state.batch.samples;
+        let batch_rtt_nanos = state.batch.rtt_nanos;
+        let elapsed = window_end
+            .saturating_duration_since(window_start)
             .max(Duration::from_millis(1));
-        let throughput = batch.bytes as f64 / elapsed.as_secs_f64();
-        let rising = state
+        let throughput = batch_bytes as f64 / elapsed.as_secs_f64();
+        let throughput_grew = state
             .last_throughput
             .is_none_or(|previous| throughput > previous * 1.01);
+        let average_rtt = Duration::from_nanos(
+            (batch_rtt_nanos / batch_samples as u128).min(u64::MAX as u128) as u64,
+        );
+        let rtt_grew_without_gain = state.last_rtt.is_some_and(|previous| {
+            average_rtt.as_nanos() * RTT_BACKOFF_DENOMINATOR
+                > previous.as_nanos() * RTT_BACKOFF_RATIO
+                && !throughput_grew
+        });
+        let old_connections = state.connections;
+        let old_window = state
+            .window
+            .min(state.connections * MAX_UPLOAD_CHUNKS_PER_CONNECTION);
         state.last_throughput = Some(throughput);
+        state.last_rtt = Some(average_rtt);
+        state.last_window_end = Some(window_end);
         if state.connections >= MAX_UPLOAD_CONNECTIONS {
             state.cap_batch = Some((state.connections, throughput));
         }
         state.batch = ChunkBatch::default();
 
+        if rtt_grew_without_gain && state.window > MIN_UPLOAD_CHUNK_WINDOW {
+            state.window = (state.window * (RTT_BACKOFF_DENOMINATOR as usize - 1)
+                / RTT_BACKOFF_DENOMINATOR as usize)
+                .max(MIN_UPLOAD_CHUNK_WINDOW);
+            let new_window = state
+                .window
+                .min(state.connections * MAX_UPLOAD_CHUNKS_PER_CONNECTION);
+            self.window.set_limit(new_window);
+            return Some(UploadAdjustment {
+                old_connections,
+                new_connections: state.connections,
+                old_window,
+                new_window,
+                reason: "rising chunk RTT without a throughput gain",
+            });
+        }
+
         let cooling_down = state.no_growth_until.is_some_and(|until| finished < until);
-        if rising && !cooling_down && state.connections < MAX_UPLOAD_CONNECTIONS {
-            let old = state.connections;
-            state.connections += 1;
-            return Some((old, state.connections));
+        if throughput_grew && !cooling_down && state.window < MAX_UPLOAD_CHUNKS_IN_FLIGHT {
+            if state.connections < MAX_UPLOAD_CONNECTIONS {
+                state.connections += 1;
+            }
+            state.window = state
+                .window
+                .saturating_add(UPLOAD_WINDOW_STEP)
+                .min(MAX_UPLOAD_CHUNKS_IN_FLIGHT);
+            let new_window = state
+                .window
+                .min(state.connections * MAX_UPLOAD_CHUNKS_PER_CONNECTION);
+            self.window.set_limit(new_window);
+            return Some(UploadAdjustment {
+                old_connections,
+                new_connections: state.connections,
+                old_window,
+                new_window,
+                reason: "higher-throughput chunk window",
+            });
         }
         None
     }
@@ -694,8 +888,6 @@ impl UploadController {
         state.no_growth_until = Some(now + GROWTH_COOLDOWN);
         let old = state.connections;
         let new = (old / 2).max(FAILURE_FLOOR).min(old);
-        state.batch = ChunkBatch::default();
-        state.last_throughput = None;
         let same_burst = state
             .last_decrease
             .is_some_and(|last| now.saturating_duration_since(last) < ONE_BURST);
@@ -704,9 +896,56 @@ impl UploadController {
         }
         state.last_decrease = Some(now);
         state.connections = new;
+        state.window = (state.window / 2).max(MIN_UPLOAD_CHUNK_WINDOW);
+        state.batch = ChunkBatch::default();
+        state.last_throughput = None;
+        state.last_rtt = None;
+        state.last_window_end = Some(now);
+        self.window.set_limit(
+            state
+                .window
+                .min(state.connections * MAX_UPLOAD_CHUNKS_PER_CONNECTION),
+        );
         self.lowest.fetch_min(new, Ordering::Relaxed);
         Some((old, new))
     }
+
+    /// A timed-out request cuts the chunk window by half once per independent stall episode.
+    pub fn stalled_at(&self, now: Instant) -> Option<(usize, usize)> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state
+            .last_stall_backoff
+            .is_some_and(|last| now.saturating_duration_since(last) < STALL_BACKOFF_EPISODE)
+        {
+            return None;
+        }
+        let old = state
+            .window
+            .min(state.connections * MAX_UPLOAD_CHUNKS_PER_CONNECTION);
+        if old <= MIN_UPLOAD_CHUNK_WINDOW {
+            return None;
+        }
+        state.last_stall_backoff = Some(now);
+        state.window = (state.window / 2).max(MIN_UPLOAD_CHUNK_WINDOW);
+        state.batch = ChunkBatch::default();
+        state.last_throughput = None;
+        state.last_rtt = None;
+        state.last_window_end = Some(now);
+        let new = state
+            .window
+            .min(state.connections * MAX_UPLOAD_CHUNKS_PER_CONNECTION);
+        self.window.set_limit(new);
+        Some((old, new))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadAdjustment {
+    pub old_connections: usize,
+    pub new_connections: usize,
+    pub old_window: usize,
+    pub new_window: usize,
+    pub reason: &'static str,
 }
 
 pub fn log_connection_change(old: usize, new: usize, reason: &str) {
