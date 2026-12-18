@@ -1,4 +1,63 @@
 use super::*;
+
+#[test]
+fn the_global_upload_chunk_window_is_capped_at_128() {
+    assert_eq!(
+        MAX_UPLOAD_CONNECTIONS, 8,
+        "keep the existing connection ceiling"
+    );
+    assert_eq!(MAX_UPLOAD_CHUNKS_IN_FLIGHT, 128);
+}
+
+#[test]
+fn the_adaptive_window_grows_only_with_full_faster_windows() {
+    let controller = UploadController::default();
+    assert_eq!(controller.window_limit(), 64);
+    let start = Instant::now();
+    let bytes = 512 * 1024;
+
+    for _ in 0..32 {
+        controller.succeeded(bytes, start, start + Duration::from_secs(1));
+    }
+    assert_eq!(controller.window_limit(), 80);
+    assert_eq!(controller.connections(), 5);
+
+    let slower_start = start + Duration::from_secs(1);
+    for _ in 0..40 {
+        controller.succeeded(
+            bytes,
+            slower_start,
+            slower_start + Duration::from_millis(1_250),
+        );
+    }
+    assert_eq!(
+        controller.window_limit(),
+        80,
+        "a full window with unchanged bytes per second does not grow"
+    );
+}
+
+#[test]
+fn rising_chunk_rtt_without_a_throughput_gain_reduces_the_window_by_one_quarter() {
+    let controller = UploadController::default();
+    let start = Instant::now();
+    let bytes = 512 * 1024;
+
+    for _ in 0..32 {
+        controller.succeeded(bytes, start, start + Duration::from_secs(1));
+    }
+    let slower_start = start + Duration::from_secs(1);
+    for _ in 0..40 {
+        controller.succeeded(bytes, slower_start, slower_start + Duration::from_secs(2));
+    }
+
+    assert_eq!(
+        controller.connections(),
+        5,
+        "RTT backoff leaves the connection ceiling alone"
+    );
+    assert_eq!(controller.window_limit(), 60);
+}
 use crate::error::TgError;
 use std::time::{Duration, Instant};
 

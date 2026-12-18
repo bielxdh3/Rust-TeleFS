@@ -127,12 +127,15 @@ impl Queue {
     /// ones (confirmed/failed) start a new cycle.
     pub(crate) fn stage_tx(c: &Connection, node: NodeId) -> Result<()> {
         let upload_id = UploadId::new_random()?;
+        let at = now_ms();
         c.execute(
-            "INSERT INTO upload_jobs(node, state, updated_at, upload_id) VALUES (?1, 'staged', ?2, ?3)
+            "INSERT INTO upload_jobs(node, state, updated_at, upload_id, first_byte_at)
+             VALUES (?1, 'staged', ?2, ?3, ?2)
              ON CONFLICT(node) DO UPDATE SET state = 'staged', attempts = 0, next_attempt_at = 0,
-                 last_error = NULL, updated_at = ?2, upload_id = ?3
+                 last_error = NULL, updated_at = ?2, upload_id = ?3, first_byte_at = ?2,
+                 copy_finished_at = NULL, remote_confirmed_at = NULL
              WHERE state IN ('remote_confirmed', 'failed')",
-            (node as i64, now_ms(), upload_id.as_bytes().as_slice()),
+            (node as i64, at, upload_id.as_bytes().as_slice()),
         )?;
         Ok(())
     }
@@ -141,7 +144,8 @@ impl Queue {
     pub(crate) fn rotate_upload_id_tx(c: &Connection, node: NodeId) -> Result<()> {
         let upload_id = UploadId::new_random()?;
         let changed = c.execute(
-            "UPDATE upload_jobs SET upload_id = ?1, updated_at = ?2 WHERE node = ?3",
+            "UPDATE upload_jobs SET upload_id = ?1, updated_at = ?2, first_byte_at = ?2,
+                 copy_finished_at = NULL, remote_confirmed_at = NULL WHERE node = ?3",
             (upload_id.as_bytes().as_slice(), now_ms(), node as i64),
         )?;
         if changed == 0 {
@@ -174,7 +178,9 @@ impl Queue {
     pub fn promote(&self, node: NodeId) -> Result<()> {
         self.db.tx(|c| {
             c.execute(
-                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'staged'",
+                "UPDATE upload_jobs SET state = CASE WHEN state = 'staged' THEN 'queued' ELSE state END,
+                     updated_at = ?1, copy_finished_at = ?1
+                 WHERE node = ?2 AND state IN ('staged', 'queued', 'uploading')",
                 (now_ms(), node as i64),
             )?;
             Ok(())
@@ -187,7 +193,9 @@ impl Queue {
         self.db.tx_durable(|c| {
             c.execute("UPDATE cache_entries SET unsynced = 0 WHERE node = ?1", [node as i64])?;
             c.execute(
-                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'staged'",
+                "UPDATE upload_jobs SET state = CASE WHEN state = 'staged' THEN 'queued' ELSE state END,
+                     updated_at = ?1, copy_finished_at = ?1
+                 WHERE node = ?2 AND state IN ('staged', 'queued', 'uploading')",
                 (now_ms(), node as i64),
             )?;
             Ok(())
@@ -224,12 +232,14 @@ impl Queue {
     /// The user accepted the recovered data: queue it.
     pub fn keep_unverified(&self, node: NodeId) -> Result<bool> {
         let upload_id = UploadId::new_random()?;
+        let at = now_ms();
         self.db.tx_durable(|c| {
             let n = c.execute(
                 "UPDATE upload_jobs SET upload_id = ?1, state = 'queued', attempts = 0,
-                     next_attempt_at = 0, updated_at = ?2
+                     next_attempt_at = 0, updated_at = ?2, first_byte_at = ?2,
+                     copy_finished_at = ?2, remote_confirmed_at = NULL
                  WHERE node = ?3 AND state = 'unverified'",
-                (upload_id.as_bytes().as_slice(), now_ms(), node as i64),
+                (upload_id.as_bytes().as_slice(), at, node as i64),
             )?;
             Ok(n > 0)
         })
@@ -300,7 +310,12 @@ impl Queue {
 
     /// Inside the publish transaction.
     pub(crate) fn confirm_tx(c: &Connection, node: NodeId, bytes: u64) -> Result<()> {
-        set_state(c, node, JobState::RemoteConfirmed)?;
+        let at = now_ms();
+        c.execute(
+            "UPDATE upload_jobs SET state = 'remote_confirmed', updated_at = ?1,
+                 remote_confirmed_at = ?1 WHERE node = ?2",
+            (at, node as i64),
+        )?;
         add_meta(c, "confirmed_bytes", bytes)
     }
 

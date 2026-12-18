@@ -14,12 +14,61 @@ use grammers_session::updates::UpdatesLike;
 use grammers_session::{BoxFuture, Session, SessionData};
 use grammers_tl_types as tl;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::Notify;
+
+const MAX_TRACKED_UPLOAD_CHUNKS: usize = 64 * 1024;
+
+#[derive(Default)]
+struct UploadResendState {
+    seen: HashSet<(i64, u32)>,
+    confirmed: HashSet<(i64, u32)>,
+    order: VecDeque<(i64, u32)>,
+}
+
+#[derive(Default)]
+struct UploadResendTracker {
+    state: Mutex<UploadResendState>,
+}
+
+impl UploadResendTracker {
+    /// Return true when this file chunk has already been sent at least once.
+    fn note_attempt(&self, file_id: i64, part: u32) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (file_id, part);
+        if !state.seen.insert(key) {
+            return true;
+        }
+        state.order.push_back(key);
+        if state.order.len() > MAX_TRACKED_UPLOAD_CHUNKS
+            && let Some(expired) = state.order.pop_front()
+        {
+            state.seen.remove(&expired);
+            state.confirmed.remove(&expired);
+        }
+        false
+    }
+
+    /// Return true only for the first server confirmation of this chunk.
+    fn note_success(&self, file_id: i64, part: u32) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .confirmed
+            .insert((file_id, part))
+    }
+
+    fn clear_file(&self, file_id: i64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.seen.retain(|(id, _)| *id != file_id);
+        state.confirmed.retain(|(id, _)| *id != file_id);
+        state.order.retain(|(id, _)| *id != file_id);
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Session storage we control: grammers never touches a file; bytes go through a SecretStore.
@@ -689,8 +738,12 @@ pub struct GrammersTransport {
     /// Answers seen per upload connection: a chunk is stuck only when its connection is silent.
     lane_progress: Vec<crate::lanes::Progress>,
     confirmed_upload_bytes: AtomicU64,
+    resent_upload_copies: AtomicU64,
+    resend_tracker: UploadResendTracker,
     flood_waits: AtomicU64,
     chunk_permit_wait_ns: AtomicU64,
+    chunk_permit_wait_count: AtomicU64,
+    chunk_permit_wait_max_ns: AtomicU64,
     api_id: i32,
     session: Arc<MemSession>,
     secrets: Arc<dyn SecretStore>,
@@ -723,8 +776,12 @@ impl GrammersTransport {
                 .map(|_| crate::lanes::Progress::default())
                 .collect(),
             confirmed_upload_bytes: AtomicU64::new(0),
+            resent_upload_copies: AtomicU64::new(0),
+            resend_tracker: UploadResendTracker::default(),
             flood_waits: AtomicU64::new(0),
             chunk_permit_wait_ns: AtomicU64::new(0),
+            chunk_permit_wait_count: AtomicU64::new(0),
+            chunk_permit_wait_max_ns: AtomicU64::new(0),
             api_id,
             session,
             secrets,
@@ -900,6 +957,16 @@ impl GrammersTransport {
             .upload_control_update
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        if stalled
+            && let Some((old_window, new_window)) =
+                self.upload_control.stalled_at(crate::lanes::now())
+        {
+            tracing::info!(
+                old_window,
+                new_window,
+                "upload window cut after a stall episode"
+            );
+        }
         if crate::lanes::cuts_pool(error, stalled)
             && let Some((old, new)) = self.upload_control.failed()
         {
@@ -920,12 +987,21 @@ impl GrammersTransport {
             .upload_control_update
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some((old, new)) = self
+        if let Some(adjustment) = self
             .upload_control
             .succeeded(bytes, started, crate::lanes::now())
         {
-            self.lanes.set_connections(new);
-            crate::lanes::log_connection_change(old, new, "higher-throughput chunk batch");
+            if adjustment.old_connections != adjustment.new_connections {
+                self.lanes.set_connections(adjustment.new_connections);
+            }
+            tracing::info!(
+                old_connections = adjustment.old_connections,
+                new_connections = adjustment.new_connections,
+                old_window = adjustment.old_window,
+                new_window = adjustment.new_window,
+                reason = adjustment.reason,
+                "adaptive upload window changed"
+            );
         }
     }
 }
@@ -937,6 +1013,10 @@ impl Transport for GrammersTransport {
 
     fn upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
         self.upload_slots.clone()
+    }
+
+    fn adaptive_upload_window(&self) -> Arc<crate::lanes::UploadWindow> {
+        self.upload_control.window()
     }
 
     fn signed_in(&self) {
@@ -994,19 +1074,25 @@ impl Transport for GrammersTransport {
                 .lanes
                 .pause_left(crate::lanes::now())
                 .unwrap_or_default(),
-            chunk_permit_wait: Duration::from_nanos(
+            chunk_permit_wait_total: Duration::from_nanos(
                 self.chunk_permit_wait_ns.load(Ordering::Relaxed),
             ),
+            chunk_permit_wait_count: self.chunk_permit_wait_count.load(Ordering::Relaxed),
+            chunk_permit_wait_max: Duration::from_nanos(
+                self.chunk_permit_wait_max_ns.swap(0, Ordering::Relaxed),
+            ),
             per_connection_chunks_in_flight,
-            resent_copies: 0,
+            resent_copies: self.resent_upload_copies.load(Ordering::Relaxed),
         }
     }
 
     fn record_chunk_permit_wait(&self, wait: Duration) {
-        self.chunk_permit_wait_ns.fetch_add(
-            wait.as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
+        let nanos = wait.as_nanos().min(u64::MAX as u128) as u64;
+        self.chunk_permit_wait_ns
+            .fetch_add(nanos, Ordering::Relaxed);
+        self.chunk_permit_wait_count.fetch_add(1, Ordering::Relaxed);
+        self.chunk_permit_wait_max_ns
+            .fetch_max(nanos, Ordering::Relaxed);
     }
 
     async fn is_authorized(&self) -> TgResult<bool> {
@@ -1348,6 +1434,18 @@ impl Transport for GrammersTransport {
         big: bool,
         bytes: Vec<u8>,
     ) -> TgResult<()> {
+        self.save_file_part_shared(file_id, part, total_parts, big, Arc::new(bytes))
+            .await
+    }
+
+    async fn save_file_part_shared(
+        &self,
+        file_id: i64,
+        part: u32,
+        total_parts: u32,
+        big: bool,
+        bytes: Arc<Vec<u8>>,
+    ) -> TgResult<()> {
         // A throttled or failing upload sender is parked, concurrency is cut, and this chunk is
         // retried on the next free connection. The main connection's errors reach the caller.
         let mut started = crate::lanes::now();
@@ -1356,6 +1454,9 @@ impl Transport for GrammersTransport {
             // caller gets the wait that remains.
             if let Some(wait) = self.lanes.pause_error(crate::lanes::now()) {
                 return Err(wait);
+            }
+            if self.resend_tracker.note_attempt(file_id, part) {
+                self.resent_upload_copies.fetch_add(1, Ordering::Relaxed);
             }
             let (planned, probe) = self
                 .lanes
@@ -1370,7 +1471,7 @@ impl Transport for GrammersTransport {
                             file_id,
                             file_part: part as i32,
                             file_total_parts: total_parts as i32,
-                            bytes: bytes.clone(),
+                            bytes: bytes.as_ref().clone(),
                         })
                         .await
                         .map_err(map_err)
@@ -1379,7 +1480,7 @@ impl Transport for GrammersTransport {
                         .invoke(&tl::functions::upload::SaveFilePart {
                             file_id,
                             file_part: part as i32,
-                            bytes: bytes.clone(),
+                            bytes: bytes.as_ref().clone(),
                         })
                         .await
                         .map_err(map_err)
@@ -1412,7 +1513,7 @@ impl Transport for GrammersTransport {
             };
             match result {
                 Ok(ok) => {
-                    if ok {
+                    if ok && self.resend_tracker.note_success(file_id, part) {
                         self.note_upload_success(bytes.len(), started);
                     }
                     break ok;
@@ -1518,8 +1619,10 @@ impl Transport for GrammersTransport {
         });
         // An answer that names no message of ours (or names another one) counts as lost: the
         // publication is sent again with the same random_id and found by RANDOM_ID_DUPLICATE.
-        pick_sent_message(sent, up.caption, candidates)
-            .ok_or_else(|| TgError::Io("sendMedia answer named no message of ours".into()))
+        let message = pick_sent_message(sent, up.caption, candidates)
+            .ok_or_else(|| TgError::Io("sendMedia answer named no message of ours".into()))?;
+        self.resend_tracker.clear_file(up.file_id);
+        Ok(message)
     }
 
     async fn send_text(&self, channel: ChannelRef, text: &str) -> TgResult<Message> {
@@ -1741,6 +1844,19 @@ impl GrammersTransport {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
+
+    #[test]
+    fn the_resend_tracker_counts_repeated_attempts_but_confirms_bytes_once() {
+        let tracker = UploadResendTracker::default();
+
+        assert!(!tracker.note_attempt(7, 3));
+        assert!(tracker.note_attempt(7, 3));
+        assert!(tracker.note_success(7, 3));
+        assert!(!tracker.note_success(7, 3));
+        tracker.clear_file(7);
+        assert!(!tracker.note_attempt(7, 3));
+        assert!(tracker.note_success(7, 3));
+    }
 
     fn soon() -> tokio::time::Instant {
         tokio::time::Instant::now() + LISTING_DEADLINE

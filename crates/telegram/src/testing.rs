@@ -61,6 +61,8 @@ struct Inner {
     /// bytes per second each can send; a connection sends one chunk at a time.
     lanes: Vec<Arc<tokio::sync::Mutex<()>>>,
     lane_bytes_per_sec: u64,
+    /// Optional total link cap shared by every connection, for realistic bandwidth models.
+    shared_link_bytes_per_sec: Option<u64>,
     lane_upload_attempts: [u64; crate::lanes::MAX_UPLOAD_CONNECTIONS],
     slow_connections: HashMap<usize, (std::time::Instant, u32)>,
     upload_rtts: VecDeque<std::time::Duration>,
@@ -103,7 +105,7 @@ struct FakeUploadChunk {
     file_id: i64,
     part: u32,
     total_parts: u32,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     started: std::time::Instant,
     stall: Option<std::time::Duration>,
     pause: Option<(Arc<Notify>, Arc<Notify>)>,
@@ -118,12 +120,16 @@ pub struct FakeTransport {
     lane_board: crate::lanes::LaneBoard,
     lane_progress: Vec<crate::lanes::Progress>,
     upload_slots: Arc<tokio::sync::Semaphore>,
+    shared_link: Arc<tokio::sync::Mutex<()>>,
     resent_upload_copies: AtomicU64,
     update: Notify,
     upload_chunks_in_flight: AtomicU64,
     max_upload_chunks_in_flight: AtomicU64,
     main_stalls: AtomicU64,
     chunk_permit_wait_ns: AtomicU64,
+    chunk_permit_wait_count: AtomicU64,
+    chunk_permit_wait_max_ns: AtomicU64,
+    flood_waits: AtomicU64,
 }
 
 /// Counts one call of `op` as in flight until it is dropped.
@@ -175,12 +181,16 @@ impl FakeTransport {
             upload_slots: Arc::new(tokio::sync::Semaphore::new(
                 crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT,
             )),
+            shared_link: Arc::new(tokio::sync::Mutex::new(())),
             resent_upload_copies: AtomicU64::new(0),
             update: Notify::new(),
             upload_chunks_in_flight: AtomicU64::new(0),
             max_upload_chunks_in_flight: AtomicU64::new(0),
             main_stalls: AtomicU64::new(0),
             chunk_permit_wait_ns: AtomicU64::new(0),
+            chunk_permit_wait_count: AtomicU64::new(0),
+            chunk_permit_wait_max_ns: AtomicU64::new(0),
+            flood_waits: AtomicU64::new(0),
         }
     }
 
@@ -282,6 +292,12 @@ impl FakeTransport {
             .map(|_| Arc::new(tokio::sync::Mutex::new(())))
             .collect();
         g.lane_bytes_per_sec = bytes_per_sec;
+        g.shared_link_bytes_per_sec = None;
+    }
+
+    /// Model one bandwidth cap shared by every upload connection.
+    pub fn set_shared_upload_cap(&self, total_bytes_per_sec: u64) {
+        self.g().shared_link_bytes_per_sec = Some(total_bytes_per_sec.max(1));
     }
 
     /// Pin the active pool size in throughput tests that compare fixed lane counts.
@@ -289,6 +305,11 @@ impl FakeTransport {
         self.upload_control.set_connections(connections);
         self.lane_board.set_connections(connections);
         self.g().fixed_upload_connections = true;
+    }
+
+    /// Pin only the request window in throughput tests, leaving the selected connection count fixed.
+    pub fn set_upload_window_limit(&self, chunks: usize) {
+        self.upload_control.set_window_limit(chunks);
     }
 
     /// Slow one fake upload connection by a bounded factor for stress measurements.
@@ -719,18 +740,22 @@ impl FakeTransport {
                 None
             };
             let physical_connections = g.lanes.len().min(connections);
-            let cap = (physical_connections > 0).then(|| {
-                let factor = g
-                    .slow_connections
-                    .get(&lane)
-                    .filter(|(until, _)| *until > now)
-                    .map(|(_, factor)| *factor)
-                    .unwrap_or(1);
-                (
-                    g.lanes[lane % physical_connections].clone(),
-                    g.lane_bytes_per_sec / u64::from(factor),
-                )
-            });
+            let cap = if let Some(rate) = g.shared_link_bytes_per_sec {
+                Some((self.shared_link.clone(), rate))
+            } else {
+                (physical_connections > 0).then(|| {
+                    let factor = g
+                        .slow_connections
+                        .get(&lane)
+                        .filter(|(until, _)| *until > now)
+                        .map(|(_, factor)| *factor)
+                        .unwrap_or(1);
+                    (
+                        g.lanes[lane % physical_connections].clone(),
+                        g.lane_bytes_per_sec / u64::from(factor),
+                    )
+                })
+            };
             (cap, reset)
         };
         if let Some((lane, threshold, until)) = reset {
@@ -758,14 +783,17 @@ impl FakeTransport {
             .and_then(|parts| parts.get(&part))
             .is_some();
         if let Some(previous) = g.parts.get(&file_id).and_then(|parts| parts.get(&part))
-            && previous != &bytes
+            && previous != bytes.as_ref()
         {
             return Err(rpc(400, "FILE_PART_CONFLICT"));
         }
         if !already_saved {
             g.saved_bytes += bytes.len() as u64;
         }
-        g.parts.entry(file_id).or_default().insert(part, bytes);
+        g.parts
+            .entry(file_id)
+            .or_default()
+            .insert(part, bytes.as_ref().clone());
         if g.upload_rtts.len() == 256 {
             g.upload_rtts.pop_front();
         }
@@ -786,6 +814,10 @@ impl Transport for FakeTransport {
 
     fn upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
         self.upload_slots.clone()
+    }
+
+    fn adaptive_upload_window(&self) -> Arc<crate::lanes::UploadWindow> {
+        self.upload_control.window()
     }
 
     fn upload_stats(&self) -> UploadTransportStats {
@@ -822,20 +854,31 @@ impl Transport for FakeTransport {
             total_connections,
             median_chunk_rtt,
             p95_chunk_rtt,
-            chunk_permit_wait: std::time::Duration::from_nanos(
+            flood_wait_remaining: self
+                .lane_board
+                .pause_left(crate::lanes::now())
+                .unwrap_or_default(),
+            chunk_permit_wait_total: std::time::Duration::from_nanos(
                 self.chunk_permit_wait_ns.load(Ordering::Relaxed),
+            ),
+            chunk_permit_wait_count: self.chunk_permit_wait_count.load(Ordering::Relaxed),
+            chunk_permit_wait_max: std::time::Duration::from_nanos(
+                self.chunk_permit_wait_max_ns.swap(0, Ordering::Relaxed),
             ),
             per_connection_chunks_in_flight,
             resent_copies: self.resent_upload_copies.load(Ordering::Relaxed),
+            flood_waits: self.flood_waits.load(Ordering::Relaxed),
             ..UploadTransportStats::default()
         }
     }
 
     fn record_chunk_permit_wait(&self, wait: std::time::Duration) {
-        self.chunk_permit_wait_ns.fetch_add(
-            wait.as_nanos().min(u64::MAX as u128) as u64,
-            Ordering::Relaxed,
-        );
+        let nanos = wait.as_nanos().min(u64::MAX as u128) as u64;
+        self.chunk_permit_wait_ns
+            .fetch_add(nanos, Ordering::Relaxed);
+        self.chunk_permit_wait_count.fetch_add(1, Ordering::Relaxed);
+        self.chunk_permit_wait_max_ns
+            .fetch_max(nanos, Ordering::Relaxed);
     }
 
     fn main_call_stalled(&self) {
@@ -997,6 +1040,18 @@ impl Transport for FakeTransport {
         _big: bool,
         bytes: Vec<u8>,
     ) -> TgResult<()> {
+        self.save_file_part_shared(file_id, part, total_parts, _big, Arc::new(bytes))
+            .await
+    }
+
+    async fn save_file_part_shared(
+        &self,
+        file_id: i64,
+        part: u32,
+        total_parts: u32,
+        _big: bool,
+        bytes: Arc<Vec<u8>>,
+    ) -> TgResult<()> {
         let now = self.upload_chunks_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
         self.max_upload_chunks_in_flight
             .fetch_max(now, Ordering::SeqCst);
@@ -1025,6 +1080,9 @@ impl Transport for FakeTransport {
         }
 
         loop {
+            if let Some(wait) = self.lane_board.pause_error(crate::lanes::now()) {
+                return Err(wait);
+            }
             let (lane, probe) = self
                 .lane_board
                 .pick_for_upload(part, &self.lane_progress, byte_count)
@@ -1052,15 +1110,20 @@ impl Transport for FakeTransport {
                     let fixed = self.g().fixed_upload_connections;
                     if new_part
                         && !fixed
-                        && let Some((old, new)) =
+                        && let Some(adjustment) =
                             self.upload_control
                                 .succeeded(byte_count, started, crate::lanes::now())
                     {
-                        self.lane_board.set_connections(new);
-                        crate::lanes::log_connection_change(
-                            old,
-                            new,
-                            "higher-throughput chunk batch",
+                        if adjustment.old_connections != adjustment.new_connections {
+                            self.lane_board.set_connections(adjustment.new_connections);
+                        }
+                        tracing::info!(
+                            old_connections = adjustment.old_connections,
+                            new_connections = adjustment.new_connections,
+                            old_window = adjustment.old_window,
+                            new_window = adjustment.new_window,
+                            reason = adjustment.reason,
+                            "adaptive fake upload window changed"
                         );
                     }
                     return Ok(());
@@ -1069,8 +1132,21 @@ impl Transport for FakeTransport {
                     crate::lanes::log_connection_change(old, new, "fake connection reset");
                 }
                 Some(Err(error)) => {
+                    let now = crate::lanes::now();
                     if let Some(wait) = crate::lanes::on_chunk_failure(lane, &error) {
-                        self.lane_board.park(lane, crate::lanes::now() + wait);
+                        self.lane_board.park(lane, now + wait);
+                    }
+                    if let Some(wait) = crate::lanes::flood_wait(&error) {
+                        if self.lane_board.pause_left(now).is_none() {
+                            self.flood_waits.fetch_add(1, Ordering::Relaxed);
+                        }
+                        self.lane_board.pause_all(now + wait);
+                    }
+                    if crate::lanes::cuts_pool(&error, false)
+                        && let Some((old, new)) = self.upload_control.failed_at(now)
+                    {
+                        self.lane_board.set_connections(new);
+                        crate::lanes::log_connection_change(old, new, "fake upload failure");
                     }
                     return Err(error);
                 }
@@ -1080,6 +1156,15 @@ impl Transport for FakeTransport {
                     );
                     self.lane_board
                         .park(lane, crate::lanes::now() + stall_limit);
+                    if let Some((old_window, new_window)) =
+                        self.upload_control.stalled_at(crate::lanes::now())
+                    {
+                        tracing::info!(
+                            old_window,
+                            new_window,
+                            "fake upload window cut after a stall episode"
+                        );
+                    }
                     if lane == 0 {
                         self.main_stalls.fetch_add(1, Ordering::Relaxed);
                     }
@@ -1320,6 +1405,7 @@ impl Transport for FakeTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn fake_transport_lists_documents_beyond_two_thousand_when_requested() {
@@ -1330,6 +1416,20 @@ mod tests {
 
         let listing = Transport::list_documents(&fake, 7, 2001).await.unwrap();
         assert_eq!(listing.documents.len(), 2001);
+    }
+
+    #[test]
+    fn chunk_permit_wait_reports_total_count_and_maximum_not_only_a_sum() {
+        let fake = FakeTransport::new();
+        for wait in [10, 30, 20] {
+            Transport::record_chunk_permit_wait(&fake, Duration::from_millis(wait));
+        }
+
+        let stats = Transport::upload_stats(&fake);
+
+        assert_eq!(stats.chunk_permit_wait_total, Duration::from_millis(60));
+        assert_eq!(stats.chunk_permit_wait_count, 3);
+        assert_eq!(stats.chunk_permit_wait_max, Duration::from_millis(30));
     }
 
     #[tokio::test]
@@ -1369,5 +1469,62 @@ mod tests {
         Transport::save_file_part(&fake, 1, 0, 1, false, vec![7; 16])
             .await
             .expect("the lane should carry the part once its reconnect window has passed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_flood_wait_pauses_and_halves_the_shared_chunk_window() {
+        let fake = FakeTransport::new();
+        fake.set_upload_connections(crate::lanes::MAX_UPLOAD_CONNECTIONS);
+        let before = Transport::adaptive_upload_window(&fake).limit();
+        assert_eq!(before, crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT);
+        fake.fail_next(
+            "save_file_part",
+            1,
+            TgError::rpc(420, "FLOOD_WAIT", Some(30)),
+        );
+
+        let result = Transport::save_file_part(&fake, 1, 0, 1, false, vec![7; 16]).await;
+
+        assert!(result.is_err());
+        assert_eq!(Transport::adaptive_upload_window(&fake).limit(), before / 2);
+        let stats = Transport::upload_stats(&fake);
+        assert_eq!(stats.total_connections, 4);
+        assert_eq!(stats.flood_waits, 1);
+        assert_eq!(stats.flood_wait_remaining, Duration::from_secs(30));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_halves_the_window_without_reporting_a_flood() {
+        let fake = FakeTransport::new();
+        fake.set_upload_connections(crate::lanes::MAX_UPLOAD_CONNECTIONS);
+        fake.stall_upload_call(1, Duration::from_secs(50));
+        let before = Transport::adaptive_upload_window(&fake).limit();
+
+        assert!(
+            Transport::save_file_part(&fake, 1, 0, 1, false, vec![7; 16])
+                .await
+                .is_err()
+        );
+
+        assert_eq!(Transport::adaptive_upload_window(&fake).limit(), before / 2);
+        assert_eq!(Transport::upload_stats(&fake).flood_waits, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_reset_halves_the_window_while_staying_within_eight_connections() {
+        let fake = FakeTransport::new();
+        fake.set_upload_connections(crate::lanes::MAX_UPLOAD_CONNECTIONS);
+        fake.set_connection_reset_threshold(4, Duration::from_secs(1));
+        let before = Transport::adaptive_upload_window(&fake).limit();
+
+        Transport::save_file_part(&fake, 1, 4, 5, false, vec![7; 16])
+            .await
+            .expect("the fake retries the chunk after resetting one lane");
+
+        let stats = Transport::upload_stats(&fake);
+        assert_eq!(Transport::adaptive_upload_window(&fake).limit(), before / 2);
+        assert_eq!(stats.total_connections, 4);
+        assert!(stats.total_connections <= crate::lanes::MAX_UPLOAD_CONNECTIONS);
+        assert_eq!(stats.flood_waits, 0);
     }
 }

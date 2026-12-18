@@ -59,6 +59,14 @@ fn session_error_is_transient(error: &AuthError) -> bool {
     }
 }
 
+fn agent_version_with_suffix(package_version: &str, suffix: &str) -> String {
+    format!("{package_version}-{suffix}")
+}
+
+fn agent_version() -> String {
+    agent_version_with_suffix(env!("CARGO_PKG_VERSION"), env!("TELEFS_BUILD_SUFFIX"))
+}
+
 fn load_imported_chats(path: &Path) -> Result<BTreeMap<i64, ImportedChatInfo>, String> {
     match std::fs::read(path) {
         Ok(bytes) => {
@@ -1227,7 +1235,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let mut previous_at = tokio::time::Instant::now();
             let mut previous_bytes = initial.confirmed_bytes;
             let mut previous_flood_waits = initial.flood_waits;
-            let mut previous_chunk_permit_wait = initial.chunk_permit_wait;
+            let mut previous_chunk_permit_wait_total = initial.chunk_permit_wait_total;
+            let mut previous_chunk_permit_wait_count = initial.chunk_permit_wait_count;
             let mut interval = tokio::time::interval(Duration::from_secs(5));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
@@ -1268,7 +1277,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     work.source_wait += timings.source_wait;
                     work.buffer_wait += timings.buffer_wait;
                     work.hash_encrypt += timings.hash_encrypt;
-                    work.permit_wait += timings.permit_wait;
+                    work.permit_wait_total += timings.permit_wait_total;
+                    work.permit_wait_count += timings.permit_wait_count;
+                    work.permit_wait_max = work.permit_wait_max.max(timings.permit_wait_max);
                 }
                 let stats = agent.transport.upload_stats();
                 let sampled_at = tokio::time::Instant::now();
@@ -1276,13 +1287,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let confirmed_bytes = stats.confirmed_bytes.saturating_sub(previous_bytes);
                 let confirmed_mb_s = confirmed_upload_mb_s(confirmed_bytes, elapsed);
                 let flood_waits = stats.flood_waits.saturating_sub(previous_flood_waits);
-                let chunk_permit_wait = stats
-                    .chunk_permit_wait
-                    .saturating_sub(previous_chunk_permit_wait);
+                let chunk_permit_wait_total = stats
+                    .chunk_permit_wait_total
+                    .saturating_sub(previous_chunk_permit_wait_total);
+                let chunk_permit_wait_count = stats
+                    .chunk_permit_wait_count
+                    .saturating_sub(previous_chunk_permit_wait_count);
                 previous_at = sampled_at;
                 previous_bytes = stats.confirmed_bytes;
                 previous_flood_waits = stats.flood_waits;
-                previous_chunk_permit_wait = stats.chunk_permit_wait;
+                previous_chunk_permit_wait_total = stats.chunk_permit_wait_total;
+                previous_chunk_permit_wait_count = stats.chunk_permit_wait_count;
 
                 if stats.chunks_in_flight == 0
                     && queued_parts == 0
@@ -1291,7 +1306,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 {
                     continue;
                 }
-                let permit_wait = work.permit_wait + chunk_permit_wait;
+                let permit_wait_total = work.permit_wait_total + chunk_permit_wait_total;
+                let permit_wait_count = work.permit_wait_count + chunk_permit_wait_count;
+                let permit_wait_avg = if permit_wait_count == 0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_nanos(
+                        (permit_wait_total.as_nanos() / u128::from(permit_wait_count))
+                            .min(u64::MAX as u128) as u64,
+                    )
+                };
+                let permit_wait_max = work.permit_wait_max.max(stats.chunk_permit_wait_max);
                 tracing::info!(
                     confirmed_mb_s,
                     chunks_in_flight = stats.chunks_in_flight,
@@ -1308,7 +1333,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     source_wait_ms = work.source_wait.as_secs_f64() * 1000.0,
                     buffer_wait_ms = work.buffer_wait.as_secs_f64() * 1000.0,
                     hash_encrypt_ms = work.hash_encrypt.as_secs_f64() * 1000.0,
-                    permit_wait_ms = permit_wait.as_secs_f64() * 1000.0,
+                    permit_wait_avg_ms = permit_wait_avg.as_secs_f64() * 1000.0,
+                    permit_wait_max_ms = permit_wait_max.as_secs_f64() * 1000.0,
                     flood_waits_5s = flood_waits,
                     flood_wait_remaining_ms = stats.flood_wait_remaining.as_secs_f64() * 1000.0,
                     "upload diagnostics"
@@ -1880,7 +1906,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let storage = TelegramStorage::new(
             self.transport.clone(),
             Self::channel_of(&rec),
-            StorageConfig::default(),
+            StorageConfig {
+                upload_parallelism: 32,
+                upload_ram_budget: Some(Arc::clone(&self.ram_budget)),
+                ..StorageConfig::default()
+            },
             storage_cancel.clone(),
         );
         storage.configure_routes(&rec.folder_channels, &rec.known_channels);
@@ -3218,7 +3248,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
                 Ok(ResponseBody::Status(StatusInfo {
                     protocol: PROTOCOL_VERSION,
-                    agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    agent_version: agent_version(),
                     uptime_secs: self.started.elapsed().as_secs(),
                     auth: self.auth_info(),
                     drives: all.len() as u32,
