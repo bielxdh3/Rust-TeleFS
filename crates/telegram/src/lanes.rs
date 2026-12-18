@@ -3,13 +3,15 @@
 use crate::error::TgError;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const MIN_UPLOAD_CONNECTIONS: usize = 1;
 pub const INITIAL_UPLOAD_CONNECTIONS: usize = 4;
 pub const MAX_UPLOAD_CONNECTIONS: usize = 8;
 pub const UPLOAD_CHUNKS_IN_FLIGHT_PER_PART: usize = 8;
+pub const MAX_UPLOAD_CHUNKS_IN_FLIGHT: usize =
+    MAX_UPLOAD_CONNECTIONS * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART;
 
 /// How long a connection-level error parks the connection that returned it.
 const CONNECTION_ERROR_PARK: Duration = Duration::from_secs(5);
@@ -20,11 +22,14 @@ const MAX_PARK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Lowest timeout before a connection has enough answers to estimate its round trip time.
 pub const CHUNK_STALL_FLOOR: Duration = Duration::from_secs(5);
-/// Give a lane time to produce its first sample on a slow link.
-const CHUNK_STALL_INITIAL: Duration = Duration::from_secs(20);
+/// Give a lane time to produce its first sample on a slow link. A full 512 KiB chunk therefore
+/// gets 41.4 s at cold start, enough for a roughly 100 kbit/s path.
+const CHUNK_STALL_INITIAL: Duration = Duration::from_secs(23);
 /// Bound the retry delay when the observed round trip is unusually slow or noisy.
 pub const CHUNK_STALL_CEILING: Duration = Duration::from_secs(120);
 const RTT_HISTORY: usize = 256;
+/// Let a fresh lane start a small pipeline while keeping an unmeasured slow lane bounded.
+const UNKNOWN_LANE_MAX_PROBES: usize = 2;
 
 /// A full upload chunk.
 const FULL_CHUNK: usize = 512 * 1024;
@@ -68,8 +73,10 @@ pub struct Progress {
 
 struct ProgressState {
     in_flight: usize,
+    in_flight_bytes: usize,
     last_answer: Instant,
     round_trip_time: Option<Duration>,
+    upload_rate_bytes_per_sec: Option<u64>,
     round_trips: VecDeque<Duration>,
 }
 
@@ -78,8 +85,10 @@ impl Default for Progress {
         Self {
             state: Mutex::new(ProgressState {
                 in_flight: 0,
+                in_flight_bytes: 0,
                 last_answer: now(),
                 round_trip_time: None,
+                upload_rate_bytes_per_sec: None,
                 round_trips: VecDeque::new(),
             }),
         }
@@ -100,9 +109,25 @@ impl Progress {
         now().saturating_duration_since(state.last_answer)
     }
 
+    #[cfg(test)]
     fn answered(&self, round_trip_time: Duration) {
+        self.answered_bytes(round_trip_time, 0);
+    }
+
+    fn answered_bytes(&self, round_trip_time: Duration, bytes: usize) {
         let mut state = self.lock();
-        state.last_answer = now();
+        let finished = now();
+        let answer_interval = finished.saturating_duration_since(state.last_answer);
+        if bytes > 0 && answer_interval >= Duration::from_millis(5) {
+            let rate = ((bytes as u128).saturating_mul(1_000_000_000) / answer_interval.as_nanos())
+                .min(u64::MAX as u128) as u64;
+            state.upload_rate_bytes_per_sec = Some(
+                state
+                    .upload_rate_bytes_per_sec
+                    .map_or(rate, |previous| previous / 2 + rate / 2),
+            );
+        }
+        state.last_answer = finished;
         state.round_trip_time = Some(state.round_trip_time.map_or(round_trip_time, |current| {
             current.saturating_mul(7).saturating_add(round_trip_time) / 8
         }));
@@ -116,8 +141,16 @@ impl Progress {
         self.lock().round_trip_time
     }
 
+    fn upload_rate_bytes_per_sec(&self) -> Option<u64> {
+        self.lock().upload_rate_bytes_per_sec
+    }
+
     pub(crate) fn in_flight(&self) -> usize {
         self.lock().in_flight
+    }
+
+    pub(crate) fn in_flight_bytes(&self) -> usize {
+        self.lock().in_flight_bytes
     }
 
     pub(crate) fn take_round_trip_samples(&self) -> Vec<Duration> {
@@ -145,10 +178,25 @@ pub async fn answer_within<F: std::future::Future>(
     limit: Duration,
     fut: F,
 ) -> Option<F::Output> {
-    struct InFlight<'a>(&'a Progress);
+    answer_within_bytes(progress, limit, FULL_CHUNK, fut).await
+}
+
+/// Like [`answer_within`], accounting for this chunk's actual outstanding bytes.
+pub async fn answer_within_bytes<F: std::future::Future>(
+    progress: &Progress,
+    limit: Duration,
+    bytes: usize,
+    fut: F,
+) -> Option<F::Output> {
+    struct InFlight<'a> {
+        progress: &'a Progress,
+        bytes: usize,
+    }
     impl Drop for InFlight<'_> {
         fn drop(&mut self) {
-            self.0.lock().in_flight -= 1;
+            let mut state = self.progress.lock();
+            state.in_flight -= 1;
+            state.in_flight_bytes = state.in_flight_bytes.saturating_sub(self.bytes);
         }
     }
     let started = now();
@@ -158,14 +206,15 @@ pub async fn answer_within<F: std::future::Future>(
             state.last_answer = started;
         }
         state.in_flight += 1;
+        state.in_flight_bytes = state.in_flight_bytes.saturating_add(bytes);
     }
-    let _in_flight = InFlight(progress);
+    let _in_flight = InFlight { progress, bytes };
     tokio::pin!(fut);
     let tick = (limit / 10).max(Duration::from_millis(10));
     loop {
         tokio::select! {
             result = &mut fut => {
-                progress.answered(now().saturating_duration_since(started));
+                progress.answered_bytes(now().saturating_duration_since(started), bytes);
                 return Some(result);
             }
             () = tokio::time::sleep(tick) => {
@@ -263,6 +312,8 @@ pub struct LaneBoard {
     /// A flood wait whose scope is unknown (per connection, per account, per method) pauses
     /// every connection, the main one included, until this instant.
     paused_until: Mutex<Option<Instant>>,
+    /// Bounded cold-start probes per connection without an RTT sample.
+    probing: Arc<Mutex<Vec<usize>>>,
     connections: AtomicUsize,
     max_connections: usize,
 }
@@ -274,6 +325,7 @@ impl LaneBoard {
         Self {
             parked: Mutex::new(vec![None; max_connections]),
             paused_until: Mutex::new(None),
+            probing: Arc::new(Mutex::new(vec![0; max_connections])),
             connections: AtomicUsize::new(INITIAL_UPLOAD_CONNECTIONS.min(max_connections)),
             max_connections,
         }
@@ -291,15 +343,146 @@ impl LaneBoard {
         self.connections.load(Ordering::Relaxed)
     }
 
-    /// The connection for chunk `part`: its round-robin one, or the next free one after it.
-    pub fn pick(&self, part: u32, now: Instant) -> usize {
+    /// Choose the free connection with the least predicted drain time for its outstanding bytes.
+    /// The chunk index rotates ties so equally loaded lanes stay balanced.
+    pub fn pick(
+        &self,
+        part: u32,
+        now: Instant,
+        progress: &[Progress],
+        chunk_bytes: usize,
+    ) -> usize {
+        self.pick_avoiding(part, now, progress, chunk_bytes, None)
+            .unwrap_or(0)
+    }
+
+    /// Pick a connection with a small bounded probe window until each lane has an RTT sample.
+    pub async fn pick_for_upload(
+        &self,
+        part: u32,
+        progress: &[Progress],
+        chunk_bytes: usize,
+    ) -> (usize, Option<LaneProbe>) {
+        loop {
+            let selected = {
+                let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut probing = self.probing.lock().unwrap_or_else(PoisonError::into_inner);
+                let connections = self.connections().min(parked.len()).max(1);
+                let first = part as usize % connections;
+                let mut samples: Vec<_> = progress
+                    .iter()
+                    .take(connections)
+                    .filter_map(Progress::round_trip_time)
+                    .collect();
+                samples.sort_unstable();
+                let baseline = samples
+                    .get(samples.len() / 2)
+                    .copied()
+                    .unwrap_or(Duration::from_secs(1));
+                let probing_unknown = (0..connections).any(|lane| {
+                    progress
+                        .get(lane)
+                        .is_none_or(|p| p.round_trip_time().is_none())
+                        && (progress.get(lane).is_some_and(|p| p.in_flight() > 0)
+                            || probing[lane] > 0)
+                });
+                (0..connections)
+                    .map(|step| (step, (first + step) % connections))
+                    .filter(|(_, lane)| {
+                        let lane_progress = progress.get(*lane);
+                        let known = lane_progress.and_then(Progress::round_trip_time).is_some();
+                        let idle = lane_progress.is_none_or(|p| p.in_flight() == 0);
+                        parked[*lane].is_none_or(|until| until <= now())
+                            && (known || probing[*lane] < UNKNOWN_LANE_MAX_PROBES)
+                            && (!known || !probing_unknown || idle)
+                    })
+                    .min_by_key(|(step, lane)| {
+                        let lane_progress = progress.get(*lane);
+                        let known = lane_progress.and_then(Progress::round_trip_time).is_some();
+                        let rtt = lane_progress
+                            .and_then(Progress::round_trip_time)
+                            .unwrap_or(baseline);
+                        (
+                            usize::from(known),
+                            predicted_drain_nanos(lane_progress, chunk_bytes, rtt),
+                            rtt,
+                            *step,
+                        )
+                    })
+                    .map(|(_, lane)| {
+                        let probe = progress
+                            .get(lane)
+                            .and_then(Progress::round_trip_time)
+                            .is_none();
+                        if probe {
+                            probing[lane] += 1;
+                        }
+                        (lane, probe)
+                    })
+            };
+            if let Some((lane, probe)) = selected {
+                return (
+                    lane,
+                    probe.then_some(LaneProbe {
+                        probing: self.probing.clone(),
+                        lane,
+                    }),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Select a distinct connection for an optional duplicate of a delayed chunk.
+    pub fn pick_other(
+        &self,
+        part: u32,
+        now: Instant,
+        progress: &[Progress],
+        chunk_bytes: usize,
+        original: usize,
+    ) -> Option<usize> {
+        self.pick_avoiding(part, now, progress, chunk_bytes, Some(original))
+    }
+
+    fn pick_avoiding(
+        &self,
+        part: u32,
+        now: Instant,
+        progress: &[Progress],
+        chunk_bytes: usize,
+        excluded: Option<usize>,
+    ) -> Option<usize> {
         let parked = self.parked.lock().unwrap_or_else(PoisonError::into_inner);
         let connections = self.connections().min(parked.len()).max(1);
         let first = part as usize % connections;
+        let mut samples: Vec<_> = progress
+            .iter()
+            .take(connections)
+            .filter_map(Progress::round_trip_time)
+            .collect();
+        samples.sort_unstable();
+        let baseline = samples
+            .get(samples.len() / 2)
+            .copied()
+            .unwrap_or(Duration::from_secs(1));
         (0..connections)
-            .map(|step| (first + step) % connections)
-            .find(|&lane| parked[lane].is_none_or(|until| until <= now))
-            .unwrap_or(0)
+            .map(|step| (step, (first + step) % connections))
+            .filter(|(_, lane)| {
+                Some(*lane) != excluded && parked[*lane].is_none_or(|until| until <= now)
+            })
+            .min_by_key(|(step, lane)| {
+                let lane_progress = progress.get(*lane);
+                let rtt = lane_progress
+                    .and_then(Progress::round_trip_time)
+                    .unwrap_or(baseline);
+                (
+                    predicted_drain_nanos(lane_progress, chunk_bytes, rtt),
+                    rtt,
+                    *step,
+                )
+            })
+            .map(|(_, lane)| lane)
     }
 
     /// Park an upload sender until `until`. The main connection (`0`) cannot be parked.
@@ -352,6 +535,38 @@ impl LaneBoard {
             .skip(1)
             .filter(|slot| slot.is_some_and(|until| until > now))
             .count()
+    }
+}
+
+fn predicted_drain_nanos(
+    progress: Option<&Progress>,
+    chunk_bytes: usize,
+    fallback_rtt: Duration,
+) -> u128 {
+    let bytes = progress
+        .map_or(0, Progress::in_flight_bytes)
+        .saturating_add(chunk_bytes);
+    let fallback_rate = ((chunk_bytes as u128).saturating_mul(1_000_000_000)
+        / fallback_rtt.as_nanos().max(1))
+    .clamp(1, u64::MAX as u128) as u64;
+    let rate = progress
+        .and_then(Progress::upload_rate_bytes_per_sec)
+        .unwrap_or(fallback_rate)
+        .max(1);
+    (bytes as u128).saturating_mul(1_000_000_000) / u128::from(rate)
+}
+
+pub struct LaneProbe {
+    probing: Arc<Mutex<Vec<usize>>>,
+    lane: usize,
+}
+
+impl Drop for LaneProbe {
+    fn drop(&mut self) {
+        let mut probing = self.probing.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = probing.get_mut(self.lane) {
+            *slot = slot.saturating_sub(1);
+        }
     }
 }
 
