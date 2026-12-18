@@ -439,6 +439,9 @@ impl<S: RemoteStorage> Volume<S> {
             // a part that finished meanwhile already made room
             let popped = lock(&window.state).results.pop_front();
             if let Some(r) = popped {
+                if r.1.is_ok() && !self.inner.quiesce.is_cancelled() {
+                    self.top_up_window(id, keep, &window).await?;
+                }
                 return self.fresh_result(id, r);
             }
             self.top_up_window(id, keep, &window).await?;
