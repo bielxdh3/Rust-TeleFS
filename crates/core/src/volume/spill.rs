@@ -233,9 +233,14 @@ impl<S: RemoteStorage> Volume<S> {
         // part, so neither the writer's spill window nor the other-file scan above can send them.
         let mut q = self.inner.queue.stats()?;
         if self.inner.cfg.memory_staging && q.queued > 0 {
-            let reports = self.run_uploads_cancellable(1, &self.inner.quiesce).await?;
-            if self.reservation_fits(id, refusal)? {
-                return Ok(());
+            let mut reports = Vec::new();
+            while let Some(report) = self.process_next_cancellable(&self.inner.quiesce).await? {
+                // Return the writer as soon as its retry can fit. Unrelated uploads are
+                // still queued for the uploader.
+                if self.reservation_fits(id, refusal)? {
+                    return Ok(());
+                }
+                reports.push(report);
             }
             let mut transient_failure = false;
             for report in reports
