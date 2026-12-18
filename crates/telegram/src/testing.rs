@@ -868,7 +868,6 @@ impl Transport for FakeTransport {
             per_connection_chunks_in_flight,
             resent_copies: self.resent_upload_copies.load(Ordering::Relaxed),
             flood_waits: self.flood_waits.load(Ordering::Relaxed),
-            ..UploadTransportStats::default()
         }
     }
 
