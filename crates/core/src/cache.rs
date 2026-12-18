@@ -582,7 +582,7 @@ impl Cache {
             )?;
             Ok((dirty as u64, used as u64, clean_other as u64))
         })?;
-        if dirty.saturating_add(dirty_growth) > self.staging_limit {
+        if dirty.saturating_add(dirty_growth) > self.staging_limit() {
             return Ok(false);
         }
         let projected = used.saturating_add(dirty_growth);

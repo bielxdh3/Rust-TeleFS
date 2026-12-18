@@ -2,16 +2,107 @@ use super::*;
 use crate::error::TgError;
 use std::time::{Duration, Instant};
 
+fn progress_for_lanes() -> Vec<Progress> {
+    (0..MAX_UPLOAD_CONNECTIONS)
+        .map(|_| Progress::default())
+        .collect()
+}
+
 #[test]
 fn chunks_go_round_robin_over_all_the_connections() {
     let board = LaneBoard::new(7);
     board.set_connections(8);
     let now = Instant::now();
+    let progress = progress_for_lanes();
     let mut per_lane = [0usize; 8];
     for part in 0..64 {
-        per_lane[board.pick(part, now)] += 1;
+        per_lane[board.pick(part, now, &progress, 512 * 1024)] += 1;
     }
     assert_eq!(per_lane, [8; 8]);
+}
+
+#[test]
+fn lane_selection_moves_new_chunks_away_from_a_large_slow_backlog() {
+    let board = LaneBoard::new(7);
+    board.set_connections(8);
+    let now = Instant::now();
+    let progress = progress_for_lanes();
+    {
+        let mut slow = progress[0].lock();
+        slow.in_flight = 8;
+        slow.in_flight_bytes = 8 * 512 * 1024;
+        slow.round_trip_time = Some(Duration::from_secs(10));
+    }
+
+    assert_eq!(progress[0].in_flight(), 8);
+    assert_eq!(board.pick(0, now, &progress, 512 * 1024), 1);
+}
+
+#[test]
+fn lane_selection_uses_measured_drain_rate_when_round_trip_is_the_same() {
+    let board = LaneBoard::new(1);
+    board.set_connections(2);
+    let now = Instant::now();
+    let progress: Vec<_> = (0..2).map(|_| Progress::default()).collect();
+    for lane in &progress {
+        lane.answered(Duration::from_secs(1));
+    }
+    progress[0].lock().upload_rate_bytes_per_sec = Some(281_250);
+    progress[1].lock().upload_rate_bytes_per_sec = Some(2_812_500);
+
+    assert_eq!(board.pick(0, now, &progress, 512 * 1024), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_connections_allow_two_probes_then_reuse_the_measured_lane() {
+    let board = std::sync::Arc::new(LaneBoard::new(2));
+    board.set_connections(3);
+    let progress: std::sync::Arc<Vec<_>> =
+        std::sync::Arc::new((0..3).map(|_| Progress::default()).collect());
+    let mut probes = Vec::new();
+
+    for part in 0..6 {
+        let (lane, probe) = tokio::time::timeout(
+            Duration::from_millis(100),
+            board.pick_for_upload(part, &progress, 512 * 1024),
+        )
+        .await
+        .expect("each unmeasured lane should accept two bounded probe chunks");
+        assert_eq!(lane, (part % 3) as usize);
+        assert!(probe.is_some());
+        let mut state = progress[lane].lock();
+        state.in_flight += 1;
+        state.in_flight_bytes += 512 * 1024;
+        drop(state);
+        probes.push((lane, probe));
+    }
+
+    let next_board = board.clone();
+    let next_progress = progress.clone();
+    let waiting = tokio::spawn(async move {
+        next_board
+            .pick_for_upload(3, &next_progress, 512 * 1024)
+            .await
+    });
+    tokio::task::yield_now().await;
+    assert!(
+        !waiting.is_finished(),
+        "an unknown lane exceeded two probes"
+    );
+
+    progress[1].answered(Duration::from_millis(500));
+    {
+        let mut state = progress[1].lock();
+        state.in_flight = 0;
+        state.in_flight_bytes = 0;
+    }
+    probes.retain(|(lane, _)| *lane != 1);
+    let (lane, probe) = tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("a measured lane should take the waiting chunk")
+        .unwrap();
+    assert_eq!(lane, 1);
+    assert!(probe.is_none());
 }
 
 #[test]
@@ -33,10 +124,11 @@ fn a_flood_wait_on_one_connection_parks_only_that_one() {
     let board = LaneBoard::new(7);
     board.set_connections(8);
     let now = Instant::now();
+    let progress = progress_for_lanes();
     board.park(3, now + Duration::from_secs(30));
     assert_eq!(board.parked(now), 1);
     for part in 0..64u32 {
-        let lane = board.pick(part, now);
+        let lane = board.pick(part, now, &progress, 512 * 1024);
         assert_ne!(lane, 3, "chunk {part} went to the parked connection");
         if part % 8 != 3 {
             assert_eq!(lane, (part % 8) as usize, "chunk {part} moved needlessly");
@@ -49,11 +141,12 @@ fn a_parked_connection_comes_back_when_its_wait_is_over() {
     let board = LaneBoard::new(7);
     board.set_connections(8);
     let now = Instant::now();
+    let progress = progress_for_lanes();
     board.park(5, now + Duration::from_secs(10));
-    assert_ne!(board.pick(5, now), 5);
+    assert_ne!(board.pick(5, now, &progress, 512 * 1024), 5);
     let later = now + Duration::from_secs(11);
     assert_eq!(board.parked(later), 0);
-    assert_eq!(board.pick(5, later), 5);
+    assert_eq!(board.pick(5, later, &progress, 512 * 1024), 5);
 }
 
 #[test]
@@ -65,8 +158,9 @@ fn the_main_connection_is_never_parked_and_catches_the_chunks_when_all_others_ar
         board.park(lane, now + Duration::from_secs(60));
     }
     assert_eq!(board.parked(now), 3);
+    let progress = progress_for_lanes();
     for part in 0..16 {
-        assert_eq!(board.pick(part, now), 0);
+        assert_eq!(board.pick(part, now, &progress, 512 * 1024), 0);
     }
 }
 
@@ -151,7 +245,8 @@ fn a_second_stall_episode_on_one_upload_connection_rebuilds_only_that_one() {
 #[test]
 fn without_upload_senders_everything_goes_over_the_main_connection() {
     let board = LaneBoard::new(0);
-    assert!((0..100).all(|part| board.pick(part, Instant::now()) == 0));
+    let progress = progress_for_lanes();
+    assert!((0..100).all(|part| board.pick(part, Instant::now(), &progress, 512 * 1024) == 0));
 }
 
 #[test]
@@ -318,8 +413,11 @@ fn a_chunk_with_no_answer_parks_its_connection_like_a_connection_error() {
 #[test]
 fn an_initial_chunk_timeout_keeps_the_slow_path_bootstrap_limit() {
     let progress = Progress::default();
-    assert_eq!(chunk_stall(&progress, 0), Duration::from_secs(20));
-    assert_eq!(chunk_stall(&progress, 512 * 1024), Duration::from_secs(36));
+    assert_eq!(chunk_stall(&progress, 0), Duration::from_secs(23));
+    assert_eq!(
+        chunk_stall(&progress, 512 * 1024),
+        Duration::from_millis(41_400)
+    );
     let timeout = Duration::from_secs(30);
     assert!(scaled_for_chunk(timeout, 512 * 1024) > chunk_stall(&progress, 512 * 1024));
     assert_eq!(
@@ -408,7 +506,10 @@ mod answers {
     #[tokio::test(start_paused = true)]
     async fn chunk_stall_tracks_the_observed_round_trip_with_floor_and_ceiling() {
         let fast = Progress::default();
-        assert_eq!(chunk_stall(&fast, 512 * 1024), Duration::from_secs(36));
+        assert_eq!(
+            chunk_stall(&fast, 512 * 1024),
+            Duration::from_millis(41_400)
+        );
         assert_eq!(
             answer_within(&fast, LIMIT, sleep(Duration::from_millis(500))).await,
             Some(())

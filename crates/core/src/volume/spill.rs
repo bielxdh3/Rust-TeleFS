@@ -10,9 +10,6 @@ use super::*;
 use std::collections::HashSet;
 use std::time::Instant;
 
-/// Parts that always start at once (see [`Volume::part_starts`]).
-const TOGETHER: usize = 2;
-
 /// Largest part uploaded while its blocks live in RAM.
 const MEMORY_STAGING_PART_CAP: u64 = 32 << 20;
 
@@ -41,7 +38,6 @@ pub(super) type FinishedPart = (Option<(u64, u64, u64)>, Result<Spilled>);
 #[derive(Default)]
 pub(super) struct WindowState {
     in_flight: HashSet<u64>,
-    last_start: Option<Instant>,
     /// What finished parts reported, for the next writer that waits.
     pub(super) results: std::collections::VecDeque<FinishedPart>,
 }
@@ -431,11 +427,9 @@ impl<S: RemoteStorage> Volume<S> {
         }))
     }
 
-    /// For a writer waiting on a full write queue: keep up to the remote concurrency of the
-    /// file's complete parts on the network and return as soon as one of them is done (its
-    /// blocks are then released). The others go on without the writer, so the next part starts
-    /// the moment any part finishes; waiting for a whole batch left the link idle through the
-    /// tail of its slowest part. The parts in flight hold the node's upload lock together.
+    /// For a writer waiting on a full write queue: keep the backend's chunk window supplied with
+    /// complete parts and return as soon as one is done (its blocks are then released). The parts
+    /// in flight hold the node's upload lock together.
     pub(super) async fn spill_some(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
         let window = self.spill_window(id);
         loop {
@@ -447,7 +441,7 @@ impl<S: RemoteStorage> Volume<S> {
             if let Some(r) = popped {
                 return self.fresh_result(id, r);
             }
-            let next_start = self.top_up_window(id, keep, &window).await?;
+            self.top_up_window(id, keep, &window).await?;
             let (popped, idle) = {
                 let mut state = lock(&window.state);
                 (state.results.pop_front(), state.in_flight.is_empty())
@@ -460,33 +454,21 @@ impl<S: RemoteStorage> Volume<S> {
             }
             // The parts in flight go on without this writer; the writer itself stops waiting
             // for them once the volume is quiesced.
-            match next_start {
-                Some(wait) => {
-                    tokio::select! {
-                        biased;
-                        () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
-                        _ = tokio::time::timeout(wait, notified) => {}
-                    }
-                }
-                None => {
-                    tokio::select! {
-                        biased;
-                        () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
-                        () = notified => {}
-                    }
-                }
+            tokio::select! {
+                biased;
+                () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                () = notified => {}
             }
         }
     }
 
-    /// Start what [`Volume::part_starts`] allows of the file's complete parts in the writer's
-    /// window. Returns how long until another part may start, if one is waiting for that.
+    /// Start ready parts until the backend's shared chunk window has no more part slots.
     async fn top_up_window(
         &self,
         id: NodeId,
         keep: &[u64],
         window: &Arc<SpillWindow>,
-    ) -> Result<Option<Duration>> {
+    ) -> Result<()> {
         let held = window
             .lock
             .lock()
@@ -510,22 +492,21 @@ impl<S: RemoteStorage> Volume<S> {
         // taken before the plan, so a delete from here on cannot slip past the upload
         let node_cancel = self.node_cancel(id);
         if node_cancel.is_cancelled() {
-            return Ok(None);
+            return Ok(());
         }
-        let (busy, last_start) = {
+        let busy = {
             let state = lock(&window.state);
-            (state.in_flight.clone(), state.last_start)
+            state.in_flight.clone()
         };
-        let (allowed, wait) = self.part_starts(busy.len(), last_start);
+        let allowed = self.part_starts(busy.len());
         let Some(plan) = self.plan_parts(id, keep, &busy, allowed)? else {
-            // nothing may start yet: look again when something may
-            return Ok(if allowed == 0 { wait } else { None });
+            return Ok(());
         };
         self.hook("spill.planned");
         let mut state = lock(&window.state);
         // Another writer may have planned this window meanwhile: the room and the parts left
         // are decided here, under the lock that records what is in flight (F02).
-        let (mut room, _) = self.part_starts(state.in_flight.len(), state.last_start);
+        let mut room = self.part_starts(state.in_flight.len());
         for idx in plan.parts {
             if room == 0 {
                 break;
@@ -534,7 +515,6 @@ impl<S: RemoteStorage> Volume<S> {
                 continue; // already in flight: started by the other writer
             }
             room -= 1;
-            state.last_start = Some(Instant::now());
             let (volume, node, node_cancel) =
                 (self.clone(), plan.node.clone(), node_cancel.clone());
             let (window, held) = (window.clone(), held.clone());
@@ -557,42 +537,12 @@ impl<S: RemoteStorage> Volume<S> {
                 drop(held);
             });
         }
-        Ok(wait.or_else(|| self.part_starts(state.in_flight.len(), state.last_start).1))
+        Ok(())
     }
 
-    /// How many more parts may start now with `in_flight` on the network, the last one started
-    /// at `last_start`, and how long until one more may if none may now. Parts started together
-    /// finish together (each spreads its chunks over every connection), and then the link idles
-    /// through their common tail, publication and journal write. So once the time a part takes
-    /// is known, starts beyond the first [`TOGETHER`] are spaced by that time over the
-    /// concurrency: the parts in flight then keep the connections busy while one finishes. The
-    /// first ones always start at once, since a single part may not have enough chunks in
-    /// flight to fill a fast link with a long round trip.
-    fn part_starts(
-        &self,
-        in_flight: usize,
-        last_start: Option<Instant>,
-    ) -> (usize, Option<Duration>) {
-        let max = self.inner.cfg.max_remote_concurrency.max(1);
-        let room = max.saturating_sub(in_flight);
-        let millis = self.inner.part_millis.load(Ordering::Relaxed);
-        if room == 0 {
-            return (0, None);
-        }
-        if millis == 0 {
-            return (room, None); // nothing measured yet
-        }
-        if in_flight < TOGETHER {
-            return ((TOGETHER - in_flight).min(room), None);
-        }
-        let Some(last) = last_start else {
-            return (1, None);
-        };
-        let gap = Duration::from_millis((millis / max as u64).max(1));
-        match gap.checked_sub(last.elapsed()) {
-            Some(wait) if !wait.is_zero() => (0, Some(wait)),
-            _ => (1, None),
-        }
+    /// How many more ready parts may start inside the backend's shared chunk window.
+    fn part_starts(&self, in_flight: usize) -> usize {
+        self.inner.max_upload_parts.saturating_sub(in_flight)
     }
 
     /// Before the volume is put away (unmount): give the parts writers left on the network up
@@ -617,15 +567,6 @@ impl<S: RemoteStorage> Volume<S> {
             drop(state);
             window.done.notify_waiters();
         }
-    }
-
-    /// Keep a running average of how long a whole part takes on the network.
-    fn note_part_time(&self, took: Duration) {
-        let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX).max(1);
-        let avg = &self.inner.part_millis;
-        let old = avg.load(Ordering::Relaxed);
-        let new = if old == 0 { ms } else { (old * 3 + ms) / 4 };
-        avg.store(new, Ordering::Relaxed);
     }
 
     /// Are parts a writer sent still on the network (holding the node's upload lock)?
@@ -670,8 +611,8 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Upload every complete, fully resident part of the file, for a caller that already holds
-    /// the node's upload lock: up to the remote concurrency at once, the next one starting as
-    /// soon as any finishes. Stops starting parts once `stop` is cancelled, the node is deleted
+    /// the node's upload lock: ready parts start inside the backend's chunk window. Stops starting
+    /// parts once `stop` is cancelled, the node is deleted
     /// or replaced, a part fails or a write superseded one; the parts in flight still finish.
     /// Reports the first failure, else `Uploaded` if any part was, else `Superseded` if any was.
     pub(super) async fn spill_some_locked(
@@ -683,24 +624,20 @@ impl<S: RemoteStorage> Volume<S> {
     ) -> Result<Spilled> {
         let mut set = tokio::task::JoinSet::new();
         let mut busy = HashSet::new();
-        let mut last_start = None;
         let mut outcome = Spilled::Nothing;
         let mut failure = None;
         let mut superseded = false;
         loop {
-            let mut next_start = None;
             if failure.is_none()
                 && !superseded
                 && !stop.is_cancelled()
                 && !node_cancel.is_cancelled()
             {
-                let (allowed, wait) = self.part_starts(busy.len(), last_start);
-                next_start = wait;
+                let allowed = self.part_starts(busy.len());
                 match self.plan_parts(id, keep, &busy, allowed) {
                     Ok(Some(plan)) => {
                         for idx in plan.parts {
                             busy.insert(idx);
-                            last_start = Some(Instant::now());
                             let (volume, node, node_cancel) =
                                 (self.clone(), plan.node.clone(), node_cancel.clone());
                             let (epoch, publication_id) = (plan.epoch, plan.publication_id);
@@ -711,22 +648,14 @@ impl<S: RemoteStorage> Volume<S> {
                                 (idx, r)
                             });
                         }
-                        next_start = next_start.or(self.part_starts(busy.len(), last_start).1);
                     }
-                    Ok(None) if allowed > 0 => next_start = None,
                     Ok(None) => {}
                     Err(e) => {
                         failure.get_or_insert(e);
                     }
                 }
             }
-            let done = match next_start {
-                Some(wait) => match tokio::time::timeout(wait, set.join_next()).await {
-                    Ok(done) => done,
-                    Err(_) => continue, // time for the next part to start
-                },
-                None => set.join_next().await,
-            };
+            let done = set.join_next().await;
             let Some(done) = done else {
                 break;
             };
@@ -813,7 +742,6 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner
             .write_buffer_stats
             .add_permit_wait(permit_started.elapsed());
-        let started = Instant::now();
         // an earlier try under this identity may already have been accepted by the remote
         let earlier_try: bool = self.inner.db.with(|c| {
             Ok(c.query_row(
@@ -887,7 +815,6 @@ impl<S: RemoteStorage> Volume<S> {
             return Err(CoreError::Integrity("the part stream ended early".into()));
         }
         self.hook("spill.sent");
-        self.note_part_time(started.elapsed());
         // Record the part and, only if nothing changed it meanwhile, forget its blocks'
         // residency in one durable transaction; the bytes go afterwards.
         let st = lock(&guard);

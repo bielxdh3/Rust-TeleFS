@@ -169,9 +169,9 @@ async fn a_finished_part_makes_room_for_the_next_one_without_waiting_for_the_oth
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn once_a_part_time_is_known_part_starts_are_spread_out() {
-    // Parts started together finish together, and the link then idles through their common
-    // tail; spaced starts keep the other parts on the network while one finishes.
+async fn ready_parts_fill_newly_available_slots_without_artificial_spacing() {
+    // Once the initial part duration is known, each completed batch should release its slots to
+    // the next ready parts immediately instead of pacing starts against an average duration.
     let fx = Fx::with_config(config_for(8, 4));
     fx.storage.set_latency(Duration::from_millis(400));
     let writer = spawn_writer(&fx, 32 * 1024);
@@ -196,12 +196,14 @@ async fn once_a_part_time_is_known_part_starts_are_spread_out() {
         later.len() >= 8,
         "too few parts after the first round: {later:?}"
     );
-    // three starts in a row are never bunched (the sampling above may lag a little under load,
-    // so two starts can look closer than they were)
-    let closest = later.windows(3).map(|w| w[2] - w[0]).min().unwrap();
+    // The sampling above may lag under load, so use a generous bound around each four-part batch.
+    let batches = later
+        .windows(4)
+        .filter(|window| window[3] - window[0] < Duration::from_millis(100))
+        .count();
     assert!(
-        closest >= Duration::from_millis(30),
-        "parts still start in bunches: {later:?}"
+        batches >= 2,
+        "ready parts were artificially spaced instead of filling slots: {later:?}"
     );
     fx.storage.set_latency(Duration::ZERO);
     fx.upload_all().await;

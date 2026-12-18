@@ -744,6 +744,7 @@ impl<T: Transport> TelegramStorage<T> {
         let random_id = stable_upload_value(upload_id, "random");
 
         let slots = Arc::new(Semaphore::new(inner.cfg.upload_parallelism.max(1)));
+        let upload_slots = inner.t.upload_slots();
         let mut tasks = JoinSet::new();
         let mut hasher = blake3::Hasher::new();
         let mut failure = None;
@@ -752,6 +753,11 @@ impl<T: Transport> TelegramStorage<T> {
             // wait for a free slot *before* reading: memory stays bounded by the parallelism
             let permit_started = std::time::Instant::now();
             let permit = slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| transient("cancelled"))?;
+            let upload_permit = upload_slots
                 .clone()
                 .acquire_owned()
                 .await
@@ -778,6 +784,7 @@ impl<T: Transport> TelegramStorage<T> {
             let inner = inner.clone();
             tasks.spawn(async move {
                 let r = upload_part(inner, file_id, idx, total, big, buf).await;
+                drop(upload_permit);
                 drop(permit);
                 r
             });
@@ -1028,6 +1035,14 @@ impl<T: Transport> TelegramStorage<T> {
 impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     fn max_part_size(&self) -> u64 {
         ranges::max_file_size(self.inner.premium.load(Ordering::Relaxed))
+    }
+
+    fn upload_chunks_per_part(&self) -> usize {
+        self.inner.cfg.upload_parallelism.max(1)
+    }
+
+    fn max_upload_chunk_window(&self) -> usize {
+        crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT
     }
 
     async fn put_part<R: AsyncRead + Send + Unpin>(

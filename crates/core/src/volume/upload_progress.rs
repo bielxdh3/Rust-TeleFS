@@ -33,6 +33,14 @@ pub struct UploadFileProgress {
 }
 
 impl<S: RemoteStorage> Volume<S> {
+    /// Part streams currently inside the remote storage call, including dirty parts being
+    /// streamed while a drive write is still open.
+    pub fn active_upload_parts(&self) -> u64 {
+        self.inner
+            .active_upload_parts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Active jobs and jobs confirmed since the caller's day boundary, with confirmed and
     /// dispatched part counts from the catalog journal.
     pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {
