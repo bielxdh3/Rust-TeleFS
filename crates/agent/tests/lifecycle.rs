@@ -303,6 +303,50 @@ async fn write_mode_request_configures_the_next_mounted_volume() {
     volume.close(handle).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changing_ram_buffer_limit_updates_a_mounted_drive() {
+    const MIB: usize = 1 << 20;
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "RAM writes", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 8,
+        },
+    )
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let handle = volume.create("/copy.bin").unwrap();
+    volume.write(handle, 0, &vec![1; 8 * MIB]).await.unwrap();
+
+    hold_uploads(&fx.transport);
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 16,
+        },
+    )
+    .await;
+    let extra = tokio::time::timeout(
+        Duration::from_millis(300),
+        volume.write(handle, (8 * MIB) as u64, &vec![2; MIB]),
+    )
+    .await;
+    let used = volume.memory_staging_stats().0;
+    release_uploads(&fx.transport);
+    let _ = volume.stop_part_uploads(Duration::from_secs(1)).await;
+
+    assert!(
+        extra.is_ok(),
+        "the mounted volume kept its original 8 MiB staging cap after the setting became 16 MiB"
+    );
+    assert_eq!(extra.unwrap().unwrap(), ());
+    assert_eq!(used, 9 * MIB as u64);
+}
+
 /// Two drives mounted by one agent share its RAM write buffer. While one drive holds 6 MiB of the
 /// 8 MiB buffer with its uploads held back, the other takes only what is left and waits for those
 /// uploads: the drives never hold more than the buffer together, and both come out whole.

@@ -77,7 +77,8 @@ impl<S: RemoteStorage> Volume<S> {
             _ => max_remote,
         };
         let mut ps = self.inner.cfg.part_size.min(fit).max(1);
-        if let Some(limit) = self.inner.cfg.staging_limit {
+        if self.inner.cfg.staging_limit.is_some() {
+            let limit = self.inner.cache.staging_limit();
             let r = self.inner.cfg.block_size.max(1);
             ps = ps.min(limit / 2);
             if self.inner.cfg.memory_staging {
