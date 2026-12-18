@@ -12,7 +12,10 @@ use crate::stream::{PartHashes, Source};
 /// How much RAM a refused write still needs; `make_room` retries this reservation before failing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Refusal {
+    /// Additional RAM required by the refused write.
     pub(super) need: u64,
+    /// Additional dirty cache bytes required by the same operation.
+    pub(super) dirty_growth: u64,
 }
 
 /// Outcome of one synchronous attempt of a content change.
@@ -346,9 +349,10 @@ impl<S: RemoteStorage> Volume<S> {
             Ok(()) => {}
             Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
                 let need = cache.ram_growth(id, new_size, &new_blocks)?;
+                let dirty_growth = cache.dirty_growth(id, new_size, &new_blocks)?;
                 return Ok(Step::NeedSpace {
                     keep,
-                    refusal: Refusal { need },
+                    refusal: Refusal { need, dirty_growth },
                 });
             }
             Err(e) => return Err(e),
@@ -520,8 +524,9 @@ impl<S: RemoteStorage> Volume<S> {
                 Ok(()) => {}
                 Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
                     let need = self.inner.cache.ram_growth(id, size, &[b])?;
+                    let dirty_growth = self.inner.cache.dirty_growth(id, size, &[b])?;
                     return Ok(Fetched::NoRoom {
-                        refusal: Refusal { need },
+                        refusal: Refusal { need, dirty_growth },
                     });
                 }
                 Err(e) => return Err(e),
@@ -730,9 +735,10 @@ impl<S: RemoteStorage> Volume<S> {
                 Ok(()) => {}
                 Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
                     let need = cache.ram_growth(id, len, &[])?;
+                    let dirty_growth = cache.dirty_growth(id, len, &[])?;
                     return Ok(Step::NeedSpace {
                         keep: Vec::new(),
-                        refusal: Refusal { need },
+                        refusal: Refusal { need, dirty_growth },
                     });
                 }
                 Err(e) => return Err(e),
