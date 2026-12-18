@@ -822,6 +822,16 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.cache.memory_staging_stats()
     }
 
+    /// Update the RAM staging cap of a mounted memory-staging volume. Existing dirty data remains
+    /// in place when the new cap is lower; writers honor the new cap for later reservations.
+    pub fn set_staging_limit(&self, limit: u64) {
+        if self.inner.cfg.memory_staging {
+            self.inner
+                .cache
+                .set_staging_limit(limit.min(MAX_MEMORY_STAGING_BYTES));
+        }
+    }
+
     /// Current and peak app-managed write buffers (RAM staging plus active upload blocks).
     pub fn write_buffer_stats(&self) -> (u64, u64) {
         self.inner.write_buffer_stats.snapshot()
