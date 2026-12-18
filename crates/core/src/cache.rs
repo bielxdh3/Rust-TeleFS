@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 mod budget;
-pub use budget::RamBudget;
+pub use budget::{RamBudget, RamBudgetReservation};
 
 /// Platform help for sparse cache files, supplied by the application (the core calls no OS
 /// API). Without it files are plain: gaps cost disk space on some file systems and released

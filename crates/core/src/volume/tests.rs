@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::error::ErrorKind;
-use crate::storage::MemoryStorage;
+use crate::storage::{Fault, MemoryStorage, Op};
 use std::sync::mpsc;
 
 type RamCapacityObservation = Arc<Mutex<Option<(std::result::Result<(), ErrorKind>, (u64, u64))>>>;
@@ -571,6 +571,107 @@ async fn upload_progress_reports_the_current_publication_identity() {
 
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].publication_id, *expected.as_bytes());
+}
+
+#[tokio::test]
+async fn upload_progress_keeps_first_byte_copy_end_and_remote_confirmation_across_retry_and_ram_releases()
+ {
+    let budget = crate::cache::RamBudget::new(8 * MIB);
+    let mut fx = Fx::new(8 * MIB);
+    fx.cfg.part_size = MIB;
+    fx.cfg.block_size = MIB;
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(4 * MIB);
+    fx.cfg.ram_budget = Some(budget.clone());
+    fx.cfg.queue.retry_base = Duration::ZERO;
+    fx.storage.set_latency(Duration::from_millis(10));
+    let v = fx.open("A");
+
+    let h = v.create("/retry.bin").unwrap();
+    v.write(h, 0, &vec![7; (3 * MIB) as usize]).await.unwrap();
+    v.close(h).unwrap();
+    let node = v.resolve("/retry.bin").unwrap().id;
+    let timing = || {
+        v.inner
+            .db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT first_byte_at, copy_finished_at, remote_confirmed_at FROM upload_jobs WHERE node = ?1",
+                    [node as i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<i64>>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+    };
+    let initial = v.upload_progress(0).unwrap().0.remove(0);
+    let (first_byte_at, copy_finished_at, remote_confirmed_at) = timing();
+    let first_byte_at = first_byte_at.unwrap();
+    let copy_finished_at = copy_finished_at.unwrap();
+    assert!(first_byte_at <= copy_finished_at);
+    assert_eq!(initial.started_at_ms, Some(first_byte_at));
+    assert_eq!(initial.finished_at_ms, None);
+    assert_eq!(remote_confirmed_at, None);
+    assert_eq!(budget.used(), 3 * MIB);
+
+    fx.storage.fail_next(Op::Put, 3, Fault::Transient);
+    let first_attempt = v.process_next().await.unwrap().unwrap();
+    assert_eq!(first_attempt.outcome, UploadOutcome::Retry);
+    let retried = v
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.node == node)
+        .unwrap();
+    assert_eq!(retried.started_at_ms, Some(first_byte_at));
+    assert_eq!(retried.finished_at_ms, None);
+    assert_eq!(
+        timing(),
+        (Some(first_byte_at), Some(copy_finished_at), None)
+    );
+    assert_eq!(budget.used(), 3 * MIB, "a retry cannot release dirty RAM");
+
+    let confirmation = v.process_next().await.unwrap().unwrap();
+    assert_eq!(confirmation.outcome, UploadOutcome::Confirmed);
+    let confirmed = v
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.node == node)
+        .unwrap();
+    let remote_confirmed_at = timing().2.unwrap();
+    assert!(remote_confirmed_at >= copy_finished_at);
+    assert!(remote_confirmed_at > first_byte_at);
+    assert_eq!(confirmed.started_at_ms, Some(first_byte_at));
+    assert_eq!(confirmed.finished_at_ms, Some(remote_confirmed_at));
+    assert_eq!(budget.used(), 0, "confirmed parts release their RAM");
+
+    let mut releases = 1;
+    for index in 0..2 {
+        let h = v.create(&format!("/release-{index}.bin")).unwrap();
+        v.write(h, 0, &vec![index as u8; MIB as usize])
+            .await
+            .unwrap();
+        v.close(h).unwrap();
+        assert_eq!(budget.used(), MIB);
+        assert_eq!(
+            v.process_next().await.unwrap().unwrap().outcome,
+            UploadOutcome::Confirmed
+        );
+        assert_eq!(budget.used(), 0);
+        releases += 1;
+    }
+    assert_eq!(
+        releases, 3,
+        "the test observes three independent RAM releases"
+    );
 }
 
 /// A volume that stages its dirty 1 MiB blocks in RAM under `budget`, which volumes may share.

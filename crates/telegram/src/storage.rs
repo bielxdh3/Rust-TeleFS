@@ -42,6 +42,8 @@ enum PartSearch {
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
     pub upload_parallelism: usize,
+    /// Shared agent RAM budget charged for the two live payload copies per chunk request.
+    pub upload_ram_budget: Option<Arc<telefs_core::cache::RamBudget>>,
     pub download_parallelism: usize,
     /// Retries for connection errors before the error is handed to the core as transient.
     pub max_retries: u32,
@@ -77,6 +79,7 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             upload_parallelism: 8,
+            upload_ram_budget: None,
             download_parallelism: 4,
             max_retries: 5,
             backoff_base: Duration::from_millis(500),
@@ -535,7 +538,7 @@ async fn upload_part<T: Transport>(
     idx: u32,
     total: u32,
     big: bool,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
 ) -> Result<(), StorageError> {
     // A full chunk gets extra time, and the clock only runs while nothing is answered at all:
     // a chunk queued behind many others on a slow uplink is slow, not stuck.
@@ -545,7 +548,9 @@ async fn upload_part<T: Transport>(
             let (inner, payload) = (inner.clone(), bytes.clone());
             async move {
                 // A silent request is given up after `timeout`; `call` then retries the chunk.
-                let sent = inner.t.save_file_part(file_id, idx, total, big, payload);
+                let sent = inner
+                    .t
+                    .save_file_part_shared(file_id, idx, total, big, payload);
                 match crate::lanes::answer_within(&inner.chunk_progress, timeout, sent).await {
                     Some(result) => result,
                     None => {
@@ -745,6 +750,7 @@ impl<T: Transport> TelegramStorage<T> {
 
         let slots = Arc::new(Semaphore::new(inner.cfg.upload_parallelism.max(1)));
         let upload_slots = inner.t.upload_slots();
+        let adaptive_window = inner.t.adaptive_upload_window();
         let mut tasks = JoinSet::new();
         let mut hasher = blake3::Hasher::new();
         let mut failure = None;
@@ -757,11 +763,28 @@ impl<T: Transport> TelegramStorage<T> {
                 .acquire_owned()
                 .await
                 .map_err(|_| transient("cancelled"))?;
+            let payload_charge = (size as u64).saturating_mul(2);
+            let payload_ram = if let Some(budget) = &inner.cfg.upload_ram_budget {
+                if payload_charge > budget.limit() {
+                    return Err(permanent(format!(
+                        "one Telegram upload chunk needs {payload_charge} bytes of the shared RAM budget"
+                    )));
+                }
+                tokio::select! {
+                    reservation = budget.reserve_owned_wait(payload_charge) => {
+                        Some(reservation.ok_or_else(|| transient("upload RAM reservation was cancelled"))?)
+                    }
+                    () = inner.cancel.cancelled() => return Err(transient("cancelled")),
+                }
+            } else {
+                None
+            };
             let upload_permit = upload_slots
                 .clone()
                 .acquire_owned()
                 .await
                 .map_err(|_| transient("cancelled"))?;
+            let adaptive_permit = adaptive_window.clone().acquire_owned().await;
             inner.t.record_chunk_permit_wait(permit_started.elapsed());
             while let Some(done) = tasks.try_join_next() {
                 if let Err(e) = done.map_err(|e| transient(e.to_string())).and_then(|r| r) {
@@ -781,11 +804,14 @@ impl<T: Transport> TelegramStorage<T> {
                 break;
             }
             hasher.update(&buf);
+            let bytes = Arc::new(buf);
             let inner = inner.clone();
             tasks.spawn(async move {
-                let r = upload_part(inner, file_id, idx, total, big, buf).await;
+                let r = upload_part(inner, file_id, idx, total, big, bytes).await;
+                drop(adaptive_permit);
                 drop(upload_permit);
                 drop(permit);
+                drop(payload_ram);
                 r
             });
         }

@@ -27,8 +27,12 @@ pub struct UploadTransportStats {
     pub flood_waits: u64,
     /// Remaining time of a shared flood pause, if one is active.
     pub flood_wait_remaining: Duration,
-    /// Cumulative time callers spent waiting for TelegramStorage's upload chunk slots.
-    pub chunk_permit_wait: Duration,
+    /// Cumulative time spent waiting for chunk request capacity.
+    pub chunk_permit_wait_total: Duration,
+    /// Cumulative number of chunk request capacity waits.
+    pub chunk_permit_wait_count: u64,
+    /// Largest wait since the previous stats snapshot.
+    pub chunk_permit_wait_max: Duration,
     /// Upload chunks currently in flight on each connection.
     pub per_connection_chunks_in_flight: [usize; crate::lanes::MAX_UPLOAD_CONNECTIONS],
     /// Upload copies sent again because a chunk answer was lost or delayed.
@@ -183,6 +187,14 @@ pub trait Transport: Send + Sync + 'static {
         ))
     }
 
+    /// Shared adaptive chunk gate. Implementations with a controller should return its window so
+    /// every storage instance observes the same growth and backoff decisions.
+    fn adaptive_upload_window(&self) -> Arc<crate::lanes::UploadWindow> {
+        Arc::new(crate::lanes::UploadWindow::new(
+            crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT,
+        ))
+    }
+
     /// The account has just signed in: a session that a sign-out wiped may be stored again.
     fn signed_in(&self) {}
 
@@ -257,6 +269,19 @@ pub trait Transport: Send + Sync + 'static {
         big: bool,
         bytes: Vec<u8>,
     ) -> impl Future<Output = TgResult<()>> + Send;
+    /// Shared-buffer form used by TelegramStorage so retries do not clone the chunk payload.
+    /// The default keeps existing transports source-compatible; production transports override
+    /// it to clone only at the MTProto serialization boundary.
+    fn save_file_part_shared(
+        &self,
+        file_id: i64,
+        part: u32,
+        total_parts: u32,
+        big: bool,
+        bytes: Arc<Vec<u8>>,
+    ) -> impl Future<Output = TgResult<()>> + Send {
+        self.save_file_part(file_id, part, total_parts, big, bytes.as_ref().clone())
+    }
     fn send_document(
         &self,
         upload: DocumentUpload<'_>,

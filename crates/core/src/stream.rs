@@ -122,6 +122,8 @@ pub(crate) struct WriteBufferStats {
     buffer_wait_ns: AtomicU64,
     hash_encrypt_ns: AtomicU64,
     permit_wait_ns: AtomicU64,
+    permit_wait_count: AtomicU64,
+    permit_wait_max_ns: AtomicU64,
 }
 
 impl WriteBufferStats {
@@ -182,15 +184,22 @@ impl WriteBufferStats {
 
     pub(crate) fn add_permit_wait(&self, time: Duration) {
         Self::add_time(&self.permit_wait_ns, time);
+        self.permit_wait_count.fetch_add(1, Ordering::Relaxed);
+        self.permit_wait_max_ns.fetch_max(
+            time.as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
     }
 
-    pub(crate) fn take_work_timing_nanos(&self) -> (u64, u64, u64, u64, u64) {
+    pub(crate) fn take_work_timing_nanos(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
         (
             self.source_read_ns.swap(0, Ordering::Relaxed),
             self.source_wait_ns.swap(0, Ordering::Relaxed),
             self.buffer_wait_ns.swap(0, Ordering::Relaxed),
             self.hash_encrypt_ns.swap(0, Ordering::Relaxed),
             self.permit_wait_ns.swap(0, Ordering::Relaxed),
+            self.permit_wait_count.swap(0, Ordering::Relaxed),
+            self.permit_wait_max_ns.swap(0, Ordering::Relaxed),
         )
     }
 }
@@ -505,6 +514,20 @@ mod tests {
         let timings = stats.take_work_timing_nanos();
         assert!(timings.0 > 0);
         assert!(timings.3 > 0);
+    }
+
+    #[test]
+    fn permit_wait_metrics_keep_sample_count_and_maximum_for_averaging() {
+        let stats = WriteBufferStats::default();
+        stats.add_permit_wait(Duration::from_millis(10));
+        stats.add_permit_wait(Duration::from_millis(30));
+        stats.add_permit_wait(Duration::from_millis(20));
+
+        let (_, _, _, _, total, count, maximum) = stats.take_work_timing_nanos();
+
+        assert_eq!(total, Duration::from_millis(60).as_nanos() as u64);
+        assert_eq!(count, 3);
+        assert_eq!(maximum, Duration::from_millis(30).as_nanos() as u64);
     }
 
     #[tokio::test]

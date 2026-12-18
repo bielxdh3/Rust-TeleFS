@@ -176,7 +176,9 @@ pub struct UploadWorkTimings {
     pub source_wait: Duration,
     pub buffer_wait: Duration,
     pub hash_encrypt: Duration,
-    pub permit_wait: Duration,
+    pub permit_wait_total: Duration,
+    pub permit_wait_count: u64,
+    pub permit_wait_max: Duration,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -862,14 +864,23 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Snapshot and clear the upload preparation and backpressure timers.
     pub fn take_upload_work_timings(&self) -> UploadWorkTimings {
-        let (source_read, source_wait, buffer_wait, hash_encrypt, permit_wait) =
-            self.inner.write_buffer_stats.take_work_timing_nanos();
+        let (
+            source_read,
+            source_wait,
+            buffer_wait,
+            hash_encrypt,
+            permit_wait_total,
+            permit_wait_count,
+            permit_wait_max,
+        ) = self.inner.write_buffer_stats.take_work_timing_nanos();
         UploadWorkTimings {
             source_read: Duration::from_nanos(source_read),
             source_wait: Duration::from_nanos(source_wait),
             buffer_wait: Duration::from_nanos(buffer_wait),
             hash_encrypt: Duration::from_nanos(hash_encrypt),
-            permit_wait: Duration::from_nanos(permit_wait),
+            permit_wait_total: Duration::from_nanos(permit_wait_total),
+            permit_wait_count,
+            permit_wait_max: Duration::from_nanos(permit_wait_max),
         }
     }
 
