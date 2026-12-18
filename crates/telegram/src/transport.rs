@@ -4,6 +4,7 @@
 use crate::error::TgError;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub type TgResult<T> = Result<T, TgError>;
@@ -28,6 +29,10 @@ pub struct UploadTransportStats {
     pub flood_wait_remaining: Duration,
     /// Cumulative time callers spent waiting for TelegramStorage's upload chunk slots.
     pub chunk_permit_wait: Duration,
+    /// Upload chunks currently in flight on each connection.
+    pub per_connection_chunks_in_flight: [usize; crate::lanes::MAX_UPLOAD_CONNECTIONS],
+    /// Upload copies sent again because a chunk answer was lost or delayed.
+    pub resent_copies: u64,
 }
 
 /// Result of `auth.exportLoginToken` / `auth.importLoginToken`. `Debug` hides the tokens.
@@ -169,6 +174,13 @@ pub trait Transport: Send + Sync + 'static {
     /// Serialized session (auth keys) to be stored by the caller, if this transport has one.
     fn session_bytes(&self) -> Option<Vec<u8>> {
         None
+    }
+
+    /// A shared budget for chunk RPCs across parts and storage instances.
+    fn upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::new(tokio::sync::Semaphore::new(
+            crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT,
+        ))
     }
 
     /// The account has just signed in: a session that a sign-out wiped may be stored again.

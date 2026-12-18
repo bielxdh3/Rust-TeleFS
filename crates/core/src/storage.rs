@@ -67,6 +67,18 @@ pub trait RemoteStorage: Send + Sync + 'static {
         u64::MAX
     }
 
+    /// Maximum chunk requests one part upload starts in parallel. The volume uses this to keep
+    /// enough ready parts available for backends that split each part into concurrent requests.
+    fn upload_chunks_per_part(&self) -> usize {
+        1
+    }
+
+    /// Backend-wide upload chunk window. Backends without a shared request window leave the
+    /// limit to `VolumeConfig::max_remote_concurrency`.
+    fn max_upload_chunk_window(&self) -> usize {
+        usize::MAX
+    }
+
     /// Upload one part of exactly `len` bytes streamed from `data`, so no part is ever held
     /// whole in RAM. Reading fewer than `len` bytes is an error.
     fn put_part<R: AsyncRead + Send + Unpin>(

@@ -678,6 +678,7 @@ pub struct GrammersTransport {
     /// Upload-only senders (see [`UPLOAD_SENDERS`]), made on the first chunk once signed in and
     /// made again when the main session's key changes (a new sign-in).
     uploaders: Mutex<Option<UploadLanes>>,
+    upload_slots: Arc<tokio::sync::Semaphore>,
     /// Which upload senders are parked after a flood wait or a connection error.
     lanes: crate::lanes::LaneBoard,
     upload_control: crate::lanes::UploadController,
@@ -710,6 +711,9 @@ impl GrammersTransport {
                 login_update.clone(),
             )),
             uploaders: Mutex::new(None),
+            upload_slots: Arc::new(tokio::sync::Semaphore::new(
+                crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT,
+            )),
             lanes: crate::lanes::LaneBoard::new(UPLOAD_SENDERS),
             upload_control: crate::lanes::UploadController::default(),
             upload_control_update: Mutex::new(()),
@@ -931,6 +935,10 @@ impl Transport for GrammersTransport {
         Some(self.session.to_bytes())
     }
 
+    fn upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        self.upload_slots.clone()
+    }
+
     fn signed_in(&self) {
         self.session.revive();
     }
@@ -960,7 +968,13 @@ impl Transport for GrammersTransport {
             crate::lanes::MAX_UPLOAD_CONNECTIONS,
         );
         let lanes = &self.lane_progress[..total_connections];
-        let chunks_in_flight = lanes.iter().map(crate::lanes::Progress::in_flight).sum();
+        let mut per_connection_chunks_in_flight = [0; crate::lanes::MAX_UPLOAD_CONNECTIONS];
+        for (slot, lane) in per_connection_chunks_in_flight.iter_mut().zip(lanes) {
+            *slot = lane.in_flight();
+        }
+        let chunks_in_flight = per_connection_chunks_in_flight[..total_connections]
+            .iter()
+            .sum();
         let busy_connections = lanes.iter().filter(|lane| lane.in_flight() > 0).count();
         let mut round_trips: Vec<_> = lanes
             .iter()
@@ -983,6 +997,8 @@ impl Transport for GrammersTransport {
             chunk_permit_wait: Duration::from_nanos(
                 self.chunk_permit_wait_ns.load(Ordering::Relaxed),
             ),
+            per_connection_chunks_in_flight,
+            resent_copies: 0,
         }
     }
 
@@ -1341,7 +1357,11 @@ impl Transport for GrammersTransport {
             if let Some(wait) = self.lanes.pause_error(crate::lanes::now()) {
                 return Err(wait);
             }
-            let planned = self.lanes.pick(part, crate::lanes::now());
+            let (planned, probe) = self
+                .lanes
+                .pick_for_upload(part, &self.lane_progress, bytes.len())
+                .await;
+            let _probe = probe;
             let (lane, client) = self.upload_client(planned);
             let call = async {
                 if big {
@@ -1368,9 +1388,10 @@ impl Transport for GrammersTransport {
             // A connection that never answers is parked like one that failed, so the chunk goes to
             // another one; the main connection's stall also counts towards a rebuild.
             let stall = crate::lanes::chunk_stall(&self.lane_progress[lane], bytes.len());
-            let (result, stalled) = match crate::lanes::answer_within(
+            let (result, stalled) = match crate::lanes::answer_within_bytes(
                 &self.lane_progress[lane],
                 stall,
+                bytes.len(),
                 call,
             )
             .await

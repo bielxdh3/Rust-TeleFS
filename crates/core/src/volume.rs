@@ -339,8 +339,6 @@ struct Inner<S> {
     spill_windows: Mutex<HashMap<NodeId, Arc<spill::SpillWindow>>>,
     /// The parts writers left on the network (see [`Volume::stop_part_uploads`]).
     spill_tasks: Mutex<JoinSet<()>>,
-    /// Running average of the milliseconds a whole part takes to upload (0 = none yet).
-    part_millis: AtomicU64,
     /// Cancelled when the node is deleted or replaced, so an upload of its parts that is in
     /// flight stops at once instead of finishing a part nobody wants.
     node_cancels: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
@@ -349,6 +347,10 @@ struct Inner<S> {
     /// Part uploads, apart from `remote`: parts take a long time each, and when they held the
     /// same slots a read of any other file waited for whole parts to finish.
     uploads: Semaphore,
+    /// Maximum part writers this backend's chunk window can feed at once.
+    max_upload_parts: usize,
+    /// Part streams currently inside the remote backend call.
+    active_upload_parts: AtomicU64,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
@@ -374,6 +376,21 @@ impl<S> Drop for Inner<S> {
 
 /// Count of puts in flight per publication (see [`Inner::live`]).
 type Live = Arc<Mutex<HashMap<UploadId, u32>>>;
+
+struct ActiveUploadPart<'a>(&'a AtomicU64);
+
+impl ActiveUploadPart<'_> {
+    fn new(counter: &AtomicU64) -> ActiveUploadPart<'_> {
+        counter.fetch_add(1, Ordering::Relaxed);
+        ActiveUploadPart(counter)
+    }
+}
+
+impl Drop for ActiveUploadPart<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Keeps a publication live while one of its puts is in flight. Dropping it, also when the
 /// future that holds it is cancelled, releases the publication again.
@@ -538,6 +555,11 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
+        let max_upload_parts = cfg
+            .max_remote_concurrency
+            .max(1)
+            .saturating_mul(storage.upload_chunks_per_part().max(1))
+            .min(storage.max_upload_chunk_window().max(1));
         Ok(Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::new(db.clone()),
@@ -547,7 +569,9 @@ impl<S: RemoteStorage> Volume<S> {
                 queue,
                 storage,
                 remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
-                uploads: Semaphore::new(cfg.max_remote_concurrency.max(1)),
+                uploads: Semaphore::new(max_upload_parts),
+                max_upload_parts,
+                active_upload_parts: AtomicU64::new(0),
                 recent_runs: Mutex::default(),
                 cfg,
                 cipher,
@@ -558,7 +582,6 @@ impl<S: RemoteStorage> Volume<S> {
                 upload_locks: Mutex::default(),
                 spill_windows: Mutex::default(),
                 spill_tasks: Mutex::default(),
-                part_millis: AtomicU64::new(0),
                 node_cancels: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
                 reconcile_sweep_end: AtomicI64::new(0),
@@ -1446,6 +1469,7 @@ impl<S: RemoteStorage> Volume<S> {
                 Err(e) => return Err(e),
             }
         }
+        let _active = ActiveUploadPart::new(&self.inner.active_upload_parts);
         self.inner
             .storage
             .put_part_with_id_to(namespace, upload_id, remote_len, reader)

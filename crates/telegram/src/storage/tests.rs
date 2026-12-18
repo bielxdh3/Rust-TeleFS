@@ -884,7 +884,10 @@ async fn stalls_are_logged_with_what_stalled() {
 
     let text =
         String::from_utf8(log.0.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap();
-    assert!(text.contains("chunk 0 of 1 got no answer"), "{text}");
+    assert!(
+        text.contains("upload connection 0: chunk 0 got no answer"),
+        "{text}"
+    );
     assert!(text.contains("publication tfspub"), "{text}");
     assert!(text.contains("get_message got no answer"), "{text}");
 }
