@@ -651,6 +651,44 @@ async fn a_release_after_the_first_check_is_seen_by_the_final_decision() {
     a_release_while_a_write_is_paused_at("make_room.final").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ram_release_retries_the_scan_if_a_new_dirty_file_takes_the_space() {
+    let budget = crate::cache::RamBudget::new(3 * MIB);
+    let fx = ram_fx(&budget);
+    let v = fx.open("A");
+    let full = vec![1; (3 * MIB) as usize];
+    let original = v.create("/original").unwrap();
+    v.write(original, 0, &full).await.unwrap();
+    v.close(original).unwrap();
+
+    let target = v.create("/target").unwrap();
+    let (paused_tx, paused) = mpsc::channel();
+    let (resume_tx, resume) = mpsc::channel();
+    once_at(&v, "make_room.final", move || {
+        paused_tx.send(()).unwrap();
+        resume.recv().unwrap();
+    });
+    let writer_volume = v.clone();
+    let writer = tokio::spawn(async move { writer_volume.write(target, 0, b"retry").await });
+    tokio::task::spawn_blocking(move || paused.recv_timeout(Duration::from_secs(20)))
+        .await
+        .unwrap()
+        .expect("the writer has scanned the original dirty file");
+
+    upload_all(&v).await;
+    let replacement = v.create("/replacement").unwrap();
+    v.write(replacement, 0, &full).await.unwrap();
+    assert_eq!(budget.used(), 3 * MIB);
+    resume_tx.send(()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(20), writer)
+        .await
+        .expect("the writer finishes after a new scan")
+        .unwrap()
+        .expect("a new scan can spill the replacement file");
+    assert_eq!(v.read(target, 0, 5).await.unwrap(), b"retry");
+}
+
 /// Settings offer up to 4096 MB of RAM buffer (default 1024 MB); the volume must honor that
 /// range instead of silently capping it lower.
 #[tokio::test(flavor = "multi_thread")]

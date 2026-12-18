@@ -159,19 +159,28 @@ impl<S: RemoteStorage> Volume<S> {
         if self.release_confirmed(id, keep)? > 0 {
             return Ok(());
         }
-        // 2. other files may hold confirmed bytes too
-        let others: Vec<NodeId> = self.inner.db.with(|c| {
-            let mut st =
-                c.prepare("SELECT node FROM cache_entries WHERE dirty = 1 AND node <> ?1")?;
-            let rows = st.query_map([id as i64], |r| r.get::<_, i64>(0))?;
-            Ok(rows
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|n| n as u64)
-                .collect())
+        // 2. other files may hold confirmed bytes too. Check for staged parts in one
+        // catalog query so a buffer full of small files does not need a scan per file.
+        let others = self.inner.db.with(|c| {
+            let mut st = c.prepare(
+                "SELECT e.node, n.size, EXISTS (
+                    SELECT 1 FROM parts p WHERE p.node = e.node AND p.version = n.version + 1
+                    AND p.state = 'staged' AND p.state <> 'obsolete'
+                 )
+                 FROM cache_entries e JOIN nodes n ON n.id = e.node
+                 WHERE e.dirty = 1 AND e.node <> ?1 AND n.deleted = 0",
+            )?;
+            let rows = st.query_map([id as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-        for &other in &others {
-            if self.release_confirmed(other, &[])? > 0 {
+        for &(other, _, staged) in &others {
+            if staged && self.release_confirmed(other, &[])? > 0 {
                 return Ok(());
             }
         }
@@ -204,7 +213,11 @@ impl<S: RemoteStorage> Volume<S> {
         // 4. send complete parts from other dirty files if this is a RAM buffer.
         if self.inner.cfg.memory_staging {
             let mut permanent_failure = None;
-            for &other in &others {
+            let part_size = self.part_geometry().2;
+            for &(other, size, _) in &others {
+                if size < part_size {
+                    continue;
+                }
                 match self
                     .spill_or_shared_release(other, &[], refusal.need, &mut ram_released)
                     .await
@@ -327,6 +340,14 @@ impl<S: RemoteStorage> Volume<S> {
         if self.reservation_fits(id, refusal)? {
             return Ok(());
         }
+        // A release during the scan may already belong to a writer whose file was not in
+        // the scan. Retry with a fresh set of candidates before reporting that nothing fits.
+        if ram_released
+            .as_ref()
+            .is_some_and(|released| released.has_changed().unwrap_or(false))
+        {
+            return Ok(());
+        }
         Err(CoreError::NoSpace)
     }
 
@@ -384,6 +405,9 @@ impl<S: RemoteStorage> Volume<S> {
         let Ok(node) = self.file(id) else {
             return Ok(None);
         };
+        if node.size < ps {
+            return Ok(None);
+        }
         let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
             return Ok(None);
         };
