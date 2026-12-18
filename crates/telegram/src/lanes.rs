@@ -652,22 +652,12 @@ impl Drop for LaneProbe {
     }
 }
 
+#[derive(Default)]
 struct ChunkBatch {
     window_start: Option<Instant>,
     bytes: u64,
     samples: usize,
     rtt_nanos: u128,
-}
-
-impl Default for ChunkBatch {
-    fn default() -> Self {
-        Self {
-            window_start: None,
-            bytes: 0,
-            samples: 0,
-            rtt_nanos: 0,
-        }
-    }
 }
 
 struct ControllerState {
