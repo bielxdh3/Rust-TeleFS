@@ -108,6 +108,7 @@ mod tests {
             R: tokio::io::AsyncRead + Send + Unpin,
         {
             let mut buf = vec![0u8; 128 << 10];
+            let expected = vec![self.expected_byte; buf.len()];
             let mut bytes = 0;
             let mut wrong = 0;
             loop {
@@ -119,10 +120,13 @@ mod tests {
                     break;
                 }
                 bytes += n as u64;
-                wrong += buf[..n]
-                    .iter()
-                    .filter(|&&byte| byte != self.expected_byte)
-                    .count() as u64;
+                // Keep the simulated remote's common path to a slice comparison.
+                if buf[..n] != expected[..n] {
+                    wrong += buf[..n]
+                        .iter()
+                        .filter(|&&byte| byte != self.expected_byte)
+                        .count() as u64;
+                }
             }
             if bytes != len {
                 return Err(StorageError::permanent(format!(
