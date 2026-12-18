@@ -283,7 +283,7 @@ pub struct Cache {
     dir: PathBuf,
     limit: u64,
     /// Cap on resident dirty bytes (the write queue), apart from the shared `limit`.
-    staging_limit: u64,
+    staging_limit: AtomicU64,
     /// Share (percent) of the cache disk that dirty data must leave free, and how to ask the disk.
     disk_reserve: Option<(u8, FreeSpace)>,
     /// The last dirty reservation was refused because it would cut into the disk reserve.
@@ -329,7 +329,7 @@ impl Cache {
             db,
             dir,
             limit,
-            staging_limit: u64::MAX,
+            staging_limit: AtomicU64::new(u64::MAX),
             disk_reserve: None,
             reserve_blocked: AtomicBool::new(false),
             read_cache: true,
@@ -418,9 +418,21 @@ impl Cache {
     }
 
     /// Cap the resident dirty bytes, independently of the shared limit.
-    pub fn with_staging_limit(mut self, limit: u64) -> Self {
-        self.staging_limit = limit;
+    pub fn with_staging_limit(self, limit: u64) -> Self {
+        self.staging_limit.store(limit, Ordering::Relaxed);
         self
+    }
+
+    /// Change the dirty staging cap of a mounted volume. Existing dirty bytes stay resident even
+    /// if the new cap is lower; future reservations use the new value.
+    pub fn set_staging_limit(&self, limit: u64) {
+        if let Some(staging) = &self.memory_staging {
+            let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+            staging.limit = limit;
+            self.staging_limit.store(limit, Ordering::Relaxed);
+        } else {
+            self.staging_limit.store(limit, Ordering::Relaxed);
+        }
     }
 
     #[cfg(test)]
@@ -454,7 +466,7 @@ impl Cache {
     ) -> Self {
         self.memory_staging = Some(Arc::new(Mutex::new(MemoryStaging::new(
             stats,
-            self.staging_limit,
+            self.staging_limit(),
             budget,
         ))));
         self
@@ -530,6 +542,53 @@ impl Cache {
         Ok(staging.growth(node, block_size, size, &blocks))
     }
 
+    /// Additional durable dirty bytes a failed residency operation would account for.
+    pub(crate) fn dirty_growth(&self, node: NodeId, size: u64, added: &[u64]) -> Result<u64> {
+        let Some(entry) = self.entry(node)?.filter(|entry| entry.dirty) else {
+            return Ok(0);
+        };
+        let block_size = entry.res_block.max(1);
+        let mut blocks = self.resident_all(node)?;
+        blocks.extend_from_slice(added);
+        blocks.sort_unstable();
+        blocks.dedup();
+        let projected = blocks.iter().fold(0u64, |bytes, &block| {
+            bytes.saturating_add(
+                block_size.min(size.saturating_sub(block.saturating_mul(block_size))),
+            )
+        });
+        Ok(projected.saturating_sub(entry.bytes))
+    }
+
+    /// Whether a retry can be accounted without first freeing dirty or clean cache bytes.
+    /// `dirty_growth` comes from the same resident block set that a refused write would add.
+    pub(crate) fn dirty_reservation_fits(&self, node: NodeId, dirty_growth: u64) -> Result<bool> {
+        let (dirty, used, clean_other) = self.db.with(|c| {
+            let dirty: i64 = c.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE dirty = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            let used: i64 = c.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries",
+                [],
+                |row| row.get(0),
+            )?;
+            let clean_other: i64 = c.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
+                 WHERE dirty = 0 AND node <> ?1",
+                [node as i64],
+                |row| row.get(0),
+            )?;
+            Ok((dirty as u64, used as u64, clean_other as u64))
+        })?;
+        if dirty.saturating_add(dirty_growth) > self.staging_limit {
+            return Ok(false);
+        }
+        let projected = used.saturating_add(dirty_growth);
+        Ok(projected <= self.limit || projected.saturating_sub(self.limit) <= clean_other)
+    }
+
     pub fn memory_staging_stats(&self) -> (u64, u64) {
         let bytes = self.memory_staging.as_ref().map_or(0, |staging| {
             staging.lock().unwrap_or_else(PoisonError::into_inner).bytes
@@ -575,7 +634,7 @@ impl Cache {
     }
 
     pub fn staging_limit(&self) -> u64 {
-        self.staging_limit
+        self.staging_limit.load(Ordering::Relaxed)
     }
 
     pub fn read_cache_enabled(&self) -> bool {
@@ -739,13 +798,14 @@ impl Cache {
             [node as i64],
             |r| r.get(0),
         )?;
-        if dirty && self.staging_limit != u64::MAX {
+        let staging_limit = self.staging_limit();
+        if dirty && staging_limit != u64::MAX {
             let others_dirty: i64 = c.query_row(
                 "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE dirty = 1 AND node <> ?1",
                 [node as i64],
                 |r| r.get(0),
             )?;
-            if others_dirty as u64 + bytes > self.staging_limit {
+            if others_dirty as u64 + bytes > staging_limit {
                 return Err(CoreError::NoSpace);
             }
         }

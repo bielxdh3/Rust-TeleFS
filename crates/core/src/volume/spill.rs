@@ -77,7 +77,8 @@ impl<S: RemoteStorage> Volume<S> {
             _ => max_remote,
         };
         let mut ps = self.inner.cfg.part_size.min(fit).max(1);
-        if let Some(limit) = self.inner.cfg.staging_limit {
+        if self.inner.cfg.staging_limit.is_some() {
+            let limit = self.inner.cache.staging_limit();
             let r = self.inner.cfg.block_size.max(1);
             ps = ps.min(limit / 2);
             if self.inner.cfg.memory_staging {
@@ -98,6 +99,16 @@ impl<S: RemoteStorage> Volume<S> {
         } else {
             err
         }
+    }
+
+    /// The retry can proceed only when both RAM and durable dirty staging have room. A restored
+    /// disk-backed file may consume the latter while using none of the RAM write buffer.
+    fn reservation_fits(&self, id: NodeId, refusal: Refusal) -> Result<bool> {
+        Ok(self.inner.cache.ram_reservation_fits(refusal.need)
+            && self
+                .inner
+                .cache
+                .dirty_reservation_fits(id, refusal.dirty_growth)?)
     }
 
     /// Spill a local part while listening for shared RAM returned by another volume. Either
@@ -145,7 +156,7 @@ impl<S: RemoteStorage> Volume<S> {
         // Subscribe before retrying so a shared-budget release cannot slip between the failed
         // reservation and the decision to wait or fail.
         let mut ram_released = self.inner.cache.ram_release_listener();
-        if self.inner.cache.ram_reservation_fits(refusal.need) {
+        if self.reservation_fits(id, refusal)? {
             return Ok(());
         }
         // 1. bytes the remote already holds can simply leave the disk
@@ -169,7 +180,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
         }
         self.hook("make_room.final");
-        if self.inner.cache.ram_reservation_fits(refusal.need) {
+        if self.reservation_fits(id, refusal)? {
             return Ok(());
         }
         // 3. send a complete part of this file
@@ -227,7 +238,7 @@ impl<S: RemoteStorage> Volume<S> {
         let mut q = self.inner.queue.stats()?;
         if self.inner.cfg.memory_staging && q.queued > 0 {
             let reports = self.run_uploads_cancellable(1, &self.inner.quiesce).await?;
-            if self.inner.cache.ram_reservation_fits(refusal.need) {
+            if self.reservation_fits(id, refusal)? {
                 return Ok(());
             }
             let mut transient_failure = false;
@@ -264,7 +275,7 @@ impl<S: RemoteStorage> Volume<S> {
         // 5. uploads under way (here or elsewhere) will free space, and so will the RAM that
         // another volume holds under the shared budget once its uploads confirm
         let may_release_ram = self.inner.cache.ram_held_elsewhere(refusal.need);
-        if self.inner.cache.ram_reservation_fits(refusal.need) {
+        if self.reservation_fits(id, refusal)? {
             return Ok(());
         }
         // RAM-backed volumes already tried every dirty file for confirmed bytes and complete
@@ -312,11 +323,7 @@ impl<S: RemoteStorage> Volume<S> {
                 Err(self.stopped_waiting(CoreError::NoSpace))
             };
         }
-        if ram_released
-            .as_ref()
-            .is_some_and(|released| released.has_changed().unwrap_or(false))
-            || self.inner.cache.ram_reservation_fits(refusal.need)
-        {
+        if self.reservation_fits(id, refusal)? {
             return Ok(());
         }
         Err(CoreError::NoSpace)

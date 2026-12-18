@@ -255,15 +255,67 @@ fn split_title_counts_a_single_part_in_the_singular() {
 fn a_queued_file_with_parts_on_the_wire_is_sending_at_step_three() {
     let waiting = parts(9, "later.txt", UploadFileState::Queued, 4, 0, 0);
     assert_eq!(effective_state(&waiting), UploadFileState::Queued);
-    assert_eq!(status_line(&waiting, 0), "Queued");
+    assert_eq!(status_line(&waiting, 0), "Queued for 0 s");
 
     let mut moving = parts(3, "Windows.iso", UploadFileState::Queued, 4, 2, 1);
     moving.bytes_sent = 460;
     assert_eq!(effective_state(&moving), UploadFileState::Sending);
-    assert_eq!(status_line(&moving, 0), "Step 3 of 4 · 46%");
+    assert_eq!(
+        status_line(&moving, 0),
+        "Step 3 of 4 · 46% · Sending for 0 s"
+    );
     set_lang(Lang::PtBr);
-    assert_eq!(status_line(&moving, 0), "Etapa 3 de 4 · 46%");
+    assert_eq!(
+        status_line(&moving, 0),
+        "Etapa 3 de 4 · 46% · Enviando há 0 s"
+    );
     set_lang(Lang::EnUs);
+}
+
+#[test]
+fn queued_sending_and_confirmed_statuses_show_their_duration() {
+    let mut queued = parts(9, "later.txt", UploadFileState::Queued, 0, 0, 0);
+    queued.started_at_ms = Some(0);
+    set_lang(Lang::EnUs);
+    assert_eq!(status_line(&queued, 45_000), "Queued for 45 s");
+    assert_eq!(status_line(&queued, 95_000), "Queued for 1 min 35 s");
+    assert_eq!(status_line(&queued, 3_600_000), "Queued for 1 h 0 min");
+
+    set_lang(Lang::PtBr);
+    assert_eq!(status_line(&queued, 192_000), "Na fila há 3 min 12 s");
+
+    let mut sending = parts(3, "Windows.iso", UploadFileState::Sending, 4, 2, 1);
+    sending.started_at_ms = Some(2_000);
+    sending.bytes_sent = 460;
+    set_lang(Lang::EnUs);
+    assert_eq!(
+        status_line(&sending, 97_000),
+        "Step 3 of 4 · 46% · Sending for 1 min 35 s"
+    );
+
+    let mut confirmed = parts(3, "Windows.iso", UploadFileState::Confirmed, 4, 4, 0);
+    confirmed.started_at_ms = Some(2_000);
+    confirmed.finished_at_ms = Some(97_000);
+    assert_eq!(status_line(&confirmed, 300_000), "Finished in 1 min 35 s");
+    set_lang(Lang::PtBr);
+    assert_eq!(status_line(&confirmed, 300_000), "Concluído em 1 min 35 s");
+    set_lang(Lang::EnUs);
+}
+
+#[test]
+fn the_queued_wait_time_is_visible_in_the_details_header() {
+    let mut queued = parts(9, "later.txt", UploadFileState::Queued, 0, 0, 0);
+    queued.started_at_ms = Some(0);
+    let mut state = UploadsState::default();
+    state.files.insert(("d1".into(), queued.node), queued);
+    state.selected = Some(("d1".into(), 9));
+
+    set_lang(Lang::EnUs);
+    let harness = harness_with(860.0, state);
+    let line = harness
+        .get_by_label_contains("1.0 KB · Queued for 2 min 0 s")
+        .rect();
+    assert!(line.width() > 0.0);
 }
 
 #[test]

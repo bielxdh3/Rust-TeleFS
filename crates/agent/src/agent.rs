@@ -1810,6 +1810,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
     }
 
+    async fn update_mounted_staging_limits(&self, settings: WriteSettings) {
+        if settings.mode != WriteMode::SaveSsd {
+            return;
+        }
+        let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
+        let limit = u64::from(settings.buffer_limit_mb) << 20;
+        for drive in drives {
+            let volume = drive.run.lock().await.volume.clone();
+            if let Some(volume) = volume {
+                volume.set_staging_limit(limit);
+            }
+        }
+    }
+
     // ----- mounting -----
 
     async fn do_mount(&self, d: &Arc<Drive<T>>) -> Result<(), ErrorBody> {
@@ -3468,6 +3482,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     mode,
                     buffer_limit_mb,
                 );
+                self.update_mounted_staging_limits(WriteSettings {
+                    mode,
+                    buffer_limit_mb,
+                })
+                .await;
                 Ok(ResponseBody::Ack)
             }
             SetEncryption {

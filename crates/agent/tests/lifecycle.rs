@@ -242,6 +242,23 @@ async fn write_file(vol: &Vol, path: &str, data: &[u8]) {
     vol.close(h).unwrap();
 }
 
+async fn seed_disk_dirty_file(paths: &Paths, drive: &str, path: &str, data: &[u8], limit: u64) {
+    let volume = Volume::open(
+        &paths.drive_dir(drive).join("vol"),
+        Arc::new(MemoryStorage::new()),
+        VolumeConfig {
+            cache_limit: 1 << 30,
+            staging_limit: Some(limit),
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let handle = volume.create(path).unwrap();
+    volume.write(handle, 0, data).await.unwrap();
+    volume.flush(handle).unwrap();
+    volume.close(handle).unwrap();
+}
+
 async fn overwrite(vol: &Vol, path: &str, data: &[u8]) {
     let h = vol.open_file(path).unwrap();
     vol.truncate(h, 0).await.unwrap();
@@ -301,6 +318,50 @@ async fn write_mode_request_configures_the_next_mounted_volume() {
     assert_eq!(volume.memory_staging_stats().0, 9);
     assert_eq!(volume.stats().unwrap().storage.local_write_staging_bytes, 0);
     volume.close(handle).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changing_ram_buffer_limit_updates_a_mounted_drive() {
+    const MIB: usize = 1 << 20;
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "RAM writes", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 8,
+        },
+    )
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let handle = volume.create("/copy.bin").unwrap();
+    volume.write(handle, 0, &vec![1; 8 * MIB]).await.unwrap();
+
+    hold_uploads(&fx.transport);
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 16,
+        },
+    )
+    .await;
+    let extra = tokio::time::timeout(
+        Duration::from_millis(300),
+        volume.write(handle, (8 * MIB) as u64, &vec![2; MIB]),
+    )
+    .await;
+    let used = volume.memory_staging_stats().0;
+    release_uploads(&fx.transport);
+    let _ = volume.stop_part_uploads(Duration::from_secs(1)).await;
+
+    assert!(
+        extra.is_ok(),
+        "the mounted volume kept its original 8 MiB staging cap after the setting became 16 MiB"
+    );
+    assert_eq!(extra.unwrap().unwrap(), ());
+    assert_eq!(used, 9 * MIB as u64);
 }
 
 /// Two drives mounted by one agent share its RAM write buffer. While one drive holds 6 MiB of the
@@ -366,6 +427,91 @@ async fn mounted_drives_share_one_ram_write_buffer() {
     assert_eq!(
         one.memory_staging_stats().0 + two.memory_staging_stats().0,
         0
+    );
+}
+
+/// A dirty file recovered from disk uses the durable staging quota but not the RAM buffer. When
+/// that quota fills during another open file's copy, the writer must spill a complete part even
+/// though the RAM buffer itself still has room. The agent's background uploader holds the older
+/// file at publication so only the new file's progressive spill can make the copy move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_copy_spills_when_a_restored_dirty_file_uses_staging_quota() {
+    const MIB: usize = 1 << 20;
+    const LIMIT: usize = 64 * MIB;
+    const RESTORED: usize = 8 * MIB;
+    const COPY: usize = 128 * MIB;
+
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "restored dirty staging", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: (LIMIT / MIB) as u16,
+        },
+    )
+    .await;
+
+    // Seed a durable, queued edit as if the prior mount had persisted its pending dirty file.
+    // The next mount restores it as disk-backed dirty state alongside the RAM write buffer.
+    seed_disk_dirty_file(
+        &fx.paths,
+        &drive.id,
+        "/previous.bin",
+        &vec![0x51; RESTORED],
+        LIMIT as u64,
+    )
+    .await;
+
+    // Keep the recovered file's durable publication pending. Its bytes occupy the staging
+    // quota, but do not consume RAM after the remount.
+    fx.transport.close_gate("send_document");
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap().last().unwrap().1.clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fx.transport.in_flight("send_document") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the agent's background uploader starts the restored dirty file");
+    let uploads_before_copy = fx.transport.calls("save_file_part");
+
+    let handle = volume.create("/large.iso").unwrap();
+    volume.truncate(handle, COPY as u64).await.unwrap();
+    let writer_volume = volume.clone();
+    let writer = tokio::spawn(async move {
+        let block = vec![0x62; MIB];
+        for offset in (0..COPY).step_by(MIB) {
+            writer_volume.write(handle, offset as u64, &block).await?;
+        }
+        Ok::<_, telefs_core::error::CoreError>(handle)
+    });
+
+    // With 8 MiB already staged on disk, the new file reaches the 64 MiB quota at 56 MiB. The
+    // RAM buffer still has 8 MiB free, but a complete 32 MiB part is ready to upload.
+    let part_started = tokio::time::timeout(Duration::from_secs(8), async {
+        while fx.transport.calls("save_file_part") <= uploads_before_copy {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+
+    // Release the older file so even the RED version can be cleaned up before asserting.
+    fx.transport.open_gate("send_document");
+    let handle = tokio::time::timeout(Duration::from_secs(90), writer)
+        .await
+        .expect("the copy finishes after the restored file releases its staging quota")
+        .unwrap()
+        .expect("the open copy succeeds");
+    volume.close(handle).unwrap();
+    settled(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+
+    assert!(
+        part_started,
+        "the open copy must spill a complete part while the restored dirty file still occupies staging quota"
     );
 }
 
@@ -909,6 +1055,146 @@ async fn cancel_upload_uses_the_volume_delete_path_for_a_sending_file() {
     assert_eq!(drives[0].files.len(), 1);
     assert_eq!(drives[0].files[0].name, "cancel-me.txt");
     assert_eq!(drives[0].files[0].state, UploadFileState::Cancelled);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_an_open_copy_releases_ram_and_stops_its_next_write() {
+    const MIB: usize = 1 << 20;
+    const LIMIT: usize = 8 * MIB;
+    const COPY: usize = 64 * MIB;
+
+    let fx =
+        fixture_with_write_settings(fast(), r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#)
+            .await;
+    let copying_drive = add(&fx.agent, "copy being cancelled", "X:").await;
+    let other_drive = add(&fx.agent, "unrelated file", "Y:").await;
+    const RESTORED: usize = 2 * MIB;
+    seed_disk_dirty_file(
+        &fx.paths,
+        &copying_drive.id,
+        "/previous.bin",
+        &vec![0x53; RESTORED],
+        LIMIT as u64,
+    )
+    .await;
+
+    // Keep the recovered upload queued at publication, so it continues to use the durable
+    // staging quota while the open copy reaches RAM backpressure.
+    fx.transport.close_gate("send_document");
+    mount(&fx.agent, &copying_drive.id).await;
+    mount(&fx.agent, &other_drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let other_volume = fx.mounter.mounted.lock().unwrap()[1].1.clone();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while fx.transport.in_flight("send_document") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the agent starts the recovered dirty file before the new copy");
+
+    let expected = vec![0x71; 1024];
+    let other_handle = other_volume.create("/keep.bin").unwrap();
+    other_volume
+        .write(other_handle, 0, &expected)
+        .await
+        .unwrap();
+    let other_ram_before = other_volume.memory_staging_stats().0;
+    assert!(other_ram_before > 0);
+
+    fx.transport.close_gate("save_file_part");
+    let handle = volume.create("/copy.iso").unwrap();
+    volume.truncate(handle, COPY as u64).await.unwrap();
+    let writing_volume = volume.clone();
+    let writer = tokio::spawn(async move {
+        let block = vec![0x62; MIB];
+        for offset in (0..COPY).step_by(MIB) {
+            writing_volume.write(handle, offset as u64, &block).await?;
+        }
+        Ok::<_, telefs_core::error::CoreError>(())
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while volume.memory_staging_stats().0 < (LIMIT - RESTORED) as u64
+            || fx.transport.in_flight("save_file_part") == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the open copy fills the RAM buffer and starts a part upload");
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        fx.agent.handle(RequestBody::CancelUpload {
+            drive: copying_drive.id.clone(),
+            path: "/copy.iso".into(),
+        }),
+    )
+    .await
+    .expect("cancel returns while the Explorer handle is still open")
+    .expect("the active upload is cancelled");
+    assert_eq!(result, ResponseBody::Ack);
+
+    let write_result = tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .expect("the next write fails promptly after cancel")
+        .unwrap();
+    assert!(
+        matches!(write_result, Err(telefs_core::error::CoreError::NotFound)),
+        "the cancelled handle must get a clear missing-file error: {write_result:?}"
+    );
+    assert_eq!(
+        volume.memory_staging_stats().0,
+        0,
+        "cancelling the copy releases its RAM blocks"
+    );
+    assert_eq!(
+        other_volume.memory_staging_stats().0,
+        other_ram_before,
+        "cancelling one drive preserves the other drive's buffered file"
+    );
+    assert!(
+        volume
+            .upload_progress(0)
+            .unwrap()
+            .0
+            .iter()
+            .all(|file| file.path != "/copy.iso"),
+        "the cancelled copy has no queued or sending upload parts"
+    );
+
+    let progress = ok(
+        &fx.agent,
+        RequestBody::UploadProgress {
+            drive: Some(copying_drive.id.clone()),
+        },
+    )
+    .await;
+    let ResponseBody::UploadProgress { drives } = progress else {
+        panic!("expected cancellation progress");
+    };
+    assert!(
+        drives[0]
+            .files
+            .iter()
+            .any(|file| file.path == "/copy.iso" && file.state == UploadFileState::Cancelled)
+    );
+
+    fx.transport.open_gate("save_file_part");
+    fx.transport.open_gate("send_document");
+    assert_eq!(
+        other_volume
+            .read(other_handle, 0, expected.len())
+            .await
+            .unwrap(),
+        expected,
+        "cancelling one drive's open copy does not affect the other drive"
+    );
+    other_volume.close(other_handle).unwrap();
+    settled(&fx.agent, &copying_drive.id).await;
+    settled(&fx.agent, &other_drive.id).await;
+    fx.agent.shutdown().await;
 }
 
 #[tokio::test]

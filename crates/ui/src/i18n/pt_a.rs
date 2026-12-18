@@ -242,6 +242,8 @@ pub static PT_A: &[(&str, &str)] = &[
     ("About {} min left", "Faltam cerca de {} min"),
     ("Split into {} part of {}", "Dividido em {} parte de {}"),
     ("{} · Started {} ago", "{} · começou há {}"),
+    ("Queued for {}", "Na fila há {}"),
+    ("Sending for {}", "Enviando há {}"),
     ("Confirmed part", "Confirmada"),
     ("Sending now", "Enviando agora"),
     ("waiting", "aguardando"),

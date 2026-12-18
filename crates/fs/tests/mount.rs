@@ -1022,6 +1022,60 @@ fn a_cancelled_copy_leaves_no_partial_file() {
     cancelled_copy(fx!(mount(1 << 20)));
 }
 
+fn a_large_pre_sized_copy_spills_open_parts(buffer: u64) {
+    let upload_rate = (8u64 << 20).to_string();
+    let mut fx = fx!(host_args(
+        32 << 20,
+        10_000,
+        Some(buffer),
+        true,
+        &["--upload-rate", &upload_rate],
+    ));
+    let len = buffer + (64 << 20);
+    let source = fx._state.path().join("large-source.iso");
+    fs::File::create(&source).unwrap().set_len(len).unwrap();
+    let target = fx.p("large-copy.iso");
+    let (source_for_copy, target_for_copy) = (source.clone(), target.clone());
+    let copy = std::thread::spawn(move || fs::copy(source_for_copy, target_for_copy));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let puts = loop {
+        fx.send("puts");
+        let count: u64 = fx
+            .wait_line("PUTS", 5)
+            .trim_start_matches("PUTS ")
+            .parse()
+            .unwrap();
+        if count > 0 || copy.is_finished() {
+            break count;
+        }
+        if Instant::now() >= deadline {
+            fx.kill();
+            let _ = copy.join();
+            panic!("no part uploaded while the copy was open");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(puts > 0, "a full part must upload before close");
+    assert!(
+        !copy.is_finished(),
+        "the remote write began only after the file had closed"
+    );
+    assert_eq!(copy.join().unwrap().unwrap(), len);
+    assert_eq!(fs::metadata(&target).unwrap().len(), len);
+    let mut tail = fs::File::open(&target).unwrap();
+    tail.seek(SeekFrom::Start(len - 64 * 1024)).unwrap();
+    let mut data = vec![0u8; 64 * 1024];
+    tail.read_exact(&mut data).unwrap();
+    assert!(data.iter().all(|&byte| byte == 0));
+}
+
+/// Explorer's mounted WRITE callbacks must spill completed parts as a pre-sized copy reaches RAM pressure.
+#[test]
+fn explorer_copy_spills_open_parts_with_one_gib_and_256_mib_buffers() {
+    a_large_pre_sized_copy_spills_open_parts(1 << 30);
+    a_large_pre_sized_copy_spills_open_parts(256 << 20);
+}
+
 /// Cancelling a copy larger than the RAM buffer over a slow network must not wait for a whole
 /// part to upload, and must not send anything more afterwards.
 #[test]
