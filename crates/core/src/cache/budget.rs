@@ -1,4 +1,4 @@
-//! The RAM that dirty write blocks may take together, shared by the volumes of one agent.
+//! Aggregate RAM for dirty write blocks and upload payloads, shared by an agent's volumes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,18 +10,32 @@ use tokio::sync::watch;
 /// held stay until they are uploaded or dropped.
 #[derive(Debug)]
 pub struct RamBudget {
+    /// Aggregate cap for dirty staging plus upload payloads.
     limit: AtomicU64,
+    /// Portion of the aggregate cap available to dirty staging blocks.
+    staging_limit: AtomicU64,
     used: AtomicU64,
+    staging_used: AtomicU64,
+    upload_headroom: u64,
     peak_upload_used: AtomicU64,
     released: watch::Sender<u64>,
 }
 
 impl RamBudget {
     pub fn new(limit: u64) -> Arc<Self> {
+        Self::with_upload_headroom(limit, 0)
+    }
+
+    /// Keep `staging_limit` available for dirty blocks while reserving additional aggregate RAM
+    /// for at least one upload payload. Upload payloads still consume the same total budget.
+    pub fn with_upload_headroom(staging_limit: u64, upload_headroom: u64) -> Arc<Self> {
         let (released, _) = watch::channel(0);
         Arc::new(Self {
-            limit: AtomicU64::new(limit),
+            limit: AtomicU64::new(staging_limit.saturating_add(upload_headroom)),
+            staging_limit: AtomicU64::new(staging_limit),
             used: AtomicU64::new(0),
+            staging_used: AtomicU64::new(0),
+            upload_headroom,
             peak_upload_used: AtomicU64::new(0),
             released,
         })
@@ -37,14 +51,28 @@ impl RamBudget {
         self.limit.load(Ordering::Acquire)
     }
 
-    /// Change the limit. Bytes already held are kept, whatever the new limit.
-    pub fn set_limit(&self, limit: u64) {
-        self.limit.store(limit, Ordering::Release);
+    /// Change the write staging limit. Existing charges stay held; upload headroom is preserved.
+    pub fn set_limit(&self, staging_limit: u64) {
+        self.staging_limit.store(staging_limit, Ordering::Release);
+        self.limit.store(
+            staging_limit.saturating_add(self.upload_headroom),
+            Ordering::Release,
+        );
     }
 
-    /// The bytes held by every volume sharing this budget.
+    /// The portion of the aggregate budget reserved for dirty write blocks.
+    pub fn staging_limit(&self) -> u64 {
+        self.staging_limit.load(Ordering::Acquire)
+    }
+
+    /// All charged RAM, including dirty staging and transient upload payloads.
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Acquire)
+    }
+
+    /// Dirty staging bytes across all volumes; excludes transient upload payloads.
+    pub fn staging_used(&self) -> u64 {
+        self.staging_used.load(Ordering::Acquire)
     }
 
     /// Highest shared-RAM usage observed when an upload payload reservation was admitted.
@@ -102,6 +130,58 @@ impl RamBudget {
         }
     }
 
+    /// Charge resident dirty blocks against both the shared staging allowance and aggregate RAM.
+    pub(crate) fn reserve_staging(&self, bytes: u64) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let mut staging = self.staging_used.load(Ordering::Acquire);
+        loop {
+            let Some(next) = staging
+                .checked_add(bytes)
+                .filter(|next| *next <= self.staging_limit())
+            else {
+                return false;
+            };
+            match self.staging_used.compare_exchange_weak(
+                staging,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(current) => staging = current,
+            }
+        }
+        if self.reserve(bytes) {
+            true
+        } else {
+            self.staging_used.fetch_sub(bytes, Ordering::AcqRel);
+            false
+        }
+    }
+
+    /// Return the shared staging allowance and aggregate RAM charge for dirty blocks.
+    pub(crate) fn release_staging(&self, bytes: u64) {
+        if bytes > 0 {
+            let before = self.staging_used.fetch_sub(bytes, Ordering::AcqRel);
+            debug_assert!(before >= bytes, "the staging budget released more than it held");
+            self.release(bytes);
+        }
+    }
+
+    /// Adjust staging charges after allocator capacity differs from its reservation.
+    pub(crate) fn settle_staging(&self, diff: i64) {
+        if diff < 0 {
+            let bytes = diff.unsigned_abs();
+            let before = self.staging_used.fetch_sub(bytes, Ordering::AcqRel);
+            debug_assert!(before >= bytes, "the staging budget settled more than it held");
+        } else if diff > 0 {
+            self.staging_used.fetch_add(diff as u64, Ordering::AcqRel);
+        }
+        self.settle(diff);
+    }
+
     /// Check an all-or-nothing reservation without announcing a real release to waiters.
     pub(crate) fn probe_reservation(&self, bytes: u64) -> bool {
         if !self.reserve(bytes) {
@@ -115,6 +195,14 @@ impl RamBudget {
             );
         }
         true
+    }
+
+    /// Probe the staging allowance and aggregate budget without retaining either charge.
+    pub(crate) fn probe_staging_reservation(&self, bytes: u64) -> bool {
+        self.staging_used()
+            .checked_add(bytes)
+            .is_some_and(|next| next <= self.staging_limit())
+            && self.probe_reservation(bytes)
     }
 
     /// Give back `bytes` that no volume holds any more.
