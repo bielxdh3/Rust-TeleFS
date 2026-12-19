@@ -140,11 +140,12 @@ impl Queue {
         Ok(())
     }
 
-    /// A content mutation starts a new remote publication generation.
+    /// A content mutation starts a new remote publication generation without restarting the copy clock.
     pub(crate) fn rotate_upload_id_tx(c: &Connection, node: NodeId) -> Result<()> {
         let upload_id = UploadId::new_random()?;
         let changed = c.execute(
-            "UPDATE upload_jobs SET upload_id = ?1, updated_at = ?2, first_byte_at = ?2,
+            "UPDATE upload_jobs SET upload_id = ?1, updated_at = ?2,
+                 first_byte_at = COALESCE(first_byte_at, ?2),
                  copy_finished_at = NULL, remote_confirmed_at = NULL WHERE node = ?3",
             (upload_id.as_bytes().as_slice(), now_ms(), node as i64),
         )?;
