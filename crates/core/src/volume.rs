@@ -2243,29 +2243,46 @@ impl<S: RemoteStorage> Volume<S> {
     /// stay queued (ten failed attempts park a part).
     pub async fn process_deletions(&self, limit: usize) -> Result<usize> {
         self.reconcile_pending_attempts(limit.max(1)).await?;
-        let todo: Vec<(i64, RemoteRef)> = self.inner.db.with(|c| {
+        let todo: Vec<RemoteRef> = self.inner.db.with(|c| {
             let mut st = c.prepare(
-                "SELECT id, remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10
+                "SELECT remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10
                    AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)
-                 ORDER BY id LIMIT ?1",
+                 GROUP BY remote_ref ORDER BY MIN(id) LIMIT ?1",
             )?;
-            let rows = st.query_map([limit as i64], |r| Ok((r.get(0)?, RemoteRef(r.get(1)?))))?;
+            let rows = st.query_map([limit as i64], |r| Ok(RemoteRef(r.get(0)?)))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
         let mut deleted = 0;
-        for (row, remote) in todo {
-            let shared = self.inner.db.with(|c| {
-                Ok(c.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1 AND state <> 'obsolete')",
-                    [&remote.0],
-                    |r| r.get::<_, bool>(0),
-                )?)
-            })?;
+        for remote in todo {
+            let inspect_references = || {
+                self.inner.db.tx(|c| {
+                    let shared = c.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1 AND state <> 'obsolete')",
+                        [&remote.0],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                    let snapshot_protected = c.query_row(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'
+                               AND obsolete_at >= COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)
+                         )",
+                        [&remote.0],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                    if shared {
+                        c.execute(
+                            "DELETE FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'",
+                            [&remote.0],
+                        )?;
+                    }
+                    Ok((shared, snapshot_protected))
+                })
+            };
+            let (shared, snapshot_protected) = inspect_references()?;
             if shared {
-                // still referenced elsewhere: only drop this record
-                self.inner
-                    .db
-                    .with(|c| Ok(c.execute("DELETE FROM parts WHERE id = ?1", [row])?))?;
+                continue;
+            }
+            if snapshot_protected {
                 continue;
             }
             let result = {
@@ -2275,14 +2292,28 @@ impl<S: RemoteStorage> Volume<S> {
                     .acquire()
                     .await
                     .map_err(|_| CoreError::Cancelled)?;
+                // The floor or references may have changed while waiting for remote capacity.
+                let (shared, snapshot_protected) = inspect_references()?;
+                if shared {
+                    continue;
+                }
+                if snapshot_protected {
+                    continue;
+                }
                 self.inner.storage.delete(&remote).await
             };
-            self.inner.db.with(|c| {
+            self.inner.db.tx(|c| {
                 match &result {
-                    Ok(()) => c.execute("DELETE FROM parts WHERE id = ?1", [row])?,
+                    Ok(()) => c.execute(
+                        "DELETE FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'
+                           AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)",
+                        [&remote.0],
+                    )?,
                     Err(_) => c.execute(
-                        "UPDATE parts SET attempts = attempts + 1 WHERE id = ?1",
-                        [row],
+                        "UPDATE parts SET attempts = attempts + 1 WHERE remote_ref = ?1
+                           AND state = 'obsolete' AND attempts < 10
+                           AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)",
+                        [&remote.0],
                     )?,
                 };
                 Ok(())
