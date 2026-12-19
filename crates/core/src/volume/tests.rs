@@ -316,6 +316,63 @@ async fn an_interrupted_block_write_is_not_published_after_same_boot_reopen() {
     assert_eq!(fx.storage.calls(Op::Put), puts_before);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_recording_holds_the_node_guard_against_a_same_part_write() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    fx.cfg.part_size = 1024;
+    let v = fx.open("A");
+    let h = put(&v, "/f", &pattern(500)).await;
+    let id = v.node_id(h).unwrap();
+    let writer_handle = v.open_file("/f").unwrap();
+    let racing_writer = Arc::new(Mutex::new(None));
+    let outcome = racing_writer.clone();
+    let (writer_volume, writer_handle) = (v.clone(), writer_handle);
+    once_at(&v, "upload.checked", move || {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (writer, finished) = spawn_op(async move {
+            let _ = started_tx.send(());
+            writer_volume
+                .write(writer_handle, 0, &[0xEE])
+                .await
+                .unwrap();
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the same-part writer started");
+        let finished_during_check = finished.recv_timeout(BLOCKED).is_ok();
+        *lock(&outcome) = Some((writer, finished, finished_during_check));
+    });
+
+    let uploader = {
+        let v = v.clone();
+        tokio::spawn(async move { v.process_next().await })
+    };
+    uploader.await.unwrap().unwrap().unwrap();
+
+    let (writer, finished, finished_during_check) = lock(&racing_writer)
+        .take()
+        .expect("the upload reached its check");
+    if !finished_during_check {
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the writer continues after the part is recorded");
+    }
+    writer.join().unwrap();
+
+    let released = v.release_confirmed(id, &[]).unwrap();
+    let read_handle = v.open_file("/f").unwrap();
+    let actual = v.read(read_handle, 0, 500).await.unwrap();
+    let mut expected = pattern(500);
+    expected[0] = 0xEE;
+    assert!(
+        !finished_during_check,
+        "the writer passed the check-to-record window"
+    );
+    assert_eq!(released, 0, "a stale staged copy released the new bytes");
+    assert_eq!(actual, expected);
+}
+
 #[tokio::test]
 async fn each_write_to_dirty_content_rotates_its_remote_publication_identity() {
     let fx = Fx::new(1 << 20);

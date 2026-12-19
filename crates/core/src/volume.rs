@@ -1970,7 +1970,9 @@ impl<S: RemoteStorage> Volume<S> {
             }
             // A write that reached these bytes while the put was in flight made the copy stale:
             // it is recorded as garbage, never staged, so no later upload can take it (F14).
-            let stale = lock(&guard).changed(epoch0, offset, offset + len);
+            let state = lock(&guard);
+            let stale = state.changed(epoch0, offset, offset + len);
+            self.hook("upload.checked");
             self.inner.db.tx(|c| {
                 c.execute(
                     "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
@@ -2002,6 +2004,7 @@ impl<S: RemoteStorage> Volume<S> {
                 )?;
                 Ok(())
             })?;
+            drop(state);
             if stale {
                 return self.superseded(id);
             }
