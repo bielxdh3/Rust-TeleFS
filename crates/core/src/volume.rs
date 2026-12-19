@@ -1510,6 +1510,10 @@ impl<S: RemoteStorage> Volume<S> {
         let guard = self.guard(id);
         let snapshot = {
             let st = lock(&guard);
+            if self.inner.cache.write_pending(id)? {
+                self.inner.queue.mark_unverified(id)?;
+                return Ok(UploadOutcome::Cancelled);
+            }
             match self.inner.catalog.get(id) {
                 Ok(n) if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) => {
                     Some((n, st.epoch))
@@ -1966,7 +1970,9 @@ impl<S: RemoteStorage> Volume<S> {
             }
             // A write that reached these bytes while the put was in flight made the copy stale:
             // it is recorded as garbage, never staged, so no later upload can take it (F14).
-            let stale = lock(&guard).changed(epoch0, offset, offset + len);
+            let state = lock(&guard);
+            let stale = state.changed(epoch0, offset, offset + len);
+            self.hook("upload.checked");
             self.inner.db.tx(|c| {
                 c.execute(
                     "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
@@ -1998,6 +2004,7 @@ impl<S: RemoteStorage> Volume<S> {
                 )?;
                 Ok(())
             })?;
+            drop(state);
             if stale {
                 return self.superseded(id);
             }
@@ -2351,8 +2358,8 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
-    /// Files whose unflushed data was found after a machine reboot. It was kept on disk but
-    /// may be damaged, so it was not uploaded over the remote version.
+    /// Files whose unflushed data may be damaged after an interrupted write or reboot. It was
+    /// kept on disk but is not uploaded over the remote version until the user decides.
     pub fn unverified(&self) -> Result<Vec<Node>> {
         let ids = self.inner.queue.unverified_nodes()?;
         Ok(ids
@@ -2392,6 +2399,16 @@ impl<S: RemoteStorage> Volume<S> {
                 "SELECT COALESCE(SUM(len), 0) FROM parts WHERE node = ?1 AND version = ?2 AND state = 'live'",
                 (node.id as i64, node.version as i64),
                 |r| r.get(0),
+            )?;
+            let obsolete_at = next_retention_timestamp_tx(c)?;
+            c.execute(
+                "UPDATE parts SET state = 'obsolete', obsolete_at = ?1
+                 WHERE node = ?2 AND version = ?3 AND state = 'staged'",
+                (
+                    obsolete_at,
+                    node.id as i64,
+                    node.version.saturating_add(1) as i64,
+                ),
             )?;
             Cache::forget_tx(c, node.id)?;
             crate::catalog::set_size_tx(c, node.id, published as u64)?;

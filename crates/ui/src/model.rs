@@ -313,6 +313,12 @@ pub enum Action {
         node: u64,
         path: String,
     },
+    CancelUploadExact {
+        drive: DriveId,
+        node: u64,
+        path: String,
+        publication_id: [u8; 16],
+    },
     Reconnect,
     StartAgent,
     // login
@@ -438,7 +444,7 @@ enum Pending {
     ListDrives,
     Transfers,
     UploadProgress,
-    CancelUpload(DriveId, u64),
+    CancelUpload(DriveId, u64, [u8; 16]),
     AuthStatus,
     Login,
     StartQr,
@@ -847,7 +853,7 @@ impl Model {
                     .pending
                     .values()
                     .filter_map(|pending| match pending {
-                        Pending::CancelUpload(drive, node) => Some((drive.clone(), *node)),
+                        Pending::CancelUpload(drive, node, _) => Some((drive.clone(), *node)),
                         _ => None,
                     })
                     .collect();
@@ -929,6 +935,11 @@ impl Model {
             }
             Action::CancelUpload { drive, node, path } => {
                 let key = (drive.clone(), node);
+                let publication_id = self
+                    .uploads
+                    .files
+                    .get(&key)
+                    .map_or([0; 16], |file| file.publication_id);
                 let active = self.uploads.files.get(&key).is_some_and(|file| {
                     matches!(
                         file.state,
@@ -941,7 +952,32 @@ impl Model {
                             drive: drive.clone(),
                             path,
                         },
-                        Pending::CancelUpload(drive, node),
+                        Pending::CancelUpload(drive, node, publication_id),
+                    );
+                }
+            }
+            Action::CancelUploadExact {
+                drive,
+                node,
+                path,
+                publication_id,
+            } => {
+                let key = (drive.clone(), node);
+                let active = self.uploads.files.get(&key).is_some_and(|file| {
+                    matches!(
+                        file.state,
+                        UploadFileState::Queued | UploadFileState::Sending
+                    )
+                });
+                if active && self.uploads.canceling.insert(key) {
+                    self.request(
+                        RequestBody::CancelUploadExact {
+                            drive: drive.clone(),
+                            path,
+                            node,
+                            publication_id,
+                        },
+                        Pending::CancelUpload(drive, node, publication_id),
                     );
                 }
             }
@@ -1944,14 +1980,26 @@ impl Model {
                 self.uploads
                     .update(drives, self.unix_now.saturating_mul(1_000));
             }
-            (Pending::CancelUpload(drive, node), result) => {
+            (Pending::CancelUpload(drive, node, publication_id), result) => {
                 self.uploads.canceling.remove(&(drive.clone(), node));
                 match result {
-                    Ok(ResponseBody::Ack) => self.uploads.mark_cancelled(
+                    Ok(ResponseBody::Ack) => self.uploads.mark_cancelled_if_current(
                         &drive,
                         node,
+                        publication_id,
                         self.unix_now.saturating_mul(1_000),
                     ),
+                    Ok(ResponseBody::UploadCancelled {
+                        node: cancelled_node,
+                        publication_id: cancelled_publication,
+                    }) if cancelled_node == node && cancelled_publication == publication_id => {
+                        self.uploads.mark_cancelled_if_current(
+                            &drive,
+                            node,
+                            publication_id,
+                            self.unix_now.saturating_mul(1_000),
+                        )
+                    }
                     Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
                     Ok(_) => {}
                 }

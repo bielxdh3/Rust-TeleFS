@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Longest accepted string field (paths, names, messages).
 pub const MAX_STRING: usize = 4096;
@@ -213,6 +213,13 @@ pub enum RequestBody {
     CancelUpload {
         drive: DriveId,
         path: String,
+    },
+    /// Cancel a queued or active upload only when its node and publication still match.
+    CancelUploadExact {
+        drive: DriveId,
+        path: String,
+        node: u64,
+        publication_id: [u8; 16],
     },
     ListUnverified {
         drive: DriveId,
@@ -462,6 +469,28 @@ impl RequestBody {
                     Ok(())
                 }
             }
+            CancelUploadExact {
+                drive, path, node, ..
+            } => {
+                d(drive)?;
+                s("path", path, MAX_STRING)?;
+                if *node == 0 {
+                    return Err("upload node must be nonzero".into());
+                }
+                let mut components = path.split('/');
+                if !path.starts_with('/')
+                    || path == "/"
+                    || components.next() != Some("")
+                    || components.any(|part| part.is_empty() || part == "." || part == "..")
+                {
+                    Err(
+                        "upload path must be a non-root absolute path without dot components"
+                            .into(),
+                    )
+                } else {
+                    Ok(())
+                }
+            }
             ResolveUnverified { drive, path, .. } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)
@@ -511,6 +540,16 @@ impl RequestBody {
             | Subscribe
             | Shutdown => Ok(()),
         }
+    }
+
+    /// Validation for requests crossing the IPC boundary. The old path-only cancel remains
+    /// decodable for diagnostics, but it cannot authorize deletion of a drive entry.
+    pub fn validate_for_wire(&self) -> Result<(), String> {
+        self.validate()?;
+        if matches!(self, Self::CancelUpload { .. }) {
+            return Err("upload cancellation requires a node and publication identity".into());
+        }
+        Ok(())
     }
 }
 
@@ -752,6 +791,10 @@ pub enum ResponseBody {
     },
     UploadProgress {
         drives: Vec<DriveUploadProgress>,
+    },
+    UploadCancelled {
+        node: u64,
+        publication_id: [u8; 16],
     },
     Unverified {
         paths: Vec<String>,
@@ -1388,6 +1431,38 @@ mod upload_protocol_tests {
         };
         assert_eq!(drives[0].files[0].confirmed_parts, 1);
         assert_eq!(drives[0].sample.bytes_per_sec, 42);
+        assert_eq!(
+            serde_json::from_str::<ResponseBody>(&serde_json::to_string(&response).unwrap())
+                .unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn upload_cancel_wire_requests_require_the_selected_publication_identity() {
+        let legacy = RequestBody::CancelUpload {
+            drive: "d1".into(),
+            path: "/notes.txt".into(),
+        };
+        assert!(legacy.validate().is_ok());
+        assert!(legacy.validate_for_wire().is_err());
+
+        let exact = RequestBody::CancelUploadExact {
+            drive: "d1".into(),
+            path: "/notes.txt".into(),
+            node: 7,
+            publication_id: [0x2A; 16],
+        };
+        assert!(exact.validate_for_wire().is_ok());
+        assert_eq!(
+            serde_json::from_str::<RequestBody>(&serde_json::to_string(&exact).unwrap()).unwrap(),
+            exact
+        );
+
+        let response = ResponseBody::UploadCancelled {
+            node: 7,
+            publication_id: [0x2A; 16],
+        };
         assert_eq!(
             serde_json::from_str::<ResponseBody>(&serde_json::to_string(&response).unwrap())
                 .unwrap(),

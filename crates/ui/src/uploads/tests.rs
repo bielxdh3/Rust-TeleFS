@@ -1306,6 +1306,53 @@ fn cancel_upload_action_sends_the_ipc_cancel_request_for_the_selected_file() {
 }
 
 #[test]
+fn cancel_upload_request_carries_the_selected_node_and_publication() {
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    let mut upload = file(UploadFileState::Sending);
+    upload.publication_id = [0x2A; 16];
+    model.uploads.files.insert(("d1".into(), 7), upload);
+
+    model.act(Action::CancelUploadExact {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id: [0x2A; 16],
+    });
+
+    let request = model
+        .take_requests()
+        .into_iter()
+        .map(|(_, request)| request)
+        .find(|request| {
+            matches!(
+                request,
+                telefs_ipc::protocol::RequestBody::CancelUploadExact { .. }
+            )
+        })
+        .expect("the selected upload should send a cancel request");
+    let request = serde_json::to_value(request).unwrap();
+    assert_eq!(request["node"], 7);
+    assert_eq!(request["publication_id"], serde_json::json!(vec![0x2A; 16]));
+}
+
+#[test]
+fn a_late_cancel_response_does_not_mark_a_new_publication_cancelled() {
+    let mut state = super::UploadsState::default();
+    let mut current = file(UploadFileState::Sending);
+    current.publication_id = [0x33; 16];
+    state.files.insert(("d1".into(), 7), current);
+
+    state.mark_cancelled_if_current("d1", 7, [0x2A; 16], 2_000);
+
+    let current = &state.files[&(String::from("d1"), 7)];
+    assert_eq!(current.publication_id, [0x33; 16]);
+    assert_eq!(current.state, UploadFileState::Sending);
+}
+
+#[test]
 fn a_drive_transfer_card_opens_uploads_filtered_to_that_drive() {
     let now = std::time::Instant::now();
     let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);

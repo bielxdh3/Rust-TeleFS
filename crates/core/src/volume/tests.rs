@@ -153,6 +153,101 @@ async fn a_crash_while_discarding_unverified_data_leaves_the_published_file() {
     assert_eq!(fx.storage.calls(crate::storage::Op::Put), puts);
 }
 
+#[tokio::test]
+async fn discarding_unverified_data_obsoletes_staged_parts_before_the_next_edit() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    fx.cfg.part_size = 1024;
+    let v = fx.open("A");
+    let original = pattern(2048);
+    let h = put(&v, "/f", &original).await;
+    upload_all(&v).await;
+    let id = v.stat("/f").unwrap().id;
+
+    let discarded_first = vec![0xA5; 1024];
+    v.write(h, 0, &discarded_first).await.unwrap();
+    assert!(matches!(
+        v.spill_some(id, &[]).await.unwrap(),
+        super::spill::Spilled::Uploaded
+    ));
+
+    let publication_id = v.inner.queue.upload_id(id).unwrap();
+    let unresolved_upload = [0x71; 16];
+    v.inner
+        .db
+        .tx_durable(|c| {
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx,
+                                             offset, len, block_size, overhead, dispatched)
+                 VALUES (?1, ?2, ?3, 2, 1, 1024, 1024, 256, 0, 1)",
+                (
+                    unresolved_upload.as_slice(),
+                    publication_id.as_bytes().as_slice(),
+                    id as i64,
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(v);
+
+    let v = fx.open("B");
+    assert_eq!(v.unverified().unwrap().len(), 1);
+    v.resolve_unverified("/f", false).unwrap();
+    let staged_after_discard: i64 = v
+        .inner
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM parts WHERE node = ?1 AND version = 2 AND idx = 0
+                 AND state = 'staged'",
+                [id as i64],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let attempts_after_discard: i64 = v
+        .inner
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM upload_attempts WHERE upload_id = ?1",
+                [unresolved_upload.as_slice()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+
+    let new_second = vec![0x5A; 1024];
+    let h = v.open_file("/f").unwrap();
+    v.write(h, 1024, &new_second).await.unwrap();
+    v.flush(h).unwrap();
+    upload_all(&v).await;
+
+    let mut expected = original;
+    expected[1024..].copy_from_slice(&new_second);
+    assert_eq!(v.read(h, 0, 2048).await.unwrap(), expected);
+    assert_eq!(staged_after_discard, 0, "abandoned parts are retired");
+    assert_eq!(
+        attempts_after_discard, 1,
+        "ambiguous uploads remain journaled"
+    );
+    assert_eq!(
+        v.inner
+            .db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM upload_attempts WHERE upload_id = ?1",
+                    [unresolved_upload.as_slice()],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap(),
+        0,
+        "the later upload reconciles the preserved attempt"
+    );
+}
+
 // ---------- durability of the dirty transition ----------
 
 /// Durable commits issued by the time the volume first passes `point` during `op`.
@@ -191,6 +286,91 @@ async fn a_published_file_is_durably_marked_dirty_before_its_cached_bytes_change
         let e = v.inner.cache.entry(id).unwrap().unwrap();
         assert!(e.dirty && e.unsynced);
     }
+}
+
+#[tokio::test]
+async fn an_interrupted_block_write_is_not_published_after_same_boot_reopen() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    let v = fx.open("A");
+    let previous = pattern(600);
+    let h = put(&v, "/f", &previous).await;
+    upload_all(&v).await;
+    let puts_before = fx.storage.calls(Op::Put);
+
+    once_at(&v, "dirty.bytes", || panic!("simulated process crash"));
+    let writer = v.clone();
+    let edit = vec![0xEE; 256];
+    let crashed = tokio::spawn(async move { writer.write(h, 0, &edit).await })
+        .await
+        .unwrap_err();
+    assert!(crashed.is_panic());
+    drop(v);
+
+    let recovered = fx.open("A");
+    assert!(
+        recovered.process_next().await.unwrap().is_none(),
+        "an incomplete dirty block must wait for an explicit recovery decision"
+    );
+    assert_eq!(recovered.unverified().unwrap().len(), 1);
+    assert_eq!(fx.storage.calls(Op::Put), puts_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_recording_holds_the_node_guard_against_a_same_part_write() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    fx.cfg.part_size = 1024;
+    let v = fx.open("A");
+    let h = put(&v, "/f", &pattern(500)).await;
+    let id = v.node_id(h).unwrap();
+    let writer_handle = v.open_file("/f").unwrap();
+    let racing_writer = Arc::new(Mutex::new(None));
+    let outcome = racing_writer.clone();
+    let (writer_volume, writer_handle) = (v.clone(), writer_handle);
+    once_at(&v, "upload.checked", move || {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (writer, finished) = spawn_op(async move {
+            let _ = started_tx.send(());
+            writer_volume
+                .write(writer_handle, 0, &[0xEE])
+                .await
+                .unwrap();
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the same-part writer started");
+        let finished_during_check = finished.recv_timeout(BLOCKED).is_ok();
+        *lock(&outcome) = Some((writer, finished, finished_during_check));
+    });
+
+    let uploader = {
+        let v = v.clone();
+        tokio::spawn(async move { v.process_next().await })
+    };
+    uploader.await.unwrap().unwrap().unwrap();
+
+    let (writer, finished, finished_during_check) = lock(&racing_writer)
+        .take()
+        .expect("the upload reached its check");
+    if !finished_during_check {
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the writer continues after the part is recorded");
+    }
+    writer.join().unwrap();
+
+    let released = v.release_confirmed(id, &[]).unwrap();
+    let read_handle = v.open_file("/f").unwrap();
+    let actual = v.read(read_handle, 0, 500).await.unwrap();
+    let mut expected = pattern(500);
+    expected[0] = 0xEE;
+    assert!(
+        !finished_during_check,
+        "the writer passed the check-to-record window"
+    );
+    assert_eq!(released, 0, "a stale staged copy released the new bytes");
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]

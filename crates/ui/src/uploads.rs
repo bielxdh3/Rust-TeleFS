@@ -310,6 +310,22 @@ impl UploadsState {
         }
         self.canceling.remove(&(drive.to_owned(), node));
     }
+
+    pub fn mark_cancelled_if_current(
+        &mut self,
+        drive: &str,
+        node: u64,
+        publication_id: [u8; 16],
+        at_ms: i64,
+    ) {
+        if let Some(file) = self.files.get_mut(&(drive.to_owned(), node))
+            && file.publication_id == publication_id
+        {
+            file.state = UploadFileState::Cancelled;
+            file.finished_at_ms = Some(at_ms);
+        }
+        self.canceling.remove(&(drive.to_owned(), node));
+    }
 }
 
 fn state_order(state: UploadFileState) -> u8 {
@@ -1732,10 +1748,11 @@ fn detail_header(
                 if cancel_button(ui, tones, !detail.canceling).clicked()
                     && let Some((drive, node)) = detail.key.clone()
                 {
-                    actions.push(Action::CancelUpload {
+                    actions.push(Action::CancelUploadExact {
                         drive,
                         node,
                         path: file.path.clone(),
+                        publication_id: file.publication_id,
                     });
                 }
             });
