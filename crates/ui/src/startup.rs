@@ -35,6 +35,30 @@ impl Default for Paths {
 
 /// Run value written by TeleFS.
 pub const RUN_NAME: &str = "TeleFS";
+
+/// Passed by Windows at sign-in: start hidden, with only the tray icon.
+pub const BACKGROUND_ARG: &str = "--background";
+
+/// The command Windows runs at sign-in.
+pub fn background_command(exe: &std::path::Path) -> String {
+    format!("\"{}\" {BACKGROUND_ARG}", exe.display())
+}
+
+/// The executable a start command runs: the quoted path, or the first word when it is unquoted.
+/// Windows paths ignore letter case, so callers compare the result case-insensitively.
+fn started_executable(command: &str) -> &str {
+    let command = command.trim_start();
+    match command.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next().unwrap_or_default(),
+        None => command.split_whitespace().next().unwrap_or_default(),
+    }
+}
+
+/// Whether a Run value starts the executable that `command` starts.
+fn starts_same_executable(entry: &str, command: &str) -> bool {
+    started_executable(entry).eq_ignore_ascii_case(started_executable(command))
+}
+
 pub const OPT_OUT_VALUE: &str = "AutostartOptOut";
 pub const LANGUAGE_VALUE: &str = "Language";
 
@@ -130,13 +154,33 @@ impl<S: StartupStore> Startup<S> {
         self.store.reg_delete(&self.paths.approved_key, RUN_NAME)
     }
 
-    /// Switch on by default (first run). Does nothing, and says so, after an opt-out.
+    /// Keep an existing Run value pointing at `command` (e.g. after the start command gained
+    /// `--background`). Only an entry that starts the same executable as `command` is moved: an
+    /// entry that starts another install's executable belongs to that install. Never switches it
+    /// on: returns whether the value was rewritten.
+    pub fn refresh_command(&mut self, command: &str) -> Result<bool, String> {
+        match self.store.reg_get(&self.paths.run_key, RUN_NAME)? {
+            Some(current) if current != command && starts_same_executable(&current, command) => {
+                self.store.reg_set(&self.paths.run_key, RUN_NAME, command)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Switch on by default (first run). Does nothing, and says so, after an opt-out. An entry
+    /// that starts another executable belongs to another install, so it is left as it is.
     pub fn enable_unless_opted_out(&mut self, command: &str) -> Result<bool, String> {
         if self.opted_out() {
             return Ok(false);
         }
-        self.store.reg_set(&self.paths.run_key, RUN_NAME, command)?;
-        Ok(true)
+        match self.store.reg_get(&self.paths.run_key, RUN_NAME)? {
+            Some(current) if !starts_same_executable(&current, command) => Ok(false),
+            _ => {
+                self.store.reg_set(&self.paths.run_key, RUN_NAME, command)?;
+                Ok(true)
+            }
+        }
     }
 
     /// Remove every mechanism, remember the opt-out, then read Windows again. `Ok` carries what
@@ -473,6 +517,135 @@ mod tests {
 
     fn logic(fake: Fake) -> Startup<Fake> {
         Startup::new(fake, Paths::default())
+    }
+
+    #[test]
+    fn start_with_windows_opens_hidden_in_the_tray() {
+        assert_eq!(
+            background_command(std::path::Path::new(r"C:\TeleFS\telefs.exe")),
+            r#""C:\TeleFS\telefs.exe" --background"#
+        );
+    }
+
+    #[test]
+    fn an_older_start_with_windows_entry_is_updated_to_open_hidden() {
+        let run = Paths::default().run_key;
+        let new = r#""C:\TeleFS\telefs.exe" --background"#;
+        let mut fake = Fake::default();
+        fake.reg.insert(
+            (run.clone(), "TeleFS".into()),
+            r#""C:\TeleFS\telefs.exe""#.into(),
+        );
+        let mut startup = logic(fake);
+        assert!(startup.refresh_command(new).unwrap());
+        assert_eq!(
+            startup
+                .store
+                .reg
+                .get(&(run.clone(), "TeleFS".into()))
+                .map(String::as_str),
+            Some(new)
+        );
+        assert!(!startup.refresh_command(new).unwrap(), "already up to date");
+
+        let mut off = logic(Fake::default());
+        assert!(!off.refresh_command(new).unwrap(), "off stays off");
+        assert!(off.store.reg.is_empty());
+    }
+
+    #[test]
+    fn an_entry_for_another_install_is_left_alone() {
+        // a portable copy must not repoint the Run value of an installed copy at itself
+        let run = Paths::default().run_key;
+        let installed = r#""C:\Program Files\TeleFS\telefs.exe" --background"#;
+        let mut fake = Fake::default();
+        fake.reg
+            .insert((run.clone(), "TeleFS".into()), installed.into());
+        let mut portable = logic(fake);
+        let command = background_command(std::path::Path::new(r"D:\Portable\telefs.exe"));
+
+        assert!(
+            !portable.refresh_command(&command).unwrap(),
+            "another install's entry is not ours to move"
+        );
+        assert_eq!(
+            portable
+                .store
+                .reg
+                .get(&(run, "TeleFS".into()))
+                .map(String::as_str),
+            Some(installed)
+        );
+    }
+
+    #[test]
+    fn an_entry_for_the_same_executable_moves_whatever_the_letter_case() {
+        // Windows paths ignore case, so the same copy spelled differently is still ours to move
+        let run = Paths::default().run_key;
+        let mut fake = Fake::default();
+        fake.reg.insert(
+            (run.clone(), "TeleFS".into()),
+            r#""c:\telefs\TELEFS.exe""#.into(),
+        );
+        let mut startup = logic(fake);
+        let command = background_command(std::path::Path::new(r"C:\TeleFS\telefs.exe"));
+
+        assert!(startup.refresh_command(&command).unwrap());
+        assert_eq!(
+            startup
+                .store
+                .reg
+                .get(&(run, "TeleFS".into()))
+                .map(String::as_str),
+            Some(command.as_str())
+        );
+    }
+
+    #[test]
+    fn switching_on_by_default_never_replaces_another_executables_entry() {
+        // a portable copy on its first run must not take over the Run value of an installed copy
+        let run = Paths::default().run_key;
+        let installed = r#""C:\Program Files\TeleFS\telefs.exe" --background"#;
+        let mut fake = Fake::default();
+        fake.reg
+            .insert((run.clone(), "TeleFS".into()), installed.into());
+        let mut portable = logic(fake);
+        let command = background_command(std::path::Path::new(r"D:\Portable\telefs.exe"));
+
+        assert!(
+            !portable.enable_unless_opted_out(&command).unwrap(),
+            "another install's entry is not ours to replace"
+        );
+        assert_eq!(
+            portable
+                .store
+                .reg
+                .get(&(run, "TeleFS".into()))
+                .map(String::as_str),
+            Some(installed)
+        );
+    }
+
+    #[test]
+    fn switching_on_by_default_rewrites_an_entry_for_the_same_executable() {
+        let run = Paths::default().run_key;
+        let mut fake = Fake::default();
+        fake.reg.insert(
+            (run.clone(), "TeleFS".into()),
+            r#""c:\telefs\TELEFS.exe""#.into(),
+        );
+        let mut startup = logic(fake);
+        let command = background_command(std::path::Path::new(r"C:\TeleFS\telefs.exe"));
+
+        assert!(startup.enable_unless_opted_out(&command).unwrap());
+        assert_eq!(
+            startup
+                .store
+                .reg
+                .get(&(run, "TeleFS".into()))
+                .map(String::as_str),
+            Some(command.as_str())
+        );
     }
 
     #[test]

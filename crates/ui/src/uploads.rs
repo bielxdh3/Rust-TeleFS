@@ -1,0 +1,2118 @@
+//! Upload progress screen: the three header cards, the file list and the details of the selected file.
+
+use crate::format;
+use crate::i18n::{self, Lang, tr, trf};
+use crate::model::Action;
+use crate::theme;
+use crate::widgets::{self, Kind};
+use egui::accesskit::Role;
+use egui::epaint::{Mesh, RectShape};
+use egui::{
+    Align, Align2, Color32, CornerRadius, Frame, Label, Layout, Margin, Painter, Pos2, Rect,
+    RichText, Sense, Shape, Stroke, StrokeKind, Theme, Ui, WidgetInfo, vec2,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use telefs_ipc::protocol::{
+    DriveId, DriveInfo, DriveUploadProgress, UploadFileProgress, UploadFileState,
+    UploadThroughputSample,
+};
+
+const HISTORY_MS: i64 = 5 * 60 * 1_000;
+/// Speed and time left are averaged over this window, so one burst never shows as the speed.
+const SMOOTHING_MS: i64 = 15_000;
+/// Time left is only estimated once this much history exists.
+const MIN_ETA_HISTORY_MS: i64 = 15_000;
+const BUCKET_MS: i64 = 5_000;
+const BUCKETS: usize = (HISTORY_MS / BUCKET_MS) as usize;
+#[cfg(test)]
+const CHART_SUBSAMPLES: usize = 8;
+/// A finished upload from an earlier session stays listed for this long.
+const RECENT_FINISHED_MS: i64 = 10 * 60 * 1_000;
+
+const RING_SIZE: f32 = 132.0;
+const RING_STROKE: f32 = 14.0;
+/// Ring and text side by side need this much width; narrower cards stack them.
+const RING_TEXT_MIN: f32 = RING_SIZE + 16.0 + 170.0;
+const CHART_HEIGHT: f32 = 84.0;
+/// Width of the speed line, in pixels.
+const CHART_LINE_WIDTH: f32 = 2.25;
+const PART_HEIGHT: f32 = 10.0;
+const PART_GAP: f32 = 3.0;
+const PART_MIN_WIDTH: f32 = 10.0;
+const PART_RADIUS: u8 = 2;
+const LIST_WIDTH: f32 = 300.0;
+const COLUMN_GAP: f32 = 22.0;
+const CARD_GAP: f32 = 16.0;
+const CARD_RADIUS: u8 = 14;
+const CARD_STROKE: f32 = 1.0;
+const TILE_RADIUS: u8 = 10;
+/// Narrow enough that the longest word of a tile label fits at the least window width.
+const TILE_PADDING_X: i8 = 8;
+const CARD_PADDING: i8 = 22;
+const PANEL_PADDING_X: i8 = 28;
+const PANEL_PADDING_Y: i8 = 26;
+const STEP_MARKER: f32 = 28.0;
+const STEP_GAP: f32 = 10.0;
+const CANCEL_HEIGHT: f32 = 44.0;
+/// From this width the file list sits beside the details; narrower, it stacks above them.
+const SIDE_BY_SIDE_MIN: f32 = 720.0;
+/// The three header cards share a row from this page width up; narrower, they stack.
+const HEADER_ROW_MIN: f32 = 760.0;
+/// Page padding: 32 px from the top edge, 40 px from the sides.
+const PAGE_PADDING_TOP: i8 = 32;
+const PAGE_PADDING_X: i8 = 40;
+/// The "Files" heading above the file card, and the gap after it.
+const LIST_HEADING_HEIGHT: f32 = 24.0;
+/// The file card never gets shorter than this, even before the details panel has been measured.
+const LIST_MIN_HEIGHT: f32 = 120.0;
+/// Text sizes of the page: step titles, step details, captions and the tile labels.
+const TEXT_STEP: f32 = 15.0;
+const TEXT_BODY: f32 = 14.0;
+const TEXT_CAPTION: f32 = 13.0;
+const TEXT_TILE: f32 = 13.0;
+/// Room for two lines of a tile label, so that every tile in a row is as tall as the longest.
+const TILE_LABEL_HEIGHT: f32 = 34.0;
+/// The heading row of the speed and activity cards.
+const CARD_HEADING_HEIGHT: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartState {
+    Confirmed,
+    Sending,
+    Queued,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SpeedHistory {
+    samples: VecDeque<UploadThroughputSample>,
+}
+
+impl SpeedHistory {
+    pub fn push(&mut self, sample: UploadThroughputSample, now_ms: i64) {
+        if let Some(last) = self.samples.back_mut() {
+            if sample.sampled_at_ms < last.sampled_at_ms {
+                return;
+            }
+            if sample.sampled_at_ms == last.sampled_at_ms {
+                *last = sample;
+            } else {
+                self.samples.push_back(sample);
+            }
+        } else {
+            self.samples.push_back(sample);
+        }
+        let cutoff = now_ms.saturating_sub(HISTORY_MS);
+        while self
+            .samples
+            .front()
+            .is_some_and(|oldest| oldest.sampled_at_ms < cutoff)
+        {
+            self.samples.pop_front();
+        }
+    }
+
+    pub fn samples(&self) -> &VecDeque<UploadThroughputSample> {
+        &self.samples
+    }
+
+    /// The average rate over the last fifteen seconds, in bytes per second.
+    pub fn smoothed_bytes_per_sec(&self, now_ms: i64) -> Option<u64> {
+        let cutoff = now_ms.saturating_sub(SMOOTHING_MS);
+        let (sum, count) = self
+            .samples
+            .iter()
+            .filter(|sample| sample.sampled_at_ms > cutoff && sample.sampled_at_ms <= now_ms)
+            .fold((0_u128, 0_u128), |(sum, count), sample| {
+                (sum + u128::from(sample.bytes_per_sec), count + 1)
+            });
+        (count > 0).then(|| (sum / count) as u64)
+    }
+
+    /// How much history exists, from the oldest sample to `now_ms`.
+    pub fn span_ms(&self, now_ms: i64) -> i64 {
+        self.samples.front().map_or(0, |oldest| {
+            now_ms.saturating_sub(oldest.sampled_at_ms).max(0)
+        })
+    }
+
+    /// The average rate of each absolute five-second slot of the last five minutes, oldest first.
+    pub fn bucket_averages(&self, now_ms: i64) -> Vec<Option<u64>> {
+        let newest = now_ms.div_euclid(BUCKET_MS);
+        let first = newest - BUCKETS as i64 + 1;
+        let mut sums = vec![(0_u128, 0_u128); BUCKETS];
+        for sample in &self.samples {
+            if sample.sampled_at_ms > now_ms {
+                continue;
+            }
+            let slot = sample.sampled_at_ms.div_euclid(BUCKET_MS);
+            if !(first..=newest).contains(&slot) {
+                continue;
+            }
+            let index = (slot - first) as usize;
+            sums[index].0 += u128::from(sample.bytes_per_sec);
+            sums[index].1 += 1;
+        }
+        sums.into_iter()
+            .map(|(sum, count)| (count > 0).then(|| (sum / count) as u64))
+            .collect()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct UploadsState {
+    pub files: BTreeMap<(DriveId, u64), UploadFileProgress>,
+    /// Current bytes from the core journal, kept separately from the monotonic UI projection.
+    real_progress: BTreeMap<(DriveId, u64), ([u8; 16], u64)>,
+    pub selected: Option<(DriveId, u64)>,
+    pub drive_filter: Option<DriveId>,
+    pub history: SpeedHistory,
+    pub history_by_drive: BTreeMap<DriveId, SpeedHistory>,
+    pub current_speed_bytes_per_sec: u64,
+    pub speed_by_drive: BTreeMap<DriveId, u64>,
+    pub confirmed_today: u64,
+    pub confirmed_today_by_drive: BTreeMap<DriveId, u64>,
+    pub canceling: BTreeSet<(DriveId, u64)>,
+    /// Uploads seen in progress while this window was open. They stay listed once finished.
+    pub session: BTreeSet<(DriveId, u64)>,
+    /// Columns of the part grid in the last frame; the grid fills the width.
+    pub grid_columns: usize,
+    /// Content heights of the three header cards in the last frame. The next frame sizes the
+    /// cards to the tallest of them, with their content centred.
+    pub header_content: [f32; 3],
+    /// Height of the details panel in the last frame; the file card fills the same height.
+    pub detail_height: f32,
+    /// Height of the text beside the ring in the last frame; the next frame centres it on the ring.
+    pub ring_text_height: f32,
+}
+
+impl UploadsState {
+    pub fn update(&mut self, drives: Vec<DriveUploadProgress>, now_ms: i64) {
+        self.speed_by_drive.clear();
+        self.confirmed_today_by_drive.clear();
+        self.current_speed_bytes_per_sec = 0;
+        self.confirmed_today = 0;
+        let mut total_speed = 0_u64;
+        let mut total_confirmed = 0_u64;
+        let mut newest_sample = None;
+
+        for drive in drives {
+            let id = drive.drive;
+            self.history_by_drive
+                .entry(id.clone())
+                .or_default()
+                .push(drive.sample, now_ms);
+            total_speed = total_speed.saturating_add(drive.sample.bytes_per_sec);
+            total_confirmed = total_confirmed.saturating_add(drive.confirmed_today);
+            newest_sample = Some(newest_sample.map_or(drive.sample.sampled_at_ms, |at: i64| {
+                at.max(drive.sample.sampled_at_ms)
+            }));
+            self.speed_by_drive
+                .insert(id.clone(), drive.sample.bytes_per_sec);
+            self.confirmed_today_by_drive
+                .insert(id.clone(), drive.confirmed_today);
+
+            for mut file in drive.files {
+                let key = (id.clone(), file.node);
+                let previous = self.files.get(&key).cloned();
+                let mut preserve_cancelled = false;
+                if let Some(previous) = &previous {
+                    if file.started_at_ms.is_none() {
+                        file.started_at_ms = previous.started_at_ms;
+                    }
+                    if previous.state == UploadFileState::Cancelled
+                        && previous.publication_id == file.publication_id
+                    {
+                        file = previous.clone();
+                        preserve_cancelled = true;
+                    }
+                }
+                if !preserve_cancelled {
+                    self.real_progress
+                        .insert(key.clone(), (file.publication_id, file.bytes_sent));
+                }
+                if let Some(previous) = &previous
+                    && previous.publication_id == file.publication_id
+                {
+                    file.bytes_sent = file.bytes_sent.max(previous.bytes_sent);
+                }
+                if matches!(
+                    file.state,
+                    UploadFileState::Queued | UploadFileState::Sending
+                ) {
+                    self.session.insert(key.clone());
+                }
+                self.files.insert(key, file);
+            }
+        }
+
+        if let Some(sampled_at_ms) = newest_sample {
+            self.current_speed_bytes_per_sec = total_speed;
+            self.confirmed_today = total_confirmed;
+            self.history.push(
+                UploadThroughputSample {
+                    sampled_at_ms,
+                    bytes_per_sec: total_speed,
+                },
+                now_ms,
+            );
+        }
+
+        let session = &self.session;
+        self.files.retain(|key, file| {
+            let active = matches!(
+                file.state,
+                UploadFileState::Queued | UploadFileState::Sending
+            );
+            let finished_recently = file
+                .finished_at_ms
+                .is_some_and(|finished| now_ms.saturating_sub(finished) <= RECENT_FINISHED_MS);
+            active || session.contains(key) || finished_recently
+        });
+        let files = &self.files;
+        self.real_progress.retain(|key, _| files.contains_key(key));
+        self.canceling.retain(|key| {
+            files.get(key).is_some_and(|file| {
+                matches!(
+                    file.state,
+                    UploadFileState::Queued | UploadFileState::Sending
+                )
+            })
+        });
+        self.ensure_selection();
+    }
+
+    pub fn ensure_selection(&mut self) {
+        let selected_visible = self.selected.as_ref().is_some_and(|key| {
+            self.files.contains_key(key)
+                && self
+                    .drive_filter
+                    .as_ref()
+                    .is_none_or(|drive| drive == &key.0)
+        });
+        if !selected_visible {
+            self.selected = self
+                .files
+                .iter()
+                .filter(|(key, _)| {
+                    self.drive_filter
+                        .as_ref()
+                        .is_none_or(|drive| drive == &key.0)
+                })
+                .min_by_key(|(_, file)| state_order(file.state))
+                .map(|(key, _)| key.clone());
+        }
+    }
+
+    pub fn mark_cancelled(&mut self, drive: &str, node: u64, at_ms: i64) {
+        if let Some(file) = self.files.get_mut(&(drive.to_owned(), node)) {
+            file.state = UploadFileState::Cancelled;
+            file.finished_at_ms = Some(at_ms);
+        }
+        self.canceling.remove(&(drive.to_owned(), node));
+    }
+
+    pub fn mark_cancelled_if_current(
+        &mut self,
+        drive: &str,
+        node: u64,
+        publication_id: [u8; 16],
+        at_ms: i64,
+    ) {
+        if let Some(file) = self.files.get_mut(&(drive.to_owned(), node))
+            && file.publication_id == publication_id
+        {
+            file.state = UploadFileState::Cancelled;
+            file.finished_at_ms = Some(at_ms);
+        }
+        self.canceling.remove(&(drive.to_owned(), node));
+    }
+}
+
+fn state_order(state: UploadFileState) -> u8 {
+    match state {
+        UploadFileState::Sending => 0,
+        UploadFileState::Queued => 1,
+        UploadFileState::Failed => 2,
+        UploadFileState::Confirmed => 3,
+        UploadFileState::Cancelled => 4,
+    }
+}
+
+pub fn state_label(state: UploadFileState) -> String {
+    tr(match state {
+        UploadFileState::Queued => "Queued",
+        UploadFileState::Sending => "Sending",
+        UploadFileState::Confirmed => "Confirmed",
+        UploadFileState::Failed => "Failed",
+        UploadFileState::Cancelled => "Cancelled by you",
+    })
+    .into_owned()
+}
+
+pub fn state_icon(state: UploadFileState) -> &'static str {
+    match state {
+        UploadFileState::Queued => widgets::icon::HISTORY,
+        UploadFileState::Sending => widgets::icon::UPLOAD,
+        UploadFileState::Confirmed => widgets::icon::DONE,
+        UploadFileState::Failed => widgets::icon::WARNING,
+        UploadFileState::Cancelled => widgets::icon::CLOSE,
+    }
+}
+
+/// A file whose parts are already confirmed or on the wire is sending, even if the agent still
+/// reports it as queued (its file is still being written).
+pub fn effective_state(file: &UploadFileProgress) -> UploadFileState {
+    match file.state {
+        UploadFileState::Queued if file.confirmed_parts > 0 || file.in_flight_parts > 0 => {
+            UploadFileState::Sending
+        }
+        state => state,
+    }
+}
+
+pub fn part_states(total: u32, confirmed: u32, in_flight: u32) -> Vec<PartState> {
+    let confirmed = confirmed.min(total);
+    let sending = in_flight.min(total.saturating_sub(confirmed));
+    (0..total)
+        .map(|index| {
+            if index < confirmed {
+                PartState::Confirmed
+            } else if index < confirmed + sending {
+                PartState::Sending
+            } else {
+                PartState::Queued
+            }
+        })
+        .collect()
+}
+
+/// Decimal numbers use a comma in Portuguese.
+fn localized(text: &str) -> String {
+    if i18n::lang() == Lang::PtBr {
+        text.replace('.', ",")
+    } else {
+        text.to_owned()
+    }
+}
+
+pub fn size_text(bytes: u64) -> String {
+    localized(&format::bytes(bytes))
+}
+
+pub fn format_speed(bytes_per_sec: u64) -> String {
+    localized(&format!(
+        "{:.1} MB/s",
+        bytes_per_sec as f64 / (1_024.0 * 1_024.0)
+    ))
+}
+
+/// A duration such as 3 min 40 s.
+pub fn format_duration(seconds: u64) -> String {
+    format::duration_secs(seconds)
+}
+
+/// Seconds left from the remaining bytes and a rate; `None` when there is no rate to estimate with.
+pub fn eta_secs(remaining: u64, rate: u64) -> Option<u64> {
+    if remaining == 0 {
+        Some(0)
+    } else if rate == 0 {
+        None
+    } else {
+        Some(remaining.div_ceil(rate))
+    }
+}
+
+/// The estimate from the average rate, or `None` before fifteen seconds of history.
+pub fn eta_from_history(history: &SpeedHistory, now_ms: i64, remaining: u64) -> Option<u64> {
+    if history.span_ms(now_ms) < MIN_ETA_HISTORY_MS {
+        return None;
+    }
+    eta_secs(remaining, history.smoothed_bytes_per_sec(now_ms)?)
+}
+
+/// The time-left sentence, or `None` so that the sentence is left out entirely.
+pub fn eta_text(seconds: Option<u64>) -> Option<String> {
+    seconds.filter(|seconds| *seconds > 0).map(|seconds| {
+        let minutes = seconds.div_ceil(60).max(1);
+        trf("About {} min left", &[minutes.to_string()])
+    })
+}
+
+/// Dividido em 141 partes de 33,6 MB, with the singular for one part.
+pub fn split_title(total_parts: u32, part_size: u64) -> String {
+    let size = size_text(part_size);
+    if total_parts == 1 {
+        trf("Split into {} part of {}", &["1".into(), size])
+    } else {
+        trf(
+            "Split into {} parts of {}",
+            &[total_parts.to_string(), size],
+        )
+    }
+}
+
+fn percent(file: &UploadFileProgress) -> u32 {
+    if file.size == 0 {
+        0
+    } else {
+        (u128::from(file.bytes_sent.min(file.size)) * 100 / u128::from(file.size)) as u32
+    }
+}
+
+fn status_line(file: &UploadFileProgress, now_ms: i64) -> String {
+    match effective_state(file) {
+        UploadFileState::Sending => {
+            let step = step_states(file)
+                .iter()
+                .position(|state| *state == StepState::Current)
+                .map_or(4, |index| index + 1);
+            let progress = trf(
+                "Step {} of {} · {}%",
+                &[step.to_string(), "4".into(), percent(file).to_string()],
+            );
+            match state_timer(file, now_ms) {
+                Some(timer) => format!("{progress} · {timer}"),
+                None => progress,
+            }
+        }
+        UploadFileState::Queued => {
+            state_timer(file, now_ms).unwrap_or_else(|| tr("Queued").into_owned())
+        }
+        UploadFileState::Confirmed => finished_line(file, now_ms),
+        UploadFileState::Failed => tr("Failed").into_owned(),
+        UploadFileState::Cancelled => tr("Cancelled by you").into_owned(),
+    }
+}
+
+/// The agent's transition time is the queue entry while queued and the claim time while sending.
+fn state_timer(file: &UploadFileProgress, now_ms: i64) -> Option<String> {
+    let since =
+        |started: i64| format_duration(now_ms.saturating_sub(started).max(0) as u64 / 1_000);
+    match effective_state(file) {
+        UploadFileState::Queued => file
+            .started_at_ms
+            .map(|started| trf("Queued for {}", &[since(started)])),
+        UploadFileState::Sending => file
+            .started_at_ms
+            .map(|started| trf("Sending for {}", &[since(started)])),
+        UploadFileState::Confirmed => {
+            file.started_at_ms
+                .zip(file.finished_at_ms)
+                .map(|(started, finished)| {
+                    trf(
+                        "Finished in {}",
+                        &[format_duration(
+                            finished.saturating_sub(started).max(0) as u64 / 1_000,
+                        )],
+                    )
+                })
+        }
+        UploadFileState::Failed | UploadFileState::Cancelled => None,
+    }
+}
+
+fn finished_line(file: &UploadFileProgress, now_ms: i64) -> String {
+    if let Some(total) = state_timer(file, now_ms) {
+        return total;
+    }
+    match file.finished_at_ms {
+        Some(finished) => trf(
+            "Finished {} ago",
+            &[format_duration(
+                now_ms.saturating_sub(finished).max(0) as u64 / 1_000,
+            )],
+        ),
+        None => tr("Done").into_owned(),
+    }
+}
+
+fn history_for(state: &UploadsState) -> &SpeedHistory {
+    state
+        .drive_filter
+        .as_ref()
+        .and_then(|drive| state.history_by_drive.get(drive))
+        .unwrap_or(&state.history)
+}
+
+fn confirmed_today_for(state: &UploadsState) -> u64 {
+    state
+        .drive_filter
+        .as_ref()
+        .and_then(|drive| state.confirmed_today_by_drive.get(drive).copied())
+        .unwrap_or(state.confirmed_today)
+}
+
+/// Colours of the upload screen. The dark values are the approved design; the light theme keeps
+/// the same roles with the light palette.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Tones {
+    pub text: Color32,
+    pub muted: Color32,
+    pub card: Color32,
+    pub card_border: Color32,
+    pub tile: Color32,
+    pub accent: Color32,
+    pub accent_soft: Color32,
+    pub selected_fill: Color32,
+    pub hover_fill: Color32,
+    pub success: Color32,
+    pub success_fill: Color32,
+    pub success_line: Color32,
+    pub queued: Color32,
+    pub track: Color32,
+    pub waiting: Color32,
+    pub danger: Color32,
+    pub danger_fill: Color32,
+    pub focus: Color32,
+}
+
+fn rgb(red: u8, green: u8, blue: u8) -> Color32 {
+    Color32::from_rgb(red, green, blue)
+}
+
+impl Tones {
+    pub fn for_theme(theme: Theme) -> Self {
+        match theme {
+            Theme::Dark => Self {
+                text: rgb(0xE8, 0xEB, 0xEF),
+                muted: rgb(0xA3, 0xAD, 0xBB),
+                card: rgb(0x16, 0x1A, 0x20),
+                card_border: rgb(0x2A, 0x31, 0x3B),
+                tile: rgb(0x1D, 0x22, 0x2A),
+                accent: rgb(0x4C, 0x8D, 0xFF),
+                accent_soft: rgb(0x1B, 0x2B, 0x45),
+                selected_fill: rgb(0x18, 0x21, 0x2F),
+                hover_fill: rgb(0x1B, 0x20, 0x29),
+                success: rgb(0x3F, 0xB2, 0x7F),
+                success_fill: rgb(0x17, 0x34, 0x26),
+                success_line: rgb(0x2F, 0x6B, 0x4E),
+                queued: rgb(0x2A, 0x31, 0x3B),
+                track: rgb(0x22, 0x28, 0x31),
+                waiting: rgb(0x3A, 0x42, 0x50),
+                danger: theme::DARK.danger,
+                danger_fill: theme::DARK.danger_soft,
+                focus: rgb(0xA3, 0xB5, 0xFF),
+            },
+            Theme::Light => Self {
+                text: theme::LIGHT.text,
+                muted: theme::LIGHT.muted,
+                card: theme::LIGHT.surface,
+                card_border: theme::LIGHT.border,
+                tile: theme::LIGHT.surface_alt,
+                accent: theme::LIGHT.accent,
+                accent_soft: theme::LIGHT.accent_soft,
+                selected_fill: theme::LIGHT.accent_soft,
+                hover_fill: theme::LIGHT.surface_alt,
+                success: theme::LIGHT.success,
+                success_fill: theme::LIGHT.success_soft,
+                success_line: theme::LIGHT.success,
+                queued: theme::LIGHT.surface_alt,
+                track: theme::LIGHT.surface_alt,
+                waiting: theme::LIGHT.border,
+                danger: theme::LIGHT.danger,
+                danger_fill: theme::LIGHT.danger_soft,
+                focus: theme::LIGHT.focus,
+            },
+        }
+    }
+}
+
+/// Fill and border of a file row. Selected, hovered and focused rows each have one style.
+pub fn row_style(selected: bool, hovered: bool, focused: bool, tones: &Tones) -> (Color32, Stroke) {
+    let (fill, border) = if selected {
+        (tones.selected_fill, Stroke::new(1.0, tones.accent))
+    } else if hovered {
+        (tones.hover_fill, Stroke::new(1.0, tones.waiting))
+    } else {
+        (tones.card, Stroke::new(1.0, tones.card_border))
+    };
+    if focused {
+        (fill, Stroke::new(2.0, tones.focus))
+    } else {
+        (fill, border)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepState {
+    Done,
+    Current,
+    Waiting,
+}
+
+/// The four steps of an upload, derived from the parts: splitting is done once parts exist, and
+/// sending is current while any part is still unconfirmed.
+pub fn step_states(file: &UploadFileProgress) -> [StepState; 4] {
+    use StepState::{Current, Done, Waiting};
+    if file.state == UploadFileState::Confirmed {
+        return [Done; 4];
+    }
+    if file.total_parts == 0 {
+        return [Done, Current, Waiting, Waiting];
+    }
+    if file.confirmed_parts < file.total_parts {
+        return [Done, Done, Current, Waiting];
+    }
+    [Done, Done, Done, Current]
+}
+
+/// Columns of the part grid for a width: squares at least ten pixels wide, filling the width.
+pub fn part_grid_columns(width: f32) -> usize {
+    ((width + PART_GAP) / (PART_MIN_WIDTH + PART_GAP))
+        .floor()
+        .max(1.0) as usize
+}
+
+/// Render the upload screen and return actions for the model to apply.
+pub fn render(
+    ui: &mut Ui,
+    state: &mut UploadsState,
+    drives: &[DriveInfo],
+    now_ms: i64,
+) -> Vec<Action> {
+    let mut actions = Vec::new();
+    Frame::new()
+        .inner_margin(Margin {
+            left: PAGE_PADDING_X,
+            right: PAGE_PADDING_X,
+            top: PAGE_PADDING_TOP,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            actions = page(ui, state, drives, now_ms);
+        });
+    actions
+}
+
+fn page(ui: &mut Ui, state: &mut UploadsState, drives: &[DriveInfo], now_ms: i64) -> Vec<Action> {
+    state.ensure_selection();
+    let tones = Tones::for_theme(ui.ctx().theme());
+    let mut actions = Vec::new();
+    ui.horizontal(|ui| {
+        widgets::title(ui, "Uploads", 22.0);
+        if let Some(id) = state.drive_filter.as_deref() {
+            let name = drives
+                .iter()
+                .find(|drive| drive.id == id)
+                .map_or(id, |drive| drive.name.as_str());
+            widgets::muted(ui, name);
+            if widgets::button(ui, Kind::Ghost, None, "All drives", true).clicked() {
+                state.drive_filter = None;
+                state.ensure_selection();
+            }
+        }
+    });
+    ui.add_space(theme::space::M);
+
+    let visible_files: Vec<_> = state
+        .files
+        .iter()
+        .filter(|((drive, _), _)| {
+            state
+                .drive_filter
+                .as_ref()
+                .is_none_or(|selected| selected == drive)
+        })
+        .map(|(key, file)| (key.clone(), file.clone()))
+        .collect();
+    let batch = current_batch(visible_files.iter().map(|(_, file)| file), now_ms);
+    let ring = ring_state(&batch);
+    let history = history_for(state);
+    let speed = history.smoothed_bytes_per_sec(now_ms).unwrap_or(0);
+    let eta = match ring {
+        RingState::Active => eta_from_history(
+            history,
+            now_ms,
+            batch.total_bytes.saturating_sub(batch.sent_bytes),
+        ),
+        RingState::Finished | RingState::Empty => None,
+    };
+    let figure = speed_value(ring, speed);
+    let sending = visible_files
+        .iter()
+        .filter(|(_, file)| effective_state(file) == UploadFileState::Sending)
+        .count();
+    let queued = visible_files
+        .iter()
+        .filter(|(_, file)| effective_state(file) == UploadFileState::Queued)
+        .count();
+    let retrying = visible_files
+        .iter()
+        .filter(|(_, file)| {
+            file.retries > 0
+                && matches!(
+                    file.state,
+                    UploadFileState::Queued | UploadFileState::Sending
+                )
+        })
+        .count();
+    let confirmed_today = confirmed_today_for(state);
+
+    // The three header cards share one height: the tallest content of the last frame.
+    let before = state.header_content;
+    let tallest = before.iter().copied().fold(0.0_f32, f32::max);
+    let height = |index: usize| CardHeight {
+        tallest,
+        before: before[index],
+    };
+    let mut measured = [0.0_f32; 3];
+    let ring_text_before = state.ring_text_height;
+    let mut ring_text_measured = 0.0_f32;
+    // Three cards in a row need room for the words in their tiles; narrower, they stack.
+    let stacked = ui.available_width() < HEADER_ROW_MIN;
+    let counts = ActivityCounts {
+        sending,
+        queued,
+        confirmed: confirmed_today,
+        retrying,
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = CARD_GAP;
+        if stacked {
+            let natural = CardHeight {
+                tallest: 0.0,
+                before: 0.0,
+            };
+            measured[0] = progress_card(
+                ui,
+                &tones,
+                &batch,
+                eta,
+                natural,
+                ring_text_before,
+                &mut ring_text_measured,
+            );
+            ui.add_space(CARD_GAP);
+            measured[1] = speed_card(ui, &tones, history, &figure, now_ms, natural);
+            ui.add_space(CARD_GAP);
+            measured[2] = activity_card(ui, &tones, counts, natural);
+        } else {
+            ui.columns(3, |columns| {
+                measured[0] = progress_card(
+                    &mut columns[0],
+                    &tones,
+                    &batch,
+                    eta,
+                    height(0),
+                    ring_text_before,
+                    &mut ring_text_measured,
+                );
+                measured[1] =
+                    speed_card(&mut columns[1], &tones, history, &figure, now_ms, height(1));
+                measured[2] = activity_card(&mut columns[2], &tones, counts, height(2));
+            });
+        }
+    });
+    ui.add_space(theme::space::L);
+
+    let selected = state
+        .selected
+        .as_ref()
+        .and_then(|key| state.files.get(key))
+        .filter(|_| {
+            state.drive_filter.as_ref().is_none_or(|drive| {
+                state
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| &selected.0 == drive)
+            })
+        })
+        .cloned();
+    let file_eta = selected.as_ref().and_then(|file| {
+        eta_from_history(
+            history,
+            now_ms,
+            file.size.saturating_sub(file.bytes_sent.min(file.size)),
+        )
+    });
+    // Last use of the history: the measured heights can be stored after it.
+    remember_heights(ui, &mut state.header_content, measured);
+    remember(ui, &mut state.ring_text_height, ring_text_measured);
+    let key = state.selected.clone();
+    let canceling = key
+        .as_ref()
+        .is_some_and(|key| state.canceling.contains(key));
+    let detail = Detail {
+        file: selected.as_ref(),
+        key,
+        canceling,
+        speed,
+        eta: file_eta,
+        now_ms,
+    };
+    // One heading above both columns, so the file card and the details card start on one line.
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), LIST_HEADING_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            widgets::title(ui, "Files", 16.0);
+        },
+    );
+    ui.add_space(ui.spacing().item_spacing.y);
+    // The file card fills the height of the details panel measured in the last frame.
+    let column_height = state.detail_height;
+    if ui.available_width() >= SIDE_BY_SIDE_MIN {
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(LIST_WIDTH);
+                file_list(ui, &tones, state, &visible_files, now_ms, column_height);
+            });
+            // The horizontal item spacing is part of the gap, so the column gap comes out as designed.
+            ui.add_space(COLUMN_GAP - ui.spacing().item_spacing.x);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                let height =
+                    detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions);
+                remember(ui, &mut state.detail_height, height);
+            });
+        });
+    } else {
+        file_list(ui, &tones, state, &visible_files, now_ms, 0.0);
+        ui.add_space(theme::space::L);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            let height = detail_panel(ui, &tones, detail, &mut state.grid_columns, &mut actions);
+            remember(ui, &mut state.detail_height, height);
+        });
+    }
+    actions
+}
+
+/// The counts of the activity card.
+#[derive(Debug, Clone, Copy)]
+struct ActivityCounts {
+    sending: usize,
+    queued: usize,
+    confirmed: u64,
+    retrying: usize,
+}
+
+/// The height a header card is given: the tallest content of the last frame, and the content
+/// this card had then (its own content is centred in the tallest height).
+#[derive(Debug, Clone, Copy)]
+struct CardHeight {
+    tallest: f32,
+    before: f32,
+}
+
+/// Keep a measured height for the next frame; ask for a repaint when it changed.
+fn remember(ui: &Ui, slot: &mut f32, measured: f32) {
+    if (measured - *slot).abs() > 0.5 {
+        *slot = measured;
+        ui.ctx().request_repaint();
+    }
+}
+
+fn remember_heights(ui: &Ui, slots: &mut [f32; 3], measured: [f32; 3]) {
+    for (slot, value) in slots.iter_mut().zip(measured) {
+        remember(ui, slot, value);
+    }
+}
+
+/// A card in the card colours. `min_inner` is its least content height. The card also returns
+/// its rect, so that callers can measure it.
+fn card<R>(
+    ui: &mut Ui,
+    tones: &Tones,
+    margin: Margin,
+    min_inner: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> (R, Rect) {
+    let response = Frame::new()
+        .fill(tones.card)
+        .stroke(Stroke::new(1.0, tones.card_border))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(margin)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(min_inner);
+            add(ui)
+        });
+    (response.inner, response.response.rect)
+}
+
+/// The width of one line of text at this size, for placing things beside it.
+fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            egui::FontId::proportional(size),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x
+}
+
+/// The text with a line break where a word no longer fits in `width`. egui itself breaks a
+/// line before a space that does not fit, which starts the next line with that space.
+fn break_lines(ui: &Ui, text: &str, size: f32, width: f32) -> String {
+    let mut out = String::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_owned()
+        } else {
+            format!("{line} {word}")
+        };
+        if !line.is_empty() && text_width(ui, &candidate, size) > width {
+            out.push_str(&line);
+            out.push('\n');
+            line = word.to_owned();
+        } else {
+            line = candidate;
+        }
+    }
+    out.push_str(&line);
+    out
+}
+
+/// A line of muted text at a fixed size. The default small text is too small on this page.
+fn caption(ui: &mut Ui, text: &str, size: f32, color: Color32) {
+    ui.add(Label::new(
+        RichText::new(tr(text).into_owned()).size(size).color(color),
+    ));
+}
+
+/// One of the three header cards. Every card is as tall as the tallest content of the last
+/// frame, and each card's content sits in the middle. Returns this card's content height.
+fn header_card(ui: &mut Ui, tones: &Tones, height: CardHeight, add: impl FnOnce(&mut Ui)) -> f32 {
+    let inner = height.tallest.max(0.0);
+    let offset = ((inner - height.before) / 2.0).max(0.0);
+    let (content, _) = card(ui, tones, Margin::same(CARD_PADDING), inner, |ui| {
+        ui.add_space(offset);
+        ui.vertical(add).response.rect.height()
+    });
+    content
+}
+
+/// What the overall ring counts: the uploads still queued or sending plus the ones confirmed in
+/// the last ten minutes. Older finished uploads stay in the list but not in the ring.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Batch {
+    pub sent_bytes: u64,
+    pub total_bytes: u64,
+    pub active: usize,
+    pub finished_files: usize,
+    pub finished_bytes: u64,
+}
+
+pub fn current_batch<'a>(
+    files: impl IntoIterator<Item = &'a UploadFileProgress>,
+    now_ms: i64,
+) -> Batch {
+    let mut batch = Batch::default();
+    for file in files {
+        match effective_state(file) {
+            UploadFileState::Queued | UploadFileState::Sending => {
+                batch.active += 1;
+                batch.total_bytes = batch.total_bytes.saturating_add(file.size);
+                batch.sent_bytes = batch
+                    .sent_bytes
+                    .saturating_add(file.bytes_sent.min(file.size));
+            }
+            UploadFileState::Confirmed if finished_in_last_ten_minutes(file, now_ms) => {
+                batch.finished_files += 1;
+                batch.finished_bytes = batch.finished_bytes.saturating_add(file.size);
+                batch.total_bytes = batch.total_bytes.saturating_add(file.size);
+                batch.sent_bytes = batch.sent_bytes.saturating_add(file.size);
+            }
+            _ => {}
+        }
+    }
+    batch
+}
+
+fn finished_in_last_ten_minutes(file: &UploadFileProgress, now_ms: i64) -> bool {
+    file.finished_at_ms
+        .is_some_and(|finished| now_ms.saturating_sub(finished) <= RECENT_FINISHED_MS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RingState {
+    /// Something is queued or sending: the ring shows how much of the batch is sent.
+    Active,
+    /// Nothing is left, and the batch has uploads confirmed in the last ten minutes.
+    Finished,
+    /// Nothing is queued and nothing finished recently.
+    Empty,
+}
+
+pub fn ring_state(batch: &Batch) -> RingState {
+    if batch.active > 0 {
+        RingState::Active
+    } else if batch.finished_files > 0 {
+        RingState::Finished
+    } else {
+        RingState::Empty
+    }
+}
+
+/// "2 files · 4.8 GB in the last 10 min": the second line of the finished state.
+pub fn finished_summary(batch: &Batch) -> String {
+    let size = size_text(batch.finished_bytes);
+    if batch.finished_files == 1 {
+        trf("{} file · {} in the last 10 min", &["1".into(), size])
+    } else {
+        trf(
+            "{} files · {} in the last 10 min",
+            &[batch.finished_files.to_string(), size],
+        )
+    }
+}
+
+/// The speed card's figure: "Idle" when nothing is moving, otherwise the smoothed speed.
+pub fn speed_value(ring: RingState, speed: u64) -> String {
+    if ring != RingState::Active || speed == 0 {
+        tr("Idle").into_owned()
+    } else {
+        format_speed(speed)
+    }
+}
+
+fn progress_card(
+    ui: &mut Ui,
+    tones: &Tones,
+    batch: &Batch,
+    eta: Option<u64>,
+    height: CardHeight,
+    text_before: f32,
+    text_measured: &mut f32,
+) -> f32 {
+    header_card(ui, tones, height, |ui| {
+        // Narrow, or nothing moving: the ring sits above its text, centred in the card. It
+        // shrinks to the width it has.
+        if ui.available_width() < RING_TEXT_MIN || ring_state(batch) != RingState::Active {
+            let size = RING_SIZE.min(ui.available_width());
+            ui.vertical_centered(|ui| {
+                progress_ring(ui, tones, batch, size);
+                ui.add_space(theme::space::S);
+                progress_text(ui, tones, batch, eta);
+            });
+        } else {
+            // Wide: the ring and its text share a row as tall as the ring. The text starts at the
+            // offset that centres it, using its height from the last frame.
+            let offset = if text_before > 0.0 {
+                ((RING_SIZE - text_before) / 2.0).max(0.0)
+            } else {
+                0.0
+            };
+            // The ring and its text as a whole sit in the middle of the card.
+            // The item spacing after the ring is part of the gap to the text.
+            let gap = ui.spacing().item_spacing.x;
+            let row = RING_SIZE + gap + theme::space::L + ring_text_width(ui, batch, eta);
+            let side = ((ui.available_width() - row) / 2.0).max(0.0);
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), RING_SIZE),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(side);
+                    progress_ring(ui, tones, batch, RING_SIZE);
+                    ui.add_space(theme::space::L);
+                    let text = ui.vertical(|ui| {
+                        ui.add_space(offset);
+                        progress_text(ui, tones, batch, eta);
+                    });
+                    *text_measured = (text.response.rect.height() - offset).max(0.0);
+                },
+            );
+        }
+    })
+}
+
+/// The width of the widest line beside the ring, as `progress_text` draws it (the active state).
+fn ring_text_width(ui: &Ui, batch: &Batch, eta: Option<u64>) -> f32 {
+    let measure = |text: &str, font: egui::FontId| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+            .size()
+            .x
+    };
+    let sent = sent_of_total(batch.sent_bytes, batch.total_bytes);
+    let mut widest = measure(
+        &tr("All in progress"),
+        egui::FontId::proportional(TEXT_CAPTION),
+    )
+    .max(measure(&sent, widgets::semibold(18.0)));
+    if let Some(text) = eta_text(eta) {
+        widest = widest.max(measure(&text, egui::FontId::proportional(TEXT_BODY)));
+    }
+    widest
+}
+
+/// The lines beside the ring: the sent amount and the time left, or the finished or empty state.
+fn progress_text(ui: &mut Ui, tones: &Tones, batch: &Batch, eta: Option<u64>) {
+    match ring_state(batch) {
+        RingState::Active => {
+            caption(ui, "All in progress", TEXT_CAPTION, tones.muted);
+            widgets::title(
+                ui,
+                &sent_of_total(batch.sent_bytes, batch.total_bytes),
+                18.0,
+            );
+            if let Some(text) = eta_text(eta) {
+                caption(ui, &text, TEXT_BODY, tones.muted);
+            }
+        }
+        RingState::Finished => {
+            widgets::title(ui, "All uploaded", 18.0);
+            caption(ui, &finished_summary(batch), TEXT_BODY, tones.muted);
+        }
+        RingState::Empty => {
+            widgets::title(ui, "Nothing uploading", 18.0);
+        }
+    }
+}
+
+/// The sent amount in the unit of the total, like 1,3 de 4,8 GB.
+fn sent_of_total(sent: u64, total: u64) -> String {
+    let total_text = format::bytes(total);
+    let unit = total_text.rsplit(' ').next().unwrap_or("B");
+    let divisor = match unit {
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        "TB" => 1e12,
+        "PB" => 1e15,
+        _ => 1.0,
+    };
+    trf(
+        "{} of {}",
+        &[
+            localized(&format!("{:.1}", sent as f64 / divisor)),
+            localized(&total_text),
+        ],
+    )
+}
+
+/// Degrees between two points of the progress arc: half a degree keeps its edges true curves.
+const ARC_DEGREES_PER_POINT: f32 = 0.5;
+
+/// The centre line of the progress arc, from the top of the ring clockwise through `sweep`
+/// radians, and the centres of its two round caps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArcGeometry {
+    pub points: Vec<Pos2>,
+    pub start_cap: Pos2,
+    pub end_cap: Pos2,
+}
+
+pub fn arc_geometry(center: Pos2, radius: f32, sweep: f32) -> ArcGeometry {
+    let start = -std::f32::consts::FRAC_PI_2;
+    let segments = ((sweep.to_degrees() / ARC_DEGREES_PER_POINT).ceil() as usize).max(1);
+    let points: Vec<Pos2> = (0..=segments)
+        .map(|index| {
+            let angle = start + sweep * index as f32 / segments as f32;
+            Pos2::new(
+                center.x + radius * angle.cos(),
+                center.y + radius * angle.sin(),
+            )
+        })
+        .collect();
+    let start_cap = points[0];
+    let end_cap = points[points.len() - 1];
+    ArcGeometry {
+        points,
+        start_cap,
+        end_cap,
+    }
+}
+
+/// The band of the progress arc: the arc's centre line widened by half the width on each side,
+/// along the radius, so it lies on the track's circle. Like egui's own strokes, the edges fade
+/// over `feather` (one pixel, in points), centred on the edge: the band is never wider than the
+/// track it sits on.
+pub fn arc_band(
+    center: Pos2,
+    radius: f32,
+    width: f32,
+    sweep: f32,
+    color: Color32,
+    feather: f32,
+) -> Mesh {
+    let points = arc_geometry(center, radius, sweep).points;
+    let half = width / 2.0;
+    let clear = fade(color, 0);
+    // From the inner feather edge out to the outer one: (offset from the centre line, colour).
+    let rings = [
+        (-(half + feather / 2.0), clear),
+        (-(half - feather / 2.0), color),
+        (half - feather / 2.0, color),
+        (half + feather / 2.0, clear),
+    ];
+    let mut mesh = Mesh::default();
+    for (offset, colour) in rings {
+        for point in &points {
+            let direction = (*point - center) / radius;
+            mesh.colored_vertex(center + direction * (radius + offset), colour);
+        }
+    }
+    let count = points.len() as u32;
+    for ring in 0..rings.len() as u32 - 1 {
+        for index in 0..count - 1 {
+            let inner = ring * count + index;
+            let outer = (ring + 1) * count + index;
+            mesh.add_triangle(inner, inner + 1, outer);
+            mesh.add_triangle(inner + 1, outer + 1, outer);
+        }
+    }
+    mesh
+}
+
+/// Monotone cubic interpolation (Fritsch-Carlson) between evenly spaced values: `per_segment`
+/// samples for each gap, then the last value. The curve follows the data without overshooting
+/// its neighbours, so it never dips below zero for non-negative values.
+pub fn monotone_curve(values: &[f32], per_segment: usize) -> Vec<f32> {
+    let Some(&last) = values.last() else {
+        return Vec::new();
+    };
+    if values.len() < 2 || per_segment == 0 {
+        return values.to_vec();
+    }
+    let segments = values.len() - 1;
+    let delta: Vec<f32> = values.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    // Tangents: flat where the data turns, the average of the two gaps elsewhere.
+    let mut slope = vec![delta[0]];
+    slope.extend(delta.windows(2).map(|pair| {
+        if pair[0] * pair[1] <= 0.0 {
+            0.0
+        } else {
+            (pair[0] + pair[1]) / 2.0
+        }
+    }));
+    slope.push(delta[segments - 1]);
+    // Clamp the tangents so that no segment overshoots its neighbours.
+    for (index, &gap) in delta.iter().enumerate() {
+        if gap.abs() <= 1e-12 {
+            slope[index] = 0.0;
+            slope[index + 1] = 0.0;
+            continue;
+        }
+        let a = slope[index] / gap;
+        let b = slope[index + 1] / gap;
+        let length = a * a + b * b;
+        if length > 9.0 {
+            let tau = 3.0 / length.sqrt();
+            slope[index] = tau * a * gap;
+            slope[index + 1] = tau * b * gap;
+        }
+    }
+    let mut curve = Vec::with_capacity(segments * per_segment + 1);
+    for (pair, tangents) in values.windows(2).zip(slope.windows(2)) {
+        let (y0, y1, m0, m1) = (pair[0], pair[1], tangents[0], tangents[1]);
+        for step in 0..per_segment {
+            let t = step as f32 / per_segment as f32;
+            let (t2, t3) = (t * t, t * t * t);
+            curve.push(
+                (2.0 * t3 - 3.0 * t2 + 1.0) * y0
+                    + (t3 - 2.0 * t2 + t) * m0
+                    + (3.0 * t2 - 2.0 * t3) * y1
+                    + (t3 - t2) * m1,
+            );
+        }
+    }
+    curve.push(last);
+    curve
+}
+
+/// A ring of `width` centred on `radius`. egui draws a circle's stroke outside its radius, so
+/// the circle is set in by half the width: the band then lies exactly where the arc's does.
+fn ring_stroke(painter: &egui::Painter, center: Pos2, radius: f32, width: f32, color: Color32) {
+    painter.circle_stroke(center, radius - width / 2.0, Stroke::new(width, color));
+}
+
+fn progress_ring(ui: &mut Ui, tones: &Tones, batch: &Batch, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let center = rect.center();
+    let radius = (size - RING_STROKE) / 2.0;
+    let painter = ui.painter();
+    match ring_state(batch) {
+        RingState::Active => {
+            let percent = if batch.total_bytes == 0 {
+                0
+            } else {
+                (u128::from(batch.sent_bytes.min(batch.total_bytes)) * 100
+                    / u128::from(batch.total_bytes)) as u32
+            };
+            // The track and the arc share the radius and the width, so no edge peeks out.
+            ring_stroke(painter, center, radius, RING_STROKE, tones.track);
+            if percent > 0 {
+                let sweep = std::f32::consts::TAU * percent as f32 / 100.0;
+                let arc = arc_geometry(center, radius, sweep);
+                // The band on the track's circle, then round caps: discs of half the stroke width
+                // at its two ends, in the same colour.
+                painter.add(Shape::mesh(arc_band(
+                    center,
+                    radius,
+                    RING_STROKE,
+                    sweep,
+                    tones.accent,
+                    1.0 / ui.ctx().pixels_per_point(),
+                )));
+                for cap in [arc.start_cap, arc.end_cap] {
+                    painter.circle_filled(cap, RING_STROKE / 2.0, tones.accent);
+                }
+            }
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                format!("{percent}%"),
+                widgets::semibold(22.0),
+                tones.text,
+            );
+        }
+        RingState::Finished => {
+            // Everything is uploaded: a full green ring with a check mark.
+            ring_stroke(painter, center, radius, RING_STROKE, tones.success);
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                widgets::icon::DONE,
+                widgets::icon_font(26.0),
+                tones.success,
+            );
+        }
+        RingState::Empty => {
+            // Nothing uploading: a neutral ring without progress.
+            ring_stroke(painter, center, radius, RING_STROKE, tones.waiting);
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                "—",
+                widgets::semibold(22.0),
+                tones.muted,
+            );
+        }
+    }
+}
+
+/// The heading row of a header card, with an optional figure at the right. The row has one
+/// height in every card, so the headings of neighbouring cards line up.
+fn card_heading(ui: &mut Ui, label: &str, figure: Option<&str>) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), CARD_HEADING_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            widgets::muted(ui, label);
+            if let Some(figure) = figure {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    widgets::title(ui, figure, 18.0);
+                });
+            }
+        },
+    );
+}
+
+/// The speed card. Its chart takes the height the other cards leave it, so its heading starts on
+/// the line of the others and its caption ends on theirs. Returns the content height the card
+/// would have at the chart's least height, which is what the card height is measured from.
+fn speed_card(
+    ui: &mut Ui,
+    tones: &Tones,
+    history: &SpeedHistory,
+    figure: &str,
+    now_ms: i64,
+    height: CardHeight,
+) -> f32 {
+    // `before` is the height at the least chart height, so the rest is what is not chart.
+    let chart_height = (height.tallest - (height.before - CHART_HEIGHT)).max(CHART_HEIGHT);
+    let fill = CardHeight {
+        tallest: height.tallest,
+        before: height.tallest,
+    };
+    let content = header_card(ui, tones, fill, |ui| {
+        card_heading(ui, "Speed", Some(figure));
+        ui.add_space(theme::space::S);
+        speed_chart(ui, tones, history, now_ms, chart_height);
+        ui.add_space(theme::space::XS);
+        caption(ui, "Last 5 minutes", TEXT_CAPTION, tones.muted);
+    });
+    content - chart_height + CHART_HEIGHT
+}
+
+fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let plot = rect.shrink2(vec2(0.0, 6.0));
+    let painter = ui.painter();
+    painter.line_segment(
+        [
+            Pos2::new(plot.left(), plot.bottom()),
+            Pos2::new(plot.right(), plot.bottom()),
+        ],
+        Stroke::new(1.0, tones.card_border),
+    );
+    // Absolute five-second averages use a fixed speed scale, so only the newest slot can change.
+    let buckets = history.bucket_averages(now_ms);
+    let points = chart_points(&speed_profile(&buckets), plot);
+    // The area fades from the line down to the baseline: one mesh with a colour per vertex.
+    let top = fade(tones.accent, 96);
+    let bottom = fade(tones.accent, 0);
+    let mut area = Mesh::default();
+    for point in &points {
+        area.colored_vertex(*point, top);
+        area.colored_vertex(Pos2::new(point.x, plot.bottom()), bottom);
+    }
+    for index in 0..points.len().saturating_sub(1) {
+        let first = (2 * index) as u32;
+        area.add_triangle(first, first + 1, first + 2);
+        area.add_triangle(first + 1, first + 3, first + 2);
+    }
+    painter.add(Shape::mesh(area));
+    if points.len() > 1 {
+        painter.add(Shape::line(
+            points,
+            Stroke::new(CHART_LINE_WIDTH, tones.accent),
+        ));
+    }
+}
+
+/// The chart's line through the curve's values, from the bottom of the plot (zero) to its top.
+fn chart_points(curve: &[f32], plot: Rect) -> Vec<Pos2> {
+    let last = (curve.len() - 1).max(1) as f32;
+    curve
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let x = plot.left() + plot.width() * index as f32 / last;
+            Pos2::new(x, plot.bottom() - plot.height() * value)
+        })
+        .collect()
+}
+
+/// Convert each bucket through one fixed scale so new or expired peaks cannot rescale old points.
+pub fn speed_profile(buckets: &[Option<u64>]) -> Vec<f32> {
+    const SCALE: f64 = 1_000_000.0;
+    buckets
+        .iter()
+        .map(|value| {
+            let rate = value.unwrap_or(0) as f64;
+            (rate / (rate + SCALE)) as f32
+        })
+        .collect()
+}
+
+/// The colour at another alpha, for fading an area down to nothing.
+fn fade(color: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+fn activity_card(ui: &mut Ui, tones: &Tones, counts: ActivityCounts, height: CardHeight) -> f32 {
+    header_card(ui, tones, height, |ui| {
+        card_heading(ui, "Activity", None);
+        ui.add_space(theme::space::S);
+        ui.columns(2, |columns| {
+            count_tile(&mut columns[0], tones, "Sending", counts.sending);
+            count_tile(&mut columns[1], tones, "Queued", counts.queued);
+        });
+        ui.add_space(theme::space::S);
+        ui.columns(2, |columns| {
+            count_tile(&mut columns[0], tones, "Confirmed today", counts.confirmed);
+            count_tile(&mut columns[1], tones, "Retrying", counts.retrying);
+        });
+    })
+}
+
+fn count_tile(ui: &mut Ui, tones: &Tones, label: &str, value: impl std::fmt::Display) {
+    Frame::new()
+        .fill(tones.tile)
+        .corner_radius(CornerRadius::same(TILE_RADIUS))
+        .inner_margin(Margin::symmetric(TILE_PADDING_X, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // The label wraps onto a second line when the tile is narrow, never cut off.
+            // Left-aligned on its own layout: a justified parent would stretch the wrapped line.
+            // The label sits at the bottom of its two lines, so every label is the same distance
+            // above its value.
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), TILE_LABEL_HEIGHT),
+                Layout::bottom_up(Align::Min),
+                |ui| {
+                    // The area is at least two lines tall, whatever the label needs.
+                    ui.set_min_height(TILE_LABEL_HEIGHT);
+                    let name = tr(label).into_owned();
+                    let text = break_lines(ui, &name, TEXT_TILE, ui.available_width());
+                    ui.add(Label::new(
+                        RichText::new(text).size(TEXT_TILE).color(tones.muted),
+                    ))
+                    // Screen readers get the label without the line break.
+                    .widget_info(|| WidgetInfo::labeled(Role::Label, true, &name));
+                },
+            );
+            widgets::title(ui, &value.to_string(), 18.0);
+        });
+}
+
+/// The message of an empty card, centred in the card's `height`.
+fn empty_message(ui: &mut Ui, text: &str, height: f32) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), height),
+        Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| widgets::muted(ui, text),
+    );
+}
+
+/// The file list card, as tall as the details panel (`column_height`, from the last frame).
+fn file_list(
+    ui: &mut Ui,
+    tones: &Tones,
+    state: &mut UploadsState,
+    files: &[((DriveId, u64), UploadFileProgress)],
+    now_ms: i64,
+    column_height: f32,
+) {
+    // The frame adds the padding and the stroke on both sides, so the column comes out as tall
+    // as the details panel.
+    let inner =
+        (column_height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE)).max(LIST_MIN_HEIGHT);
+    card(ui, tones, Margin::same(CARD_PADDING), inner, |ui| {
+        if files.is_empty() {
+            empty_message(ui, "No uploads yet", inner);
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("upload-file-list")
+            .max_height(inner)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for ((drive, node), file) in files {
+                    let key = (drive.clone(), *node);
+                    let selected = state.selected.as_ref() == Some(&key);
+                    if file_row(ui, tones, &key, file, selected, now_ms) {
+                        state.selected = Some(key);
+                    }
+                    ui.add_space(6.0);
+                }
+            });
+    });
+}
+
+/// One file as a single click target: the icon, name and status are plain labels inside it.
+fn file_row(
+    ui: &mut Ui,
+    tones: &Tones,
+    key: &(DriveId, u64),
+    file: &UploadFileProgress,
+    selected: bool,
+    now_ms: i64,
+) -> bool {
+    let background = ui.painter().add(Shape::Noop);
+    let state = effective_state(file);
+    let icon_color = match state {
+        UploadFileState::Sending => tones.accent,
+        UploadFileState::Confirmed => tones.success,
+        UploadFileState::Failed => tones.danger,
+        UploadFileState::Queued | UploadFileState::Cancelled => tones.muted,
+    };
+    let content = ui.scope(|ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_top(|ui| {
+            ui.add_space(theme::space::M);
+            ui.vertical(|ui| {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(state_icon(state))
+                            .font(widgets::icon_font(18.0))
+                            .color(icon_color),
+                    );
+                    ui.add_space(theme::space::S);
+                    ui.add(
+                        Label::new(
+                            RichText::new(&file.name)
+                                .font(widgets::semibold(14.0))
+                                .color(tones.text),
+                        )
+                        .truncate(),
+                    );
+                });
+                caption(ui, &status_line(file, now_ms), TEXT_CAPTION, tones.muted);
+                ui.add_space(10.0);
+            });
+        });
+    });
+    let rect = content.response.rect;
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with(("upload-row", key.0.as_str(), key.1)),
+        Sense::click(),
+    );
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, file.name.as_str()));
+    let (fill, stroke) = row_style(selected, response.hovered(), response.has_focus(), tones);
+    ui.painter().set(
+        background,
+        RectShape::new(
+            rect,
+            CornerRadius::same(TILE_RADIUS),
+            fill,
+            stroke,
+            StrokeKind::Inside,
+        ),
+    );
+    response.clicked()
+}
+
+struct Detail<'a> {
+    file: Option<&'a UploadFileProgress>,
+    key: Option<(DriveId, u64)>,
+    canceling: bool,
+    speed: u64,
+    eta: Option<u64>,
+    now_ms: i64,
+}
+
+/// The details panel. Returns its height, which the file list fills on the next frame.
+fn detail_panel(
+    ui: &mut Ui,
+    tones: &Tones,
+    detail: Detail<'_>,
+    grid_columns: &mut usize,
+    actions: &mut Vec<Action>,
+) -> f32 {
+    // Never shorter than the file card's minimum, so an empty pair of cards matches in height.
+    let min_inner = LIST_MIN_HEIGHT + 2.0 * (f32::from(CARD_PADDING) - f32::from(PANEL_PADDING_Y));
+    let (_, rect) = card(
+        ui,
+        tones,
+        Margin::symmetric(PANEL_PADDING_X, PANEL_PADDING_Y),
+        min_inner,
+        |ui| {
+            let Some(file) = detail.file else {
+                empty_message(ui, "No file selected", min_inner);
+                return;
+            };
+            detail_header(ui, tones, file, &detail, actions);
+            ui.add_space(theme::space::XL);
+            let steps = step_views(file, detail.speed, detail.now_ms);
+            let last = steps.len() - 1;
+            for (index, step) in steps.iter().enumerate() {
+                let connector = (index < last).then(|| {
+                    if step.state == StepState::Done {
+                        tones.success_line
+                    } else {
+                        tones.queued
+                    }
+                });
+                step_row(ui, tones, step, connector, |ui| {
+                    if index == 2 && file.total_parts > 0 {
+                        let eta = if file.state == UploadFileState::Confirmed {
+                            None
+                        } else {
+                            eta_text(detail.eta)
+                        };
+                        parts_body(ui, tones, file, eta, grid_columns);
+                    }
+                });
+            }
+        },
+    );
+    rect.height()
+}
+
+fn detail_header(
+    ui: &mut Ui,
+    tones: &Tones,
+    file: &UploadFileProgress,
+    detail: &Detail<'_>,
+    actions: &mut Vec<Action>,
+) {
+    let can_cancel = matches!(
+        effective_state(file),
+        UploadFileState::Queued | UploadFileState::Sending
+    );
+    ui.horizontal(|ui| {
+        let reserve = if can_cancel {
+            cancel_width(ui, "Cancel upload") + theme::space::L
+        } else {
+            0.0
+        };
+        ui.vertical(|ui| {
+            ui.set_max_width((ui.available_width() - reserve).max(0.0));
+            ui.add(
+                Label::new(
+                    RichText::new(&file.name)
+                        .font(widgets::semibold(18.0))
+                        .color(tones.text),
+                )
+                .truncate(),
+            )
+            .on_hover_text(file.name.as_str());
+            let size = size_text(file.size);
+            let line = match (effective_state(file), state_timer(file, detail.now_ms)) {
+                (UploadFileState::Confirmed, _) | (_, None) => size,
+                (_, Some(timer)) => trf("{} · {}", &[size, timer]),
+            };
+            widgets::muted(ui, line);
+        });
+        if can_cancel {
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if cancel_button(ui, tones, !detail.canceling).clicked()
+                    && let Some((drive, node)) = detail.key.clone()
+                {
+                    actions.push(Action::CancelUploadExact {
+                        drive,
+                        node,
+                        path: file.path.clone(),
+                        publication_id: file.publication_id,
+                    });
+                }
+            });
+        }
+    });
+}
+
+/// (icon width, label width) of the cancel button's content.
+fn cancel_metrics(ui: &Ui, label: &str) -> (f32, f32) {
+    let painter = ui.painter();
+    let icon = painter
+        .layout_no_wrap(
+            widgets::icon::CLOSE.to_owned(),
+            widgets::icon_font(14.0),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+    let text = painter
+        .layout_no_wrap(
+            label.to_owned(),
+            widgets::semibold(14.0),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+    (icon, text)
+}
+
+fn cancel_width(ui: &Ui, label: &str) -> f32 {
+    let (icon, text) = cancel_metrics(ui, label);
+    16.0 + icon + 8.0 + text + 16.0
+}
+
+/// The 44 px cancel button of the details panel.
+fn cancel_button(ui: &mut Ui, tones: &Tones, enabled: bool) -> egui::Response {
+    let label = tr("Cancel upload").into_owned();
+    let (icon_width, _) = cancel_metrics(ui, &label);
+    let width = cancel_width(ui, &label);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, CANCEL_HEIGHT), sense);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, label.as_str()));
+    if ui.is_rect_visible(rect) {
+        let fill = if enabled && response.hovered() {
+            tones.danger_fill.gamma_multiply(1.2)
+        } else {
+            tones.danger_fill
+        };
+        let color = if enabled { tones.danger } else { tones.muted };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(TILE_RADIUS),
+            fill,
+            Stroke::new(1.0, color),
+            StrokeKind::Inside,
+        );
+        let middle = rect.center().y;
+        painter.text(
+            Pos2::new(rect.left() + 16.0, middle),
+            Align2::LEFT_CENTER,
+            widgets::icon::CLOSE,
+            widgets::icon_font(14.0),
+            color,
+        );
+        painter.text(
+            Pos2::new(rect.left() + 16.0 + icon_width + 8.0, middle),
+            Align2::LEFT_CENTER,
+            &label,
+            widgets::semibold(14.0),
+            color,
+        );
+        if response.has_focus() {
+            // the 2 px outline of a focused file row, so the keyboard position stays visible
+            painter.rect_stroke(
+                rect.expand(2.0),
+                CornerRadius::same(TILE_RADIUS.saturating_add(2)),
+                Stroke::new(2.0, tones.focus),
+                StrokeKind::Outside,
+            );
+        }
+    }
+    response
+}
+
+struct Step {
+    title: String,
+    detail: String,
+    state: StepState,
+}
+
+fn step_views(file: &UploadFileProgress, speed: u64, now_ms: i64) -> [Step; 4] {
+    let states = step_states(file);
+    let total = file.total_parts;
+    let waiting = || tr("waiting").into_owned();
+    let in_progress = || tr("in progress").into_owned();
+    [
+        Step {
+            title: tr("Received from Windows").into_owned(),
+            detail: if states[0] == StepState::Done {
+                size_text(file.size)
+            } else {
+                waiting()
+            },
+            state: states[0],
+        },
+        Step {
+            title: split_title(total, file.part_size_bytes),
+            detail: match states[1] {
+                StepState::Done => String::new(),
+                StepState::Current => in_progress(),
+                StepState::Waiting => waiting(),
+            },
+            state: states[1],
+        },
+        Step {
+            title: tr("Sending to Telegram").into_owned(),
+            detail: match states[2] {
+                StepState::Done => parts_count(total, total, None),
+                StepState::Current => parts_count(
+                    file.confirmed_parts.min(total),
+                    total,
+                    Some(format_speed(speed)),
+                ),
+                StepState::Waiting => waiting(),
+            },
+            state: states[2],
+        },
+        Step {
+            title: tr("Confirmed in Telegram").into_owned(),
+            detail: match states[3] {
+                StepState::Done => match file.finished_at_ms {
+                    Some(_) => finished_line(file, now_ms),
+                    None => tr("Done").into_owned(),
+                },
+                StepState::Current => in_progress(),
+                StepState::Waiting => waiting(),
+            },
+            state: states[3],
+        },
+    ]
+}
+
+/// Parts done with the speed, like 25 de 141 partes · 31,5 MB/s, with the singular for one part.
+fn parts_count(done: u32, total: u32, speed: Option<String>) -> String {
+    let single = total == 1;
+    let done = done.to_string();
+    let total = total.to_string();
+    match (single, speed) {
+        (false, Some(speed)) => trf("{} of {} parts · {}", &[done, total, speed]),
+        (true, Some(speed)) => trf("{} of {} part · {}", &[done, total, speed]),
+        (false, None) => trf("{} of {} parts", &[done, total]),
+        (true, None) => trf("{} of {} part", &[done, total]),
+    }
+}
+
+fn step_row(
+    ui: &mut Ui,
+    tones: &Tones,
+    step: &Step,
+    connector: Option<Color32>,
+    body: impl FnOnce(&mut Ui),
+) {
+    let mut marker = Rect::NOTHING;
+    let row = ui.horizontal_top(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(STEP_MARKER, STEP_MARKER), Sense::hover());
+        marker = rect;
+        ui.add_space(theme::space::M);
+        ui.vertical(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.set_min_height(STEP_MARKER);
+                let title_color = if step.state == StepState::Waiting {
+                    tones.muted
+                } else {
+                    tones.text
+                };
+                // The detail keeps its width on the right; a long title is cut short before it.
+                let detail_width = if step.detail.is_empty() {
+                    0.0
+                } else {
+                    text_width(ui, &step.detail, TEXT_BODY) + theme::space::M
+                };
+                ui.scope(|ui| {
+                    ui.set_max_width((ui.available_width() - detail_width).max(0.0));
+                    ui.add(
+                        Label::new(
+                            RichText::new(&step.title)
+                                .size(TEXT_STEP)
+                                .color(title_color),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !step.detail.is_empty() {
+                        ui.add(Label::new(
+                            RichText::new(&step.detail)
+                                .size(TEXT_BODY)
+                                .color(tones.muted),
+                        ));
+                    }
+                });
+            });
+            body(ui);
+            ui.add_space(STEP_GAP);
+        });
+    });
+    let painter = ui.painter();
+    if let Some(color) = connector {
+        let x = marker.center().x;
+        painter.line_segment(
+            [
+                Pos2::new(x, marker.bottom()),
+                Pos2::new(x, row.response.rect.bottom()),
+            ],
+            Stroke::new(2.0, color),
+        );
+    }
+    draw_marker(painter, marker, step.state, tones);
+}
+
+fn draw_marker(painter: &Painter, rect: Rect, state: StepState, tones: &Tones) {
+    let center = rect.center();
+    let radius = STEP_MARKER / 2.0;
+    match state {
+        StepState::Done => {
+            painter.circle_filled(center, radius, tones.success_fill);
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                widgets::icon::DONE,
+                widgets::icon_font(14.0),
+                tones.success,
+            );
+        }
+        StepState::Current => {
+            painter.circle_filled(center, radius, tones.accent_soft);
+            painter.circle_stroke(center, radius - 1.0, Stroke::new(2.0, tones.accent));
+        }
+        StepState::Waiting => {
+            painter.circle_filled(center, radius, tones.card);
+            painter.circle_stroke(center, radius - 1.0, Stroke::new(2.0, tones.waiting));
+        }
+    }
+}
+
+fn parts_body(
+    ui: &mut Ui,
+    tones: &Tones,
+    file: &UploadFileProgress,
+    eta: Option<String>,
+    grid_columns: &mut usize,
+) {
+    let states = part_states(file.total_parts, file.confirmed_parts, file.in_flight_parts);
+    ui.add_space(theme::space::S);
+    *grid_columns = part_grid(ui, tones, &states);
+    ui.add_space(theme::space::S);
+    legend(ui, tones, eta);
+}
+
+fn part_grid(ui: &mut Ui, tones: &Tones, states: &[PartState]) -> usize {
+    let width = ui.available_width();
+    let columns = part_grid_columns(width);
+    let rows = states.len().div_ceil(columns).max(1);
+    let cell_width = ((width - PART_GAP * (columns - 1) as f32) / columns as f32).max(0.0);
+    let height = rows as f32 * PART_HEIGHT + (rows - 1) as f32 * PART_GAP;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter();
+    for (index, part) in states.iter().enumerate() {
+        let x = rect.left() + (index % columns) as f32 * (cell_width + PART_GAP);
+        let y = rect.top() + (index / columns) as f32 * (PART_HEIGHT + PART_GAP);
+        let color = match part {
+            PartState::Confirmed => tones.success,
+            PartState::Sending => tones.accent,
+            PartState::Queued => tones.queued,
+        };
+        painter.rect_filled(
+            Rect::from_min_size(Pos2::new(x, y), vec2(cell_width, PART_HEIGHT)),
+            CornerRadius::same(PART_RADIUS),
+            color,
+        );
+    }
+    columns
+}
+
+fn legend_item(ui: &mut Ui, tones: &Tones, color: Color32, label: &str) {
+    // One item is one unit: its square and its label move to the next line together, and the
+    // label never breaks inside its words.
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(vec2(PART_HEIGHT, PART_HEIGHT), Sense::hover());
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(PART_RADIUS), color);
+        ui.add(
+            Label::new(
+                RichText::new(tr(label).into_owned())
+                    .size(TEXT_CAPTION)
+                    .color(tones.muted),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
+        );
+    });
+    ui.add_space(theme::space::M);
+}
+
+/// The legend and the time left under the grid. When both fit on one line the time left stays on
+/// the right; otherwise the time left gets a line of its own.
+fn legend(ui: &mut Ui, tones: &Tones, eta: Option<String>) {
+    let items = [
+        (tones.success, "Confirmed part"),
+        (tones.accent, "Sending now"),
+        (tones.queued, "Queued"),
+    ];
+    let legend_width: f32 = items
+        .iter()
+        .map(|(_, label)| {
+            PART_HEIGHT
+                + theme::space::S
+                + text_width(ui, &tr(label), TEXT_CAPTION)
+                + theme::space::M
+        })
+        .sum();
+    let eta_width = eta
+        .as_deref()
+        .map_or(0.0, |text| text_width(ui, text, TEXT_BODY));
+    let one_line = legend_width + eta_width + theme::space::L <= ui.available_width();
+    let inline = if one_line { eta.as_deref() } else { None };
+    let below = if one_line { None } else { eta.as_deref() };
+    ui.horizontal(|ui| {
+        for (color, label) in items {
+            legend_item(ui, tones, color, label);
+        }
+        if let Some(text) = inline {
+            ui.add_space((ui.available_width() - eta_width).max(0.0));
+            eta_label(ui, text, tones);
+        }
+    });
+    if let Some(text) = below {
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - eta_width).max(0.0));
+            eta_label(ui, text, tones);
+        });
+    }
+}
+
+/// The time left under the grid: one line, never broken.
+fn eta_label(ui: &mut Ui, text: &str, tones: &Tones) {
+    ui.add(
+        Label::new(
+            RichText::new(tr(text).into_owned())
+                .size(TEXT_BODY)
+                .color(tones.muted),
+        )
+        .wrap_mode(egui::TextWrapMode::Extend),
+    );
+}
+
+#[cfg(test)]
+mod tests;

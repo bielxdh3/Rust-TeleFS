@@ -25,6 +25,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("schema_v11.sql"),
     include_str!("schema_v12.sql"),
     include_str!("schema_v13.sql"),
+    include_str!("schema_v14.sql"),
+    include_str!("schema_v15.sql"),
+    include_str!("schema_v16.sql"),
 ];
 
 pub const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -115,10 +118,23 @@ impl Db {
     /// namespace and remote-part content so repeated exports of unchanged state have one identity.
     pub fn export_to_with_fingerprint(&self, dest: &Path) -> Result<(i64, [u8; 32])> {
         let (taken, fingerprint) = self.export_to_inner(dest, true)?;
-        Ok((taken, fingerprint.expect("fingerprint requested")))
+        Ok((taken, fingerprint.expect("fingerprint requested").0))
     }
 
-    fn export_to_inner(&self, dest: &Path, fingerprint: bool) -> Result<(i64, Option<[u8; 32]>)> {
+    /// Like [`Db::export_to_with_fingerprint`], plus the saved-content identity: the same
+    /// state without access times, which change on every read and are not worth keeping.
+    pub fn export_to_with_identities(&self, dest: &Path) -> Result<(i64, [u8; 32], [u8; 32])> {
+        let (taken, ids) = self.export_to_inner(dest, true)?;
+        let (full, saved) = ids.expect("fingerprint requested");
+        Ok((taken, full, saved))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn export_to_inner(
+        &self,
+        dest: &Path,
+        fingerprint: bool,
+    ) -> Result<(i64, Option<([u8; 32], [u8; 32])>)> {
         let path = dest
             .to_str()
             .ok_or_else(|| CoreError::InvalidName("non-UTF-8 path".into()))?;
@@ -134,7 +150,12 @@ impl Db {
              VACUUM;",
         )?;
         let fingerprint = fingerprint
-            .then(|| catalog_fingerprint(&copy))
+            .then(|| -> Result<_> {
+                Ok((
+                    catalog_fingerprint(&copy, true)?,
+                    catalog_fingerprint(&copy, false)?,
+                ))
+            })
             .transpose()?;
         Ok((taken, fingerprint))
     }
@@ -161,6 +182,16 @@ impl Db {
     /// Number of fsynced commits so far (each costs a disk flush: keep them off hot paths).
     pub fn durable_commits(&self) -> u64 {
         self.durable_commits.load(Ordering::Relaxed)
+    }
+
+    /// [`Db::tx_durable`] when `durable`, otherwise [`Db::tx`]: for a commit whose durability
+    /// depends on what the caller is about to discard.
+    pub fn tx_as<R>(&self, durable: bool, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+        if durable {
+            self.tx_durable(f)
+        } else {
+            self.tx(f)
+        }
     }
 
     /// Like [`Db::tx`] but the commit is fsynced even in WAL/NORMAL mode (used by `flush`).
@@ -207,7 +238,7 @@ fn hash_blob(hasher: &mut blake3::Hasher, value: &[u8]) {
 /// Hash the user-visible namespace and live remote content from an exported catalog. Fields are
 /// encoded with type tags and lengths so concatenated values cannot be ambiguous. Retention
 /// timestamps, obsolete parts, caches, and upload bookkeeping do not affect this identity.
-fn catalog_fingerprint(connection: &Connection) -> Result<[u8; 32]> {
+fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"telefs-catalog-identity-v1");
     {
@@ -234,7 +265,9 @@ fn catalog_fingerprint(connection: &Connection) -> Result<[u8; 32]> {
             hash_i64(&mut hasher, row.get(6)?);
             hash_i64(&mut hasher, row.get(7)?);
             hash_i64(&mut hasher, row.get(8)?);
-            hash_i64(&mut hasher, row.get(9)?);
+            if with_atime {
+                hash_i64(&mut hasher, row.get(9)?);
+            }
             hash_i64(&mut hasher, row.get(10)?);
         }
     }

@@ -17,8 +17,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+
+mod budget;
+pub use budget::{RamBudget, RamBudgetReservation};
 
 /// Platform help for sparse cache files, supplied by the application (the core calls no OS
 /// API). Without it files are plain: gaps cost disk space on some file systems and released
@@ -85,6 +88,8 @@ struct MemoryStaging {
     blocks: HashMap<(NodeId, u64), Vec<u8>>,
     bytes: u64,
     limit: u64,
+    /// The RAM shared with the other volumes, charged with `bytes` as well as `limit`.
+    budget: Option<Arc<RamBudget>>,
     stats: Arc<WriteBufferStats>,
 }
 
@@ -92,11 +97,12 @@ struct MemoryStaging {
 type CacheTestHook = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 impl MemoryStaging {
-    fn new(stats: Arc<WriteBufferStats>, limit: u64) -> Self {
+    fn new(stats: Arc<WriteBufferStats>, limit: u64, budget: Option<Arc<RamBudget>>) -> Self {
         Self {
             blocks: HashMap::new(),
             bytes: 0,
             limit,
+            budget,
             stats,
         }
     }
@@ -161,21 +167,56 @@ impl MemoryStaging {
         }
     }
 
+    /// The RAM that keeping `blocks` in memory takes beyond what they hold, with the file at
+    /// `size`: the amount the shared budget is asked for before any of them moves.
+    fn growth(&self, node: NodeId, block_size: u64, size: u64, blocks: &[u64]) -> u64 {
+        blocks.iter().fold(0, |grown, &block| {
+            let start = block * block_size;
+            let len = block_size.min(size.saturating_sub(start));
+            let held = self
+                .blocks
+                .get(&(node, block))
+                .map_or(0, |bytes| bytes.capacity() as u64);
+            grown + len.saturating_sub(held)
+        })
+    }
+
+    /// Give `bytes` of this volume's blocks back: to its own count and to the shared budget.
+    fn release_bytes(&mut self, bytes: u64) {
+        self.bytes -= bytes;
+        if let Some(budget) = &self.budget {
+            budget.release_staging(bytes);
+        }
+        self.stats.set_staging_bytes(self.bytes);
+    }
+
     fn remove_block(&mut self, key: (NodeId, u64)) {
         if let Some(block) = self.blocks.remove(&key) {
-            self.bytes -= block.capacity() as u64;
-            self.stats.set_staging_bytes(self.bytes);
+            self.release_bytes(block.capacity() as u64);
         }
     }
 }
 
-/// Read a dirty block from RAM when present, or from an older disk-backed staging file.
+impl Drop for MemoryStaging {
+    /// The blocks go with the volume: their RAM is no longer held against the shared budget.
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.release_staging(self.bytes);
+        }
+    }
+}
+
+/// Read a dirty block from RAM when present, or from the cache file when it was written there.
+/// A block that was never written is a gap in the file and reads as zeros (F11).
 #[derive(Clone)]
 pub(crate) struct MemoryReader {
     node: NodeId,
     block_size: u64,
     path: PathBuf,
     staging: Arc<Mutex<MemoryStaging>>,
+    /// The written blocks. Only these may be missing from RAM and be read from the file: a block
+    /// missing from both is lost data, not a gap.
+    resident: HashSet<u64>,
 }
 
 impl MemoryReader {
@@ -200,16 +241,40 @@ impl MemoryReader {
                 }
                 out[(pos - offset) as usize..(stop - offset) as usize]
                     .copy_from_slice(&bytes[within..within + n]);
-            } else {
+            } else if self.resident.contains(&block) {
+                // Written, but not in RAM: its bytes went to the cache file. A missing file fails
+                // the read rather than reading as zeros.
                 if file.is_none() {
                     file = Some(OpenOptions::new().read(true).open(&self.path)?);
                 }
                 let bytes = read_zero_filled(file.as_ref().expect("opened above"), pos, n)?;
                 out[(pos - offset) as usize..(stop - offset) as usize].copy_from_slice(&bytes);
             }
+            // Otherwise the block was never written: `out` already holds its zeros.
             pos = stop;
         }
         Ok(out)
+    }
+}
+
+/// Free and total bytes of the disk holding the cache folder, read live.
+#[derive(Clone)]
+pub struct FreeSpace(Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>);
+
+impl FreeSpace {
+    pub fn new(f: impl Fn() -> Option<(u64, u64)> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    /// `(free, total)` in bytes, or `None` when the disk cannot be asked.
+    pub fn get(&self) -> Option<(u64, u64)> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for FreeSpace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FreeSpace")
     }
 }
 
@@ -218,7 +283,11 @@ pub struct Cache {
     dir: PathBuf,
     limit: u64,
     /// Cap on resident dirty bytes (the write queue), apart from the shared `limit`.
-    staging_limit: u64,
+    staging_limit: AtomicU64,
+    /// Share (percent) of the cache disk that dirty data must leave free, and how to ask the disk.
+    disk_reserve: Option<(u8, FreeSpace)>,
+    /// The last dirty reservation was refused because it would cut into the disk reserve.
+    reserve_blocked: AtomicBool,
     /// Clean blocks are only stored while the read cache is enabled.
     read_cache: bool,
     sparse: std::sync::Arc<dyn SparseFiles>,
@@ -260,7 +329,9 @@ impl Cache {
             db,
             dir,
             limit,
-            staging_limit: u64::MAX,
+            staging_limit: AtomicU64::new(u64::MAX),
+            disk_reserve: None,
+            reserve_blocked: AtomicBool::new(false),
             read_cache: true,
             sparse: std::sync::Arc::new(PlainFiles),
             fsyncs: Default::default(),
@@ -332,10 +403,36 @@ impl Cache {
         self.limit
     }
 
-    /// Cap the resident dirty bytes, independently of the shared limit.
-    pub fn with_staging_limit(mut self, limit: u64) -> Self {
-        self.staging_limit = limit;
+    /// Dirty data on disk may fill it only until `percent` of the disk is free; asked live, so
+    /// writes wait at the reserve instead of failing.
+    pub fn with_disk_reserve(mut self, percent: u8, space: FreeSpace) -> Self {
+        self.disk_reserve = (percent > 0).then_some((percent, space));
         self
+    }
+
+    /// Whether the last dirty reservation was refused by the disk's free-space reserve: writers
+    /// then wait for room to appear (an upload finishing, the user deleting something) instead
+    /// of failing.
+    pub fn at_disk_reserve(&self) -> bool {
+        self.reserve_blocked.load(Ordering::Relaxed)
+    }
+
+    /// Cap the resident dirty bytes, independently of the shared limit.
+    pub fn with_staging_limit(self, limit: u64) -> Self {
+        self.staging_limit.store(limit, Ordering::Relaxed);
+        self
+    }
+
+    /// Change the dirty staging cap of a mounted volume. Existing dirty bytes stay resident even
+    /// if the new cap is lower; future reservations use the new value.
+    pub fn set_staging_limit(&self, limit: u64) {
+        if let Some(staging) = &self.memory_staging {
+            let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+            staging.limit = limit;
+            self.staging_limit.store(limit, Ordering::Relaxed);
+        } else {
+            self.staging_limit.store(limit, Ordering::Relaxed);
+        }
     }
 
     #[cfg(test)]
@@ -362,16 +459,134 @@ impl Cache {
     }
 
     /// Keep dirty write blocks in a bounded RAM store instead of the cache file.
-    pub(crate) fn with_memory_staging(mut self, stats: Arc<WriteBufferStats>) -> Self {
+    pub(crate) fn with_memory_staging(
+        mut self,
+        stats: Arc<WriteBufferStats>,
+        budget: Option<Arc<RamBudget>>,
+    ) -> Self {
         self.memory_staging = Some(Arc::new(Mutex::new(MemoryStaging::new(
             stats,
-            self.staging_limit,
+            self.staging_limit(),
+            budget,
         ))));
         self
     }
 
     pub fn memory_staging_enabled(&self) -> bool {
         self.memory_staging.is_some()
+    }
+
+    /// Whether other volumes hold RAM that keeps `need` more bytes of this volume out of the
+    /// shared budget: a writer refused for room may then wait for their uploads, which free that
+    /// RAM, instead of failing. Not when this volume is at its own staging limit, since no other
+    /// volume's uploads free that.
+    pub(crate) fn ram_held_elsewhere(&self, need: u64) -> bool {
+        let Some(staging) = &self.memory_staging else {
+            return false;
+        };
+        let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+        let own_room = staging.bytes.saturating_add(need) <= staging.limit;
+        staging.budget.as_ref().is_some_and(|budget| {
+            let used = budget.staging_used();
+            own_room && used > staging.bytes && used.saturating_add(need) > budget.staging_limit()
+        })
+    }
+
+    /// Register for shared-budget releases before a refused write makes its final reservation
+    /// retry. `watch` remembers a change until it is observed, closing the check/wait race.
+    pub(crate) fn ram_release_listener(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        let staging = self.memory_staging.as_ref()?;
+        staging
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .budget
+            .as_ref()
+            .map(|budget| budget.releases())
+    }
+
+    /// Probe the same all-or-nothing reservation as `sync_staging`, then return it immediately.
+    /// The caller retries the write step if room exists; the real reservation still happens
+    /// there, under the staging lock.
+    pub(crate) fn ram_reservation_fits(&self, need: u64) -> bool {
+        let Some(staging) = &self.memory_staging else {
+            return false;
+        };
+        let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+        if staging.bytes.saturating_add(need) > staging.limit {
+            return false;
+        }
+        let Some(budget) = &staging.budget else {
+            return true;
+        };
+        budget.probe_staging_reservation(need)
+    }
+
+    /// The RAM that making `added` blocks resident takes with the file at `size`: the amount the
+    /// shared budget is asked for when they are made resident. Zero without RAM staging.
+    pub(crate) fn ram_growth(&self, node: NodeId, size: u64, added: &[u64]) -> Result<u64> {
+        let Some(staging) = &self.memory_staging else {
+            return Ok(0);
+        };
+        let Some(entry) = self
+            .entry(node)?
+            .filter(|entry| entry.dirty && entry.volatile)
+        else {
+            return Ok(0);
+        };
+        let block_size = entry.res_block.max(1);
+        let mut blocks = self.resident_all(node)?;
+        blocks.extend_from_slice(added);
+        blocks.sort_unstable();
+        blocks.dedup();
+        let staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(staging.growth(node, block_size, size, &blocks))
+    }
+
+    /// Additional durable dirty bytes a failed residency operation would account for.
+    pub(crate) fn dirty_growth(&self, node: NodeId, size: u64, added: &[u64]) -> Result<u64> {
+        let Some(entry) = self.entry(node)?.filter(|entry| entry.dirty) else {
+            return Ok(0);
+        };
+        let block_size = entry.res_block.max(1);
+        let mut blocks = self.resident_all(node)?;
+        blocks.extend_from_slice(added);
+        blocks.sort_unstable();
+        blocks.dedup();
+        let projected = blocks.iter().fold(0u64, |bytes, &block| {
+            bytes.saturating_add(
+                block_size.min(size.saturating_sub(block.saturating_mul(block_size))),
+            )
+        });
+        Ok(projected.saturating_sub(entry.bytes))
+    }
+
+    /// Whether a retry can be accounted without first freeing dirty or clean cache bytes.
+    /// `dirty_growth` comes from the same resident block set that a refused write would add.
+    pub(crate) fn dirty_reservation_fits(&self, node: NodeId, dirty_growth: u64) -> Result<bool> {
+        let (dirty, used, clean_other) = self.db.with(|c| {
+            let dirty: i64 = c.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE dirty = 1",
+                [],
+                |row| row.get(0),
+            )?;
+            let used: i64 = c.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries",
+                [],
+                |row| row.get(0),
+            )?;
+            let clean_other: i64 = c.query_row(
+                "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
+                 WHERE dirty = 0 AND node <> ?1",
+                [node as i64],
+                |row| row.get(0),
+            )?;
+            Ok((dirty as u64, used as u64, clean_other as u64))
+        })?;
+        if dirty.saturating_add(dirty_growth) > self.staging_limit() {
+            return Ok(false);
+        }
+        let projected = used.saturating_add(dirty_growth);
+        Ok(projected <= self.limit || projected.saturating_sub(self.limit) <= clean_other)
     }
 
     pub fn memory_staging_stats(&self) -> (u64, u64) {
@@ -381,7 +596,13 @@ impl Cache {
         (bytes, self.memory_peak_bytes.load(Ordering::Relaxed))
     }
 
-    pub(crate) fn memory_reader(&self, node: NodeId) -> Result<MemoryReader> {
+    /// A reader of the node's dirty RAM blocks. `resident` lists the written blocks of the range
+    /// the reader will cover (see [`MemoryReader`]).
+    pub(crate) fn memory_reader(
+        &self,
+        node: NodeId,
+        resident: HashSet<u64>,
+    ) -> Result<MemoryReader> {
         let staging = self.memory_staging.clone().ok_or_else(|| {
             CoreError::Integrity("RAM staging was not enabled for this volume".into())
         })?;
@@ -397,6 +618,7 @@ impl Cache {
             block_size,
             path: self.dir.join(self.file_name(node)),
             staging,
+            resident,
         })
     }
 
@@ -412,7 +634,7 @@ impl Cache {
     }
 
     pub fn staging_limit(&self) -> u64 {
-        self.staging_limit
+        self.staging_limit.load(Ordering::Relaxed)
     }
 
     pub fn read_cache_enabled(&self) -> bool {
@@ -515,6 +737,27 @@ impl Cache {
         })
     }
 
+    /// Drop every clean (read cache) entry and return the bytes freed. Dirty and RAM-staged
+    /// entries are never touched. Runs under the database lock like an eviction, so a reader
+    /// that already opened a block keeps its bytes.
+    pub fn clear_clean(&self) -> Result<u64> {
+        self.db.with(|c| {
+            let mut st = c.prepare("SELECT node, bytes FROM cache_entries WHERE dirty = 0")?;
+            let victims = st
+                .query_map([], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(st);
+            let mut freed = 0;
+            for (node, bytes) in victims {
+                self.drop_entry(c, node)?;
+                freed += bytes;
+            }
+            Ok(freed)
+        })
+    }
+
     fn touch(c: &Connection, node: NodeId) -> Result<()> {
         c.execute(
             "UPDATE cache_entries SET last_access = ?1 WHERE node = ?2",
@@ -555,13 +798,34 @@ impl Cache {
             [node as i64],
             |r| r.get(0),
         )?;
-        if dirty && self.staging_limit != u64::MAX {
+        let staging_limit = self.staging_limit();
+        if dirty && staging_limit != u64::MAX {
             let others_dirty: i64 = c.query_row(
                 "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE dirty = 1 AND node <> ?1",
                 [node as i64],
                 |r| r.get(0),
             )?;
-            if others_dirty as u64 + bytes > self.staging_limit {
+            if others_dirty as u64 + bytes > staging_limit {
+                return Err(CoreError::NoSpace);
+            }
+        }
+        if dirty
+            && self.memory_staging.is_none()
+            && let Some((percent, space)) = &self.disk_reserve
+            && let Some((free, total_disk)) = space.get()
+        {
+            let current: i64 = c
+                .query_row(
+                    "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries WHERE node = ?1",
+                    [node as i64],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let growth = bytes.saturating_sub(current.max(0) as u64);
+            let reserve = total_disk / 100 * u64::from(*percent);
+            let blocked = free < reserve.saturating_add(growth);
+            self.reserve_blocked.store(blocked, Ordering::Relaxed);
+            if blocked {
                 return Err(CoreError::NoSpace);
             }
         }
@@ -650,16 +914,37 @@ impl Cache {
             }
             let file = match self.open_file(node, false) {
                 Ok(f) => f,
-                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    self.forget_clean_block(c, node, off, end)?;
+                    return Ok(None);
+                }
                 Err(e) => return Err(e.into()),
             };
             // a file shorter than the block would be read as invented zeros
             if file.metadata()?.len() < end {
+                self.forget_clean_block(c, node, off, end)?;
                 return Ok(None);
             }
             Self::touch(c, node)?;
             Ok(Some(file))
         })
+    }
+
+    /// The cache file does not hold the clean block `[off, end)` that the index names (F29): forget
+    /// its row and its accounted bytes. The next fetch then stores the block again, instead of
+    /// reporting it as cached while its bytes are missing.
+    fn forget_clean_block(&self, c: &Connection, node: NodeId, off: u64, end: u64) -> Result<()> {
+        let removed = c.execute(
+            "DELETE FROM cache_blocks WHERE node = ?1 AND off = ?2",
+            (node as i64, off as i64),
+        )?;
+        if removed > 0 {
+            c.execute(
+                "UPDATE cache_entries SET bytes = MAX(bytes - ?1, 0) WHERE node = ?2 AND dirty = 0",
+                ((end - off) as i64, node as i64),
+            )?;
+        }
+        Ok(())
     }
 
     /// Number of blocks of the published `version` present in the cache.
@@ -681,7 +966,13 @@ impl Cache {
             return Ok(None);
         };
         if e.dirty && e.volatile {
-            return match self.memory_reader(node)?.read_range(offset, len) {
+            let resident = if len == 0 {
+                HashSet::new()
+            } else {
+                let r = e.res_block.max(1);
+                self.resident_in(node, offset / r, (offset + len as u64 - 1) / r)?
+            };
+            return match self.memory_reader(node, resident)?.read_range(offset, len) {
                 Ok(data) => Ok(Some(data)),
                 Err(err) if err.kind() == ErrorKind::NotFound => Err(CoreError::Integrity(
                     format!("dirty cache data of node {node} is missing"),
@@ -939,21 +1230,20 @@ impl Cache {
         if self
             .entry(node)?
             .is_some_and(|entry| entry.dirty && entry.volatile)
+            && let Err(error) = self.sync_memory_blocks(node, size, &HashSet::new())
         {
-            if let Err(error) = self.sync_memory_blocks(node, size, &HashSet::new()) {
-                if matches!(&error, CoreError::NoSpace)
-                    && let Some(bytes) = old_bytes
-                {
-                    self.db.tx(|c| {
-                        c.execute(
-                            "UPDATE cache_entries SET bytes = ?1 WHERE node = ?2 AND dirty = 1",
-                            (bytes as i64, node as i64),
-                        )?;
-                        Ok(())
-                    })?;
-                }
-                return Err(error);
+            if matches!(&error, CoreError::NoSpace)
+                && let Some(bytes) = old_bytes
+            {
+                self.db.tx(|c| {
+                    c.execute(
+                        "UPDATE cache_entries SET bytes = ?1 WHERE node = ?2 AND dirty = 1",
+                        (bytes as i64, node as i64),
+                    )?;
+                    Ok(())
+                })?;
             }
+            return Err(error);
         }
         Ok(())
     }
@@ -987,36 +1277,38 @@ impl Cache {
         let residents = self.resident_all(node)?;
         let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
         self.test_hook("sync.staging_locked");
-        let mut projected = staging.bytes;
-        for &block in &residents {
-            let start = block * block_size;
-            let len = block_size.min(size.saturating_sub(start)) as usize;
-            if len == 0 {
-                continue;
-            }
-            let key = (node, block);
-            let old_capacity = staging
-                .blocks
-                .get(&key)
-                .map_or(0, |bytes| bytes.capacity() as u64);
-            projected = projected - old_capacity + old_capacity.max(len as u64);
-            if projected > staging.limit {
-                return Err(CoreError::NoSpace);
-            }
+        let before = staging.bytes;
+        // The shared budget takes the whole growth before any block moves, so a refusal leaves
+        // nothing half applied. What the blocks end up taking is settled once they have moved.
+        let reserved = staging.growth(node, block_size, size, &residents);
+        if before.saturating_add(reserved) > staging.limit {
+            return Err(CoreError::NoSpace);
         }
-        for block in residents {
-            let start = block * block_size;
-            let len = block_size.min(size.saturating_sub(start)) as usize;
-            if len == 0 {
-                continue;
-            }
-            let key = (node, block);
-            if staging.blocks.contains_key(&key) || newly_resident.contains(&block) {
-                staging.set_block(key, len, None)?;
-            } else if let Some(file) = &file {
-                staging.set_block(key, len, Some(read_zero_filled(file, start, len)?))?;
-            }
+        if let Some(budget) = &staging.budget
+            && !budget.reserve_staging(reserved)
+        {
+            return Err(CoreError::NoSpace);
         }
+        let applied = (|| -> Result<()> {
+            for block in residents {
+                let start = block * block_size;
+                let len = block_size.min(size.saturating_sub(start)) as usize;
+                if len == 0 {
+                    continue;
+                }
+                let key = (node, block);
+                if staging.blocks.contains_key(&key) || newly_resident.contains(&block) {
+                    staging.set_block(key, len, None)?;
+                } else if let Some(file) = &file {
+                    staging.set_block(key, len, Some(read_zero_filled(file, start, len)?))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Some(budget) = &staging.budget {
+            budget.settle_staging(staging.bytes as i64 - before as i64 - reserved as i64);
+        }
+        applied?;
         self.memory_peak_bytes
             .fetch_max(staging.bytes, Ordering::Relaxed);
         Ok(())
@@ -1318,7 +1610,7 @@ impl Cache {
                     staging.remove_block(key);
                 }
                 if len > 0
-                    && len % block_size != 0
+                    && !len.is_multiple_of(block_size)
                     && let Some(block) = staging.blocks.get_mut(&(node, len / block_size))
                 {
                     let old_len = block.len();
@@ -1327,8 +1619,8 @@ impl Cache {
                         let old_capacity = block.capacity() as u64;
                         block.truncate(new_len);
                         block.shrink_to_fit();
-                        staging.bytes -= old_capacity - block.capacity() as u64;
-                        staging.stats.set_staging_bytes(staging.bytes);
+                        let freed = old_capacity - block.capacity() as u64;
+                        staging.release_bytes(freed);
                     }
                 }
             }
@@ -1417,6 +1709,46 @@ impl Cache {
         })
     }
 
+    /// Persist that a dirty cache write has started but has not finished yet.
+    pub(crate) fn mark_write_pending(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            let changed = c.execute(
+                "UPDATE cache_entries SET write_pending = 1 WHERE node = ?1 AND dirty = 1",
+                [node as i64],
+            )?;
+            if changed == 0 {
+                return Err(CoreError::Integrity(
+                    "cannot prepare a write without a dirty cache entry".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Mark the cache write complete after both its bytes and logical size are stored.
+    pub(crate) fn clear_write_pending(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE cache_entries SET write_pending = 0 WHERE node = ?1",
+                [node as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn write_pending(&self, node: NodeId) -> Result<bool> {
+        self.db.with(|c| {
+            let pending: Option<i64> = c
+                .query_row(
+                    "SELECT write_pending FROM cache_entries WHERE node = ?1",
+                    [node as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(pending.unwrap_or(0) != 0)
+        })
+    }
+
     /// The file was fsynced after the last write.
     pub fn mark_synced(&self, node: NodeId) -> Result<()> {
         if self
@@ -1491,7 +1823,7 @@ impl Cache {
     ) -> Result<()> {
         let bytes: u64 = blocks.iter().map(|b| b.1).sum();
         c.execute(
-            "UPDATE cache_entries SET dirty = 0, unsynced = 0, version = ?1, bytes = ?2, last_access = ?3,
+            "UPDATE cache_entries SET dirty = 0, unsynced = 0, write_pending = 0, version = ?1, bytes = ?2, last_access = ?3,
                  base_len = 0, res_block = 0, volatile = 0, base_mtime = 0 WHERE node = ?4",
             (version as i64, bytes as i64, now_ms(), node as i64),
         )?;

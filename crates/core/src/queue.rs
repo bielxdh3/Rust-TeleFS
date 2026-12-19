@@ -18,8 +18,8 @@ pub enum JobState {
     Uploading,
     RemoteConfirmed,
     Failed,
-    /// Unflushed data found after a machine reboot: it may be damaged, so it is not uploaded
-    /// until the user decides (see `Volume::resolve_unverified`).
+    /// Unflushed data after an interrupted write or reboot may be damaged. It stays out of the
+    /// upload queue until the user decides (see `Volume::resolve_unverified`).
     Unverified,
 }
 
@@ -74,6 +74,12 @@ pub struct QueueStats {
     pub obsolete_parts: u64,
 }
 
+/// Longest time one upload attempt may hold its slot. A cut attempt is retried with backoff
+/// like any transient failure; the parts it already recorded stay recorded.
+/// shortcut: one fixed budget for every attempt, so a part slower than this never completes;
+/// budget per part once links that slow are in use.
+pub const ATTEMPT_BUDGET: Duration = Duration::from_secs(3600);
+
 #[derive(Debug, Clone, Copy)]
 pub struct QueueConfig {
     /// First retry delay; doubles per attempt, capped at one hour.
@@ -121,21 +127,26 @@ impl Queue {
     /// ones (confirmed/failed) start a new cycle.
     pub(crate) fn stage_tx(c: &Connection, node: NodeId) -> Result<()> {
         let upload_id = UploadId::new_random()?;
+        let at = now_ms();
         c.execute(
-            "INSERT INTO upload_jobs(node, state, updated_at, upload_id) VALUES (?1, 'staged', ?2, ?3)
+            "INSERT INTO upload_jobs(node, state, updated_at, upload_id, first_byte_at)
+             VALUES (?1, 'staged', ?2, ?3, ?2)
              ON CONFLICT(node) DO UPDATE SET state = 'staged', attempts = 0, next_attempt_at = 0,
-                 last_error = NULL, updated_at = ?2, upload_id = ?3
+                 last_error = NULL, updated_at = ?2, upload_id = ?3, first_byte_at = ?2,
+                 copy_finished_at = NULL, remote_confirmed_at = NULL
              WHERE state IN ('remote_confirmed', 'failed')",
-            (node as i64, now_ms(), upload_id.as_bytes().as_slice()),
+            (node as i64, at, upload_id.as_bytes().as_slice()),
         )?;
         Ok(())
     }
 
-    /// A content mutation starts a new remote publication generation.
+    /// A content mutation starts a new remote publication generation without restarting the copy clock.
     pub(crate) fn rotate_upload_id_tx(c: &Connection, node: NodeId) -> Result<()> {
         let upload_id = UploadId::new_random()?;
         let changed = c.execute(
-            "UPDATE upload_jobs SET upload_id = ?1, updated_at = ?2 WHERE node = ?3",
+            "UPDATE upload_jobs SET upload_id = ?1, updated_at = ?2,
+                 first_byte_at = COALESCE(first_byte_at, ?2),
+                 copy_finished_at = NULL, remote_confirmed_at = NULL WHERE node = ?3",
             (upload_id.as_bytes().as_slice(), now_ms(), node as i64),
         )?;
         if changed == 0 {
@@ -168,7 +179,9 @@ impl Queue {
     pub fn promote(&self, node: NodeId) -> Result<()> {
         self.db.tx(|c| {
             c.execute(
-                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'staged'",
+                "UPDATE upload_jobs SET state = CASE WHEN state = 'staged' THEN 'queued' ELSE state END,
+                     updated_at = ?1, copy_finished_at = ?1
+                 WHERE node = ?2 AND state IN ('staged', 'queued', 'uploading')",
                 (now_ms(), node as i64),
             )?;
             Ok(())
@@ -181,16 +194,18 @@ impl Queue {
         self.db.tx_durable(|c| {
             c.execute("UPDATE cache_entries SET unsynced = 0 WHERE node = ?1", [node as i64])?;
             c.execute(
-                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1 WHERE node = ?2 AND state = 'staged'",
+                "UPDATE upload_jobs SET state = CASE WHEN state = 'staged' THEN 'queued' ELSE state END,
+                     updated_at = ?1, copy_finished_at = ?1
+                 WHERE node = ?2 AND state IN ('staged', 'queued', 'uploading')",
                 (now_ms(), node as i64),
             )?;
             Ok(())
         })
     }
 
-    /// Crash recovery: interrupted uploads go back to the queue. After a reboot, jobs whose data
-    /// was written after its last fsync become `unverified`. Unflushed `staged` data is queued too, unless the machine `rebooted` since
-    /// the last open: then it may be damaged and becomes `unverified` instead.
+    /// Crash recovery: interrupted uploads go back to the queue. Jobs with an interrupted write
+    /// are `unverified`; after a reboot, other data written after its last fsync is unverified too.
+    /// Unflushed staged data is queued when neither condition applies.
     pub fn recover(&self, rebooted: bool) -> Result<()> {
         self.db.tx(|c| {
             let staged = if rebooted { "unverified" } else { "queued" };
@@ -198,7 +213,7 @@ impl Queue {
                 // data written after its last fsync may be damaged, whatever the job's state
                 c.execute(
                     "UPDATE upload_jobs SET state = 'unverified', updated_at = ?1
-                     WHERE state IN ('staged', 'queued', 'uploading')
+                     WHERE state IN ('staged', 'queued', 'uploading', 'failed')
                        AND node IN (SELECT node FROM cache_entries WHERE dirty = 1 AND unsynced = 1)",
                     [now_ms()],
                 )?;
@@ -211,6 +226,22 @@ impl Queue {
                 "UPDATE upload_jobs SET state = ?2, updated_at = ?1 WHERE state = 'staged'",
                 (now_ms(), staged),
             )?;
+            c.execute(
+                "UPDATE upload_jobs SET state = 'unverified', updated_at = ?1
+                 WHERE node IN (SELECT node FROM cache_entries WHERE dirty = 1 AND write_pending = 1)",
+                [now_ms()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Keep a job out of the uploader when a write left its local bytes uncertain.
+    pub(crate) fn mark_unverified(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET state = 'unverified', updated_at = ?1 WHERE node = ?2",
+                (now_ms(), node as i64),
+            )?;
             Ok(())
         })
     }
@@ -218,13 +249,21 @@ impl Queue {
     /// The user accepted the recovered data: queue it.
     pub fn keep_unverified(&self, node: NodeId) -> Result<bool> {
         let upload_id = UploadId::new_random()?;
+        let at = now_ms();
         self.db.tx_durable(|c| {
             let n = c.execute(
                 "UPDATE upload_jobs SET upload_id = ?1, state = 'queued', attempts = 0,
-                     next_attempt_at = 0, updated_at = ?2
+                     next_attempt_at = 0, updated_at = ?2, first_byte_at = ?2,
+                     copy_finished_at = ?2, remote_confirmed_at = NULL
                  WHERE node = ?3 AND state = 'unverified'",
-                (upload_id.as_bytes().as_slice(), now_ms(), node as i64),
+                (upload_id.as_bytes().as_slice(), at, node as i64),
             )?;
+            if n > 0 {
+                c.execute(
+                    "UPDATE cache_entries SET write_pending = 0 WHERE node = ?1",
+                    [node as i64],
+                )?;
+            }
             Ok(n > 0)
         })
     }
@@ -248,8 +287,9 @@ impl Queue {
         self.db.tx(|c| {
             Ok(c.query_row(
                 "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-                 WHERE node = (SELECT node FROM upload_jobs WHERE state = 'queued' AND next_attempt_at <= ?1
-                               ORDER BY next_attempt_at, node LIMIT 1)
+                 WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.next_attempt_at <= ?1
+                               AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = j.node AND e.write_pending = 1)
+                               ORDER BY j.next_attempt_at, j.node LIMIT 1)
                  RETURNING node",
                 [now],
                 |r| r.get::<_, i64>(0),
@@ -267,6 +307,18 @@ impl Queue {
     /// Record a failed attempt; returns the job's new state.
     pub fn fail_attempt(&self, node: NodeId, err: &StorageError) -> Result<JobState> {
         self.db.tx(|c| {
+            let write_pending: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE node = ?1 AND dirty = 1 AND write_pending = 1)",
+                [node as i64],
+                |r| r.get(0),
+            )?;
+            if write_pending {
+                c.execute(
+                    "UPDATE upload_jobs SET state = 'unverified', last_error = ?1, updated_at = ?2 WHERE node = ?3",
+                    (err.to_string(), now_ms(), node as i64),
+                )?;
+                return Ok(JobState::Unverified);
+            }
             let current: Option<i64> = c
                 .query_row("SELECT attempts FROM upload_jobs WHERE node = ?1", [node as i64], |r| r.get(0))
                 .optional()?;
@@ -294,7 +346,12 @@ impl Queue {
 
     /// Inside the publish transaction.
     pub(crate) fn confirm_tx(c: &Connection, node: NodeId, bytes: u64) -> Result<()> {
-        set_state(c, node, JobState::RemoteConfirmed)?;
+        let at = now_ms();
+        c.execute(
+            "UPDATE upload_jobs SET state = 'remote_confirmed', updated_at = ?1,
+                 remote_confirmed_at = ?1 WHERE node = ?2",
+            (at, node as i64),
+        )?;
         add_meta(c, "confirmed_bytes", bytes)
     }
 
@@ -329,6 +386,18 @@ impl Queue {
         })
     }
 
+    /// Retry one failed upload job while preserving unrelated failed jobs.
+    pub(crate) fn retry_failed_node(&self, node: NodeId) -> Result<bool> {
+        self.db.tx(|c| {
+            let n = c.execute(
+                "UPDATE upload_jobs SET state = 'queued', attempts = 0, next_attempt_at = 0, updated_at = ?1
+                 WHERE node = ?2 AND state = 'failed'",
+                (now_ms(), node as i64),
+            )?;
+            Ok(n > 0)
+        })
+    }
+
     pub fn stats(&self) -> Result<QueueStats> {
         self.db.with(|c| {
             let mut s = QueueStats::default();
@@ -360,6 +429,34 @@ impl Queue {
                         (s.unverified, s.pending_bytes) = (count, s.pending_bytes + bytes)
                     }
                     JobState::RemoteConfirmed => {}
+                }
+            }
+            // A job whose current version already has parts on the wire is sending, even while its
+            // file is still open for writing (`staged`). Count it as uploading, not as waiting.
+            let mut in_flight = c.prepare(
+                "SELECT j.state, COUNT(*) FROM upload_jobs j
+                 WHERE j.state IN ('staged', 'queued') AND EXISTS (
+                     SELECT 1 FROM upload_attempts a
+                     JOIN nodes n ON n.id = j.node
+                     WHERE a.node = j.node AND a.version = n.version + 1
+                       AND a.publication_id = j.upload_id AND a.dispatched = 1)
+                 GROUP BY j.state",
+            )?;
+            let rows = in_flight.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })?;
+            for row in rows {
+                let (state, count) = row?;
+                match JobState::parse(&state) {
+                    JobState::Staged => {
+                        s.staged = s.staged.saturating_sub(count);
+                        s.uploading += count;
+                    }
+                    JobState::Queued => {
+                        s.queued = s.queued.saturating_sub(count);
+                        s.uploading += count;
+                    }
+                    _ => {}
                 }
             }
             let meta = |key: &str| -> Result<u64> {

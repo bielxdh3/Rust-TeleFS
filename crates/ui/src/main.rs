@@ -2,6 +2,38 @@
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let command_line = std::env::args_os().nth(1).is_some_and(|arg| {
+        arg.to_str().is_some_and(|arg| {
+            arg == "--shutdown"
+                || arg == "--set-installer-preferences"
+                || arg == "--get-effective-write-buffer-mb"
+        })
+    });
+    if command_line {
+        // Installer commands: errors go to the exit code, never to a window.
+        return run(false);
+    }
+    // The window has no console: a failure to start is logged and shown, not swallowed. When the
+    // Direct3D 12 / Vulkan path fails (old integrated GPUs), the app restarts once with OpenGL.
+    let on_opengl = telefs_ui::crash::use_opengl();
+    let fail = move |error: &str| {
+        if telefs_ui::crash::should_fall_back_to_opengl(error, on_opengl)
+            && telefs_ui::crash::restart_with_opengl()
+        {
+            std::process::exit(0);
+        }
+        telefs_ui::crash::report(error);
+    };
+    std::panic::set_hook(Box::new(move |info| fail(&info.to_string())));
+    if let Err(error) = run(on_opengl) {
+        fail(&error.to_string());
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
     use telefs_ipc::pipe::default_pipe_name;
     use telefs_ipc::protocol::{MAX_WRITE_BUFFER_MB, MIN_WRITE_BUFFER_MB, WriteMode};
@@ -21,6 +53,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--shutdown" if args.len() == 1 => {
                 DesktopInstance::request_shutdown().map_err(std::io::Error::other)?;
                 return Ok(());
+            }
+            "--get-effective-write-buffer-mb" if args.len() == 2 => {
+                let prefs = PrefsFile::default_location().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "the per-user settings directory is unavailable",
+                    )
+                })?;
+                std::fs::write(&args[1], prefs.load().write_buffer_mb.to_string())?;
+                return Ok(());
+            }
+            "--get-effective-write-buffer-mb" => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "--get-effective-write-buffer-mb needs an output file path",
+                )
+                .into());
             }
             "--set-installer-preferences" if args.len() == 3 || args.len() == 5 => {
                 let Some(language) = args[1].to_str().and_then(Lang::from_code) else {
@@ -66,7 +115,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .ok_or_else(|| {
                             std::io::Error::new(
                                 std::io::ErrorKind::InvalidInput,
-                                "RAM write buffer must be between 8 and 256 MB",
+                                format!(
+                                    "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB"
+                                ),
                             )
                         })?;
                     prefs.set_installer_preferences(
@@ -84,11 +135,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let Some(instance) = DesktopInstance::claim().map_err(std::io::Error::other)? else {
+    // A copy restarted with OpenGL waits for the failed one to let go of the single instance.
+    let attempts = if std::env::var_os(telefs_ui::crash::RESTARTED_ENV).is_some() {
+        50
+    } else {
+        1
+    };
+    let mut instance = None;
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        instance = DesktopInstance::claim().map_err(std::io::Error::other)?;
+        if instance.is_some() {
+            break;
+        }
+    }
+    let Some(instance) = instance else {
         return Ok(());
     };
     let pipe_name = default_pipe_name()?;
-    let options = telefs_ui::window::native_options();
+    // Started by Windows at sign-in: stay hidden, with only the tray icon.
+    let background = args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .is_some_and(|arg| arg == telefs_ui::startup::BACKGROUND_ARG);
+    telefs_ui::platform::refresh_autostart_command();
+    let mut options = telefs_ui::window::native_options();
+    options.viewport = options.viewport.with_visible(!background);
+    if on_opengl {
+        options.renderer = eframe::Renderer::Glow;
+    }
 
     eframe::run_native(
         "TeleFS",
@@ -108,8 +185,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let unix_now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_secs() as i64);
-            let model = Model::new(prefs, environment, now, unix_now);
-            Ok(Box::new(DesktopApp::new(model, backend, platform)))
+            let mut model = Model::new(prefs, environment, now, unix_now);
+            model.set_window_visible(!background);
+            Ok(Box::new(DesktopApp::new(
+                model,
+                backend,
+                platform,
+                !background,
+            )))
         }),
     )?;
     Ok(())

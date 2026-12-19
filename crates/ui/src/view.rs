@@ -3,7 +3,7 @@
 //! Rendering translates the model into egui controls and returns user actions. Agent work stays
 //! behind `Controller` and `Backend`; this module never talks to Telegram, WinFsp, or the pipe.
 
-use crate::i18n::{Lang, tr};
+use crate::i18n::tr;
 use crate::model::{
     Action, Busy, Connection, Controller, Dialog, LoginMethod, LoginStep, Model, Page, Screen,
     ToastKind, TrayEntry, WinFsp,
@@ -76,24 +76,7 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
     cache.update_qr(&ctx, model.qr().map(|(url, _)| url));
     let mut actions = Vec::new();
 
-    // First run and Settings have their own language choices; keep the global picker available
-    // on login and the other pages for portable installs.
-    if model.prefs.setup_done && model.page != Page::Settings {
-        let mut language = model.lang();
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_label("Language / Idioma")
-                .selected_text(format!("{} · {}", language.native_name(), language.code()))
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut language, Lang::EnUs, "English (US) · en-US");
-                    ui.selectable_value(&mut language, Lang::PtBr, "Português (Brasil) · pt-BR");
-                });
-        });
-        if language != model.lang() {
-            actions.push(Action::SetLanguage(language));
-        }
-        ui.add_space(theme::space::S);
-    }
-
+    // Language is chosen on the welcome screen and in Settings; there is no global picker bar.
     match model.screen() {
         Screen::Welcome => render_welcome(ui, model, &mut actions),
         Screen::Connecting => render_connection(ui, model, &mut actions, false),
@@ -110,7 +93,41 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
 
 /// A language picker: one button per language, each named in its own language.
 fn language_buttons(ui: &mut egui::Ui, current: crate::i18n::Lang, actions: &mut Vec<Action>) {
+    language_row(ui, current, actions, false);
+}
+
+/// The same picker, centered in its row (welcome screen).
+fn centered_language_buttons(
+    ui: &mut egui::Ui,
+    current: crate::i18n::Lang,
+    actions: &mut Vec<Action>,
+) {
+    language_row(ui, current, actions, true);
+}
+
+fn language_row(
+    ui: &mut egui::Ui,
+    current: crate::i18n::Lang,
+    actions: &mut Vec<Action>,
+    centered: bool,
+) {
     ui.horizontal(|ui| {
+        if centered {
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let padding = ui.spacing().button_padding.x * 2.0;
+            let gaps = ui.spacing().item_spacing.x * (crate::i18n::Lang::ALL.len() - 1) as f32;
+            let buttons: f32 = crate::i18n::Lang::ALL
+                .iter()
+                .map(|lang| {
+                    let text = lang.native_name().to_owned();
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(text, font.clone(), egui::Color32::WHITE);
+                    galley.size().x + padding
+                })
+                .sum();
+            ui.add_space(((ui.available_width() - buttons - gaps) / 2.0).max(0.0));
+        }
         for lang in crate::i18n::Lang::ALL {
             let response = ui.selectable_label(lang == current, lang.native_name());
             response.widget_info(|| {
@@ -171,7 +188,7 @@ fn render_welcome(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             widgets::card(ui, |ui| {
                 widgets::title(ui, "Choose your language", 18.0);
                 ui.add_space(theme::space::S);
-                language_buttons(ui, model.lang(), actions);
+                centered_language_buttons(ui, model.lang(), actions);
                 ui.add_space(theme::space::XS);
                 widgets::small_muted(ui, "You can change this later in Settings.");
             });
@@ -226,6 +243,24 @@ fn render_connection(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>
                         _ => "The local agent is not responding.".to_owned(),
                     };
                     widgets::muted(ui, reason);
+                    if let Some(error) = model.start_error() {
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "Why the agent could not start");
+                        match crate::start_error::friendly(&error.code) {
+                            Some(text) => {
+                                widgets::muted(ui, text);
+                                if !error.detail.is_empty() {
+                                    widgets::small_muted(
+                                        ui,
+                                        format!("{}: {}", crate::i18n::tr("Details"), error.detail),
+                                    );
+                                }
+                            }
+                            None => {
+                                widgets::muted(ui, short_error(&error.detail));
+                            }
+                        }
+                    }
                     ui.add_space(theme::space::M);
                     ui.vertical_centered(|ui| {
                         if widgets::button(
@@ -285,6 +320,18 @@ fn render_login(
     step: LoginStep,
     actions: &mut Vec<Action>,
 ) {
+    egui::Panel::bottom("login_privacy_note")
+        .frame(egui::Frame::NONE)
+        .show_separator_line(false)
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                widgets::small_muted(
+                    ui,
+                    "TeleFS will never ask you to share your Telegram code or password.",
+                );
+                ui.add_space(theme::space::M);
+            });
+        });
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.08).max(20.0));
         widgets::brand_mark(ui, 56.0);
@@ -318,11 +365,6 @@ fn render_login(
                 }
             });
         });
-        ui.add_space(theme::space::L);
-        widgets::small_muted(
-            ui,
-            "TeleFS will never ask you to share your Telegram code or password.",
-        );
     });
 }
 
@@ -461,8 +503,13 @@ fn render_code_step(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Acti
         &mut model.login.code.0,
         "Digits from Telegram",
         true,
-        forms::MAX_CODE,
+        forms::MAX_CODE_PASTE,
     );
+    // A pasted Telegram message keeps only its code.
+    let code = forms::clean_code(&model.login.code.0);
+    if code != model.login.code.0 {
+        model.login.code.0 = code;
+    }
     if let Some(error) = &model.login.error {
         ui.add_space(theme::space::XS);
         error_message(ui, error);
@@ -562,7 +609,7 @@ fn error_message(ui: &mut egui::Ui, message: &str) {
     );
 }
 
-fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
+fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) {
     let palette = *theme::Palette::current(ui.ctx());
     let available = ui.available_size();
     let gaps = theme::space::M + ui.spacing().item_spacing.x * 2.0;
@@ -585,19 +632,39 @@ fn render_main(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     Layout::top_down(Align::Min),
                     |ui| {
                         egui::ScrollArea::vertical()
-                            .id_salt("main-content")
+                            .id_salt(("main-content", model.page))
                             .max_width(content_width)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.add_space(theme::space::L);
-                                match model.page {
-                                    Page::Drives => drives_page(ui, model, actions),
-                                    Page::Transfers => transfers_page(ui, model, actions),
-                                    Page::Backup => backup_page(ui, model, actions),
-                                    Page::Settings => settings_page(ui, model, actions),
-                                    Page::About => about_page(ui, model, actions),
-                                }
-                                ui.add_space(theme::space::XXL);
+                                // A right gutter keeps the cards off the scrollbar.
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin {
+                                        right: theme::space::M as i8,
+                                        ..egui::Margin::ZERO
+                                    })
+                                    .show(ui, |ui| {
+                                        // The uploads page sets its own top padding.
+                                        if model.page != Page::Uploads {
+                                            ui.add_space(theme::space::L);
+                                        }
+                                        match model.page {
+                                            Page::Drives => drives_page(ui, model, actions),
+                                            Page::Uploads => {
+                                                actions.extend(crate::uploads::render(
+                                                    ui,
+                                                    &mut model.uploads,
+                                                    &model.drives,
+                                                    model.unix_now.saturating_mul(1_000),
+                                                ));
+                                                ui.add_space(theme::space::XL);
+                                                transfer_cards(ui, model, actions);
+                                            }
+                                            Page::Backup => backup_page(ui, model, actions),
+                                            Page::Settings => settings_page(ui, model, actions),
+                                            Page::About => about_page(ui, model, actions),
+                                        }
+                                        ui.add_space(theme::space::XXL);
+                                    });
                             });
                     },
                 );
@@ -746,7 +813,7 @@ fn render_sidebar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>, h
 fn page_icon(page: Page) -> &'static str {
     match page {
         Page::Drives => widgets::icon::DRIVE,
-        Page::Transfers => widgets::icon::UPLOAD,
+        Page::Uploads => widgets::icon::UPLOAD,
         Page::Backup => widgets::icon::HISTORY,
         Page::Settings => widgets::icon::SETTINGS,
         Page::About => widgets::icon::INFO,
@@ -1099,7 +1166,7 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 ui,
                 widgets::Kind::Danger,
                 Some(widgets::icon::DELETE),
-                "Remove",
+                "Remove from this PC",
                 !busy,
             )
             .clicked()
@@ -1113,12 +1180,8 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
     });
 }
 
-fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
-    page_heading(
-        ui,
-        "Transfers",
-        "See staged changes, remote confirmations, retries, and recovered files.",
-    );
+/// Per-drive transfer and disk-write cards, shown under the uploads screen on the same page.
+fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     let total = model.total_transfers();
     let card_width = summary_card_width(ui, 3);
     ui.with_layout(
@@ -1188,36 +1251,44 @@ fn transfers_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     },
                 );
             });
-            ui.add_space(theme::space::S);
-            ui.horizontal_wrapped(|ui| {
-                metric_inline(ui, "Staged", stats.staged.to_string());
-                metric_inline(ui, "Queued", stats.queued.to_string());
-                metric_inline(ui, "Uploading", stats.uploading.to_string());
-                metric_inline(ui, "Retry count", stats.retries.to_string());
-                metric_inline(ui, "Confirmed", format::bytes(stats.confirmed_bytes));
-                metric_inline(
+            ui.add_space(theme::space::M);
+            block(ui, "Uploads", |ui| {
+                metric_grid(
                     ui,
-                    "Failed",
-                    format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes)),
+                    &[
+                        ("Staged", stats.staged.to_string()),
+                        ("Queued", stats.queued.to_string()),
+                        ("Uploading", stats.uploading.to_string()),
+                        ("Retry count", stats.retries.to_string()),
+                        ("Confirmed", format::bytes(stats.confirmed_bytes)),
+                        (
+                            "Failed",
+                            format!("{} · {}", stats.failed, format::bytes(stats.failed_bytes)),
+                        ),
+                    ],
                 );
             });
-            ui.add_space(theme::space::S);
-            ui.horizontal_wrapped(|ui| {
-                metric_inline(
+            ui.add_space(theme::space::M);
+            block(ui, "Disk writes", |ui| {
+                metric_grid(
                     ui,
-                    "Written to disk (estimate)",
-                    format::bytes(stats.local_write_staging_bytes),
+                    &[
+                        (
+                            "Written to disk (estimate)",
+                            format::bytes(stats.local_write_staging_bytes),
+                        ),
+                        (
+                            "Written for the read cache (estimate)",
+                            format::bytes(stats.local_write_read_cache_bytes),
+                        ),
+                    ],
                 );
-                metric_inline(
+                ui.add_space(theme::space::S);
+                widgets::small_muted(
                     ui,
-                    "Written for the read cache (estimate)",
-                    format::bytes(stats.local_write_read_cache_bytes),
+                    "An estimate of what TeleFS asked Windows to write for uploads and the read cache. It does not measure real SSD wear.",
                 );
             });
-            widgets::small_muted(
-                ui,
-                "An estimate of what TeleFS asked Windows to write for uploads and the read cache. It does not measure real SSD wear.",
-            );
             if stats.uploading > 0 || stats.pending_bytes > 0 {
                 ui.add_space(theme::space::S);
                 ui.horizontal(|ui| {
@@ -1318,6 +1389,54 @@ fn metric_inline(ui: &mut egui::Ui, label: &str, value: String) {
         widgets::title(ui, &value, 15.0);
     });
     ui.add_space(theme::space::M);
+}
+
+/// Minimum width of a metric tile; the grid fits as many equal columns as the width allows.
+const TILE_MIN_WIDTH: f32 = 150.0;
+
+/// A rounded block inside a card: raised fill, theme border, a small muted heading on top.
+fn block(ui: &mut egui::Ui, heading: &str, add: impl FnOnce(&mut egui::Ui)) {
+    let p = *theme::Palette::current(ui.ctx());
+    egui::Frame::new()
+        .fill(p.surface_alt)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+        .inner_margin(egui::Margin::same(theme::space::M as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            widgets::small_muted(ui, heading);
+            ui.add_space(theme::space::S);
+            add(ui);
+        });
+}
+
+/// Metrics as equal-width tiles in a wrapping grid, so values never touch each other.
+fn metric_grid(ui: &mut egui::Ui, metrics: &[(&str, String)]) {
+    let gap = theme::space::S;
+    let width = ui.available_width();
+    let columns =
+        (((width + gap) / (TILE_MIN_WIDTH + gap)).floor() as usize).clamp(1, metrics.len().max(1));
+    let tile = (width - gap * (columns - 1) as f32) / columns as f32;
+    let p = *theme::Palette::current(ui.ctx());
+    let margin = theme::space::S;
+    ui.spacing_mut().item_spacing = vec2(gap, gap);
+    for row in metrics.chunks(columns) {
+        ui.horizontal(|ui| {
+            for (label, value) in row {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(egui::CornerRadius::same(theme::RADIUS))
+                    .inner_margin(egui::Margin::same(margin as i8))
+                    .show(ui, |ui| {
+                        // the frame adds its margin and the 1 px border on both sides
+                        ui.set_width(tile - 2.0 * (margin + 1.0));
+                        widgets::small_muted(ui, *label);
+                        widgets::title(ui, value, 15.0);
+                    });
+            }
+        });
+    }
 }
 
 fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
@@ -1423,7 +1542,9 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
                 widgets::small_muted(ui, tf!("{} selected", model.selected_import_chats.len()));
             });
+            // About five rows stay visible even low on the page (the page scrolls instead).
             egui::ScrollArea::vertical()
+                .min_scrolled_height(200.0)
                 .max_height(220.0)
                 .show(ui, |ui| {
                     for chat in &filtered {
@@ -1517,15 +1638,34 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 if documents.is_empty() {
                     widgets::small_muted(ui, "No remote documents were returned for this chat.");
                 } else {
-                    for document in documents {
-                        ui.horizontal(|ui| {
-                            widgets::muted(ui, &document.name);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                widgets::small_muted(ui, format::bytes(document.size));
-                            });
-                        });
+                    if model.chat_documents_truncated.contains(&id) {
+                        widgets::small_muted(
+                            ui,
+                            tf!("Showing the {} most recent files.", documents.len()),
+                        );
                     }
+                    // Only the rows in view are laid out, so a chat with thousands of files
+                    // stays smooth.
+                    let row_height =
+                        ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+                    egui::ScrollArea::vertical()
+                        .id_salt(("chat-files", id))
+                        .max_height(320.0)
+                        .show_rows(ui, row_height, documents.len(), |ui, rows| {
+                            for document in &documents[rows] {
+                                ui.horizontal(|ui| {
+                                    widgets::muted(ui, &document.name);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        widgets::small_muted(ui, format::bytes(document.size));
+                                    });
+                                });
+                            }
+                        });
                 }
+            }
+            if let Some(error) = model.chat_documents_error.get(&id) {
+                ui.add_space(theme::space::S);
+                error_message(ui, error);
             }
         });
         ui.add_space(theme::space::S);
@@ -1948,6 +2088,11 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     .color(palette.danger),
                 );
                 ui.label(tr("Uses up to 1 MB of memory per active upload."));
+                if mode == telefs_ipc::protocol::WriteMode::SaferPowerLoss {
+                    ui.label(tr(
+                        "People with a hard disk can use this: it does not wear out the disk, the only possible downside is slower copies :)",
+                    ));
+                }
             });
             ui.add_space(theme::space::S);
             ui.label(tr(
@@ -1958,7 +2103,9 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 egui::ComboBox::from_label(tr("RAM buffer limit"))
                     .selected_text(format!("{buffer_limit_mb} MB"))
                     .show_ui(ui, |ui| {
-                        for mb in [8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024] {
+                        for mb in crate::settings::write_buffer_choices(
+                            telefs_ipc::write_buffer::machine_cap_mb(),
+                        ) {
                             ui.selectable_value(
                                 &mut buffer_limit_mb,
                                 mb,
@@ -1966,10 +2113,11 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                             );
                         }
                     });
-                if model.prefs.write_buffer_mb >= 1024 {
+                if model.prefs.write_buffer_mb >= 2048 {
                     ui.label(
-                        egui::RichText::new(tr(
-                            "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit.",
+                        egui::RichText::new(tf!(
+                            "This uses {} GB of memory. If the computer gets slow, pick a smaller limit.",
+                            model.prefs.write_buffer_mb / 1024
                         ))
                         .color(palette.danger)
                         .strong(),
@@ -2171,6 +2319,9 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 {
                     actions.push(Action::CopyLogs);
                 }
+                if model.log_copy_confirmation_visible() {
+                    widgets::small_muted(ui, "Copied");
+                }
             });
         });
         ui.add_space(theme::space::S);
@@ -2233,16 +2384,29 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                 });
             });
             ui.add_space(theme::space::M);
-            egui::ScrollArea::vertical().max_height(620.0).show(ui, |ui| {
+            // As tall as the content, up to the window minus the frame, title and a margin; it
+            // scrolls only when the window is really too small.
+            let body_height = (ctx.content_rect().height() - 160.0).clamp(160.0, 620.0);
+            egui::ScrollArea::vertical()
+                .max_height(body_height)
+                .min_scrolled_height(body_height)
+                .show(ui, |ui| {
                 match dialog {
                     Dialog::AddDrive(form) => add_drive_dialog(ui, form, &free_letters, busy, actions),
                     Dialog::RemoveDrive { name, .. } => {
                         widgets::muted(ui, tf!("Remove {} from this computer?", name));
                         ui.add_space(theme::space::S);
-                        widgets::small_muted(ui, "Only the local drive registration is removed. Cached or unconfirmed files are preserved, and remote Telegram messages are not deleted.");
+                        widgets::small_muted(ui, "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.");
                         dialog_buttons(ui, actions, Action::ConfirmRemove, "Remove drive", busy, true);
                     }
+                    Dialog::ClearCache { name, .. } => {
+                        widgets::muted(ui, tf!("Clear the cache of {}?", name));
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.");
+                        dialog_buttons(ui, actions, Action::ConfirmClearCache, "Clear cache", busy, true);
+                    }
                     Dialog::DriveSettings {
+                        drive,
                         cache_gb,
                         read_cache,
                         cache_dir,
@@ -2252,6 +2416,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         widgets::muted(ui, "Choose the maximum local cache size for this drive.");
                         ui.add_space(theme::space::M);
                         ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text(tr("Local cache size")).suffix(" GB"));
+                        widgets::small_muted(ui, CACHE_EXPLAINED);
                         widgets::small_muted(ui, "Dirty data waiting for remote confirmation is never evicted silently.");
                         ui.add_space(theme::space::S);
                         ui.add_enabled_ui(!drive_settings_mounted, |ui| {
@@ -2278,6 +2443,13 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 ui,
                                 "The drive must be unmounted before changing read-cache settings.",
                             );
+                        }
+                        if drive_settings_mounted {
+                            ui.add_space(theme::space::S);
+                            if widgets::button(ui, widgets::Kind::Ghost, None, "Clear cache", !busy).clicked() {
+                                actions.push(Action::AskClearCache(drive.clone()));
+                            }
+                            widgets::small_muted(ui, "Frees the files kept for reading. Files still waiting to upload are kept.");
                         }
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save cache settings", busy, false);
@@ -2415,6 +2587,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         });
 }
 
+/// What the local cache is and what it costs, shown wherever its size is chosen.
+const CACHE_EXPLAINED: &str = "The cache keeps the files you have already opened on this disk, so opening them again does not download them. It only grows as you open files, up to this size. It writes to the disk: to spare an SSD, choose a folder on a hard drive or turn the read cache off in the drive's cache settings.";
+
 fn add_drive_dialog(
     ui: &mut egui::Ui,
     form: &mut forms::AddDriveForm,
@@ -2509,16 +2684,17 @@ fn add_drive_dialog(
     }
     ui.add_space(theme::space::S);
     ui.horizontal(|ui| {
-        ui.label(tr("Local cache size"));
+        let label = ui.label(tr("Local cache size"));
         ui.add(
             egui::Slider::new(
                 &mut form.cache_gb,
                 *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
             )
-            .text(tr("Local cache size"))
             .suffix(" GB"),
-        );
+        )
+        .labelled_by(label.id);
     });
+    widgets::small_muted(ui, CACHE_EXPLAINED);
     ui.checkbox(
         &mut form.auto_mount,
         tr("Mount automatically when the agent starts"),
@@ -2565,6 +2741,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
     match dialog {
         Dialog::AddDrive(_) => "Add a drive",
         Dialog::RemoveDrive { .. } => "Remove drive",
+        Dialog::ClearCache { .. } => "Clear cache",
         Dialog::DriveSettings { .. } => "Drive settings",
         Dialog::Unlock { .. } => "Unlock drive",
         Dialog::EnableEncryption { .. } => "Enable encryption",
@@ -2582,6 +2759,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
     let key = match dialog {
         Dialog::AddDrive(_) => Busy::AddDrive,
         Dialog::RemoveDrive { drive, .. }
+        | Dialog::ClearCache { drive, .. }
         | Dialog::DriveSettings { drive, .. }
         | Dialog::Unlock { drive, .. }
         | Dialog::EnableEncryption { drive, .. }
@@ -2676,21 +2854,30 @@ pub struct DesktopApp {
     platform: PlatformRuntime,
     cache: ViewCache,
     tray_entries: Vec<TrayEntry>,
+    first_frame: crate::window::FirstFrameVisibility,
 }
 
 impl DesktopApp {
-    pub fn new(model: Model, backend: WorkerBackend, platform: PlatformRuntime) -> Self {
+    pub fn new(
+        model: Model,
+        backend: WorkerBackend,
+        platform: PlatformRuntime,
+        start_visible: bool,
+    ) -> Self {
         Self {
             controller: Controller::new(model, backend),
             platform,
             cache: ViewCache::default(),
             tray_entries: Vec::new(),
+            first_frame: crate::window::FirstFrameVisibility::new(start_visible),
         }
     }
 }
 
 impl eframe::App for DesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // First, so that a show this pass asks for (a tray Show) is queued after the hide.
+        self.first_frame.apply(ui.ctx());
         if self.platform.shutdown_requested() && !self.controller.model.quitting {
             self.controller.model.quit_for_update();
         }
@@ -2738,6 +2925,7 @@ impl eframe::App for DesktopApp {
                 self.controller.backend.retry_now();
                 continue;
             }
+            let copying_logs = matches!(effect, crate::model::Effect::CopyText(_));
             let what = effect_name(&effect);
             let turned_off = effect == crate::model::Effect::DisableAutostart;
             let autostart_changed = turned_off
@@ -2754,7 +2942,12 @@ impl eframe::App for DesktopApp {
                         self.controller.model.autostart_off_checked(still_on);
                     }
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if copying_logs {
+                        self.controller.model.log_copy_succeeded();
+                        ctx.request_repaint();
+                    }
+                }
                 Err(error) => {
                     if autostart_changed {
                         self.controller
@@ -2808,10 +3001,10 @@ fn shortcut_page(key: egui::Key, modifiers: egui::Modifiers) -> Option<Page> {
     }
     match key {
         egui::Key::Num1 => Some(Page::Drives),
-        egui::Key::Num2 => Some(Page::Transfers),
         egui::Key::Num3 => Some(Page::Backup),
         egui::Key::Num4 => Some(Page::Settings),
         egui::Key::Num5 => Some(Page::About),
+        egui::Key::Num6 => Some(Page::Uploads),
         _ => None,
     }
 }
@@ -2819,6 +3012,7 @@ fn shortcut_page(key: egui::Key, modifiers: egui::Modifiers) -> Option<Page> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::Lang;
     use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
     use telefs_ipc::protocol::{
         AuthInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -2849,31 +3043,28 @@ mod tests {
     }
 
     #[test]
-    fn portable_language_choice_is_available_before_sign_in() {
+    fn no_language_bar_sits_above_the_app() {
         let mut state = logged_in_ui();
         state.model.connection = Connection::Offline {
             reason: "The local agent is not responding.".into(),
         };
         state.model.prefs.lang = Some(Lang::EnUs);
-        let mut harness = harness_for(state, vec2(860.0, 620.0));
+        let harness = harness_for(state, vec2(860.0, 620.0));
+        assert!(harness.query_by_label("Language / Idioma").is_none());
+    }
 
-        let language = harness.get_by_label("Language / Idioma");
-        assert!(
-            language.rect().right() <= harness.ctx.content_rect().right(),
-            "language selector extends past the portable login window"
-        );
-        language.click();
-        harness.run();
-        harness.get_by_label("Português (Brasil) · pt-BR").click();
-        harness.run();
+    #[test]
+    fn successful_log_copy_shows_the_portuguese_confirmation_next_to_its_button() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::About;
+        state.model.logs = vec!["synthetic diagnostic".into()];
+        state.model.prefs.lang = Some(Lang::PtBr);
+        state.model.log_copy_succeeded();
 
-        assert_eq!(harness.state().model.prefs.lang, Some(Lang::PtBr));
-        assert!(
-            harness
-                .state()
-                .actions
-                .contains(&Action::SetLanguage(Lang::PtBr))
-        );
+        let harness = harness_for(state, vec2(1_080.0, 900.0));
+        let copy = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Copiar o log");
+        let copied = harness.get_by_label("Copiado");
+        assert!(copied.rect().center().distance(copy.rect().center()) < 220.0);
     }
 
     fn qr_login_ui() -> TestUi {
@@ -2904,21 +3095,26 @@ mod tests {
         };
         let expected = [
             Page::Drives,
-            Page::Transfers,
             Page::Backup,
             Page::Settings,
             Page::About,
+            Page::Uploads,
         ];
         let keys = [
             egui::Key::Num1,
-            egui::Key::Num2,
             egui::Key::Num3,
             egui::Key::Num4,
             egui::Key::Num5,
+            egui::Key::Num6,
         ];
         for (key, page) in keys.into_iter().zip(expected) {
             assert_eq!(shortcut_page(key, control), Some(page));
         }
+        assert_eq!(
+            shortcut_page(egui::Key::Num2, control),
+            None,
+            "the merged uploads page has no second shortcut"
+        );
         assert_eq!(shortcut_page(egui::Key::Num1, Default::default()), None);
         assert_eq!(
             shortcut_page(
@@ -2966,15 +3162,15 @@ mod tests {
                     break;
                 }
             }
-            if focused_page == Some(Page::Transfers) {
+            if focused_page == Some(Page::Backup) {
                 break;
             }
         }
-        assert_eq!(focused_page, Some(Page::Transfers));
+        assert_eq!(focused_page, Some(Page::Backup));
 
         harness.key_press(egui::Key::Enter);
         harness.run();
-        assert_eq!(harness.state().model.page, Page::Transfers);
+        assert_eq!(harness.state().model.page, Page::Backup);
     }
 
     #[test]
@@ -3092,6 +3288,38 @@ mod tests {
         harness.state_mut().model.auth = Some(AuthInfo::PasswordRequired { hint: None });
         harness.run();
         harness.get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Telegram password");
+    }
+
+    #[test]
+    fn pasting_the_telegram_message_fills_in_the_sign_in_code() {
+        let mut state = qr_login_ui();
+        state.model.auth = Some(AuthInfo::CodeSent);
+        let mut harness = Harness::builder()
+            .with_size(vec2(860.0, 900.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    for action in actions {
+                        state.actions.push(action.clone());
+                        state.model.act(action);
+                    }
+                },
+                state,
+            );
+        harness.run();
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::PasswordInput, "Sign-in code")
+            .click();
+        harness.run();
+        harness.event(egui::Event::Paste(
+            "Login code: 52814. Do not give this code to anyone, even if they say they are from Telegram!"
+                .into(),
+        ));
+        harness.run();
+        assert_eq!(harness.state().model.login.code.0, "52814");
     }
 
     #[test]
@@ -3574,6 +3802,135 @@ mod tests {
         );
     }
 
+    /// The chat list showed about two rows and the first one sat half under the button bar.
+    #[test]
+    fn the_chat_import_list_shows_about_five_rows_clear_of_the_buttons() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.available_chats = (0..10)
+            .map(|i| ChatInfo {
+                id: -1000 - i,
+                title: format!("Chat number {i}"),
+                kind: ChatKind::Channel,
+            })
+            .collect();
+        let harness = harness_for(state, vec2(860.0, 560.0));
+        let buttons = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Select visible")
+            .rect();
+        let import = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chats")
+            .rect();
+        let visible: Vec<_> = harness
+            .query_all_by_role(egui::accesskit::Role::CheckBox)
+            .map(|row| row.rect())
+            .filter(|r| r.top() >= buttons.bottom() && r.bottom() <= import.top())
+            .collect();
+        assert!(
+            visible.len() >= 5,
+            "only {} rows fit between the buttons: {visible:?}",
+            visible.len()
+        );
+    }
+
+    /// Each sidebar page keeps its own scroll position.
+    #[test]
+    fn every_page_keeps_its_own_scroll_position() {
+        const SETTINGS: &str = "Choose how TeleFS starts and how the window looks and behaves.";
+        const BACKUP: &str = "Keep a restorable catalog, import selected conversations, and route folders to channels.";
+        fn top(h: &Harness<'static, TestUi>, label: &str) -> f32 {
+            h.get_by_label(label).rect().top()
+        }
+        fn scroll(h: &mut Harness<'static, TestUi>, dy: f32) {
+            h.hover_at(egui::pos2(600.0, 300.0));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, -dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run_steps(5);
+        }
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        let mut harness = harness_for(state, vec2(860.0, 420.0));
+        let settings_top = top(&harness, SETTINGS);
+        scroll(&mut harness, 150.0);
+        let settings_scrolled = top(&harness, SETTINGS);
+        assert!(
+            settings_scrolled < settings_top - 50.0,
+            "Settings did not scroll"
+        );
+
+        harness.state_mut().model.page = Page::Backup;
+        harness.run_steps(5);
+        let backup_top = top(&harness, BACKUP);
+        assert!(
+            (backup_top - settings_top).abs() < 2.0,
+            "Backup opened scrolled: {backup_top} vs {settings_top}"
+        );
+        scroll(&mut harness, 60.0);
+
+        harness.state_mut().model.page = Page::Settings;
+        harness.run_steps(5);
+        assert!(
+            (top(&harness, SETTINGS) - settings_scrolled).abs() < 2.0,
+            "Settings lost its scroll position"
+        );
+    }
+
+    /// Dialogs size to their content: nothing is clipped while the window is tall enough.
+    #[test]
+    fn the_encryption_dialog_shows_its_fields_and_button_inside_the_frame() {
+        let mut state = logged_in_ui();
+        state.model.dialog = Some(Dialog::EnableEncryption {
+            drive: "drive-1".into(),
+            password: crate::model::SecretText::default(),
+            confirm: crate::model::SecretText::default(),
+            understood: false,
+            error: None,
+        });
+        let harness = harness_for(state, vec2(1_080.0, 760.0));
+        let close = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Close dialog")
+            .rect();
+        let mut frames = Vec::new();
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::epaint::Shape::Rect(r)
+                    if r.corner_radius == egui::CornerRadius::same(theme::CARD_RADIUS) =>
+                {
+                    out.push(r.rect)
+                }
+                _ => {}
+            }
+        }
+        for clipped in &harness.output().shapes {
+            walk(&clipped.shape, &mut frames);
+        }
+        let frame = frames
+            .into_iter()
+            .filter(|r| r.width() >= 460.0 && r.contains(close.center()))
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+            .expect("dialog frame");
+        for (role, label) in [
+            (
+                egui::accesskit::Role::PasswordInput,
+                "New encryption password",
+            ),
+            (egui::accesskit::Role::PasswordInput, "Confirm password"),
+            (egui::accesskit::Role::Button, "Enable encryption"),
+        ] {
+            let rect = harness.get_by_role_and_label(role, label).rect();
+            assert!(
+                frame.contains_rect(rect),
+                "{label} is clipped: {rect:?} outside the dialog {frame:?}"
+            );
+        }
+    }
+
     #[test]
     fn conversation_list_error_has_an_accessible_retry_action() {
         let mut state = logged_in_ui();
@@ -3603,6 +3960,58 @@ mod tests {
         harness.run();
         assert!(harness.state().actions.contains(&Action::RefreshSyncData));
         assert!(harness.state().model.is_busy(&Busy::AvailableChats));
+    }
+
+    #[test]
+    fn a_failed_file_listing_is_explained_under_the_imported_chat() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.imported_chats = vec![ImportedChatInfo {
+            id: -1001,
+            title: "Archive channel".into(),
+            kind: ChatKind::Channel,
+        }];
+        state.model.chat_documents_error.insert(
+            -1001,
+            "Telegram is limiting requests right now. Try again in a few minutes.".into(),
+        );
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.run();
+
+        harness
+            .get_by_label("Telegram is limiting requests right now. Try again in a few minutes.");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "List remote files");
+    }
+
+    #[test]
+    fn a_long_listing_says_it_shows_the_newest_files_and_only_lays_out_the_visible_rows() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.imported_chats = vec![ImportedChatInfo {
+            id: -1001,
+            title: "Archive channel".into(),
+            kind: ChatKind::Channel,
+        }];
+        state.model.chat_documents.insert(
+            -1001,
+            (0..2000)
+                .map(|index| ChatDocumentInfo {
+                    message_id: 2000 - index,
+                    name: format!("file-{index:04}.bin"),
+                    size: 1,
+                })
+                .collect(),
+        );
+        state.model.chat_documents_truncated.insert(-1001);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.run();
+
+        harness.get_by_label("Showing the 2000 most recent files.");
+        harness.get_by_label("file-0000.bin");
+        assert!(
+            harness.query_by_label("file-1999.bin").is_none(),
+            "rows far out of view must not be laid out"
+        );
     }
 
     fn harness_for(state: TestUi, size: egui::Vec2) -> Harness<'static, TestUi> {
@@ -3678,6 +4087,60 @@ mod tests {
         );
     }
 
+    /// The privacy note is a footer: pinned to the bottom of the window and centered.
+    #[test]
+    fn the_sign_in_privacy_note_is_pinned_to_the_bottom_and_centered() {
+        let mut state = logged_in_ui();
+        state.model.auth = Some(AuthInfo::LoggedOut);
+        let harness = harness_for(state, vec2(860.0, 620.0));
+        let note = harness
+            .get_by_label("TeleFS will never ask you to share your Telegram code or password.");
+        let rect = note.rect();
+        assert!(
+            620.0 - rect.bottom() < 40.0,
+            "the note floats above the bottom: {rect:?}"
+        );
+        assert!(
+            (rect.center().x - 430.0).abs() < 2.0,
+            "not centered: {rect:?}"
+        );
+    }
+
+    fn card_rights(shapes: &[egui::epaint::ClippedShape]) -> Vec<f32> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<f32>) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                egui::epaint::Shape::Rect(r)
+                    if r.corner_radius == egui::CornerRadius::same(theme::CARD_RADIUS)
+                        && r.rect.width() > 300.0 =>
+                {
+                    out.push(r.rect.right());
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+
+    /// Cards must not touch the scrollbar / window edge: the right side has a gutter like the left.
+    #[test]
+    fn main_page_cards_keep_a_gutter_before_the_scrollbar() {
+        let mut state = logged_in_ui();
+        state.model.drives = (0..8)
+            .map(|i| sample_drive(&format!("d{i}"), DriveState::Mounted))
+            .collect();
+        let harness = harness_for(state, vec2(1_280.0, 600.0));
+        let rights = card_rights(&harness.output().shapes);
+        assert!(!rights.is_empty(), "no drive card was painted");
+        let max = rights.into_iter().fold(0.0, f32::max);
+        assert!(
+            max <= 1_280.0 - theme::space::M - 10.0,
+            "the cards reach the scrollbar: right edge at {max}"
+        );
+    }
+
     /// The three summary cards were laid out inside a wrapped row where the first card took the
     /// whole row, so the others were pushed far below as empty space.
     #[test]
@@ -3699,6 +4162,14 @@ mod tests {
         assert!(pending.right() <= 1_280.0);
     }
 
+    #[test]
+    fn the_remove_button_says_it_only_removes_the_drive_from_this_pc() {
+        let mut state = pt(logged_in_ui());
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        let harness = harness_for(state, vec2(1_080.0, 700.0));
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Remover deste PC");
+    }
+
     /// At the minimum window width nothing on a drive card may run past the window edge.
     #[test]
     fn drive_card_actions_stay_inside_a_narrow_window() {
@@ -3706,7 +4177,7 @@ mod tests {
             let mut state = logged_in_ui();
             state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
             let harness = harness_for(state, vec2(width, 700.0));
-            for name in ["Drive settings", "Remove"] {
+            for name in ["Drive settings", "Remove from this PC"] {
                 let button = harness.get_by_role_and_label(egui::accesskit::Role::Button, name);
                 assert!(
                     button.rect().right() <= width - 8.0,
@@ -3734,7 +4205,7 @@ mod tests {
     #[test]
     fn transfer_summary_does_not_repeat_the_byte_unit() {
         let mut state = logged_in_ui();
-        state.model.page = Page::Transfers;
+        state.model.page = Page::Uploads;
         state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
         state.model.transfers.insert(
             "a".into(),
@@ -3758,7 +4229,7 @@ mod tests {
     #[test]
     fn transfers_show_the_local_disk_writes_as_an_estimate() {
         let mut state = pt(logged_in_ui());
-        state.model.page = Page::Transfers;
+        state.model.page = Page::Uploads;
         state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
         state.model.transfers.insert(
             "a".into(),
@@ -3772,6 +4243,125 @@ mod tests {
         harness.get_by_label_contains("Gravado no disco (estimativa)");
         harness.get_by_label_contains("2.5 GB");
         harness.get_by_label_contains("700.0 MB");
+    }
+
+    /// Rounded rectangles of the theme radius painted with `fill`.
+    fn tile_rects(shapes: &[egui::epaint::ClippedShape], fill: Color32) -> Vec<egui::Rect> {
+        fn walk(shape: &egui::epaint::Shape, fill: Color32, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, fill, out)),
+                egui::epaint::Shape::Rect(r)
+                    if r.fill == fill
+                        && r.corner_radius == egui::CornerRadius::same(theme::RADIUS) =>
+                {
+                    out.push(r.rect)
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, fill, &mut out));
+        out
+    }
+
+    fn transfer_card_harness(width: f32) -> Harness<'static, TestUi> {
+        let mut state = pt(logged_in_ui());
+        state.model.page = Page::Uploads;
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        // The uploads screen sits above the transfer cards, so the window is taller than before.
+        harness_for(state, vec2(width, 2_200.0))
+    }
+
+    /// The per-drive transfer card is divided into two blocks (uploads, disk writes), each with
+    /// its heading, a gap between them.
+    #[test]
+    fn the_transfer_card_is_divided_into_separate_blocks() {
+        for width in [860.0, 1_280.0] {
+            let harness = transfer_card_harness(width);
+            let palette = *theme::Palette::current(&harness.ctx);
+            // The uploads screen above the card has its own tiles, so the two transfer blocks are
+            // the ones that hold their headings.
+            let shapes = tile_rects(&harness.output().shapes, palette.surface_alt);
+            let disk_heading = harness.get_by_label("Gravação no disco").rect();
+            let retries = harness.get_by_label_contains("Tentativas").rect();
+            let disk = *shapes
+                .iter()
+                .find(|block| block.contains_rect(disk_heading))
+                .expect("the disk-writes block");
+            let up = *shapes
+                .iter()
+                .find(|block| block.contains_rect(retries))
+                .expect("the uploads block");
+            let blocks = [up, disk];
+            assert!(
+                disk.top() - up.bottom() >= theme::space::M,
+                "{width}: the blocks touch: {up:?} {disk:?}"
+            );
+            assert!(
+                harness
+                    .query_all_by_label("Envios")
+                    .any(|node| up.contains_rect(node.rect())),
+                "{width}: the uploads heading is not in its block"
+            );
+            assert!(disk.contains_rect(disk_heading));
+            let written = harness
+                .get_by_label_contains("Gravado no disco (estimativa)")
+                .rect();
+            assert!(disk.contains_rect(written), "{width}: {written:?} {disk:?}");
+            for block in blocks {
+                assert!(block.right() <= width, "{width}: overflow {block:?}");
+            }
+        }
+    }
+
+    /// Every metric sits in its own tile; tiles never overlap or touch.
+    #[test]
+    fn every_transfer_metric_has_its_own_tile() {
+        for width in [860.0, 1_280.0] {
+            let harness = transfer_card_harness(width);
+            let palette = *theme::Palette::current(&harness.ctx);
+            // the sidebar and the left-aligned recovery button have their own rounded buttons
+            let tiles: Vec<_> = tile_rects(&harness.output().shapes, palette.surface)
+                .into_iter()
+                .filter(|t| t.left() > 270.0)
+                .collect();
+            assert_eq!(tiles.len(), 8, "{width}: {tiles:?}");
+            for (n, a) in tiles.iter().enumerate() {
+                assert!(a.right() <= width, "{width}: overflow {a:?}");
+                for b in &tiles[n + 1..] {
+                    assert!(
+                        !a.expand(1.0).intersects(*b),
+                        "{width}: tiles touch or overlap: {a:?} {b:?}"
+                    );
+                }
+            }
+            for label in [
+                "Em espera",
+                "Na fila",
+                "Enviando",
+                "Tentativas",
+                "Confirmados",
+                "Com falha",
+                "Gravado no disco (estimativa)",
+                "Gravado para o cache de leitura (estimativa)",
+            ] {
+                // "Na fila" also labels the activity card above, so only the label inside a
+                // transfer tile is checked.
+                let inside: Vec<_> = harness
+                    .query_all_by_label_contains(label)
+                    .map(|node| node.rect())
+                    .filter(|rect| tiles.iter().any(|t| t.contains_rect(*rect)))
+                    .collect();
+                assert_eq!(inside.len(), 1, "{width}: {label} inside tiles: {inside:?}");
+                let holders = tiles.iter().filter(|t| t.contains_rect(inside[0])).count();
+                assert_eq!(holders, 1, "{width}: {label} {inside:?} in {holders} tiles");
+            }
+            let widths: Vec<f32> = tiles[..6].iter().map(|t| t.width().round()).collect();
+            assert!(
+                widths.windows(2).all(|w| (w[0] - w[1]).abs() <= 1.0),
+                "{width}: upload tiles differ in width: {widths:?}"
+            );
+        }
     }
 
     /// Zoomed in or in a short window the sidebar ran off the bottom and "Sign out" could not be
@@ -3887,9 +4477,49 @@ mod tests {
         state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
         let harness = harness_for(state, vec2(1_080.0, 900.0));
         harness.get_by_label("Adicionar drive");
-        harness.get_by_label("Transferências");
+        harness.get_by_label("Envios");
         harness.get_by_label("Abrir no Explorer");
         assert_eq!(harness.query_all_by_label("Add drive").count(), 0);
+    }
+
+    #[test]
+    fn the_cache_size_is_explained_where_it_is_chosen() {
+        let mut state = pt(logged_in_ui());
+        state.model.env.free_letters = vec!['D', 'U'];
+        state.model.dialog = Some(Dialog::AddDrive(crate::forms::AddDriveForm::new(&[
+            'D', 'U',
+        ])));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains("O cache guarda no disco os arquivos que você já abriu");
+        harness.get_by_label_contains("para poupar um SSD");
+
+        let mut state = pt(logged_in_ui());
+        state.model.page = Page::Settings;
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configurar o cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_label_contains("O cache guarda no disco os arquivos que você já abriu");
+    }
+
+    #[test]
+    fn the_new_drive_form_names_the_cache_size_once() {
+        let mut state = pt(logged_in_ui());
+        state.model.env.free_letters = vec!['D', 'U'];
+        state.model.dialog = Some(Dialog::AddDrive(crate::forms::AddDriveForm::new(&[
+            'D', 'U',
+        ])));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        assert_eq!(
+            harness
+                .query_all_by_role_and_label(egui::accesskit::Role::Label, "Tamanho do cache local")
+                .count(),
+            1,
+            "the cache size label is shown twice"
+        );
+        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Tamanho do cache local");
     }
 
     #[test]
@@ -4018,7 +4648,7 @@ mod tests {
     }
 
     #[test]
-    fn a_1024_mb_ram_buffer_is_offered_and_warns_that_it_uses_1_gb() {
+    fn a_1024_mb_ram_buffer_is_offered_and_a_2_gb_one_warns_about_the_memory_it_uses() {
         let mut state = logged_in_ui();
         state.model.page = Page::Settings;
         state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
@@ -4053,8 +4683,56 @@ mod tests {
                     "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit."
                 )
                 .count(),
-            1
+            0,
+            "1 GiB is the default and needs no warning"
         );
+
+        if telefs_ipc::write_buffer::machine_cap_mb() >= 2048 {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Settings;
+            state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+            state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+            state.model.prefs.write_buffer_mb = 2048;
+            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+            assert_eq!(
+                harness
+                    .query_all_by_label(
+                        "This uses 2 GB of memory. If the computer gets slow, pick a smaller limit."
+                    )
+                    .count(),
+                1
+            );
+        }
+    }
+
+    /// The note for people with a hard disk shows only when the disk mode is the one picked.
+    #[test]
+    fn the_hard_disk_note_shows_only_for_the_disk_mode() {
+        const NOTE_PT: &str = "Usuários com HD podem usar: não gasta a vida útil do disco, o único problema possível seria a lentidão :)";
+        const NOTE_EN: &str = "People with a hard disk can use this: it does not wear out the disk, the only possible downside is slower copies :)";
+        for (mode, shown) in [
+            (telefs_ipc::protocol::WriteMode::SaferPowerLoss, true),
+            (telefs_ipc::protocol::WriteMode::SaveSsd, false),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Settings;
+            state.model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+            state.model.prefs.write_mode = mode;
+            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+            assert_eq!(
+                harness.query_all_by_label(NOTE_PT).count(),
+                usize::from(shown)
+            );
+            let mut state = logged_in_ui();
+            state.model.page = Page::Settings;
+            state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+            state.model.prefs.write_mode = mode;
+            let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+            assert_eq!(
+                harness.query_all_by_label(NOTE_EN).count(),
+                usize::from(shown)
+            );
+        }
     }
 
     #[test]
@@ -4103,5 +4781,109 @@ mod tests {
         assert_eq!(labels.first(), Some(&"Abrir o TeleFS"));
         assert!(labels.contains(&"Montar Drive a"), "{labels:?}");
         assert_eq!(labels.last(), Some(&"Sair do TeleFS"));
+    }
+
+    #[test]
+    fn a_mounted_drive_offers_clear_cache_with_a_confirmation_that_sends_the_request() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Clear cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_label("Clear the cache of Drive a?");
+        harness.get_by_label_contains("Files already on Telegram are removed from this computer");
+        harness.get_by_label_contains("Files still waiting to upload are kept.");
+        assert!(
+            !harness
+                .state()
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::ConfirmClearCache)),
+            "nothing is sent before the confirmation"
+        );
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Clear cache")
+            .click();
+        harness.run_steps(4);
+        assert!(
+            harness
+                .state()
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::ConfirmClearCache))
+        );
+    }
+
+    #[test]
+    fn a_stopped_drive_has_no_clear_cache_button() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_label("Enable read cache");
+        assert_eq!(
+            harness
+                .query_all_by_role_and_label(egui::accesskit::Role::Button, "Clear cache")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn clear_cache_is_translated() {
+        let mut state = pt(logged_in_ui());
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.dialog = Some(Dialog::ClearCache {
+            drive: "a".into(),
+            name: "Archive".into(),
+        });
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label("Limpar o cache de Archive?");
+        harness.get_by_label_contains("Os arquivos que já estão no Telegram saem deste computador");
+        harness.get_by_label_contains("Os arquivos que ainda vão subir ficam guardados.");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Limpar cache");
+    }
+
+    #[test]
+    fn removing_a_drive_says_its_local_cache_is_deleted() {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.dialog = Some(Dialog::RemoveDrive {
+            drive: "a".into(),
+            name: "Archive".into(),
+        });
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains(
+            "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.",
+        );
+        assert_eq!(
+            harness
+                .query_all_by_label_contains("Cached or unconfirmed files are preserved")
+                .count(),
+            0
+        );
+
+        let mut state = pt(logged_in_ui());
+        state.model.dialog = Some(Dialog::RemoveDrive {
+            drive: "a".into(),
+            name: "Archive".into(),
+        });
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness.get_by_label_contains(
+            "Só este computador é afetado: o disco sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o disco de novo.",
+        );
     }
 }

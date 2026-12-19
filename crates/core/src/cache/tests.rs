@@ -32,7 +32,7 @@ fn lock_order_cache() -> (tempfile::TempDir, Arc<Cache>, u64, u64) {
     let cache = Cache::open(db, dir.path().join("cache"), 64)
         .unwrap()
         .with_staging_limit(64)
-        .with_memory_staging(Arc::new(Default::default()));
+        .with_memory_staging(Arc::new(Default::default()), None);
     let (a, b) = (
         cat.create(ROOT_ID, "a").unwrap().id,
         cat.create(ROOT_ID, "b").unwrap().id,
@@ -373,7 +373,7 @@ fn failed_ram_recount_restores_database_accounting_before_punch() {
     f.cache = f
         .cache
         .with_staging_limit(4)
-        .with_memory_staging(Arc::new(Default::default()));
+        .with_memory_staging(Arc::new(Default::default()), None);
     let (a, b) = (f.node("a"), f.node("b"));
     f.cache.begin_dirty(a, 0, 0, 4).unwrap();
     f.cache.begin_dirty(b, 0, 0, 4).unwrap();
@@ -403,7 +403,7 @@ fn failed_ram_residency_restores_database_accounting_before_punch() {
     f.cache = f
         .cache
         .with_staging_limit(4)
-        .with_memory_staging(Arc::new(Default::default()));
+        .with_memory_staging(Arc::new(Default::default()), None);
     let (a, b) = (f.node("a"), f.node("b"));
     f.cache.begin_dirty(a, 0, 0, 4).unwrap();
     f.cache.begin_dirty(b, 0, 0, 4).unwrap();
@@ -543,5 +543,130 @@ fn the_unsynced_flag_tracks_writes_since_the_last_fsync() {
     assert!(
         !f.cache.entry(a).unwrap().unwrap().unsynced,
         "a published entry is clean and synced"
+    );
+}
+
+#[test]
+fn clear_clean_frees_only_clean_entries_and_keeps_dirty_data() {
+    let f = fx(10_000);
+    let (a, b, c) = (f.node("a"), f.node("b"), f.node("c"));
+    assert!(f.clean(a, 0, 400));
+    assert!(f.clean(a, 1, 400));
+    assert!(f.clean(b, 0, 300));
+    f.dirty(c, 500);
+    let before = f.cache.stats().unwrap();
+    assert_eq!((before.clean_bytes, before.dirty_bytes), (1100, 500));
+
+    assert_eq!(f.cache.clear_clean().unwrap(), 1100);
+
+    let after = f.cache.stats().unwrap();
+    assert_eq!(
+        (after.clean_bytes, after.dirty_bytes, after.used),
+        (0, 500, 500)
+    );
+    assert!(!f.cache.has_block(a, 1, 0).unwrap());
+    assert!(f.cache.read(b, 0, 1).unwrap().is_none());
+    assert_eq!(f.cache.read(c, 0, 500).unwrap().unwrap(), vec![7u8; 500]);
+    assert!(f.cache.entry(c).unwrap().unwrap().dirty);
+    // nothing left to free
+    assert_eq!(f.cache.clear_clean().unwrap(), 0);
+}
+
+/// A dirty entry kept in RAM only, as a volume with memory staging writes it.
+fn ram_fx(limit: u64) -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("c.db")).unwrap();
+    let cache = Cache::open(db.clone(), dir.path().join("cache"), limit)
+        .unwrap()
+        .with_staging_limit(limit)
+        .with_memory_staging(Arc::new(Default::default()), None);
+    Fx {
+        cat: Catalog::new(db.clone()),
+        db,
+        cache,
+        sizes: Default::default(),
+        _dir: dir,
+    }
+}
+
+/// F11: a RAM-only entry has no cache file, so a stretch that was never written must read as zeros
+/// rather than fail to open that file.
+#[test]
+fn a_gap_in_a_ram_only_entry_reads_as_zeros() {
+    let f = ram_fx(1 << 20);
+    let n = f.node("a");
+    f.write(n, 10, b"abc").unwrap();
+    assert!(f.cache.entry(n).unwrap().unwrap().volatile);
+    assert!(!f.cache.dir.join(f.cache.file_name(n)).exists());
+    assert_eq!(
+        f.cache.read(n, 0, 13).unwrap().unwrap(),
+        b"\0\0\0\0\0\0\0\0\0\0abc"
+    );
+}
+
+/// F11: a written block that is gone from RAM, with no cache file to hold it, is lost data.
+/// Reading it must fail; it must not turn into zeros.
+#[test]
+fn a_written_block_missing_from_ram_fails_instead_of_reading_as_zeros() {
+    let f = ram_fx(1 << 20);
+    let n = f.node("a");
+    f.write(n, 10, b"abc").unwrap();
+    let staging = f.cache.memory_staging.clone().unwrap();
+    staging.lock().unwrap().blocks.remove(&(n, 11));
+    assert_eq!(
+        f.cache.read(n, 10, 3).unwrap_err().kind(),
+        ErrorKind::Integrity
+    );
+}
+
+/// F29: a clean block the index names but the cache file no longer holds is forgotten when a read
+/// finds it missing. The next fetch stores it again instead of reporting it as cached.
+#[test]
+fn a_clean_block_the_cache_file_lost_is_stored_again_when_fetched() {
+    let f = fx(1000);
+    let n = f.node("a");
+    assert!(f.clean(n, 0, 100));
+    std::fs::remove_file(f.cache.dir.join(f.cache.file_name(n))).unwrap();
+    assert!(f.cache.open_clean_block(n, 1, 0, 100).unwrap().is_none());
+    assert!(
+        f.clean(n, 0, 100),
+        "fetched again, the block is stored again"
+    );
+    assert!(
+        f.cache.open_clean_block(n, 1, 0, 100).unwrap().is_some(),
+        "and it reads from the cache file"
+    );
+    assert_eq!(
+        f.cache.entry(n).unwrap().unwrap().bytes,
+        100,
+        "the block is accounted once"
+    );
+}
+
+/// F29: the same for a cache file cut short below the block.
+#[test]
+fn a_clean_block_the_cache_file_no_longer_reaches_is_stored_again_when_fetched() {
+    let f = fx(1000);
+    let n = f.node("a");
+    assert!(f.clean(n, 0, 100));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(f.cache.dir.join(f.cache.file_name(n)))
+        .unwrap();
+    file.set_len(50).unwrap();
+    drop(file);
+    assert!(f.cache.open_clean_block(n, 1, 0, 100).unwrap().is_none());
+    assert!(
+        f.clean(n, 0, 100),
+        "fetched again, the block is stored again"
+    );
+    assert!(
+        f.cache.open_clean_block(n, 1, 0, 100).unwrap().is_some(),
+        "and it reads from the cache file"
+    );
+    assert_eq!(
+        f.cache.entry(n).unwrap().unwrap().bytes,
+        100,
+        "the block is accounted once"
     );
 }

@@ -14,6 +14,7 @@
 //! - [`platform`]: Windows integration for autostart, WinFsp detection, Explorer, and the tray.
 
 pub mod backend;
+pub mod crash;
 #[doc(hidden)]
 pub mod fake;
 pub mod fonts;
@@ -24,8 +25,10 @@ pub mod model;
 pub mod phone;
 pub mod platform;
 pub mod settings;
+pub mod start_error;
 pub mod startup;
 pub mod theme;
+pub mod uploads;
 pub mod view;
 pub mod widgets;
 pub mod window;

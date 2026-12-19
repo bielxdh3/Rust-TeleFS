@@ -9,7 +9,7 @@
 ${StrStr}
 
 !ifndef VERSION
-  !define VERSION "0.1.0"
+  !define VERSION "1.0.0"
 !endif
 !ifndef OUTPUT_DIR
   !define OUTPUT_DIR "."
@@ -17,11 +17,22 @@ ${StrStr}
 !ifndef PAYLOAD_DIR
   !define PAYLOAD_DIR "payload"
 !endif
+!ifndef WINFSP_MSI
+  !error "WINFSP_MSI must point to the pinned WinFsp MSI"
+!endif
+!define SEE_MASK_NOCLOSEPROCESS 0x00000040
+!if "${NSIS_PTR_SIZE}" > 4
+  !define SHELLEXECUTEINFO_SIZE 112
+!else
+  !define SHELLEXECUTEINFO_SIZE 60
+!endif
 
 Name "TeleFS"
 OutFile "${OUTPUT_DIR}\TeleFS-Setup-x64-${VERSION}-unsigned.exe"
 InstallDir ""
 RequestExecutionLevel user
+BrandingText "TeleFS ${VERSION}"
+VIProductVersion "${VERSION}.0"
 Var UiSettingsFile
 Var WriteMode
 Var WriteBufferMb
@@ -32,8 +43,12 @@ Var WriteModeWarning
 Var WriteModeWarningFont
 Var WriteModeSafeDetails
 Var WriteModeSafeDetailsFont
+Var WinFspExitCode
+Var WinFspInstalled
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "${__FILEDIR__}\icons\telefs.ico"
+!define MUI_UNICON "${__FILEDIR__}\icons\telefs.ico"
 !define MUI_LANGDLL_ALWAYSSHOW
 !define MUI_LANGDLL_ALLLANGUAGES
 !define MUI_LANGDLL_REGISTRY_ROOT HKCU
@@ -42,10 +57,13 @@ Var WriteModeSafeDetailsFont
 !define MUI_LANGDLL_WINDOWTITLE "TeleFS Setup / Instalação do TeleFS"
 !define MUI_LANGDLL_INFO "Select the installer language / Selecione o idioma do instalador:"
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "${__FILEDIR__}\..\LICENSE"
 Page custom WriteModePageCreate WriteModePageLeave
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_FINISHPAGE_RUN "$INSTDIR\telefs.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "$(FINISH_RUN)"
 !insertmacro MUI_PAGE_FINISH
 UninstPage custom un.DeleteDataPageCreate un.DeleteDataPageLeave
 UninstPage uninstConfirm
@@ -53,14 +71,26 @@ UninstPage instfiles
 
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "PortugueseBR"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductName" "TeleFS"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileDescription" "TeleFS Setup"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "CompanyName" "GabrielM"
+VIAddVersionKey /LANG=${LANG_ENGLISH} "LegalCopyright" "Copyright (c) 2026 GabrielM"
 !insertmacro MUI_RESERVEFILE_LANGDLL
 
 LangString SEC_CORE ${LANG_ENGLISH} "TeleFS desktop, agent, and filesystem host (required)"
 LangString SEC_CORE ${LANG_PORTUGUESEBR} "Aplicativo TeleFS, agente e host do sistema de arquivos (obrigatório)"
+LangString SEC_DESKTOP ${LANG_ENGLISH} "Desktop shortcut"
+LangString SEC_DESKTOP ${LANG_PORTUGUESEBR} "Atalho na área de trabalho"
 LangString SEC_AUTOSTART ${LANG_ENGLISH} "Start TeleFS with Windows"
 LangString SEC_AUTOSTART ${LANG_PORTUGUESEBR} "Iniciar com o Windows"
-LangString MSG_WINFSP ${LANG_ENGLISH} "WinFsp is required to mount a filesystem. Install the official MSI from https://winfsp.dev/rel/. TeleFS does not bundle or install WinFsp."
-LangString MSG_WINFSP ${LANG_PORTUGUESEBR} "O WinFsp é necessário para montar um sistema de arquivos. Instale o MSI oficial em https://winfsp.dev/rel/. O TeleFS não inclui nem instala o WinFsp."
+LangString FINISH_RUN ${LANG_ENGLISH} "Open TeleFS"
+LangString FINISH_RUN ${LANG_PORTUGUESEBR} "Abrir o TeleFS"
+LangString MSG_WINFSP ${LANG_ENGLISH} "WinFsp 2.1 or newer is required for TeleFS to mount a filesystem. Installation was not completed. If you declined the administrator prompt, install the official MSI from https://winfsp.dev/rel/."
+LangString MSG_WINFSP ${LANG_PORTUGUESEBR} "O WinFsp 2.1 ou mais recente é necessário para o TeleFS montar um sistema de arquivos. A instalação não foi concluída. Se você recusou a solicitação de administrador, instale o MSI oficial em https://winfsp.dev/rel/."
+LangString MSG_WRITE_BUFFER_READ_FAILED ${LANG_ENGLISH} "TeleFS could not read the effective write-buffer setting. Setup stopped; run it again to retry."
+LangString MSG_WRITE_BUFFER_READ_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu ler o limite efetivo do buffer de gravação. A instalação foi interrompida; execute-a novamente para tentar outra vez."
 LangString MSG_INSTALL_UI_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not close its desktop window. Close it and retry the update; no files were replaced."
 LangString MSG_INSTALL_UI_STOP_FAILED ${LANG_PORTUGUESEBR} "O TeleFS não conseguiu fechar a janela do aplicativo. Feche-a e tente atualizar novamente; nenhum arquivo foi substituído."
 LangString MSG_INSTALL_AGENT_STOP_FAILED ${LANG_ENGLISH} "TeleFS could not stop its running agent. No files were replaced; close TeleFS and retry the update."
@@ -77,8 +107,8 @@ LangString WM_SAVE_POWER_WARNING ${LANG_ENGLISH} "If power goes out during a cop
 LangString WM_SAVE_POWER_WARNING ${LANG_PORTUGUESEBR} "Se faltar luz durante uma cópia, você precisa copiá-la de novo."
 LangString WM_SAVE_RAM_PREFIX ${LANG_ENGLISH} "Uses up to"
 LangString WM_SAVE_RAM_PREFIX ${LANG_PORTUGUESEBR} "Usa até"
-LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} "MB of memory (default; change it in the app), plus 1 MB per upload."
-LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória (padrão; muda no app), mais 1 MB por envio."
+LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} "MB of memory at most (never more than 20% of this PC memory; change it in the app), plus 1 MB per upload."
+LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} "MB de memória no máximo (nunca mais de 20% da memória do PC; muda no app), mais 1 MB por envio."
 LangString WM_SAFE_TITLE ${LANG_ENGLISH} "Safer if power fails"
 LangString WM_SAFE_TITLE ${LANG_PORTUGUESEBR} "Mais seguro contra queda de luz"
 LangString WM_SAFE_DETAILS ${LANG_ENGLISH} "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy."
@@ -139,12 +169,12 @@ install_check_current_agent:
   IfFileExists "$INSTDIR\telefs-agent.exe" 0 install_agent_stopped
   StrCpy $4 "$INSTDIR\telefs-agent.exe"
 install_stop_agent:
-  ClearErrors
-  ExecWait '"$4" --shutdown' $0
-  IfErrors install_stop_failed
+  nsExec::ExecToStack '"$4" --shutdown'
+  Pop $0
+  Pop $R9
   StrCmp $0 0 install_agent_stopped install_stop_failed
 install_stop_failed:
-  MessageBox MB_ICONSTOP|MB_OK "$(MSG_INSTALL_AGENT_STOP_FAILED)"
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_INSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9"
   Abort
 install_agent_stopped:
   SetOutPath "$INSTDIR"
@@ -158,6 +188,38 @@ install_agent_stopped:
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "DisplayVersion" "${VERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "DisplayIcon" '"$INSTDIR\telefs.exe",0'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "Publisher" "GabrielM"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "URLInfoAbout" "https://github.com/bielxdh3/Rust-TeleFS"
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "NoModify" 1
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "NoRepair" 1
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\TeleFS" "EstimatedSize" $0
+  SetShellVarContext current
+  CreateShortCut "$SMPROGRAMS\TeleFS.lnk" "$INSTDIR\telefs.exe"
+SectionEnd
+
+Section -InstallWinFsp
+  Call WinFspVersionSufficient
+  StrCmp $WinFspInstalled 1 winfsp_install_done
+  SetOutPath "$PLUGINSDIR"
+  File /oname=winfsp.msi "${WINFSP_MSI}"
+  Call InstallWinFspElevated
+  StrCmp $WinFspExitCode 0 winfsp_recheck
+  StrCmp $WinFspExitCode 3010 winfsp_recheck
+  StrCmp $WinFspExitCode 1223 winfsp_install_failed
+  Goto winfsp_install_failed
+winfsp_recheck:
+  Call WinFspVersionSufficient
+  StrCmp $WinFspInstalled 1 winfsp_install_done winfsp_install_failed
+winfsp_install_failed:
+  MessageBox MB_ICONINFORMATION|MB_OK "$(MSG_WINFSP)"
+winfsp_install_done:
+SectionEnd
+
+Section "$(SEC_DESKTOP)" SecDesktop
+  SetShellVarContext current
+  CreateShortCut "$DESKTOP\TeleFS.lnk" "$INSTDIR\telefs.exe"
 SectionEnd
 
 Section -ApplyPreferences
@@ -167,7 +229,7 @@ SectionEnd
 
 Section "$(SEC_AUTOSTART)" SecAutostart
   SetRegView 64
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS" '"$INSTDIR\telefs.exe"'
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS" '"$INSTDIR\telefs.exe" --background'
 SectionEnd
 
 Function SaveInstallerPreferences
@@ -206,26 +268,26 @@ Function WriteModePageCreate
   Pop $WriteModeSaveRadio
   ${NSD_Uncheck} $WriteModeSaveRadio
   ${NSD_OnClick} $WriteModeSaveRadio WriteModeSelectSaveSsd
-  ${NSD_CreateLabel} 18u 33u 96% 14u "$(WM_SAVE_RAM_PREFIX) $WriteBufferMb $(WM_SAVE_RAM_SUFFIX)"
+  ${NSD_CreateLabel} 18u 33u 96% 26u "$(WM_SAVE_RAM_PREFIX) $WriteBufferMb $(WM_SAVE_RAM_SUFFIX)"
   Pop $0
-  ${NSD_CreateLabel} 18u 48u 96% 20u "$(WM_SAVE_POWER_WARNING)"
+  ${NSD_CreateLabel} 18u 60u 96% 18u "$(WM_SAVE_POWER_WARNING)"
   Pop $WriteModeWarning
   SetCtlColors $WriteModeWarning "B83228" "transparent"
   CreateFont $WriteModeWarningFont "Segoe UI" 9 700
   SendMessage $WriteModeWarning ${WM_SETFONT} $WriteModeWarningFont 1
 
-  ${NSD_CreateAdditionalRadioButton} 0u 70u 100% 16u "$(WM_SAFE_TITLE)"
+  ${NSD_CreateAdditionalRadioButton} 0u 79u 100% 16u "$(WM_SAFE_TITLE)"
   Pop $WriteModeSaferRadio
   ${NSD_Uncheck} $WriteModeSaferRadio
   ${NSD_OnClick} $WriteModeSaferRadio WriteModeSelectSafer
-  ${NSD_CreateLabel} 18u 86u 96% 30u "$(WM_SAFE_DETAILS)"
+  ${NSD_CreateLabel} 18u 96u 96% 22u "$(WM_SAFE_DETAILS)"
   Pop $WriteModeSafeDetails
   SetCtlColors $WriteModeSafeDetails "B83228" "transparent"
   CreateFont $WriteModeSafeDetailsFont "Segoe UI" 9 700
   SendMessage $WriteModeSafeDetails ${WM_SETFONT} $WriteModeSafeDetailsFont 1
-  ${NSD_CreateLabel} 18u 116u 96% 12u "$(WM_SAFE_RAM)"
+  ${NSD_CreateLabel} 18u 119u 96% 11u "$(WM_SAFE_RAM)"
   Pop $0
-  ${NSD_CreateLabel} 0u 129u 100% 11u "$(WM_APPLIES)"
+  ${NSD_CreateLabel} 0u 130u 100% 10u "$(WM_APPLIES)"
   Pop $0
 
   GetDlgItem $WriteModeNextButton $HWNDPARENT 1
@@ -302,8 +364,6 @@ ui_settings_path_ready:
   Push $UiSettingsFile
   Call ReadLanguagePreference
   !insertmacro MUI_LANGDLL_DISPLAY
-  SetRegView 32
-  ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
   SetRegView 64
 
   StrCpy $IsExistingInstall 0
@@ -321,11 +381,6 @@ install_dir_done:
   IfFileExists "$INSTDIR\Uninstall.exe" 0 install_path_ready
   StrCpy $IsExistingInstall 1
 install_path_ready:
-  StrCmp $0 "" winfsp_missing
-  IfFileExists "$0\bin\winfsp-x64.dll" winfsp_done winfsp_missing
-winfsp_missing:
-  MessageBox MB_ICONINFORMATION|MB_OK "$(MSG_WINFSP)"
-winfsp_done:
   ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TeleFS"
   Push $UiSettingsFile
   Call ReadStartupPreference
@@ -353,10 +408,9 @@ autostart_disable:
     SectionSetFlags ${SecAutostart} $2
   ${EndIf}
 autostart_done:
-  StrCpy $WriteBufferMb "256"
-  Push $UiSettingsFile
-  Call ReadWriteBufferPreference
-  Pop $WriteBufferMb
+  SetOutPath "$PLUGINSDIR"
+  File /oname=telefs-preferences.exe "${PAYLOAD_DIR}\telefs.exe"
+  Call ReadEffectiveWriteBuffer
   IfSilent silent_write_mode_setup interactive_write_mode_setup
 interactive_write_mode_setup:
   StrCpy $WriteMode ""
@@ -461,66 +515,86 @@ read_startup_preference_done:
   Push $R1
 FunctionEnd
 
-Function ReadWriteBufferPreference
-  Pop $R0
-  StrCpy $R1 "256"
-  IfFileExists "$R0" 0 read_write_buffer_done
-  FileOpen $R2 "$R0" r
-  IfErrors read_write_buffer_done
-read_write_buffer_loop:
+Function ReadEffectiveWriteBuffer
+  StrCpy $WriteBufferMb ""
+  Delete "$PLUGINSDIR\write-buffer-mb.txt"
   ClearErrors
-  FileRead $R2 $R3
-  IfErrors read_write_buffer_close
-  ${StrStr} $R4 $R3 "$\"write_buffer_mb$\""
-  StrCmp $R4 "" read_write_buffer_loop
-  ; The quoted key is 17 characters and its colon is at offset 17; value starts at 18.
-  StrCpy $R5 $R4 "" 18
-  StrCpy $R6 ""
-read_write_buffer_digits:
-  StrCpy $R7 $R5 1
-  StrCmp $R7 "" read_write_buffer_validate
-  StrCmp $R7 "," read_write_buffer_validate
-  StrCmp $R7 "}" read_write_buffer_validate
-  StrCmp $R7 "$\r" read_write_buffer_validate
-  StrCmp $R7 "$\n" read_write_buffer_validate
-  StrCmp $R7 " " read_write_buffer_advance
-  StrCmp $R7 "$\t" read_write_buffer_advance
-  StrCmp $R7 "0" read_write_buffer_append
-  StrCmp $R7 "1" read_write_buffer_append
-  StrCmp $R7 "2" read_write_buffer_append
-  StrCmp $R7 "3" read_write_buffer_append
-  StrCmp $R7 "4" read_write_buffer_append
-  StrCmp $R7 "5" read_write_buffer_append
-  StrCmp $R7 "6" read_write_buffer_append
-  StrCmp $R7 "7" read_write_buffer_append
-  StrCmp $R7 "8" read_write_buffer_append
-  StrCmp $R7 "9" read_write_buffer_append
-  Goto read_write_buffer_invalid
-read_write_buffer_append:
-  StrCpy $R6 "$R6$R7"
-read_write_buffer_advance:
-  StrCpy $R5 $R5 "" 1
-  Goto read_write_buffer_digits
-read_write_buffer_validate:
-  StrCmp $R6 "" read_write_buffer_close
-  IntOp $R8 $R6 + 0
-  IntCmp $R8 8 read_write_buffer_min read_write_buffer_min read_write_buffer_compare_max
-read_write_buffer_min:
-  StrCpy $R8 8
-  Goto read_write_buffer_set
-read_write_buffer_compare_max:
-  IntCmp $R8 1024 read_write_buffer_set read_write_buffer_set read_write_buffer_max
-read_write_buffer_max:
-  StrCpy $R8 1024
-read_write_buffer_set:
-  StrCpy $R1 $R8
-  Goto read_write_buffer_close
-read_write_buffer_invalid:
-  StrCpy $R1 "256"
-read_write_buffer_close:
-  FileClose $R2
-read_write_buffer_done:
+  ExecWait '"$PLUGINSDIR\telefs-preferences.exe" --get-effective-write-buffer-mb "$PLUGINSDIR\write-buffer-mb.txt"' $R0
+  IfErrors read_effective_write_buffer_failed
+  StrCmp $R0 0 0 read_effective_write_buffer_failed
+  ClearErrors
+  FileOpen $R1 "$PLUGINSDIR\write-buffer-mb.txt" r
+  IfErrors read_effective_write_buffer_failed
+  FileRead $R1 $WriteBufferMb
+  FileClose $R1
+  Delete "$PLUGINSDIR\write-buffer-mb.txt"
+  StrCmp $WriteBufferMb "" read_effective_write_buffer_failed
+  Return
+read_effective_write_buffer_failed:
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_WRITE_BUFFER_READ_FAILED)"
+  Abort
+FunctionEnd
+
+Function WinFspVersionSufficient
+  Push $0
+  Push $R0
   Push $R1
+  StrCpy $WinFspInstalled 0
+  SetRegView 32
+  ReadRegStr $0 HKLM "SOFTWARE\WinFsp" "InstallDir"
+  SetRegView 64
+  StrCmp $0 "" winfsp_version_done
+  IfFileExists "$0\bin\winfsp-x64.dll" 0 winfsp_version_done
+  GetDLLVersion "$0\bin\winfsp-x64.dll" $R0 $R1
+  IntCmpU $R0 0x00020001 winfsp_version_compare_minor winfsp_version_done winfsp_version_sufficient
+winfsp_version_compare_minor:
+  IntCmpU $R1 0x62440000 winfsp_version_sufficient winfsp_version_done winfsp_version_sufficient
+winfsp_version_sufficient:
+  StrCpy $WinFspInstalled 1
+winfsp_version_done:
+  Pop $R1
+  Pop $R0
+  Pop $0
+FunctionEnd
+
+Function InstallWinFspElevated
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrCpy $WinFspExitCode -1
+  System::Store S
+  System::Call '*(&i${SHELLEXECUTEINFO_SIZE})p .r0'
+  StrCmp $0 0 winfsp_elevated_done
+  System::Call '*$0(i ${SHELLEXECUTEINFO_SIZE}, i ${SEE_MASK_NOCLOSEPROCESS}, p $HWNDPARENT, t "runas", t "$SYSDIR\msiexec.exe", t $'/i "$PLUGINSDIR\winfsp.msi" /qn /norestart$', t "$PLUGINSDIR", i 0, p 0, p 0, p 0, p 0, i 0, p 0, p 0)'
+  System::Call 'shell32::ShellExecuteEx(t)(p r0)i .r1 ?e'
+  ${If} $1 == 0
+    System::Call 'kernel32::GetLastError() i .r2'
+    StrCpy $WinFspExitCode $2
+  ${Else}
+    System::Call '*$0(i, i, p, p, p, p, p, i, p, p, p, p, i, p, p .r3)'
+    StrCmp $3 0 winfsp_elevated_free
+    System::Call 'kernel32::WaitForSingleObject(p r3, i -1) i .r2'
+    ${If} $2 == 0
+      System::Call 'kernel32::GetExitCodeProcess(p r3, *i .r4) i .r5'
+      ${If} $5 != 0
+        StrCpy $WinFspExitCode $4
+      ${EndIf}
+    ${EndIf}
+    System::Call 'kernel32::CloseHandle(p r3)'
+  ${EndIf}
+winfsp_elevated_free:
+  System::Free $0
+winfsp_elevated_done:
+  System::Store L
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
 FunctionEnd
 
 Function ReadWriteModePreference
@@ -628,9 +702,9 @@ un_ui_stopped:
 un_current_install_owner:
   StrCpy $IsInstallOwner 1
   IfFileExists "$INSTDIR\telefs-agent.exe" 0 un_agent_stopped
-  ClearErrors
-  ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0
-  IfErrors un_stop_failed
+  nsExec::ExecToStack '"$INSTDIR\telefs-agent.exe" --shutdown'
+  Pop $0
+  Pop $R9
   StrCmp $0 0 un_agent_stopped un_stop_failed
 
 un_agent_stopped:
@@ -673,13 +747,15 @@ un_data_removed:
   ${EndIf}
 
   ClearErrors
+  Delete "$SMPROGRAMS\TeleFS.lnk"
+  Delete "$DESKTOP\TeleFS.lnk"
   Delete "$INSTDIR\Uninstall.exe"
   IfErrors un_files_locked
   IfFileExists "$INSTDIR\Uninstall.exe" un_files_locked
   Goto un_files_removed
 
 un_stop_failed:
-  MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_AGENT_STOP_FAILED)"
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9"
   Abort
 
 un_files_locked:

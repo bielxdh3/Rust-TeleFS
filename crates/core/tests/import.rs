@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
 use telefs_core::error::{ErrorKind, StorageError};
 use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
@@ -397,4 +398,120 @@ async fn an_import_that_dies_with_the_process_leaves_nothing_published_and_nothi
         .await
         .unwrap();
     assert_eq!(read_back(&fx, "/x.bin", 4000).await, pattern(4000));
+}
+
+/// Rows still in the upload journal: an entry stays while the remote may hold its part.
+fn journal_rows(root: &Path) -> i64 {
+    rusqlite::Connection::open(root.join("catalog.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM upload_attempts", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cancelling_while_waiting_for_an_upload_slot_returns_at_once() {
+    let mut cfg = config(1000, 1 << 20);
+    cfg.max_remote_concurrency = 1;
+    let fx = Fx::with_config(cfg);
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = source(src_dir.path(), "w.bin", &pattern(1000));
+    // another upload holds the only slot, its put held back
+    fx.put_file("/held.bin", &pattern(1000)).await;
+    fx.storage.close_gate(Op::Put);
+    let held = {
+        let vol = fx.vol.clone();
+        tokio::spawn(async move { vol.process_next().await })
+    };
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
+    let before = journal_rows(&fx.root());
+    let cancel = CancellationToken::new();
+    let opts = ImportOptions {
+        cancel: cancel.clone(),
+        ..ImportOptions::default()
+    };
+    let import = {
+        let (vol, src) = (fx.vol.clone(), src.clone());
+        tokio::spawn(async move { vol.import_file(&src, "/w.bin", &opts).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    let e = tokio::time::timeout(Duration::from_secs(5), import)
+        .await
+        .expect("the wait for an upload slot ignored the cancel")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Cancelled);
+    assert!(fx.vol.stat("/w.bin").is_err());
+    assert_eq!(
+        journal_rows(&fx.root()),
+        before,
+        "no part left the machine, so the import journals nothing"
+    );
+    fx.storage.open_gate(Op::Put);
+    held.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_during_a_part_keeps_its_journal_entry() {
+    let fx = Fx::new(1000, 1 << 20);
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = source(src_dir.path(), "c.bin", &pattern(1000));
+    fx.storage.close_gate(Op::Put);
+    let cancel = CancellationToken::new();
+    let opts = ImportOptions {
+        cancel: cancel.clone(),
+        ..ImportOptions::default()
+    };
+    let import = {
+        let (vol, src) = (fx.vol.clone(), src.clone());
+        tokio::spawn(async move { vol.import_file(&src, "/c.bin", &opts).await })
+    };
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
+    cancel.cancel();
+    let e = tokio::time::timeout(Duration::from_secs(5), import)
+        .await
+        .expect("the part in flight ignored the cancel")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Cancelled);
+    assert!(fx.vol.stat("/c.bin").is_err());
+    assert_eq!(
+        journal_rows(&fx.root()),
+        1,
+        "the remote may have taken the part: its entry stays for reconciliation"
+    );
+    fx.storage.open_gate(Op::Put);
+}
+
+#[tokio::test]
+async fn cancelling_during_the_retry_backoff_returns_at_once_and_keeps_its_entry() {
+    let mut cfg = config(1000, 1 << 20);
+    cfg.queue.retry_base = Duration::from_secs(10); // the backoff after the first failure is 20 s
+    let fx = Fx::with_config(cfg);
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = source(src_dir.path(), "b.bin", &pattern(1000));
+    fx.storage.fail_next(Op::Put, 1, Fault::Transient);
+    let cancel = CancellationToken::new();
+    let opts = ImportOptions {
+        cancel: cancel.clone(),
+        ..ImportOptions::default()
+    };
+    let import = {
+        let (vol, src) = (fx.vol.clone(), src.clone());
+        tokio::spawn(async move { vol.import_file(&src, "/b.bin", &opts).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    cancel.cancel();
+    let e = tokio::time::timeout(Duration::from_secs(5), import)
+        .await
+        .expect("the retry backoff ignored the cancel")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Cancelled);
+    assert!(fx.vol.stat("/b.bin").is_err());
+    assert_eq!(
+        journal_rows(&fx.root()),
+        1,
+        "the failed try may have been accepted: its entry stays for reconciliation"
+    );
 }

@@ -92,6 +92,23 @@ fn installer_section_flag_references_follow_their_declarations() {
     }
 }
 
+/// The agent is a console program: run by `ExecWait` it opened a black window mid-install, and
+/// closing that window killed the shutdown and failed the update. `nsExec` runs it hidden and keeps
+/// its message for the error box.
+#[test]
+fn installer_stops_the_agent_without_a_console_window() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    assert!(!installer.contains(r#"ExecWait '"$4" --shutdown'"#));
+    assert!(!installer.contains(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown'"#));
+    assert_eq!(installer.matches("nsExec::ExecToStack").count(), 2);
+    assert!(installer.contains(
+        r#"MessageBox MB_ICONSTOP|MB_OK "$(MSG_INSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9""#
+    ));
+    assert!(installer.contains(
+        r#"MessageBox MB_ICONSTOP|MB_OK "$(MSG_UNINSTALL_AGENT_STOP_FAILED)$\r$\n$\r$\n$R9""#
+    ));
+}
+
 #[test]
 fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
     let installer = include_str!("../../../distribution/installer.nsi");
@@ -124,6 +141,8 @@ fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
         .0;
     assert!(autostart.contains("WriteRegStr HKCU"));
     assert!(autostart.contains("telefs.exe"));
+    // A sign-in start must open TeleFS hidden in the tray, never as a window.
+    assert!(autostart.contains(r#"'"$INSTDIR\telefs.exe" --background'"#));
     assert!(!autostart.contains("Section /o"));
 
     let clear_unchecked = installer
@@ -161,7 +180,14 @@ fn installer_preserves_autostart_choice_and_clears_it_when_unchecked() {
         uninstall.contains("telefs-agent.exe"),
         "legacy Run entries are removed too"
     );
-    assert!(!installer.contains("CreateShortCut"));
+    // Autostart uses only the Run value: shortcuts go to the Start menu and desktop, never Startup.
+    for line in installer.lines().filter(|l| l.contains("CreateShortCut")) {
+        assert!(
+            line.contains("\"$SMPROGRAMS\\TeleFS.lnk\"")
+                || line.contains("\"$DESKTOP\\TeleFS.lnk\""),
+            "unexpected shortcut: {line}"
+        );
+    }
     assert!(!installer.contains("schtasks"));
     assert!(!installer.contains("$SMSTARTUP"));
 }
@@ -192,8 +218,7 @@ fn installer_language_and_portable_package_share_ui_preferences() {
     assert!(i18n.contains("pt-BR"));
     assert!(i18n.contains("en-US"));
     assert!(view.contains("Action::SetLanguage"));
-    assert!(view.contains("pt-BR"));
-    assert!(view.contains("en-US"));
+    assert!(view.contains("for lang in crate::i18n::Lang::ALL"));
     assert!(main.contains("--set-installer-preferences"));
     assert!(main.contains("Lang::from_code"));
     assert!(readme.contains("%APPDATA%\\TeleFS\\ui-settings.json"));
@@ -355,6 +380,8 @@ fn write_mode_page_fits_mui_area_and_starts_with_keyboard_focus_on_unselected_ch
         .split_once("FunctionEnd")
         .unwrap()
         .0;
+    let mut previous_bottom = 0;
+    let mut ram_label_height = None;
 
     for line in create
         .lines()
@@ -366,10 +393,23 @@ fn write_mode_page_fits_mui_area_and_starts_with_keyboard_focus_on_unselected_ch
         let y = nsis_dialog_units(fields[2]);
         let height = nsis_dialog_units(fields[4]);
         assert!(
-            y + height <= 140,
+            y >= previous_bottom,
+            "nsDialogs controls overlap vertically: {line}"
+        );
+        previous_bottom = y + height;
+        assert!(
+            previous_bottom <= 140,
             "control extends beyond the 140u MUI page: {line}"
         );
+        if line.contains("WM_SAVE_RAM_PREFIX") {
+            ram_label_height = Some(height);
+        }
     }
+
+    assert!(
+        ram_label_height.is_some_and(|height| (22..=32).contains(&height)),
+        "the localized write-buffer explanation needs room for two or three lines"
+    );
 
     assert!(create.contains("${NSD_Uncheck} $WriteModeSaveRadio"));
     assert!(create.contains("${NSD_Uncheck} $WriteModeSaferRadio"));
@@ -397,62 +437,11 @@ fn silent_install_defaults_to_ssd_saving_and_accepts_a_mode_override() {
     ));
 }
 
-fn nsis_intcmp_target(line: &str, left: u32, right: u32) -> &str {
-    let fields: Vec<_> = line.split_whitespace().collect();
-    assert_eq!(fields.len(), 6, "unexpected NSIS IntCmp: {line}");
-    assert_eq!(fields[0], "IntCmp");
-    if left == right {
-        fields[3]
-    } else if left < right {
-        fields[4]
-    } else {
-        fields[5]
-    }
-}
-
-fn simulate_installer_buffer_clamp(installer: &str, raw: Option<&str>) -> u32 {
-    let read_buffer = installer
-        .split_once("Function ReadWriteBufferPreference")
-        .unwrap()
-        .1
-        .split_once("FunctionEnd")
-        .unwrap()
-        .0;
-    let Some(raw) = raw else {
-        return 256;
-    };
-    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
-        return 256;
-    }
-    let Ok(value) = raw.parse::<u32>() else {
-        return 256;
-    };
-    let lower = read_buffer
-        .lines()
-        .find(|line| line.trim_start().starts_with("IntCmp $R8 8 "))
-        .unwrap()
-        .trim();
-    match nsis_intcmp_target(lower, value, 8) {
-        "read_write_buffer_min" => 8,
-        "read_write_buffer_compare_max" => {
-            let upper = read_buffer
-                .lines()
-                .find(|line| line.trim_start().starts_with("IntCmp $R8 1024 "))
-                .unwrap()
-                .trim();
-            match nsis_intcmp_target(upper, value, 1024) {
-                "read_write_buffer_max" => 1024,
-                "read_write_buffer_set" => value,
-                target => panic!("unexpected upper RAM clamp target {target}"),
-            }
-        }
-        target => panic!("unexpected lower RAM clamp target {target}"),
-    }
-}
-
 #[test]
 fn installer_preserves_silent_mode_and_bounds_ram_preferences() {
     let installer = include_str!("../../../distribution/installer.nsi");
+    let ui_main = include_str!("../../ui/src/main.rs");
+    let ui_settings = include_str!("../../ui/src/settings.rs");
     let on_init = installer
         .split_once("Function .onInit")
         .unwrap()
@@ -463,41 +452,13 @@ fn installer_preserves_silent_mode_and_bounds_ram_preferences() {
     assert!(on_init.contains("Call ReadWriteModePreference"));
     assert!(on_init.contains("StrCmp $WriteMode \"\" write_mode_default"));
     assert!(on_init.contains("StrCpy $WriteMode \"save_ssd\""));
-
-    let read_buffer = installer
-        .split_once("Function ReadWriteBufferPreference")
-        .unwrap()
-        .1
-        .split_once("FunctionEnd")
-        .unwrap()
-        .0;
-    assert!(read_buffer.contains("StrCpy $R5 $R4 \"\" 18"));
-    assert!(read_buffer.contains(
-        "IntCmp $R8 8 read_write_buffer_min read_write_buffer_min read_write_buffer_compare_max"
-    ));
-    assert!(read_buffer.contains(
-        "IntCmp $R8 1024 read_write_buffer_set read_write_buffer_set read_write_buffer_max"
-    ));
-    assert!(read_buffer.contains("Goto read_write_buffer_invalid"));
-    assert!(read_buffer.contains("StrCpy $R1 \"256\""));
-
-    for (raw, expected) in [
-        (None, 256),
-        (Some("64"), 64),
-        (Some("96"), 96),
-        (Some("4"), 8),
-        (Some("512"), 512),
-        (Some("1024"), 1024),
-        (Some("1025"), 1024),
-        (Some("65535"), 1024),
-        (Some("invalid"), 256),
-    ] {
-        assert_eq!(
-            simulate_installer_buffer_clamp(installer, raw),
-            expected,
-            "input {raw:?}"
-        );
-    }
+    assert!(on_init.contains("Call ReadEffectiveWriteBuffer"));
+    assert!(on_init.contains("File /oname=telefs-preferences.exe"));
+    assert!(!installer.contains("Function ReadWriteBufferPreference"));
+    assert!(ui_main.contains("--get-effective-write-buffer-mb"));
+    assert!(ui_main.contains("prefs.load().write_buffer_mb.to_string()"));
+    assert!(ui_settings.contains("default_mb("));
+    assert!(ui_settings.contains("effective_mb(prefs.write_buffer_mb, migrated, cap_mb)"));
 }
 
 fn compact_rust_formatting(source: &str) -> String {
@@ -590,10 +551,10 @@ fn write_mode_text_is_localized_in_settings_and_installer() {
             || compact_settings.contains(&ram_copy_pair_with_comma)
     );
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory (default; change it in the app), plus 1 MB per upload.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_ENGLISH} \"MB of memory at most (never more than 20% of this PC memory; change it in the app), plus 1 MB per upload.\""
     ));
     assert!(installer.contains(
-        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória (padrão; muda no app), mais 1 MB por envio.\""
+        "LangString WM_SAVE_RAM_SUFFIX ${LANG_PORTUGUESEBR} \"MB de memória no máximo (nunca mais de 20% da memória do PC; muda no app), mais 1 MB por envio.\""
     ));
 }
 
@@ -697,7 +658,9 @@ fn installer_stops_the_registered_agent_before_replacing_binaries() {
         )
         .unwrap();
     let stop_desktop = install.find(r#"ExecWait '"$5" --shutdown' $0"#).unwrap();
-    let stop_agent = install.find(r#"ExecWait '"$4" --shutdown' $0"#).unwrap();
+    let stop_agent = install
+        .find(r#"nsExec::ExecToStack '"$4" --shutdown'"#)
+        .unwrap();
     let replace_files = install.find("SetOutPath \"$INSTDIR\"").unwrap();
     let copy_desktop = install.find(r#"File "${PAYLOAD_DIR}\telefs.exe""#).unwrap();
     let copy_agent = install
@@ -740,6 +703,100 @@ fn release_package_includes_the_required_winfsp_license_notice() {
         readme.contains("WinFsp - Windows File System Proxy, Copyright (C) Bill Zissimopoulos")
     );
     assert!(readme.contains("https://github.com/winfsp/winfsp"));
+}
+
+#[test]
+fn winfsp_msi_is_pinned_embedded_and_installed_per_user() {
+    let package = include_str!("../../../distribution/package-release.ps1");
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let readme = include_str!("../../../distribution/README.txt");
+
+    assert!(
+        package.contains(
+            "https://github.com/winfsp/winfsp/releases/download/v2.1/winfsp-2.1.25156.msi"
+        )
+    );
+    assert!(package.contains("073A70E00F77423E34BED98B86E600DEF93393BA5822204FAC57A29324DB9F7A"));
+    assert!(package.contains("Get-FileHash"));
+    assert!(package.contains("if ($actualWinFspHash -ne $winFspSha256)"));
+    assert!(package.contains("throw 'WinFsp MSI SHA-256 mismatch'"));
+    assert!(package.contains("/DWINFSP_MSI=$winFspMsi"));
+    assert!(package.contains("$winFspMsi = Join-Path $staging 'winfsp.msi'"));
+    assert!(installer.contains("RequestExecutionLevel user"));
+    assert!(installer.contains(r#"File /oname=winfsp.msi "${WINFSP_MSI}""#));
+    assert!(readme.contains("The installer includes and installs WinFsp"));
+    assert!(readme.contains("The portable ZIP does not install WinFsp"));
+    assert!(readme.contains("https://winfsp.dev/rel/"));
+    assert!(!readme.contains("does not bundle or install WinFsp"));
+}
+
+#[test]
+fn winfsp_install_accepts_reboot_required_and_surfaces_declined_uac() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let section = installer.split_once("Section -InstallWinFsp");
+    assert!(
+        section.is_some(),
+        "missing dedicated WinFsp prerequisite section"
+    );
+    let install = section.unwrap().1.split_once("SectionEnd").unwrap().0;
+
+    assert!(installer.contains("GetDLLVersion"));
+    assert!(installer.contains("0x00020001"));
+    assert!(installer.contains("0x62440000"));
+    assert_eq!(
+        install.matches("Call WinFspVersionSufficient").count(),
+        2,
+        "detect WinFsp before the elevated install and again afterward"
+    );
+    assert!(install.contains("Call InstallWinFspElevated"));
+    assert!(install.contains("StrCmp $WinFspExitCode 0 winfsp_recheck"));
+    assert!(install.contains("StrCmp $WinFspExitCode 3010 winfsp_recheck"));
+    assert!(install.contains("StrCmp $WinFspExitCode 1223 winfsp_install_failed"));
+    assert!(installer.contains("ShellExecuteEx"));
+    assert!(installer.contains("WaitForSingleObject"));
+    assert!(installer.contains("GetExitCodeProcess"));
+    assert!(installer.contains(r#"t "runas""#));
+    assert!(installer.contains(r#"t "$SYSDIR\msiexec.exe""#));
+    assert!(installer.contains("/qn /norestart"));
+    assert!(installer.contains("1223"));
+    assert!(installer.contains("$(MSG_WINFSP)"));
+    assert!(installer.contains("MSG_WINFSP ${LANG_ENGLISH}"));
+    assert!(installer.contains("MSG_WINFSP ${LANG_PORTUGUESEBR}"));
+    assert!(installer.contains("https://winfsp.dev/rel/"));
+}
+
+#[test]
+fn installer_start_never_warns_about_winfsp_before_the_prerequisite_section_runs() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let on_init = installer_function(installer, ".onInit");
+
+    assert!(
+        !on_init.contains("MSG_WINFSP"),
+        "setup start has not looked for WinFsp yet, so it must not claim it is missing"
+    );
+    assert_eq!(
+        installer.matches("\"$(MSG_WINFSP)\"").count(),
+        1,
+        "only a failed prerequisite install may show the warning"
+    );
+}
+
+#[test]
+fn winfsp_uninstaller_never_removes_the_dependency() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let uninstall = installer
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0
+        .to_ascii_lowercase();
+
+    assert!(!uninstall.contains("msiexec"));
+    assert!(!uninstall.contains("winfsp.msi"));
+    assert!(!uninstall.contains("software\\winfsp"));
+    assert!(!uninstall.contains("winfsp-x64.dll"));
 }
 
 #[test]
@@ -800,7 +857,7 @@ fn an_old_uninstaller_skips_shutdown_when_a_new_install_owns_the_agent() {
     );
     let ownership_guard = ownership_guard.unwrap();
     let shutdown = uninstall
-        .find(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0"#)
+        .find(r#"nsExec::ExecToStack '"$INSTDIR\telefs-agent.exe" --shutdown'"#)
         .unwrap();
 
     assert!(
@@ -915,7 +972,7 @@ fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
         .find(r#"ExecWait '"$INSTDIR\telefs.exe" --shutdown' $0"#)
         .unwrap();
     let stop_agent = uninstall
-        .find(r#"ExecWait '"$INSTDIR\telefs-agent.exe" --shutdown' $0"#)
+        .find(r#"nsExec::ExecToStack '"$INSTDIR\telefs-agent.exe" --shutdown'"#)
         .unwrap();
     assert!(!uninstall.contains("--shutdown --data-dir \"$APPDATA\\TeleFS\""));
     let desktop = uninstall.find("Delete \"$INSTDIR\\telefs.exe\"").unwrap();
@@ -946,7 +1003,12 @@ fn uninstaller_stops_agent_and_keeps_retry_entry_until_cleanup_succeeds() {
     assert!(
         uninstaller < files_removed && files_removed < run_entry && run_entry < uninstall_entry
     );
-    assert!(uninstall.contains("IfErrors un_stop_failed"));
+    // nsExec leaves "error" when the agent cannot start, so any non-zero result still aborts.
+    let result = uninstall.find("Pop $0").unwrap();
+    let guard = uninstall
+        .find("StrCmp $0 0 un_agent_stopped un_stop_failed")
+        .unwrap();
+    assert!(stop_agent < result && result < guard);
     assert!(uninstall.matches("IfErrors un_files_locked").count() >= 4);
     let stop_failure = uninstall
         .split_once("un_stop_failed:")
@@ -1111,4 +1173,250 @@ fn installer_readers_clear_the_error_flag_before_opening_the_settings_file() {
             "{name} must clear the error flag right before FileOpen, or IfErrors leaks the handle"
         );
     }
+}
+
+#[test]
+fn installer_and_app_executable_use_the_telefs_logo() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    assert!(installer.contains(r#"!define MUI_ICON "${__FILEDIR__}\icons\telefs.ico""#));
+    assert!(installer.contains(r#"!define MUI_UNICON "${__FILEDIR__}\icons\telefs.ico""#));
+    let build = include_str!("../../ui/build.rs");
+    assert!(build.contains("embed_resource::compile(\"telefs.rc\""));
+    let resource = include_str!("../../ui/telefs.rc");
+    assert!(resource.contains(r#"ICON "../../distribution/icons/telefs.ico""#));
+    let ico = include_bytes!("../../../distribution/icons/telefs.ico");
+    assert_eq!(&ico[..4], &[0, 0, 1, 0], "a Windows .ico file");
+    assert!(
+        u16::from_le_bytes([ico[4], ico[5]]) >= 5,
+        "several icon sizes"
+    );
+}
+
+#[test]
+fn icon_generator_reads_the_logo_from_the_svg_instead_of_copying_its_shapes() {
+    let generator = include_str!("../../../distribution/make-icons.py");
+    assert!(generator.contains("ET.parse(SVG)"));
+    assert!(generator.contains("unsupported SVG element"));
+    for copied in ["(41, 64)", "(85, 46)", "0x2A, 0xAB, 0xEE", "rotate(45"] {
+        assert!(
+            !generator.contains(copied),
+            "the generator must not keep its own copy of the logo: {copied}"
+        );
+    }
+}
+
+#[test]
+fn icon_generator_rejects_svg_features_it_cannot_draw() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    let script = format!("{root}/distribution/make-icons.py");
+    let dir = std::env::temp_dir().join(format!("telefs-icons-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let validate = |name: &str, svg: &str| {
+        let path = dir.join(name);
+        std::fs::write(&path, svg).unwrap();
+        let out = std::process::Command::new("python")
+            .arg(&script)
+            .arg("--validate")
+            .arg(&path)
+            .output()
+            .expect("python runs the icon generator");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let real = std::fs::read_to_string(format!("{root}/distribution/icons/telefs.svg")).unwrap();
+    assert_eq!(validate("real.svg", &real), (true, String::new()));
+    let moved = real.replacen(
+        r##"<g fill="#FFFFFF">"##,
+        r##"<g fill="#FFFFFF" transform="translate(10 0)">"##,
+        1,
+    );
+    assert_ne!(moved, real);
+    let (ok, err) = validate("moved.svg", &moved);
+    assert!(!ok, "a group transform must stop the generator");
+    assert!(
+        err.contains("unsupported attribute on <g>: transform"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn security_scan_fixes_stay_in_place() {
+    let rust_ci = include_str!("../../../.github/workflows/rust.yml").replace('\r', "");
+    assert!(
+        rust_ci.contains("permissions:\n  contents: read"),
+        "the Rust workflow token is read-only"
+    );
+    let codeql = include_str!("../../../.github/workflows/codeql.yml");
+    assert!(codeql.contains("config-file: ./.github/codeql/codeql-config.yml"));
+    let config = include_str!("../../../.github/codeql/codeql-config.yml");
+    assert!(config.contains("\"**/tests/**\"") && config.contains("\"**/tests.rs\""));
+    for source in [
+        include_str!("../../core/src/crypto.rs"),
+        include_str!("../src/drive.rs"),
+        include_str!("../../ui/src/forms.rs"),
+    ] {
+        assert!(
+            !source.contains("mod tests {"),
+            "test passwords live in a tests.rs file, outside production sources"
+        );
+    }
+    let lock = include_str!("../../../Cargo.lock").replace('\r', "");
+    let version = |name: &str| -> Vec<u32> {
+        let at = lock
+            .find(&format!("name = \"{name}\"\nversion = \""))
+            .expect(name);
+        let rest = &lock[at + name.len() + 21..];
+        rest[..rest.find('"').unwrap()]
+            .split('.')
+            .map(|part| part.split('+').next().unwrap().parse().unwrap())
+            .collect()
+    };
+    assert!(version("time") >= vec![0, 3, 47], "time RUSTSEC fix");
+    assert!(version("serde_with") >= vec![3, 21, 0], "serde_with fix");
+}
+
+#[test]
+fn installer_finish_page_opens_telefs() {
+    let installer = include_str!("../../../distribution/installer.nsi").replace('\r', "");
+    assert!(installer.contains(
+        "!define MUI_FINISHPAGE_RUN \"$INSTDIR\\telefs.exe\"\n!define MUI_FINISHPAGE_RUN_TEXT \"$(FINISH_RUN)\"\n!insertmacro MUI_PAGE_FINISH"
+    ));
+    assert!(installer.contains("LangString FINISH_RUN ${LANG_ENGLISH} \"Open TeleFS\""));
+    assert!(installer.contains("LangString FINISH_RUN ${LANG_PORTUGUESEBR} \"Abrir o TeleFS\""));
+    assert!(
+        !installer.contains("MUI_FINISHPAGE_RUN_NOTCHECKED"),
+        "opening TeleFS is checked by default"
+    );
+}
+
+#[test]
+fn installer_has_the_usual_installer_features() {
+    let installer = include_str!("../../../distribution/installer.nsi").replace('\r', "");
+    for expected in [
+        // license page, branding and file properties
+        "!insertmacro MUI_PAGE_LICENSE \"${__FILEDIR__}\\..\\LICENSE\"",
+        "BrandingText \"TeleFS ${VERSION}\"",
+        "VIProductVersion \"${VERSION}.0\"",
+        "VIAddVersionKey /LANG=${LANG_ENGLISH} \"ProductName\" \"TeleFS\"",
+        "VIAddVersionKey /LANG=${LANG_ENGLISH} \"FileVersion\" \"${VERSION}\"",
+        "VIAddVersionKey /LANG=${LANG_ENGLISH} \"LegalCopyright\" \"Copyright (c) 2026 GabrielM\"",
+        // shortcuts
+        "CreateShortCut \"$SMPROGRAMS\\TeleFS.lnk\" \"$INSTDIR\\telefs.exe\"",
+        "Section \"$(SEC_DESKTOP)\" SecDesktop",
+        "CreateShortCut \"$DESKTOP\\TeleFS.lnk\" \"$INSTDIR\\telefs.exe\"",
+        "LangString SEC_DESKTOP ${LANG_ENGLISH} \"Desktop shortcut\"",
+        "LangString SEC_DESKTOP ${LANG_PORTUGUESEBR} \"Atalho na área de trabalho\"",
+        "Delete \"$SMPROGRAMS\\TeleFS.lnk\"",
+        "Delete \"$DESKTOP\\TeleFS.lnk\"",
+        // Installed apps entry
+        "\"DisplayIcon\" '\"$INSTDIR\\telefs.exe\",0'",
+        "\"Publisher\" \"GabrielM\"",
+        "\"URLInfoAbout\" \"https://github.com/bielxdh3/Rust-TeleFS\"",
+        "\"EstimatedSize\" $0",
+        "\"NoModify\" 1",
+        "\"NoRepair\" 1",
+    ] {
+        assert!(installer.contains(expected), "missing: {expected}");
+    }
+}
+
+#[test]
+fn installer_version_info_comes_after_the_languages_it_names() {
+    // makensis only knows ${LANG_ENGLISH} after MUI_LANGUAGE "English"; earlier it aborts the build.
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let english = installer
+        .find("!insertmacro MUI_LANGUAGE \"English\"")
+        .expect("English is loaded");
+    for (at, _) in installer.match_indices("${LANG_") {
+        assert!(
+            at > english,
+            "a language constant is used before MUI_LANGUAGE"
+        );
+    }
+}
+
+#[test]
+fn release_build_embeds_the_project_telegram_credentials() {
+    let workflow =
+        include_str!("../../../.github/workflows/release-artifacts.yml").replace('\r', "");
+    assert!(workflow.contains("TELEFS_API_ID: ${{ secrets.TELEFS_API_ID }}"));
+    assert!(workflow.contains("TELEFS_API_HASH: ${{ secrets.TELEFS_API_HASH }}"));
+    let agent = include_str!("../src/main.rs");
+    assert!(agent.contains("ApiCreds::resolve(&*secrets)"));
+}
+
+#[test]
+fn the_desktop_app_reports_start_failures_instead_of_closing_silently() {
+    let main = include_str!("../../ui/src/main.rs");
+    // Panics and start errors both go through `fail`, which reports unless it restarts on OpenGL.
+    assert!(main.contains("std::panic::set_hook(Box::new(move |info| fail(&info.to_string())));"));
+    assert!(main.contains("fail(&error.to_string());"));
+    assert!(main.contains("telefs_ui::crash::report(error);"));
+    assert!(
+        !main.contains("between 8 and 256 MB"),
+        "the limit text follows the 1024 MB maximum"
+    );
+}
+
+#[test]
+fn the_desktop_app_falls_back_to_opengl_when_the_gpu_path_fails() {
+    let main = include_str!("../../ui/src/main.rs");
+    let cargo = include_str!("../../ui/Cargo.toml");
+    assert!(
+        cargo.contains(r#""wgpu", "glow""#),
+        "both renderers are built in"
+    );
+    assert!(main.contains("options.renderer = eframe::Renderer::Glow;"));
+    assert!(main.contains("telefs_ui::crash::should_fall_back_to_opengl("));
+    assert!(main.contains("telefs_ui::crash::restart_with_opengl()"));
+}
+
+#[test]
+fn start_with_windows_opens_hidden_in_the_tray() {
+    let main = include_str!("../../ui/src/main.rs");
+    let platform = include_str!("../../ui/src/platform.rs");
+    assert!(platform.contains("crate::startup::background_command(&exe)"));
+    assert!(main.contains("arg == telefs_ui::startup::BACKGROUND_ARG"));
+    assert!(main.contains("options.viewport = options.viewport.with_visible(!background);"));
+    assert!(main.contains("telefs_ui::platform::refresh_autostart_command();"));
+    // `--background` is a normal start, so it keeps the start-failure report.
+    assert!(main.contains(r#"arg == "--shutdown""#));
+    assert!(main.contains(r#"arg == "--set-installer-preferences""#));
+    assert!(main.contains(r#"arg == "--get-effective-write-buffer-mb""#));
+}
+
+/// The portable ZIP keeps its data next to the exe (it carries the `portable` marker); the
+/// installer never gets the marker, so an installed copy keeps using %APPDATA%\TeleFS.
+#[test]
+fn only_the_portable_zip_carries_the_portable_marker() {
+    let package = include_str!("../../../distribution/package-release.ps1");
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let readme = include_str!("../../../distribution/README.txt");
+
+    let makensis = package
+        .find("makensis.exe")
+        .expect("the installer is built");
+    let marker = package
+        .find("'portable'")
+        .expect("the package script writes the portable marker");
+    assert!(
+        marker > makensis,
+        "the marker must be created after the installer is built from the payload"
+    );
+    assert!(
+        package.contains("Compress-Archive -Path (Join-Path $portableDir '*')"),
+        "the ZIP is made from the folder that has the marker"
+    );
+    assert!(
+        !package.contains("Compress-Archive -Path (Join-Path $payload '*')"),
+        "the ZIP must not be made from the installer payload"
+    );
+    assert!(
+        !installer.contains("portable"),
+        "the installer must not know the marker"
+    );
+    assert!(readme.contains("TeleFS-data"));
 }

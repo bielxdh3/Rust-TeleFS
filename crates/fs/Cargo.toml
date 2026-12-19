@@ -1,6 +1,6 @@
 [package]
 name = "telefs-fs"
-version = "0.1.0"
+version = "1.0.0"
 description = "WinFsp adapter: exposes a telefs-core Volume as a Windows drive"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,19 +8,22 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-telefs-core = { path = "../core", version = "0.1.0" }
+telefs-core = { path = "../core", version = "1.0.0" }
 tokio.workspace = true
 thiserror.workspace = true
+tracing = "0.1"
 
 [target.'cfg(windows)'.dependencies]
-telefs-sparse = { path = "../sparse", version = "0.1.0" }
-winfsp-sys = { path = "../winfsp-sys", version = "0.1.0" }
+telefs-sparse = { path = "../sparse", version = "1.0.0" }
+winfsp-sys = { path = "../winfsp-sys", version = "1.0.0" }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]

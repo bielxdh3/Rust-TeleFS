@@ -1,7 +1,7 @@
 //! pt-BR translations, part 2 (settings, diagnostics, dialogs, forms, toasts, tray, first run).
 
 pub static PT_B: &[(&str, &str)] = &[
-    ("Settings", "Ajustes"),
+    ("Settings", "Configurações"),
     (
         "Choose how TeleFS starts and how the window looks and behaves.",
         "Escolha como o TeleFS inicia e como a janela se parece e se comporta.",
@@ -17,7 +17,6 @@ pub static PT_B: &[(&str, &str)] = &[
         "A escala de tela do Windows é aplicada sozinha; este controle ajusta a interface por cima dela.",
     ),
     ("Language", "Idioma"),
-    ("Language / Idioma", "Idioma / Language"),
     ("English (US) · en-US", "English (US) · en-US"),
     ("Português (Brasil) · pt-BR", "Português (Brasil) · pt-BR"),
     ("Startup and window", "Início e janela"),
@@ -122,6 +121,31 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Loading…", "Carregando…"),
     ("Refresh", "Atualizar"),
     ("Copy log", "Copiar o log"),
+    ("Copied", "Copiado"),
+    (
+        "There is no active window for the clipboard operation",
+        "N\u{00e3}o h\u{00e1} uma janela ativa para acessar a \u{00e1}rea de transfer\u{00ea}ncia",
+    ),
+    (
+        "Windows clipboard operation failed (error {})",
+        "Falha na opera\u{00e7}\u{00e3}o da \u{00e1}rea de transfer\u{00ea}ncia do Windows (erro {})",
+    ),
+    (
+        "Clipboard text is too large",
+        "O texto \u{00e9} grande demais para a \u{00e1}rea de transfer\u{00ea}ncia",
+    ),
+    (
+        "The clipboard does not contain Unicode text",
+        "A \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o cont\u{00e9}m texto Unicode",
+    ),
+    (
+        "Clipboard text is not NUL-terminated",
+        "O texto da \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o termina com NUL",
+    ),
+    (
+        "Clipboard text is not valid Unicode",
+        "O texto da \u{00e1}rea de transfer\u{00ea}ncia n\u{00e3}o \u{00e9} Unicode v\u{00e1}lido",
+    ),
     (
         "The agent returns at most 200 recent lines. Secrets are redacted by the agent before they reach this window.",
         "O agente devolve no máximo 200 linhas recentes. Os segredos são ocultados pelo agente antes de chegarem a esta janela.",
@@ -136,8 +160,35 @@ pub static PT_B: &[(&str, &str)] = &[
         "Remover {} deste computador?",
     ),
     (
-        "Only the local drive registration is removed. Cached or unconfirmed files are preserved, and remote Telegram messages are not deleted.",
-        "Só o registro local do drive é removido. Arquivos em cache ou não confirmados são preservados e as mensagens remotas do Telegram não são apagadas.",
+        "Only this computer is affected: the drive leaves this list and its local cache is deleted. Files on Telegram stay, and you can import the drive again.",
+        "Só este computador é afetado: o disco sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o disco de novo.",
+    ),
+    ("Clear cache", "Limpar cache"),
+    ("Clear the cache of {}?", "Limpar o cache de {}?"),
+    (
+        "Files already on Telegram are removed from this computer and downloaded again when opened. Files still waiting to upload are kept.",
+        "Os arquivos que já estão no Telegram saem deste computador e são baixados de novo quando abertos. Os arquivos que ainda vão subir ficam guardados.",
+    ),
+    (
+        "Frees the files kept for reading. Files still waiting to upload are kept.",
+        "Libera os arquivos guardados para leitura. Os arquivos que ainda vão subir ficam guardados.",
+    ),
+    ("Freed {}", "Liberado {}"),
+    (
+        "files are still waiting to upload; mount the drive and let them finish first",
+        "Ainda há arquivos esperando para subir. Monte o disco e deixe terminar primeiro.",
+    ),
+    (
+        "the drive's latest file list is not saved on Telegram yet; mount the drive and save a snapshot first",
+        "A lista mais recente de arquivos do disco ainda não está salva no Telegram. Monte o disco e salve um snapshot primeiro.",
+    ),
+    (
+        "mount the drive first to clear its cache",
+        "Monte o disco primeiro para limpar o cache dele.",
+    ),
+    (
+        "Mount {} before clearing its cache.",
+        "Monte {} antes de limpar o cache dele.",
     ),
     ("Remove drive", "Remover o drive"),
     (
@@ -162,7 +213,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Keep this password safe", "Guarde bem esta senha"),
     (
         "The agent cannot recover an encryption password. Existing uploaded blocks will not be converted by this setting.",
-        "O agente não consegue recuperar uma senha de criptografia. Os blocos já enviados não são convertidos por este ajuste.",
+        "O agente não consegue recuperar uma senha de criptografia. Os blocos já enviados não são convertidos por esta opção.",
     ),
     ("New encryption password", "Nova senha de criptografia"),
     ("Confirm password", "Confirmar a senha"),
@@ -309,7 +360,7 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Choose your language", "Escolha o idioma"),
     (
         "You can change this later in Settings.",
-        "Você pode mudar isso depois em Ajustes.",
+        "Você pode mudar isso depois em Configurações.",
     ),
     (
         "TeleFS starts with Windows by default, so your drives are ready when you sign in.",
@@ -807,6 +858,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Enable read cache", "Ativar cache de leitura"),
     ("Local cache size", "Tamanho do cache local"),
+    (
+        "The cache keeps the files you have already opened on this disk, so opening them again does not download them. It only grows as you open files, up to this size. It writes to the disk: to spare an SSD, choose a folder on a hard drive or turn the read cache off in the drive's cache settings.",
+        "O cache guarda no disco os arquivos que você já abriu, para não baixar de novo. Ele só cresce conforme você abre arquivos, até esse tamanho. Ele grava no disco: para poupar um SSD, escolha uma pasta num HD ou desligue o cache de leitura em \"Configurar o cache\" do disco.",
+    ),
     ("Cache folder", "Pasta do cache"),
     ("English (US)", "English (US)"),
     ("Português (Brasil)", "Português (Brasil)"),
@@ -845,8 +900,12 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("RAM buffer limit", "Limite de memória"),
     (
-        "This uses 1 GB of memory. If the computer gets slow, pick a smaller limit.",
-        "Isso usa 1 GB de memória. Se o computador ficar lento, escolha um limite menor.",
+        "This uses {} GB of memory. If the computer gets slow, pick a smaller limit.",
+        "Isso usa {} GB de memória. Se o computador ficar lento, escolha um limite menor.",
+    ),
+    (
+        "People with a hard disk can use this: it does not wear out the disk, the only possible downside is slower copies :)",
+        "Usuários com HD podem usar: não gasta a vida útil do disco, o único problema possível seria a lentidão :)",
     ),
     (
         "The write-mode setting applies the next time a drive is mounted.",

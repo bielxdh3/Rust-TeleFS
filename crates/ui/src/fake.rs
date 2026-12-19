@@ -19,6 +19,8 @@ pub struct FakeAgent {
     events: broadcast::Sender<Event>,
     /// How long a mount takes (to exercise busy states).
     pub mount_delay: Duration,
+    /// How long listing an imported chat's files takes (it walks the whole history).
+    pub listing_delay: Duration,
 }
 
 struct State {
@@ -73,6 +75,7 @@ impl FakeAgent {
             state: Mutex::new(state),
             events: broadcast::channel(64).0,
             mount_delay: Duration::ZERO,
+            listing_delay: Duration::ZERO,
         }
     }
 
@@ -363,6 +366,23 @@ impl FakeAgent {
                     })
                     .collect(),
             }),
+            UploadProgress { .. } => Ok(ResponseBody::UploadProgress { drives: vec![] }),
+            CancelUpload { drive, .. } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::Ack)
+            }
+            CancelUploadExact {
+                drive,
+                node,
+                publication_id,
+                ..
+            } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::UploadCancelled {
+                    node,
+                    publication_id,
+                })
+            }
             ListUnverified { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 if s.drives[i].state != DriveState::Mounted {
@@ -389,6 +409,10 @@ impl FakeAgent {
                     cache_used: t.cache_used,
                     dirty_bytes: t.cache_dirty_bytes,
                 }))
+            }
+            ClearCache { drive } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::CacheCleared { freed_bytes: 0 })
             }
             SetCacheOptions { drive, cache_limit } => {
                 let i = Self::find(&mut s, &drive)?;
@@ -549,6 +573,7 @@ impl FakeAgent {
                         name: "project-notes.txt".into(),
                         size: 4_096,
                     }],
+                    truncated: false,
                 })
             }
             SetFolderChannel {
@@ -614,6 +639,11 @@ impl Handler for FakeAgent {
     async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
         if matches!(body, RequestBody::Mount { .. }) && !self.mount_delay.is_zero() {
             tokio::time::sleep(self.mount_delay).await;
+        }
+        if matches!(body, RequestBody::ListImportedChatDocuments { .. })
+            && !self.listing_delay.is_zero()
+        {
+            tokio::time::sleep(self.listing_delay).await;
         }
         self.handle_now(body)
     }

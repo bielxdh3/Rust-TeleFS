@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::error::ErrorKind;
-use crate::storage::MemoryStorage;
+use crate::storage::{Fault, MemoryStorage, Op};
 use std::sync::mpsc;
 
 type RamCapacityObservation = Arc<Mutex<Option<(std::result::Result<(), ErrorKind>, (u64, u64))>>>;
@@ -153,6 +153,101 @@ async fn a_crash_while_discarding_unverified_data_leaves_the_published_file() {
     assert_eq!(fx.storage.calls(crate::storage::Op::Put), puts);
 }
 
+#[tokio::test]
+async fn discarding_unverified_data_obsoletes_staged_parts_before_the_next_edit() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    fx.cfg.part_size = 1024;
+    let v = fx.open("A");
+    let original = pattern(2048);
+    let h = put(&v, "/f", &original).await;
+    upload_all(&v).await;
+    let id = v.stat("/f").unwrap().id;
+
+    let discarded_first = vec![0xA5; 1024];
+    v.write(h, 0, &discarded_first).await.unwrap();
+    assert!(matches!(
+        v.spill_some(id, &[]).await.unwrap(),
+        super::spill::Spilled::Uploaded
+    ));
+
+    let publication_id = v.inner.queue.upload_id(id).unwrap();
+    let unresolved_upload = [0x71; 16];
+    v.inner
+        .db
+        .tx_durable(|c| {
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx,
+                                             offset, len, block_size, overhead, dispatched)
+                 VALUES (?1, ?2, ?3, 2, 1, 1024, 1024, 256, 0, 1)",
+                (
+                    unresolved_upload.as_slice(),
+                    publication_id.as_bytes().as_slice(),
+                    id as i64,
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(v);
+
+    let v = fx.open("B");
+    assert_eq!(v.unverified().unwrap().len(), 1);
+    v.resolve_unverified("/f", false).unwrap();
+    let staged_after_discard: i64 = v
+        .inner
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM parts WHERE node = ?1 AND version = 2 AND idx = 0
+                 AND state = 'staged'",
+                [id as i64],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let attempts_after_discard: i64 = v
+        .inner
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM upload_attempts WHERE upload_id = ?1",
+                [unresolved_upload.as_slice()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+
+    let new_second = vec![0x5A; 1024];
+    let h = v.open_file("/f").unwrap();
+    v.write(h, 1024, &new_second).await.unwrap();
+    v.flush(h).unwrap();
+    upload_all(&v).await;
+
+    let mut expected = original;
+    expected[1024..].copy_from_slice(&new_second);
+    assert_eq!(v.read(h, 0, 2048).await.unwrap(), expected);
+    assert_eq!(staged_after_discard, 0, "abandoned parts are retired");
+    assert_eq!(
+        attempts_after_discard, 1,
+        "ambiguous uploads remain journaled"
+    );
+    assert_eq!(
+        v.inner
+            .db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM upload_attempts WHERE upload_id = ?1",
+                    [unresolved_upload.as_slice()],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap(),
+        0,
+        "the later upload reconciles the preserved attempt"
+    );
+}
+
 // ---------- durability of the dirty transition ----------
 
 /// Durable commits issued by the time the volume first passes `point` during `op`.
@@ -191,6 +286,91 @@ async fn a_published_file_is_durably_marked_dirty_before_its_cached_bytes_change
         let e = v.inner.cache.entry(id).unwrap().unwrap();
         assert!(e.dirty && e.unsynced);
     }
+}
+
+#[tokio::test]
+async fn an_interrupted_block_write_is_not_published_after_same_boot_reopen() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    let v = fx.open("A");
+    let previous = pattern(600);
+    let h = put(&v, "/f", &previous).await;
+    upload_all(&v).await;
+    let puts_before = fx.storage.calls(Op::Put);
+
+    once_at(&v, "dirty.bytes", || panic!("simulated process crash"));
+    let writer = v.clone();
+    let edit = vec![0xEE; 256];
+    let crashed = tokio::spawn(async move { writer.write(h, 0, &edit).await })
+        .await
+        .unwrap_err();
+    assert!(crashed.is_panic());
+    drop(v);
+
+    let recovered = fx.open("A");
+    assert!(
+        recovered.process_next().await.unwrap().is_none(),
+        "an incomplete dirty block must wait for an explicit recovery decision"
+    );
+    assert_eq!(recovered.unverified().unwrap().len(), 1);
+    assert_eq!(fx.storage.calls(Op::Put), puts_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn upload_recording_holds_the_node_guard_against_a_same_part_write() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    fx.cfg.part_size = 1024;
+    let v = fx.open("A");
+    let h = put(&v, "/f", &pattern(500)).await;
+    let id = v.node_id(h).unwrap();
+    let writer_handle = v.open_file("/f").unwrap();
+    let racing_writer = Arc::new(Mutex::new(None));
+    let outcome = racing_writer.clone();
+    let (writer_volume, writer_handle) = (v.clone(), writer_handle);
+    once_at(&v, "upload.checked", move || {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (writer, finished) = spawn_op(async move {
+            let _ = started_tx.send(());
+            writer_volume
+                .write(writer_handle, 0, &[0xEE])
+                .await
+                .unwrap();
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the same-part writer started");
+        let finished_during_check = finished.recv_timeout(BLOCKED).is_ok();
+        *lock(&outcome) = Some((writer, finished, finished_during_check));
+    });
+
+    let uploader = {
+        let v = v.clone();
+        tokio::spawn(async move { v.process_next().await })
+    };
+    uploader.await.unwrap().unwrap().unwrap();
+
+    let (writer, finished, finished_during_check) = lock(&racing_writer)
+        .take()
+        .expect("the upload reached its check");
+    if !finished_during_check {
+        finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the writer continues after the part is recorded");
+    }
+    writer.join().unwrap();
+
+    let released = v.release_confirmed(id, &[]).unwrap();
+    let read_handle = v.open_file("/f").unwrap();
+    let actual = v.read(read_handle, 0, 500).await.unwrap();
+    let mut expected = pattern(500);
+    expected[0] = 0xEE;
+    assert!(
+        !finished_during_check,
+        "the writer passed the check-to-record window"
+    );
+    assert_eq!(released, 0, "a stale staged copy released the new bytes");
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]
@@ -265,6 +445,148 @@ async fn a_cached_read_racing_an_eviction_and_a_refill_never_returns_invented_ze
     assert_eq!(v.read(h, 0, 256).await.unwrap(), pattern(256));
     let t = lock(&racer).take().expect("the read was a cache hit");
     t.join().unwrap();
+}
+
+/// B5: a part that failed after its writer had returned waits in the window. Once the file has
+/// changed, that failure describes bytes no longer in the file: the next writer must not fail on it.
+#[tokio::test]
+async fn a_stale_spill_failure_is_not_handed_to_the_next_writer() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, b"abc").await.unwrap();
+    let id = v.stat("/f").unwrap().id;
+    let epoch = lock(&v.guard(id)).epoch;
+    lock(&v.spill_window(id).state).results.push_back((
+        Some((epoch, 0, 3)),
+        Err(crate::error::CoreError::Storage(
+            crate::error::StorageError::permanent("old"),
+        )),
+    ));
+    v.write(h, 0, b"xyz").await.unwrap(); // the bytes of that part were replaced after it was cut
+    let got = v.spill_some(id, &[]).await;
+    assert!(
+        matches!(got, Ok(super::spill::Spilled::Superseded)),
+        "a stale failure reached the next writer"
+    );
+}
+
+/// B5, the other side: a failure of bytes that no write touched since they were cut is still
+/// the file's current state, so it reaches the writer as before.
+#[tokio::test]
+async fn a_failure_of_bytes_no_write_touched_is_still_delivered() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, b"abc").await.unwrap();
+    let id = v.stat("/f").unwrap().id;
+    let epoch = lock(&v.guard(id)).epoch;
+    lock(&v.spill_window(id).state).results.push_back((
+        Some((epoch, 512, 1024)),
+        Err(crate::error::CoreError::Storage(
+            crate::error::StorageError::permanent("kept"),
+        )),
+    ));
+    v.write(h, 0, b"xyz").await.unwrap(); // elsewhere in the file
+    let got = v.spill_some(id, &[]).await;
+    assert!(
+        matches!(got, Err(crate::error::CoreError::Storage(_))),
+        "a failure of untouched bytes was dropped"
+    );
+}
+
+/// F10: the publish that makes an upload's content the file's is committed durably before the
+/// cache copy of that content is dropped. A crash between the two must not leave the catalog on
+/// the old content with the new bytes already gone.
+#[tokio::test]
+async fn the_publish_is_durable_before_the_cache_copy_is_dropped() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false; // the cache copy goes right after the publish
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &[7u8; 500]).await.unwrap();
+    v.flush(h).unwrap();
+    let durable_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let verdict = Arc::new(Mutex::new(None::<bool>));
+    {
+        let (v2, before, verdict) = (v.clone(), durable_before.clone(), verdict.clone());
+        v.set_hook(move |point| {
+            let now = v2.inner.db.durable_commits();
+            match point {
+                "upload.publish" => before.store(now, std::sync::atomic::Ordering::SeqCst),
+                "upload.published" => {
+                    let grew = now > before.load(std::sync::atomic::Ordering::SeqCst);
+                    *lock(&verdict) = Some(grew);
+                }
+                _ => {}
+            }
+        });
+    }
+    let report = v.process_next().await.unwrap().unwrap();
+    assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    assert_eq!(
+        *lock(&verdict),
+        Some(true),
+        "the publish was not committed durably before the cache copy was dropped"
+    );
+}
+
+/// F02: two writers that plan the same window at once must not start a part twice. The second
+/// one joins the upload lock the first one holds, so both plan before either reserves a part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writers_planning_one_window_start_each_part_once() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.staging_limit = Some(1 << 20);
+    fx.cfg.part_size = 2048;
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &pattern(8 * 2048)).await.unwrap();
+    let id = v.stat("/f").unwrap().id;
+
+    // The first planner parks at the hook until a second one plans the same window too.
+    let planners = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    let seen = planners.clone();
+    v.set_hook(move |point| {
+        if point == "spill.planned" {
+            let (count, cv) = &*seen;
+            let mut n = count.lock().unwrap();
+            *n += 1;
+            cv.notify_all();
+            let _ = cv.wait_timeout_while(n, Duration::from_secs(5), |n| *n < 2);
+        }
+    });
+    let first = tokio::spawn({
+        let v = v.clone();
+        async move { v.spill_some(id, &[]).await }
+    });
+    while *planners.0.lock().unwrap() < 1 {
+        tokio::task::yield_now().await;
+    }
+    let second = tokio::spawn({
+        let v = v.clone();
+        async move { v.spill_some(id, &[]).await }
+    });
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    v.stop_part_uploads(Duration::from_secs(10)).await;
+
+    let staged: i64 = v
+        .inner
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM parts WHERE node = ?1 AND state = 'staged'",
+                [id as i64],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(staged > 0, "the window started parts");
+    assert_eq!(
+        fx.storage.calls(crate::storage::Op::Put),
+        staged as u64,
+        "each part was sent exactly once"
+    );
 }
 
 // ---------- the write queue survives a crash at every step of a spill ----------
@@ -413,15 +735,213 @@ async fn ram_staging_cap_includes_released_blocks_until_punch_across_nodes() {
     assert!(peak <= 2048, "peak allocated RAM reached {peak} bytes");
 }
 
-/// Settings offer up to 1024 MB of RAM buffer (default 256 MB); the volume must honor that
+const MIB: u64 = 1 << 20;
+
+#[tokio::test]
+async fn upload_progress_reports_the_current_publication_identity() {
+    let fx = Fx::new(64 * MIB);
+    let v = fx.open("A");
+    let h = v.create("/a.bin").unwrap();
+    v.write(h, 0, b"payload").await.unwrap();
+    v.close(h).unwrap();
+    let node = v.resolve("/a.bin").unwrap().id;
+    let expected = v.inner.queue.upload_id(node).unwrap();
+
+    let (files, _) = v.upload_progress(0).unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].publication_id, *expected.as_bytes());
+}
+
+#[tokio::test]
+async fn upload_progress_keeps_first_byte_copy_end_and_remote_confirmation_across_retry_and_ram_releases()
+ {
+    let budget = crate::cache::RamBudget::new(8 * MIB);
+    let mut fx = Fx::new(8 * MIB);
+    fx.cfg.part_size = MIB;
+    fx.cfg.block_size = MIB;
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(4 * MIB);
+    fx.cfg.ram_budget = Some(budget.clone());
+    fx.cfg.queue.retry_base = Duration::ZERO;
+    fx.storage.set_latency(Duration::from_millis(10));
+    let v = fx.open("A");
+
+    let h = v.create("/retry.bin").unwrap();
+    v.write(h, 0, &vec![7; (3 * MIB) as usize]).await.unwrap();
+    v.close(h).unwrap();
+    let node = v.resolve("/retry.bin").unwrap().id;
+    let timing = || {
+        v.inner
+            .db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT first_byte_at, copy_finished_at, remote_confirmed_at FROM upload_jobs WHERE node = ?1",
+                    [node as i64],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<i64>>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+    };
+    let initial = v.upload_progress(0).unwrap().0.remove(0);
+    let (first_byte_at, copy_finished_at, remote_confirmed_at) = timing();
+    let first_byte_at = first_byte_at.unwrap();
+    let copy_finished_at = copy_finished_at.unwrap();
+    assert!(first_byte_at <= copy_finished_at);
+    assert_eq!(initial.started_at_ms, Some(first_byte_at));
+    assert_eq!(initial.finished_at_ms, None);
+    assert_eq!(remote_confirmed_at, None);
+    assert_eq!(budget.used(), 3 * MIB);
+
+    fx.storage.fail_next(Op::Put, 3, Fault::Transient);
+    let first_attempt = v.process_next().await.unwrap().unwrap();
+    assert_eq!(first_attempt.outcome, UploadOutcome::Retry);
+    let retried = v
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.node == node)
+        .unwrap();
+    assert_eq!(retried.started_at_ms, Some(first_byte_at));
+    assert_eq!(retried.finished_at_ms, None);
+    assert_eq!(
+        timing(),
+        (Some(first_byte_at), Some(copy_finished_at), None)
+    );
+    assert_eq!(budget.used(), 3 * MIB, "a retry cannot release dirty RAM");
+
+    let confirmation = v.process_next().await.unwrap().unwrap();
+    assert_eq!(confirmation.outcome, UploadOutcome::Confirmed);
+    let confirmed = v
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.node == node)
+        .unwrap();
+    let remote_confirmed_at = timing().2.unwrap();
+    assert!(remote_confirmed_at >= copy_finished_at);
+    assert!(remote_confirmed_at > first_byte_at);
+    assert_eq!(confirmed.started_at_ms, Some(first_byte_at));
+    assert_eq!(confirmed.finished_at_ms, Some(remote_confirmed_at));
+    assert_eq!(budget.used(), 0, "confirmed parts release their RAM");
+
+    let mut releases = 1;
+    for index in 0..2 {
+        let h = v.create(&format!("/release-{index}.bin")).unwrap();
+        v.write(h, 0, &vec![index as u8; MIB as usize])
+            .await
+            .unwrap();
+        v.close(h).unwrap();
+        assert_eq!(budget.used(), MIB);
+        assert_eq!(
+            v.process_next().await.unwrap().unwrap().outcome,
+            UploadOutcome::Confirmed
+        );
+        assert_eq!(budget.used(), 0);
+        releases += 1;
+    }
+    assert_eq!(
+        releases, 3,
+        "the test observes three independent RAM releases"
+    );
+}
+
+/// A volume that stages its dirty 1 MiB blocks in RAM under `budget`, which volumes may share.
+fn ram_fx(budget: &Arc<crate::cache::RamBudget>) -> Fx {
+    let mut fx = Fx::new(64 * MIB);
+    fx.cfg.part_size = MIB;
+    fx.cfg.block_size = MIB;
+    fx.cfg.staging_limit = Some(3 * MIB);
+    fx.cfg.memory_staging = true;
+    fx.cfg.ram_budget = Some(budget.clone());
+    fx.cfg.stall_timeout = Duration::from_secs(10);
+    fx
+}
+
+/// B's write is refused for RAM that volume A holds: A's 2 MiB leave too little of the 2.5 MiB
+/// budget for B's 1 MiB block. A's uploads free that RAM while B is paused at `point`, so B must
+/// try its reservation again instead of failing with `NoSpace`.
+async fn a_release_while_a_write_is_paused_at(point: &'static str) {
+    let budget = crate::cache::RamBudget::new(5 * MIB / 2);
+    let (fa, fb) = (ram_fx(&budget), ram_fx(&budget));
+    let (a, b) = (fa.open("A"), fb.open("B"));
+    let ha = a.create("/a.bin").unwrap();
+    a.write(ha, 0, &pattern((2 * MIB) as usize)).await.unwrap();
+    a.close(ha).unwrap();
+    assert_eq!(
+        budget.used(),
+        2 * MIB,
+        "A holds 2 MiB of the 2.5 MiB budget"
+    );
+
+    // B's block is a whole MiB and only its first 100 bytes are written: the block needs 1 MiB.
+    let hb = b.create("/b.bin").unwrap();
+    b.truncate(hb, MIB).await.unwrap();
+    let (paused_tx, paused) = mpsc::channel();
+    let (resume_tx, resume) = mpsc::channel();
+    once_at(&b, point, move || {
+        paused_tx.send(()).unwrap();
+        resume.recv().unwrap();
+    });
+    let outcome = Arc::new(Mutex::new(None));
+    let (o, b2) = (outcome.clone(), b.clone());
+    let (writer, done) = spawn_op(async move {
+        let result = match b2.write(hb, 0, &[2u8; 100]).await {
+            Ok(()) => b2.close(hb),
+            Err(e) => Err(e),
+        };
+        *lock(&o) = Some(result.map_err(|e| e.kind()));
+    });
+
+    paused
+        .recv_timeout(Duration::from_secs(20))
+        .expect("B reached its decision");
+    upload_all(&a).await;
+    assert_eq!(budget.used(), 0, "A's confirmed uploads gave back its RAM");
+    resume_tx.send(()).unwrap();
+    done.recv_timeout(Duration::from_secs(20))
+        .expect("B's write ends");
+    writer.join().unwrap();
+    assert_eq!(
+        lock(&outcome).take(),
+        Some(Ok(())),
+        "B tries its reservation again once the RAM is free, instead of failing with NoSpace"
+    );
+    upload_all(&b).await;
+    assert_eq!(budget.used(), 0, "B's upload gave back its RAM too");
+}
+
+/// A release that lands before B's first check, while B is paused at its decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_between_a_refused_reservation_and_its_decision_is_retried() {
+    a_release_while_a_write_is_paused_at("make_room.decide").await;
+}
+
+/// A release that lands after B's spill and scans and before its final decision: the last look
+/// at RAM must still see it, since the first check came earlier.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_after_the_first_check_is_seen_by_the_final_decision() {
+    a_release_while_a_write_is_paused_at("make_room.final").await;
+}
+
+/// Settings offer up to 4096 MB of RAM buffer (default 1024 MB); the volume must honor that
 /// range instead of silently capping it lower.
 #[tokio::test(flavor = "multi_thread")]
-async fn ram_staging_limit_honors_up_to_1024_mib_and_defaults_to_256_mib() {
+async fn ram_staging_limit_honors_up_to_4096_mib_and_defaults_to_1024_mib() {
     for (requested, effective) in [
-        (None, 256u64 << 20),
+        (None, 1024u64 << 20),
         (Some(512u64 << 20), 512 << 20),
         (Some(1024u64 << 20), 1024 << 20),
-        (Some(4096u64 << 20), 1024 << 20),
+        (Some(4096u64 << 20), 4096 << 20),
+        (Some(8192u64 << 20), 4096 << 20),
     ] {
         let mut fx = queue_fx(2048);
         fx.cfg.memory_staging = true;
@@ -433,4 +953,92 @@ async fn ram_staging_limit_honors_up_to_1024_mib_and_defaults_to_256_mib() {
             "requested {requested:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn clearing_the_read_cache_keeps_pending_uploads_and_refetches_confirmed_files() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    let a = put(&v, "/a", &pattern(512)).await;
+    upload_all(&v).await; // "/a" is confirmed on the remote and cached clean
+    let b = put(&v, "/b", &pattern(300)).await; // still waiting to upload
+    let before = v.stats().unwrap().cache;
+    assert!(
+        before.clean_bytes > 0 && before.dirty_bytes > 0,
+        "{before:?}"
+    );
+
+    let freed = v.clear_read_cache().unwrap();
+
+    let after = v.stats().unwrap().cache;
+    assert_eq!(freed, before.clean_bytes);
+    assert_eq!(after.clean_bytes, 0);
+    assert_eq!(after.dirty_bytes, before.dirty_bytes);
+    assert_eq!(v.read(b, 0, 300).await.unwrap(), pattern(300));
+    assert_eq!(v.read(a, 0, 512).await.unwrap(), pattern(512)); // downloaded again
+    upload_all(&v).await; // the pending file still uploads
+    assert_eq!(v.read(b, 0, 300).await.unwrap(), pattern(300));
+}
+
+#[tokio::test]
+async fn unconfirmed_local_data_is_detected_without_opening_the_volume() {
+    let fx = Fx::new(1 << 20);
+    let root = fx.dir.path().join("vol");
+    assert!(
+        !has_unconfirmed_local_data(&root).unwrap(),
+        "no catalog yet"
+    );
+    let v = fx.open("A");
+    put(&v, "/a", &pattern(300)).await;
+    drop(v);
+    assert!(
+        has_unconfirmed_local_data(&root).unwrap(),
+        "waiting to upload"
+    );
+    let v = fx.open("B");
+    upload_all(&v).await;
+    drop(v);
+    assert!(
+        !has_unconfirmed_local_data(&root).unwrap(),
+        "everything is confirmed on the remote"
+    );
+}
+
+#[tokio::test]
+async fn the_catalog_identity_ignores_access_times_and_follows_real_changes() {
+    let fx = Fx::new(1 << 20);
+    let root = fx.dir.path().join("vol");
+    assert_eq!(catalog_identity(&root).unwrap(), None, "no catalog yet");
+    let v = fx.open("A");
+    assert_eq!(
+        catalog_identity(&root).unwrap(),
+        None,
+        "nothing created yet"
+    );
+    let h = put(&v, "/a", &pattern(300)).await;
+    upload_all(&v).await;
+    let base = catalog_identity(&root).unwrap().expect("a file exists");
+    assert_eq!(catalog_identity(&root).unwrap(), Some(base), "stable");
+
+    // reading changes only the access time
+    v.set_times(h, None, None, Some(987_654_321)).unwrap();
+    assert_eq!(catalog_identity(&root).unwrap(), Some(base));
+
+    let mut seen = vec![base];
+    let mut check = |what: &str| {
+        let id = catalog_identity(&root).unwrap().unwrap();
+        assert!(!seen.contains(&id), "{what} must change the identity");
+        seen.push(id);
+    };
+    v.write(h, 0, &pattern(400)).await.unwrap();
+    v.flush(h).unwrap();
+    upload_all(&v).await;
+    check("writing");
+    v.rename("/a", "/b", false).unwrap();
+    check("renaming");
+    v.mkdir("/dir").unwrap();
+    check("creating");
+    v.close(h).unwrap();
+    v.delete("/b").unwrap();
+    check("deleting");
 }

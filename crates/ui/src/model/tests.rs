@@ -25,6 +25,8 @@ fn env() -> Environment {
         autostart: false,
         system_lang: crate::i18n::Lang::EnUs,
         can_start_agent: true,
+        // 32 GiB allows the 4 GiB maximum on any machine, so the tests do not depend on the host
+        pc_memory_bytes: Some(32 << 30),
     }
 }
 
@@ -957,6 +959,19 @@ fn opening_a_drive_needs_it_mounted() {
 }
 
 #[test]
+fn tray_open_drive_command_opens_the_mounted_root_without_showing_the_window() {
+    let mut mounted = drive("d1", DriveState::Mounted);
+    mounted.mounted_at = Some("T:".into());
+    let mut r = Rig::logged_in(vec![mounted]);
+
+    r.act(Action::Tray(TrayCommand::OpenDrive("d1".into())));
+
+    let effects = r.effects();
+    assert_eq!(effects, vec![Effect::OpenPath("T:\\".into())]);
+    assert!(!effects.contains(&Effect::ShowWindow));
+}
+
+#[test]
 fn unauthenticated_errors_refresh_the_login_state() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
     r.act(Action::Mount("d1".into()));
@@ -1332,9 +1347,139 @@ fn selected_chat_import_and_document_listing_use_agent_replies() {
                 name: "notes.txt".into(),
                 size: 12,
             }],
+            truncated: false,
         }),
     );
     assert_eq!(r.m().chat_documents[&-1001][0].name, "notes.txt");
+}
+
+fn rig_with_imported_chat() -> Rig {
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.imported_chats = vec![ImportedChatInfo {
+        id: -1001,
+        title: "Archive channel".into(),
+        kind: ChatKind::Channel,
+    }];
+    r
+}
+
+fn listing(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::ListImportedChatDocuments { chat_id: -1001 }
+    )
+}
+
+#[test]
+fn a_failed_file_listing_stays_visible_under_the_chat_until_the_next_try() {
+    let mut r = rig_with_imported_chat();
+    r.act(Action::LoadChatDocuments(-1001));
+    r.reply(
+        listing,
+        server(
+            ErrorCode::Internal,
+            "Telegram is limiting requests right now. Try again in a few minutes.",
+        ),
+    );
+
+    assert!(!r.m().is_busy(&Busy::ChatDocuments(-1001)));
+    assert_eq!(
+        r.m().chat_documents_error.get(&-1001).map(String::as_str),
+        Some("Telegram is limiting requests right now. Try again in a few minutes.")
+    );
+
+    // Trying again clears the old message, and a good answer replaces the list.
+    r.act(Action::LoadChatDocuments(-1001));
+    assert!(r.m().chat_documents_error.is_empty());
+    r.reply(
+        listing,
+        Ok(ResponseBody::ChatDocuments {
+            documents: vec![],
+            truncated: false,
+        }),
+    );
+    assert!(r.m().chat_documents_error.is_empty());
+    assert!(r.m().chat_documents[&-1001].is_empty());
+}
+
+#[test]
+fn a_file_listing_the_agent_never_answered_is_reported_under_the_chat() {
+    let mut r = rig_with_imported_chat();
+    r.act(Action::LoadChatDocuments(-1001));
+    r.reply(
+        listing,
+        Err(ReplyError::Transport("The agent request timed out.".into())),
+    );
+
+    assert_eq!(
+        r.m().chat_documents_error.get(&-1001).map(String::as_str),
+        Some("The agent request timed out.")
+    );
+}
+
+#[test]
+fn an_unexpected_answer_to_a_file_listing_is_reported_not_swallowed() {
+    let mut r = rig_with_imported_chat();
+    r.act(Action::LoadChatDocuments(-1001));
+    r.reply(listing, Ok(ResponseBody::Ack));
+
+    assert!(!r.m().is_busy(&Busy::ChatDocuments(-1001)));
+    assert!(r.m().chat_documents_error.contains_key(&-1001));
+    assert!(!r.m().chat_documents.contains_key(&-1001));
+}
+
+#[test]
+fn a_cut_short_listing_is_marked_until_a_complete_one_replaces_it() {
+    let mut r = rig_with_imported_chat();
+    r.act(Action::LoadChatDocuments(-1001));
+    r.reply(
+        listing,
+        Ok(ResponseBody::ChatDocuments {
+            documents: vec![],
+            truncated: true,
+        }),
+    );
+    assert!(r.m().chat_documents_truncated.contains(&-1001));
+
+    r.act(Action::LoadChatDocuments(-1001));
+    r.reply(
+        listing,
+        Ok(ResponseBody::ChatDocuments {
+            documents: vec![],
+            truncated: false,
+        }),
+    );
+    assert!(r.m().chat_documents_truncated.is_empty());
+}
+
+#[test]
+fn a_listing_that_finishes_after_signing_out_leaves_nothing_behind() {
+    let mut r = rig_with_imported_chat();
+    r.act(Action::LoadChatDocuments(-1001));
+    assert!(r.m().is_busy(&Busy::ChatDocuments(-1001)));
+
+    r.act(Action::AskLogout);
+    r.act(Action::ConfirmLogout);
+    r.reply(
+        |body| *body == RequestBody::AuthLogout,
+        Ok(ResponseBody::Auth(AuthInfo::LoggedOut)),
+    );
+    assert!(!r.m().is_busy(&Busy::ChatDocuments(-1001)));
+
+    r.reply(
+        listing,
+        Ok(ResponseBody::ChatDocuments {
+            documents: vec![ChatDocumentInfo {
+                message_id: 9,
+                name: "late.txt".into(),
+                size: 1,
+            }],
+            truncated: true,
+        }),
+    );
+    assert!(r.m().chat_documents.is_empty());
+    assert!(r.m().chat_documents_truncated.is_empty());
+    assert!(r.m().chat_documents_error.is_empty());
 }
 
 #[test]
@@ -1437,7 +1582,7 @@ fn failed_write_mode_request_keeps_the_applied_choice_and_allows_retry() {
     let previous_mode = r.m().prefs.write_mode;
     let previous_buffer_limit = r.m().prefs.write_buffer_mb;
 
-    r.act(Action::SetWriteMode(WriteMode::SaveSsd));
+    r.act(Action::SetWriteMode(WriteMode::SaferPowerLoss));
     r.reply(
         |body| matches!(body, RequestBody::SetWriteMode { .. }),
         server(ErrorCode::Internal, "write mode unavailable"),
@@ -1452,11 +1597,11 @@ fn failed_write_mode_request_keeps_the_applied_choice_and_allows_retry() {
     assert!(!r.m().is_busy(&Busy::WriteMode));
 
     r.mark();
-    r.act(Action::SetWriteMode(WriteMode::SaveSsd));
+    r.act(Action::SetWriteMode(WriteMode::SaferPowerLoss));
     assert_eq!(
         r.sent(),
         vec![RequestBody::SetWriteMode {
-            mode: WriteMode::SaveSsd,
+            mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: previous_buffer_limit,
         }]
     );
@@ -1464,23 +1609,24 @@ fn failed_write_mode_request_keeps_the_applied_choice_and_allows_retry() {
         |body| matches!(body, RequestBody::SetWriteMode { .. }),
         Ok(ResponseBody::Ack),
     );
-    assert_eq!(r.m().prefs.write_mode, WriteMode::SaveSsd);
+    assert_eq!(r.m().prefs.write_mode, WriteMode::SaferPowerLoss);
     assert!(matches!(
         r.effects().as_slice(),
-        [Effect::SaveSettings(prefs)] if prefs.write_mode == WriteMode::SaveSsd
+        [Effect::SaveSettings(prefs)] if prefs.write_mode == WriteMode::SaferPowerLoss
     ));
 }
 
 #[test]
 fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
+    // The default is the RAM buffer, so the change under test goes to the disk mode.
     let mut r = Rig::logged_in(vec![]);
-    r.act(Action::SetWriteMode(WriteMode::SaveSsd));
+    r.act(Action::SetWriteMode(WriteMode::SaferPowerLoss));
 
-    assert_eq!(r.m().prefs.write_mode, WriteMode::SaferPowerLoss);
+    assert_eq!(r.m().prefs.write_mode, WriteMode::SaveSsd);
     assert_eq!(
         r.sent(),
         vec![RequestBody::SetWriteMode {
-            mode: WriteMode::SaveSsd,
+            mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
         }]
     );
@@ -1490,10 +1636,10 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         |body| matches!(body, RequestBody::SetWriteMode { .. }),
         Ok(ResponseBody::Ack),
     );
-    assert_eq!(r.m().prefs.write_mode, WriteMode::SaveSsd);
+    assert_eq!(r.m().prefs.write_mode, WriteMode::SaferPowerLoss);
     assert!(matches!(
         r.effects().as_slice(),
-        [Effect::SaveSettings(prefs)] if prefs.write_mode == WriteMode::SaveSsd
+        [Effect::SaveSettings(prefs)] if prefs.write_mode == WriteMode::SaferPowerLoss
     ));
 
     r.mark();
@@ -1506,7 +1652,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
     assert_eq!(
         r.sent(),
         vec![RequestBody::SetWriteMode {
-            mode: WriteMode::SaveSsd,
+            mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: telefs_ipc::protocol::MAX_WRITE_BUFFER_MB,
         }]
     );
@@ -1596,6 +1742,9 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
         kind: ChatKind::Channel,
     }];
     r.c.model.chat_documents.insert(-1001, vec![]);
+    r.c.model
+        .chat_documents_error
+        .insert(-1001, "old failure".into());
     r.c.model.folder_channels.insert(
         "d1".into(),
         vec![FolderChannelInfo {
@@ -1617,6 +1766,7 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
     assert!(r.m().available_chats.is_empty());
     assert!(r.m().imported_chats.is_empty());
     assert!(r.m().chat_documents.is_empty());
+    assert!(r.m().chat_documents_error.is_empty());
     assert!(r.m().folder_channels.is_empty());
     assert!(r.m().conversation_filter.is_empty());
     assert!(r.m().selected_import_chats.is_empty());
@@ -1791,6 +1941,27 @@ fn tray_menu_follows_the_drive_states() {
 }
 
 #[test]
+fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
+    // 20% of 16 GiB is 3276 MB. The expected value comes from the environment the model is given,
+    // so it holds on any machine that runs the test.
+    let mut r = Rig::logged_in(vec![]);
+    r.c.model.set_environment(Environment {
+        pc_memory_bytes: Some(16 << 30),
+        ..env()
+    });
+    r.act(Action::SetWriteBufferMb(
+        telefs_ipc::protocol::MAX_WRITE_BUFFER_MB,
+    ));
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::SetWriteMode {
+            mode: WriteMode::SaveSsd,
+            buffer_limit_mb: 3276,
+        }]
+    );
+}
+
+#[test]
 fn winfsp_missing_is_reported() {
     let mut r = Rig::logged_in(vec![]);
     assert!(!r.m().winfsp_missing());
@@ -1824,8 +1995,23 @@ fn secrets_never_show_in_debug_output() {
 #[test]
 fn navigation_changes_the_page() {
     let mut r = Rig::logged_in(vec![]);
-    r.act(Action::Navigate(Page::Transfers));
-    assert_eq!(r.m().page, Page::Transfers);
+    r.act(Action::Navigate(Page::Settings));
+    assert_eq!(r.m().page, Page::Settings);
+}
+
+#[test]
+fn navigation_has_one_uploads_page_and_no_separate_transfers_page() {
+    let titles: Vec<_> = Page::ALL.iter().map(|page| page.title()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Drives",
+            "Uploads",
+            "Sync & backup",
+            "Settings",
+            "Diagnostics"
+        ]
+    );
 }
 
 // --- first run, language, start with Windows ----------------------------------------------------
@@ -1933,4 +2119,73 @@ fn drive_counts_follow_the_live_drive_list_not_the_old_status() {
     // the status answered at connection time still says 0 of 0
     assert_eq!(r.m().agent.as_ref().unwrap().mounted, 0);
     assert_eq!(r.m().drive_counts(), (1, 2));
+}
+
+#[test]
+fn clearing_the_cache_needs_a_mounted_drive_and_a_confirmation() {
+    let mut r = Rig::logged_in(vec![
+        drive("d1", DriveState::Mounted),
+        drive("d2", DriveState::Stopped),
+    ]);
+    r.act(Action::AskClearCache("d2".into()));
+    assert_eq!(r.m().dialog, None);
+    assert_eq!(r.toast_texts()[0].0, ToastKind::Error);
+    r.act(Action::AskClearCache("d1".into()));
+    assert_eq!(
+        r.m().dialog,
+        Some(Dialog::ClearCache {
+            drive: "d1".into(),
+            name: "Drive d1".into()
+        })
+    );
+    assert!(
+        r.sent().is_empty(),
+        "nothing happens before the confirmation"
+    );
+    r.act(Action::ConfirmClearCache);
+    assert_eq!(
+        r.sent(),
+        vec![RequestBody::ClearCache { drive: "d1".into() }]
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::ClearCache { .. }),
+        Ok(ResponseBody::CacheCleared { freed_bytes: 1536 }),
+    );
+    assert_eq!(r.m().dialog, None);
+    assert!(r.m().drive("d1").is_some());
+    let toasts = r.toast_texts();
+    let last = toasts.last().unwrap();
+    assert_eq!(last.0, ToastKind::Success);
+    assert_eq!(last.1, "Freed 1.5 KB");
+}
+
+#[test]
+fn a_failed_cache_clear_keeps_the_confirmation_out_of_the_way_and_says_why() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::AskClearCache("d1".into()));
+    r.act(Action::ConfirmClearCache);
+    r.reply(
+        |b| matches!(b, RequestBody::ClearCache { .. }),
+        server(
+            ErrorCode::Conflict,
+            "mount the drive first to clear its cache",
+        ),
+    );
+    assert!(r.toast_texts().iter().any(|t| t.0 == ToastKind::Error));
+    assert!(!r.m().is_busy(&Busy::Drive("d1".into())));
+}
+
+#[test]
+fn the_freed_space_toast_follows_the_selected_language() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::AskClearCache("d1".into()));
+    r.act(Action::ConfirmClearCache);
+    r.reply(
+        |b| matches!(b, RequestBody::ClearCache { .. }),
+        Ok(ResponseBody::CacheCleared { freed_bytes: 1536 }),
+    );
+    let text = r.toast_texts().last().unwrap().1.clone();
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+    assert_eq!(text, "Liberado 1.5 KB");
 }

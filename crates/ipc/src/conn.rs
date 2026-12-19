@@ -9,6 +9,9 @@ use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, split};
 use tokio::sync::broadcast;
 
+/// Frames a client may pipeline behind a long read-only request before the connection is closed.
+const MAX_BACKLOG_FRAMES: usize = 16;
+
 /// What the agent implements. `handle` receives only requests that passed version and field checks.
 pub trait Handler: Send + Sync + 'static {
     fn handle(
@@ -16,7 +19,15 @@ pub trait Handler: Send + Sync + 'static {
         body: RequestBody,
     ) -> impl Future<Output = Result<ResponseBody, ErrorBody>> + Send;
     fn subscribe(&self) -> broadcast::Receiver<Event>;
-    fn shutdown_ack_sent(&self) {}
+    /// Called once a `Shutdown` request has been prepared successfully, whether or not its reply
+    /// reaches the client: the preparation is the transition, the reply only reports it.
+    fn shutdown_prepared(&self) {}
+}
+
+/// Requests that only read, can take minutes, and are worth nothing once the client that asked
+/// has gone.
+fn ends_with_the_client(body: &RequestBody) -> bool {
+    matches!(body, RequestBody::ListImportedChatDocuments { .. })
 }
 
 fn reply(id: u64, body: Result<ResponseBody, ErrorBody>) -> ServerFrame {
@@ -70,6 +81,8 @@ pub async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin + Se
         }
     });
     let mut events: Option<broadcast::Receiver<Event>> = None;
+    // Frames that arrived while a cancellable request was running.
+    let mut backlog = VecDeque::new();
     loop {
         let ev = async {
             match events.as_mut() {
@@ -95,7 +108,12 @@ pub async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin + Se
                 }
                 Err(broadcast::error::RecvError::Closed) => events = None,
             },
-            incoming = rx.recv() => match incoming {
+            incoming = async {
+                match backlog.pop_front() {
+                    Some(frame) => Some(frame),
+                    None => rx.recv().await,
+                }
+            } => match incoming {
                 None | Some(Ok(None)) => break,
                 // Framing is lost after an oversized/truncated frame: close.
                 Some(Err(FrameError::TooLarge(_) | FrameError::Truncated | FrameError::Io(_))) => break,
@@ -121,23 +139,54 @@ pub async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin + Se
                         ),
                         Ok(r) => {
                             let shutdown = matches!(&r.body, RequestBody::Shutdown);
-                            let out = match r.body.validate() {
+                            let out = match r.body.validate_for_wire() {
                                 Err(m) => Err(ErrorBody::new(ErrorCode::BadRequest, m)),
                                 Ok(()) if r.body == RequestBody::Subscribe => {
                                     events.get_or_insert_with(|| handler.subscribe());
                                     Ok(ResponseBody::Subscribed)
+                                }
+                                Ok(()) if ends_with_the_client(&r.body) => {
+                                    // Read-only and slow: nobody is waiting once the client
+                                    // is gone, so stop the work instead of finishing it.
+                                    let mut work = std::pin::pin!(handler.handle(r.body));
+                                    let finished = loop {
+                                        tokio::select! {
+                                            out = &mut work => break Some(out),
+                                            next = rx.recv() => match next {
+                                                None
+                                                | Some(Ok(None))
+                                                | Some(Err(
+                                                    FrameError::TooLarge(_)
+                                                    | FrameError::Truncated
+                                                    | FrameError::Io(_),
+                                                )) => break None,
+                                                Some(frame) if backlog.len() < MAX_BACKLOG_FRAMES => {
+                                                    backlog.push_back(frame);
+                                                }
+                                                // More pipelined frames than the cap: nothing
+                                                // sensible waits behind this listing any more, so
+                                                // it stops and the connection closes.
+                                                Some(_) => break None,
+                                            },
+                                        }
+                                    };
+                                    let Some(out) = finished else { break };
+                                    out
                                 }
                                 Ok(()) => handler.handle(r.body).await,
                             };
                             (out, shutdown)
                         }
                     };
-                    let shutdown_ack = shutdown_request && out.is_ok();
-                    if write_response(&mut wr, id, out).await.is_err() {
-                        break;
+                    let shutdown_prepared = shutdown_request && out.is_ok();
+                    // The reply is best effort: a client that already gave up must not leave
+                    // the agent running after its drives were stopped.
+                    let replied = write_response(&mut wr, id, out).await;
+                    if shutdown_prepared {
+                        handler.shutdown_prepared();
                     }
-                    if shutdown_ack {
-                        handler.shutdown_ack_sent();
+                    if replied.is_err() {
+                        break;
                     }
                 }
             },
@@ -336,6 +385,48 @@ mod tests {
         );
     }
 
+    struct CallCounter {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        events: broadcast::Sender<Event>,
+    }
+
+    impl Handler for CallCounter {
+        async fn handle(&self, _body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ResponseBody::Ack)
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn path_only_upload_cancel_is_rejected_before_the_handler() {
+        let (client_stream, server_stream) = duplex(1 << 16);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = Arc::new(CallCounter {
+            calls: calls.clone(),
+            events: broadcast::channel(4).0,
+        });
+        let server = tokio::spawn(serve_connection(server_stream, handler));
+        let mut client = Client::new(client_stream);
+
+        match client
+            .call(RequestBody::CancelUpload {
+                drive: "d1".into(),
+                path: "/same.iso".into(),
+            })
+            .await
+        {
+            Err(ClientError::Server(error)) => assert_eq!(error.code, ErrorCode::BadRequest),
+            other => panic!("expected a rejected path-only cancel, got {other:?}"),
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.abort();
+        let _ = server.await;
+    }
+
     #[tokio::test]
     async fn wrong_version_and_garbage_json() {
         let (c, s) = duplex(1 << 16);
@@ -376,6 +467,172 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Never answers a file listing; records when its work is dropped.
+    struct Hangs {
+        events: broadcast::Sender<Event>,
+        started: Arc<tokio::sync::Notify>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl Handler for Hangs {
+        async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+            match body {
+                RequestBody::ListImportedChatDocuments { .. } => {
+                    let _guard = SetOnDrop(self.dropped.clone());
+                    self.started.notify_one();
+                    std::future::pending().await
+                }
+                _ => Ok(ResponseBody::Ack),
+            }
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_listing_stops_when_the_window_gives_up_on_it() {
+        // The window drops its connection when a listing times out; walking the whole chat
+        // history for nobody would only feed Telegram's flood limits and the next click's wait.
+        let (c, s) = duplex(1 << 16);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = Arc::new(Hangs {
+            events: broadcast::channel(4).0,
+            started: started.clone(),
+            dropped: dropped.clone(),
+        });
+        let server = tokio::spawn(serve_connection(s, handler));
+        let mut client = Client::new(c);
+        let call = tokio::spawn(async move {
+            let _ = client
+                .call(RequestBody::ListImportedChatDocuments { chat_id: -1001 })
+                .await;
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+        call.abort();
+        let _ = call.await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the server kept serving a connection nobody was on")
+            .unwrap();
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_pipelined_flood_during_a_listing_closes_the_connection() {
+        // A client that keeps pipelining frames behind a slow listing must not grow the server's
+        // backlog without limit: past the cap the listing is dropped and the connection closed.
+        let (c, s) = duplex(1 << 20);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = Arc::new(Hangs {
+            events: broadcast::channel(4).0,
+            started: started.clone(),
+            dropped: dropped.clone(),
+        });
+        let server = tokio::spawn(serve_connection(s, handler));
+        let (rd, mut wr) = split(c);
+        crate::frame::write_json(
+            &mut wr,
+            &Request {
+                v: PROTOCOL_VERSION,
+                id: 1,
+                body: RequestBody::ListImportedChatDocuments { chat_id: -1001 },
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        for id in 2..(2 + 4 * MAX_BACKLOG_FRAMES as u64) {
+            // once the server has closed the connection, the rest of the flood is refused
+            let sent = crate::frame::write_json(
+                &mut wr,
+                &Request {
+                    v: PROTOCOL_VERSION,
+                    id,
+                    body: RequestBody::Status,
+                },
+            )
+            .await;
+            if sent.is_err() {
+                break;
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the server kept buffering a flood it could not answer")
+            .unwrap();
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        drop(rd);
+    }
+
+    struct ShutdownRecorder {
+        events: broadcast::Sender<Event>,
+        prepared: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Handler for ShutdownRecorder {
+        async fn handle(&self, _body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+            Ok(ResponseBody::Ack)
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            self.events.subscribe()
+        }
+
+        fn shutdown_prepared(&self) {
+            self.prepared
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_is_prepared_even_when_its_reply_cannot_be_delivered() {
+        // The CLI gives up after 5 s and closes the pipe; the drives are already down by then,
+        // so the agent must still leave the serve loop instead of staying up without them.
+        let (c, s) = duplex(1 << 16);
+        let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handler = Arc::new(ShutdownRecorder {
+            events: broadcast::channel(4).0,
+            prepared: prepared.clone(),
+        });
+        let server = tokio::spawn(serve_connection(s, handler));
+        let (rd, mut wr) = split(c);
+        crate::frame::write_json(
+            &mut wr,
+            &Request {
+                v: PROTOCOL_VERSION,
+                id: 1,
+                body: RequestBody::Shutdown,
+            },
+        )
+        .await
+        .unwrap();
+        drop(rd);
+        drop(wr);
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the agent stayed in its serve loop after a shutdown it had prepared")
+            .unwrap();
+        assert!(prepared.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]

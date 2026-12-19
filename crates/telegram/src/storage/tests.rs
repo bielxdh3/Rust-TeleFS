@@ -152,11 +152,128 @@ async fn limits_and_bad_streams_are_permanent_errors() {
 
 #[tokio::test(start_paused = true)]
 async fn upload_parallelism_is_bounded() {
-    let (t, s) = setup();
+    let (t, s, _) = setup_with(StorageConfig {
+        upload_parallelism: 4,
+        ..StorageConfig::default()
+    });
     t.set_latency(Duration::from_millis(50));
     put(&s, &data(10 * 512 * 1024)).await;
     let peak = t.max_in_flight("save_file_part");
     assert!((2..=4).contains(&peak), "peak {peak}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_clean_network_grows_the_upload_pool_from_four_connections() {
+    let (t, s) = setup();
+    assert_eq!(StorageConfig::default().upload_parallelism, 8);
+    assert_eq!(t.current_upload_connections(), 4);
+    t.set_connection_cap(8, 1024 * 1024);
+
+    put(&s, &data(16 * 1024 * 1024)).await;
+
+    assert!(
+        t.current_upload_connections() > 4,
+        "a higher-throughput chunk batch should add one connection"
+    );
+}
+
+/// One large part keeps eight chunks of 512 KiB in flight (4 MiB, bounded memory) and never more.
+#[tokio::test(start_paused = true)]
+async fn a_large_part_uploads_eight_chunks_at_once() {
+    assert_eq!(StorageConfig::default().upload_parallelism, 8);
+    let (t, s) = setup();
+    t.set_latency(Duration::from_millis(50));
+    put(&s, &data(40 * 512 * 1024)).await;
+    assert_eq!(t.calls("save_file_part"), 40);
+    assert_eq!(t.max_in_flight("save_file_part"), 8);
+}
+
+/// Telegram caps what one connection carries. With a 300 ms round trip and 2 MiB/s per
+/// connection a 16 MiB part takes ~8 s on one connection and about a quarter of that on four.
+#[tokio::test(start_paused = true)]
+async fn chunks_spread_over_four_connections_upload_about_four_times_faster() {
+    async fn seconds(lanes: usize) -> f64 {
+        let (t, s) = setup();
+        t.set_latency(Duration::from_millis(300));
+        t.set_connection_cap(lanes, 2 * 1024 * 1024);
+        t.set_upload_connections(lanes);
+        let start = tokio::time::Instant::now();
+        put(&s, &data(16 * 1024 * 1024)).await;
+        assert_eq!(t.current_upload_connections(), lanes);
+        start.elapsed().as_secs_f64()
+    }
+    let (one, four) = (seconds(1).await, seconds(4).await);
+    eprintln!("one connection {one:.1}s, four connections {four:.1}s");
+    assert!(four * 3.0 < one, "one {one:.1}s vs four {four:.1}s");
+}
+
+/// Eight connections carry a part about twice as fast as four (the same cap per connection).
+#[tokio::test(start_paused = true)]
+async fn eight_connections_upload_about_twice_as_fast_as_four() {
+    async fn seconds(lanes: usize) -> f64 {
+        let (t, s) = setup();
+        t.set_latency(Duration::from_millis(50));
+        t.set_connection_cap(lanes, 1024 * 1024);
+        t.set_upload_connections(lanes);
+        let start = tokio::time::Instant::now();
+        put(&s, &data(32 * 1024 * 1024)).await;
+        assert_eq!(t.current_upload_connections(), lanes);
+        start.elapsed().as_secs_f64()
+    }
+    let (four, eight) = (seconds(4).await, seconds(8).await);
+    eprintln!("four connections {four:.1}s, eight connections {eight:.1}s");
+    assert!(eight * 1.7 < four, "four {four:.1}s vs eight {eight:.1}s");
+}
+
+/// Eight connections carry the 8 parts the volume sends at once about twice as fast as four
+/// (the same cap per connection).
+#[tokio::test(start_paused = true)]
+async fn eight_connections_upload_about_twice_as_fast_as_four_across_parts() {
+    async fn seconds(lanes: usize) -> f64 {
+        let (t, s) = setup();
+        t.set_latency(Duration::from_millis(300));
+        t.set_connection_cap(lanes, 1024 * 1024);
+        t.set_upload_connections(lanes);
+        let s = Arc::new(s);
+        let start = tokio::time::Instant::now();
+        let mut parts = Vec::new();
+        for _ in 0..8 {
+            let s = s.clone();
+            parts.push(tokio::spawn(async move {
+                put(&s, &data(8 * 1024 * 1024)).await;
+            }));
+        }
+        for p in parts {
+            p.await.unwrap();
+        }
+        assert_eq!(t.current_upload_connections(), lanes);
+        start.elapsed().as_secs_f64()
+    }
+    let (four, eight) = (seconds(4).await, seconds(8).await);
+    eprintln!("four connections {four:.1}s, eight connections {eight:.1}s");
+    assert!(eight * 1.7 < four, "four {four:.1}s vs eight {eight:.1}s");
+}
+
+/// Memory held by chunks in flight is bounded: parts in flight times the window of 8 chunks
+/// of 512 KiB (4 MiB per part, 32 MiB for the 8 parts the volume sends at once).
+#[tokio::test(start_paused = true)]
+async fn chunks_in_flight_stay_within_parts_times_the_window() {
+    let (t, s) = setup();
+    t.set_latency(Duration::from_millis(100));
+    let s = Arc::new(s);
+    let mut parts = Vec::new();
+    for _ in 0..8 {
+        let s = s.clone();
+        parts.push(tokio::spawn(async move {
+            put(&s, &data(20 * 512 * 1024)).await;
+        }));
+    }
+    for p in parts {
+        p.await.unwrap();
+    }
+    let peak = t.max_in_flight("save_file_part");
+    assert!(peak <= 8 * 8, "{peak} chunks in flight");
+    assert!(peak >= 8 * 8 - 8, "the parts did not overlap: {peak}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -177,7 +294,11 @@ async fn flood_wait_is_slept_then_retried() {
 
 #[tokio::test(start_paused = true)]
 async fn long_flood_waits_are_surfaced_as_transient_without_sleeping() {
-    let (t, s) = setup();
+    // A wait longer than the configured cap is handed back at once, without a sleep.
+    let (t, s, _) = setup_with(StorageConfig {
+        flood_cap: Duration::from_secs(120),
+        ..StorageConfig::default()
+    });
     t.fail_next(
         "send_document",
         1,
@@ -187,6 +308,121 @@ async fn long_flood_waits_are_surfaced_as_transient_without_sleeping() {
     let e = s.put_part(10, &data(10)[..]).await.unwrap_err();
     assert!(e.transient && e.message.contains("3600"), "{e}");
     assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+/// Telegram's wait is not the operation's to shorten: the refused publication is not sent again
+/// before the wait is over, and it goes through afterwards. Handing the wait back at once would
+/// spend the queue's attempts on refusals and fail the upload minutes before the wait ends.
+#[tokio::test(start_paused = true)]
+async fn an_hour_long_flood_wait_is_sat_out_before_the_publication_is_sent_again() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(3600)),
+    );
+    let started = tokio::time::Instant::now();
+    let upload = s.clone();
+    let put = tokio::spawn(async move { upload.put_part(100, &data(100)[..]).await });
+
+    tokio::time::sleep(Duration::from_secs(3599)).await;
+    assert_eq!(
+        t.calls("send_document"),
+        1,
+        "nothing is sent again before the wait is over"
+    );
+
+    let remote = put
+        .await
+        .unwrap()
+        .expect("the part goes through once the wait is over");
+    assert!(
+        started.elapsed() >= Duration::from_secs(3600),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        t.calls("send_document"),
+        2,
+        "the refused send and the accepted one"
+    );
+    let (published, message) = decode_ref(&remote).unwrap();
+    assert_eq!(published, channel);
+    assert_eq!(t.message_ids(channel.id), vec![message]);
+}
+
+/// Parts refused by the same hour-long wait wait it out together, and each one goes through.
+#[tokio::test(start_paused = true)]
+async fn parts_refused_by_an_hour_long_flood_wait_all_resume_after_it() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    let s = Arc::new(s);
+    t.fail_next(
+        "send_document",
+        3,
+        TgError::rpc(420, "FLOOD_WAIT", Some(3600)),
+    );
+    let mut puts = Vec::new();
+    for _ in 0..3 {
+        let s = s.clone();
+        puts.push(tokio::spawn(async move {
+            s.put_part(100, &data(100)[..]).await
+        }));
+    }
+    let mut published = Vec::new();
+    for put in puts {
+        let remote = put
+            .await
+            .unwrap()
+            .expect("each part resumes after the wait");
+        published.push(decode_ref(&remote).unwrap().1);
+    }
+
+    assert_eq!(
+        t.calls("send_document"),
+        6,
+        "three refused sends and three accepted ones"
+    );
+    published.sort_unstable();
+    let mut stored = t.message_ids(channel.id);
+    stored.sort_unstable();
+    assert_eq!(stored, published);
+}
+
+/// A wait that does not fit in what the operation has left of its active-time budget is still sat
+/// out, and the operation then carries on with a fresh budget rather than giving up.
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_does_not_fit_the_remaining_budget_is_sat_out_and_the_budget_starts_over() {
+    let (_t, s, _) = setup_with(StorageConfig::default());
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = tokio::time::Instant::now();
+
+    let result: Result<(), StorageError> = s
+        .inner
+        .call_with_timeout("get_message", Some(Duration::from_secs(30)), {
+            let attempts = attempts.clone();
+            move || {
+                let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    match n {
+                        // four attempts without an answer: two minutes of the five-minute budget
+                        0..=3 => std::future::pending::<Result<(), TgError>>().await,
+                        4 => Err(TgError::rpc(420, "FLOOD_WAIT", Some(3600))),
+                        _ => Ok(()),
+                    }
+                }
+            }
+        })
+        .await;
+
+    result.expect("the operation resumes once the wait is over");
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert!(
+        started.elapsed() >= Duration::from_secs(3600 + 120),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -298,7 +534,7 @@ async fn cancellation_interrupts_a_transport_call_that_never_returns() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cancellation_after_document_persist_waits_for_the_message_id() {
+async fn cancellation_after_document_persist_reports_the_accepted_message_id() {
     let (t, s, cancel) = setup_with(StorageConfig::default());
     let channel = s.channel();
     t.set_send_document_response_delay(Duration::from_secs(60));
@@ -310,18 +546,35 @@ async fn cancellation_after_document_persist_waits_for_the_message_id() {
     }
 
     cancel.cancel();
-    tokio::task::yield_now().await;
-    assert!(
-        !task.is_finished(),
-        "a dispatched publication must not be reported cancelled before its result is known"
-    );
-
-    tokio::time::advance(Duration::from_secs(60)).await;
-    let remote = task.await.unwrap().unwrap();
+    // The answer is still 60 s away, but the drive is shutting down: one bounded lookup finds
+    // the accepted document, so the part is reported without waiting and without a second send.
+    let remote = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("a cancelled publication settles with one bounded lookup")
+        .unwrap()
+        .unwrap();
     let (published_channel, message_id) = decode_ref(&remote).unwrap();
     assert_eq!(published_channel, channel);
     assert_eq!(t.message_ids(channel.id), vec![message_id]);
     assert!(t.document_bytes(channel.id, message_id).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_publication_with_no_answer_is_sent_again_instead_of_waiting_forever() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.never_answer_next_send_document();
+
+    let remote = tokio::time::timeout(Duration::from_secs(600), s.put_part(100, &data(100)[..]))
+        .await
+        .expect("a publication whose answer never comes must be retried, not waited on forever")
+        .unwrap();
+
+    let (published_channel, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(published_channel, channel);
+    assert_eq!(t.message_ids(channel.id), vec![message_id]);
+    assert_eq!(t.document_bytes(channel.id, message_id).unwrap(), data(100));
+    assert_eq!(t.calls("send_document"), 2);
 }
 
 #[tokio::test]
@@ -368,6 +621,25 @@ async fn prior_part_identity_resolves_by_marker_without_reuploading_bytes() {
     assert!(
         error.transient,
         "missing search results are not authoritative"
+    );
+}
+
+#[tokio::test]
+async fn a_part_the_search_never_finds_is_settled_as_absent_after_its_lookups() {
+    let (t, s, _cancel) = setup_with(StorageConfig {
+        backoff_base: Duration::from_millis(1),
+        backoff_max: Duration::from_millis(2),
+        ..StorageConfig::default()
+    });
+    let absent = UploadId::new_random().unwrap();
+    // one lookup is not authoritative; the upload path settles the identity over the whole
+    // search window, which is what lets a part the remote never took be sent again
+    assert!(s.resolve_part_upload(absent).await.unwrap_err().transient);
+    assert_eq!(s.settle_part_upload(absent).await.unwrap(), None);
+    assert_eq!(
+        t.calls("find_document_by_marker"),
+        1 + u64::from(MARKER_LOOKUPS),
+        "the search window was not used"
     );
 }
 
@@ -552,4 +824,600 @@ async fn a_part_lost_by_the_server_is_a_transient_error_so_the_core_resends_it()
         "no blind retry: the stream is gone"
     );
     put(&s, &data(100)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_metadata_call_with_no_answer_is_sent_again_and_counts_as_a_main_stall() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    let remote = put(&s, &data(100)).await;
+    let (_, id) = decode_ref(&remote).unwrap();
+    t.never_answer_next_call("get_message");
+
+    tokio::time::timeout(Duration::from_secs(600), s.delete_message(id))
+        .await
+        .expect("a metadata call with no answer must be sent again, not waited on forever")
+        .unwrap();
+
+    assert!(t.message_ids(channel.id).is_empty());
+    assert_eq!(t.main_stalls(), 1);
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalls_are_logged_with_what_stalled() {
+    // Chunks run on spawned tasks, which a per-future subscriber does not reach, so this one is
+    // the process default (no other test in this binary sets one).
+    let log = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let log = log.clone();
+            move || log.clone()
+        })
+        .with_ansi(false)
+        .finish();
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.stall_upload_call(1, Duration::from_secs(60));
+    t.never_answer_next_send_document();
+    t.never_answer_next_call("get_message");
+
+    let _scope = tracing::subscriber::set_default(subscriber);
+    let remote = s.put_part(100, &data(100)[..]).await.unwrap();
+    let (_, id) = decode_ref(&remote).unwrap();
+    s.delete_message(id).await.unwrap();
+
+    let text =
+        String::from_utf8(log.0.lock().unwrap_or_else(PoisonError::into_inner).clone()).unwrap();
+    assert!(
+        text.contains("upload connection 0: chunk 0 got no answer"),
+        "{text}"
+    );
+    assert!(text.contains("publication tfspub"), "{text}");
+    assert!(text.contains("get_message got no answer"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_publication_whose_answer_never_came_is_confirmed_once() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.never_answer_next_send_document();
+    t.duplicate_reused_random_ids();
+
+    let remote = tokio::time::timeout(Duration::from_secs(600), s.put_part(100, &data(100)[..]))
+        .await
+        .expect("the part must be confirmed, not left in flight")
+        .unwrap();
+
+    let (published_channel, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(published_channel, channel);
+    assert_eq!(
+        t.message_ids(channel.id),
+        vec![message_id],
+        "one document, not two"
+    );
+    assert_eq!(t.document_bytes(channel.id, message_id).unwrap(), data(100));
+    assert_eq!(t.calls("find_document_by_marker"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_duplicate_whose_marker_is_not_indexed_yet_is_found_on_the_next_lookup_without_a_second_upload()
+ {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+    t.hide_next_marker_searches(1);
+
+    let remote = s
+        .put_part(100, &data(100)[..])
+        .await
+        .expect("the part must be confirmed once the marker is indexed");
+
+    let (_, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(t.message_ids(channel.id), vec![message_id], "one document");
+    assert_eq!(t.calls("find_document_by_marker"), 2);
+    assert_eq!(t.calls("save_file_part"), 1, "the bytes are not sent again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_marker_that_stays_unindexed_gives_up_after_a_few_lookups_with_a_transient_error() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+    t.hide_next_marker_searches(100);
+
+    let err = s.put_part(100, &data(100)[..]).await.unwrap_err();
+
+    assert!(err.transient, "{err:?}");
+    assert_eq!(
+        t.calls("find_document_by_marker"),
+        u64::from(MARKER_LOOKUPS)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_copied_marker_with_the_same_size_is_not_taken_for_our_publication() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    let bytes = data(100);
+    let id = UploadId::new_random().unwrap();
+    let marker = format!("tfspub{}", hex(id.as_bytes()));
+    // a copy of our marker, same size, different identity; it is older than the real document
+    let copy = t.seed_captioned_document(
+        channel.id,
+        &format!(
+            "{CAPTION_TAG} kind=part id=0000000000000000 b3={} {marker}",
+            "00".repeat(32)
+        ),
+        vec![0xAB; 100],
+    );
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+
+    let remote = s.put_part_with_id(id, 100, &bytes[..]).await.unwrap();
+
+    let (_, accepted) = decode_ref(&remote).unwrap();
+    assert_ne!(
+        accepted, copy,
+        "a copy must not be taken for our publication"
+    );
+    assert_eq!(t.document_bytes(channel.id, accepted).unwrap(), bytes);
+    assert!(
+        t.message_text(channel.id, copy).is_some(),
+        "an unproven document is never deleted"
+    );
+}
+
+fn with_archive_route(
+    t: &FakeTransport,
+    s: &TelegramStorage<FakeTransport>,
+) -> crate::transport::ChannelRef {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let archive = t.seed_channel("archive", "user-owned channel").channel;
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+            node_id: None,
+        },
+    );
+    s.configure_routes(&routes, &[archive]);
+    archive
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_first_channel_does_not_hide_the_part_in_the_next_one() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let archive = with_archive_route(&t, &s);
+    let id = UploadId::new_random().unwrap();
+    let remote = s
+        .put_part_with_id_to(Some("archive".into()), id, 12, &b"folder bytes"[..])
+        .await
+        .unwrap();
+    assert_eq!(decode_ref(&remote).unwrap().0, archive);
+    // the primary channel refuses the search; the part is in the routed one
+    t.fail_next(
+        "find_document_by_marker",
+        1,
+        TgError::rpc(400, "CHANNEL_PRIVATE", None),
+    );
+
+    let found = s.resolve_part_upload(id).await.unwrap();
+
+    assert_eq!(found, Some(remote));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_channel_is_not_reported_as_a_missing_part() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    with_archive_route(&t, &s);
+    let id = UploadId::new_random().unwrap();
+    // nothing was published; the primary channel refuses the search and the routed one is empty
+    t.fail_next(
+        "find_document_by_marker",
+        1,
+        TgError::rpc(400, "CHANNEL_PRIVATE", None),
+    );
+
+    let err = s.resolve_part_upload(id).await.unwrap_err();
+
+    assert!(
+        err.transient,
+        "absence cannot be proven while a channel refuses us: {err:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn alternating_timeouts_and_flood_waits_end_at_one_active_time_deadline() {
+    let cfg = StorageConfig::default();
+    let (_t, s, _) = setup_with(cfg.clone());
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let started = tokio::time::Instant::now();
+
+    let result: Result<(), StorageError> = s
+        .inner
+        .call_with_timeout("get_message", Some(cfg.call_timeout), {
+            let calls = calls.clone();
+            move || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n.is_multiple_of(2) {
+                        // no answer: this attempt times out
+                        std::future::pending::<Result<(), TgError>>().await
+                    } else {
+                        Err(TgError::rpc(420, "FLOOD_WAIT", Some(120)))
+                    }
+                }
+            }
+        })
+        .await;
+
+    let err = result.unwrap_err();
+    assert!(err.transient, "{err:?}");
+    // The default active-time deadline is five minutes, and at most one call timeout past it
+    // can run: the operation must not keep alternating until its retry counts run out (which
+    // would take about 13 minutes here).
+    let elapsed = started.elapsed();
+    assert!(elapsed <= Duration::from_secs(330), "{elapsed:?}");
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_marker_lookup_that_never_answers_is_bounded_and_sent_again() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+    t.never_answer_next_call("find_document_by_marker");
+
+    let remote = tokio::time::timeout(Duration::from_secs(600), s.put_part(100, &data(100)[..]))
+        .await
+        .expect("a silent marker lookup must not hold the part forever")
+        .unwrap();
+
+    let (_, message_id) = decode_ref(&remote).unwrap();
+    assert_eq!(t.message_ids(channel.id), vec![message_id]);
+    assert_eq!(t.calls("save_file_part"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_chunk_on_a_slow_uplink_gets_more_time_than_the_base_timeout() {
+    // 40 s for 512 KiB is a link of about 100 kbit/s: slow, not stuck.
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.stall_upload_call(1, Duration::from_secs(40));
+
+    let started = tokio::time::Instant::now();
+
+    s.put_part(512 * 1024, &data(512 * 1024)[..]).await.unwrap();
+
+    // Given up at 30 s the chunk would have been sent again and finished sooner than the
+    // slow answer; waiting for it takes the full 40 s.
+    assert!(
+        started.elapsed() >= Duration::from_secs(40),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn after_a_reset_burst_the_pool_stays_down_while_clean_uploads_continue() {
+    let (t, s, _) = setup_with(StorageConfig {
+        backoff_base: Duration::from_millis(1),
+        ..StorageConfig::default()
+    });
+    t.set_connection_reset_threshold(2, Duration::from_millis(50));
+    let burst = data(4 * MIB as usize);
+    s.put_part(burst.len() as u64, &burst[..]).await.unwrap();
+    assert_eq!(
+        t.lowest_upload_connections(),
+        2,
+        "the burst halves the pool"
+    );
+
+    let more = data(8 * MIB as usize);
+    s.put_part(more.len() as u64, &more[..]).await.unwrap();
+
+    assert_eq!(
+        t.current_upload_connections(),
+        2,
+        "chunk batches right after a burst must not grow the pool"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_reset_burst_after_recovery_and_cooldown_is_simulated_again() {
+    // a connection that reset once must be able to reset again: the pool recovers, the growth
+    // cooldown ends, the pool grows back above the threshold, and the burst comes again
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.set_connection_cap(8, 1024 * 1024);
+    t.set_connection_reset_threshold(2, Duration::from_millis(50));
+    put(&s, &data(4 * MIB as usize)).await;
+    let first = t.connection_resets();
+    assert!(first > 0, "the first burst resets");
+    assert_eq!(
+        t.current_upload_connections(),
+        2,
+        "the burst halves the pool"
+    );
+
+    tokio::time::sleep(Duration::from_secs(61)).await;
+    put(&s, &data(64 * MIB as usize)).await;
+
+    assert!(
+        t.connection_resets() > first,
+        "a second burst must be simulated, not spared for good (resets: {first} then {})",
+        t.connection_resets()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_routed_part_whose_answer_was_lost_is_found_in_its_own_channel() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let (t, s) = setup();
+    let archive = t.seed_channel("archive", "user-owned channel").channel;
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "Archive".into(),
+        ChannelRoute {
+            dialog_id: archive.id,
+            channel: archive,
+            node_id: None,
+        },
+    );
+    s.configure_routes(&routes, &[archive]);
+    t.lose_next_send_document_response();
+    t.duplicate_reused_random_ids();
+
+    let remote = s
+        .put_part_to(Some("archive".into()), 12, &b"folder bytes"[..])
+        .await
+        .expect("the duplicate must be looked up in the routed channel");
+
+    let (channel, message) = decode_ref(&remote).unwrap();
+    assert_eq!(channel, archive);
+    assert_eq!(t.message_ids(archive.id), vec![message]);
+    assert_eq!(t.calls("send_document"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_during_a_hung_publication_returns_soon_without_sending_again() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.never_answer_next_send_document();
+    let started = tokio::time::Instant::now();
+    let put = tokio::spawn(async move { s.put_part(100, &data(100)[..]).await });
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(10), put)
+        .await
+        .expect("a cancelled publication must not wait for the 60 s publish timeout")
+        .unwrap();
+
+    assert!(started.elapsed() < Duration::from_secs(15));
+    assert_eq!(t.calls("send_document"), 1, "no second send after cancel");
+    // the document was accepted before the answer was lost: the bounded lookup finds it
+    let remote = result.expect("the accepted document is reported, not orphaned");
+    let (_, message) = decode_ref(&remote).unwrap();
+    assert_eq!(t.message_ids(channel.id), vec![message]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_hung_publication_that_is_not_found_gives_a_transient_error() {
+    let (t, s, cancel) = setup_with(StorageConfig::default());
+    t.never_answer_next_send_document();
+    t.hide_next_marker_searches(1);
+    let put = tokio::spawn(async move { s.put_part(100, &data(100)[..]).await });
+
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    cancel.cancel();
+    let error = tokio::time::timeout(Duration::from_secs(10), put)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+
+    assert!(error.transient, "{error:?}");
+    assert_eq!(t.calls("send_document"), 1);
+    assert_eq!(
+        t.calls("find_document_by_marker"),
+        1,
+        "one lookup, no retries"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_45_second_flood_wait_on_publish_is_waited_out_without_a_stall() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let channel = s.channel();
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(45)),
+    );
+
+    let started = tokio::time::Instant::now();
+    let remote = s.put_part(100, &data(100)[..]).await.unwrap();
+
+    assert!(started.elapsed() >= Duration::from_secs(45));
+    assert_eq!(t.main_stalls(), 0, "a flood wait is not silence");
+    assert_eq!(t.message_ids(channel.id).len(), 1, "one document");
+    assert_eq!(
+        t.calls("send_document"),
+        2,
+        "the refused try and the success"
+    );
+    assert!(decode_ref(&remote).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_uplink_with_64_chunks_in_flight_makes_progress_without_stalls() {
+    // 2 Mbit/s shared by eight connections, eight parts of eight chunks each: the last chunk
+    // waits ~130 s behind the others, but an answer arrives every couple of seconds.
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.set_connection_cap(8, 250_000 / 8);
+    t.set_upload_connections(8);
+    let s = Arc::new(s);
+    let bytes = data(4 * MIB as usize);
+
+    let mut puts = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (s, bytes) = (s.clone(), bytes.clone());
+        puts.spawn(async move { s.put_part(bytes.len() as u64, &bytes[..]).await });
+    }
+    while let Some(done) = puts.join_next().await {
+        done.unwrap().unwrap();
+    }
+
+    assert_eq!(
+        t.calls("save_file_part"),
+        64,
+        "a chunk waiting behind others is slow, not stalled: nothing is sent twice"
+    );
+    assert_eq!(t.lowest_upload_connections(), 8, "no halving");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_download_with_no_answer_is_sent_again_within_its_own_deadline() {
+    // getFile the server never answers must not hold its read until the drive is unmounted
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let remote = put(&s, &data(100)).await;
+    t.never_answer_next_call("get_file");
+
+    let started = tokio::time::Instant::now();
+    let read = tokio::time::timeout(Duration::from_secs(600), s.get_range(&remote, 0, 100))
+        .await
+        .expect("a download with no answer must be sent again, not waited on forever")
+        .unwrap();
+
+    assert_eq!(read, data(100));
+    assert!(
+        started.elapsed() < Duration::from_secs(120),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(t.main_stalls(), 1, "getFile runs on the main connection");
+}
+
+#[tokio::test]
+async fn a_part_missing_as_grammers_names_it_is_transient_so_the_core_resends_it() {
+    // grammers splits the part number off the name: FILE_PART_17_MISSING arrives as
+    // FILE_PART_MISSING with value 17, and must not be taken for a permanent error
+    let (t, s) = setup();
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::Rpc {
+            code: 400,
+            name: "FILE_PART_MISSING".into(),
+            value: Some(17),
+        },
+    );
+    let e = s.put_part(100, &data(100)[..]).await.unwrap_err();
+    assert!(e.transient, "{e}");
+    assert_eq!(
+        t.calls("send_document"),
+        1,
+        "no blind retry: the stream is gone"
+    );
+    put(&s, &data(100)).await;
+}
+
+#[tokio::test]
+async fn a_refreshed_reference_goes_to_the_documents_new_data_center() {
+    // after FILE_MIGRATE the explicit DC must not outlive a refresh that moved the document
+    let (t, s) = setup();
+    let channel = s.channel().id;
+    let remote = put(&s, &data(100)).await;
+    let (_, id) = decode_ref(&remote).unwrap();
+    t.set_message_dc(channel, id, 3);
+    t.expire_file_references();
+    t.move_message_on_next_lookup(channel, id, 4);
+
+    assert_eq!(s.get_range(&remote, 0, 100).await.unwrap(), data(100));
+    assert_eq!(
+        t.file_requests().len(),
+        3,
+        "FILE_MIGRATE, a stale reference, then straight to the new data center"
+    );
+}
+
+#[tokio::test]
+async fn a_document_on_another_data_center_is_read_after_importing_our_authorization() {
+    // a data center that does not know the account answers AUTH_KEY_UNREGISTERED until the
+    // authorization is exported from the home data center and imported there
+    let (t, s) = setup();
+    let channel = s.channel().id;
+    let remote = put(&s, &data(100)).await;
+    let (_, id) = decode_ref(&remote).unwrap();
+    t.set_message_dc(channel, id, 4);
+    t.require_dc_authorization();
+
+    assert_eq!(s.get_range(&remote, 0, 100).await.unwrap(), data(100));
+    assert_eq!(t.calls("import_authorization"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_chunk_ends_the_upload_without_waiting_for_the_others_to_retry() {
+    // one chunk fails for good; the chunks still in flight are cut short instead of being
+    // retried to the end, and their memory is released at once
+    let (t, s, _) = setup_with(StorageConfig::default());
+    let len = 3 * PART_SIZE;
+    t.fail_next(
+        "save_file_part",
+        1,
+        TgError::rpc(400, "FILE_PART_INVALID", None),
+    );
+    for nth in 2..=3 {
+        t.stall_upload_call(nth, Duration::from_secs(24 * 60 * 60));
+    }
+
+    let started = tokio::time::Instant::now();
+    let e = s.put_part(len, &data(len as usize)[..]).await.unwrap_err();
+    assert!(!e.transient, "{e}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "waited {:?} for chunks of an upload that had already failed",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn premium_detection_that_never_answers_gives_up_instead_of_blocking_the_mount() {
+    // the premium probe only raises a limit: a probe with no answer ends and keeps the default
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.set_latency(Duration::from_secs(24 * 60 * 60));
+
+    let started = tokio::time::Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(600), s.detect_premium())
+        .await
+        .expect("premium detection must not wait forever");
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        started.elapsed() <= Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
 }

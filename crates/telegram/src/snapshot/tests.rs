@@ -646,9 +646,11 @@ async fn an_authorization_failure_on_the_latest_document_does_not_fall_back() {
     let previous = catalog(20);
     s.publish(&previous, 1).await.unwrap();
     s.publish(&catalog(30), 1).await.unwrap();
+    // one refusal is answered by copying the authorization; the account stays refused through
+    // both copies, so the failure is still final and nothing older is restored
     t.fail_next(
         "get_file",
-        1,
+        3,
         TgError::rpc(401, "AUTH_KEY_UNREGISTERED", None),
     );
 

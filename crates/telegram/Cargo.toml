@@ -1,6 +1,6 @@
 [package]
 name = "telefs-telegram"
-version = "0.1.0"
+version = "1.0.0"
 description = "Telegram (MTProto) backend for telefs-core: auth, channel, storage, snapshots"
 edition.workspace = true
 rust-version.workspace = true
@@ -18,11 +18,12 @@ grammers = [
 ]
 
 [dependencies]
-telefs-core = { path = "../core", version = "0.1.0" }
+telefs-core = { path = "../core", version = "1.0.0" }
 blake3.workspace = true
 getrandom.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
+tracing = "0.1"
 tokio.workspace = true
 tokio-util.workspace = true
 serde = { version = "1", features = ["derive"] }
@@ -40,3 +41,4 @@ windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Securi
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }

@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, ReadBuf};
 
 /// Per-node state shared by writers and the uploader.
@@ -20,23 +21,59 @@ pub(crate) struct NodeState {
     pub epoch: u64,
     /// An upload job in staged/queued/uploading state exists for the current dirty data.
     pub staged: bool,
+    /// An import is replacing the file: writes and truncations are refused until it ends (F15).
+    pub importing: bool,
     /// The dirty cache file has bytes written since its last fsync (mirrors the durable flag).
     pub unsynced: bool,
-    /// Recent mutations as `(epoch after it, first byte, end)`, oldest first.
+    /// Recent mutations as `(epoch after the last of them, first byte, end)`, oldest first.
+    /// Mutations inside one [`WRITE_GRAIN`] in a row share an entry.
     writes: Vec<(u64, u64, u64)>,
+    /// Mutations up to this epoch are forgotten: a question about them answers "changed".
+    forgotten: u64,
+    /// See [`WRITE_GRAIN`]; 0 means that default.
+    grain: u64,
 }
 
-/// Most mutations remembered before they collapse into "everything changed".
-const WRITE_LOG: usize = 1024;
+/// Mutations remembered; past it, the older half is forgotten. A long copy keeps going while
+/// its parts upload, and forgetting everything at once made every part in flight look changed
+/// (and be sent again).
+const WRITE_LOG: usize = 8192;
+
+/// Consecutive mutations inside one aligned grain (by default a mebibyte; a volume uses its block
+/// size) share a log entry, so small sequential writes cost one entry per grain. Parts are whole
+/// blocks, so a part is never reported changed by a write outside it.
+const WRITE_GRAIN: u64 = 1 << 20;
 
 impl NodeState {
+    /// A state whose write log merges mutations within `grain` bytes (the volume's block size).
+    pub fn with_grain(grain: u64) -> Self {
+        Self {
+            grain,
+            ..Self::default()
+        }
+    }
+
     /// A content mutation of `[from, to)`.
     pub fn bump(&mut self, from: u64, to: u64) {
         self.epoch += 1;
+        let g = if self.grain == 0 {
+            WRITE_GRAIN
+        } else {
+            self.grain
+        };
+        let grain = |a: u64, b: u64| (b > a && a / g == (b - 1) / g).then_some(a / g);
+        if let Some(last) = self.writes.last_mut()
+            && grain(from, to).is_some()
+            && grain(last.1, last.2) == grain(from, to)
+        {
+            *last = (self.epoch, last.1.min(from), last.2.max(to));
+            return;
+        }
         self.writes.push((self.epoch, from, to));
         if self.writes.len() > WRITE_LOG {
-            self.writes.clear();
-            self.writes.push((self.epoch, 0, u64::MAX));
+            let half = self.writes.len() / 2;
+            self.forgotten = self.writes[half - 1].0;
+            self.writes.drain(..half);
         }
     }
 
@@ -48,12 +85,13 @@ impl NodeState {
     /// Did a mutation after epoch `since` touch `[start, end)`?
     pub fn changed(&self, since: u64, start: u64, end: u64) -> bool {
         self.epoch != since
-            && self
-                .writes
-                .iter()
-                .rev()
-                .take_while(|w| w.0 > since)
-                .any(|w| w.1 < end && w.2 > start)
+            && (since < self.forgotten
+                || self
+                    .writes
+                    .iter()
+                    .rev()
+                    .take_while(|w| w.0 > since)
+                    .any(|w| w.1 < end && w.2 > start))
     }
 }
 
@@ -79,9 +117,23 @@ pub(crate) struct WriteBufferStats {
     staging_bytes: AtomicU64,
     streaming_bytes: AtomicU64,
     peak_bytes: AtomicU64,
+    source_read_ns: AtomicU64,
+    source_wait_ns: AtomicU64,
+    buffer_wait_ns: AtomicU64,
+    hash_encrypt_ns: AtomicU64,
+    permit_wait_ns: AtomicU64,
+    permit_wait_count: AtomicU64,
+    permit_wait_max_ns: AtomicU64,
 }
 
 impl WriteBufferStats {
+    fn add_time(counter: &AtomicU64, time: Duration) {
+        counter.fetch_add(
+            time.as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
     fn update_peak(&self) {
         let current = self.staging_bytes.load(Ordering::Relaxed)
             + self.streaming_bytes.load(Ordering::Relaxed);
@@ -111,6 +163,43 @@ impl WriteBufferStats {
             self.staging_bytes.load(Ordering::Relaxed)
                 + self.streaming_bytes.load(Ordering::Relaxed),
             self.peak_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) fn add_source_read(&self, time: Duration) {
+        Self::add_time(&self.source_read_ns, time);
+    }
+
+    pub(crate) fn add_source_wait(&self, time: Duration) {
+        Self::add_time(&self.source_wait_ns, time);
+    }
+
+    pub(crate) fn add_buffer_wait(&self, time: Duration) {
+        Self::add_time(&self.buffer_wait_ns, time);
+    }
+
+    pub(crate) fn add_hash_encrypt(&self, time: Duration) {
+        Self::add_time(&self.hash_encrypt_ns, time);
+    }
+
+    pub(crate) fn add_permit_wait(&self, time: Duration) {
+        Self::add_time(&self.permit_wait_ns, time);
+        self.permit_wait_count.fetch_add(1, Ordering::Relaxed);
+        self.permit_wait_max_ns.fetch_max(
+            time.as_nanos().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn take_work_timing_nanos(&self) -> (u64, u64, u64, u64, u64, u64, u64) {
+        (
+            self.source_read_ns.swap(0, Ordering::Relaxed),
+            self.source_wait_ns.swap(0, Ordering::Relaxed),
+            self.buffer_wait_ns.swap(0, Ordering::Relaxed),
+            self.hash_encrypt_ns.swap(0, Ordering::Relaxed),
+            self.permit_wait_ns.swap(0, Ordering::Relaxed),
+            self.permit_wait_count.swap(0, Ordering::Relaxed),
+            self.permit_wait_max_ns.swap(0, Ordering::Relaxed),
         )
     }
 }
@@ -154,6 +243,7 @@ pub(crate) struct PartReader {
     produced: u64,
     buffer_stats: Option<Arc<WriteBufferStats>>,
     current_buffer_bytes: u64,
+    source_wait_started: Option<Instant>,
 }
 
 impl PartReader {
@@ -209,6 +299,7 @@ impl PartReader {
             produced: 0,
             buffer_stats: None,
             current_buffer_bytes: 0,
+            source_wait_started: None,
         };
         (r, out)
     }
@@ -239,24 +330,49 @@ impl PartReader {
         let n = self.block_size.min(self.end - self.pos) as usize;
         let plain = match &mut self.source {
             Source::File(f) => {
+                let started = Instant::now();
                 let mut buf = vec![0u8; n];
-                read_into_zero_filled(f, &mut buf, self.pos)?;
+                let result = read_into_zero_filled(f, &mut buf, self.pos);
+                if let Some(stats) = &self.buffer_stats {
+                    stats.add_source_read(started.elapsed());
+                }
+                result?;
                 buf
             }
-            Source::Memory(reader) => reader.read_range(self.pos, n)?,
-            Source::Blocks(rx) => match rx.poll_recv(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(Ok(b))) if b.len() == n => b,
-                Poll::Ready(Some(Ok(_))) => {
-                    return Poll::Ready(Err(io::Error::other("block of the wrong size")));
+            Source::Memory(reader) => {
+                let started = Instant::now();
+                let result = reader.read_range(self.pos, n);
+                if let Some(stats) = &self.buffer_stats {
+                    stats.add_source_read(started.elapsed());
                 }
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                result?
+            }
+            Source::Blocks(rx) => {
+                let block = rx.poll_recv(cx);
+                if block.is_pending() {
+                    self.source_wait_started.get_or_insert_with(Instant::now);
+                    return Poll::Pending;
                 }
-            },
+                if let Some(started) = self.source_wait_started.take()
+                    && let Some(stats) = &self.buffer_stats
+                {
+                    stats.add_source_wait(started.elapsed());
+                }
+                match block {
+                    Poll::Ready(Some(Ok(b))) if b.len() == n => b,
+                    Poll::Ready(Some(Ok(_))) => {
+                        return Poll::Ready(Err(io::Error::other("block of the wrong size")));
+                    }
+                    Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
+                    Poll::Ready(None) => {
+                        return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    Poll::Pending => unreachable!(),
+                }
+            }
         };
         self.pos += n as u64;
+        let transformed = Instant::now();
         let stored = match &self.crypt {
             Some(c) => {
                 let meta = BlockMeta {
@@ -287,6 +403,9 @@ impl PartReader {
             out.whole = *self.whole.finalize().as_bytes();
             out.read = self.produced;
         }
+        if let Some(stats) = &self.buffer_stats {
+            stats.add_hash_encrypt(transformed.elapsed());
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -314,6 +433,11 @@ impl PartReader {
 
 impl Drop for PartReader {
     fn drop(&mut self) {
+        if let Some(started) = self.source_wait_started.take()
+            && let Some(stats) = &self.buffer_stats
+        {
+            stats.add_source_wait(started.elapsed());
+        }
         if let Some(stats) = &self.buffer_stats {
             stats.remove_streaming_bytes(self.current_buffer_bytes);
         }
@@ -371,6 +495,41 @@ mod tests {
         Arc::default()
     }
 
+    #[test]
+    fn part_reader_reports_source_and_hash_transform_time() {
+        let data = vec![0x5a; 1 << 20];
+        let (_dir, file) = file_with(&data);
+        let stats = Arc::new(WriteBufferStats::default());
+        let (reader, _) = PartReader::new(
+            file,
+            0,
+            data.len() as u64,
+            data.len() as u64,
+            state(),
+            0,
+            None,
+        );
+        reader.with_buffer_stats(stats.clone()).drain().unwrap();
+
+        let timings = stats.take_work_timing_nanos();
+        assert!(timings.0 > 0);
+        assert!(timings.3 > 0);
+    }
+
+    #[test]
+    fn permit_wait_metrics_keep_sample_count_and_maximum_for_averaging() {
+        let stats = WriteBufferStats::default();
+        stats.add_permit_wait(Duration::from_millis(10));
+        stats.add_permit_wait(Duration::from_millis(30));
+        stats.add_permit_wait(Duration::from_millis(20));
+
+        let (_, _, _, _, total, count, maximum) = stats.take_work_timing_nanos();
+
+        assert_eq!(total, Duration::from_millis(60).as_nanos() as u64);
+        assert_eq!(count, 3);
+        assert_eq!(maximum, Duration::from_millis(30).as_nanos() as u64);
+    }
+
     #[tokio::test]
     async fn streams_the_range_and_hashes_each_block() {
         let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
@@ -405,5 +564,67 @@ mod tests {
         r.read_exact(&mut buf).await.unwrap();
         st.lock().unwrap().bump_all();
         assert!(r.read_exact(&mut buf).await.is_err());
+    }
+
+    #[test]
+    fn a_long_copy_does_not_make_a_part_uploaded_meanwhile_look_changed() {
+        const MIB: u64 = 1 << 20;
+        let mut st = NodeState::default();
+        for b in 0..64 {
+            st.bump(b * MIB, (b + 1) * MIB);
+        }
+        // a part of the first 32 MiB goes out; the copy goes on past it (in 1 MiB writes and in
+        // 64 KiB ones) far longer than the part takes to upload
+        let since = st.epoch;
+        for b in 64..2048 {
+            st.bump(b * MIB, (b + 1) * MIB);
+        }
+        for k in 0..32 * 1024 {
+            let at = 2048 * MIB + k * (64 << 10);
+            st.bump(at, at + (64 << 10));
+        }
+        assert!(
+            !st.changed(since, 0, 32 * MIB),
+            "an untouched part looked changed"
+        );
+        assert!(st.changed(since, 2048 * MIB, 2080 * MIB));
+        // a write inside the part after it went out is still seen, however much follows
+        st.bump(5 * MIB, 5 * MIB + 10);
+        for b in 4096..6000 {
+            st.bump(b * MIB, (b + 1) * MIB);
+        }
+        assert!(st.changed(since, 0, 32 * MIB));
+        assert!(!st.changed(since, 6 * MIB, 32 * MIB));
+        // once the history of that time is forgotten, the answer is "changed", never "not"
+        for b in 6000..20_000 {
+            st.bump(b * MIB, (b + 1) * MIB);
+        }
+        assert!(st.changed(since, 6 * MIB, 32 * MIB));
+        let recent = st.epoch;
+        st.bump(30_000 * MIB, 30_001 * MIB);
+        assert!(!st.changed(recent, 0, 32 * MIB));
+    }
+
+    #[test]
+    fn writes_in_one_mebibyte_merge_but_stay_exact_for_whole_blocks() {
+        const MIB: u64 = 1 << 20;
+        let mut st = NodeState::default();
+        st.bump(0, 64 << 10);
+        let since = st.epoch;
+        st.bump(64 << 10, 128 << 10); // same mebibyte: merged with the write before
+        assert!(st.changed(since, 0, MIB));
+        assert!(!st.changed(since, MIB, 2 * MIB));
+        st.bump(MIB, MIB + 1);
+        assert!(st.changed(since, MIB, 2 * MIB));
+        assert!(!st.changed(st.epoch, 0, u64::MAX));
+        // a volume with small blocks merges within a block only
+        let mut st = NodeState::with_grain(256);
+        st.bump(0, 100);
+        let since = st.epoch;
+        st.bump(256, 300);
+        assert!(!st.changed(since, 0, 256));
+        st.bump(300, 400);
+        assert!(!st.changed(since, 0, 256));
+        assert!(st.changed(since, 256, 512));
     }
 }
