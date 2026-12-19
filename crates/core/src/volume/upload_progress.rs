@@ -25,7 +25,7 @@ pub struct UploadFileProgress {
     pub total_parts: u32,
     pub confirmed_parts: u32,
     pub in_flight_parts: u32,
-    /// First byte accepted for this publication. Kept in the legacy IPC start field.
+    /// First byte accepted in this upload cycle. Kept in the legacy IPC start field.
     pub started_at_ms: Option<i64>,
     /// Final remote confirmation time. Kept in the legacy IPC finish field.
     pub finished_at_ms: Option<i64>,
