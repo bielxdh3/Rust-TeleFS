@@ -375,7 +375,13 @@ impl<S: RemoteStorage> Volume<S> {
         };
         if let Err(e) = apply() {
             // the bytes may be missing: those blocks go back to their remote content
-            self.inner.queue.mark_unverified(id)?;
+            if !ent.volatile && matches!(cache.open_read(id), Err(CoreError::Integrity(_))) {
+                // A missing disk file is a known integrity failure, not an interrupted write.
+                // Keep the job claimable so upload reports the damage instead of hiding it.
+                cache.clear_write_pending(id)?;
+            } else {
+                self.inner.queue.mark_unverified(id)?;
+            }
             let _ = self.release_blocks(id, &new_blocks, node.size);
             return Err(e);
         }
