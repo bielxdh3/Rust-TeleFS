@@ -436,7 +436,7 @@ impl Cache {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_test_hook(&self, hook: impl Fn(&'static str) + Send + Sync + 'static) {
+    fn set_test_hook(&self, hook: impl Fn(&'static str) + Send + Sync + 'static) {
         *self
             .test_hook
             .lock()

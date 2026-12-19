@@ -901,9 +901,9 @@ impl<S: RemoteStorage> Volume<S> {
         // Keep this node's guard through the RAM punch so a writer cannot re-reserve a
         // released block between the database update and the staging removal.
         self.hook("spill.recorded");
-        // The whole part is contiguous. Punch it at once so Cache scans residency and takes
-        // the staging lock once instead of repeating that work for every block in the part.
-        self.inner.cache.punch(id, offset, len);
+        for b in blocks {
+            self.inner.cache.punch(id, b * r, r);
+        }
         Ok(Spilled::Uploaded)
     }
 }

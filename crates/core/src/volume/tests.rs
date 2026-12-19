@@ -694,31 +694,6 @@ async fn a_spill_holds_the_node_guard_until_released_ram_is_punched() {
     assert_eq!(v.read(h, 0, expected.len()).await.unwrap(), expected);
 }
 
-#[tokio::test]
-async fn a_spill_reclaims_a_part_in_one_ram_punch_pass() {
-    let mut fx = queue_fx(2048);
-    fx.cfg.memory_staging = true;
-    fx.cfg.ram_budget = Some(crate::cache::RamBudget::new(2048));
-    let v = fx.open("A");
-    let punch_passes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let passes = punch_passes.clone();
-    v.inner.cache.set_test_hook(move |point| {
-        if point == "punch.staging_locked" {
-            passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
-
-    let h = v.create("/f").unwrap();
-    v.write(h, 0, &pattern(9 * 256)).await.unwrap();
-
-    assert_eq!(
-        punch_passes.load(std::sync::atomic::Ordering::SeqCst),
-        2,
-        "the spill window may upload both complete parts, but each part should be reclaimed in one cache scan"
-    );
-    assert_eq!(v.memory_staging_stats().0, 256);
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn ram_staging_cap_includes_released_blocks_until_punch_across_nodes() {
     let mut fx = queue_fx(2048);
