@@ -557,12 +557,11 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        let max_upload_parts = cfg.max_remote_concurrency.max(1).min(
-            storage
-                .max_upload_chunk_window()
-                .max(1)
-                .div_ceil(storage.upload_chunks_per_part().max(1)),
-        );
+        let max_upload_parts = cfg
+            .max_remote_concurrency
+            .max(1)
+            .saturating_mul(storage.upload_chunks_per_part().max(1))
+            .min(storage.max_upload_chunk_window().max(1));
         Ok(Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::new(db.clone()),
