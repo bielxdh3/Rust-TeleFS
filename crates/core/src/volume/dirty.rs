@@ -345,9 +345,11 @@ impl<S: RemoteStorage> Volume<S> {
 
         let new_blocks: Vec<u64> = (b0..=b1).filter(|b| !resident.contains(b)).collect();
         let new_size = node.size.max(end);
+        cache.mark_write_pending(id)?;
         match cache.mark_resident(id, &new_blocks, new_size) {
             Ok(()) => {}
             Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
+                cache.clear_write_pending(id)?;
                 let need = cache.ram_growth(id, new_size, &new_blocks)?;
                 let dirty_growth = cache.dirty_growth(id, new_size, &new_blocks)?;
                 return Ok(Step::NeedSpace {
@@ -355,7 +357,10 @@ impl<S: RemoteStorage> Volume<S> {
                     refusal: Refusal { need, dirty_growth },
                 });
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                cache.clear_write_pending(id)?;
+                return Err(e);
+            }
         }
         let mut apply = || -> Result<()> {
             st.bump(offset, end);
@@ -365,10 +370,12 @@ impl<S: RemoteStorage> Volume<S> {
                 self.obsolete_staged_row(id, p)?;
             }
             cache.write_bytes(id, offset, data)?;
-            self.inner.catalog.set_size(id, new_size)
+            self.inner.catalog.set_size(id, new_size)?;
+            cache.clear_write_pending(id)
         };
         if let Err(e) = apply() {
             // the bytes may be missing: those blocks go back to their remote content
+            self.inner.queue.mark_unverified(id)?;
             let _ = self.release_blocks(id, &new_blocks, node.size);
             return Err(e);
         }
@@ -520,21 +527,28 @@ impl<S: RemoteStorage> Volume<S> {
                 return Ok(Fetched::Stale); // the caller plans again
             }
             let size = self.inner.catalog.get(id)?.size;
+            self.inner.cache.mark_write_pending(id)?;
             match self.inner.cache.mark_resident(id, &[b], size) {
                 Ok(()) => {}
                 Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
+                    self.inner.cache.clear_write_pending(id)?;
                     let need = self.inner.cache.ram_growth(id, size, &[b])?;
                     let dirty_growth = self.inner.cache.dirty_growth(id, size, &[b])?;
                     return Ok(Fetched::NoRoom {
                         refusal: Refusal { need, dirty_growth },
                     });
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.inner.cache.clear_write_pending(id)?;
+                    return Err(e);
+                }
             }
             if let Err(e) = self.inner.cache.write_bytes(id, a, &bytes) {
+                self.inner.queue.mark_unverified(id)?;
                 let _ = self.release_blocks(id, &[b], size);
                 return Err(e);
             }
+            self.inner.cache.clear_write_pending(id)?;
         }
         Ok(Fetched::Done)
     }

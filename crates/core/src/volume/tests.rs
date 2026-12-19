@@ -194,6 +194,34 @@ async fn a_published_file_is_durably_marked_dirty_before_its_cached_bytes_change
 }
 
 #[tokio::test]
+async fn an_interrupted_block_write_is_not_published_after_same_boot_reopen() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    let v = fx.open("A");
+    let previous = pattern(600);
+    let h = put(&v, "/f", &previous).await;
+    upload_all(&v).await;
+    let puts_before = fx.storage.calls(Op::Put);
+
+    once_at(&v, "dirty.bytes", || panic!("simulated process crash"));
+    let writer = v.clone();
+    let edit = vec![0xEE; 256];
+    let crashed = tokio::spawn(async move { writer.write(h, 0, &edit).await })
+        .await
+        .unwrap_err();
+    assert!(crashed.is_panic());
+    drop(v);
+
+    let recovered = fx.open("A");
+    assert!(
+        recovered.process_next().await.unwrap().is_none(),
+        "an incomplete dirty block must wait for an explicit recovery decision"
+    );
+    assert_eq!(recovered.unverified().unwrap().len(), 1);
+    assert_eq!(fx.storage.calls(Op::Put), puts_before);
+}
+
+#[tokio::test]
 async fn each_write_to_dirty_content_rotates_its_remote_publication_identity() {
     let fx = Fx::new(1 << 20);
     let v = fx.open("A");

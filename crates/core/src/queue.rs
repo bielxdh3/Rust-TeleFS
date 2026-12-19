@@ -18,8 +18,8 @@ pub enum JobState {
     Uploading,
     RemoteConfirmed,
     Failed,
-    /// Unflushed data found after a machine reboot: it may be damaged, so it is not uploaded
-    /// until the user decides (see `Volume::resolve_unverified`).
+    /// Unflushed data after an interrupted write or reboot may be damaged. It stays out of the
+    /// upload queue until the user decides (see `Volume::resolve_unverified`).
     Unverified,
 }
 
@@ -203,9 +203,9 @@ impl Queue {
         })
     }
 
-    /// Crash recovery: interrupted uploads go back to the queue. After a reboot, jobs whose data
-    /// was written after its last fsync become `unverified`. Unflushed `staged` data is queued too, unless the machine `rebooted` since
-    /// the last open: then it may be damaged and becomes `unverified` instead.
+    /// Crash recovery: interrupted uploads go back to the queue. Jobs with an interrupted write
+    /// are `unverified`; after a reboot, other data written after its last fsync is unverified too.
+    /// Unflushed staged data is queued when neither condition applies.
     pub fn recover(&self, rebooted: bool) -> Result<()> {
         self.db.tx(|c| {
             let staged = if rebooted { "unverified" } else { "queued" };
@@ -226,6 +226,22 @@ impl Queue {
                 "UPDATE upload_jobs SET state = ?2, updated_at = ?1 WHERE state = 'staged'",
                 (now_ms(), staged),
             )?;
+            c.execute(
+                "UPDATE upload_jobs SET state = 'unverified', updated_at = ?1
+                 WHERE node IN (SELECT node FROM cache_entries WHERE dirty = 1 AND write_pending = 1)",
+                [now_ms()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Keep a job out of the uploader when a write left its local bytes uncertain.
+    pub(crate) fn mark_unverified(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET state = 'unverified', updated_at = ?1 WHERE node = ?2",
+                (now_ms(), node as i64),
+            )?;
             Ok(())
         })
     }
@@ -242,6 +258,12 @@ impl Queue {
                  WHERE node = ?3 AND state = 'unverified'",
                 (upload_id.as_bytes().as_slice(), at, node as i64),
             )?;
+            if n > 0 {
+                c.execute(
+                    "UPDATE cache_entries SET write_pending = 0 WHERE node = ?1",
+                    [node as i64],
+                )?;
+            }
             Ok(n > 0)
         })
     }
@@ -265,8 +287,9 @@ impl Queue {
         self.db.tx(|c| {
             Ok(c.query_row(
                 "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-                 WHERE node = (SELECT node FROM upload_jobs WHERE state = 'queued' AND next_attempt_at <= ?1
-                               ORDER BY next_attempt_at, node LIMIT 1)
+                 WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.next_attempt_at <= ?1
+                               AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = j.node AND e.write_pending = 1)
+                               ORDER BY j.next_attempt_at, j.node LIMIT 1)
                  RETURNING node",
                 [now],
                 |r| r.get::<_, i64>(0),
@@ -284,6 +307,18 @@ impl Queue {
     /// Record a failed attempt; returns the job's new state.
     pub fn fail_attempt(&self, node: NodeId, err: &StorageError) -> Result<JobState> {
         self.db.tx(|c| {
+            let write_pending: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE node = ?1 AND dirty = 1 AND write_pending = 1)",
+                [node as i64],
+                |r| r.get(0),
+            )?;
+            if write_pending {
+                c.execute(
+                    "UPDATE upload_jobs SET state = 'unverified', last_error = ?1, updated_at = ?2 WHERE node = ?3",
+                    (err.to_string(), now_ms(), node as i64),
+                )?;
+                return Ok(JobState::Unverified);
+            }
             let current: Option<i64> = c
                 .query_row("SELECT attempts FROM upload_jobs WHERE node = ?1", [node as i64], |r| r.get(0))
                 .optional()?;

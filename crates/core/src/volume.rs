@@ -1510,6 +1510,10 @@ impl<S: RemoteStorage> Volume<S> {
         let guard = self.guard(id);
         let snapshot = {
             let st = lock(&guard);
+            if self.inner.cache.write_pending(id)? {
+                self.inner.queue.mark_unverified(id)?;
+                return Ok(UploadOutcome::Cancelled);
+            }
             match self.inner.catalog.get(id) {
                 Ok(n) if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) => {
                     Some((n, st.epoch))
@@ -2351,8 +2355,8 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
-    /// Files whose unflushed data was found after a machine reboot. It was kept on disk but
-    /// may be damaged, so it was not uploaded over the remote version.
+    /// Files whose unflushed data may be damaged after an interrupted write or reboot. It was
+    /// kept on disk but is not uploaded over the remote version until the user decides.
     pub fn unverified(&self) -> Result<Vec<Node>> {
         let ids = self.inner.queue.unverified_nodes()?;
         Ok(ids
