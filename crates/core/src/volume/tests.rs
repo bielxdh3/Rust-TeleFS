@@ -694,6 +694,80 @@ async fn a_spill_holds_the_node_guard_until_released_ram_is_punched() {
     assert_eq!(v.read(h, 0, expected.len()).await.unwrap(), expected);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spill_does_not_hold_the_writer_behind_per_block_punches() {
+    const BLOCK: u64 = 256;
+    let mut fx = Fx::new(1 << 20);
+    let budget = crate::cache::RamBudget::new(8 * BLOCK);
+    let (release_tx, release_rx) = mpsc::channel();
+    let punches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let second_punch = Arc::new(tokio::sync::Notify::new());
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(8 * BLOCK);
+    fx.cfg.part_size = 4 * BLOCK;
+    fx.cfg.block_size = BLOCK;
+    fx.cfg.max_remote_concurrency = 1;
+    fx.cfg.ram_budget = Some(budget.clone());
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &pattern((4 * BLOCK) as usize)).await.unwrap();
+    v.write(h, 4 * BLOCK, &pattern((3 * BLOCK) as usize))
+        .await
+        .unwrap();
+    v.write(h, 8 * BLOCK, &pattern(BLOCK as usize))
+        .await
+        .unwrap();
+    assert_eq!(v.memory_staging_stats().0, 8 * BLOCK);
+    assert_eq!(budget.used(), 8 * BLOCK);
+    {
+        let (punches, second, release) = (
+            punches.clone(),
+            second_punch.clone(),
+            Mutex::new(release_rx),
+        );
+        v.inner.cache.set_test_hook(move |point| {
+            if point == "punch.staging_locked"
+                && punches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            {
+                second.notify_one();
+                release.lock().unwrap().recv().unwrap();
+            }
+        });
+    }
+
+    let second_punch = second_punch.notified();
+    tokio::pin!(second_punch);
+    let mut writer = tokio::spawn({
+        let v = v.clone();
+        async move { v.write(h, 9 * BLOCK, &[0x5a; BLOCK as usize]).await }
+    });
+    let stopped_at_second_punch = tokio::select! {
+        result = &mut writer => {
+            result.unwrap().unwrap();
+            false
+        }
+        () = &mut second_punch => {
+            assert!(!writer.is_finished(), "the spill is still holding the node guard");
+            assert_eq!(budget.staging_used(), 7 * BLOCK);
+            release_tx.send(()).unwrap();
+            writer.await.unwrap().unwrap();
+            true
+        }
+    };
+
+    assert!(
+        !stopped_at_second_punch,
+        "one confirmed part must be reclaimed in one bounded cache pass"
+    );
+    assert_eq!(
+        punches.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a four-block part should reclaim its exact block set in one cache pass"
+    );
+    assert_eq!(budget.staging_used(), 5 * BLOCK);
+    assert_eq!(budget.used(), 5 * BLOCK);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ram_staging_cap_includes_released_blocks_until_punch_across_nodes() {
     let mut fx = queue_fx(2048);
@@ -930,6 +1004,44 @@ async fn a_release_between_a_refused_reservation_and_its_decision_is_retried() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_release_after_the_first_check_is_seen_by_the_final_decision() {
     a_release_while_a_write_is_paused_at("make_room.final").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ram_release_retries_the_scan_if_a_new_dirty_file_takes_the_space() {
+    let budget = crate::cache::RamBudget::new(3 * MIB);
+    let fx = ram_fx(&budget);
+    let v = fx.open("A");
+    let full = vec![1; (3 * MIB) as usize];
+    let original = v.create("/original").unwrap();
+    v.write(original, 0, &full).await.unwrap();
+    v.close(original).unwrap();
+
+    let target = v.create("/target").unwrap();
+    let (paused_tx, paused) = mpsc::channel();
+    let (resume_tx, resume) = mpsc::channel();
+    once_at(&v, "make_room.final", move || {
+        paused_tx.send(()).unwrap();
+        resume.recv().unwrap();
+    });
+    let writer_volume = v.clone();
+    let writer = tokio::spawn(async move { writer_volume.write(target, 0, b"retry").await });
+    tokio::task::spawn_blocking(move || paused.recv_timeout(Duration::from_secs(20)))
+        .await
+        .unwrap()
+        .expect("the writer has scanned the original dirty file");
+
+    upload_all(&v).await;
+    let replacement = v.create("/replacement").unwrap();
+    v.write(replacement, 0, &full).await.unwrap();
+    assert_eq!(budget.used(), 3 * MIB);
+    resume_tx.send(()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(20), writer)
+        .await
+        .expect("the writer finishes after a new scan")
+        .unwrap()
+        .expect("a new scan can spill the replacement file");
+    assert_eq!(v.read(target, 0, 5).await.unwrap(), b"retry");
 }
 
 /// Settings offer up to 4096 MB of RAM buffer (default 1024 MB); the volume must honor that

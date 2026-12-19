@@ -463,9 +463,10 @@ async fn queued_files_without_complete_parts_are_uploaded_to_make_room() {
         .expect("queued small files must be sent before returning NoSpace");
 
     assert!(started.elapsed() < Duration::from_secs(1));
-    assert!(
-        storage.calls(Op::Put) > 0,
-        "pressure starts queued uploads at once"
+    assert_eq!(
+        storage.calls(Op::Put),
+        1,
+        "the writer resumes as soon as one queued upload frees enough RAM"
     );
     assert!(ram(&vol) <= LIMIT);
     assert!(vol.memory_staging_stats().1 <= LIMIT);
