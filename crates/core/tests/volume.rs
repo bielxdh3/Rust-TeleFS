@@ -2303,6 +2303,76 @@ async fn parts_kept_by_a_retained_snapshot_are_not_deleted_remotely() {
 }
 
 #[tokio::test]
+async fn a_retained_snapshot_protects_shared_obsolete_remote_refs() {
+    let fx = Fx::new(1024, 1 << 20);
+    let a1 = vec![b'A'; 1024];
+    let b1 = vec![b'B'; 1024];
+    let a2 = vec![b'a'; 1024];
+    let b2 = vec![b'b'; 1024];
+    let mut first = a1.clone();
+    first.extend_from_slice(&b1);
+    let h = fx.put_file("/f", &first).await;
+    fx.upload_all().await;
+
+    fx.vol.write(h, 0, &a2).await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+
+    let snapshot = fx.dir.path().join("snapshot-v2.db");
+    let floor = fx.vol.export_catalog(&snapshot).unwrap();
+    fx.vol.set_snapshot_floor(Some(floor)).unwrap();
+    let snapshot_db = rusqlite::Connection::open(&snapshot).unwrap();
+    let snapshot_b: String = snapshot_db
+        .query_row(
+            "SELECT remote_ref FROM parts WHERE version = 2 AND idx = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let current_db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    let obsolete_b: String = current_db
+        .query_row(
+            "SELECT remote_ref FROM parts WHERE version = 1 AND idx = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(obsolete_b, snapshot_b, "v2 reuses B's remote document");
+
+    fx.vol.write(h, 1024, &b2).await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+
+    let deletes_before = fx.storage.calls(Op::Delete);
+    assert_eq!(
+        fx.vol.process_deletions(10).await.unwrap(),
+        1,
+        "only the unreferenced old A document can be deleted"
+    );
+    assert_eq!(fx.storage.calls(Op::Delete), deletes_before + 1);
+
+    let restored = restore_from_export(&fx, &snapshot, "restored-v2");
+    let restored_file = restored.open_file("/f").unwrap();
+    let mut expected = a2;
+    expected.extend_from_slice(&b1);
+    assert_eq!(
+        restored.read(restored_file, 0, 2048).await.unwrap(),
+        expected
+    );
+
+    let latest_snapshot = fx.dir.path().join("snapshot-v3.db");
+    let latest_floor = fx.vol.export_catalog(&latest_snapshot).unwrap();
+    fx.vol.set_snapshot_floor(Some(latest_floor)).unwrap();
+    let deletes_before = fx.storage.calls(Op::Delete);
+    assert_eq!(
+        fx.vol.process_deletions(10).await.unwrap(),
+        1,
+        "the shared B document is deleted once after every retained snapshot moves past it"
+    );
+    assert_eq!(fx.storage.calls(Op::Delete), deletes_before + 1);
+}
+
+#[tokio::test]
 async fn a_clock_rollback_cannot_delete_parts_referenced_by_a_retained_snapshot() {
     let fx = Fx::new(1000, 1 << 20);
     let h = fx.put_file("/f", b"version one").await;
