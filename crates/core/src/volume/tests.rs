@@ -694,6 +694,80 @@ async fn a_spill_holds_the_node_guard_until_released_ram_is_punched() {
     assert_eq!(v.read(h, 0, expected.len()).await.unwrap(), expected);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spill_does_not_hold_the_writer_behind_per_block_punches() {
+    const BLOCK: u64 = 256;
+    let mut fx = Fx::new(1 << 20);
+    let budget = crate::cache::RamBudget::new(8 * BLOCK);
+    let (release_tx, release_rx) = mpsc::channel();
+    let punches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let second_punch = Arc::new(tokio::sync::Notify::new());
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(8 * BLOCK);
+    fx.cfg.part_size = 4 * BLOCK;
+    fx.cfg.block_size = BLOCK;
+    fx.cfg.max_remote_concurrency = 1;
+    fx.cfg.ram_budget = Some(budget.clone());
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &pattern((4 * BLOCK) as usize)).await.unwrap();
+    v.write(h, 4 * BLOCK, &pattern((3 * BLOCK) as usize))
+        .await
+        .unwrap();
+    v.write(h, 8 * BLOCK, &pattern(BLOCK as usize))
+        .await
+        .unwrap();
+    assert_eq!(v.memory_staging_stats().0, 8 * BLOCK);
+    assert_eq!(budget.used(), 8 * BLOCK);
+    {
+        let (punches, second, release) = (
+            punches.clone(),
+            second_punch.clone(),
+            Mutex::new(release_rx),
+        );
+        v.inner.cache.set_test_hook(move |point| {
+            if point == "punch.staging_locked"
+                && punches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            {
+                second.notify_one();
+                release.lock().unwrap().recv().unwrap();
+            }
+        });
+    }
+
+    let second_punch = second_punch.notified();
+    tokio::pin!(second_punch);
+    let mut writer = tokio::spawn({
+        let v = v.clone();
+        async move { v.write(h, 9 * BLOCK, &[0x5a; BLOCK as usize]).await }
+    });
+    let stopped_at_second_punch = tokio::select! {
+        result = &mut writer => {
+            result.unwrap().unwrap();
+            false
+        }
+        () = &mut second_punch => {
+            assert!(!writer.is_finished(), "the spill is still holding the node guard");
+            assert_eq!(budget.staging_used(), 7 * BLOCK);
+            release_tx.send(()).unwrap();
+            writer.await.unwrap().unwrap();
+            true
+        }
+    };
+
+    assert!(
+        !stopped_at_second_punch,
+        "one confirmed part must be reclaimed in one bounded cache pass"
+    );
+    assert_eq!(
+        punches.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a four-block part should reclaim its exact block set in one cache pass"
+    );
+    assert_eq!(budget.staging_used(), 5 * BLOCK);
+    assert_eq!(budget.used(), 5 * BLOCK);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ram_staging_cap_includes_released_blocks_until_punch_across_nodes() {
     let mut fx = queue_fx(2048);

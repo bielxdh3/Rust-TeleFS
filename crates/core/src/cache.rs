@@ -195,6 +195,23 @@ impl MemoryStaging {
             self.release_bytes(block.capacity() as u64);
         }
     }
+
+    /// Give back an explicit set of blocks and notify shared-budget waiters after all of them
+    /// have left RAM.
+    fn remove_blocks(&mut self, node: NodeId, blocks: &[u64]) {
+        let released = blocks
+            .iter()
+            .filter_map(|block| self.blocks.remove(&(node, *block)))
+            .map(|block| block.capacity() as u64)
+            .sum::<u64>();
+        if released > 0 {
+            self.bytes -= released;
+            if let Some(budget) = &self.budget {
+                budget.release_staging(released);
+            }
+            self.stats.set_staging_bytes(self.bytes);
+        }
+    }
 }
 
 impl Drop for MemoryStaging {
@@ -436,7 +453,7 @@ impl Cache {
     }
 
     #[cfg(test)]
-    fn set_test_hook(&self, hook: impl Fn(&'static str) + Send + Sync + 'static) {
+    pub(crate) fn set_test_hook(&self, hook: impl Fn(&'static str) + Send + Sync + 'static) {
         *self
             .test_hook
             .lock()
@@ -1585,6 +1602,69 @@ impl Cache {
         if let Ok(f) = self.open_file(node, false) {
             let _ = self.sparse.punch_hole(&f, off, len);
         }
+    }
+
+    /// Reclaim only the exact blocks durably released by an upload. The RAM bookkeeping and
+    /// shared-budget notification happen once per part, and adjacent released blocks share one
+    /// sparse-file operation.
+    pub(crate) fn punch_released_blocks(
+        &self,
+        node: NodeId,
+        blocks: &[u64],
+        block_size: u64,
+    ) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let resident: HashSet<_> = self.resident_all(node)?.into_iter().collect();
+        let mut released: Vec<_> = blocks
+            .iter()
+            .copied()
+            .filter(|block| !resident.contains(block))
+            .collect();
+        released.sort_unstable();
+        released.dedup();
+        if released.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(staging) = &self.memory_staging
+            && self
+                .entry(node)?
+                .is_some_and(|entry| entry.dirty && entry.volatile)
+        {
+            let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
+            self.test_hook("punch.staging_locked");
+            staging.remove_blocks(node, &released);
+        }
+
+        let Ok(file) = self.open_file(node, false) else {
+            return Ok(());
+        };
+        let block_size = block_size.max(1);
+        let mut start = released[0];
+        let mut end = start;
+        for &block in &released[1..] {
+            if block == end.saturating_add(1) {
+                end = block;
+                continue;
+            }
+            let offset = start.saturating_mul(block_size);
+            let len = end
+                .saturating_sub(start)
+                .saturating_add(1)
+                .saturating_mul(block_size);
+            let _ = self.sparse.punch_hole(&file, offset, len);
+            start = block;
+            end = block;
+        }
+        let offset = start.saturating_mul(block_size);
+        let len = end
+            .saturating_sub(start)
+            .saturating_add(1)
+            .saturating_mul(block_size);
+        let _ = self.sparse.punch_hole(&file, offset, len);
+        Ok(())
     }
 
     /// Cut the node's file at `len` (bytes past it are discarded). Only `len == 0`, which
