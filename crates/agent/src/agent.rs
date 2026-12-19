@@ -976,6 +976,21 @@ fn core_err(e: CoreError) -> ErrorBody {
     err(code, e.to_string())
 }
 
+fn local_dirs_have_entries(dirs: &[PathBuf]) -> std::io::Result<bool> {
+    for dir in dirs {
+        match std::fs::read_dir(dir) {
+            Ok(mut entries) => match entries.next() {
+                Some(Ok(_)) => return Ok(true),
+                Some(Err(error)) => return Err(error),
+                None => {}
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 fn map_auth(s: &AuthState) -> AuthInfo {
     match s {
         AuthState::LoggedOut => AuthInfo::LoggedOut,
@@ -2507,20 +2522,39 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let options = lock(&d.rec).options.clone();
         let folders = local_data_dirs(&self.paths.root().join("drives"), &options, id)
             .map_err(|m| err(ErrorCode::Internal, m))?;
-        let root = self.paths.drive_dir(id).join("vol");
+        let drive_dir = self.paths.drive_dir(id);
+        let root = drive_dir.join("vol");
+        let mut incomplete_dirs = vec![root.clone()];
+        incomplete_dirs.extend(
+            folders
+                .iter()
+                .filter(|dir| dir.as_path() != drive_dir.as_path())
+                .cloned(),
+        );
+        let catalog_missing = !root.join("catalog.db").is_file();
         let ledger = self.ledger_path(id);
-        let (pending, saved) = tokio::task::spawn_blocking(move || {
+        let (pending, saved, incomplete) = tokio::task::spawn_blocking(move || {
+            let incomplete = catalog_missing && local_dirs_have_entries(&incomplete_dirs)?;
+            if incomplete {
+                return Ok::<_, CoreError>((false, false, true));
+            }
             let pending = has_unconfirmed_local_data(&root)?;
             // The catalog is the only copy of every change after the newest published snapshot.
             let saved = match catalog_identity(&root)? {
                 None => true,
                 Some(identity) => Ledger::load(&ledger).is_published(&identity),
             };
-            Ok::<_, telefs_core::error::CoreError>((pending, saved))
+            Ok((pending, saved, false))
         })
         .await
         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
         .map_err(core_err)?;
+        if incomplete {
+            return Err(err(
+                ErrorCode::Conflict,
+                "the local drive data is incomplete; its registration and files were kept",
+            ));
+        }
         if pending {
             return Err(err(
                 ErrorCode::Conflict,
