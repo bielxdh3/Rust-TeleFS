@@ -1132,16 +1132,19 @@ impl Transport for FakeTransport {
                 }
                 Some(Err(error)) => {
                     let now = crate::lanes::now();
+                    let flood_wait = crate::lanes::flood_wait(&error);
                     if let Some(wait) = crate::lanes::on_chunk_failure(lane, &error) {
                         self.lane_board.park(lane, now + wait);
                     }
-                    if let Some(wait) = crate::lanes::flood_wait(&error) {
+                    if let Some(wait) = flood_wait {
                         if self.lane_board.pause_left(now).is_none() {
                             self.flood_waits.fetch_add(1, Ordering::Relaxed);
                         }
                         self.lane_board.pause_all(now + wait);
                     }
+                    let fixed = self.g().fixed_upload_connections;
                     if crate::lanes::cuts_pool(&error, false)
+                        && (!fixed || flood_wait.is_some())
                         && let Some((old, new)) = self.upload_control.failed_at(now)
                     {
                         self.lane_board.set_connections(new);
