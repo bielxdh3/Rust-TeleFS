@@ -371,6 +371,18 @@ impl FakeAgent {
                 Self::find(&mut s, &drive)?;
                 Ok(ResponseBody::Ack)
             }
+            CancelUploadExact {
+                drive,
+                node,
+                publication_id,
+                ..
+            } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::UploadCancelled {
+                    node,
+                    publication_id,
+                })
+            }
             ListUnverified { drive } => {
                 let i = Self::find(&mut s, &drive)?;
                 if s.drives[i].state != DriveState::Mounted {

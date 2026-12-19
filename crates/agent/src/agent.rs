@@ -3419,18 +3419,58 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let day_start_ms = cancelled_at_ms.div_euclid(86_400_000) * 86_400_000;
                 let (files, _) = volume.upload_progress(day_start_ms).map_err(core_err)?;
                 let before_delete = files.into_iter().find(|file| file.path == path);
-                if volume.cancel_upload(&path).map_err(core_err)? {
+                if let Some(file) = before_delete
+                    && volume
+                        .cancel_upload(&path, file.node, file.publication_id)
+                        .map_err(core_err)?
+                {
+                    let mut file = upload_file_info(file);
+                    file.state = UploadFileState::Cancelled;
+                    file.finished_at_ms = Some(cancelled_at_ms);
+                    lock(&self.cancelled_uploads).insert((drive, file.node), file);
+                    Ok(ResponseBody::Ack)
+                } else {
+                    Err(err(
+                        ErrorCode::Conflict,
+                        "Only a queued or sending upload can be cancelled.",
+                    ))
+                }
+            }
+            CancelUploadExact {
+                drive,
+                path,
+                node,
+                publication_id,
+            } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                let cancelled_at_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| {
+                        duration.as_millis().min(i64::MAX as u128) as i64
+                    });
+                let day_start_ms = cancelled_at_ms.div_euclid(86_400_000) * 86_400_000;
+                let (files, _) = volume.upload_progress(day_start_ms).map_err(core_err)?;
+                let before_delete = files
+                    .into_iter()
+                    .find(|file| file.node == node && file.publication_id == publication_id);
+                if volume
+                    .cancel_upload(&path, node, publication_id)
+                    .map_err(core_err)?
+                {
                     if let Some(file) = before_delete {
                         let mut file = upload_file_info(file);
                         file.state = UploadFileState::Cancelled;
                         file.finished_at_ms = Some(cancelled_at_ms);
                         lock(&self.cancelled_uploads).insert((drive, file.node), file);
                     }
-                    Ok(ResponseBody::Ack)
+                    Ok(ResponseBody::UploadCancelled {
+                        node,
+                        publication_id,
+                    })
                 } else {
                     Err(err(
                         ErrorCode::Conflict,
-                        "Only a queued or sending upload can be cancelled.",
+                        "The selected upload has changed; refresh the upload list before cancelling.",
                     ))
                 }
             }

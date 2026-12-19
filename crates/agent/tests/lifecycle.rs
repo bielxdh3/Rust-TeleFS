@@ -1057,6 +1057,109 @@ async fn cancel_upload_uses_the_volume_delete_path_for_a_sending_file() {
     assert_eq!(drives[0].files[0].state, UploadFileState::Cancelled);
 }
 
+#[tokio::test]
+async fn stale_cancel_identity_conflicts_after_path_reuse_or_publication_change() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Cancel identity", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    fx.transport.close_gate("save_file_part");
+    let first_bytes = vec![0x11; 128_000];
+    write_file(&volume, "/same.iso", &first_bytes).await;
+    eventually("the first upload to be in flight", || async {
+        fx.transport.in_flight("save_file_part") > 0
+    })
+    .await;
+    let first = volume
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/same.iso")
+        .unwrap();
+
+    volume.rename("/same.iso", "/renamed.iso", false).unwrap();
+    let second_bytes = vec![0x22; 128_000];
+    write_file(&volume, "/same.iso", &second_bytes).await;
+    let second = volume
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/same.iso")
+        .unwrap();
+    assert_ne!(first.node, second.node);
+
+    let exact_request = |path: &str, node: u64, publication_id: [u8; 16]| {
+        let request = serde_json::from_value::<RequestBody>(serde_json::json!({
+            "type": "cancel_upload_exact",
+            "drive": drive.id.clone(),
+            "path": path,
+            "node": node,
+            "publication_id": publication_id,
+        }));
+        assert!(
+            request.is_ok(),
+            "the IPC cancel request must carry the selected node and publication"
+        );
+        request.unwrap()
+    };
+
+    let replaced_path = exact_request("/same.iso", first.node, first.publication_id);
+    let replaced_error = fx.agent.handle(replaced_path).await.unwrap_err();
+    assert_eq!(replaced_error.code, ErrorCode::Conflict);
+    let current = volume.open_file("/same.iso").unwrap();
+    assert_eq!(
+        volume.read(current, 0, second_bytes.len()).await.unwrap(),
+        second_bytes,
+        "a stale cancellation must preserve the new file at the reused path"
+    );
+    volume.close(current).unwrap();
+
+    let handle = volume.open_file("/same.iso").unwrap();
+    let third_bytes = vec![0x33; 128_000];
+    volume.write(handle, 0, &third_bytes).await.unwrap();
+    volume.close(handle).unwrap();
+    let third = volume
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/same.iso")
+        .unwrap();
+    assert_eq!(second.node, third.node);
+    assert_ne!(second.publication_id, third.publication_id);
+
+    let replaced_publication = exact_request("/same.iso", second.node, second.publication_id);
+    let publication_error = fx.agent.handle(replaced_publication).await.unwrap_err();
+    assert_eq!(publication_error.code, ErrorCode::Conflict);
+    let current = volume.open_file("/same.iso").unwrap();
+    assert_eq!(
+        volume.read(current, 0, third_bytes.len()).await.unwrap(),
+        third_bytes,
+        "a stale publication id must preserve newer bytes on the same node"
+    );
+    volume.close(current).unwrap();
+
+    let cancelled = fx
+        .agent
+        .handle(exact_request("/same.iso", third.node, third.publication_id))
+        .await
+        .unwrap();
+    let cancelled = serde_json::to_value(cancelled).unwrap();
+    assert_eq!(cancelled["type"], "upload_cancelled");
+    assert_eq!(cancelled["node"], third.node);
+    assert_eq!(
+        cancelled["publication_id"],
+        serde_json::json!(third.publication_id)
+    );
+    assert!(volume.stat("/same.iso").is_err());
+
+    fx.transport.open_gate("save_file_part");
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelling_an_open_copy_releases_ram_and_stops_its_next_write() {
     const MIB: usize = 1 << 20;
