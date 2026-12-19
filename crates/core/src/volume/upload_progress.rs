@@ -160,13 +160,30 @@ impl<S: RemoteStorage> Volume<S> {
         Ok((files, confirmed_today))
     }
 
-    /// Delete a queued or active upload under the same node guard used by publication, so a
-    /// late cancel cannot remove a file that finished just before the request arrived.
-    pub fn cancel_upload(&self, path: &str) -> Result<bool> {
-        let node = self.resolve(path)?;
-        let guard = self.guard(node.id);
+    /// Delete a queued or active upload only if the selected node and publication still match.
+    pub fn cancel_upload(&self, path: &str, node: u64, publication_id: [u8; 16]) -> Result<bool> {
+        let Some(expected) = UploadId::from_bytes(&publication_id) else {
+            return Ok(false);
+        };
+        let resolved = match self.resolve(path) {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == crate::error::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if resolved.id != node {
+            return Ok(false);
+        }
+        let guard = self.guard(node);
         let mut state = lock(&guard);
-        let Some(job) = self.inner.queue.job(node.id)? else {
+        let resolved = match self.resolve(path) {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == crate::error::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if resolved.id != node {
+            return Ok(false);
+        }
+        let Some(job) = self.inner.queue.job(node)? else {
             return Ok(false);
         };
         if !matches!(
@@ -175,10 +192,13 @@ impl<S: RemoteStorage> Volume<S> {
         ) {
             return Ok(false);
         }
-        self.inner.catalog.delete(node.id)?;
+        if self.inner.queue.upload_id(node)? != expected {
+            return Ok(false);
+        }
+        self.inner.catalog.delete(node)?;
         state.bump_all();
-        let removed = self.inner.cache.remove(node.id);
-        self.cancel_node(node.id);
+        let removed = self.inner.cache.remove(node);
+        self.cancel_node(node);
         removed?;
         Ok(true)
     }

@@ -139,7 +139,7 @@ pub async fn serve_connection<H: Handler, S: AsyncRead + AsyncWrite + Unpin + Se
                         ),
                         Ok(r) => {
                             let shutdown = matches!(&r.body, RequestBody::Shutdown);
-                            let out = match r.body.validate() {
+                            let out = match r.body.validate_for_wire() {
                                 Err(m) => Err(ErrorBody::new(ErrorCode::BadRequest, m)),
                                 Ok(()) if r.body == RequestBody::Subscribe => {
                                     events.get_or_insert_with(|| handler.subscribe());
@@ -383,6 +383,48 @@ mod tests {
             c.call(RequestBody::Status).await.unwrap(),
             ResponseBody::Ack
         );
+    }
+
+    struct CallCounter {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        events: broadcast::Sender<Event>,
+    }
+
+    impl Handler for CallCounter {
+        async fn handle(&self, _body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ResponseBody::Ack)
+        }
+
+        fn subscribe(&self) -> broadcast::Receiver<Event> {
+            self.events.subscribe()
+        }
+    }
+
+    #[tokio::test]
+    async fn path_only_upload_cancel_is_rejected_before_the_handler() {
+        let (client_stream, server_stream) = duplex(1 << 16);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = Arc::new(CallCounter {
+            calls: calls.clone(),
+            events: broadcast::channel(4).0,
+        });
+        let server = tokio::spawn(serve_connection(server_stream, handler));
+        let mut client = Client::new(client_stream);
+
+        match client
+            .call(RequestBody::CancelUpload {
+                drive: "d1".into(),
+                path: "/same.iso".into(),
+            })
+            .await
+        {
+            Err(ClientError::Server(error)) => assert_eq!(error.code, ErrorCode::BadRequest),
+            other => panic!("expected a rejected path-only cancel, got {other:?}"),
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]

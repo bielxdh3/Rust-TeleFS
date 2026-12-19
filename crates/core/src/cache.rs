@@ -1709,6 +1709,46 @@ impl Cache {
         })
     }
 
+    /// Persist that a dirty cache write has started but has not finished yet.
+    pub(crate) fn mark_write_pending(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            let changed = c.execute(
+                "UPDATE cache_entries SET write_pending = 1 WHERE node = ?1 AND dirty = 1",
+                [node as i64],
+            )?;
+            if changed == 0 {
+                return Err(CoreError::Integrity(
+                    "cannot prepare a write without a dirty cache entry".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    /// Mark the cache write complete after both its bytes and logical size are stored.
+    pub(crate) fn clear_write_pending(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE cache_entries SET write_pending = 0 WHERE node = ?1",
+                [node as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn write_pending(&self, node: NodeId) -> Result<bool> {
+        self.db.with(|c| {
+            let pending: Option<i64> = c
+                .query_row(
+                    "SELECT write_pending FROM cache_entries WHERE node = ?1",
+                    [node as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(pending.unwrap_or(0) != 0)
+        })
+    }
+
     /// The file was fsynced after the last write.
     pub fn mark_synced(&self, node: NodeId) -> Result<()> {
         if self
@@ -1783,7 +1823,7 @@ impl Cache {
     ) -> Result<()> {
         let bytes: u64 = blocks.iter().map(|b| b.1).sum();
         c.execute(
-            "UPDATE cache_entries SET dirty = 0, unsynced = 0, version = ?1, bytes = ?2, last_access = ?3,
+            "UPDATE cache_entries SET dirty = 0, unsynced = 0, write_pending = 0, version = ?1, bytes = ?2, last_access = ?3,
                  base_len = 0, res_block = 0, volatile = 0, base_mtime = 0 WHERE node = ?4",
             (version as i64, bytes as i64, now_ms(), node as i64),
         )?;
