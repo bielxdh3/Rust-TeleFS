@@ -2397,6 +2397,16 @@ impl<S: RemoteStorage> Volume<S> {
                 (node.id as i64, node.version as i64),
                 |r| r.get(0),
             )?;
+            let obsolete_at = next_retention_timestamp_tx(c)?;
+            c.execute(
+                "UPDATE parts SET state = 'obsolete', obsolete_at = ?1
+                 WHERE node = ?2 AND version = ?3 AND state = 'staged'",
+                (
+                    obsolete_at,
+                    node.id as i64,
+                    node.version.saturating_add(1) as i64,
+                ),
+            )?;
             Cache::forget_tx(c, node.id)?;
             crate::catalog::set_size_tx(c, node.id, published as u64)?;
             Ok(true)

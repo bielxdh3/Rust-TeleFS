@@ -153,6 +153,101 @@ async fn a_crash_while_discarding_unverified_data_leaves_the_published_file() {
     assert_eq!(fx.storage.calls(crate::storage::Op::Put), puts);
 }
 
+#[tokio::test]
+async fn discarding_unverified_data_obsoletes_staged_parts_before_the_next_edit() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    fx.cfg.part_size = 1024;
+    let v = fx.open("A");
+    let original = pattern(2048);
+    let h = put(&v, "/f", &original).await;
+    upload_all(&v).await;
+    let id = v.stat("/f").unwrap().id;
+
+    let discarded_first = vec![0xA5; 1024];
+    v.write(h, 0, &discarded_first).await.unwrap();
+    assert!(matches!(
+        v.spill_some(id, &[]).await.unwrap(),
+        super::spill::Spilled::Uploaded
+    ));
+
+    let publication_id = v.inner.queue.upload_id(id).unwrap();
+    let unresolved_upload = [0x71; 16];
+    v.inner
+        .db
+        .tx_durable(|c| {
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx,
+                                             offset, len, block_size, overhead, dispatched)
+                 VALUES (?1, ?2, ?3, 2, 1, 1024, 1024, 256, 0, 1)",
+                (
+                    unresolved_upload.as_slice(),
+                    publication_id.as_bytes().as_slice(),
+                    id as i64,
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(v);
+
+    let v = fx.open("B");
+    assert_eq!(v.unverified().unwrap().len(), 1);
+    v.resolve_unverified("/f", false).unwrap();
+    let staged_after_discard: i64 = v
+        .inner
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM parts WHERE node = ?1 AND version = 2 AND idx = 0
+                 AND state = 'staged'",
+                [id as i64],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let attempts_after_discard: i64 = v
+        .inner
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM upload_attempts WHERE upload_id = ?1",
+                [unresolved_upload.as_slice()],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+
+    let new_second = vec![0x5A; 1024];
+    let h = v.open_file("/f").unwrap();
+    v.write(h, 1024, &new_second).await.unwrap();
+    v.flush(h).unwrap();
+    upload_all(&v).await;
+
+    let mut expected = original;
+    expected[1024..].copy_from_slice(&new_second);
+    assert_eq!(v.read(h, 0, 2048).await.unwrap(), expected);
+    assert_eq!(staged_after_discard, 0, "abandoned parts are retired");
+    assert_eq!(
+        attempts_after_discard, 1,
+        "ambiguous uploads remain journaled"
+    );
+    assert_eq!(
+        v.inner
+            .db
+            .with(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM upload_attempts WHERE upload_id = ?1",
+                    [unresolved_upload.as_slice()],
+                    |row| row.get::<_, i64>(0),
+                )?)
+            })
+            .unwrap(),
+        0,
+        "the later upload reconciles the preserved attempt"
+    );
+}
+
 // ---------- durability of the dirty transition ----------
 
 /// Durable commits issued by the time the volume first passes `point` during `op`.
