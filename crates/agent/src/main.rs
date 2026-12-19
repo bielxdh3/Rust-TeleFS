@@ -23,9 +23,9 @@ mod app {
     use telefs_agent::config::Paths;
     use telefs_agent::mounter::WinFspMounter;
     use telefs_agent::{Agent, AgentDeps, Timings, logging};
-    use telefs_ipc::conn::{Client, serve_connection};
+    use telefs_ipc::conn::{Client, ClientError, serve_connection};
     use telefs_ipc::pipe::{PipeListener, connect, default_pipe_name};
-    use telefs_ipc::protocol::{RequestBody, ResponseBody};
+    use telefs_ipc::protocol::{ErrorCode, RequestBody, ResponseBody};
     use telefs_ipc::start_error::{self, StartError};
     use telefs_telegram::grammers_impl::{GrammersTransport, MemSession};
     use telefs_telegram::secrets::{ApiCreds, DpapiFileStore, SecretStore};
@@ -331,18 +331,25 @@ mod app {
             .await
             .map_err(|error| format!("cannot connect to the running agent: {error}"))?;
         let mut client = Client::new(connection);
-        match tokio::time::timeout(Duration::from_secs(5), client.call(RequestBody::Shutdown)).await
-        {
-            Ok(Ok(ResponseBody::Ack)) => {}
-            Ok(Ok(_)) => {
-                return Err("the running agent returned an unexpected shutdown response".into());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            match tokio::time::timeout_at(deadline, client.call(RequestBody::Shutdown)).await {
+                Ok(Ok(ResponseBody::Ack)) => break,
+                Ok(Ok(_)) => {
+                    return Err("the running agent returned an unexpected shutdown response".into());
+                }
+                Ok(Err(ClientError::Server(error))) if error.code == ErrorCode::Conflict => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Ok(Err(error)) => {
+                    return Err(format!("the running agent rejected shutdown: {error}"));
+                }
+                Err(_) => return Err("the running agent did not stop in time".into()),
             }
-            Ok(Err(error)) => return Err(format!("the running agent rejected shutdown: {error}")),
-            Err(_) => return Err("the running agent did not acknowledge shutdown in time".into()),
         }
         drop(client);
 
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout_at(deadline, async {
             loop {
                 if single_instance(root).is_some() {
                     return Ok(());
@@ -351,6 +358,6 @@ mod app {
             }
         })
         .await
-        .map_err(|_| "the running agent did not exit in time".to_owned())?
+        .map_err(|_| "the running agent did not stop in time".to_owned())?
     }
 }

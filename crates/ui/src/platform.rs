@@ -363,8 +363,8 @@ impl DesktopInstance {
             ));
         }
 
-        // SAFETY: the mutex handle is valid; wait at most ten seconds for the UI to exit.
-        let result = unsafe { WaitForSingleObject(mutex, 10_000) };
+        // SAFETY: the mutex handle is valid; wait at most sixty seconds for the UI to exit.
+        let result = unsafe { WaitForSingleObject(mutex, 60_000) };
         // SAFETY: the mutex handle was opened successfully and is closed exactly once.
         unsafe { CloseHandle(mutex) };
         if result == WAIT_OBJECT_0 {
@@ -716,6 +716,62 @@ mod instance_tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn desktop_shutdown_waits_for_the_window_to_exit_after_ten_seconds() {
+        const CHILD_MARKER: &str = "TELEFS_TEST_DESKTOP_SHUTDOWN_CHILD";
+        if std::env::var_os(CHILD_MARKER).is_some() {
+            DesktopInstance::request_shutdown().expect("desktop shutdown should wait for exit");
+            return;
+        }
+
+        use std::process::Command;
+        use std::thread;
+        use std::time::Duration;
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let user = format!("telefs-test-{}-{nonce}", std::process::id());
+        let mutex_name = format!(r"Local\TeleFS.Desktop.{user}");
+        let event_name = format!(r"Local\TeleFS.DesktopShutdown.{user}");
+        let instance = claim_named_instance(&mutex_name, &event_name)
+            .unwrap()
+            .unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::instance_tests::desktop_shutdown_waits_for_the_window_to_exit_after_ten_seconds",
+                "--nocapture",
+            ])
+            .env("USERNAME", &user)
+            .env(CHILD_MARKER, "1")
+            .spawn()
+            .unwrap();
+
+        // The child has requested shutdown and is waiting on the same mutex the window owns.
+        // Keep that lock for longer than the old 10-second cutoff, then close the fake window.
+        // SAFETY: the event handle belongs to `instance` and remains open during the wait.
+        let signalled = unsafe { WaitForSingleObject(instance.shutdown_event, 5_000) };
+        if signalled != WAIT_OBJECT_0 {
+            drop(instance);
+            let status = child.wait().unwrap();
+            panic!("shutdown child did not signal its event (exit: {status})");
+        }
+        thread::sleep(Duration::from_secs(11));
+        let returned_before_window_exit = child.try_wait().unwrap().is_some();
+        drop(instance);
+        let status = child.wait().unwrap();
+
+        assert!(
+            !returned_before_window_exit,
+            "--shutdown must wait for the desktop lock to be released"
+        );
+        assert!(status.success(), "shutdown child failed with {status}");
     }
 }
 
