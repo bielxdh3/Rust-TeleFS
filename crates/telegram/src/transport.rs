@@ -4,8 +4,40 @@
 use crate::error::TgError;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
 
 pub type TgResult<T> = Result<T, TgError>;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadTransportStats {
+    /// Chunk bytes the remote confirmed since this transport started.
+    pub confirmed_bytes: u64,
+    /// Upload chunk RPCs currently awaiting a result.
+    pub chunks_in_flight: usize,
+    /// Upload connections with at least one RPC in flight.
+    pub busy_connections: usize,
+    /// Connections available to the upload pool.
+    pub total_connections: usize,
+    /// Median response time of recent chunk RPCs.
+    pub median_chunk_rtt: Duration,
+    /// 95th percentile response time of recent chunk RPCs.
+    pub p95_chunk_rtt: Duration,
+    /// Flood wait episodes observed since the transport started.
+    pub flood_waits: u64,
+    /// Remaining time of a shared flood pause, if one is active.
+    pub flood_wait_remaining: Duration,
+    /// Cumulative time spent waiting for chunk request capacity.
+    pub chunk_permit_wait_total: Duration,
+    /// Cumulative number of chunk request capacity waits.
+    pub chunk_permit_wait_count: u64,
+    /// Largest wait since the previous stats snapshot.
+    pub chunk_permit_wait_max: Duration,
+    /// Upload chunks currently in flight on each connection.
+    pub per_connection_chunks_in_flight: [usize; crate::lanes::MAX_UPLOAD_CONNECTIONS],
+    /// Upload copies sent again because a chunk answer was lost or delayed.
+    pub resent_copies: u64,
+}
 
 /// Result of `auth.exportLoginToken` / `auth.importLoginToken`. `Debug` hides the tokens.
 #[derive(Clone, PartialEq, Eq)]
@@ -92,6 +124,14 @@ pub struct ChatDocument {
     pub size: u64,
 }
 
+/// What a chat's file listing found. `truncated` means older files may exist that were not
+/// reached (the limit was hit or Telegram kept asking to wait).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChatListing {
+    pub documents: Vec<ChatDocument>,
+    pub truncated: bool,
+}
+
 /// Everything needed to download a document. `Debug` hides the access hash and file reference.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DocRef {
@@ -140,6 +180,36 @@ pub trait Transport: Send + Sync + 'static {
         None
     }
 
+    /// A shared budget for chunk RPCs across parts and storage instances.
+    fn upload_slots(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::new(tokio::sync::Semaphore::new(
+            crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT,
+        ))
+    }
+
+    /// Shared adaptive chunk gate. Implementations with a controller should return its window so
+    /// every storage instance observes the same growth and backoff decisions.
+    fn adaptive_upload_window(&self) -> Arc<crate::lanes::UploadWindow> {
+        Arc::new(crate::lanes::UploadWindow::new(
+            crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT,
+        ))
+    }
+
+    /// The account has just signed in: a session that a sign-out wiped may be stored again.
+    fn signed_in(&self) {}
+
+    /// A call on the main connection got no answer in time. Implementations may use this to
+    /// rebuild that connection when it keeps stalling.
+    fn main_call_stalled(&self) {}
+
+    /// Snapshot upload connection and timing counters. Byte and wait counters are cumulative.
+    fn upload_stats(&self) -> UploadTransportStats {
+        UploadTransportStats::default()
+    }
+
+    /// Record time spent waiting for a storage-level upload chunk slot.
+    fn record_chunk_permit_wait(&self, _wait: Duration) {}
+
     // ----- authorization -----
     fn is_authorized(&self) -> impl Future<Output = TgResult<bool>> + Send;
     fn export_login_token(
@@ -181,7 +251,7 @@ pub trait Transport: Send + Sync + 'static {
         &self,
         dialog: i64,
         limit: usize,
-    ) -> impl Future<Output = TgResult<Vec<ChatDocument>>> + Send;
+    ) -> impl Future<Output = TgResult<ChatListing>> + Send;
     /// Delete a channel created by this request when its local registration cannot be committed.
     fn delete_channel(&self, channel: ChannelRef) -> impl Future<Output = TgResult<()>> + Send;
     fn set_about(
@@ -199,6 +269,19 @@ pub trait Transport: Send + Sync + 'static {
         big: bool,
         bytes: Vec<u8>,
     ) -> impl Future<Output = TgResult<()>> + Send;
+    /// Shared-buffer form used by TelegramStorage so retries do not clone the chunk payload.
+    /// The default keeps existing transports source-compatible; production transports override
+    /// it to clone only at the MTProto serialization boundary.
+    fn save_file_part_shared(
+        &self,
+        file_id: i64,
+        part: u32,
+        total_parts: u32,
+        big: bool,
+        bytes: Arc<Vec<u8>>,
+    ) -> impl Future<Output = TgResult<()>> + Send {
+        self.save_file_part(file_id, part, total_parts, big, bytes.as_ref().clone())
+    }
     fn send_document(
         &self,
         upload: DocumentUpload<'_>,
@@ -213,12 +296,13 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         id: i32,
     ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
-    /// Find a document whose caption contains the exact stable publication marker.
+    /// Every document whose caption contains the exact stable publication marker. A marker
+    /// word is not proof of identity: the caller checks the whole caption before using one.
     fn find_document_by_marker(
         &self,
         channel: ChannelRef,
         marker: &str,
-    ) -> impl Future<Output = TgResult<Option<Message>>> + Send;
+    ) -> impl Future<Output = TgResult<Vec<Message>>> + Send;
     fn delete_messages(
         &self,
         channel: ChannelRef,
@@ -234,6 +318,9 @@ pub trait Transport: Send + Sync + 'static {
         &self,
         channel: ChannelRef,
     ) -> impl Future<Output = TgResult<Vec<Message>>> + Send;
+    /// Copy the account's authorization from the home data center to `dc`, so requests there are
+    /// accepted (`auth.exportAuthorization` then `auth.importAuthorization`).
+    fn import_authorization(&self, dc: i32) -> impl Future<Output = TgResult<()>> + Send;
     /// `upload.getFile`, non-precise, on `dc` (or the document's own data center when `None`).
     fn get_file(
         &self,

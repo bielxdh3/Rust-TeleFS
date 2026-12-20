@@ -17,9 +17,33 @@ use std::time::SystemTime;
 /// How many times one part is sent again after the source changed or the network failed.
 const PART_ATTEMPTS: u32 = 4;
 
+/// Holds a file against writes and truncations while an import replaces it (F15). The flag is set
+/// and cleared under the file's node lock, so a write that made the file dirty first is seen by
+/// the import's busy check.
+struct ImportingHold {
+    guard: Arc<Mutex<NodeState>>,
+}
+
+impl ImportingHold {
+    fn new(guard: &Arc<Mutex<NodeState>>) -> Self {
+        lock(guard).importing = true;
+        Self {
+            guard: guard.clone(),
+        }
+    }
+}
+
+impl Drop for ImportingHold {
+    fn drop(&mut self) {
+        lock(&self.guard).importing = false;
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ImportOptions {
-    /// Stops the import between parts (a part in flight finishes so its reference is recorded).
+    /// Stops the import at once: while waiting for an upload slot, during a part's transfer and
+    /// during its retry backoff. A part interrupted in flight keeps its journal entry, so the
+    /// reconciliation pass settles whatever the remote accepted.
     pub cancel: CancellationToken,
     /// Replace an existing file of the same name that has no unconfirmed changes.
     pub replace: bool,
@@ -37,10 +61,34 @@ pub struct ImportReport {
 }
 
 /// What the source looked like when the import began.
+#[derive(Clone)]
 struct Stamp {
     path: PathBuf,
     len: u64,
     modified: Option<SystemTime>,
+}
+
+struct ImportedPart {
+    idx: u32,
+    offset: u64,
+    len: u64,
+    remote: RemoteRef,
+    hashes: PartHashes,
+    upload_id: UploadId,
+    resent_parts: u64,
+}
+
+struct ImportPartJob {
+    id: NodeId,
+    publication_id: UploadId,
+    target: u64,
+    state: Arc<Mutex<NodeState>>,
+    namespace: Option<String>,
+    idx: u32,
+    offset: u64,
+    len: u64,
+    block_size: u64,
+    overhead: u64,
 }
 
 impl Stamp {
@@ -170,6 +218,7 @@ impl<S: RemoteStorage> Volume<S> {
         let upload_lock = self.upload_lock(id);
         let _uploading = upload_lock.lock().await;
         let guard = self.guard(id);
+        let _importing = ImportingHold::new(&guard);
         let node = self.file(id)?;
         let busy = self.inner.cache.entry(id)?.is_some_and(|e| e.dirty)
             || self
@@ -189,7 +238,7 @@ impl<S: RemoteStorage> Volume<S> {
         if size == 0 {
             if node.size > 0 {
                 let h = self.new_handle(id);
-                let cut = self.truncate(h, 0).await;
+                let cut = self.truncate_node(id, 0, true).await;
                 let _ = self.close(h);
                 cut?;
             }
@@ -202,133 +251,99 @@ impl<S: RemoteStorage> Volume<S> {
         }
         let target = node.version + 1;
         let publication_id = UploadId::new_random()?;
+        // its parts are in flight under this publication until the import ends (F13)
+        let _live = LiveHold::new(&self.inner.live, publication_id);
         let namespace = upload_namespace(&self.inner.catalog, &node)?;
         // nothing may write to the file through the volume while it is being replaced
         let epoch = lock(&guard).epoch;
         let state: Arc<Mutex<NodeState>> = Arc::default();
-        for idx in 0..nparts {
-            let (offset, len) = (idx * ps, ps.min(size - idx * ps));
-            let idx = idx as u32;
-            // a resend after the source changed carries other bytes: it needs another identity
-            let mut upload_id = publication_id.for_part(idx, offset, len, bs, overhead, target);
-            let remote_len = len + len.div_ceil(bs) * overhead;
-            let crypt = |upload_id: UploadId| {
-                self.inner.cipher.as_ref().map(|cipher| CryptCtx {
-                    cipher: cipher.clone(),
-                    node: id,
-                    version: target,
-                    part: idx,
-                    upload_id,
-                })
-            };
-            let mut attempt = 0;
-            let (remote, hashes) = loop {
-                if opts.cancel.is_cancelled() {
-                    return Err(CoreError::Cancelled);
-                }
-                attempt += 1;
-                stamp.check(file)?;
-                let (reader, sent) = PartReader::new(
-                    file.try_clone()?,
-                    offset,
-                    len,
-                    bs,
-                    state.clone(),
-                    0,
-                    crypt(upload_id),
-                );
-                self.journal_attempt(
+        let mut tasks = tokio::task::JoinSet::new();
+        let part_window = self.inner.cfg.max_remote_concurrency.max(1);
+        let mut next_idx = 0;
+        while next_idx < nparts && tasks.len() < part_window {
+            let (offset, len) = (next_idx * ps, ps.min(size - next_idx * ps));
+            self.spawn_import_part(
+                &mut tasks,
+                file,
+                stamp,
+                &opts.cancel,
+                ImportPartJob {
                     id,
                     publication_id,
-                    upload_id,
                     target,
-                    idx,
-                    (offset, len, bs, overhead),
-                )?;
-                let put = {
-                    let _permit = self
-                        .inner
-                        .remote
-                        .acquire()
-                        .await
-                        .map_err(|_| CoreError::Cancelled)?;
-                    self.inner
-                        .storage
-                        .put_part_with_id_to(namespace.clone(), upload_id, remote_len, reader)
-                        .await
-                };
-                let remote = match put {
-                    Ok(r) => r,
-                    Err(e) if e.transient && attempt < PART_ATTEMPTS => {
-                        report.resent_parts += 1;
-                        // a changed source is reported as such, not as a network problem
-                        stamp.check(file)?;
-                        let wait = self.inner.cfg.queue.retry_base * (1 << attempt.min(6));
-                        tokio::time::sleep(wait.min(Duration::from_secs(30))).await;
-                        continue;
-                    }
-                    Err(e) => {
-                        stamp.check(file)?;
-                        return Err(e.into());
-                    }
-                };
-                let sent = sent.lock().unwrap_or_else(PoisonError::into_inner).clone();
-                if sent.read != remote_len {
-                    return Err(CoreError::Integrity("the part stream ended early".into()));
-                }
-                // the source is read once more: what was sent must be what is there now
-                let (again, _) = PartReader::new(
-                    file.try_clone()?,
+                    state: state.clone(),
+                    namespace: namespace.clone(),
+                    idx: next_idx as u32,
                     offset,
                     len,
-                    bs,
-                    state.clone(),
-                    0,
-                    crypt(upload_id),
-                );
-                let verify = again.drain()?;
-                let unchanged = verify.whole == sent.whole
-                    && verify.blocks == sent.blocks
-                    && stamp.check(file).is_ok();
-                if unchanged {
-                    break (remote, sent);
+                    block_size: bs,
+                    overhead,
+                },
+            )?;
+            next_idx += 1;
+        }
+        let mut uploaded_bytes = 0u64;
+        while !tasks.is_empty() {
+            let done = tokio::select! {
+                biased;
+                () = opts.cancel.cancelled() => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    return Err(CoreError::Cancelled);
                 }
-                // the remote holds bytes the source no longer has: keep the reference only to
-                // delete it, and send the part again
-                self.record_part(
-                    id,
-                    target,
-                    idx,
-                    (offset, len, bs, overhead),
-                    &remote,
-                    &sent,
-                    "obsolete",
-                    upload_id,
-                )?;
-                report.resent_parts += 1;
-                upload_id =
-                    UploadId::new_random()?.for_part(idx, offset, len, bs, overhead, target);
-                if attempt >= PART_ATTEMPTS {
-                    stamp.check(file)?;
-                    return Err(CoreError::SourceChanged(format!(
-                        "{}: the file kept changing while it was being copied",
-                        stamp.path.display()
-                    )));
+                done = tasks.join_next() => done,
+            };
+            let part = match done {
+                Some(Ok(Ok(part))) => part,
+                Some(Ok(Err(e))) => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    return Err(e);
                 }
+                Some(Err(e)) => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    return Err(CoreError::Integrity(format!("import part task: {e}")));
+                }
+                None => break,
             };
             self.record_part(
                 id,
                 target,
-                idx,
-                (offset, len, bs, overhead),
-                &remote,
-                &hashes,
+                part.idx,
+                (part.offset, part.len, bs, overhead),
+                &part.remote,
+                &part.hashes,
                 "staged",
-                upload_id,
+                part.upload_id,
             )?;
             report.parts += 1;
+            report.resent_parts += part.resent_parts;
+            uploaded_bytes = uploaded_bytes.saturating_add(part.len);
             if let Some(progress) = &opts.progress {
-                progress(offset + len, size);
+                progress(uploaded_bytes, size);
+            }
+            if next_idx < nparts {
+                let (offset, len) = (next_idx * ps, ps.min(size - next_idx * ps));
+                self.spawn_import_part(
+                    &mut tasks,
+                    file,
+                    stamp,
+                    &opts.cancel,
+                    ImportPartJob {
+                        id,
+                        publication_id,
+                        target,
+                        state: state.clone(),
+                        namespace: namespace.clone(),
+                        idx: next_idx as u32,
+                        offset,
+                        len,
+                        block_size: bs,
+                        overhead,
+                    },
+                )?;
+                next_idx += 1;
             }
         }
         if opts.cancel.is_cancelled() {
@@ -361,6 +376,163 @@ impl<S: RemoteStorage> Volume<S> {
         drop(st);
         let _ = self.inner.cache.flush_counters();
         Ok(report)
+    }
+
+    fn spawn_import_part(
+        &self,
+        tasks: &mut tokio::task::JoinSet<Result<ImportedPart>>,
+        source: &File,
+        stamp: &Stamp,
+        cancel: &CancellationToken,
+        job: ImportPartJob,
+    ) -> Result<()> {
+        let volume = self.clone();
+        let file = source.try_clone()?;
+        let stamp = stamp.clone();
+        let cancel = cancel.clone();
+        tasks.spawn(async move { volume.upload_import_part(file, stamp, cancel, job).await });
+        Ok(())
+    }
+
+    async fn upload_import_part(
+        &self,
+        file: File,
+        stamp: Stamp,
+        cancel: CancellationToken,
+        job: ImportPartJob,
+    ) -> Result<ImportedPart> {
+        let ImportPartJob {
+            id,
+            publication_id,
+            target,
+            state,
+            namespace,
+            idx,
+            offset,
+            len,
+            block_size,
+            overhead,
+        } = job;
+        let mut upload_id = publication_id.for_part(idx, offset, len, block_size, overhead, target);
+        let remote_len = len + len.div_ceil(block_size) * overhead;
+        let crypt = |upload_id: UploadId| {
+            self.inner.cipher.as_ref().map(|cipher| CryptCtx {
+                cipher: cipher.clone(),
+                node: id,
+                version: target,
+                part: idx,
+                upload_id,
+            })
+        };
+        let mut attempt = 0;
+        let mut resent_parts = 0;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
+            attempt += 1;
+            stamp.check(&file)?;
+            let (reader, sent) = PartReader::new(
+                file.try_clone()?,
+                offset,
+                len,
+                block_size,
+                state.clone(),
+                0,
+                crypt(upload_id),
+            );
+            // Every wait below yields to cancellation: the slot, transfer and backoff.
+            let permit = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(CoreError::Cancelled),
+                permit = self.inner.uploads.acquire() => permit.map_err(|_| CoreError::Cancelled)?,
+            };
+            // Journal only once a slot is held: nothing has left the machine before this.
+            self.journal_attempt(
+                id,
+                publication_id,
+                upload_id,
+                target,
+                idx,
+                (offset, len, block_size, overhead),
+            )?;
+            let put = tokio::select! {
+                biased;
+                // The entry stays: the remote may have taken the part before cancellation.
+                () = cancel.cancelled() => return Err(CoreError::Cancelled),
+                put = self.inner.storage.put_part_with_id_to(namespace.clone(), upload_id, remote_len, reader) => put,
+            };
+            drop(permit);
+            let remote = match put {
+                Ok(remote) => remote,
+                Err(error) if error.transient && attempt < PART_ATTEMPTS => {
+                    resent_parts += 1;
+                    // A changed source is reported as such, not as a network problem.
+                    stamp.check(&file)?;
+                    let wait = self.inner.cfg.queue.retry_base * (1 << attempt.min(6));
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(CoreError::Cancelled),
+                        () = tokio::time::sleep(wait.min(Duration::from_secs(30))) => {}
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    stamp.check(&file)?;
+                    return Err(error.into());
+                }
+            };
+            let sent = sent.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if sent.read != remote_len {
+                return Err(CoreError::Integrity("the part stream ended early".into()));
+            }
+            // Read the source once more: what was sent must still be there.
+            let (again, _) = PartReader::new(
+                file.try_clone()?,
+                offset,
+                len,
+                block_size,
+                state.clone(),
+                0,
+                crypt(upload_id),
+            );
+            let verify = again.drain()?;
+            let unchanged = verify.whole == sent.whole
+                && verify.blocks == sent.blocks
+                && stamp.check(&file).is_ok();
+            if unchanged {
+                return Ok(ImportedPart {
+                    idx,
+                    offset,
+                    len,
+                    remote,
+                    hashes: sent,
+                    upload_id,
+                    resent_parts,
+                });
+            }
+            // Keep the reference only to retire it; a changed source needs a new identity.
+            self.record_part(
+                id,
+                target,
+                idx,
+                (offset, len, block_size, overhead),
+                &remote,
+                &sent,
+                "obsolete",
+                upload_id,
+            )?;
+            resent_parts += 1;
+            upload_id =
+                UploadId::new_random()?.for_part(idx, offset, len, block_size, overhead, target);
+            if attempt >= PART_ATTEMPTS {
+                stamp.check(&file)?;
+                return Err(CoreError::SourceChanged(format!(
+                    "{}: the file kept changing while it was being copied",
+                    stamp.path.display()
+                )));
+            }
+        }
     }
 
     fn journal_attempt(

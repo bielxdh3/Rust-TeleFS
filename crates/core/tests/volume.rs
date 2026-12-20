@@ -276,6 +276,39 @@ async fn part_size_is_capped_by_the_storage_limit() {
     assert_eq!(fx.storage.part_count(), 4);
 }
 
+/// F09: bytes spilled to remote parts under one part geometry must survive a restart that plans
+/// the same range as one base-sized part. The base part has exactly the planned geometry, but
+/// it is stale: reusing it would silently drop the spilled edit.
+#[tokio::test]
+async fn reupload_keeps_bytes_spilled_under_another_part_geometry() {
+    let mut fx = Fx::new(2048, 1 << 20);
+    fx.put_file("/f", &pattern(2048)).await;
+    fx.upload_all().await;
+
+    // Smaller parts with a staging limit: the rewritten bytes leave the disk as remote parts.
+    fx.cfg = config(1 << 20, 1 << 20);
+    fx.cfg.staging_limit = Some(2048);
+    fx.reopen();
+    let edited: Vec<u8> = pattern(16 * 1024)
+        .iter()
+        .map(|b| b.wrapping_add(7))
+        .collect();
+    let h = fx.vol.open_file("/f").unwrap();
+    for (i, c) in edited.chunks(512).enumerate() {
+        fx.vol.write(h, (i * 512) as u64, c).await.unwrap();
+    }
+    fx.vol.flush(h).unwrap();
+    fx.vol.close(h).unwrap();
+
+    // The next restart plans the first 2048 bytes as the base part again.
+    fx.cfg = config(2048, 1 << 20);
+    fx.reopen();
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, edited.len()).await.unwrap(), edited);
+}
+
 #[tokio::test]
 async fn partial_overwrite_of_remote_file_hydrates_then_uploads_a_new_version() {
     let mut fx = Fx::new(1024, 1 << 20);
@@ -720,25 +753,26 @@ async fn cancelled_upload_is_requeued_and_resumes_without_duplicates() {
     );
 }
 
-/// Regression (review 4901340564): cancellation while waiting for the remote slot must requeue
-/// the claimed job without waiting for the operation currently using that slot.
+/// Regression (review 4901340564): cancellation while waiting for the upload slot must requeue
+/// the claimed job without waiting for the upload currently using that slot. (Uploads have
+/// their own slots, apart from reads: the holder is another file's upload.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
     use tokio_util::sync::CancellationToken;
 
     let mut cfg = config(1000, 1 << 20);
     cfg.max_remote_concurrency = 1;
-    let mut fx = Fx::with_config(cfg);
-    fx.put_file("/read", &pattern(500)).await;
-    fx.upload_all().await;
-    fx.reopen_with_cold_cache();
-
-    let read_handle = fx.vol.open_file("/read").unwrap();
-    // The read holds the only remote slot until the gate opens: no timer to race.
-    fx.storage.close_gate(Op::Get);
-    let read_vol = fx.vol.clone();
-    let read_task = tokio::spawn(async move { read_vol.read(read_handle, 0, 100).await });
-    wait_until(|| fx.storage.max_in_flight(Op::Get) > 0).await;
+    let fx = Fx::with_config(cfg);
+    // The first upload holds the only upload slot until the gate opens: no timer to race.
+    fx.put_file("/busy", &pattern(500)).await;
+    fx.storage.close_gate(Op::Put);
+    let busy_vol = fx.vol.clone();
+    let busy_task = tokio::spawn(async move {
+        busy_vol
+            .process_next_cancellable(&CancellationToken::new())
+            .await
+    });
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
 
     fx.put_file("/pending", &pattern(500)).await;
     let puts_before = fx.storage.calls(Op::Put);
@@ -755,15 +789,16 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     token.cancel();
-    // The worker must return while the read still holds the slot; the bound is only a hang guard.
+    // The worker must return while the other upload still holds the slot; the bound is only a
+    // hang guard.
     let report = tokio::time::timeout(Duration::from_secs(60), worker)
         .await
-        .expect("cancellation must interrupt waiting for the remote slot")
+        .expect("cancellation must interrupt waiting for the upload slot")
         .unwrap()
         .unwrap()
         .unwrap();
     assert!(
-        !read_task.is_finished(),
+        !busy_task.is_finished(),
         "the cancelled upload returned without waiting for the slot holder"
     );
     assert_eq!(report.outcome, UploadOutcome::Cancelled);
@@ -775,10 +810,11 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
         "no remote upload starts before the semaphore is acquired"
     );
 
-    fx.storage.open_gate(Op::Get);
-    read_task.await.unwrap().unwrap();
+    fx.storage.open_gate(Op::Put);
+    busy_task.await.unwrap().unwrap();
     fx.upload_all().await;
     assert_eq!(fx.vol.stat("/pending").unwrap().version, 1);
+    assert_eq!(fx.vol.stat("/busy").unwrap().version, 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1257,6 +1293,8 @@ struct AcceptedGeometryPublish {
     accepted: std::sync::Mutex<HashMap<UploadId, RemoteRef>>,
     lost: std::sync::Mutex<Option<(UploadId, RemoteRef)>>,
     deleted: std::sync::Mutex<Vec<RemoteRef>>,
+    /// Each lookup of an identity, with the number of puts made before it.
+    lookups: std::sync::Mutex<Vec<(UploadId, usize)>>,
 }
 
 impl RemoteStorage for AcceptedGeometryPublish {
@@ -1325,6 +1363,8 @@ impl RemoteStorage for AcceptedGeometryPublish {
     }
 
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        let puts = self.attempts.lock().unwrap().len();
+        self.lookups.lock().unwrap().push((id, puts));
         match self.accepted.lock().unwrap().get(&id).cloned() {
             Some(remote) => Ok(Some(remote)),
             None => Err(StorageError::transient(
@@ -1709,11 +1749,18 @@ async fn accepted_part_with_lost_response_and_changed_geometry_is_queued_for_cle
         vol.process_next().await.unwrap().unwrap().outcome,
         UploadOutcome::Confirmed
     );
+    // The lost identity is looked up before any part of the new geometry is sent, and the remote,
+    // which holds it, is not sent its bytes again (F05 asks to resolve the original publication
+    // before re-sending content; M1 the same for a dispatched part).
     assert!(
-        storage.attempts.lock().unwrap()[3..]
+        storage.lookups.lock().unwrap().contains(&(lost_id, 3)),
+        "retry must reconcile the uncertain identity before using new geometry"
+    );
+    assert!(
+        !storage.attempts.lock().unwrap()[3..]
             .iter()
             .any(|(attempt_id, _, _)| *attempt_id == lost_id),
-        "retry must reconcile the uncertain identity before using new geometry"
+        "the remote holds the lost part: its bytes must not be sent again"
     );
     assert_eq!(
         vol.stats().unwrap().queue.obsolete_parts,
@@ -2256,6 +2303,76 @@ async fn parts_kept_by_a_retained_snapshot_are_not_deleted_remotely() {
 }
 
 #[tokio::test]
+async fn a_retained_snapshot_protects_shared_obsolete_remote_refs() {
+    let fx = Fx::new(1024, 1 << 20);
+    let a1 = vec![b'A'; 1024];
+    let b1 = vec![b'B'; 1024];
+    let a2 = vec![b'a'; 1024];
+    let b2 = vec![b'b'; 1024];
+    let mut first = a1.clone();
+    first.extend_from_slice(&b1);
+    let h = fx.put_file("/f", &first).await;
+    fx.upload_all().await;
+
+    fx.vol.write(h, 0, &a2).await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+
+    let snapshot = fx.dir.path().join("snapshot-v2.db");
+    let floor = fx.vol.export_catalog(&snapshot).unwrap();
+    fx.vol.set_snapshot_floor(Some(floor)).unwrap();
+    let snapshot_db = rusqlite::Connection::open(&snapshot).unwrap();
+    let snapshot_b: String = snapshot_db
+        .query_row(
+            "SELECT remote_ref FROM parts WHERE version = 2 AND idx = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let current_db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    let obsolete_b: String = current_db
+        .query_row(
+            "SELECT remote_ref FROM parts WHERE version = 1 AND idx = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(obsolete_b, snapshot_b, "v2 reuses B's remote document");
+
+    fx.vol.write(h, 1024, &b2).await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.upload_all().await;
+
+    let deletes_before = fx.storage.calls(Op::Delete);
+    assert_eq!(
+        fx.vol.process_deletions(10).await.unwrap(),
+        1,
+        "only the unreferenced old A document can be deleted"
+    );
+    assert_eq!(fx.storage.calls(Op::Delete), deletes_before + 1);
+
+    let restored = restore_from_export(&fx, &snapshot, "restored-v2");
+    let restored_file = restored.open_file("/f").unwrap();
+    let mut expected = a2;
+    expected.extend_from_slice(&b1);
+    assert_eq!(
+        restored.read(restored_file, 0, 2048).await.unwrap(),
+        expected
+    );
+
+    let latest_snapshot = fx.dir.path().join("snapshot-v3.db");
+    let latest_floor = fx.vol.export_catalog(&latest_snapshot).unwrap();
+    fx.vol.set_snapshot_floor(Some(latest_floor)).unwrap();
+    let deletes_before = fx.storage.calls(Op::Delete);
+    assert_eq!(
+        fx.vol.process_deletions(10).await.unwrap(),
+        1,
+        "the shared B document is deleted once after every retained snapshot moves past it"
+    );
+    assert_eq!(fx.storage.calls(Op::Delete), deletes_before + 1);
+}
+
+#[tokio::test]
 async fn a_clock_rollback_cannot_delete_parts_referenced_by_a_retained_snapshot() {
     let fx = Fx::new(1000, 1 << 20);
     let h = fx.put_file("/f", b"version one").await;
@@ -2534,4 +2651,64 @@ async fn truncates_after_a_flush_are_unverified_after_a_reboot() {
         JobState::Unverified
     );
     assert_eq!(fx.vol.stat("/f").unwrap().version, 1);
+}
+
+/// F11: a gap in a file that lives only in RAM reads as zeros. A write past the end leaves a
+/// stretch that never had bytes; the upload must send it as zeros, not fail on a cache file that
+/// a RAM-only file never created.
+#[tokio::test]
+async fn a_gap_in_a_file_kept_in_ram_uploads_as_zeros() {
+    let mut cfg = config(1 << 20, 1 << 20);
+    cfg.staging_limit = Some(1 << 20);
+    cfg.memory_staging = true;
+    cfg.read_cache = false;
+    let mut fx = Fx::with_config(cfg);
+    let h = fx.vol.create("/sparse").unwrap();
+    fx.vol.write(h, 3000, b"tail").await.unwrap();
+    // RAM-only bytes are queued by a flush but not made durable, so the flush says so (F01)
+    assert_eq!(fx.vol.flush(h).unwrap_err().kind(), ErrorKind::Io);
+    let before = fx.vol.read(h, 0, 3004).await.unwrap();
+    assert!(
+        before[..3000].iter().all(|&b| b == 0) && &before[3000..] == b"tail",
+        "a gap reads as zeros before the upload too"
+    );
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    let h = fx.vol.open_file("/sparse").unwrap();
+    let data = fx.vol.read(h, 0, 3004).await.unwrap();
+    assert_eq!(data.len(), 3004);
+    assert!(
+        data[..3000].iter().all(|&b| b == 0),
+        "the gap reads as zeros"
+    );
+    assert_eq!(&data[3000..], b"tail");
+}
+
+/// F29: a cache file that lost the bytes of a block the index still names is repaired by the next
+/// fetch of that block; the read after it is served from the cache, with no remote fetch.
+#[tokio::test]
+async fn a_cache_file_that_lost_a_block_is_repaired_by_the_next_fetch() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let data = pattern(1000);
+    fx.put_file("/f", &data).await;
+    fx.upload_all().await;
+    fx.reopen();
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 1000).await.unwrap(), data);
+    fx.reopen();
+    // only the cache files lose their bytes; the index keeps naming their blocks
+    for e in std::fs::read_dir(fx.root().join("cache")).unwrap() {
+        std::fs::remove_file(e.unwrap().path()).unwrap();
+    }
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 1000).await.unwrap(), data);
+    fx.reopen();
+    let h = fx.vol.open_file("/f").unwrap();
+    let gets = fx.storage.calls(Op::Get);
+    assert_eq!(fx.vol.read(h, 0, 1000).await.unwrap(), data);
+    assert_eq!(
+        fx.storage.calls(Op::Get),
+        gets,
+        "the repaired blocks are read from the cache, not from the remote"
+    );
 }

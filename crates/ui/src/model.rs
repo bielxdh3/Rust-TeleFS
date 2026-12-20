@@ -9,14 +9,15 @@ use crate::forms::{self, AddDriveForm};
 use crate::i18n::{Lang, tr};
 use crate::settings::{ThemeChoice, UiPrefs};
 use crate::tf;
-use crate::{format, phone};
+use crate::{format, phone, uploads::UploadsState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{Duration, Instant};
 use telefs_ipc::protocol::{
     AuthInfo, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState, ErrorCode, Event,
     FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
-    RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, WriteMode,
+    RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, UploadFileState,
+    WriteMode,
 };
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
@@ -30,6 +31,8 @@ pub const TOAST_ERROR: Duration = Duration::from_secs(7);
 pub const LOG_LINES: u32 = 200;
 /// Safety-net refresh of drives and transfers (events normally keep them current).
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
+const UPLOAD_PROGRESS_EVERY: Duration = Duration::from_secs(1);
+const COPY_CONFIRMATION_DURATION: Duration = Duration::from_secs(2);
 /// Delay preference writes until the interface-size slider has settled.
 const ZOOM_SAVE_DELAY: Duration = Duration::from_millis(300);
 /// A QR code that expired this long ago without a replacement offers a manual refresh.
@@ -68,7 +71,7 @@ impl fmt::Debug for SecretText {
 pub enum Page {
     #[default]
     Drives,
-    Transfers,
+    Uploads,
     Backup,
     Settings,
     About,
@@ -77,7 +80,7 @@ pub enum Page {
 impl Page {
     pub const ALL: [Page; 5] = [
         Page::Drives,
-        Page::Transfers,
+        Page::Uploads,
         Page::Backup,
         Page::Settings,
         Page::About,
@@ -86,7 +89,7 @@ impl Page {
     pub fn title(self) -> &'static str {
         match self {
             Page::Drives => "Drives",
-            Page::Transfers => "Transfers",
+            Page::Uploads => "Uploads",
             Page::Backup => "Sync & backup",
             Page::Settings => "Settings",
             Page::About => "Diagnostics",
@@ -220,12 +223,19 @@ pub struct Environment {
     pub system_lang: Lang,
     /// `telefs-agent.exe` sits next to the window and may be started by it.
     pub can_start_agent: bool,
+    /// The physical memory of this PC, when Windows reports it. The RAM write buffer may be at
+    /// most 20% of it, and at most 4 GiB.
+    pub pc_memory_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
     AddDrive(AddDriveForm),
     RemoveDrive {
+        drive: DriveId,
+        name: String,
+    },
+    ClearCache {
         drive: DriveId,
         name: String,
     },
@@ -297,6 +307,18 @@ pub struct TrayEntry {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Navigate(Page),
+    OpenUploads(DriveId),
+    CancelUpload {
+        drive: DriveId,
+        node: u64,
+        path: String,
+    },
+    CancelUploadExact {
+        drive: DriveId,
+        node: u64,
+        path: String,
+        publication_id: [u8; 16],
+    },
     Reconnect,
     StartAgent,
     // login
@@ -314,6 +336,8 @@ pub enum Action {
     OpenDrive(DriveId),
     AskRemove(DriveId),
     ConfirmRemove,
+    AskClearCache(DriveId),
+    ConfirmClearCache,
     OpenDriveSettings(DriveId),
     SubmitDriveSettings,
     AskUnlock(DriveId),
@@ -419,6 +443,8 @@ enum Pending {
     Status,
     ListDrives,
     Transfers,
+    UploadProgress,
+    CancelUpload(DriveId, u64, [u8; 16]),
     AuthStatus,
     Login,
     StartQr,
@@ -426,6 +452,7 @@ enum Pending {
     Mount(DriveId),
     Unmount(DriveId),
     Remove(DriveId),
+    ClearCache(DriveId),
     SetStorage(DriveId, u64, bool, Option<String>),
     WriteMode(WriteMode, u16),
     Unlock(DriveId),
@@ -456,6 +483,7 @@ impl Pending {
                 | Self::Mount(_)
                 | Self::Unmount(_)
                 | Self::Remove(_)
+                | Self::ClearCache(_)
                 | Self::SetStorage(..)
                 | Self::WriteMode(..)
                 | Self::Unlock(_)
@@ -484,6 +512,7 @@ pub struct Model {
     pub login: LoginForm,
     pub drives: Vec<DriveInfo>,
     pub transfers: BTreeMap<DriveId, TransferInfo>,
+    pub uploads: UploadsState,
     pub page: Page,
     pub dialog: Option<Dialog>,
     pub toasts: Vec<Toast>,
@@ -498,6 +527,10 @@ pub struct Model {
     pub available_chats_error: Option<String>,
     pub imported_chats: Vec<ImportedChatInfo>,
     pub chat_documents: BTreeMap<i64, Vec<ChatDocumentInfo>>,
+    /// Why the last file listing of an imported chat failed; shown under its card until the next try.
+    pub chat_documents_error: BTreeMap<i64, String>,
+    /// Chats whose listing shows only the newest files.
+    pub chat_documents_truncated: BTreeSet<i64>,
     pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
     pub conversation_filter: String,
     pub selected_import_chats: BTreeSet<i64>,
@@ -506,14 +539,18 @@ pub struct Model {
     pub env: Environment,
     /// The window may close for real (quit), instead of hiding in the tray.
     pub quitting: bool,
+    window_visible: bool,
     pending: HashMap<Tag, Pending>,
     outbox: Vec<(Tag, RequestBody)>,
     effects: Vec<Effect>,
     next_tag: Tag,
     next_toast: u64,
     last_refresh: Instant,
+    last_upload_refresh: Instant,
     zoom_save_at: Option<Instant>,
+    log_copy_until: Option<Instant>,
     agent_start_tried: bool,
+    start_error: Option<telefs_ipc::start_error::StartError>,
     available_chats_loaded: bool,
     imported_chats_loaded: bool,
 }
@@ -557,6 +594,7 @@ impl Model {
             login: LoginForm::default(),
             drives: Vec::new(),
             transfers: BTreeMap::new(),
+            uploads: UploadsState::default(),
             page: Page::default(),
             dialog: None,
             toasts: Vec::new(),
@@ -569,6 +607,8 @@ impl Model {
             available_chats_error: None,
             imported_chats: Vec::new(),
             chat_documents: BTreeMap::new(),
+            chat_documents_error: BTreeMap::new(),
+            chat_documents_truncated: BTreeSet::new(),
             folder_channels: BTreeMap::new(),
             conversation_filter: String::new(),
             selected_import_chats: BTreeSet::new(),
@@ -576,14 +616,18 @@ impl Model {
             prefs,
             env,
             quitting: false,
+            window_visible: true,
             pending: HashMap::new(),
             outbox: Vec::new(),
             effects: Vec::new(),
             next_tag: 1,
             next_toast: 1,
             last_refresh: now,
+            last_upload_refresh: now,
             zoom_save_at: None,
+            log_copy_until: None,
             agent_start_tried: false,
+            start_error: None,
             available_chats_loaded: false,
             imported_chats_loaded: false,
         }
@@ -600,6 +644,7 @@ impl Model {
     /// Close the desktop window for an installer update without stopping the background agent.
     pub fn quit_for_update(&mut self) {
         self.quitting = true;
+        self.window_visible = false;
         self.dialog = None;
         self.effects.push(Effect::Quit);
     }
@@ -617,7 +662,7 @@ impl Model {
             Connection::Connecting => Screen::Connecting,
             Connection::Offline { .. } => Screen::Offline,
             Connection::Online => match &self.auth {
-                None => Screen::Loading,
+                None | Some(AuthInfo::Checking) => Screen::Loading,
                 Some(AuthInfo::LoggedIn) => Screen::Main,
                 Some(AuthInfo::CodeSent) => Screen::Login(LoginStep::Code),
                 Some(AuthInfo::PasswordRequired { hint }) => {
@@ -758,6 +803,9 @@ impl Model {
         self.now = now;
         self.unix_now = unix_now;
         self.toasts.retain(|t| t.until > now);
+        if self.log_copy_until.is_some_and(|until| until <= now) {
+            self.log_copy_until = None;
+        }
         if self.zoom_save_at.is_some_and(|deadline| now >= deadline) {
             self.save_prefs();
         }
@@ -768,12 +816,26 @@ impl Model {
             self.last_refresh = now;
             self.refresh();
         }
+        if self.window_visible
+            && self.page == Page::Uploads
+            && now.saturating_duration_since(self.last_upload_refresh) >= UPLOAD_PROGRESS_EVERY
+        {
+            self.last_upload_refresh = now;
+            self.load_upload_progress();
+        }
+    }
+
+    /// Why the agent last failed to start, if it said.
+    pub fn start_error(&self) -> Option<&telefs_ipc::start_error::StartError> {
+        self.start_error.as_ref()
     }
 
     pub fn handle(&mut self, msg: Incoming) {
         match msg {
+            Incoming::AgentStartError(error) => self.start_error = error,
             Incoming::Connected => {
                 self.connection = Connection::Online;
+                self.start_error = None;
                 self.pending
                     .retain(|_, pending| pending.keep_after_disconnect());
                 self.busy.retain(Busy::keep_after_disconnect);
@@ -783,9 +845,21 @@ impl Model {
                 self.request(RequestBody::Status, Pending::Status);
                 self.request(RequestBody::ListDrives, Pending::ListDrives);
                 self.request(RequestBody::Transfers { drive: None }, Pending::Transfers);
+                self.load_upload_progress();
             }
             Incoming::Disconnected { reason } => {
                 self.connection = Connection::Offline { reason };
+                let canceling: Vec<_> = self
+                    .pending
+                    .values()
+                    .filter_map(|pending| match pending {
+                        Pending::CancelUpload(drive, node, _) => Some((drive.clone(), *node)),
+                        _ => None,
+                    })
+                    .collect();
+                for key in canceling {
+                    self.uploads.canceling.remove(&key);
+                }
                 self.restore_uncertain
                     .extend(self.pending.values().filter_map(|pending| {
                         if let Pending::Restore(id) = pending {
@@ -842,8 +916,69 @@ impl Model {
         match action {
             Action::Navigate(p) => {
                 self.page = p;
+                if p == Page::Uploads {
+                    self.uploads.drive_filter = None;
+                    self.uploads.ensure_selection();
+                    self.last_upload_refresh = self.now;
+                    self.load_upload_progress();
+                }
                 if p == Page::Backup {
                     self.load_sync_data(false);
+                }
+            }
+            Action::OpenUploads(drive) => {
+                self.page = Page::Uploads;
+                self.uploads.drive_filter = Some(drive);
+                self.uploads.ensure_selection();
+                self.last_upload_refresh = self.now;
+                self.load_upload_progress();
+            }
+            Action::CancelUpload { drive, node, path } => {
+                let key = (drive.clone(), node);
+                let publication_id = self
+                    .uploads
+                    .files
+                    .get(&key)
+                    .map_or([0; 16], |file| file.publication_id);
+                let active = self.uploads.files.get(&key).is_some_and(|file| {
+                    matches!(
+                        file.state,
+                        UploadFileState::Queued | UploadFileState::Sending
+                    )
+                });
+                if active && self.uploads.canceling.insert(key) {
+                    self.request(
+                        RequestBody::CancelUpload {
+                            drive: drive.clone(),
+                            path,
+                        },
+                        Pending::CancelUpload(drive, node, publication_id),
+                    );
+                }
+            }
+            Action::CancelUploadExact {
+                drive,
+                node,
+                path,
+                publication_id,
+            } => {
+                let key = (drive.clone(), node);
+                let active = self.uploads.files.get(&key).is_some_and(|file| {
+                    matches!(
+                        file.state,
+                        UploadFileState::Queued | UploadFileState::Sending
+                    )
+                });
+                if active && self.uploads.canceling.insert(key) {
+                    self.request(
+                        RequestBody::CancelUploadExact {
+                            drive: drive.clone(),
+                            path,
+                            node,
+                            publication_id,
+                        },
+                        Pending::CancelUpload(drive, node, publication_id),
+                    );
                 }
             }
             Action::Reconnect => {
@@ -957,6 +1092,27 @@ impl Model {
                         &id,
                         RequestBody::RemoveDrive { drive: id.clone() },
                         Pending::Remove(id.clone()),
+                    );
+                }
+            }
+            Action::AskClearCache(id) => match self.drive(&id) {
+                Some(d) if d.state == DriveState::Mounted => {
+                    let name = d.name.clone();
+                    self.dialog = Some(Dialog::ClearCache { drive: id, name });
+                }
+                Some(d) => {
+                    let text = tf!("Mount {} before clearing its cache.", d.name);
+                    self.toast(ToastKind::Error, text);
+                }
+                None => {}
+            },
+            Action::ConfirmClearCache => {
+                if let Some(Dialog::ClearCache { drive, .. }) = &self.dialog {
+                    let id = drive.clone();
+                    self.drive_request(
+                        &id,
+                        RequestBody::ClearCache { drive: id.clone() },
+                        Pending::ClearCache(id.clone()),
                     );
                 }
             }
@@ -1241,6 +1397,7 @@ impl Model {
             }
             Action::LoadChatDocuments(chat_id) => {
                 if self.busy.insert(Busy::ChatDocuments(chat_id)) {
+                    self.chat_documents_error.remove(&chat_id);
                     self.request(
                         RequestBody::ListImportedChatDocuments { chat_id },
                         Pending::ChatDocuments(chat_id),
@@ -1371,7 +1528,10 @@ impl Model {
             }
             Action::SetZoom(z) => {
                 self.prefs.zoom = z;
-                self.prefs = self.prefs.clone().sanitized();
+                self.prefs = self
+                    .prefs
+                    .clone()
+                    .sanitized_with_cap(self.write_buffer_cap_mb());
                 self.zoom_save_at = Some(self.now + ZOOM_SAVE_DELAY);
             }
             Action::SetCloseToTray(b) => {
@@ -1441,7 +1601,10 @@ impl Model {
                     );
                 }
             }
-            Action::CopyLogs => self.effects.push(Effect::CopyText(self.logs.join("\n"))),
+            Action::CopyLogs => {
+                self.log_copy_until = None;
+                self.effects.push(Effect::CopyText(self.logs.join("\n")));
+            }
             Action::CheckWinFsp => self.effects.push(Effect::CheckEnvironment),
             Action::GetWinFsp => self.effects.push(Effect::OpenUrl(WINFSP_URL.into())),
             Action::OpenUrl(u) => self.effects.push(Effect::OpenUrl(u)),
@@ -1454,6 +1617,7 @@ impl Model {
                     && !self.prefs.close_to_tray
                 {
                     self.quitting = true;
+                    self.window_visible = false;
                     self.dialog = None;
                     self.effects.push(Effect::Quit);
                 } else if !self.prefs.close_to_tray {
@@ -1461,6 +1625,7 @@ impl Model {
                 } else if !self.prefs.tray_hint_shown {
                     self.dialog = Some(Dialog::CloseHint);
                 } else {
+                    self.window_visible = false;
                     self.effects.push(Effect::HideWindow);
                 }
             }
@@ -1470,14 +1635,20 @@ impl Model {
                     self.dialog = None;
                 }
                 self.save_prefs();
+                self.window_visible = false;
                 self.effects.push(Effect::HideWindow);
             }
             Action::Tray(cmd) => match cmd {
-                TrayCommand::Show => self.effects.push(Effect::ShowWindow),
+                TrayCommand::Show => {
+                    self.window_visible = true;
+                    self.effects.push(Effect::ShowWindow);
+                    self.load_upload_progress();
+                }
                 TrayCommand::OpenDrive(id) => self.act(Action::OpenDrive(id)),
                 TrayCommand::Mount(id) => self.act(Action::Mount(id)),
                 TrayCommand::Unmount(id) => self.act(Action::Unmount(id)),
                 TrayCommand::Unlock(id) => {
+                    self.window_visible = true;
                     self.effects.push(Effect::ShowWindow);
                     self.act(Action::AskUnlock(id));
                 }
@@ -1492,9 +1663,21 @@ impl Model {
         self.toast(ToastKind::Error, tf!("Could not {}: {}", tr(what), why));
     }
 
+    pub fn log_copy_succeeded(&mut self) {
+        self.log_copy_until = Some(self.now + COPY_CONFIRMATION_DURATION);
+    }
+
+    pub fn log_copy_confirmation_visible(&self) -> bool {
+        self.log_copy_until.is_some_and(|until| until > self.now)
+    }
+
     /// New measurements from the platform.
     pub fn set_environment(&mut self, env: Environment) {
         self.env = env;
+    }
+
+    pub fn set_window_visible(&mut self, visible: bool) {
+        self.window_visible = visible;
     }
 
     // --- internals ----------------------------------------------------------------------------
@@ -1548,6 +1731,11 @@ impl Model {
         self.effects.push(Effect::SaveSettings(self.prefs.clone()));
     }
 
+    /// The most the RAM write buffer may be on this PC: 20% of its memory, at most 4 GiB.
+    fn write_buffer_cap_mb(&self) -> u16 {
+        telefs_ipc::write_buffer::ram_cap_mb(self.env.pc_memory_bytes)
+    }
+
     fn set_write_settings(&mut self, mode: WriteMode, buffer_limit_mb: u16) {
         if self.is_busy(&Busy::WriteMode) {
             return;
@@ -1555,7 +1743,7 @@ impl Model {
         let mut prefs = self.prefs.clone();
         prefs.write_mode = mode;
         prefs.write_buffer_mb = buffer_limit_mb;
-        let prefs = prefs.sanitized();
+        let prefs = prefs.sanitized_with_cap(self.write_buffer_cap_mb());
         if prefs.write_mode == self.prefs.write_mode
             && prefs.write_buffer_mb == self.prefs.write_buffer_mb
         {
@@ -1606,6 +1794,24 @@ impl Model {
         }
     }
 
+    fn load_upload_progress(&mut self) {
+        if !self.window_visible
+            || self.page != Page::Uploads
+            || self.connection != Connection::Online
+            || !self.logged_in()
+            || self
+                .pending
+                .values()
+                .any(|pending| matches!(pending, Pending::UploadProgress))
+        {
+            return;
+        }
+        self.request(
+            RequestBody::UploadProgress { drive: None },
+            Pending::UploadProgress,
+        );
+    }
+
     fn drive_name(&self, id: &str) -> String {
         self.drive(id)
             .map_or_else(|| id.to_owned(), |d| d.name.clone())
@@ -1636,6 +1842,7 @@ impl Model {
             Some(Dialog::AddDrive(_)) => self.is_busy(&Busy::AddDrive),
             Some(
                 Dialog::RemoveDrive { drive, .. }
+                | Dialog::ClearCache { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }
@@ -1674,6 +1881,10 @@ impl Model {
                 self.available_chats_error = None;
                 self.imported_chats.clear();
                 self.chat_documents.clear();
+                self.chat_documents_error.clear();
+                self.chat_documents_truncated.clear();
+                self.busy
+                    .retain(|busy| !matches!(busy, Busy::ChatDocuments(_)));
                 self.folder_channels.clear();
                 self.conversation_filter.clear();
                 self.selected_import_chats.clear();
@@ -1687,8 +1898,9 @@ impl Model {
                 self.maybe_start_qr();
             }
             AuthInfo::QrPending { .. } => self.login.qr_requested_at = None,
-            AuthInfo::CodeSent | AuthInfo::PasswordRequired { .. } => {}
+            AuthInfo::CodeSent | AuthInfo::PasswordRequired { .. } | AuthInfo::Checking => {}
         }
+        self.load_upload_progress();
     }
 
     /// The QR method starts by itself once per visit of the login screen.
@@ -1764,6 +1976,34 @@ impl Model {
                     self.transfers = transfers.into_iter().map(|t| (t.drive, t.stats)).collect();
                 }
             }
+            (Pending::UploadProgress, Ok(ResponseBody::UploadProgress { drives })) => {
+                self.uploads
+                    .update(drives, self.unix_now.saturating_mul(1_000));
+            }
+            (Pending::CancelUpload(drive, node, publication_id), result) => {
+                self.uploads.canceling.remove(&(drive.clone(), node));
+                match result {
+                    Ok(ResponseBody::Ack) => self.uploads.mark_cancelled_if_current(
+                        &drive,
+                        node,
+                        publication_id,
+                        self.unix_now.saturating_mul(1_000),
+                    ),
+                    Ok(ResponseBody::UploadCancelled {
+                        node: cancelled_node,
+                        publication_id: cancelled_publication,
+                    }) if cancelled_node == node && cancelled_publication == publication_id => {
+                        self.uploads.mark_cancelled_if_current(
+                            &drive,
+                            node,
+                            publication_id,
+                            self.unix_now.saturating_mul(1_000),
+                        )
+                    }
+                    Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
+                    Ok(_) => {}
+                }
+            }
             (Pending::WriteMode(mode, buffer_limit_mb), r) => {
                 self.busy.remove(&Busy::WriteMode);
                 match r {
@@ -1814,6 +2054,7 @@ impl Model {
                 p @ (Pending::Mount(_)
                 | Pending::Unmount(_)
                 | Pending::Remove(_)
+                | Pending::ClearCache(_)
                 | Pending::SetStorage(..)
                 | Pending::Unlock(_)
                 | Pending::SetEncryption(..)
@@ -1901,12 +2142,36 @@ impl Model {
             }
             (Pending::ChatDocuments(id), r) => {
                 self.busy.remove(&Busy::ChatDocuments(id));
+                // Signed out (or the chat removed) while the listing ran: nothing to show it on.
+                if !self.imported_chats.iter().any(|chat| chat.id == id) {
+                    return;
+                }
                 match r {
-                    Ok(ResponseBody::ChatDocuments { documents }) => {
+                    Ok(ResponseBody::ChatDocuments {
+                        documents,
+                        truncated,
+                    }) => {
+                        self.chat_documents_error.remove(&id);
+                        if truncated {
+                            self.chat_documents_truncated.insert(id);
+                        } else {
+                            self.chat_documents_truncated.remove(&id);
+                        }
                         self.chat_documents.insert(id, documents);
                     }
-                    Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
-                    Ok(_) => {}
+                    Err(e) => {
+                        // The card keeps the reason on screen; a toast alone is gone in seconds.
+                        let message = e.message().to_owned();
+                        self.toast(ToastKind::Error, message.clone());
+                        self.chat_documents_error.insert(id, message);
+                    }
+                    Ok(_) => {
+                        self.chat_documents_error.insert(
+                            id,
+                            "The agent sent an answer this window does not understand. Update TeleFS and try again."
+                                .to_owned(),
+                        );
+                    }
                 }
             }
             (Pending::SetSnapshotInterval(id, interval_secs), r) => {
@@ -2041,6 +2306,7 @@ impl Model {
             Pending::Mount(id)
             | Pending::Unmount(id)
             | Pending::Remove(id)
+            | Pending::ClearCache(id)
             | Pending::SetStorage(id, ..)
             | Pending::Unlock(id)
             | Pending::SetEncryption(id, _)
@@ -2051,8 +2317,11 @@ impl Model {
         let name = self.drive_name(&id);
         let err = match r {
             Ok(body) => {
-                if let ResponseBody::Drive(d) = body {
-                    self.upsert(d);
+                let mut freed = 0;
+                match body {
+                    ResponseBody::Drive(d) => self.upsert(d),
+                    ResponseBody::CacheCleared { freed_bytes } => freed = freed_bytes,
+                    _ => {}
                 }
                 self.card_errors.remove(&id);
                 let text = match p {
@@ -2076,6 +2345,7 @@ impl Model {
                         tr("The cache settings apply the next time the drive is mounted.")
                             .into_owned()
                     }
+                    Pending::ClearCache(_) => tf!("Freed {}", crate::format::bytes(freed)),
                     Pending::Unlock(_) => tf!("{} is unlocked.", name),
                     Pending::SetEncryption(_, true) => {
                         tf!("New files on {} will be encrypted.", name)
@@ -2129,6 +2399,7 @@ impl Model {
         let matches = match &self.dialog {
             Some(
                 Dialog::RemoveDrive { drive, .. }
+                | Dialog::ClearCache { drive, .. }
                 | Dialog::DriveSettings { drive, .. }
                 | Dialog::Unlock { drive, .. }
                 | Dialog::EnableEncryption { drive, .. }
@@ -2237,5 +2508,9 @@ impl<B: Backend> Controller<B> {
     }
 }
 
+#[cfg(test)]
+mod session_tests;
+#[cfg(test)]
+mod start_error_tests;
 #[cfg(test)]
 mod tests;

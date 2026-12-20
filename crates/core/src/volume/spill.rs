@@ -5,11 +5,45 @@
 //! the journal recorded that part (a durable transaction that also forgets the block's
 //! residency). A crash in between leaves the block resident, never missing.
 
-use super::dirty::Backoff;
+use super::dirty::{Backoff, Refusal, planned_geometry};
 use super::*;
+use std::collections::HashSet;
+use std::time::Instant;
+
+/// Largest part uploaded while its blocks live in RAM.
+const MEMORY_STAGING_PART_CAP: u64 = 32 << 20;
+
+/// Complete parts of a file chosen for upload, and what uploading them needs.
+struct PartPlan {
+    node: Node,
+    parts: Vec<u64>,
+    epoch: u64,
+    publication_id: UploadId,
+}
+
+/// The parts of one file a writer sent out and that are still on the network.
+#[derive(Default)]
+pub(super) struct SpillWindow {
+    /// The node's upload lock, held by the parts in flight (each owns a clone): it is released
+    /// when the last of them finishes, whoever waits on it.
+    lock: Mutex<std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>>,
+    pub(super) state: Mutex<WindowState>,
+    done: tokio::sync::Notify,
+}
+
+/// A finished part's result, with the epoch and byte range of the content it was cut from
+/// (`None` for a cancel).
+pub(super) type FinishedPart = (Option<(u64, u64, u64)>, Result<Spilled>);
+
+#[derive(Default)]
+pub(super) struct WindowState {
+    in_flight: HashSet<u64>,
+    /// What finished parts reported, for the next writer that waits.
+    pub(super) results: std::collections::VecDeque<FinishedPart>,
+}
 
 /// What one attempt to upload a part early did.
-enum Spilled {
+pub(super) enum Spilled {
     Uploaded,
     /// A write touched the part meanwhile: its upload is void, try again.
     Superseded,
@@ -39,64 +73,279 @@ impl<S: RemoteStorage> Volume<S> {
             _ => max_remote,
         };
         let mut ps = self.inner.cfg.part_size.min(fit).max(1);
-        if let Some(limit) = self.inner.cfg.staging_limit {
+        if self.inner.cfg.staging_limit.is_some() {
+            let limit = self.inner.cache.staging_limit();
             let r = self.inner.cfg.block_size.max(1);
             ps = ps.min(limit / 2);
+            if self.inner.cfg.memory_staging {
+                // A writer blocked on a full RAM buffer waits for a whole part to be confirmed;
+                // small parts keep that wait (and so the latency of a cancelled copy) short.
+                ps = ps.min(MEMORY_STAGING_PART_CAP);
+            }
             ps = (ps / r).max(1) * r;
         }
         (overhead, bs, ps)
     }
 
+    /// The error of a writer that stopped waiting for room: `Cancelled` once the volume is
+    /// quiesced (the caller is going away, so a full queue is not the answer), else `err`.
+    fn stopped_waiting(&self, err: CoreError) -> CoreError {
+        if self.inner.quiesce.is_cancelled() {
+            CoreError::Cancelled
+        } else {
+            err
+        }
+    }
+
+    /// The retry can proceed only when both RAM and durable dirty staging have room. A restored
+    /// disk-backed file may consume the latter while using none of the RAM write buffer.
+    fn reservation_fits(&self, id: NodeId, refusal: Refusal) -> Result<bool> {
+        Ok(self.inner.cache.ram_reservation_fits(refusal.need)
+            && self
+                .inner
+                .cache
+                .dirty_reservation_fits(id, refusal.dirty_growth)?)
+    }
+
+    /// Spill a local part while listening for shared RAM returned by another volume. Either
+    /// event is useful: a slow or offline local upload must not hide a release that lets this
+    /// writer continue.
+    async fn spill_or_shared_release(
+        &self,
+        id: NodeId,
+        keep: &[u64],
+        need: u64,
+        ram_released: &mut Option<tokio::sync::watch::Receiver<u64>>,
+    ) -> Result<Option<Spilled>> {
+        if self.inner.cfg.memory_staging
+            && self.inner.cache.ram_held_elsewhere(need)
+            && let Some(released) = ram_released.as_mut()
+        {
+            return tokio::select! {
+                biased;
+                () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+                changed = released.changed() => {
+                    if changed.is_ok() { Ok(None) } else { Err(CoreError::NoSpace) }
+                }
+                spilled = self.spill_some(id, keep) => spilled.map(Some),
+            };
+        }
+        self.spill_some(id, keep).await.map(Some)
+    }
+
     /// The write queue is full: make room, or wait for the uploads to do so. Fails with
     /// `NoSpace` when nothing can free space (or the wait ran out); a network that stays down
     /// past the wait surfaces as its own transient error. `keep`: blocks the caller is about
-    /// to use, which must stay on disk.
+    /// to use, which must stay on disk. `refusal`: the RAM the write still has to hold, and the
+    /// room seen when it was refused (see [`Refusal`]).
     pub(super) async fn make_room(
         &self,
         id: NodeId,
         wait: &mut Backoff,
         keep: &[u64],
+        refusal: Refusal,
     ) -> Result<()> {
+        self.hook("make_room.decide");
         if self.inner.cfg.staging_limit.is_none() {
             return Err(CoreError::NoSpace);
+        }
+        // Subscribe before retrying so a shared-budget release cannot slip between the failed
+        // reservation and the decision to wait or fail.
+        let mut ram_released = self.inner.cache.ram_release_listener();
+        if self.reservation_fits(id, refusal)? {
+            return Ok(());
         }
         // 1. bytes the remote already holds can simply leave the disk
         if self.release_confirmed(id, keep)? > 0 {
             return Ok(());
         }
-        // 2. send a complete part
-        match self.spill_one(id, keep).await {
-            Ok(Spilled::Uploaded | Spilled::Superseded) => return Ok(()),
-            Ok(Spilled::Nothing) => {}
+        // 2. other files may hold confirmed bytes too. Check for staged parts in one
+        // catalog query so a buffer full of small files does not need a scan per file.
+        let others = self.inner.db.with(|c| {
+            let mut st = c.prepare(
+                "SELECT e.node, n.size, EXISTS (
+                    SELECT 1 FROM parts p WHERE p.node = e.node AND p.version = n.version + 1
+                    AND p.state = 'staged' AND p.state <> 'obsolete'
+                 )
+                 FROM cache_entries e JOIN nodes n ON n.id = e.node
+                 WHERE e.dirty = 1 AND e.node <> ?1 AND n.deleted = 0",
+            )?;
+            let rows = st.query_map([id as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for &(other, _, staged) in &others {
+            if staged && self.release_confirmed(other, &[])? > 0 {
+                return Ok(());
+            }
+        }
+        self.hook("make_room.final");
+        if self.reservation_fits(id, refusal)? {
+            return Ok(());
+        }
+        // 3. send a complete part of this file
+        match self
+            .spill_or_shared_release(id, keep, refusal.need, &mut ram_released)
+            .await
+        {
+            Ok(None | Some(Spilled::Uploaded | Spilled::Superseded)) => return Ok(()),
+            Ok(Some(Spilled::Nothing)) => {}
             Err(CoreError::Storage(e)) if e.transient => {
-                // the network lags: the writer waits instead of failing
-                return if wait.wait().await {
+                // A RAM-backed writer keeps retrying while the network may recover.
+                let retry = if self.inner.cfg.memory_staging {
+                    wait.retry().await
+                } else {
+                    wait.wait().await
+                };
+                return if retry {
                     Ok(())
                 } else {
-                    Err(CoreError::Storage(e))
+                    Err(self.stopped_waiting(CoreError::Storage(e)))
                 };
             }
             Err(e) => return Err(e),
         }
-        // 3. other files may hold confirmed bytes too
-        let others: Vec<NodeId> = self.inner.db.with(|c| {
-            let mut st =
-                c.prepare("SELECT node FROM cache_entries WHERE dirty = 1 AND node <> ?1")?;
-            let rows = st.query_map([id as i64], |r| r.get::<_, i64>(0))?;
-            Ok(rows
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .map(|n| n as u64)
-                .collect())
-        })?;
-        for other in others {
-            if self.release_confirmed(other, &[])? > 0 {
-                return Ok(());
+        // 4. send complete parts from other dirty files if this is a RAM buffer.
+        if self.inner.cfg.memory_staging {
+            let mut permanent_failure = None;
+            let part_size = self.part_geometry().2;
+            for &(other, size, _) in &others {
+                if size < part_size {
+                    continue;
+                }
+                match self
+                    .spill_or_shared_release(other, &[], refusal.need, &mut ram_released)
+                    .await
+                {
+                    Ok(None | Some(Spilled::Uploaded | Spilled::Superseded)) => return Ok(()),
+                    Ok(Some(Spilled::Nothing)) => {}
+                    Err(CoreError::Storage(e)) if e.transient => {
+                        let retry = wait.retry().await;
+                        return if retry {
+                            Ok(())
+                        } else {
+                            Err(self.stopped_waiting(CoreError::Storage(e)))
+                        };
+                    }
+                    Err(CoreError::Storage(e)) => {
+                        permanent_failure.get_or_insert(CoreError::Storage(e));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(error) = permanent_failure {
+                return Err(error);
             }
         }
-        // 4. uploads under way (here or elsewhere) will free space
-        let q = self.inner.queue.stats()?;
-        if q.queued + q.uploading > 0 && wait.wait().await {
+        // Closed small files can be uploadable only through the queue: they are shorter than a
+        // part, so neither the writer's spill window nor the other-file scan above can send them.
+        let mut q = self.inner.queue.stats()?;
+        if self.inner.cfg.memory_staging && q.queued > 0 {
+            let mut reports = Vec::new();
+            while let Some(report) = self.process_next_cancellable(&self.inner.quiesce).await? {
+                // Return the writer as soon as its retry can fit. Unrelated uploads are
+                // still queued for the uploader.
+                if self.reservation_fits(id, refusal)? {
+                    return Ok(());
+                }
+                reports.push(report);
+            }
+            let mut transient_failure = false;
+            for report in reports
+                .iter()
+                .filter(|r| r.outcome == UploadOutcome::Failed)
+            {
+                let Some(job) = self.inner.queue.job(report.node)? else {
+                    continue;
+                };
+                let Some(message) = job.last_error else {
+                    return Err(CoreError::Storage(StorageError::permanent(
+                        "queued upload failed while freeing RAM",
+                    )));
+                };
+                if message.strip_prefix("transient storage error: ").is_some() {
+                    self.inner.queue.retry_failed_node(report.node)?;
+                    transient_failure = true;
+                } else if let Some(message) = message.strip_prefix("permanent storage error: ") {
+                    return Err(CoreError::Storage(StorageError::permanent(message)));
+                } else {
+                    return Err(CoreError::Storage(StorageError::permanent(message)));
+                }
+            }
+            if transient_failure || !reports.is_empty() {
+                return if wait.retry().await {
+                    Ok(())
+                } else {
+                    Err(self.stopped_waiting(CoreError::Cancelled))
+                };
+            }
+            q = self.inner.queue.stats()?;
+        }
+        // 5. uploads under way (here or elsewhere) will free space, and so will the RAM that
+        // another volume holds under the shared budget once its uploads confirm
+        let may_release_ram = self.inner.cache.ram_held_elsewhere(refusal.need);
+        if self.reservation_fits(id, refusal)? {
+            return Ok(());
+        }
+        // RAM-backed volumes already tried every dirty file for confirmed bytes and complete
+        // parts above. Only another volume can now release useful RAM; queued jobs with no
+        // complete part must not turn the buffer wait into an unbounded quiet-timer wait.
+        let can_make_room = if self.inner.cfg.memory_staging {
+            q.queued + q.uploading > 0 || may_release_ram
+        } else {
+            q.queued + q.uploading > 0 || self.inner.cache.at_disk_reserve()
+        };
+        if can_make_room {
+            if let Some(released) = ram_released.as_mut() {
+                if self.inner.cfg.memory_staging {
+                    return tokio::select! {
+                        biased;
+                        () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+                        changed = released.changed() => {
+                            if changed.is_ok() { Ok(()) } else { Err(CoreError::NoSpace) }
+                        }
+                        keep_waiting = wait.retry() => {
+                            if keep_waiting { Ok(()) } else { Err(self.stopped_waiting(CoreError::NoSpace)) }
+                        }
+                    };
+                }
+                return tokio::select! {
+                    biased;
+                    changed = released.changed() => {
+                        if changed.is_ok() { Ok(()) } else { Err(CoreError::NoSpace) }
+                    }
+                    keep_waiting = wait.wait() => {
+                        if keep_waiting { Ok(()) } else { Err(self.stopped_waiting(CoreError::NoSpace)) }
+                    }
+                };
+            }
+            if self.inner.cfg.memory_staging {
+                return if wait.retry().await {
+                    Ok(())
+                } else {
+                    Err(self.stopped_waiting(CoreError::NoSpace))
+                };
+            }
+            return if wait.wait().await {
+                Ok(())
+            } else {
+                Err(self.stopped_waiting(CoreError::NoSpace))
+            };
+        }
+        if self.reservation_fits(id, refusal)? {
+            return Ok(());
+        }
+        // A release during the scan may already belong to a writer whose file was not in
+        // the scan. Retry with a fresh set of candidates before reporting that nothing fits.
+        if ram_released
+            .as_ref()
+            .is_some_and(|released| released.has_changed().unwrap_or(false))
+        {
             return Ok(());
         }
         Err(CoreError::NoSpace)
@@ -138,47 +387,354 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(blocks.len())
     }
 
-    /// Upload the oldest complete, fully resident part of the file and release its blocks.
-    async fn spill_one(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
-        let upload_lock = self.upload_lock(id);
-        let _uploading = upload_lock.lock().await;
+    /// The oldest complete, fully resident parts of the file not yet uploaded, skipping `busy`
+    /// ones and blocks in `keep`, at most `max` of them, with what uploading them needs.
+    fn plan_parts(
+        &self,
+        id: NodeId,
+        keep: &[u64],
+        busy: &HashSet<u64>,
+        max: usize,
+    ) -> Result<Option<PartPlan>> {
+        if max == 0 {
+            return Ok(None);
+        }
         let (overhead, bs, ps) = self.part_geometry();
         let guard = self.guard(id);
-        let plan = {
-            let st = lock(&guard);
-            let Ok(node) = self.file(id) else {
-                return Ok(Spilled::Nothing);
-            };
-            let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
-                return Ok(Spilled::Nothing);
-            };
-            let r = ent.res_block;
-            if ps % r != 0 {
-                return Ok(Spilled::Nothing); // the block size changed since this entry began
-            }
-            let resident: std::collections::HashSet<u64> =
-                self.inner.cache.resident_all(id)?.into_iter().collect();
-            let rv = self.remote_view(&node, ent.base_len)?;
-            let done = |idx: u64| {
-                rv.staged
-                    .iter()
-                    .any(|p| (p.offset, p.len) == (idx * ps, ps))
-            };
-            let mut parts: Vec<u64> = resident.iter().map(|b| b * r / ps).collect();
-            parts.sort_unstable();
-            parts.dedup();
-            let found = parts.into_iter().find(|&idx| {
+        let st = lock(&guard);
+        let Ok(node) = self.file(id) else {
+            return Ok(None);
+        };
+        if node.size < ps {
+            return Ok(None);
+        }
+        let Some(ent) = self.inner.cache.entry(id)?.filter(|e| e.dirty) else {
+            return Ok(None);
+        };
+        let r = ent.res_block;
+        if ps % r != 0 {
+            return Ok(None); // the block size changed since this entry began
+        }
+        let resident: HashSet<u64> = self.inner.cache.resident_all(id)?.into_iter().collect();
+        let rv = self.remote_view(&node, ent.base_len)?;
+        // an index held by a staged part of another geometry is not free until the upload
+        // has regularized that part (see `regularize_staged`)
+        let held: HashSet<u32> = rv
+            .staged
+            .iter()
+            .filter(|p| !planned_geometry(p, node.size, ps, bs, overhead))
+            .map(|p| p.idx)
+            .collect();
+        let done = |idx: u64| {
+            rv.staged
+                .iter()
+                .any(|p| (p.offset, p.len) == (idx * ps, ps))
+        };
+        let mut parts: Vec<u64> = resident.iter().map(|b| b * r / ps).collect();
+        parts.sort_unstable();
+        parts.dedup();
+        let found: Vec<u64> = parts
+            .into_iter()
+            .filter(|&idx| {
                 (idx + 1) * ps <= node.size
+                    && !held.contains(&u32::try_from(idx).unwrap_or(u32::MAX))
+                    && !busy.contains(&idx)
                     && !done(idx)
                     && !(idx * ps / r..=((idx + 1) * ps - 1) / r).any(|b| keep.contains(&b))
                     && (idx * ps / r..=((idx + 1) * ps - 1) / r).all(|b| resident.contains(&b))
-            });
-            let Some(idx) = found else {
-                return Ok(Spilled::Nothing);
+            })
+            .take(max)
+            .collect();
+        if found.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PartPlan {
+            node,
+            parts: found,
+            epoch: st.epoch,
+            publication_id: self.inner.queue.upload_id(id)?,
+        }))
+    }
+
+    /// For a writer waiting on a full write queue: keep the backend's chunk window supplied with
+    /// complete parts and return as soon as one is done (its blocks are then released). The parts
+    /// in flight hold the node's upload lock together.
+    pub(super) async fn spill_some(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
+        let window = self.spill_window(id);
+        loop {
+            let notified = window.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            // a part that finished meanwhile already made room
+            let popped = lock(&window.state).results.pop_front();
+            if let Some(r) = popped {
+                if r.1.is_ok() && !self.inner.quiesce.is_cancelled() {
+                    self.top_up_window(id, keep, &window).await?;
+                }
+                return self.fresh_result(id, r);
+            }
+            self.top_up_window(id, keep, &window).await?;
+            let (popped, idle) = {
+                let mut state = lock(&window.state);
+                (state.results.pop_front(), state.in_flight.is_empty())
             };
-            (node, idx, st.epoch, self.inner.queue.upload_id(id)?)
+            if let Some(r) = popped {
+                return self.fresh_result(id, r);
+            }
+            if idle {
+                return Ok(Spilled::Nothing);
+            }
+            // The parts in flight go on without this writer; the writer itself stops waiting
+            // for them once the volume is quiesced.
+            tokio::select! {
+                biased;
+                () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                () = notified => {}
+            }
+        }
+    }
+
+    /// Start ready parts until the backend's shared chunk window has no more part slots.
+    async fn top_up_window(
+        &self,
+        id: NodeId,
+        keep: &[u64],
+        window: &Arc<SpillWindow>,
+    ) -> Result<()> {
+        let held = window
+            .lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade();
+        let held = match held {
+            Some(held) => held,
+            None => {
+                // an upload of this file holds the lock for as long as its remote takes
+                let lock = self.upload_lock(id).lock_owned();
+                let guard = tokio::select! {
+                    biased;
+                    () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                    guard = lock => Arc::new(guard),
+                };
+                *window.lock.lock().unwrap_or_else(PoisonError::into_inner) =
+                    Arc::downgrade(&guard);
+                guard
+            }
         };
-        let (node, idx, epoch, publication_id) = plan;
+        // taken before the plan, so a delete from here on cannot slip past the upload
+        let node_cancel = self.node_cancel(id);
+        if node_cancel.is_cancelled() {
+            return Ok(());
+        }
+        let busy = {
+            let state = lock(&window.state);
+            state.in_flight.clone()
+        };
+        let allowed = self.part_starts(busy.len());
+        let Some(plan) = self.plan_parts(id, keep, &busy, allowed)? else {
+            return Ok(());
+        };
+        self.hook("spill.planned");
+        let mut state = lock(&window.state);
+        // Another writer may have planned this window meanwhile: the room and the parts left
+        // are decided here, under the lock that records what is in flight (F02).
+        let mut room = self.part_starts(state.in_flight.len());
+        for idx in plan.parts {
+            if room == 0 {
+                break;
+            }
+            if !state.in_flight.insert(idx) {
+                continue; // already in flight: started by the other writer
+            }
+            room -= 1;
+            let (volume, node, node_cancel) =
+                (self.clone(), plan.node.clone(), node_cancel.clone());
+            let (window, held) = (window.clone(), held.clone());
+            let (epoch, publication_id) = (plan.epoch, plan.publication_id);
+            // the bytes spill_part cuts for this index (complete parts only)
+            let (_, _, ps) = self.part_geometry();
+            let (start, end) = (idx * ps, idx * ps + ps);
+            let mut tasks = lock(&self.inner.spill_tasks);
+            while tasks.try_join_next().is_some() {} // reap the finished ones
+            tasks.spawn(async move {
+                let r = volume
+                    .spill_part(id, node, idx, epoch, publication_id, node_cancel)
+                    .await;
+                {
+                    let mut state = lock(&window.state);
+                    state.in_flight.remove(&idx);
+                    state.results.push_back((Some((epoch, start, end)), r));
+                }
+                window.done.notify_waiters();
+                drop(held);
+            });
+        }
+        Ok(())
+    }
+
+    /// How many more ready parts may start inside the backend's shared chunk window.
+    fn part_starts(&self, in_flight: usize) -> usize {
+        self.inner.max_upload_parts.saturating_sub(in_flight)
+    }
+
+    /// Before the volume is put away (unmount): give the parts writers left on the network up
+    /// to `grace` to finish, then stop the rest. A stopped part's journal row stays, so a part
+    /// the remote committed anyway is settled by the next upload of the file.
+    pub async fn stop_part_uploads(&self, grace: Duration) {
+        let mut tasks = std::mem::take(&mut *lock(&self.inner.spill_tasks));
+        let finished =
+            tokio::time::timeout(grace, async { while tasks.join_next().await.is_some() {} }).await;
+        if finished.is_err() {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+        // nothing is in flight any more: wake whoever still waits on a window
+        let windows: Vec<_> = lock(&self.inner.spill_windows).drain().collect();
+        for (_, window) in windows {
+            let mut state = lock(&window.state);
+            if !state.in_flight.is_empty() {
+                state.in_flight.clear();
+                state.results.push_back((None, Err(CoreError::Cancelled)));
+            }
+            drop(state);
+            window.done.notify_waiters();
+        }
+    }
+
+    /// Are parts a writer sent still on the network (holding the node's upload lock)?
+    pub(super) fn writer_parts_in_flight(&self, id: NodeId) -> bool {
+        let Some(window) = lock(&self.inner.spill_windows).get(&id).cloned() else {
+            return false;
+        };
+        window
+            .lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .strong_count()
+            > 0
+    }
+
+    /// A finished part's result reaches a writer only while no write has touched the part's
+    /// bytes since it was cut. A failure of bytes that were replaced says nothing about the file
+    /// now, so `Superseded` makes the writer plan again instead (B5). Writes elsewhere in the
+    /// file do not count: they leave the part, and its result, as they were.
+    fn fresh_result(
+        &self,
+        id: NodeId,
+        (part, r): (Option<(u64, u64, u64)>, Result<Spilled>),
+    ) -> Result<Spilled> {
+        let Some((epoch, start, end)) = part else {
+            return r;
+        };
+        let guard = self.guard(id);
+        if lock(&guard).changed(epoch, start, end) {
+            Ok(Spilled::Superseded)
+        } else {
+            r
+        }
+    }
+
+    pub(super) fn spill_window(&self, id: NodeId) -> Arc<SpillWindow> {
+        let mut map = lock(&self.inner.spill_windows);
+        if map.len() > 4096 {
+            map.retain(|_, w| Arc::strong_count(w) > 1);
+        }
+        map.entry(id).or_default().clone()
+    }
+
+    /// Upload every complete, fully resident part of the file, for a caller that already holds
+    /// the node's upload lock: ready parts start inside the backend's chunk window. Stops starting
+    /// parts once `stop` is cancelled, the node is deleted
+    /// or replaced, a part fails or a write superseded one; the parts in flight still finish.
+    /// Reports the first failure, else `Uploaded` if any part was, else `Superseded` if any was.
+    pub(super) async fn spill_some_locked(
+        &self,
+        id: NodeId,
+        keep: &[u64],
+        node_cancel: Arc<CancellationToken>,
+        stop: &CancellationToken,
+    ) -> Result<Spilled> {
+        let mut set = tokio::task::JoinSet::new();
+        let mut busy = HashSet::new();
+        let mut outcome = Spilled::Nothing;
+        let mut failure = None;
+        let mut superseded = false;
+        loop {
+            if failure.is_none()
+                && !superseded
+                && !stop.is_cancelled()
+                && !node_cancel.is_cancelled()
+            {
+                let allowed = self.part_starts(busy.len());
+                match self.plan_parts(id, keep, &busy, allowed) {
+                    Ok(Some(plan)) => {
+                        for idx in plan.parts {
+                            busy.insert(idx);
+                            let (volume, node, node_cancel) =
+                                (self.clone(), plan.node.clone(), node_cancel.clone());
+                            let (epoch, publication_id) = (plan.epoch, plan.publication_id);
+                            set.spawn(async move {
+                                let r = volume
+                                    .spill_part(id, node, idx, epoch, publication_id, node_cancel)
+                                    .await;
+                                (idx, r)
+                            });
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        failure.get_or_insert(e);
+                    }
+                }
+            }
+            let done = set.join_next().await;
+            let Some(done) = done else {
+                break;
+            };
+            match done {
+                Ok((idx, r)) => {
+                    busy.remove(&idx);
+                    match r {
+                        Ok(Spilled::Uploaded) => outcome = Spilled::Uploaded,
+                        Ok(Spilled::Superseded) => {
+                            superseded = true;
+                            if !matches!(outcome, Spilled::Uploaded) {
+                                outcome = Spilled::Superseded;
+                            }
+                        }
+                        Ok(Spilled::Nothing) => {}
+                        Err(e) => {
+                            failure.get_or_insert(e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    // the task is gone: its index stays busy so it is not planned again here
+                    failure.get_or_insert(CoreError::Integrity(format!("part upload task: {e}")));
+                }
+            }
+        }
+        // the first failure surfaces as it did when parts went one at a time
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(outcome),
+        }
+    }
+
+    /// Upload one complete part of the file and release its blocks.
+    async fn spill_part(
+        &self,
+        id: NodeId,
+        node: Node,
+        idx: u64,
+        epoch: u64,
+        publication_id: UploadId,
+        node_cancel: Arc<CancellationToken>,
+    ) -> Result<Spilled> {
+        let (overhead, bs, ps) = self.part_geometry();
+        // the part's put is in flight under this publication until it ends (F13)
+        let _live = LiveHold::new(&self.inner.live, publication_id);
+        let guard = self.guard(id);
         let (offset, len) = (idx * ps, ps);
         let (end, target) = (offset + len, node.version + 1);
         let idx = u32::try_from(idx).map_err(|_| CoreError::TooLarge)?;
@@ -208,12 +764,24 @@ impl<S: RemoteStorage> Volume<S> {
         )?;
         let reader = reader.watch_range(offset, end);
         let remote_len = len + len.div_ceil(bs) * overhead;
+        let permit_started = Instant::now();
         let _permit = self
             .inner
-            .remote
+            .uploads
             .acquire()
             .await
             .map_err(|_| CoreError::Cancelled)?;
+        self.inner
+            .write_buffer_stats
+            .add_permit_wait(permit_started.elapsed());
+        // an earlier try under this identity may already have been accepted by the remote
+        let earlier_try: bool = self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM upload_attempts WHERE upload_id = ?1)",
+                [upload_id.as_bytes().as_slice()],
+                |r| r.get(0),
+            )?)
+        })?;
         self.inner.db.tx_durable(|c| {
             c.execute(
                 "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
@@ -233,29 +801,39 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        let put = self
-            .inner
-            .storage
-            .put_part_with_id_to(
-                upload_namespace(&self.inner.catalog, &node)?,
-                upload_id,
-                remote_len,
-                reader,
-            )
-            .await;
+        // A deleted or replaced file stops its in-flight part at once; the journal row stays so
+        // a part the remote committed anyway is settled by the reconciliation pass.
+        tracing::info!("starting write-buffer part upload");
+        let put = self.put_part_once(
+            upload_namespace(&self.inner.catalog, &node)?,
+            upload_id,
+            remote_len,
+            reader,
+            earlier_try,
+        );
+        let put = tokio::select! {
+            biased;
+            () = node_cancel.cancelled() => return Ok(Spilled::Superseded),
+            put = put => put,
+        };
         let remote = match put {
             Ok(r) => r,
             Err(e) => {
                 let changed = lock(&guard).changed(epoch, offset, end);
                 if changed {
-                    // nothing was accepted for the stale content; a later attempt starts over
-                    self.inner.db.tx(|c| {
-                        c.execute(
-                            "DELETE FROM upload_attempts WHERE upload_id = ?1",
-                            [upload_id.as_bytes().as_slice()],
-                        )?;
-                        Ok(())
-                    })?;
+                    // Only a put that never took the whole stream (and no earlier try) is
+                    // known not to have been accepted. A lost answer is not a rejection: the
+                    // row stays so the reconciliation pass finds and collects the object.
+                    let sent = hashes.lock().unwrap_or_else(PoisonError::into_inner).read;
+                    if !earlier_try && sent < remote_len {
+                        self.inner.db.tx(|c| {
+                            c.execute(
+                                "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                                [upload_id.as_bytes().as_slice()],
+                            )?;
+                            Ok(())
+                        })?;
+                    }
                     return Ok(Spilled::Superseded);
                 }
                 return Err(e.into());
@@ -323,9 +901,7 @@ impl<S: RemoteStorage> Volume<S> {
         // Keep this node's guard through the RAM punch so a writer cannot re-reserve a
         // released block between the database update and the staging removal.
         self.hook("spill.recorded");
-        for b in blocks {
-            self.inner.cache.punch(id, b * r, r);
-        }
+        self.inner.cache.punch_released_blocks(id, &blocks, r)?;
         Ok(Spilled::Uploaded)
     }
 }

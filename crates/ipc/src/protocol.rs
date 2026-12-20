@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Longest accepted string field (paths, names, messages).
 pub const MAX_STRING: usize = 4096;
@@ -20,17 +20,19 @@ pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
 pub const MAX_SNAPSHOT_INTERVAL_SECS: u64 = 86_400;
 pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 900;
 pub const MIN_WRITE_BUFFER_MB: u16 = 8;
-pub const MAX_WRITE_BUFFER_MB: u16 = 1024;
-pub const DEFAULT_WRITE_BUFFER_MB: u16 = 256;
+pub const MAX_WRITE_BUFFER_MB: u16 = 4096;
+pub const DEFAULT_WRITE_BUFFER_MB: u16 = 1024;
 
 /// How writes from the mounted filesystem are held until the remote confirms them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteMode {
-    /// Keep the current disk-backed staging queue so a power loss can be recovered.
-    #[default]
+    /// Keep the current disk-backed staging queue so a power loss can be recovered. Only when the
+    /// person picks it: nothing else writes staged data to disk.
     SaferPowerLoss,
-    /// Keep staged write blocks in a bounded RAM queue and stream them to storage.
+    /// Keep staged write blocks in a bounded RAM queue and stream them to storage. The default:
+    /// edits not uploaded yet stay in RAM and are never written to disk.
+    #[default]
     SaveSsd,
 }
 
@@ -203,6 +205,22 @@ pub enum RequestBody {
     Transfers {
         drive: Option<DriveId>,
     },
+    /// Read the upload jobs and part-level progress for mounted drives.
+    UploadProgress {
+        drive: Option<DriveId>,
+    },
+    /// Cancel a queued or active upload by deleting its drive entry.
+    CancelUpload {
+        drive: DriveId,
+        path: String,
+    },
+    /// Cancel a queued or active upload only when its node and publication still match.
+    CancelUploadExact {
+        drive: DriveId,
+        path: String,
+        node: u64,
+        publication_id: [u8; 16],
+    },
     ListUnverified {
         drive: DriveId,
     },
@@ -212,6 +230,10 @@ pub enum RequestBody {
         keep: bool,
     },
     GetCacheOptions {
+        drive: DriveId,
+    },
+    /// Drop the drive's clean read cache (mounted drives only). Pending uploads are kept.
+    ClearCache {
         drive: DriveId,
     },
     SetCacheOptions {
@@ -350,6 +372,7 @@ impl RequestBody {
             | Unmount { drive }
             | ListUnverified { drive }
             | GetCacheOptions { drive }
+            | ClearCache { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
             ImportChat { chat_id } | ListImportedChatDocuments { chat_id } => {
@@ -428,7 +451,46 @@ impl RequestBody {
                     Ok(())
                 }
             }
-            Transfers { drive } => drive.as_deref().map_or(Ok(()), d),
+            Transfers { drive } | UploadProgress { drive } => drive.as_deref().map_or(Ok(()), d),
+            CancelUpload { drive, path } => {
+                d(drive)?;
+                s("path", path, MAX_STRING)?;
+                let mut components = path.split('/');
+                if !path.starts_with('/')
+                    || path == "/"
+                    || components.next() != Some("")
+                    || components.any(|part| part.is_empty() || part == "." || part == "..")
+                {
+                    Err(
+                        "upload path must be a non-root absolute path without dot components"
+                            .into(),
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+            CancelUploadExact {
+                drive, path, node, ..
+            } => {
+                d(drive)?;
+                s("path", path, MAX_STRING)?;
+                if *node == 0 {
+                    return Err("upload node must be nonzero".into());
+                }
+                let mut components = path.split('/');
+                if !path.starts_with('/')
+                    || path == "/"
+                    || components.next() != Some("")
+                    || components.any(|part| part.is_empty() || part == "." || part == "..")
+                {
+                    Err(
+                        "upload path must be a non-root absolute path without dot components"
+                            .into(),
+                    )
+                } else {
+                    Ok(())
+                }
+            }
             ResolveUnverified { drive, path, .. } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)
@@ -478,6 +540,16 @@ impl RequestBody {
             | Subscribe
             | Shutdown => Ok(()),
         }
+    }
+
+    /// Validation for requests crossing the IPC boundary. The old path-only cancel remains
+    /// decodable for diagnostics, but it cannot authorize deletion of a drive entry.
+    pub fn validate_for_wire(&self) -> Result<(), String> {
+        self.validate()?;
+        if matches!(self, Self::CancelUpload { .. }) {
+            return Err("upload cancellation requires a node and publication identity".into());
+        }
+        Ok(())
     }
 }
 
@@ -552,10 +624,18 @@ pub struct DriveInfo {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum AuthInfo {
     LoggedOut,
-    QrPending { url: Secret, expires: i64 },
+    QrPending {
+        url: Secret,
+        expires: i64,
+    },
     CodeSent,
-    PasswordRequired { hint: Option<String> },
+    PasswordRequired {
+        hint: Option<String>,
+    },
     LoggedIn,
+    /// A saved login exists but could not be checked yet (Telegram is unreachable); the agent
+    /// keeps trying. Not a signed-out state: nothing should ask for a login.
+    Checking,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -634,6 +714,55 @@ pub struct DriveTransfers {
     pub stats: TransferInfo,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadFileState {
+    Queued,
+    Sending,
+    Confirmed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadFileProgress {
+    /// Stable catalog node id, unique for the lifetime of the catalog.
+    pub node: u64,
+    /// Stable identity of this upload publication; retries keep it, new publications change it.
+    #[serde(default)]
+    pub publication_id: [u8; 16],
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub part_size_bytes: u64,
+    pub total_parts: u32,
+    pub confirmed_parts: u32,
+    pub in_flight_parts: u32,
+    /// The last upload-job transition time; for an active job this is its claim time.
+    pub started_at_ms: Option<i64>,
+    /// Time the job was confirmed, when known from the catalog.
+    pub finished_at_ms: Option<i64>,
+    /// Confirmed and dispatched in-flight part bytes, capped at `size`.
+    pub bytes_sent: u64,
+    pub state: UploadFileState,
+    pub retries: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadThroughputSample {
+    pub sampled_at_ms: i64,
+    pub bytes_per_sec: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriveUploadProgress {
+    pub drive: DriveId,
+    pub stats: TransferInfo,
+    pub files: Vec<UploadFileProgress>,
+    pub sample: UploadThroughputSample,
+    pub confirmed_today: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheInfo {
     pub cache_limit: u64,
@@ -660,10 +789,20 @@ pub enum ResponseBody {
     Transfers {
         transfers: Vec<DriveTransfers>,
     },
+    UploadProgress {
+        drives: Vec<DriveUploadProgress>,
+    },
+    UploadCancelled {
+        node: u64,
+        publication_id: [u8; 16],
+    },
     Unverified {
         paths: Vec<String>,
     },
     Cache(CacheInfo),
+    CacheCleared {
+        freed_bytes: u64,
+    },
     Import(ImportInfo),
     Snapshot(SnapshotInfo),
     AvailableChats {
@@ -675,6 +814,9 @@ pub enum ResponseBody {
     ImportedChat(ImportedChatInfo),
     ChatDocuments {
         documents: Vec<ChatDocumentInfo>,
+        /// Older files exist that were not listed (the newest ones are shown).
+        #[serde(default)]
+        truncated: bool,
     },
     FolderChannels {
         drive: DriveId,
@@ -933,9 +1075,14 @@ mod tests {
     }
 
     #[test]
-    fn ram_buffer_defaults_to_256_mb_and_allows_up_to_1024_mb() {
-        assert_eq!(DEFAULT_WRITE_BUFFER_MB, 256);
-        assert_eq!(MAX_WRITE_BUFFER_MB, 1024);
+    fn ram_buffer_defaults_to_1024_mb_and_allows_up_to_4096_mb() {
+        assert_eq!(DEFAULT_WRITE_BUFFER_MB, 1024);
+        assert_eq!(MAX_WRITE_BUFFER_MB, 4096);
+    }
+
+    #[test]
+    fn the_ram_buffer_is_the_default_write_mode() {
+        assert_eq!(WriteMode::default(), WriteMode::SaveSsd);
     }
 
     #[test]
@@ -944,6 +1091,7 @@ mod tests {
             ("save_ssd", 8),
             ("save_ssd", 256),
             ("save_ssd", 1024),
+            ("save_ssd", 4096),
             ("safer_power_loss", 256),
         ] {
             let request: RequestBody = serde_json::from_str(&format!(
@@ -952,7 +1100,7 @@ mod tests {
             .unwrap();
             assert!(request.validate().is_ok());
         }
-        for buffer_limit_mb in [7, 1025] {
+        for buffer_limit_mb in [7, 4097] {
             let request: RequestBody = serde_json::from_str(&format!(
                 r#"{{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":{buffer_limit_mb}}}"#
             ))
@@ -1047,6 +1195,20 @@ mod wire_tests {
     }
 
     #[test]
+    fn clear_cache_request_and_response_round_trip() {
+        let request: RequestBody =
+            serde_json::from_str(r#"{"type":"clear_cache","drive":"d1"}"#).unwrap();
+        assert_eq!(request, RequestBody::ClearCache { drive: "d1".into() });
+        assert!(request.validate().is_ok());
+        let bad = RequestBody::ClearCache { drive: "".into() };
+        assert!(bad.validate().is_err());
+        let body = ResponseBody::CacheCleared { freed_bytes: 42 };
+        let json = serde_json::to_string(&body).unwrap();
+        assert_eq!(json, r#"{"type":"cache_cleared","freed_bytes":42}"#);
+        assert_eq!(serde_json::from_str::<ResponseBody>(&json).unwrap(), body);
+    }
+
+    #[test]
     fn drive_read_cache_options_are_accepted() {
         let options = serde_json::from_str::<DriveOptions>(
             r#"{"mount_point":"T:","label":"TeleFS","cache_limit":10000000000,"auto_mount":true,"read_cache":false,"cache_dir":"D:\\TeleFS\\Cache"}"#,
@@ -1096,6 +1258,7 @@ mod wire_tests {
             ResponseBody::Drives { drives: vec![] },
             ResponseBody::Drive(drive()),
             ResponseBody::Auth(AuthInfo::LoggedIn),
+            ResponseBody::Auth(AuthInfo::Checking),
             ResponseBody::Auth(AuthInfo::PasswordRequired {
                 hint: Some("h".into()),
             }),
@@ -1147,6 +1310,7 @@ mod wire_tests {
                     name: "notes.txt".into(),
                     size: 12,
                 }],
+                truncated: true,
             },
             ResponseBody::FolderChannels {
                 drive: "d1".into(),
@@ -1202,5 +1366,107 @@ mod wire_tests {
                 "{e:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod upload_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn upload_progress_and_cancel_upload_messages_round_trip() {
+        let progress: RequestBody =
+            serde_json::from_str(r#"{"type":"upload_progress","drive":"d1"}"#).unwrap();
+        assert!(progress.validate().is_ok());
+        assert_eq!(
+            serde_json::from_str::<RequestBody>(&serde_json::to_string(&progress).unwrap())
+                .unwrap(),
+            progress
+        );
+
+        let cancel: RequestBody =
+            serde_json::from_str(r#"{"type":"cancel_upload","drive":"d1","path":"/notes.txt"}"#)
+                .unwrap();
+        assert!(cancel.validate().is_ok());
+        assert_eq!(
+            serde_json::from_str::<RequestBody>(&serde_json::to_string(&cancel).unwrap()).unwrap(),
+            cancel
+        );
+        assert!(
+            RequestBody::CancelUpload {
+                drive: "d1".into(),
+                path: "/../notes.txt".into(),
+            }
+            .validate()
+            .is_err()
+        );
+
+        let response: ResponseBody = serde_json::from_value(serde_json::json!({
+            "type": "upload_progress",
+            "drives": [{
+                "drive": "d1",
+                "stats": TransferInfo::default(),
+                "files": [{
+                    "node": 7,
+                    "path": "/notes.txt",
+                    "name": "notes.txt",
+                    "size": 104,
+                    "part_size_bytes": 64,
+                    "total_parts": 2,
+                    "confirmed_parts": 1,
+                    "in_flight_parts": 1,
+                    "started_at_ms": 1000,
+                    "finished_at_ms": null,
+                    "bytes_sent": 104,
+                    "state": "sending",
+                    "retries": 0,
+                }],
+                "sample": {"sampled_at_ms": 2000, "bytes_per_sec": 42},
+                "confirmed_today": 1,
+            }],
+        }))
+        .unwrap();
+        let ResponseBody::UploadProgress { drives } = &response else {
+            panic!("expected the upload progress response");
+        };
+        assert_eq!(drives[0].files[0].confirmed_parts, 1);
+        assert_eq!(drives[0].sample.bytes_per_sec, 42);
+        assert_eq!(
+            serde_json::from_str::<ResponseBody>(&serde_json::to_string(&response).unwrap())
+                .unwrap(),
+            response
+        );
+    }
+
+    #[test]
+    fn upload_cancel_wire_requests_require_the_selected_publication_identity() {
+        let legacy = RequestBody::CancelUpload {
+            drive: "d1".into(),
+            path: "/notes.txt".into(),
+        };
+        assert!(legacy.validate().is_ok());
+        assert!(legacy.validate_for_wire().is_err());
+
+        let exact = RequestBody::CancelUploadExact {
+            drive: "d1".into(),
+            path: "/notes.txt".into(),
+            node: 7,
+            publication_id: [0x2A; 16],
+        };
+        assert!(exact.validate_for_wire().is_ok());
+        assert_eq!(
+            serde_json::from_str::<RequestBody>(&serde_json::to_string(&exact).unwrap()).unwrap(),
+            exact
+        );
+
+        let response = ResponseBody::UploadCancelled {
+            node: 7,
+            publication_id: [0x2A; 16],
+        };
+        assert_eq!(
+            serde_json::from_str::<ResponseBody>(&serde_json::to_string(&response).unwrap())
+                .unwrap(),
+            response
+        );
     }
 }

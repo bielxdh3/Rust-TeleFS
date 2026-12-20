@@ -245,6 +245,7 @@ impl<T: Transport> Auth<T> {
     /// Become `LoggedIn` and store the session so the next start does not need a login.
     fn logged_in(&self) -> Result<(), AuthError> {
         self.set(AuthState::LoggedIn);
+        self.transport.signed_in();
         if let Some(bytes) = self.transport.session_bytes() {
             self.secrets.put(KEY_SESSION, &bytes)?;
         }

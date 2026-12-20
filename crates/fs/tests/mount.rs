@@ -38,6 +38,20 @@ fn host(part_size: u64, drain_ms: u64) -> Option<Fx> {
 }
 
 fn host_with(part_size: u64, drain_ms: u64, staging: Option<u64>) -> Option<Fx> {
+    host_full(part_size, drain_ms, staging, false)
+}
+
+fn host_full(part_size: u64, drain_ms: u64, staging: Option<u64>, ram: bool) -> Option<Fx> {
+    host_args(part_size, drain_ms, staging, ram, &[])
+}
+
+fn host_args(
+    part_size: u64,
+    drain_ms: u64,
+    staging: Option<u64>,
+    ram: bool,
+    extra: &[&str],
+) -> Option<Fx> {
     if !winfsp_available() {
         eprintln!("WinFsp not installed: skipping");
         return None;
@@ -69,6 +83,12 @@ fn host_with(part_size: u64, drain_ms: u64, staging: Option<u64>) -> Option<Fx> 
                 .map(|s| vec!["--staging".to_owned(), s.to_string()])
                 .unwrap_or_default(),
         )
+        .args(if ram {
+            vec!["--memory-staging", "1"]
+        } else {
+            vec![]
+        })
+        .args(extra)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -992,4 +1012,217 @@ fn ten_host_cycles() {
         assert!(drained, "cycle {i}: {left} handles left");
         assert!(!f.exists(), "cycle {i}: mount point must be gone");
     }
+}
+
+/// Explorer copies with CopyFileEx: it sizes the destination up front, writes it, and when the
+/// user cancels it deletes the partial copy. The partial file must not stay behind (it would be
+/// uploaded at its full, mostly empty size).
+#[test]
+fn a_cancelled_copy_leaves_no_partial_file() {
+    cancelled_copy(fx!(mount(1 << 20)));
+}
+
+fn a_large_pre_sized_copy_spills_open_parts(buffer: u64) {
+    let upload_rate = (8u64 << 20).to_string();
+    let mut fx = fx!(host_args(
+        32 << 20,
+        10_000,
+        Some(buffer),
+        true,
+        &["--upload-rate", &upload_rate],
+    ));
+    let len = buffer + (64 << 20);
+    let source = fx._state.path().join("large-source.iso");
+    fs::File::create(&source).unwrap().set_len(len).unwrap();
+    let target = fx.p("large-copy.iso");
+    let (source_for_copy, target_for_copy) = (source.clone(), target.clone());
+    let copy = std::thread::spawn(move || fs::copy(source_for_copy, target_for_copy));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let puts = loop {
+        fx.send("puts");
+        let count: u64 = fx
+            .wait_line("PUTS", 5)
+            .trim_start_matches("PUTS ")
+            .parse()
+            .unwrap();
+        if count > 0 || copy.is_finished() {
+            break count;
+        }
+        if Instant::now() >= deadline {
+            fx.kill();
+            let _ = copy.join();
+            panic!("no part uploaded while the copy was open");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(puts > 0, "a full part must upload before close");
+    assert!(
+        !copy.is_finished(),
+        "the remote write began only after the file had closed"
+    );
+    assert_eq!(copy.join().unwrap().unwrap(), len);
+    assert_eq!(fs::metadata(&target).unwrap().len(), len);
+    let mut tail = fs::File::open(&target).unwrap();
+    tail.seek(SeekFrom::Start(len - 64 * 1024)).unwrap();
+    let mut data = vec![0u8; 64 * 1024];
+    tail.read_exact(&mut data).unwrap();
+    assert!(data.iter().all(|&byte| byte == 0));
+}
+
+/// Explorer's mounted WRITE callbacks must spill completed parts as a pre-sized copy reaches RAM pressure.
+#[test]
+fn explorer_copy_spills_open_parts_with_one_gib_and_256_mib_buffers() {
+    a_large_pre_sized_copy_spills_open_parts(1 << 30);
+    a_large_pre_sized_copy_spills_open_parts(256 << 20);
+}
+
+/// Cancelling a copy larger than the RAM buffer over a slow network must not wait for a whole
+/// part to upload, and must not send anything more afterwards.
+#[test]
+fn cancelling_a_copy_over_a_slow_upload_returns_soon_and_sends_nothing_more() {
+    use std::sync::atomic::AtomicBool;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    };
+    static CANCEL: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn cancel_when_asked(
+        _total: i64,
+        _transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _src: windows_sys::Win32::Foundation::HANDLE,
+        _dst: windows_sys::Win32::Foundation::HANDLE,
+        _data: *const core::ffi::c_void,
+    ) -> u32 {
+        u32::from(CANCEL.load(Ordering::SeqCst))
+    }
+    // 128 MiB parts, a 256 MiB RAM buffer, uploads paced to 32 MiB/s.
+    let mut fx = fx!(host_args(
+        128 << 20,
+        10_000,
+        Some(256 << 20),
+        true,
+        &["--upload-rate", &(32u64 << 20).to_string()],
+    ));
+    let source = fx._state.path().join("big-source.bin");
+    let file = fs::File::create(&source).unwrap();
+    file.set_len(512 << 20).unwrap();
+    drop(file);
+    let wide = |p: &std::path::Path| {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>()
+    };
+    let target = fx.p("copy.bin");
+    let (src, dst) = (wide(&source), wide(&target));
+    let copy = std::thread::spawn(move || {
+        // SAFETY: both paths are NUL-terminated and outlive the call.
+        let ok = unsafe {
+            CopyFileExW(
+                src.as_ptr(),
+                dst.as_ptr(),
+                Some(cancel_when_asked),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (ok, Instant::now())
+    });
+    // The RAM buffer fills and the first part starts uploading: the writer is now blocked.
+    let puts = |fx: &mut Fx| -> u64 {
+        fx.send("puts");
+        fx.wait_line("PUTS", 10)
+            .trim_start_matches("PUTS ")
+            .parse()
+            .unwrap()
+    };
+    let end = Instant::now() + Duration::from_secs(15);
+    while puts(&mut fx) == 0 {
+        assert!(Instant::now() < end, "the copy never reached the remote");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let asked = Instant::now();
+    CANCEL.store(true, Ordering::SeqCst);
+    let (ok, returned) = copy.join().unwrap();
+    let latency = returned.duration_since(asked);
+    eprintln!("cancel latency over a slow upload: {latency:?}");
+    assert_eq!(ok, 0, "the copy must report the cancellation");
+    assert!(
+        latency < Duration::from_millis(2_500),
+        "the cancel waited {latency:?} for a part to upload"
+    );
+    assert!(!target.exists(), "the cancelled copy left a partial file");
+    let after_cancel = puts(&mut fx);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        puts(&mut fx),
+        after_cancel,
+        "parts were sent after the cancel"
+    );
+}
+
+/// The same with the RAM write buffer (the "save SSD" mode) smaller than the copy.
+#[test]
+fn a_cancelled_copy_leaves_no_partial_file_in_ram_mode() {
+    cancelled_copy(fx!(host_full(1 << 20, 10_000, Some(8 << 20), true)));
+}
+
+fn cancelled_copy(fx: Fx) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CopyFileExW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    };
+    unsafe extern "system" fn cancel_after_some(
+        _total: i64,
+        transferred: i64,
+        _stream_size: i64,
+        _stream_transferred: i64,
+        _stream: u32,
+        _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+        _src: windows_sys::Win32::Foundation::HANDLE,
+        _dst: windows_sys::Win32::Foundation::HANDLE,
+        _data: *const core::ffi::c_void,
+    ) -> u32 {
+        const PROGRESS_CONTINUE: u32 = 0;
+        const PROGRESS_CANCEL: u32 = 1;
+        if transferred >= 4 << 20 {
+            PROGRESS_CANCEL
+        } else {
+            PROGRESS_CONTINUE
+        }
+    }
+    let source = fx._state.path().join("big-source.bin");
+    let file = fs::File::create(&source).unwrap();
+    file.set_len(64 << 20).unwrap();
+    drop(file);
+    let wide = |p: &std::path::Path| {
+        use std::os::windows::ffi::OsStrExt;
+        p.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<u16>>()
+    };
+    let target = fx.p("copy.bin");
+    let (src, dst) = (wide(&source), wide(&target));
+    // SAFETY: both paths are NUL-terminated and outlive the call; the routine ignores its data.
+    let ok = unsafe {
+        CopyFileExW(
+            src.as_ptr(),
+            dst.as_ptr(),
+            Some(cancel_after_some),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    assert_eq!(ok, 0, "the copy must report the cancellation");
+    assert!(
+        !target.exists(),
+        "the cancelled copy left a {}-byte partial file",
+        fs::metadata(&target).map_or(0, |m| m.len())
+    );
 }

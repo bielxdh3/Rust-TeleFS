@@ -6,7 +6,7 @@
 use crate::config::Paths;
 use crate::drive::{
     DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes, load_drives,
-    load_write_settings, new_drive_id, save_drives, volume_config,
+    load_write_settings, local_data_dirs, new_drive_id, save_drives, volume_config,
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
@@ -15,16 +15,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use telefs_core::cache::RamBudget;
 use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
-use telefs_core::volume::{ImportOptions, Volume, VolumeStats};
+use telefs_core::volume::{
+    ImportOptions, UploadFileProgress as CoreUploadFileProgress,
+    UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
+};
+use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::*;
-use telefs_telegram::auth::{Auth, AuthState};
+use telefs_telegram::auth::{Auth, AuthError, AuthState};
 use telefs_telegram::channel::ChannelManager;
+use telefs_telegram::error::{TgError, classify};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
@@ -39,6 +45,26 @@ type Vol<T> = Volume<TelegramStorage<T>>;
 struct ImportedChatsFile {
     version: u32,
     chats: Vec<ImportedChatInfo>,
+}
+
+/// Whether a failed session check only means Telegram could not be reached right now.
+fn session_error_is_transient(error: &AuthError) -> bool {
+    match error {
+        AuthError::FloodWait(_) | AuthError::TooManyRequests => true,
+        AuthError::Transport(e) => matches!(
+            telefs_telegram::error::classify(e),
+            telefs_telegram::error::Action::RetryNow | telefs_telegram::error::Action::Flood(_)
+        ),
+        _ => false,
+    }
+}
+
+fn agent_version_with_suffix(package_version: &str, suffix: &str) -> String {
+    format!("{package_version}-{suffix}")
+}
+
+fn agent_version() -> String {
+    agent_version_with_suffix(env!("CARGO_PKG_VERSION"), env!("TELEFS_BUILD_SUFFIX"))
 }
 
 fn load_imported_chats(path: &Path) -> Result<BTreeMap<i64, ImportedChatInfo>, String> {
@@ -186,6 +212,9 @@ struct Running<T: Transport> {
     storage_cancel: Option<CancellationToken>,
     tasks: Vec<JoinHandle<()>>,
     last_error: Option<String>,
+    /// The volume was opened with the RAM write buffer: its unsaved edits may be saved by upload
+    /// only, so a stop must never write them to disk.
+    ram_buffer: bool,
     /// Set (under this lock) when the drive leaves the registry: a request that looked the drive
     /// up before that must not bring it back to life.
     removed: bool,
@@ -601,7 +630,7 @@ impl<T: Transport> SnapCtx<T> {
             .map_err(|e| e.to_string())?;
         let stats = self.volume.stats().map_err(|e| e.to_string())?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
-        let (_, bytes, fingerprint) =
+        let (_, bytes, fingerprint, _) =
             tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
                 .await
                 .map_err(|e| e.to_string())??;
@@ -673,9 +702,10 @@ impl<T: Transport> SnapCtx<T> {
             .set_snapshot_floor(ledger.floor())
             .map_err(|e| e.to_string())?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
-        let (export_ms, bytes, _) = tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
-            .await
-            .map_err(|e| e.to_string())??;
+        let (export_ms, bytes, _, saved) =
+            tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
+                .await
+                .map_err(|e| e.to_string())??;
         let routing = lock(&self.routing).clone();
         let expected_head = latest.as_ref().map(|(id, _)| *id);
         save_pending_publish(
@@ -714,11 +744,13 @@ impl<T: Transport> SnapCtx<T> {
                 .ok_or_else(|| "remote snapshot changed during publication".to_owned())?;
             return Ok(SnapshotPublish::Conflict(conflict));
         }
-        let next = ledger.published(
-            export_ms,
-            head.snapshot.msg,
-            head.prev.as_ref().map(|(_, s)| s.msg),
-        );
+        let next = ledger
+            .published(
+                export_ms,
+                head.snapshot.msg,
+                head.prev.as_ref().map(|(_, s)| s.msg),
+            )
+            .with_published_fingerprint(&saved);
         next.save(&self.ledger)?;
         self.volume
             .set_snapshot_floor(next.floor())
@@ -776,20 +808,23 @@ fn save_conflict_copy(
     Ok(path)
 }
 
+/// Export time, catalog bytes, full fingerprint and saved-content identity of an export.
+type CatalogExport = (i64, Vec<u8>, [u8; 32], [u8; 32]);
+
 /// Export the published catalog state to a temporary file in `tmp` and read it back, with the
 /// time the copy was taken.
 fn export_catalog<S: telefs_core::storage::RemoteStorage>(
     vol: &Volume<S>,
     tmp: &Path,
-) -> Result<(i64, Vec<u8>, [u8; 32]), String> {
+) -> Result<CatalogExport, String> {
     std::fs::create_dir_all(tmp).map_err(|e| e.to_string())?;
     let path = tmp.join(format!("snapshot-{}.db", new_drive_id()));
-    let (taken, fingerprint) = vol
-        .export_catalog_with_fingerprint(&path)
+    let (taken, fingerprint, saved) = vol
+        .export_catalog_with_identities(&path)
         .map_err(|e| e.to_string())?;
     let bytes = std::fs::read(&path).map_err(|e| e.to_string());
     let _ = std::fs::remove_file(&path);
-    Ok((taken, bytes?, fingerprint))
+    Ok((taken, bytes?, fingerprint, saved))
 }
 
 pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
@@ -799,7 +834,12 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     paths: Paths,
     timings: Timings,
     write_settings: Mutex<WriteSettings>,
+    /// The RAM write buffer that all mounted volumes share: together they hold no more than the
+    /// buffer size, not that much each.
+    ram_budget: Arc<RamBudget>,
     events: broadcast::Sender<Event>,
+    /// The saved login could not be checked yet (offline); see [`Agent::start`].
+    session_pending: std::sync::atomic::AtomicBool,
     drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
     imported_chats: Mutex<BTreeMap<i64, ImportedChatInfo>>,
     /// Held from reading the registry to renaming the file into place, so a slower writer can
@@ -814,10 +854,20 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     request_gate: Arc<RequestGate>,
     /// Ensures an older QR task has stopped before another auth flow changes the state.
     auth_transition: AsyncMutex<()>,
+    /// Set by a sign-out in this process: shutdown must not write the revoked session back.
+    signed_out: std::sync::atomic::AtomicBool,
     qr: Mutex<Option<QrRun>>,
     /// Direct imports started through IPC (the newest few are kept for status queries).
     imports: Mutex<BTreeMap<u64, Arc<ImportJob>>>,
     next_import: std::sync::atomic::AtomicU64,
+    upload_rates: Mutex<BTreeMap<String, UploadRateBaseline>>,
+    cancelled_uploads: Mutex<BTreeMap<(String, u64), UploadFileProgress>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UploadRateBaseline {
+    sampled_at: Instant,
+    cumulative_bytes: u64,
 }
 
 /// One direct import running (or finished) in the background.
@@ -839,8 +889,78 @@ fn lock<X>(m: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Save a write mode request and size the RAM budget that the mounted volumes share to match it.
+fn store_write_mode(
+    settings: &Mutex<WriteSettings>,
+    budget: &RamBudget,
+    mode: WriteMode,
+    buffer_limit_mb: u16,
+) {
+    // held until the budget is sized, so a concurrent request cannot leave the two disagreeing
+    let mut saved = lock(settings);
+    *saved = WriteSettings {
+        mode,
+        buffer_limit_mb,
+    };
+    #[cfg(test)]
+    write_mode_gap();
+    // the volumes already mounted share this budget, so they follow the new size now
+    budget.set_limit(u64::from(buffer_limit_mb) << 20);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: a step that runs once on this thread between saving a write mode request and
+    /// sizing the budget, so a test can make a second request land in that gap.
+    static WRITE_MODE_GAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn write_mode_gap() {
+    if let Some(gap) = WRITE_MODE_GAP.with(|gap| gap.borrow_mut().take()) {
+        gap();
+    }
+}
+
 fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
     ErrorBody::new(code, m)
+}
+
+/// Files of an imported chat the window lists, newest first.
+const LISTED_DOCUMENTS: usize = 2000;
+
+/// What the window shows when Telegram cannot list a chat's files. Telegram's own wording
+/// goes to the log, never to the window.
+fn documents_error(e: TgError) -> ErrorBody {
+    tracing::warn!("listing a chat's files failed: {e}");
+    if matches!(classify(&e), telefs_telegram::error::Action::Flood(_)) {
+        return err(
+            ErrorCode::Internal,
+            "Telegram is limiting requests right now. Try again in a few minutes.",
+        );
+    }
+    match e {
+        TgError::Rpc { name, .. }
+            if matches!(
+                name.as_str(),
+                "CHANNEL_PRIVATE" | "CHANNEL_INVALID" | "CHAT_FORBIDDEN"
+            ) =>
+        {
+            err(
+                ErrorCode::Internal,
+                "No access to this chat. Open it in Telegram, then try again.",
+            )
+        }
+        TgError::Io(_) => err(
+            ErrorCode::Internal,
+            "Could not reach Telegram to list these files. Check the connection and try again.",
+        ),
+        TgError::Rpc { .. } | TgError::Other(_) => err(
+            ErrorCode::Internal,
+            "Telegram did not list the files of this chat. Try again later.",
+        ),
+    }
 }
 
 fn core_err(e: CoreError) -> ErrorBody {
@@ -854,6 +974,21 @@ fn core_err(e: CoreError) -> ErrorBody {
         _ => ErrorCode::Internal,
     };
     err(code, e.to_string())
+}
+
+fn local_dirs_have_entries(dirs: &[PathBuf]) -> std::io::Result<bool> {
+    for dir in dirs {
+        match std::fs::read_dir(dir) {
+            Ok(mut entries) => match entries.next() {
+                Some(Ok(_)) => return Ok(true),
+                Some(Err(error)) => return Err(error),
+                None => {}
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 fn map_auth(s: &AuthState) -> AuthInfo {
@@ -940,6 +1075,56 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
     }
 }
 
+fn upload_file_info(file: CoreUploadFileProgress) -> UploadFileProgress {
+    UploadFileProgress {
+        node: file.node,
+        publication_id: file.publication_id,
+        path: file.path,
+        name: file.name,
+        size: file.size,
+        part_size_bytes: file.part_size_bytes,
+        total_parts: file.total_parts,
+        confirmed_parts: file.confirmed_parts,
+        in_flight_parts: file.in_flight_parts,
+        started_at_ms: file.started_at_ms,
+        finished_at_ms: file.finished_at_ms,
+        bytes_sent: file.bytes_sent,
+        state: match file.state {
+            CoreUploadFileState::Queued => UploadFileState::Queued,
+            CoreUploadFileState::Sending => UploadFileState::Sending,
+            CoreUploadFileState::Confirmed => UploadFileState::Confirmed,
+            CoreUploadFileState::Failed => UploadFileState::Failed,
+        },
+        retries: file.retries,
+    }
+}
+
+fn queued_upload_parts(files: &[CoreUploadFileProgress]) -> u64 {
+    files
+        .iter()
+        .filter(|file| {
+            matches!(
+                file.state,
+                CoreUploadFileState::Queued | CoreUploadFileState::Sending
+            )
+        })
+        .map(|file| {
+            u64::from(
+                file.total_parts
+                    .saturating_sub(file.confirmed_parts.saturating_add(file.in_flight_parts)),
+            )
+        })
+        .sum()
+}
+
+fn confirmed_upload_mb_s(bytes: u64, elapsed: Duration) -> f64 {
+    if elapsed.is_zero() {
+        0.0
+    } else {
+        bytes as f64 / elapsed.as_secs_f64() / 1_000_000.0
+    }
+}
+
 impl<T: Transport> Running<T> {
     fn empty() -> Self {
         Self {
@@ -952,6 +1137,7 @@ impl<T: Transport> Running<T> {
             storage_cancel: None,
             tasks: Vec::new(),
             last_error: None,
+            ram_buffer: false,
             removed: false,
         }
     }
@@ -1000,6 +1186,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             telefs_telegram::auth::system_clock(),
         ));
         let write_settings = load_write_settings(&paths.ui_settings_file());
+        let write_buffer_limit = u64::from(write_settings.buffer_limit_mb) << 20;
+        // One maximum chunk's two payload copies must fit while write staging is full.
+        let upload_headroom = 2 * telefs_telegram::ranges::PART_SIZE;
+        let ram_budget = RamBudget::with_upload_headroom(write_buffer_limit, upload_headroom);
         let mut records = load_drives(&paths.drives_file())?;
         let restore_errors = recover_pending_restores(&paths, &mut records);
         let mut map = BTreeMap::new();
@@ -1020,6 +1210,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             paths,
             timings,
             write_settings: Mutex::new(write_settings),
+            ram_budget,
             events,
             drives: Mutex::new(map),
             imported_chats: Mutex::new(imported_chats),
@@ -1027,11 +1218,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             reserved_channels: Mutex::new(BTreeSet::new()),
             started: Instant::now(),
             shutting_down: CancellationToken::new(),
+            session_pending: std::sync::atomic::AtomicBool::new(false),
             request_gate: Arc::new(RequestGate::new()),
             auth_transition: AsyncMutex::new(()),
+            signed_out: std::sync::atomic::AtomicBool::new(false),
             qr: Mutex::new(None),
             imports: Mutex::new(BTreeMap::new()),
             next_import: std::sync::atomic::AtomicU64::new(1),
+            upload_rates: Mutex::new(BTreeMap::new()),
+            cancelled_uploads: Mutex::new(BTreeMap::new()),
         });
         // Forward login state changes to subscribers.
         let mut rx = agent.auth.subscribe();
@@ -1046,7 +1241,124 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let _ = ev.send(Event::Auth(map_auth(&rx.borrow())));
             }
         });
+        Self::spawn_upload_diagnostics(&agent);
         Ok(agent)
+    }
+
+    fn spawn_upload_diagnostics(agent: &Arc<Self>) {
+        let weak = Arc::downgrade(agent);
+        let stop = agent.shutting_down.clone();
+        let initial = agent.transport.upload_stats();
+        tokio::spawn(async move {
+            let mut previous_at = tokio::time::Instant::now();
+            let mut previous_bytes = initial.confirmed_bytes;
+            let mut previous_flood_waits = initial.flood_waits;
+            let mut previous_chunk_permit_wait_total = initial.chunk_permit_wait_total;
+            let mut previous_chunk_permit_wait_count = initial.chunk_permit_wait_count;
+            let mut interval = tokio::time::interval(Duration::from_secs(5));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    _ = interval.tick() => {}
+                }
+                let Some(agent) = weak.upgrade() else {
+                    return;
+                };
+                let drives: Vec<_> = lock(&agent.drives).values().cloned().collect();
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |time| time.as_millis().min(i64::MAX as u128) as i64);
+                let day_start_ms = now_ms.div_euclid(86_400_000) * 86_400_000;
+                let mut queued_parts = 0u64;
+                let mut in_flight_parts = 0u64;
+                let mut upload_buffers = 0u64;
+                let mut work = UploadWorkTimings::default();
+                for drive in drives {
+                    let volume = drive.run.lock().await.volume.clone();
+                    let Some(volume) = volume else {
+                        continue;
+                    };
+                    if let Ok((files, _)) = volume.upload_progress(day_start_ms) {
+                        queued_parts = queued_parts.saturating_add(queued_upload_parts(&files));
+                        in_flight_parts = in_flight_parts.saturating_add(
+                            files
+                                .iter()
+                                .map(|file| u64::from(file.in_flight_parts))
+                                .sum(),
+                        );
+                    }
+                    upload_buffers = upload_buffers.saturating_add(volume.write_buffer_stats().0);
+                    let timings = volume.take_upload_work_timings();
+                    work.source_read += timings.source_read;
+                    work.source_wait += timings.source_wait;
+                    work.buffer_wait += timings.buffer_wait;
+                    work.hash_encrypt += timings.hash_encrypt;
+                    work.permit_wait_total += timings.permit_wait_total;
+                    work.permit_wait_count += timings.permit_wait_count;
+                    work.permit_wait_max = work.permit_wait_max.max(timings.permit_wait_max);
+                }
+                let stats = agent.transport.upload_stats();
+                let sampled_at = tokio::time::Instant::now();
+                let elapsed = sampled_at.saturating_duration_since(previous_at);
+                let confirmed_bytes = stats.confirmed_bytes.saturating_sub(previous_bytes);
+                let confirmed_mb_s = confirmed_upload_mb_s(confirmed_bytes, elapsed);
+                let flood_waits = stats.flood_waits.saturating_sub(previous_flood_waits);
+                let chunk_permit_wait_total = stats
+                    .chunk_permit_wait_total
+                    .saturating_sub(previous_chunk_permit_wait_total);
+                let chunk_permit_wait_count = stats
+                    .chunk_permit_wait_count
+                    .saturating_sub(previous_chunk_permit_wait_count);
+                previous_at = sampled_at;
+                previous_bytes = stats.confirmed_bytes;
+                previous_flood_waits = stats.flood_waits;
+                previous_chunk_permit_wait_total = stats.chunk_permit_wait_total;
+                previous_chunk_permit_wait_count = stats.chunk_permit_wait_count;
+
+                if stats.chunks_in_flight == 0
+                    && queued_parts == 0
+                    && in_flight_parts == 0
+                    && confirmed_bytes == 0
+                {
+                    continue;
+                }
+                let permit_wait_total = work.permit_wait_total + chunk_permit_wait_total;
+                let permit_wait_count = work.permit_wait_count + chunk_permit_wait_count;
+                let permit_wait_avg = if permit_wait_count == 0 {
+                    Duration::ZERO
+                } else {
+                    Duration::from_nanos(
+                        (permit_wait_total.as_nanos() / u128::from(permit_wait_count))
+                            .min(u64::MAX as u128) as u64,
+                    )
+                };
+                let permit_wait_max = work.permit_wait_max.max(stats.chunk_permit_wait_max);
+                tracing::info!(
+                    confirmed_mb_s,
+                    chunks_in_flight = stats.chunks_in_flight,
+                    busy_connections = stats.busy_connections,
+                    total_connections = stats.total_connections,
+                    median_chunk_rtt_ms = stats.median_chunk_rtt.as_secs_f64() * 1000.0,
+                    p95_chunk_rtt_ms = stats.p95_chunk_rtt.as_secs_f64() * 1000.0,
+                    queued_parts,
+                    in_flight_parts,
+                    ram_buffer_used_mb = agent.ram_budget.used() as f64 / 1_000_000.0,
+                    ram_buffer_limit_mb = agent.ram_budget.limit() as f64 / 1_000_000.0,
+                    upload_buffers_mb = upload_buffers as f64 / 1_000_000.0,
+                    source_read_ms = work.source_read.as_secs_f64() * 1000.0,
+                    source_wait_ms = work.source_wait.as_secs_f64() * 1000.0,
+                    buffer_wait_ms = work.buffer_wait.as_secs_f64() * 1000.0,
+                    hash_encrypt_ms = work.hash_encrypt.as_secs_f64() * 1000.0,
+                    permit_wait_avg_ms = permit_wait_avg.as_secs_f64() * 1000.0,
+                    permit_wait_max_ms = permit_wait_max.as_secs_f64() * 1000.0,
+                    flood_waits_5s = flood_waits,
+                    flood_wait_remaining_ms = stats.flood_wait_remaining.as_secs_f64() * 1000.0,
+                    "upload diagnostics"
+                );
+            }
+        });
     }
 
     /// Fired when a `Shutdown` request arrives; the process should then call [`Agent::shutdown`].
@@ -1055,10 +1367,79 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 
     /// Check the stored session and mount every auto-mount drive that needs no password.
+    ///
+    /// When the check fails because Telegram cannot be reached (the PC is offline), the start
+    /// does not wait: the check is retried in the background with a growing pause, and the
+    /// drives mount as soon as it answers. A rejected session is not retried.
     pub async fn start(self: &Arc<Self>) {
         if let Err(e) = self.auth.check().await {
+            if session_error_is_transient(&e) {
+                tracing::warn!("session check failed ({e}); retrying in the background");
+                self.session_pending
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let agent = self.clone();
+                tokio::spawn(async move { agent.retry_session_check().await });
+                return;
+            }
             tracing::warn!("session check failed: {e}");
         }
+        self.mount_auto_drives().await;
+    }
+
+    /// Check the session again after 2 s, 4 s, 8 s ... up to 60 s apart, until it answers (or
+    /// is rejected, or the agent shuts down), then mount the auto-mount drives.
+    async fn retry_session_check(self: Arc<Self>) {
+        // Production starts at 2 s; the fast timings of tests shrink the pauses with the tick.
+        let mut pause = self.timings.tick.min(Duration::from_secs(2));
+        let longest = Duration::from_secs(60).max(pause);
+        loop {
+            tokio::select! {
+                () = self.shutting_down.cancelled() => return,
+                () = tokio::time::sleep(pause) => {}
+            }
+            match self.auth.check().await {
+                Err(e) if session_error_is_transient(&e) => {
+                    pause = (pause * 2).min(longest);
+                }
+                Err(e) => {
+                    tracing::warn!("session check failed: {e}");
+                    self.end_session_check();
+                    return;
+                }
+                Ok(_) => {
+                    tracing::info!("Telegram is reachable again; the saved login was checked");
+                    self.end_session_check();
+                    break;
+                }
+            }
+        }
+        if !self.shutting_down.is_cancelled() {
+            self.mount_auto_drives().await;
+        }
+    }
+
+    /// What the window is told about the login: a saved login that is still being checked is not
+    /// "logged out".
+    fn auth_info(&self) -> AuthInfo {
+        let state = self.auth.state();
+        if state == AuthState::LoggedOut
+            && self
+                .session_pending
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            AuthInfo::Checking
+        } else {
+            map_auth(&state)
+        }
+    }
+
+    fn end_session_check(&self) {
+        self.session_pending
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.events.send(Event::Auth(self.auth_info()));
+    }
+
+    async fn mount_auto_drives(self: &Arc<Self>) {
         let ids: Vec<String> = lock(&self.drives).keys().cloned().collect();
         for id in ids {
             let Some(d) = self.drive(&id) else { continue };
@@ -1066,11 +1447,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let r = lock(&d.rec);
                 (r.options.auto_mount, r.encrypted)
             };
-            if auto && !enc && self.auth.state() == AuthState::LoggedIn {
-                if let Err(e) = self.do_mount(&d).await {
-                    tracing::warn!("auto-mount of {id} failed: {}", e.message);
-                    d.run.lock().await.last_error = Some(e.message);
-                }
+            if auto
+                && !enc
+                && self.auth.state() == AuthState::LoggedIn
+                && let Err(e) = self.do_mount(&d).await
+            {
+                tracing::warn!("auto-mount of {id} failed: {}", e.message);
+                d.run.lock().await.last_error = Some(e.message);
             }
         }
     }
@@ -1167,19 +1550,27 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "import the chat before listing its documents",
             ));
         }
-        let documents = self
+        // One more than is shown, so a chat with exactly the limit is not called truncated.
+        let listing = self
             .transport
-            .list_documents(chat_id, 2000)
+            .list_documents(chat_id, LISTED_DOCUMENTS + 1)
             .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+            .map_err(documents_error)?;
+        let truncated = listing.truncated || listing.documents.len() > LISTED_DOCUMENTS;
+        let documents = listing
+            .documents
             .into_iter()
+            .take(LISTED_DOCUMENTS)
             .map(|document| ChatDocumentInfo {
                 message_id: document.message_id,
                 name: document.name,
                 size: document.size,
             })
             .collect();
-        Ok(ResponseBody::ChatDocuments { documents })
+        Ok(ResponseBody::ChatDocuments {
+            documents,
+            truncated,
+        })
     }
 
     async fn set_snapshot_interval(
@@ -1463,6 +1854,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
     }
 
+    async fn update_mounted_staging_limits(&self, settings: WriteSettings) {
+        if settings.mode != WriteMode::SaveSsd {
+            return;
+        }
+        let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
+        let limit = u64::from(settings.buffer_limit_mb) << 20;
+        for drive in drives {
+            let volume = drive.run.lock().await.volume.clone();
+            if let Some(volume) = volume {
+                volume.set_staging_limit(limit);
+            }
+        }
+    }
+
     // ----- mounting -----
 
     async fn do_mount(&self, d: &Arc<Drive<T>>) -> Result<(), ErrorBody> {
@@ -1519,13 +1924,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let storage = TelegramStorage::new(
             self.transport.clone(),
             Self::channel_of(&rec),
-            StorageConfig::default(),
+            StorageConfig {
+                upload_parallelism: 32,
+                upload_ram_budget: Some(Arc::clone(&self.ram_budget)),
+                ..StorageConfig::default()
+            },
             storage_cancel.clone(),
         );
         storage.configure_routes(&rec.folder_channels, &rec.known_channels);
         let _ = storage.detect_premium().await; // best effort: only raises the size limit
         let mut cfg = volume_config(&rec.options, &root, &rec.id);
         apply_write_settings(&mut cfg, *lock(&self.write_settings));
+        cfg.ram_budget = Some(Arc::clone(&self.ram_budget));
         if !root.join("catalog.db").exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
@@ -1582,6 +1992,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let key = run.key.clone();
         let st = storage.clone();
+        let ram_buffer = cfg.memory_staging;
         let volume = tokio::task::spawn_blocking(move || match &key {
             Some(k) => Volume::open_encrypted(&root, Arc::new(st), cfg, k),
             None => Volume::open(&root, Arc::new(st), cfg),
@@ -1623,6 +2034,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             d.snapshot_interval.subscribe(),
         );
         run.volume = Some(volume);
+        run.ram_buffer = ram_buffer;
         run.storage = Some(storage);
         run.mount = Some(mount);
         run.cancel = Some(cancel);
@@ -1792,7 +2204,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if let Some((point, mut task)) = pending {
             let left = deadline.saturating_duration_since(Instant::now());
             match tokio::time::timeout(left, &mut task).await {
-                Ok(r) => drained = matches!(r, Ok(true)),
+                Ok(r) => {
+                    drained = matches!(r, Ok(true));
+                    if !drained {
+                        tracing::warn!(
+                            "unmount of {point} left files open; their unsaved writes are kept only if the files still exist"
+                        );
+                    }
+                }
                 Err(_) => {
                     tracing::warn!("unmount of {point} did not finish in time; still in progress");
                     run.unmounting = Some((point, task));
@@ -1804,30 +2223,73 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let upload_budget = deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(500));
-            let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
-            let volume = vol.clone();
-            let spill =
-                tokio::task::spawn_blocking(move || volume.persist_pending_writes_to_disk()).await;
-            match spill {
-                Ok(Ok(bytes)) => {
-                    if bytes > 0 {
-                        tracing::info!("saved {bytes} pending RAM bytes to disk before unmount");
+            // parts a writer left on the network finish or stop before the RAM writes are saved
+            vol.stop_part_uploads(upload_budget).await;
+            if run.ram_buffer {
+                // The RAM buffer never reaches the disk: its edits are saved by upload alone, so the
+                // stop waits for the uploads within its budget and otherwise is refused. A drain still
+                // running at the deadline is cancelled, which requeues its jobs; it is kept and awaited
+                // by the next stop instead of being dropped mid-job (that would leave a job claimed).
+                let budget = deadline.saturating_duration_since(Instant::now());
+                let token = CancellationToken::new();
+                let drain_vol = vol.clone();
+                let drain_token = token.clone();
+                let mut drain = tokio::spawn(async move {
+                    let _ = drain_vol.run_uploads_cancellable(2, &drain_token).await;
+                });
+                let mut kept = None;
+                if tokio::time::timeout(budget, &mut drain).await.is_err() {
+                    token.cancel();
+                    kept = Some(drain);
+                }
+                // Unknown is treated as unsaved: the stop must never drop edits it cannot see.
+                let unsaved = match vol.stats() {
+                    Ok(stats) => stats.queue.pending_bytes > 0 || stats.queue.failed_bytes > 0,
+                    Err(_) => true,
+                };
+                if let Some(drain) = kept {
+                    run.tasks.push(drain);
+                }
+                if unsaved {
+                    let message = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.".to_owned();
+                    run.last_error = Some(message.clone());
+                    return Stop::Blocked(message);
+                }
+                run.last_error = None;
+            } else {
+                let upload_budget = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500));
+                let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
+                let volume = vol.clone();
+                let spill =
+                    tokio::task::spawn_blocking(move || volume.persist_pending_writes_to_disk())
+                        .await;
+                match spill {
+                    Ok(Ok(bytes)) => {
+                        if bytes > 0 {
+                            tracing::info!(
+                                "saved {bytes} pending RAM bytes to disk before unmount"
+                            );
+                        }
+                        run.last_error = None;
                     }
-                    run.last_error = None;
-                }
-                Ok(Err(error)) => {
-                    tracing::error!("could not save pending RAM writes before unmount: {error}");
-                    let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
-                    run.last_error = Some(message.clone());
-                    return Stop::Blocked(message);
-                }
-                Err(error) => {
-                    tracing::error!(
-                        "could not finish saving pending RAM writes before unmount: {error}"
-                    );
-                    let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
-                    run.last_error = Some(message.clone());
-                    return Stop::Blocked(message);
+                    Ok(Err(error)) => {
+                        tracing::error!(
+                            "could not save pending RAM writes before unmount: {error}"
+                        );
+                        let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
+                        run.last_error = Some(message.clone());
+                        return Stop::Blocked(message);
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            "could not finish saving pending RAM writes before unmount: {error}"
+                        );
+                        let message = "Could not save pending RAM writes to disk. The edits remain only in memory; keep TeleFS open, fix the disk problem, and retry unmount.".to_owned();
+                        run.last_error = Some(message.clone());
+                        return Stop::Blocked(message);
+                    }
                 }
             }
             run.volume = None;
@@ -1842,6 +2304,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     /// Prepare every mounted drive before acknowledging a normal agent shutdown. If a local
     /// fallback cannot be written, the caller sees an error and the process stays available.
     async fn prepare_shutdown(&self) -> Result<(), ErrorBody> {
+        self.stop_all_drives("shutdown").await
+    }
+
+    /// Stop every drive before a step that must not run beside them (shutdown, sign-out). A drive
+    /// that cannot stop is reported as an error, never skipped.
+    async fn stop_all_drives(&self, action: &str) -> Result<(), ErrorBody> {
         let all: Vec<_> = lock(&self.drives).values().cloned().collect();
         for drive in all {
             match Self::stop_drive(&drive, self.timings.shutdown_timeout).await {
@@ -1849,7 +2317,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Stop::InProgress => {
                     return Err(err(
                         ErrorCode::Conflict,
-                        "a drive is still unmounting; retry shutdown after it finishes",
+                        format!("a drive is still unmounting; retry {action} after it finishes"),
                     ));
                 }
                 Stop::Blocked(message) => {
@@ -1863,6 +2331,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         }
         Ok(())
+    }
+
+    /// Whether shutdown may write the session back to the secret store. After a sign-out in this
+    /// process it may not: the sign-out wipes the local session even when the server is unreachable.
+    pub fn may_save_session(&self) -> bool {
+        let signed_out = self.signed_out.load(std::sync::atomic::Ordering::SeqCst);
+        !(signed_out && self.auth.state() == AuthState::LoggedOut)
     }
 
     /// Graceful shutdown: stop background work and wait until every drive is unmounted.
@@ -2042,9 +2517,58 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "pending writes are still in memory; save them to disk before removing the drive",
             ));
         }
+        // The local folders are deleted only when nothing is waiting to upload; the check and
+        // the folder list come before anything changes, so a refusal leaves everything as it was.
+        let options = lock(&d.rec).options.clone();
+        let folders = local_data_dirs(&self.paths.root().join("drives"), &options, id)
+            .map_err(|m| err(ErrorCode::Internal, m))?;
+        let drive_dir = self.paths.drive_dir(id);
+        let root = drive_dir.join("vol");
+        let mut incomplete_dirs = vec![root.clone()];
+        incomplete_dirs.extend(
+            folders
+                .iter()
+                .filter(|dir| dir.as_path() != drive_dir.as_path())
+                .cloned(),
+        );
+        let catalog_missing = !root.join("catalog.db").is_file();
+        let ledger = self.ledger_path(id);
+        let (pending, saved, incomplete) = tokio::task::spawn_blocking(move || {
+            let incomplete = catalog_missing && local_dirs_have_entries(&incomplete_dirs)?;
+            if incomplete {
+                return Ok::<_, CoreError>((false, false, true));
+            }
+            let pending = has_unconfirmed_local_data(&root)?;
+            // The catalog is the only copy of every change after the newest published snapshot.
+            let saved = match catalog_identity(&root)? {
+                None => true,
+                Some(identity) => Ledger::load(&ledger).is_published(&identity),
+            };
+            Ok((pending, saved, false))
+        })
+        .await
+        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        .map_err(core_err)?;
+        if incomplete {
+            return Err(err(
+                ErrorCode::Conflict,
+                "the local drive data is incomplete; its registration and files were kept",
+            ));
+        }
+        if pending {
+            return Err(err(
+                ErrorCode::Conflict,
+                "files are still waiting to upload; mount the drive and let them finish first",
+            ));
+        }
+        if !saved {
+            return Err(err(
+                ErrorCode::Conflict,
+                "the drive's latest file list is not saved on Telegram yet; mount the drive and save a snapshot first",
+            ));
+        }
         // Marked and unregistered under the lifecycle lock, so a Mount that already holds this
         // drive sees `removed` instead of mounting a drive nobody can list or shut down.
-        // Only the registration goes away. Local files stay: they may hold data that was never confirmed remotely.
         run.removed = true;
         let removed = lock(&self.drives).remove(id);
         if let Err(e) = self.save() {
@@ -2053,6 +2577,32 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 lock(&self.drives).insert(id.to_owned(), removed);
             }
             return Err(e);
+        }
+        // Telegram is never touched: only this PC's own copy of the drive goes away.
+        let failures = tokio::task::spawn_blocking(move || {
+            let mut failures = Vec::new();
+            for dir in folders {
+                match std::fs::remove_dir_all(&dir) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        failures.push(format!("{}: {e}", dir.display()));
+                    }
+                    _ => {}
+                }
+            }
+            failures
+        })
+        .await
+        .unwrap_or_default();
+        if !failures.is_empty() {
+            let message = format!(
+                "could not delete the local files of the removed drive: {}",
+                failures.join("; ")
+            );
+            tracing::warn!("{message}");
+            self.emit(Event::Notice {
+                drive: None,
+                message,
+            });
         }
         Ok(ResponseBody::Ack)
     }
@@ -2081,6 +2631,78 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::Transfers { transfers: out })
     }
 
+    async fn upload_progress(&self, only: Option<String>) -> Result<ResponseBody, ErrorBody> {
+        let all: Vec<_> = lock(&self.drives)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let sampled_at = Instant::now();
+        let sampled_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| {
+                duration.as_millis().min(i64::MAX as u128) as i64
+            });
+        let day_start_ms = sampled_at_ms.div_euclid(86_400_000) * 86_400_000;
+        let mut out = Vec::new();
+        for (id, drive) in all {
+            if only.as_ref().is_some_and(|selected| *selected != id) {
+                continue;
+            }
+            let volume = drive.run.lock().await.volume.clone();
+            let Some(volume) = volume else {
+                continue;
+            };
+            let stats = volume.stats().map_err(core_err)?;
+            let (core_files, confirmed_today) =
+                volume.upload_progress(day_start_ms).map_err(core_err)?;
+            let current_bytes = core_files
+                .iter()
+                .filter(|file| file.state != CoreUploadFileState::Confirmed)
+                .fold(stats.queue.confirmed_bytes, |total, file| {
+                    total.saturating_add(file.bytes_sent)
+                });
+            let bytes_per_sec = {
+                let mut rates = lock(&self.upload_rates);
+                let previous = rates.insert(
+                    id.clone(),
+                    UploadRateBaseline {
+                        sampled_at,
+                        cumulative_bytes: current_bytes,
+                    },
+                );
+                previous.map_or(0, |previous| {
+                    let elapsed = sampled_at.saturating_duration_since(previous.sampled_at);
+                    if elapsed.is_zero() || elapsed > Duration::from_secs(300) {
+                        0
+                    } else {
+                        let bytes = current_bytes.saturating_sub(previous.cumulative_bytes);
+                        (bytes as f64 / elapsed.as_secs_f64()).min(u64::MAX as f64) as u64
+                    }
+                })
+            };
+            let mut files: Vec<_> = core_files.into_iter().map(upload_file_info).collect();
+            for ((cached_drive, node), file) in lock(&self.cancelled_uploads).iter() {
+                if cached_drive == &id && !files.iter().any(|active| active.node == *node) {
+                    files.push(file.clone());
+                }
+            }
+            out.push(DriveUploadProgress {
+                drive: id,
+                stats: transfer_info(&stats),
+                files,
+                sample: UploadThroughputSample {
+                    sampled_at_ms,
+                    bytes_per_sec,
+                },
+                confirmed_today,
+            });
+        }
+        if only.is_some() && out.is_empty() {
+            return Err(err(ErrorCode::Conflict, "the drive is not mounted"));
+        }
+        Ok(ResponseBody::UploadProgress { drives: out })
+    }
+
     /// Start uploading a file or folder of this PC straight into a drive. Returns at once.
     async fn import_path(
         &self,
@@ -2089,7 +2711,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         dest: String,
         replace: bool,
     ) -> Result<ResponseBody, ErrorBody> {
-        let (_, vol) = self.volume_of(&drive).await?;
+        let d = self.need_drive(&drive)?;
+        // An import belongs to its drive: it is cancelled when the drive stops, and the stop waits
+        // for its task. A drive that is not mounted (or already stopping) takes no import.
+        let mut run = d.run.lock().await;
+        let vol = run
+            .volume
+            .clone()
+            .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
+        let drive_cancel = run
+            .cancel
+            .clone()
+            .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
         let src = PathBuf::from(&source);
         let meta = std::fs::metadata(&src)
             .map_err(|e| err(ErrorCode::NotFound, format!("cannot read the source: {e}")))?;
@@ -2106,7 +2739,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 total_bytes: 0,
                 message: None,
             }),
-            cancel: self.shutting_down.child_token(),
+            cancel: drive_cancel.child_token(),
         });
         {
             let mut jobs = lock(&self.imports);
@@ -2126,7 +2759,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let events = self.events.clone();
         let task_job = job.clone();
-        tokio::spawn(async move {
+        let is_dir = meta.is_dir();
+        let task = tokio::spawn(async move {
             let job = task_job;
             let total = {
                 let src = src.clone();
@@ -2170,7 +2804,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 Err(CoreError::Cancelled) => {
                     info.state = ImportState::Cancelled;
-                    info.message = Some("cancelled; nothing of it was published".into());
+                    info.message = Some(if is_dir {
+                        "cancelled; the files that finished before the cancel stay published".into()
+                    } else {
+                        "cancelled; nothing of it was published".into()
+                    });
                 }
                 Err(e) => {
                     info.state = ImportState::Failed;
@@ -2182,6 +2820,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
         });
+        // The drive keeps the task, so stopping the drive waits for the import to finish.
+        run.tasks.retain(|t| !t.is_finished());
+        run.tasks.push(task);
+        drop(run);
         let info = lock(&job.info).clone();
         Ok(ResponseBody::Import(info))
     }
@@ -2481,15 +3123,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     ),
                 ));
             }
-            if root.join("catalog.db").exists() {
-                if let Err(cleanup) = discard_pending_restore(&root) {
-                    return Err(err(
-                        ErrorCode::Internal,
-                        format!(
-                            "could not install the restored catalog ({e}); could not clear its recovery journal ({cleanup})"
-                        ),
-                    ));
-                }
+            if root.join("catalog.db").exists()
+                && let Err(cleanup) = discard_pending_restore(&root)
+            {
+                return Err(err(
+                    ErrorCode::Internal,
+                    format!(
+                        "could not install the restored catalog ({e}); could not clear its recovery journal ({cleanup})"
+                    ),
+                ));
             }
             let _ = std::fs::remove_file(&staged);
             return Err(err(
@@ -2643,9 +3285,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
                 Ok(ResponseBody::Status(StatusInfo {
                     protocol: PROTOCOL_VERSION,
-                    agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    agent_version: agent_version(),
                     uptime_secs: self.started.elapsed().as_secs(),
-                    auth: map_auth(&self.auth.state()),
+                    auth: self.auth_info(),
                     drives: all.len() as u32,
                     mounted,
                 }))
@@ -2688,7 +3330,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 }
                 Ok(ResponseBody::Drive(self.info(&d).await))
             }
-            AuthStatus => Ok(ResponseBody::Auth(map_auth(&self.auth.state()))),
+            AuthStatus => Ok(ResponseBody::Auth(self.auth_info())),
             AuthStartQr => {
                 let _auth_transition = self.auth_transition.lock().await;
                 self.stop_qr().await;
@@ -2697,10 +3339,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let ev = self.events.clone();
                 let task_token = token.clone();
                 let task = tokio::spawn(async move {
-                    if let Err(e) = auth.run_qr(&task_token).await {
+                    if let Err(e) = auth.run_qr(&task_token).await
+                        && let Some(message) = qr_failure_notice(&e)
+                    {
                         let _ = ev.send(Event::Notice {
                             drive: None,
-                            message: format!("QR login: {e}"),
+                            message,
                         });
                     }
                 });
@@ -2708,7 +3352,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     cancel: token,
                     task,
                 });
-                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+                Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthRequestCode { phone } => {
                 let _auth_transition = self.auth_transition.lock().await;
@@ -2717,7 +3361,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .request_code(phone.expose())
                     .await
                     .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+                Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthSubmitCode { code } => {
                 let _auth_transition = self.auth_transition.lock().await;
@@ -2726,7 +3370,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .submit_code(code.expose())
                     .await
                     .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+                Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthSubmitPassword { password } => {
                 let _auth_transition = self.auth_transition.lock().await;
@@ -2735,23 +3379,41 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     .submit_password(password.expose())
                     .await
                     .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+                Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthLogout => {
                 let _auth_transition = self.auth_transition.lock().await;
                 self.stop_qr().await;
-                self.auth
-                    .logout()
-                    .await
-                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-                Ok(ResponseBody::Auth(map_auth(&self.auth.state())))
+                // Fence: a mounted drive would keep uploading with the session being revoked. A
+                // drive that cannot stop keeps the session, so nothing is wiped from under it.
+                self.stop_all_drives("sign-out").await?;
+                let outcome = self.auth.logout().await;
+                self.signed_out
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                outcome.map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                Ok(ResponseBody::Auth(self.auth_info()))
             }
             Transfers { drive } => self.transfers(drive).await,
+            UploadProgress { drive } => self.upload_progress(drive).await,
             ListUnverified { drive } => self.list_unverified(&drive).await,
             ResolveUnverified { drive, path, keep } => {
                 let (_, vol) = self.volume_of(&drive).await?;
                 vol.resolve_unverified(&path, keep).map_err(core_err)?;
                 Ok(ResponseBody::Ack)
+            }
+            ClearCache { drive } => {
+                let d = self.need_drive(&drive)?;
+                let vol = d.run.lock().await.volume.clone().ok_or_else(|| {
+                    err(
+                        ErrorCode::Conflict,
+                        "mount the drive first to clear its cache",
+                    )
+                })?;
+                let freed_bytes = tokio::task::spawn_blocking(move || vol.clear_read_cache())
+                    .await
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+                    .map_err(core_err)?;
+                Ok(ResponseBody::CacheCleared { freed_bytes })
             }
             GetCacheOptions { drive } => {
                 let d = self.need_drive(&drive)?;
@@ -2780,6 +3442,71 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             CancelImport { id } => {
                 self.import_job(id)?.cancel.cancel();
                 Ok(ResponseBody::Ack)
+            }
+            CancelUpload { drive, path } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                let cancelled_at_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| {
+                        duration.as_millis().min(i64::MAX as u128) as i64
+                    });
+                let day_start_ms = cancelled_at_ms.div_euclid(86_400_000) * 86_400_000;
+                let (files, _) = volume.upload_progress(day_start_ms).map_err(core_err)?;
+                let before_delete = files.into_iter().find(|file| file.path == path);
+                if let Some(file) = before_delete
+                    && volume
+                        .cancel_upload(&path, file.node, file.publication_id)
+                        .map_err(core_err)?
+                {
+                    let mut file = upload_file_info(file);
+                    file.state = UploadFileState::Cancelled;
+                    file.finished_at_ms = Some(cancelled_at_ms);
+                    lock(&self.cancelled_uploads).insert((drive, file.node), file);
+                    Ok(ResponseBody::Ack)
+                } else {
+                    Err(err(
+                        ErrorCode::Conflict,
+                        "Only a queued or sending upload can be cancelled.",
+                    ))
+                }
+            }
+            CancelUploadExact {
+                drive,
+                path,
+                node,
+                publication_id,
+            } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                let cancelled_at_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |duration| {
+                        duration.as_millis().min(i64::MAX as u128) as i64
+                    });
+                let day_start_ms = cancelled_at_ms.div_euclid(86_400_000) * 86_400_000;
+                let (files, _) = volume.upload_progress(day_start_ms).map_err(core_err)?;
+                let before_delete = files
+                    .into_iter()
+                    .find(|file| file.node == node && file.publication_id == publication_id);
+                if volume
+                    .cancel_upload(&path, node, publication_id)
+                    .map_err(core_err)?
+                {
+                    if let Some(file) = before_delete {
+                        let mut file = upload_file_info(file);
+                        file.state = UploadFileState::Cancelled;
+                        file.finished_at_ms = Some(cancelled_at_ms);
+                        lock(&self.cancelled_uploads).insert((drive, file.node), file);
+                    }
+                    Ok(ResponseBody::UploadCancelled {
+                        node,
+                        publication_id,
+                    })
+                } else {
+                    Err(err(
+                        ErrorCode::Conflict,
+                        "The selected upload has changed; refresh the upload list before cancelling.",
+                    ))
+                }
             }
             SetCacheOptions { drive, cache_limit } => {
                 validate_cache_limit(cache_limit)?;
@@ -2839,6 +3566,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 mode,
                 buffer_limit_mb,
             } => {
+                let cap = telefs_ipc::write_buffer::machine_cap_mb();
                 if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(&buffer_limit_mb) {
                     return Err(err(
                         ErrorCode::BadRequest,
@@ -2847,10 +3575,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                         ),
                     ));
                 }
-                *lock(&self.write_settings) = WriteSettings {
+                if buffer_limit_mb > cap {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "RAM write buffer cannot be above {cap} MB: 20% of this PC's memory."
+                        ),
+                    ));
+                }
+                store_write_mode(
+                    &self.write_settings,
+                    &self.ram_budget,
                     mode,
                     buffer_limit_mb,
-                };
+                );
+                self.update_mounted_staging_limits(WriteSettings {
+                    mode,
+                    buffer_limit_mb,
+                })
+                .await;
                 Ok(ResponseBody::Ack)
             }
             SetEncryption {
@@ -2908,7 +3651,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
         }
     }
 
-    fn shutdown_ack_sent(&self) {
+    fn shutdown_prepared(&self) {
         self.shutting_down.cancel();
     }
 
@@ -2916,3 +3659,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
         self.events.subscribe()
     }
 }
+
+/// The notice for a QR sign-in that ended with an error. A run stopped on purpose (the user
+/// switched to the phone number, or signed in another way) is not a failure.
+fn qr_failure_notice(e: &telefs_telegram::auth::AuthError) -> Option<String> {
+    match e {
+        telefs_telegram::auth::AuthError::Cancelled => None,
+        e => Some(format!("QR login: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests;

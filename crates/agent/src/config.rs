@@ -1,5 +1,6 @@
-//! Per-user directory layout. The root defaults to `%APPDATA%\TeleFS` and is overridable
-//! (`--data-dir`, `TELEFS_DATA_DIR`) so tests use temp dirs.
+//! Per-user directory layout. The root defaults to `%APPDATA%\TeleFS` (or the data folder next
+//! to the exe of a portable copy) and is overridable (`--data-dir`, `TELEFS_DATA_DIR`) so tests
+//! use temp dirs.
 
 use std::path::{Path, PathBuf};
 
@@ -13,14 +14,11 @@ impl Paths {
         Self { root: root.into() }
     }
 
-    /// `override_dir` (flag) wins over `TELEFS_DATA_DIR`, which wins over `%APPDATA%\TeleFS`.
+    /// `override_dir` (flag) wins; otherwise the shared rule of [`telefs_ipc::data_dir`]
+    /// (`TELEFS_DATA_DIR`, a portable marker next to the exe, then `%APPDATA%\TeleFS`).
     pub fn resolve(override_dir: Option<PathBuf>) -> Option<Self> {
         override_dir
-            .or_else(|| std::env::var_os("TELEFS_DATA_DIR").map(PathBuf::from))
-            .or_else(|| {
-                std::env::var_os("APPDATA")
-                    .map(|a| crate::distribution::user_data_dir(&PathBuf::from(a)))
-            })
+            .or_else(telefs_ipc::data_dir::resolve)
             .map(Self::new)
     }
 

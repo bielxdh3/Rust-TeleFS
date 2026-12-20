@@ -13,7 +13,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use telefs_core::catalog::{Node, NodeKind};
-use telefs_core::error::CoreError;
+use telefs_core::error::{CoreError, ErrorKind};
 use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::{Handle, Volume};
 use winfsp_sys as w;
@@ -37,6 +37,8 @@ pub(crate) struct Shared<S: RemoteStorage> {
     pub contexts: ContextRegistry,
     /// Makes write-to-end-of-file atomic per file.
     pub append_locks: AppendLocks,
+    /// Set when the mount starts to stop: reads waiting on remote data give up at once.
+    pub reads_stop: tokio::sync::watch::Sender<bool>,
 }
 
 pub(crate) struct FileCtx {
@@ -107,7 +109,17 @@ fn run(f: impl FnOnce() -> NTSTATUS) -> NTSTATUS {
 }
 
 fn st(e: &CoreError) -> NTSTATUS {
+    if e.kind() == ErrorKind::NoSpace {
+        tracing::warn!(reason = %e, "returning STATUS_DISK_FULL to Windows");
+    }
     status::status_of(e.kind())
+}
+
+fn st_for_create(e: &CoreError) -> NTSTATUS {
+    if e.kind() == ErrorKind::NoSpace {
+        tracing::warn!(reason = %e, "returning STATUS_DISK_FULL to Windows");
+    }
+    status::status_of_for_create(e.kind())
 }
 
 fn requests_write_access(access: u32) -> bool {
@@ -166,6 +178,38 @@ fn new_ctx<S: RemoteStorage>(sh: &Shared<S>, handle: Handle, is_dir: bool) -> *m
         is_dir,
         dirbuf: AtomicPtr::new(std::ptr::null_mut()),
     })
+}
+
+/// Pairs a freshly opened handle with its metadata, for the callbacks that open a file and then
+/// need its node. When the metadata cannot be read the handle is closed here: nothing else knows
+/// about it yet, so it would otherwise stay open in core with no WinFsp context to release it.
+fn open_with_node(
+    opened: Result<Handle, CoreError>,
+    mut stat: impl FnMut(Handle) -> Result<Node, CoreError>,
+    mut close: impl FnMut(Handle),
+) -> Result<(Handle, Node), CoreError> {
+    let handle = opened?;
+    match stat(handle) {
+        Ok(node) => Ok((handle, node)),
+        Err(error) => {
+            close(handle);
+            Err(error)
+        }
+    }
+}
+
+/// Waits for a callback's remote work, unless the mount has started to stop. A read blocked on a
+/// remote that never answers would otherwise keep its dispatcher thread, and `StopDispatcher`
+/// waits for that thread: the stop could then only finish after a cancel that comes too late.
+async fn until_stopped<T>(
+    stop: &tokio::sync::watch::Sender<bool>,
+    work: impl std::future::Future<Output = Result<T, CoreError>>,
+) -> Result<T, CoreError> {
+    let mut stopping = stop.subscribe();
+    tokio::select! {
+        out = work => out,
+        _ = stopping.wait_for(|stopped| *stopped) => Err(CoreError::Cancelled),
+    }
 }
 
 fn current_info<S: RemoteStorage>(sh: &Shared<S>, c: &FileCtx) -> Result<FileInfo, CoreError> {
@@ -284,13 +328,16 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                         st(&e)
                     }
                 },
-                Err(e) => status::status_of_for_create(e.kind()),
+                Err(e) => st_for_create(&e),
             }
         } else {
-            let made = sh
-                .vol
-                .create(&path)
-                .and_then(|h| sh.vol.fstat(h).map(|n| (h, n)));
+            let made = open_with_node(
+                sh.vol.create(&path),
+                |h| sh.vol.fstat(h),
+                |h| {
+                    let _ = sh.vol.close(h);
+                },
+            );
             match made {
                 Ok((h, _)) => {
                     if attrs & translate::FILE_ATTRIBUTE_READONLY != 0
@@ -311,7 +358,7 @@ unsafe extern "C" fn create<S: RemoteStorage>(
                     *out_ctx = new_ctx(sh, h, false);
                     w::STATUS_SUCCESS
                 }
-                Err(e) => status::status_of_for_create(e.kind()),
+                Err(e) => st_for_create(&e),
             }
         }
     })
@@ -358,11 +405,13 @@ unsafe extern "C" fn open<S: RemoteStorage>(
         if node.readonly && requests_write_access(access) {
             return w::STATUS_ACCESS_DENIED;
         }
-        match sh
-            .vol
-            .open_file(&path)
-            .and_then(|h| sh.vol.fstat(h).map(|n| (h, n)))
-        {
+        match open_with_node(
+            sh.vol.open_file(&path),
+            |h| sh.vol.fstat(h),
+            |h| {
+                let _ = sh.vol.close(h);
+            },
+        ) {
             Ok((h, n)) => {
                 *fi = info_of(&n);
                 *out_ctx = new_ctx(sh, h, false);
@@ -452,7 +501,8 @@ unsafe extern "C" fn read<S: RemoteStorage>(
         if c.is_dir() {
             return w::STATUS_INVALID_DEVICE_REQUEST;
         }
-        match sh.rt.block_on(sh.vol.read(c.handle, offset, len as usize)) {
+        let read = until_stopped(&sh.reads_stop, sh.vol.read(c.handle, offset, len as usize));
+        match sh.rt.block_on(read) {
             Ok(data) if data.is_empty() && len > 0 => w::STATUS_END_OF_FILE,
             Ok(data) => {
                 let n = data.len().min(len as usize);
@@ -669,7 +719,7 @@ unsafe extern "C" fn rename<S: RemoteStorage>(
             Ok(_) => w::STATUS_SUCCESS,
             // Replacing a directory (or a directory by a file) is refused by Windows semantics.
             Err(CoreError::AlreadyExists) if replace != 0 => w::STATUS_ACCESS_DENIED,
-            Err(e) => status::status_of_for_create(e.kind()),
+            Err(e) => st_for_create(&e),
         }
     })
 }
@@ -822,5 +872,106 @@ mod tests {
         assert!(volume.fstat(handle).is_err());
         assert_eq!(open_count.load(Ordering::SeqCst), 0);
         assert_eq!(deleted_buffers.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_handle_whose_metadata_cannot_be_read_is_closed_before_the_error_returns() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = Volume::open(
+            &root.path().join("vol"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        volume.mkdir("/dir").unwrap();
+        let handle = volume.open_dir("/dir").unwrap();
+        let closed = std::cell::RefCell::new(Vec::new());
+
+        let failed = open_with_node(
+            Ok(handle),
+            |_| Err(CoreError::NotFound),
+            |h| closed.borrow_mut().push(h),
+        );
+
+        assert!(matches!(failed, Err(CoreError::NotFound)));
+        assert_eq!(
+            *closed.borrow(),
+            vec![handle],
+            "the handle outlived the failed open"
+        );
+    }
+
+    #[test]
+    fn a_read_that_never_answers_gives_up_once_the_mount_stops() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let trigger = stop.clone();
+        let outcome = rt.block_on(async {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                trigger.send_replace(true);
+            });
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                until_stopped(&stop, std::future::pending::<Result<Vec<u8>, CoreError>>()),
+            )
+            .await
+        });
+        match outcome {
+            Ok(result) => assert!(
+                matches!(result, Err(CoreError::Cancelled)),
+                "a stopped mount must cancel the read, got {result:?}"
+            ),
+            Err(_) => panic!("a read kept its callback after the mount started to stop"),
+        }
+    }
+
+    #[test]
+    fn a_read_that_finishes_before_the_stop_keeps_its_data() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let data = rt.block_on(until_stopped(&stop, async {
+            Ok::<Vec<u8>, CoreError>(vec![7, 8])
+        }));
+        assert_eq!(data.unwrap(), vec![7, 8]);
+    }
+
+    #[test]
+    fn a_failed_open_has_no_handle_to_close_and_a_good_one_is_kept_open() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = Volume::open(
+            &root.path().join("vol"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        volume.mkdir("/dir").unwrap();
+        let handle = volume.open_dir("/dir").unwrap();
+        let closed = std::cell::Cell::new(0_u32);
+
+        let none = open_with_node(
+            Err(CoreError::NotFound),
+            |h| volume.fstat(h),
+            |_| closed.set(closed.get() + 1),
+        );
+        assert!(matches!(none, Err(CoreError::NotFound)));
+        assert_eq!(closed.get(), 0);
+
+        let (kept, node) = open_with_node(
+            Ok(handle),
+            |h| volume.fstat(h),
+            |_| closed.set(closed.get() + 1),
+        )
+        .unwrap();
+        assert_eq!(kept, handle);
+        assert_eq!(node.kind, NodeKind::Dir);
+        assert_eq!(closed.get(), 0);
+        volume.close(handle).unwrap();
     }
 }

@@ -109,6 +109,27 @@ impl ApiCreds {
         )
     }
 
+    /// The api_id/api_hash built into this binary by the release build
+    /// (`TELEFS_API_ID` / `TELEFS_API_HASH` at compile time), if any.
+    pub fn built_in() -> Option<Self> {
+        Self::from_build_values(option_env!("TELEFS_API_ID"), option_env!("TELEFS_API_HASH"))
+    }
+
+    /// Validates build-time values: a positive api_id and a 32-character hexadecimal api_hash.
+    pub fn from_build_values(api_id: Option<&str>, api_hash: Option<&str>) -> Option<Self> {
+        let api_id: i32 = api_id?.trim().parse().ok().filter(|id| *id > 0)?;
+        let api_hash = api_hash?.trim();
+        (api_hash.len() == 32 && api_hash.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Self {
+            api_id,
+            api_hash: api_hash.to_owned(),
+        })
+    }
+
+    /// Credentials stored with `--set-creds` win; otherwise the built-in ones.
+    pub fn resolve(store: &dyn SecretStore) -> Result<Option<Self>, SecretError> {
+        Ok(Self::load(store)?.or_else(Self::built_in))
+    }
+
     pub fn load(store: &dyn SecretStore) -> Result<Option<Self>, SecretError> {
         store
             .get(KEY_API_CREDS)?

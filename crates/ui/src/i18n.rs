@@ -236,9 +236,21 @@ mod tests {
     }
 
     #[test]
+    fn settings_are_called_configuracoes_in_portuguese() {
+        assert_eq!(
+            tr_in(Lang::PtBr, "Drive settings"),
+            "Configurações do drive"
+        );
+        assert!(
+            tr_in(Lang::PtBr, "You can change this later in Settings.").contains("Configurações"),
+            "the welcome hint names the page the way the menu does"
+        );
+    }
+
+    #[test]
     fn english_is_the_key_and_portuguese_looks_it_up() {
         assert_eq!(tr_in(Lang::EnUs, "Settings"), "Settings");
-        assert_eq!(tr_in(Lang::PtBr, "Settings"), "Ajustes");
+        assert_eq!(tr_in(Lang::PtBr, "Settings"), "Configurações");
         assert_eq!(tr_in(Lang::PtBr, "not a known key"), "not a known key");
         assert_eq!(
             trf_in(Lang::PtBr, "Mount {}", &["Fotos".into()]),
@@ -311,6 +323,7 @@ mod tests {
             ("phone.rs", include_str!("phone.rs")),
             ("startup.rs", include_str!("startup.rs")),
             ("worker.rs", include_str!("worker.rs")),
+            ("uploads.rs", include_str!("uploads.rs")),
         ];
         let mut missing = Vec::new();
         let mut visible = Vec::new();

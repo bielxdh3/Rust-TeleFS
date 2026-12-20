@@ -67,6 +67,18 @@ pub trait RemoteStorage: Send + Sync + 'static {
         u64::MAX
     }
 
+    /// Maximum chunk requests one part upload starts in parallel. The volume uses this to keep
+    /// enough ready parts available for backends that split each part into concurrent requests.
+    fn upload_chunks_per_part(&self) -> usize {
+        1
+    }
+
+    /// Backend-wide upload chunk window. Backends without a shared request window leave the
+    /// limit to `VolumeConfig::max_remote_concurrency`.
+    fn max_upload_chunk_window(&self) -> usize {
+        usize::MAX
+    }
+
     /// Upload one part of exactly `len` bytes streamed from `data`, so no part is ever held
     /// whole in RAM. Reading fewer than `len` bytes is an error.
     fn put_part<R: AsyncRead + Send + Unpin>(
@@ -127,6 +139,17 @@ pub trait RemoteStorage: Send + Sync + 'static {
         }
     }
 
+    /// Like [`RemoteStorage::resolve_part_upload`], for an identity whose upload is being decided
+    /// now. A backend whose search can lag behind a publication may look again over its own search
+    /// window before it reports `None`, so that a part the remote never took is not kept back for
+    /// ever. The default is the plain lookup.
+    fn settle_part_upload(
+        &self,
+        id: UploadId,
+    ) -> impl Future<Output = Result<Option<RemoteRef>, StorageError>> + Send {
+        self.resolve_part_upload(id)
+    }
+
     fn get_range(
         &self,
         r: &RemoteRef,
@@ -171,6 +194,8 @@ struct Inner {
     rules: Vec<Rule>,
     corrupt_gets: u32,
     latency: Duration,
+    /// Bytes per second an upload is paced to (0 = unlimited).
+    throughput: u64,
     max_part_size: Option<u64>,
     get_bytes: u64,
     inflight: [u64; 3],
@@ -179,6 +204,8 @@ struct Inner {
     rendezvous: Option<(Op, u64, u64)>,
     /// Per-op gate: calls wait here (still counted as in flight) while it is closed.
     gates: [Option<std::sync::Arc<tokio::sync::watch::Sender<bool>>>; 3],
+    /// Per-op turnstile: each call waits (still counted as in flight) for one pass.
+    turnstiles: [Option<std::sync::Arc<tokio::sync::Semaphore>>; 3],
 }
 
 /// In-memory [`RemoteStorage`] for tests, with call counters and fault injection.
@@ -265,6 +292,18 @@ impl MemoryStorage {
         self.inner().latency = d;
     }
 
+    /// Pace every upload to `bytes_per_sec` (a slow network); the wait is cancel-safe.
+    pub fn set_throughput(&self, bytes_per_sec: u64) {
+        self.inner().throughput = bytes_per_sec;
+    }
+
+    async fn pace(&self, bytes: u64) {
+        let rate = self.inner().throughput;
+        if rate > 0 {
+            tokio::time::sleep(Duration::from_secs_f64(bytes as f64 / rate as f64)).await;
+        }
+    }
+
     /// Most simultaneous calls of `op` seen (meaningful with a latency set).
     pub fn max_in_flight(&self, op: Op) -> u64 {
         self.inner().max_inflight[op as usize]
@@ -286,6 +325,20 @@ impl MemoryStorage {
         let gate = i.gates[op as usize]
             .get_or_insert_with(|| std::sync::Arc::new(tokio::sync::watch::channel(true).0));
         gate.send_replace(false);
+    }
+
+    /// Make every call of `op` wait, still counted as in flight, for a pass given by
+    /// [`let_through`](MemoryStorage::let_through): tests finish calls one at a time.
+    pub fn hold_each(&self, op: Op) {
+        self.inner().turnstiles[op as usize] =
+            Some(std::sync::Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+
+    /// Let `n` calls held by [`hold_each`](MemoryStorage::hold_each) go on.
+    pub fn let_through(&self, op: Op, n: usize) {
+        if let Some(t) = self.inner().turnstiles[op as usize].as_ref() {
+            t.add_permits(n);
+        }
     }
 
     /// Release every call held by [`close_gate`](MemoryStorage::close_gate).
@@ -318,7 +371,7 @@ impl MemoryStorage {
 
     /// Count the call, sleep the configured latency, and return the injected fault if any.
     async fn enter(&self, op: Op) -> Result<(), StorageError> {
-        let (latency, fault, hold, gate) = {
+        let (latency, fault, hold, gate, turnstile) = {
             let mut i = self.inner();
             i.calls[op as usize] += 1;
             i.inflight[op as usize] += 1;
@@ -341,15 +394,22 @@ impl MemoryStorage {
                 }
             }
             let mut hold = None;
-            if let Some((rop, n, remaining)) = &mut i.rendezvous {
-                if *rop == op && *remaining > 0 {
-                    *remaining -= 1;
-                    hold = Some(*n);
-                }
+            if let Some((rop, n, remaining)) = &mut i.rendezvous
+                && *rop == op
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                hold = Some(*n);
             }
             let gate = i.gates[op as usize].as_ref().map(|g| g.subscribe());
-            (i.latency, hit, hold, gate)
+            let turnstile = i.turnstiles[op as usize].clone();
+            (i.latency, hit, hold, gate, turnstile)
         };
+        if let Some(t) = turnstile
+            && let Ok(pass) = t.acquire().await
+        {
+            pass.forget();
+        }
         if let Some(n) = hold {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while self.inner().inflight[op as usize] < n && std::time::Instant::now() < deadline {
@@ -393,6 +453,7 @@ impl RemoteStorage for MemoryStorage {
                 "stream shorter than announced length",
             ));
         }
+        self.pace(n as u64).await;
         let mut i = self.inner();
         i.next_id += 1;
         let id = format!("mem-{}", i.next_id);
@@ -418,6 +479,7 @@ impl RemoteStorage for MemoryStorage {
                 "stream shorter than announced length",
             ));
         }
+        self.pace(n as u64).await;
         let mut i = self.inner();
         if let Some(remote) = i.upload_ids.get(&upload_id) {
             return match i.parts.get(&remote.0) {

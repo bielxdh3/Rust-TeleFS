@@ -1,0 +1,7 @@
+name: TeleFS CodeQL config
+
+# Test code uses throwaway passwords and keys on purpose; it never ships in a release.
+# Production code is still analyzed in full.
+paths-ignore:
+  - "**/tests/**"
+  - "**/tests.rs"

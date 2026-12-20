@@ -1,6 +1,6 @@
 [package]
 name = "telefs-core"
-version = "0.1.0"
+version = "1.0.0"
 description = "Catalog, cache, upload queue and volume facade for a remote-backed virtual drive"
 edition.workspace = true
 rust-version.workspace = true
@@ -17,6 +17,7 @@ chacha20poly1305.workspace = true
 argon2.workspace = true
 getrandom.workspace = true
 zeroize.workspace = true
+tracing = "0.1"
 
 [dev-dependencies]
 proptest.workspace = true
