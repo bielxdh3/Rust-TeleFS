@@ -139,6 +139,26 @@ Var DeleteDataCheckbox
 Var IsInstallOwner
 Var IsExistingInstall
 
+Section -InstallWinFsp
+  Call WinFspVersionSufficient
+  StrCmp $WinFspInstalled 1 winfsp_install_done
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File /oname=winfsp.msi "${WINFSP_MSI}"
+  Call InstallWinFspElevated
+  StrCmp $WinFspExitCode 0 winfsp_recheck
+  StrCmp $WinFspExitCode 3010 winfsp_recheck
+  StrCmp $WinFspExitCode 1223 winfsp_install_failed
+  Goto winfsp_install_failed
+winfsp_recheck:
+  Call WinFspVersionSufficient
+  StrCmp $WinFspInstalled 1 winfsp_install_done winfsp_install_failed
+winfsp_install_failed:
+  MessageBox MB_ICONSTOP|MB_OK "$(MSG_WINFSP)" /SD IDOK
+  Abort
+winfsp_install_done:
+SectionEnd
+
 Section "$(SEC_CORE)" SecCore
   SectionIn RO
   SetShellVarContext current
@@ -199,23 +219,6 @@ install_agent_stopped:
   CreateShortCut "$SMPROGRAMS\TeleFS.lnk" "$INSTDIR\telefs.exe"
 SectionEnd
 
-Section -InstallWinFsp
-  Call WinFspVersionSufficient
-  StrCmp $WinFspInstalled 1 winfsp_install_done
-  SetOutPath "$PLUGINSDIR"
-  File /oname=winfsp.msi "${WINFSP_MSI}"
-  Call InstallWinFspElevated
-  StrCmp $WinFspExitCode 0 winfsp_recheck
-  StrCmp $WinFspExitCode 3010 winfsp_recheck
-  StrCmp $WinFspExitCode 1223 winfsp_install_failed
-  Goto winfsp_install_failed
-winfsp_recheck:
-  Call WinFspVersionSufficient
-  StrCmp $WinFspInstalled 1 winfsp_install_done winfsp_install_failed
-winfsp_install_failed:
-  MessageBox MB_ICONINFORMATION|MB_OK "$(MSG_WINFSP)"
-winfsp_install_done:
-SectionEnd
 
 Section "$(SEC_DESKTOP)" SecDesktop
   SetShellVarContext current

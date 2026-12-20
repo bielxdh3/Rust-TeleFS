@@ -766,6 +766,40 @@ fn winfsp_install_accepts_reboot_required_and_surfaces_declined_uac() {
 }
 
 #[test]
+fn missing_winfsp_stops_setup_before_any_file_or_registry_is_written() {
+    let installer = include_str!("../../../distribution/installer.nsi");
+    let winfsp = installer
+        .find("Section -InstallWinFsp")
+        .expect("missing dedicated WinFsp prerequisite section");
+    let core = installer
+        .find("Section \"$(SEC_CORE)\" SecCore")
+        .expect("missing core section");
+    assert!(
+        winfsp < core,
+        "WinFsp must be checked before the core section copies binaries and registers the uninstaller"
+    );
+
+    let section = &installer[winfsp..];
+    let section = section.split_once("SectionEnd").unwrap().0;
+    let failed = section
+        .split_once("winfsp_install_failed:")
+        .expect("missing failure path")
+        .1
+        .split_once("winfsp_install_done:")
+        .unwrap()
+        .0;
+    assert!(
+        failed.contains("Abort"),
+        "a declined UAC prompt or failed MSI must end setup instead of falling through to success"
+    );
+    assert!(failed.contains("/SD IDOK"), "silent setup must not hang on the warning");
+
+    let init = section.find("InitPluginsDir").expect("plugins dir must be initialised");
+    let out = section.find("SetOutPath \"$PLUGINSDIR\"").unwrap();
+    assert!(init < out, "the MSI is extracted into an initialised plugins dir");
+}
+
+#[test]
 fn installer_start_never_warns_about_winfsp_before_the_prerequisite_section_runs() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let on_init = installer_function(installer, ".onInit");
