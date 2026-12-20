@@ -792,11 +792,19 @@ fn missing_winfsp_stops_setup_before_any_file_or_registry_is_written() {
         failed.contains("Abort"),
         "a declined UAC prompt or failed MSI must end setup instead of falling through to success"
     );
-    assert!(failed.contains("/SD IDOK"), "silent setup must not hang on the warning");
+    assert!(
+        failed.contains("/SD IDOK"),
+        "silent setup must not hang on the warning"
+    );
 
-    let init = section.find("InitPluginsDir").expect("plugins dir must be initialised");
+    let init = section
+        .find("InitPluginsDir")
+        .expect("plugins dir must be initialised");
     let out = section.find("SetOutPath \"$PLUGINSDIR\"").unwrap();
-    assert!(init < out, "the MSI is extracted into an initialised plugins dir");
+    assert!(
+        init < out,
+        "the MSI is extracted into an initialised plugins dir"
+    );
 }
 
 #[test]
