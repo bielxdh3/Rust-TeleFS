@@ -16,6 +16,8 @@ pub const QR_REFRESH_MARGIN_SECS: i64 = 5;
 pub const QR_MAX_REFRESHES: u32 = 40;
 /// Data center migrations followed for one token before giving up.
 pub const MAX_DC_MIGRATIONS: u32 = 3;
+/// Bound the first network request the agent makes before it can mount saved drives.
+const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `Debug` hides the QR URL: it carries a login token.
 #[derive(Clone, PartialEq, Eq)]
@@ -69,6 +71,8 @@ pub enum AuthError {
     WrongState(&'static str),
     #[error("cancelled")]
     Cancelled,
+    #[error("Telegram authorization check got no answer within {0:?}")]
+    SessionCheckTimeout(Duration),
     #[error(transparent)]
     Transport(TgError),
     #[error(transparent)]
@@ -165,7 +169,14 @@ impl<T: Transport> Auth<T> {
 
     /// Ask the server whether the stored session is still authorized.
     pub async fn check(&self) -> Result<AuthState, AuthError> {
-        let ok = self.transport.is_authorized().await.map_err(map_err)?;
+        let ok =
+            match tokio::time::timeout(AUTH_CHECK_TIMEOUT, self.transport.is_authorized()).await {
+                Ok(result) => result.map_err(map_err)?,
+                Err(_) => {
+                    self.transport.main_call_stalled();
+                    return Err(AuthError::SessionCheckTimeout(AUTH_CHECK_TIMEOUT));
+                }
+            };
         if ok {
             self.logged_in()?;
         } else {

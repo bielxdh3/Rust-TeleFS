@@ -16,6 +16,7 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
+    use std::future::Future;
     use std::io;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -23,7 +24,7 @@ mod app {
     use telefs_agent::config::Paths;
     use telefs_agent::mounter::WinFspMounter;
     use telefs_agent::{Agent, AgentDeps, Timings, logging};
-    use telefs_ipc::conn::{Client, ClientError, serve_connection};
+    use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
     use telefs_ipc::pipe::{PipeListener, connect, default_pipe_name};
     use telefs_ipc::protocol::{ErrorCode, RequestBody, ResponseBody};
     use telefs_ipc::start_error::{self, StartError};
@@ -35,6 +36,32 @@ mod app {
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     const ENTROPY: &[u8] = b"telefs-agent-v1";
+
+    fn spawn_agent_service<H, F>(
+        mut listener: PipeListener,
+        handler: Arc<H>,
+        startup: F,
+    ) -> (tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)
+    where
+        H: Handler,
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let serving = tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok(conn) => {
+                        tokio::spawn(serve_connection(conn, handler.clone()));
+                    }
+                    Err(e) => {
+                        tracing::warn!("accept failed: {e}");
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        });
+        let startup = tokio::spawn(startup);
+        (serving, startup)
+    }
 
     struct Args {
         data_dir: Option<PathBuf>,
@@ -233,7 +260,7 @@ mod app {
                     return 2;
                 }
             };
-            let mut listener = match PipeListener::bind(&pipe) {
+            let listener = match PipeListener::bind(&pipe) {
                 Ok(l) => l,
                 Err(e) => {
                     tracing::error!("cannot create the pipe {pipe}: {e}");
@@ -241,31 +268,22 @@ mod app {
                     return 3;
                 }
             };
-            agent.start().await;
-            start_error::clear(&root);
-            tracing::info!("agent ready on {pipe}");
             let stop = agent.shutdown_requested();
-            let serving = {
-                let agent = agent.clone();
-                tokio::spawn(async move {
-                    loop {
-                        match listener.accept().await {
-                            Ok(conn) => {
-                                tokio::spawn(serve_connection(conn, agent.clone()));
-                            }
-                            Err(e) => {
-                                tracing::warn!("accept failed: {e}");
-                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                            }
-                        }
-                    }
-                })
-            };
+            let startup_agent = agent.clone();
+            let startup_root = root.clone();
+            let (serving, startup) = spawn_agent_service(listener, agent.clone(), async move {
+                startup_agent.start().await;
+                start_error::clear(&startup_root);
+            });
+            tracing::info!("agent IPC ready on {pipe}");
             tokio::select! {
                 () = stop.cancelled() => {}
                 _ = tokio::signal::ctrl_c() => {}
             }
+            startup.abort();
+            let _ = startup.await;
             serving.abort();
+            let _ = serving.await;
             agent.shutdown().await;
             // A session revoked by a sign-out in this run must stay wiped: writing it back here
             // would bring it to life again when the server could not be told about the sign-out.
@@ -359,5 +377,72 @@ mod app {
         })
         .await
         .map_err(|_| "the running agent did not stop in time".to_owned())?
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use telefs_ipc::protocol::{AuthInfo, ErrorBody, Event, PROTOCOL_VERSION, StatusInfo};
+        use tokio::sync::broadcast;
+
+        struct StartingHandler(broadcast::Sender<Event>);
+
+        impl Handler for StartingHandler {
+            async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
+                match body {
+                    RequestBody::Status => Ok(ResponseBody::Status(StatusInfo {
+                        protocol: PROTOCOL_VERSION,
+                        agent_version: "1.0.2-r".into(),
+                        uptime_secs: 0,
+                        auth: AuthInfo::Checking,
+                        drives: 1,
+                        mounted: 0,
+                    })),
+                    _ => Ok(ResponseBody::Ack),
+                }
+            }
+
+            fn subscribe(&self) -> broadcast::Receiver<Event> {
+                self.0.subscribe()
+            }
+        }
+
+        #[tokio::test]
+        async fn pipe_answers_status_while_startup_is_pending() {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let pipe = format!(
+                r"\\.\pipe\telefs-agent-startup-test-{}-{nonce}",
+                std::process::id()
+            );
+            let listener = PipeListener::bind(&pipe).unwrap();
+            let handler = Arc::new(StartingHandler(broadcast::channel(4).0));
+            let (serving, startup) =
+                spawn_agent_service(listener, handler, std::future::pending::<()>());
+
+            let connection = tokio::time::timeout(Duration::from_secs(2), connect(&pipe))
+                .await
+                .expect("the startup pipe was not accepted")
+                .unwrap();
+            let mut client = Client::new(connection);
+            assert_eq!(
+                client.call(RequestBody::Subscribe).await.unwrap(),
+                ResponseBody::Subscribed
+            );
+            let ResponseBody::Status(status) = client.call(RequestBody::Status).await.unwrap()
+            else {
+                panic!("expected startup status")
+            };
+            assert_eq!(status.auth, AuthInfo::Checking);
+            assert!(!startup.is_finished());
+
+            drop(client);
+            startup.abort();
+            let _ = startup.await;
+            serving.abort();
+            let _ = serving.await;
+        }
     }
 }

@@ -50,7 +50,9 @@ struct ImportedChatsFile {
 /// Whether a failed session check only means Telegram could not be reached right now.
 fn session_error_is_transient(error: &AuthError) -> bool {
     match error {
-        AuthError::FloodWait(_) | AuthError::TooManyRequests => true,
+        AuthError::FloodWait(_)
+        | AuthError::TooManyRequests
+        | AuthError::SessionCheckTimeout(_) => true,
         AuthError::Transport(e) => matches!(
             telefs_telegram::error::classify(e),
             telefs_telegram::error::Action::RetryNow | telefs_telegram::error::Action::Flood(_)
@@ -1220,7 +1222,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             reserved_channels: Mutex::new(BTreeSet::new()),
             started: Instant::now(),
             shutting_down: CancellationToken::new(),
-            session_pending: std::sync::atomic::AtomicBool::new(false),
+            session_pending: std::sync::atomic::AtomicBool::new(true),
             request_gate: Arc::new(RequestGate::new()),
             auth_transition: AsyncMutex::new(()),
             signed_out: std::sync::atomic::AtomicBool::new(false),
@@ -1232,6 +1234,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         });
         // Forward login state changes to subscribers.
         let mut rx = agent.auth.subscribe();
+        let weak = Arc::downgrade(&agent);
         let ev = agent.events.clone();
         let stop = agent.shutting_down.clone();
         tokio::spawn(async move {
@@ -1240,7 +1243,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     () = stop.cancelled() => return,
                     r = rx.changed() => if r.is_err() { return },
                 }
-                let _ = ev.send(Event::Auth(map_auth(&rx.borrow())));
+                let Some(agent) = weak.upgrade() else {
+                    return;
+                };
+                let _ = ev.send(Event::Auth(agent.auth_info()));
             }
         });
         Self::spawn_upload_diagnostics(&agent);
@@ -1370,26 +1376,30 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     /// Check the stored session and mount every auto-mount drive that needs no password.
     ///
-    /// When the check fails because Telegram cannot be reached (the PC is offline), the start
-    /// does not wait: the check is retried in the background with a growing pause, and the
-    /// drives mount as soon as it answers. A rejected session is not retried.
+    /// A timed-out check lets existing local volumes mount while the check retries in the
+    /// background. Reaching Telegram is still required before mounting from a remote snapshot.
     pub async fn start(self: &Arc<Self>) {
+        self.session_pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Err(e) = self.auth.check().await {
             if session_error_is_transient(&e) {
+                let timed_out = matches!(&e, AuthError::SessionCheckTimeout(_));
                 tracing::warn!("session check failed ({e}); retrying in the background");
-                self.session_pending
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                if timed_out {
+                    self.mount_auto_drives(true).await;
+                }
                 let agent = self.clone();
                 tokio::spawn(async move { agent.retry_session_check().await });
                 return;
             }
             tracing::warn!("session check failed: {e}");
         }
-        self.mount_auto_drives().await;
+        self.mount_auto_drives(false).await;
+        self.end_session_check();
     }
 
     /// Check the session again after 2 s, 4 s, 8 s ... up to 60 s apart, until it answers (or
-    /// is rejected, or the agent shuts down), then mount the auto-mount drives.
+    /// is rejected, or the agent shuts down).
     async fn retry_session_check(self: Arc<Self>) {
         // Production starts at 2 s; the fast timings of tests shrink the pauses with the tick.
         let mut pause = self.timings.tick.min(Duration::from_secs(2));
@@ -1410,28 +1420,26 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 Ok(_) => {
                     tracing::info!("Telegram is reachable again; the saved login was checked");
-                    self.end_session_check();
                     break;
                 }
             }
         }
         if !self.shutting_down.is_cancelled() {
-            self.mount_auto_drives().await;
+            self.mount_auto_drives(false).await;
+            self.end_session_check();
         }
     }
 
     /// What the window is told about the login: a saved login that is still being checked is not
     /// "logged out".
     fn auth_info(&self) -> AuthInfo {
-        let state = self.auth.state();
-        if state == AuthState::LoggedOut
-            && self
-                .session_pending
-                .load(std::sync::atomic::Ordering::SeqCst)
+        if self
+            .session_pending
+            .load(std::sync::atomic::Ordering::SeqCst)
         {
             AuthInfo::Checking
         } else {
-            map_auth(&state)
+            map_auth(&self.auth.state())
         }
     }
 
@@ -1441,7 +1449,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let _ = self.events.send(Event::Auth(self.auth_info()));
     }
 
-    async fn mount_auto_drives(self: &Arc<Self>) {
+    async fn mount_auto_drives(self: &Arc<Self>, allow_pending_local: bool) {
         let ids: Vec<String> = lock(&self.drives).keys().cloned().collect();
         for id in ids {
             let Some(d) = self.drive(&id) else { continue };
@@ -1449,10 +1457,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let r = lock(&d.rec);
                 (r.options.auto_mount, r.encrypted)
             };
+            let can_mount_from_pending = allow_pending_local
+                && self
+                    .session_pending
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                && self
+                    .paths
+                    .drive_dir(&id)
+                    .join("vol")
+                    .join("catalog.db")
+                    .is_file();
             if auto
                 && !enc
-                && self.auth.state() == AuthState::LoggedIn
-                && let Err(e) = self.do_mount(&d).await
+                && (self.auth.state() == AuthState::LoggedIn || can_mount_from_pending)
+                && let Err(e) = self.do_mount(&d, allow_pending_local).await
             {
                 tracing::warn!("auto-mount of {id} failed: {}", e.message);
                 d.run.lock().await.last_error = Some(e.message);
@@ -1872,9 +1890,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     // ----- mounting -----
 
-    async fn do_mount(&self, d: &Arc<Drive<T>>) -> Result<(), ErrorBody> {
-        self.require_login()?;
+    async fn do_mount(
+        &self,
+        d: &Arc<Drive<T>>,
+        allow_pending_local: bool,
+    ) -> Result<(), ErrorBody> {
         let mut rec = lock(&d.rec).clone();
+        let root = self.paths.drive_dir(&rec.id).join("vol");
+        let local_startup_mount = allow_pending_local
+            && self
+                .session_pending
+                .load(std::sync::atomic::Ordering::SeqCst)
+            && root.join("catalog.db").is_file();
+        if !local_startup_mount {
+            self.require_login()?;
+        }
         let mut run = d.run.lock().await;
         if run.removed {
             return Err(err(ErrorCode::NotFound, "no such drive"));
@@ -1906,7 +1936,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "unlock the drive with its password first",
             ));
         }
-        let root = self.paths.drive_dir(&rec.id).join("vol");
         if pending_restore_path(&root).exists() {
             return Err(err(
                 ErrorCode::Conflict,
@@ -1934,7 +1963,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage_cancel.clone(),
         );
         storage.configure_routes(&rec.folder_channels, &rec.known_channels);
-        let _ = storage.detect_premium().await; // best effort: only raises the size limit
         let mut cfg = volume_config(&rec.options, &root, &rec.id);
         apply_write_settings(&mut cfg, *lock(&self.write_settings));
         cfg.ram_budget = Some(Arc::clone(&self.ram_budget));
@@ -2012,6 +2040,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
             .map_err(|e| err(ErrorCode::Internal, format!("mount failed: {e}")))?;
+        let premium_probe = storage.clone();
         let snap = SnapCtx {
             volume: volume.clone(),
             storage: storage.clone(),
@@ -2044,6 +2073,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         run.tasks = tasks;
         run.last_error = None;
         drop(run);
+        // Premium only raises the upload-size limit, so probe after exposing the mounted drive.
+        tokio::spawn(async move {
+            let _ = premium_probe.detect_premium().await;
+        });
         tracing::info!("drive {} mounted", rec.id);
         self.emit_drive(d).await;
         Ok(())
@@ -3306,7 +3339,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             RemoveDrive { drive } => self.remove_drive(&drive).await,
             Mount { drive } => {
                 let d = self.need_drive(&drive)?;
-                self.do_mount(&d).await?;
+                self.do_mount(&d, false).await?;
                 Ok(ResponseBody::Drive(self.info(&d).await))
             }
             Unmount { drive } => {

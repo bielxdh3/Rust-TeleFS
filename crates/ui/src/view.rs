@@ -308,8 +308,11 @@ fn render_loading(ui: &mut egui::Ui) {
         ui.add_space((ui.available_height() * 0.32).max(32.0));
         ui.add(egui::Spinner::new());
         ui.add_space(theme::space::M);
-        widgets::title(ui, "Checking account and drives", 20.0);
-        widgets::muted(ui, "The agent is sending the latest status.");
+        widgets::title(ui, "Starting the agent and connecting to Telegram...", 20.0);
+        widgets::muted(
+            ui,
+            "Drives with local data can mount while the agent connects to Telegram.",
+        );
     });
 }
 
@@ -3069,6 +3072,29 @@ mod tests {
         state.model.prefs.lang = Some(Lang::EnUs);
         let harness = harness_for(state, vec2(860.0, 620.0));
         assert!(harness.query_by_label("Language / Idioma").is_none());
+    }
+
+    #[test]
+    fn startup_loading_screen_explains_local_mounting_in_both_languages() {
+        for (lang, title, body) in [
+            (
+                Lang::EnUs,
+                "Starting the agent and connecting to Telegram...",
+                "Drives with local data can mount while the agent connects to Telegram.",
+            ),
+            (
+                Lang::PtBr,
+                "Iniciando o agente e conectando ao Telegram...",
+                "Drives com dados locais podem ser montados enquanto o agente se conecta ao Telegram.",
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.auth = Some(AuthInfo::Checking);
+            state.model.prefs.lang = Some(lang);
+            let harness = harness_for(state, vec2(860.0, 620.0));
+            harness.get_by_label(title);
+            harness.get_by_label(body);
+        }
     }
 
     #[test]

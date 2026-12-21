@@ -1305,6 +1305,194 @@ async fn cancelling_an_open_copy_releases_ram_and_stops_its_next_write() {
     fx.agent.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn ipc_reports_starting_while_the_first_telegram_check_is_stalled() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let transport = Arc::new(FakeTransport::new());
+    transport.never_answer_next_call("is_authorized");
+    let (agent, _) = build(&paths, &transport, fast());
+
+    let startup_agent = agent.clone();
+    let startup = tokio::spawn(async move { startup_agent.start().await });
+    tokio::task::yield_now().await;
+    let (client_stream, server_stream) = tokio::io::duplex(1 << 16);
+    let server = tokio::spawn(serve_connection(server_stream, agent.clone()));
+    let mut client = Client::new(client_stream);
+    assert_eq!(
+        client.call(RequestBody::Subscribe).await.unwrap(),
+        ResponseBody::Subscribed
+    );
+    let ResponseBody::Status(status) = client.call(RequestBody::Status).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(status.auth, AuthInfo::Checking);
+
+    startup.abort();
+    let _ = startup.await;
+    drop(client);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_reports_starting_until_the_initial_session_check_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let (agent, _) = build(&paths, &transport, fast());
+
+    let ResponseBody::Status(starting) = ok(&agent, RequestBody::Status).await else {
+        panic!()
+    };
+    assert_eq!(starting.auth, AuthInfo::Checking);
+
+    agent.start().await;
+    let ResponseBody::Status(ready) = ok(&agent, RequestBody::Status).await else {
+        panic!()
+    };
+    assert_eq!(ready.auth, AuthInfo::LoggedIn);
+}
+
+#[tokio::test(start_paused = true)]
+async fn auto_mount_does_not_wait_for_the_best_effort_premium_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let mut options = opts("X:");
+    options.auto_mount = true;
+    save_drives(
+        &paths.drives_file(),
+        &[DriveRecord {
+            id: "drive1".into(),
+            name: "Drive".into(),
+            channel_id: 1,
+            access_hash: 1,
+            options,
+            encrypted: false,
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            encrypted_data: false,
+            folder_channels: BTreeMap::new(),
+            known_channels: Vec::new(),
+        }],
+    )
+    .unwrap();
+    let volume_root = paths.drive_dir("drive1").join("vol");
+    drop(
+        Volume::open(
+            &volume_root,
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap(),
+    );
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    transport.never_answer_next_call("is_premium");
+    let (agent, mounter) = build(&paths, &transport, fast());
+
+    let startup_agent = agent.clone();
+    let startup = tokio::spawn(async move { startup_agent.start().await });
+    tokio::time::timeout(Duration::from_secs(5), startup)
+        .await
+        .expect("the premium probe can run after the existing drive is mounted")
+        .unwrap();
+    assert_eq!(mounter.mounted.lock().unwrap().len(), 1);
+    agent.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_startup_check_does_not_block_local_auto_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let mut options = opts("X:");
+    options.auto_mount = true;
+    save_drives(
+        &paths.drives_file(),
+        &[DriveRecord {
+            id: "drive1".into(),
+            name: "Drive".into(),
+            channel_id: 1,
+            access_hash: 1,
+            options,
+            encrypted: false,
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            encrypted_data: false,
+            folder_channels: BTreeMap::new(),
+            known_channels: Vec::new(),
+        }],
+    )
+    .unwrap();
+    let volume_root = paths.drive_dir("drive1").join("vol");
+    drop(
+        Volume::open(
+            &volume_root,
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap(),
+    );
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    transport.never_answer_next_call("is_authorized");
+    let (agent, mounter) = build(&paths, &transport, fast());
+
+    let startup_agent = agent.clone();
+    let startup = tokio::spawn(async move { startup_agent.start().await });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::time::timeout(Duration::from_secs(5), startup)
+        .await
+        .expect("the startup check should time out and leave retrying in the background")
+        .unwrap();
+    let mounted_while_auth_check_is_pending = mounter.mounted.lock().unwrap().len();
+
+    assert_eq!(
+        ok(&agent, RequestBody::AuthStatus).await,
+        ResponseBody::Auth(AuthInfo::Checking)
+    );
+    agent.shutdown().await;
+
+    assert_eq!(
+        mounted_while_auth_check_is_pending, 1,
+        "a remote authorization check must not delay mounting the local drive"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_retries_after_the_first_authorization_call_gets_no_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    transport.never_answer_next_call("is_authorized");
+    let (agent, _) = build(&paths, &transport, fast());
+
+    let startup_agent = agent.clone();
+    let startup = tokio::spawn(async move { startup_agent.start().await });
+    tokio::task::yield_now().await;
+    assert!(
+        !startup.is_finished(),
+        "the first Telegram request is stalled"
+    );
+
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        startup.is_finished(),
+        "startup must leave the stalled request and retry it in the background"
+    );
+    startup.await.unwrap();
+
+    tokio::time::advance(Duration::from_millis(20)).await;
+    tokio::task::yield_now().await;
+    let ResponseBody::Status(status) = ok(&agent, RequestBody::Status).await else {
+        panic!()
+    };
+    assert_eq!(status.auth, AuthInfo::LoggedIn);
+    assert_eq!(transport.main_stalls(), 1);
+}
+
 #[tokio::test]
 async fn start_add_mount_write_upload_snapshot_shutdown() {
     let fx = fixture(fast(), true).await;
