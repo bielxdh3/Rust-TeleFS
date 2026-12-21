@@ -16,9 +16,7 @@ use crate::{
 use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, vec2};
 use qrcodegen::{QrCode, QrCodeEcc};
 use std::hash::{Hash, Hasher};
-use telefs_ipc::protocol::{
-    ChatKind, DriveInfo, DriveState, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
-};
+use telefs_ipc::protocol::{ChatKind, DriveInfo, DriveState};
 
 /// Ephemeral presentation data. The QR URL is never retained: only a non-reversible hash and its
 /// rendered texture remain while the token is current. Clearing the login step drops the texture.
@@ -1525,14 +1523,14 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     page_heading(
         ui,
         "Sync & backup",
-        "Keep a restorable catalog, import selected conversations, and route folders to channels.",
+        "Back up your file list, import chosen conversations, and send folders to other channels.",
     );
     widgets::banner(
         ui,
         widgets::Tone::Accent,
         widgets::icon::INFO,
-        "Automatic catalog history",
-        "Catalog snapshots include the folder routing map so another PC can reopen the same remote data. File transfers continue independently of the snapshot schedule.",
+        "What the backup protects",
+        "Backups save file and folder names plus their destinations, so another PC can restore the same drive. File contents are sent separately.",
         |_| {},
     );
     ui.add_space(theme::space::L);
@@ -1543,7 +1541,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             ui,
             widgets::Kind::Secondary,
             Some(widgets::icon::SYNC),
-            "Refresh chats and routes",
+            "Refresh chats and folder destinations",
             !model.is_busy(&Busy::AvailableChats) && !model.is_busy(&Busy::ImportedChats),
         )
         .clicked()
@@ -1754,17 +1752,19 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 
     ui.add_space(theme::space::M);
-    widgets::title(ui, "Drive snapshots and folder routes", 19.0);
+    widgets::title(ui, "File list backups and folder destinations", 19.0);
     ui.add_space(theme::space::S);
 
     if model.drives.is_empty() {
         widgets::card(ui, |ui| {
-            widgets::muted(ui, "Add a drive to configure snapshots and folder routes.")
+            widgets::muted(
+                ui,
+                "Add a drive to set up file list backups and folder destinations.",
+            )
         });
     }
     for drive in &model.drives {
         let id = drive.id.clone();
-        let snapshot = model.snapshots.get(&id);
         let snapshot_busy = model.is_busy(&Busy::Snapshot(id.clone()));
         let restore_busy = model.is_busy(&Busy::Restore(id.clone()));
         let interval_busy = model.is_busy(&Busy::SnapshotInterval(id.clone()));
@@ -1774,85 +1774,45 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 widgets::badge(ui, drive_state_label(drive.state), drive_tone(drive.state));
             });
             ui.add_space(theme::space::S);
+            widgets::title(ui, "Automatic file list backup", 15.0);
+            widgets::muted(
+                ui,
+                "Backups save file and folder names so you can restore this drive on another PC.",
+            );
+            ui.add_space(theme::space::S);
             ui.horizontal_wrapped(|ui| {
-                // The slider edits a local value; the request is sent once when the gesture
-                // ends (drag released, focus left, or the Apply button), so the control is not
-                // disabled between steps.
-                let pending_id = ui
-                    .scope_id()
-                    .with(("snapshot-interval-pending", id.as_str()));
-                let pending: Option<u64> = ui.data(|data| data.get_temp(pending_id));
-                let mut interval = pending.unwrap_or(drive.snapshot_interval_secs);
-                let mut commit = false;
+                let mut interval = drive.snapshot_interval_secs;
                 ui.add_enabled_ui(!interval_busy, |ui| {
-                    let response = ui.add(
-                        egui::Slider::new(
-                            &mut interval,
-                            MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS,
-                        )
-                        .step_by(1.0)
-                        .text(tr("Snapshot interval")),
-                    );
-                    if response.changed() {
-                        ui.data_mut(|data| data.insert_temp(pending_id, interval));
-                    }
-                    let enter = response.has_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    let gesture_ended = (response.drag_stopped() || response.lost_focus() || enter)
-                        && !response.dragged();
-                    widgets::small_muted(ui, snapshot_interval_label(interval));
-                    let differs = interval != drive.snapshot_interval_secs;
-                    if differs
-                        && widgets::button(
-                            ui,
-                            widgets::Kind::Secondary,
-                            None,
-                            "Apply interval",
-                            true,
-                        )
-                        .clicked()
-                    {
-                        commit = true;
-                    }
-                    if differs && gesture_ended {
-                        commit = true;
-                    }
+                    egui::ComboBox::new(
+                        ("snapshot-interval", id.as_str()),
+                        tr("Automatic backup frequency"),
+                    )
+                    .selected_text(snapshot_interval_label(interval))
+                    .show_ui(ui, |ui| {
+                        for (seconds, label) in SNAPSHOT_INTERVALS {
+                            ui.selectable_value(&mut interval, seconds, tr(label));
+                        }
+                    });
                 });
-                if commit {
-                    ui.data_mut(|data| data.remove_temp::<u64>(pending_id));
+                if interval != drive.snapshot_interval_secs {
                     actions.push(Action::SetSnapshotInterval {
                         drive: id.clone(),
                         interval_secs: interval,
                     });
-                } else if interval == drive.snapshot_interval_secs && pending.is_some() {
-                    ui.data_mut(|data| data.remove_temp::<u64>(pending_id));
                 }
             });
-            widgets::small_muted(ui, "Allowed cadence: 5 minutes to 24 hours.");
+            widgets::small_muted(ui, "Choose a backup interval from 5 minutes to 24 hours.");
             ui.add_space(theme::space::M);
-            if let Some(snapshot) = snapshot {
-                widgets::muted(
-                    ui,
-                    tf!(
-                        "Latest snapshot: {} · remote catalog",
-                        format::bytes(snapshot.size)
-                    ),
-                );
-            } else {
-                widgets::muted(
-                    ui,
-                    "No snapshot has been published in this window session yet.",
-                );
-            }
+            widgets::muted(ui, snapshot_backup_status(drive.last_snapshot_at_ms));
             ui.add_space(theme::space::M);
 
             ui.horizontal_wrapped(|ui| {
-                widgets::title(ui, "Folder upload routes", 15.0);
+                widgets::title(ui, "Folder destinations", 15.0);
                 if widgets::button(
                     ui,
                     widgets::Kind::Secondary,
                     Some(widgets::icon::ADD),
-                    "Add route",
+                    "Add folder destination",
                     !model.is_busy(&Busy::FolderChannels(id.clone()))
                         && !model.is_busy(&Busy::FolderRoute(id.clone()))
                         && !model.is_busy(&Busy::AvailableChats),
@@ -1865,6 +1825,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     });
                 }
             });
+            widgets::small_muted(
+                ui,
+                "Files in /Photos can go to another Telegram channel; other folders stay on the main channel.",
+            );
             match model.folder_channels.get(&id) {
                 Some(routes) if routes.is_empty() => {
                     widgets::small_muted(ui, "New files use the drive's primary Telegram channel.");
@@ -1898,10 +1862,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     }
                 }
                 None if model.is_busy(&Busy::FolderChannels(id.clone())) => {
-                    widgets::small_muted(ui, "Loading saved folder routes…");
+                    widgets::small_muted(ui, "Loading saved folder destinations…");
                 }
                 None => {
-                    widgets::small_muted(ui, "Folder routes have not been loaded yet.");
+                    widgets::small_muted(ui, "Folder destinations have not been loaded yet.");
                 }
             }
             if let Some(error) = model.card_errors.get(&id) {
@@ -1914,9 +1878,9 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     widgets::Kind::Primary,
                     Some(widgets::icon::SYNC),
                     if snapshot_busy {
-                        "Creating snapshot…"
+                        "Backing up…"
                     } else {
-                        "Create snapshot now"
+                        "Back up now"
                     },
                     drive.state == DriveState::Mounted && !snapshot_busy,
                 )
@@ -1929,23 +1893,20 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     widgets::Kind::Secondary,
                     Some(widgets::icon::HISTORY),
                     if restore_busy {
-                        "Restoring…"
+                        "Restoring backup…"
                     } else {
-                        "Restore latest snapshot"
+                        "Restore last backup"
                     },
-                    drive.state == DriveState::Stopped && !restore_busy,
+                    matches!(drive.state, DriveState::Stopped | DriveState::Mounted)
+                        && !restore_busy,
                 )
                 .clicked()
                 {
                     actions.push(Action::AskRestore(id.clone()));
                 }
             });
-            if drive.state == DriveState::Mounted {
-                widgets::small_muted(ui, "Unmount this drive before restoring its catalog.");
-            } else if drive.state != DriveState::Stopped {
-                widgets::small_muted(ui, "Unlock this drive before restoring its catalog.");
-            } else if drive.state != DriveState::Mounted && !snapshot_busy {
-                widgets::small_muted(ui, "Mount the drive before creating a snapshot.");
+            if drive.state != DriveState::Mounted && !snapshot_busy {
+                widgets::small_muted(ui, "Mount the drive before making a backup.");
             }
         });
         ui.add_space(theme::space::M);
@@ -1960,14 +1921,65 @@ fn chat_kind_label(kind: ChatKind) -> &'static str {
     }
 }
 
+const SNAPSHOT_INTERVALS: [(u64, &str); 11] = [
+    (300, "Every 5 minutes"),
+    (600, "Every 10 minutes"),
+    (900, "Every 15 minutes"),
+    (1_800, "Every 30 minutes"),
+    (2_700, "Every 45 minutes"),
+    (3_600, "Every hour"),
+    (7_200, "Every 2 hours"),
+    (14_400, "Every 4 hours"),
+    (28_800, "Every 8 hours"),
+    (43_200, "Every 12 hours"),
+    (86_400, "Every 24 hours"),
+];
+
 fn snapshot_interval_label(seconds: u64) -> String {
-    match seconds {
-        300 => "Every 5 minutes".into(),
-        900 => "Every 15 minutes".into(),
-        3_600 => "Every hour".into(),
-        86_400 => "Every 24 hours".into(),
-        _ => tf!("Every {}", format::duration_secs(seconds)),
+    if let Some((_, label)) = SNAPSHOT_INTERVALS
+        .iter()
+        .find(|(value, _)| *value == seconds)
+    {
+        return tr(label).into_owned();
     }
+    tf!("Every {}", format::duration_secs(seconds))
+}
+
+fn snapshot_backup_status(last_snapshot_at_ms: Option<i64>) -> String {
+    let Some(last_snapshot_at_ms) = last_snapshot_at_ms.filter(|value| *value > 0) else {
+        return tr("The last backup time is not available yet.").into_owned();
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().min(i64::MAX as u128) as i64
+        });
+    let age_secs = now_ms.saturating_sub(last_snapshot_at_ms).max(0) as u64 / 1_000;
+    let age = if age_secs < 60 {
+        tr("Just now").into_owned()
+    } else if age_secs < 3_600 {
+        let minutes = age_secs / 60;
+        if minutes == 1 {
+            tf!("{} minute ago", minutes)
+        } else {
+            tf!("{} minutes ago", minutes)
+        }
+    } else if age_secs < 86_400 {
+        let hours = age_secs / 3_600;
+        if hours == 1 {
+            tf!("{} hour ago", hours)
+        } else {
+            tf!("{} hours ago", hours)
+        }
+    } else {
+        let days = age_secs / 86_400;
+        if days == 1 {
+            tf!("{} day ago", days)
+        } else {
+            tf!("{} days ago", days)
+        }
+    };
+    tf!("Last backup: {} · saved to Telegram", age)
 }
 
 fn drive_state_label(state: DriveState) -> &'static str {
@@ -2598,9 +2610,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
                     }
                     Dialog::Restore { drive, name } => {
-                        widgets::muted(ui, tf!("Restore the newest remote catalog snapshot into {}?", name));
+                        widgets::muted(ui, tf!("Restore the latest backup of {}?", name));
                         ui.add_space(theme::space::S);
-                        widgets::small_muted(ui, "The drive must be stopped. This replaces the local catalog state; unconfirmed local files are preserved for recovery.");
+                        widgets::small_muted(ui, "This replaces the saved file list on this PC. Files waiting to upload are kept for recovery.");
                         let uncertain = model.restore_uncertain.contains(drive.as_str());
                         if uncertain {
                             ui.add_space(theme::space::M);
@@ -2611,9 +2623,26 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             ui,
                             actions,
                             Action::ConfirmRestore,
-                            if uncertain { "Retry restore" } else { "Restore catalog" },
+                            if uncertain { "Retry restore" } else { "Restore backup" },
                             busy,
                             true,
+                        );
+                    }
+                    Dialog::UnmountBeforeRestore { name, error, .. } => {
+                        widgets::muted(ui, tf!("To restore the latest backup, {} must be unmounted first.", name));
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "TeleFS will unmount the drive, then show the restore confirmation.");
+                        if let Some(error) = error {
+                            ui.add_space(theme::space::M);
+                            error_message(ui, error);
+                        }
+                        dialog_buttons(
+                            ui,
+                            actions,
+                            Action::ConfirmUnmountForRestore,
+                            "Unmount drive",
+                            busy,
+                            false,
                         );
                     }
                     Dialog::FolderMapping {
@@ -2624,12 +2653,12 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     } => {
                         widgets::muted(
                             ui,
-                            "Route files inside one top-level folder to a Telegram channel you can access.",
+                            "Choose a folder whose files should go to another Telegram channel, for example /Archive.",
                         );
                         ui.add_space(theme::space::M);
                         widgets::field(
                             ui,
-                            "Top-level folder path",
+                            "Folder to send to another channel",
                             folder,
                             "/Archive",
                             false,
@@ -2655,7 +2684,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             });
                         widgets::small_muted(
                             ui,
-                            "Only broadcast channels are accepted. Choosing the primary channel removes this extra route.",
+                            "Only broadcast channels are available. Choose the drive's main channel to send this folder there.",
                         );
                         if let Some(error) = error {
                             error_message(ui, error);
@@ -2669,7 +2698,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 folder,
                                 chat_id: *chat_id,
                             },
-                            "Save route",
+                            "Save destination",
                             busy,
                             false,
                         );
@@ -2870,8 +2899,9 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::EnableEncryption { .. } => "Enable encryption",
         Dialog::DisableEncryption { .. } => "Turn encryption off?",
         Dialog::ChangePassword { .. } => "Change encryption password",
-        Dialog::Restore { .. } => "Restore catalog?",
-        Dialog::FolderMapping { .. } => "Route a folder to a channel",
+        Dialog::Restore { .. } => "Restore from a backup?",
+        Dialog::UnmountBeforeRestore { .. } => "Unmount before restore?",
+        Dialog::FolderMapping { .. } => "Choose a channel for a folder",
         Dialog::Logout => "Sign out?",
         Dialog::StopAgent { .. } => "Stop the agent?",
         Dialog::CloseHint => "Keep running in the notification area",
@@ -2888,6 +2918,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::EnableEncryption { drive, .. }
         | Dialog::DisableEncryption { drive }
         | Dialog::ChangePassword { drive, .. } => Busy::Drive(drive.clone()),
+        Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),
         Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,
@@ -3641,7 +3672,16 @@ mod tests {
                     name: "Archive".into(),
                 },
                 egui::accesskit::Role::Button,
-                "Restore catalog",
+                "Restore backup",
+            ),
+            (
+                Dialog::UnmountBeforeRestore {
+                    drive: "drive-1".into(),
+                    name: "Archive".into(),
+                    error: None,
+                },
+                egui::accesskit::Role::Button,
+                "Unmount drive",
             ),
             (
                 Dialog::FolderMapping {
@@ -3651,7 +3691,7 @@ mod tests {
                     error: None,
                 },
                 egui::accesskit::Role::TextInput,
-                "Top-level folder path",
+                "Folder to send to another channel",
             ),
             (Dialog::Logout, egui::accesskit::Role::Button, "Sign out"),
             (
@@ -3694,6 +3734,7 @@ mod tests {
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            last_snapshot_at_ms: None,
             mounted_at: None,
             last_error: None,
         });
@@ -3750,13 +3791,16 @@ mod tests {
         harness.run();
 
         harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Filter conversations");
-        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::ComboBox,
+            "Automatic backup frequency",
+        );
         harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Project group (Group)");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "List remote files");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chats");
 
         harness
-            .get_by_role_and_label(egui::accesskit::Role::Button, "Add route")
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Add folder destination")
             .click();
         harness.run();
         assert!(
@@ -3775,7 +3819,129 @@ mod tests {
     }
 
     #[test]
-    fn the_snapshot_interval_is_sent_once_when_the_gesture_ends() {
+    fn snapshot_card_uses_plain_words_and_friendly_backup_choices() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state
+            .model
+            .drives
+            .push(sample_drive("d1", DriveState::Stopped));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_000.0));
+
+        assert_eq!(
+            harness
+                .query_all_by_label("Automatic file list backup")
+                .count(),
+            1
+        );
+        assert_eq!(
+            harness
+                .query_all_by_label("The last backup time is not available yet.")
+                .count(),
+            1
+        );
+        harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::ComboBox,
+                "Automatic backup frequency",
+            )
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.query_all_by_label("Every 15 minutes").count(), 1);
+        assert_eq!(harness.query_all_by_label("900").count(), 0);
+        assert_eq!(
+            harness
+                .query_all_by_label(
+                    "Files in /Photos can go to another Telegram channel; other folders stay on the main channel."
+                )
+                .count(),
+            1
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        harness.state_mut().model.prefs.lang = Some(Lang::PtBr);
+        harness.run_steps(4);
+        assert_eq!(
+            harness
+                .query_all_by_label("Backup automático da lista de arquivos")
+                .count(),
+            1
+        );
+        harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::ComboBox,
+                "Frequência do backup automático",
+            )
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.query_all_by_label("A cada 15 minutos").count(), 1);
+        assert_eq!(
+            harness
+                .query_all_by_label(
+                    "Os arquivos de /Fotos podem ir para outro canal do Telegram; as outras pastas ficam no canal principal."
+                )
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn snapshot_card_shows_the_latest_backup_time_and_status() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        let mut drive = sample_drive("d1", DriveState::Stopped);
+        drive.last_snapshot_at_ms = Some(now_ms);
+        state.model.drives.push(drive);
+        let harness = harness_for(state, vec2(1_080.0, 1_000.0));
+
+        assert_eq!(
+            harness
+                .query_all_by_label("Last backup: Just now · saved to Telegram")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn restore_from_a_mounted_drive_offers_the_unmount_step() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state
+            .model
+            .drives
+            .push(sample_drive("d1", DriveState::Mounted));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_000.0));
+        assert!(
+            !harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "Restore last backup")
+                .accesskit_node()
+                .is_disabled(),
+            "restore should open the unmount-first guidance while mounted"
+        );
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Restore last backup")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Unmount drive");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Unmount drive")
+            .click();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .state()
+                .actions
+                .iter()
+                .any(|action| { matches!(action, Action::ConfirmUnmountForRestore) })
+        );
+    }
+
+    #[test]
+    fn the_snapshot_interval_choice_sends_one_friendly_value() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
         state.model.drives.push(DriveInfo {
@@ -3792,6 +3958,7 @@ mod tests {
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            last_snapshot_at_ms: None,
             mounted_at: None,
             last_error: None,
         });
@@ -3813,42 +3980,14 @@ mod tests {
         harness.run();
 
         harness
-            .get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval")
-            .focus();
-        harness.run();
-        for _ in 0..5 {
-            harness.key_press(egui::Key::ArrowRight);
-            harness.run();
-        }
-        let interval_actions = |harness: &Harness<'_, TestUi>| {
-            harness
-                .state()
-                .actions
-                .iter()
-                .filter(|action| matches!(action, Action::SetSnapshotInterval { .. }))
-                .count()
-        };
-        assert_eq!(
-            interval_actions(&harness),
-            0,
-            "nothing is sent while the value is still being changed"
-        );
-        assert!(
-            !harness
-                .state()
-                .model
-                .is_busy(&Busy::SnapshotInterval("d1".into())),
-            "the control stays usable during the gesture"
-        );
-        assert!(
-            !harness
-                .get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval")
-                .accesskit_node()
-                .is_disabled()
-        );
-
-        harness.key_press(egui::Key::Enter);
-        harness.run();
+            .get_by_role_and_label(
+                egui::accesskit::Role::ComboBox,
+                "Automatic backup frequency",
+            )
+            .click();
+        harness.run_steps(2);
+        harness.get_by_label("Every 30 minutes").click();
+        harness.run_steps(2);
         let sent: Vec<_> = harness
             .state()
             .actions
@@ -3860,8 +3999,14 @@ mod tests {
             .collect();
         assert_eq!(
             sent,
-            vec![DEFAULT_SNAPSHOT_INTERVAL_SECS + 5],
-            "exactly one request with the final value"
+            vec![1_800],
+            "exactly one request with the selected value"
+        );
+        assert!(
+            harness
+                .state()
+                .model
+                .is_busy(&Busy::SnapshotInterval("d1".into()))
         );
     }
 
@@ -3965,7 +4110,7 @@ mod tests {
     #[test]
     fn every_page_keeps_its_own_scroll_position() {
         const SETTINGS: &str = "Choose how TeleFS starts and how the window looks and behaves.";
-        const BACKUP: &str = "Keep a restorable catalog, import selected conversations, and route folders to channels.";
+        const BACKUP: &str = "Back up your file list, import chosen conversations, and send folders to other channels.";
         fn top(h: &Harness<'static, TestUi>, label: &str) -> f32 {
             h.get_by_label(label).rect().top()
         }
@@ -4177,6 +4322,7 @@ mod tests {
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            last_snapshot_at_ms: None,
             mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
             last_error: None,
         }

@@ -234,31 +234,54 @@ pub static PT_B: &[(&str, &str)] = &[
     ("New password", "Nova senha"),
     ("Confirm new password", "Confirmar a nova senha"),
     (
-        "Restore the newest remote catalog snapshot into {}?",
-        "Restaurar em {} o instantâneo de catálogo remoto mais recente?",
+        "Restore the latest backup of {}?",
+        "Restaurar o backup mais recente de {}?",
     ),
     (
-        "The drive must be stopped. This replaces the local catalog state; unconfirmed local files are preserved for recovery.",
-        "O drive precisa estar parado. Isto substitui o estado local do catálogo; arquivos locais não confirmados ficam guardados para recuperação.",
+        "This replaces the saved file list on this PC. Files waiting to upload are kept for recovery.",
+        "Isto substitui a lista de arquivos salva neste PC. Os arquivos que ainda vão ser enviados ficam guardados para recuperação.",
     ),
     ("Retry restore", "Tentar restaurar de novo"),
-    ("Restore catalog", "Restaurar o catálogo"),
+    ("Restore backup", "Restaurar o backup"),
+    ("Restore from a backup?", "Restaurar de um backup?"),
     (
-        "Route files inside one top-level folder to a Telegram channel you can access.",
-        "Direcione os arquivos de uma pasta de primeiro nível para um canal do Telegram que você acessa.",
+        "To restore the latest backup, {} must be unmounted first.",
+        "Para restaurar o backup mais recente, {} precisa ser desmontado primeiro.",
     ),
     (
-        "Top-level folder path",
-        "Caminho da pasta de primeiro nível",
+        "TeleFS will unmount the drive, then show the restore confirmation.",
+        "O TeleFS vai desmontar o drive e depois mostrar a confirmação da restauração.",
+    ),
+    ("Unmount before restore?", "Desmontar antes de restaurar?"),
+    ("Unmount drive", "Desmontar drive"),
+    (
+        "Drive unmounted. Review the restore details to continue.",
+        "Drive desmontado. Confira os detalhes da restauração para continuar.",
+    ),
+    (
+        "Unlock {} before restoring its backup.",
+        "Desbloqueie {} antes de restaurar o backup.",
+    ),
+    (
+        "Fix the issue with {} before restoring its backup.",
+        "Resolva o problema de {} antes de restaurar o backup.",
+    ),
+    (
+        "Choose a folder whose files should go to another Telegram channel, for example /Archive.",
+        "Escolha uma pasta cujos arquivos devem ir para outro canal do Telegram, por exemplo /Fotos.",
+    ),
+    (
+        "Folder to send to another channel",
+        "Pasta para enviar a outro canal",
     ),
     ("Unavailable channel {}", "Canal indisponível {}"),
     ("Drive primary channel", "Canal principal do drive"),
     ("Upload channel", "Canal de envio"),
     (
-        "Only broadcast channels are accepted. Choosing the primary channel removes this extra route.",
-        "Só canais de transmissão são aceitos. Escolher o canal principal remove esta rota extra.",
+        "Only broadcast channels are available. Choose the drive's main channel to send this folder there.",
+        "Só canais de transmissão estão disponíveis. Escolha o canal principal do drive para enviar esta pasta para lá.",
     ),
-    ("Save route", "Salvar a rota"),
+    ("Save destination", "Salvar destino"),
     (
         "Sign out of Telegram on this agent? You will need to authenticate again before mounting drives.",
         "Sair do Telegram neste agente? Você precisará entrar de novo antes de montar drives.",
@@ -358,8 +381,8 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Restore catalog?", "Restaurar o catálogo?"),
     (
-        "Route a folder to a channel",
-        "Direcionar uma pasta para um canal",
+        "Choose a channel for a folder",
+        "Escolher um canal para uma pasta",
     ),
     ("Sign out?", "Sair da conta?"),
     ("Stop the agent?", "Parar o agente?"),
@@ -507,8 +530,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "O intervalo dos instantâneos precisa ficar entre 5 minutos e 24 horas.",
     ),
     (
-        "Log into Telegram before changing folder routes.",
-        "Entre no Telegram antes de mudar as rotas de pastas.",
+        "Log into Telegram before changing folder destinations.",
+        "Entre no Telegram antes de mudar os destinos de pastas.",
     ),
     ("Could not {}: {}", "Não foi possível {}: {}"),
     (
@@ -529,16 +552,12 @@ pub static PT_B: &[(&str, &str)] = &[
         "{} voltou à última versão enviada.",
     ),
     (
-        "Snapshot schedule set to {}.",
-        "Agenda dos instantâneos definida para {}.",
+        "Automatic backup frequency set to {}.",
+        "Frequência do backup automático definida para {}.",
     ),
     (
-        "Catalog of {} saved to Telegram ({}).",
-        "Catálogo de {} salvo no Telegram ({}).",
-    ),
-    (
-        "{} was restored from its latest snapshot.",
-        "{} foi restaurado a partir do último instantâneo.",
+        "{} was restored from its latest backup.",
+        "{} foi restaurado a partir do último backup.",
     ),
     (
         "The result of restoring {} is unknown. Check the drive before trying again.",

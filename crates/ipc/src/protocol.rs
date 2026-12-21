@@ -626,6 +626,9 @@ pub struct DriveInfo {
     pub options: DriveOptions,
     pub encrypted: bool,
     pub snapshot_interval_secs: u64,
+    /// Unix milliseconds of the most recently published catalog snapshot, if known locally.
+    #[serde(default)]
+    pub last_snapshot_at_ms: Option<i64>,
     /// Mount point actually in use while mounted (`*:` resolves to a letter).
     pub mounted_at: Option<String>,
     pub last_error: Option<String>,
@@ -786,6 +789,9 @@ pub struct CacheInfo {
 pub struct SnapshotInfo {
     pub message_id: i32,
     pub size: u64,
+    /// Unix milliseconds when the catalog included in this snapshot was exported.
+    #[serde(default)]
+    pub published_at_ms: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1233,6 +1239,7 @@ mod wire_tests {
             },
             encrypted: true,
             snapshot_interval_secs: 900,
+            last_snapshot_at_ms: Some(1_700_000_000_000),
             mounted_at: Some("X:".into()),
             last_error: None,
         }
@@ -1328,6 +1335,7 @@ mod wire_tests {
             ResponseBody::Snapshot(SnapshotInfo {
                 message_id: 4,
                 size: 5,
+                published_at_ms: 6,
             }),
             ResponseBody::AvailableChats {
                 chats: vec![ChatInfo {

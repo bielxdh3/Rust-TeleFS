@@ -45,6 +45,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+        last_snapshot_at_ms: None,
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
     }
@@ -1135,13 +1136,38 @@ fn snapshot_now_and_restore_with_confirmation() {
         Ok(ResponseBody::Snapshot(SnapshotInfo {
             message_id: 77,
             size: 2048,
+            published_at_ms: 1_700_000_000_000,
         })),
     );
     assert_eq!(r.m().snapshots["d1"].message_id, 77);
+    assert_eq!(
+        r.m().drive("d1").unwrap().last_snapshot_at_ms,
+        Some(1_700_000_000_000)
+    );
     assert!(!r.m().is_busy(&Busy::Snapshot("d1".into())));
-    // restoring replaces the local catalog: only on a stopped drive, only after a confirmation
+    // A mounted drive is unmounted first, then the separate restore confirmation is shown.
+    r.mark();
     r.act(Action::AskRestore("d1".into()));
-    assert_eq!(r.m().dialog, None);
+    assert!(matches!(
+        r.m().dialog,
+        Some(Dialog::UnmountBeforeRestore { ref drive, .. }) if drive == "d1"
+    ));
+    r.act(Action::ConfirmUnmountForRestore);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::Unmount { drive: "d1".into() }]
+    );
+    let mut stopped_d1 = drive("d1", DriveState::Stopped);
+    stopped_d1.last_snapshot_at_ms = Some(1_700_000_000_000);
+    r.reply(
+        |b| matches!(b, RequestBody::Unmount { drive } if drive == "d1"),
+        Ok(ResponseBody::Drive(stopped_d1)),
+    );
+    assert!(matches!(
+        r.m().dialog,
+        Some(Dialog::Restore { ref drive, .. }) if drive == "d1"
+    ));
+    r.act(Action::CloseDialog);
     r.act(Action::AskRestore("d2".into()));
     assert!(matches!(r.m().dialog, Some(Dialog::Restore { .. })));
     r.mark();
@@ -1156,6 +1182,13 @@ fn snapshot_now_and_restore_with_confirmation() {
     );
     assert_eq!(r.m().dialog, None);
     assert_eq!(r.toast_texts().last().unwrap().0, ToastKind::Success);
+    assert!(
+        r.toast_texts()
+            .last()
+            .unwrap()
+            .1
+            .contains("was restored from its latest backup")
+    );
 }
 
 #[test]

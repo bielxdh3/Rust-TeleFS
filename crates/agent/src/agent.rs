@@ -1805,6 +1805,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn info(&self, d: &Drive<T>) -> DriveInfo {
         let rec = lock(&d.rec).clone();
+        let last_snapshot_at_ms = Ledger::load(&self.ledger_path(&rec.id))
+            .retained
+            .last()
+            .map(|(_, export_ms)| *export_ms);
         let run = d.run.lock().await;
         let restore_error = lock(&d.restore_error).clone();
         let state = if run.active() {
@@ -1823,6 +1827,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             options: rec.options,
             encrypted: rec.encrypted,
             snapshot_interval_secs: rec.snapshot_interval_secs,
+            last_snapshot_at_ms,
             mounted_at: run.mount_point(),
             last_error: run.last_error.clone().or(restore_error),
         }
@@ -2967,9 +2972,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 return Err(err(ErrorCode::Conflict, conflict.message()));
             }
         };
+        let published_at_ms = Ledger::load(&self.ledger_path(id))
+            .retained
+            .last()
+            .map_or(0, |(_, export_ms)| *export_ms);
         Ok(ResponseBody::Snapshot(SnapshotInfo {
             message_id: head.snapshot.msg,
             size: head.snapshot.len,
+            published_at_ms,
         }))
     }
 

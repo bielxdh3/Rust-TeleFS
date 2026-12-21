@@ -272,6 +272,11 @@ pub enum Dialog {
         drive: DriveId,
         name: String,
     },
+    UnmountBeforeRestore {
+        drive: DriveId,
+        name: String,
+        error: Option<String>,
+    },
     FolderMapping {
         drive: DriveId,
         folder: String,
@@ -385,6 +390,7 @@ pub enum Action {
     },
     SnapshotNow(DriveId),
     AskRestore(DriveId),
+    ConfirmUnmountForRestore,
     ConfirmRestore,
     // settings
     SetTheme(ThemeChoice),
@@ -456,6 +462,7 @@ enum Pending {
     AddDrive,
     Mount(DriveId),
     Unmount(DriveId),
+    UnmountForRestore(DriveId),
     Remove(DriveId),
     ClearCache(DriveId),
     SetStorage(DriveId, u64, bool, Option<String>),
@@ -487,6 +494,7 @@ impl Pending {
                 | Self::AddDrive
                 | Self::Mount(_)
                 | Self::Unmount(_)
+                | Self::UnmountForRestore(_)
                 | Self::Remove(_)
                 | Self::ClearCache(_)
                 | Self::SetStorage(..)
@@ -1093,6 +1101,16 @@ impl Model {
                 RequestBody::Unmount { drive: id.clone() },
                 Pending::Unmount(id.clone()),
             ),
+            Action::ConfirmUnmountForRestore => {
+                if let Some(Dialog::UnmountBeforeRestore { drive, .. }) = &self.dialog {
+                    let id = drive.clone();
+                    self.drive_request(
+                        &id,
+                        RequestBody::Unmount { drive: id.clone() },
+                        Pending::UnmountForRestore(id.clone()),
+                    );
+                }
+            }
             Action::OpenDrive(id) => match self.drive(&id) {
                 Some(DriveInfo {
                     state: DriveState::Mounted,
@@ -1484,7 +1502,7 @@ impl Model {
                 } else if !self.logged_in() {
                     self.toast(
                         ToastKind::Error,
-                        "Log into Telegram before changing folder routes.",
+                        "Log into Telegram before changing folder destinations.",
                     );
                 } else if self.drive(&drive).is_some()
                     && self.busy.insert(Busy::FolderRoute(drive.clone()))
@@ -1535,8 +1553,33 @@ impl Model {
                 }
             }
             Action::AskRestore(id) => {
-                if let Some(name) = self.stopped_drive_name(&id, "restoring its catalog") {
-                    self.dialog = Some(Dialog::Restore { drive: id, name });
+                if let Some(drive) = self.drive(&id).cloned() {
+                    match drive.state {
+                        DriveState::Mounted => {
+                            self.dialog = Some(Dialog::UnmountBeforeRestore {
+                                drive: id,
+                                name: drive.name,
+                                error: None,
+                            });
+                        }
+                        DriveState::Stopped => {
+                            self.dialog = Some(Dialog::Restore {
+                                drive: id,
+                                name: drive.name,
+                            });
+                        }
+                        DriveState::Locked => self.toast(
+                            ToastKind::Error,
+                            tf!("Unlock {} before restoring its backup.", drive.name),
+                        ),
+                        DriveState::Error => self.toast(
+                            ToastKind::Error,
+                            tf!(
+                                "Fix the issue with {} before restoring its backup.",
+                                drive.name
+                            ),
+                        ),
+                    }
                 }
             }
             Action::ConfirmRestore => {
@@ -1912,6 +1955,9 @@ impl Model {
                 | Dialog::ChangePassword { drive, .. },
             ) => self.is_busy(&Busy::Drive(drive.clone())),
             Some(Dialog::Restore { drive, .. }) => self.is_busy(&Busy::Restore(drive.clone())),
+            Some(Dialog::UnmountBeforeRestore { drive, .. }) => {
+                self.is_busy(&Busy::Drive(drive.clone()))
+            }
             Some(Dialog::FolderMapping { drive, .. }) => {
                 self.is_busy(&Busy::FolderRoute(drive.clone()))
             }
@@ -2146,6 +2192,7 @@ impl Model {
             (
                 p @ (Pending::Mount(_)
                 | Pending::Unmount(_)
+                | Pending::UnmountForRestore(_)
                 | Pending::Remove(_)
                 | Pending::ClearCache(_)
                 | Pending::SetStorage(..)
@@ -2275,7 +2322,7 @@ impl Model {
                         self.toast(
                             ToastKind::Success,
                             tf!(
-                                "Snapshot schedule set to {}.",
+                                "Automatic backup frequency set to {}.",
                                 format::duration_secs(interval_secs)
                             ),
                         );
@@ -2314,10 +2361,13 @@ impl Model {
                 match r {
                     Ok(ResponseBody::Snapshot(s)) => {
                         let text = tf!(
-                            "Catalog of {} saved to Telegram ({}).",
+                            "Backup of {} saved to Telegram ({}).",
                             self.drive_name(&id),
                             format::bytes(s.size)
                         );
+                        if let Some(drive) = self.drives.iter_mut().find(|drive| drive.id == id) {
+                            drive.last_snapshot_at_ms = Some(s.published_at_ms);
+                        }
                         self.snapshots.insert(id, s);
                         self.toast(ToastKind::Success, text);
                     }
@@ -2341,7 +2391,7 @@ impl Model {
                 match r {
                     Ok(_) => {
                         let text = tf!(
-                            "{} was restored from its latest snapshot.",
+                            "{} was restored from its latest backup.",
                             self.drive_name(&id)
                         );
                         self.toast(ToastKind::Success, text);
@@ -2398,6 +2448,7 @@ impl Model {
         let id = match &p {
             Pending::Mount(id)
             | Pending::Unmount(id)
+            | Pending::UnmountForRestore(id)
             | Pending::Remove(id)
             | Pending::ClearCache(id)
             | Pending::SetStorage(id, ..)
@@ -2417,12 +2468,27 @@ impl Model {
                     _ => {}
                 }
                 self.card_errors.remove(&id);
+                if matches!(&p, Pending::UnmountForRestore(_)) {
+                    self.dialog = Some(Dialog::Restore {
+                        drive: id.clone(),
+                        name: name.clone(),
+                    });
+                    self.toast(
+                        ToastKind::Success,
+                        tf!(
+                            "{} is unmounted. Review the restore details to continue.",
+                            name
+                        ),
+                    );
+                    return;
+                }
                 let text = match p {
                     Pending::Mount(_) => match self.drive(&id).and_then(|d| d.mounted_at.clone()) {
                         Some(at) => tf!("{} is mounted at {}.", name, at),
                         None => tf!("{} is mounted.", name),
                     },
                     Pending::Unmount(_) => tf!("{} was unmounted.", name),
+                    Pending::UnmountForRestore(_) => String::new(),
                     Pending::Remove(_) => {
                         self.drives.retain(|d| d.id != id);
                         self.transfers.remove(&id);
@@ -2474,6 +2540,13 @@ impl Model {
                 true
             }
             (Pending::SetStorage(..), Some(Dialog::DriveSettings { error, .. })) => {
+                *error = Some(err.message().to_owned());
+                true
+            }
+            (
+                Pending::UnmountForRestore(id),
+                Some(Dialog::UnmountBeforeRestore { drive, error, .. }),
+            ) if id == drive => {
                 *error = Some(err.message().to_owned());
                 true
             }

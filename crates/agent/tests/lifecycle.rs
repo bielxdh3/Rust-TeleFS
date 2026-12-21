@@ -1351,6 +1351,7 @@ async fn start_add_mount_write_upload_snapshot_shutdown() {
         panic!()
     };
     assert!(s.size > 0 && s.message_id > 0);
+    assert!(s.published_at_ms > 0, "the backup result includes its time");
 
     fx.agent.shutdown().await;
     assert!(
@@ -1802,6 +1803,7 @@ async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
 async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_restart() {
     let fx = fixture(fast(), true).await;
     let drive = add(&fx.agent, "scheduled", "X:").await;
+    assert_eq!(drive.last_snapshot_at_ms, None);
     mount(&fx.agent, &drive.id).await;
     let baseline = fx.transport.calls("send_text");
 
@@ -1829,6 +1831,13 @@ async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_resta
         fx.transport.calls("send_text") > baseline
     })
     .await;
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert!(
+        drives[0].last_snapshot_at_ms.is_some(),
+        "the scheduled backup time should be reported"
+    );
     fx.agent.shutdown().await;
 
     let (restarted, _) = build(&fx.paths, &fx.transport, fast());
@@ -1836,6 +1845,10 @@ async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_resta
         panic!()
     };
     assert_eq!(drives[0].snapshot_interval_secs, 300);
+    assert!(
+        drives[0].last_snapshot_at_ms.is_some(),
+        "the last backup time should survive an agent restart"
+    );
     restarted.shutdown().await;
 }
 
