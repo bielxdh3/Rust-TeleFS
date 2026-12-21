@@ -77,6 +77,15 @@ Telegram (canal privado)
 > [!NOTE]
 > Cada pessoa usa a própria chave da API e a própria conta. Não use chaves de aplicativos oficiais do Telegram: isso vai contra os termos do serviço e pode levar ao bloqueio da conta.
 
+## Velocidade medida
+
+| Arquivo | Tamanho | Internet (upload) | Buffer de escrita | Tempo até confirmar no Telegram | Média |
+|---|---|---|---|---|---|
+| ISO do Windows 11 x64 | 8,7 GB | 120 Mbps | RAM, 1024 MB | 15 min 11 s | 9,6 MB/s (~77 Mbps) |
+| ISO do Windows 10 x64 | 4,7 GB | 143 Mbps | RAM, 1024 MB | 15 min 39 s | 5,0 MB/s (~40 Mbps) |
+
+O tempo conta do início da cópia até todas as partes serem confirmadas no Telegram.
+
 ## Armazenamento e limites
 
 > [!IMPORTANT]

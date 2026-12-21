@@ -77,6 +77,15 @@ Telegram (private channel)
 > [!NOTE]
 > Each person uses their own API key and their own account. Do not use keys from official Telegram apps: this goes against the terms of service and may lead to the account being blocked.
 
+## Measured speed
+
+| File | Size | Connection (upload) | Write buffer | Time to confirmed on Telegram | Average |
+|---|---|---|---|---|---|
+| Windows 11 x64 ISO | 8.7 GB | 120 Mbps | RAM, 1024 MB | 15 min 11 s | 9.6 MB/s (~77 Mbps) |
+| Windows 10 x64 ISO | 4.7 GB | 143 Mbps | RAM, 1024 MB | 15 min 39 s | 5.0 MB/s (~40 Mbps) |
+
+Time counts from the start of the copy until every part is confirmed on Telegram.
+
 ## Storage and limits
 
 > [!IMPORTANT]
