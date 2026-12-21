@@ -101,7 +101,7 @@ impl Default for VolumeConfig {
             read_cache: true,
             cache_dir: None,
             sparse: None,
-            part_size: 2000 << 20,
+            part_size: 32 << 20,
             block_size: 1 << 20,
             queue: QueueConfig::default(),
             max_remote_concurrency: 8,

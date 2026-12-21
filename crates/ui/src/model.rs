@@ -400,6 +400,7 @@ pub enum Action {
     FinishSetup,
     SetWriteMode(WriteMode),
     SetWriteBufferMb(u16),
+    SetUploadPartSizeMb(u16),
     AskLogout,
     ConfirmLogout,
     AskStopAgent,
@@ -458,7 +459,7 @@ enum Pending {
     Remove(DriveId),
     ClearCache(DriveId),
     SetStorage(DriveId, u64, bool, Option<String>),
-    WriteMode(WriteMode, u16),
+    WriteMode(WriteMode, u16, u16),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
@@ -1590,10 +1591,25 @@ impl Model {
                 }
             }
             Action::SetWriteMode(mode) => {
-                self.set_write_settings(mode, self.prefs.write_buffer_mb);
+                self.set_write_settings(
+                    mode,
+                    self.prefs.write_buffer_mb,
+                    self.prefs.upload_part_size_mb,
+                );
             }
             Action::SetWriteBufferMb(buffer_limit_mb) => {
-                self.set_write_settings(self.prefs.write_mode, buffer_limit_mb);
+                self.set_write_settings(
+                    self.prefs.write_mode,
+                    buffer_limit_mb,
+                    self.prefs.upload_part_size_mb,
+                );
+            }
+            Action::SetUploadPartSizeMb(upload_part_size_mb) => {
+                self.set_write_settings(
+                    self.prefs.write_mode,
+                    self.prefs.write_buffer_mb,
+                    upload_part_size_mb,
+                );
             }
             Action::AskLogout => self.dialog = Some(Dialog::Logout),
             Action::ConfirmLogout => {
@@ -1766,16 +1782,23 @@ impl Model {
         telefs_ipc::write_buffer::ram_cap_mb(self.env.pc_memory_bytes)
     }
 
-    fn set_write_settings(&mut self, mode: WriteMode, buffer_limit_mb: u16) {
+    fn set_write_settings(
+        &mut self,
+        mode: WriteMode,
+        buffer_limit_mb: u16,
+        upload_part_size_mb: u16,
+    ) {
         if self.is_busy(&Busy::WriteMode) {
             return;
         }
         let mut prefs = self.prefs.clone();
         prefs.write_mode = mode;
         prefs.write_buffer_mb = buffer_limit_mb;
+        prefs.upload_part_size_mb = upload_part_size_mb;
         let prefs = prefs.sanitized_with_cap(self.write_buffer_cap_mb());
         if prefs.write_mode == self.prefs.write_mode
             && prefs.write_buffer_mb == self.prefs.write_buffer_mb
+            && prefs.upload_part_size_mb == self.prefs.upload_part_size_mb
         {
             return;
         }
@@ -1784,8 +1807,13 @@ impl Model {
             RequestBody::SetWriteMode {
                 mode: prefs.write_mode,
                 buffer_limit_mb: prefs.write_buffer_mb,
+                upload_part_size_mb: prefs.upload_part_size_mb,
             },
-            Pending::WriteMode(prefs.write_mode, prefs.write_buffer_mb),
+            Pending::WriteMode(
+                prefs.write_mode,
+                prefs.write_buffer_mb,
+                prefs.upload_part_size_mb,
+            ),
         );
     }
 
@@ -2034,12 +2062,13 @@ impl Model {
                     Ok(_) => {}
                 }
             }
-            (Pending::WriteMode(mode, buffer_limit_mb), r) => {
+            (Pending::WriteMode(mode, buffer_limit_mb, upload_part_size_mb), r) => {
                 self.busy.remove(&Busy::WriteMode);
                 match r {
                     Ok(ResponseBody::Ack) => {
                         self.prefs.write_mode = mode;
                         self.prefs.write_buffer_mb = buffer_limit_mb;
+                        self.prefs.upload_part_size_mb = upload_part_size_mb;
                         self.save_prefs();
                     }
                     Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),

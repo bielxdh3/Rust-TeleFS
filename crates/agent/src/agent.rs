@@ -895,12 +895,14 @@ fn store_write_mode(
     budget: &RamBudget,
     mode: WriteMode,
     buffer_limit_mb: u16,
+    upload_part_size_mb: u16,
 ) {
     // held until the budget is sized, so a concurrent request cannot leave the two disagreeing
     let mut saved = lock(settings);
     *saved = WriteSettings {
         mode,
         buffer_limit_mb,
+        upload_part_size_mb,
     };
     #[cfg(test)]
     write_mode_gap();
@@ -3565,6 +3567,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             SetWriteMode {
                 mode,
                 buffer_limit_mb,
+                upload_part_size_mb,
             } => {
                 let cap = telefs_ipc::write_buffer::machine_cap_mb();
                 if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(&buffer_limit_mb) {
@@ -3583,15 +3586,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                         ),
                     ));
                 }
+                if !UPLOAD_PART_SIZE_MB_OPTIONS.contains(&upload_part_size_mb) {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        "Upload part size must be 32, 64, or 128 MiB.",
+                    ));
+                }
                 store_write_mode(
                     &self.write_settings,
                     &self.ram_budget,
                     mode,
                     buffer_limit_mb,
+                    upload_part_size_mb,
                 );
                 self.update_mounted_staging_limits(WriteSettings {
                     mode,
                     buffer_limit_mb,
+                    upload_part_size_mb,
                 })
                 .await;
                 Ok(ResponseBody::Ack)

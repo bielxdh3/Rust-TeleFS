@@ -16,6 +16,7 @@ use std::time::SystemTime;
 
 /// How many times one part is sent again after the source changed or the network failed.
 const PART_ATTEMPTS: u32 = 4;
+const IMPORT_PART_WINDOW: usize = 2;
 
 /// Holds a file against writes and truncations while an import replaces it (F15). The flag is set
 /// and cleared under the file's node lock, so a write that made the file dirty first is seen by
@@ -258,7 +259,11 @@ impl<S: RemoteStorage> Volume<S> {
         let epoch = lock(&guard).epoch;
         let state: Arc<Mutex<NodeState>> = Arc::default();
         let mut tasks = tokio::task::JoinSet::new();
-        let part_window = self.inner.cfg.max_remote_concurrency.max(1);
+        let part_window = self
+            .inner
+            .cfg
+            .max_remote_concurrency
+            .clamp(1, IMPORT_PART_WINDOW);
         let mut next_idx = 0;
         while next_idx < nparts && tasks.len() < part_window {
             let (offset, len) = (next_idx * ps, ps.min(size - next_idx * ps));

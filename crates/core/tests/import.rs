@@ -409,6 +409,38 @@ fn journal_rows(root: &Path) -> i64 {
 }
 
 #[tokio::test]
+async fn an_import_keeps_two_parts_in_flight_and_publishes_after_all_are_verified() {
+    let mut cfg = config(1000, 1 << 20);
+    cfg.max_remote_concurrency = 8;
+    let fx = Fx::with_config(cfg);
+    let src_dir = tempfile::tempdir().unwrap();
+    let data = pattern(5000);
+    let src = source(src_dir.path(), "parallel.bin", &data);
+    fx.storage.close_gate(Op::Put);
+
+    let (vol, src2) = (fx.vol.clone(), src.clone());
+    let import = tokio::spawn(async move {
+        vol.import_file(&src2, "/parallel.bin", &ImportOptions::default())
+            .await
+    });
+    wait_until(|| fx.storage.max_in_flight(Op::Put) >= 2).await;
+    let in_flight_peak = fx.storage.max_in_flight(Op::Put);
+    let journaled = journal_rows(&fx.root());
+    let visible_size = fx.vol.stat("/parallel.bin").unwrap().size;
+    fx.storage.open_gate(Op::Put);
+
+    let report = import.await.unwrap().unwrap();
+    assert_eq!(in_flight_peak, 2, "direct import's part window is two");
+    assert_eq!(
+        journaled, 2,
+        "both in-flight parts have durable journal rows"
+    );
+    assert_eq!(visible_size, 0, "no part is visible before atomic publish");
+    assert_eq!(report.parts, 5);
+    assert_eq!(read_back(&fx, "/parallel.bin", data.len()).await, data);
+}
+
+#[tokio::test]
 async fn cancelling_while_waiting_for_an_upload_slot_returns_at_once() {
     let mut cfg = config(1000, 1 << 20);
     cfg.max_remote_concurrency = 1;

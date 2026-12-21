@@ -99,6 +99,30 @@ fn the_ui_write_mode_and_buffer_configure_new_volumes() {
 }
 
 #[test]
+fn upload_part_size_defaults_to_32_mib_and_configures_new_volumes() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("ui-settings.json");
+    let drive = rec("upload-part-size");
+
+    let defaults = load_write_settings_for(&settings_path, 2048);
+    let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
+    apply_write_settings(&mut cfg, defaults);
+    assert_eq!(cfg.part_size, 32 << 20);
+
+    std::fs::write(&settings_path, br#"{"upload_part_size_mb":64}"#).unwrap();
+    let selected = load_write_settings_for(&settings_path, 2048);
+    let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
+    apply_write_settings(&mut cfg, selected);
+    assert_eq!(cfg.part_size, 64 << 20);
+
+    std::fs::write(&settings_path, br#"{"upload_part_size_mb":48}"#).unwrap();
+    let invalid = load_write_settings_for(&settings_path, 2048);
+    let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
+    apply_write_settings(&mut cfg, invalid);
+    assert_eq!(cfg.part_size, 32 << 20);
+}
+
+#[test]
 fn a_missing_settings_file_uses_the_ram_buffer() {
     let temp = tempfile::tempdir().unwrap();
     let settings = load_write_settings(&temp.path().join("ui-settings.json"));
