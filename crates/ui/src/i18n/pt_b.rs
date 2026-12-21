@@ -316,6 +316,28 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("{} drive{}", "{} drive{}"),
     ("Empty folder path", "Caminho da pasta vazia"),
+    ("Choose...", "Escolher..."),
+    ("choose the mount folder", "escolher a pasta de montagem"),
+    (
+        "Reconnect from another PC or after reinstall with channel_id from drives.json.",
+        "Reconecte de outro PC ou após reinstalar com o channel_id do drives.json.",
+    ),
+    (
+        "Could not prepare an empty mount folder here.",
+        "Não foi possível preparar uma pasta vazia para a montagem aqui.",
+    ),
+    (
+        "Choose a folder to mount the drive in.",
+        "Escolha a pasta onde o drive será montado.",
+    ),
+    (
+        "Windows could not read the selected folder.",
+        "O Windows não conseguiu ler a pasta selecionada.",
+    ),
+    (
+        "Choosing a mount folder is supported on Windows only.",
+        "A escolha de uma pasta de montagem só está disponível no Windows.",
+    ),
     (
         "Mount automatically when the agent starts",
         "Montar automaticamente quando o agente iniciar",

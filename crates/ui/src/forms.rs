@@ -2,6 +2,7 @@
 //! the UI checks first so that mistakes are explained next to the field instead of as an error
 //! after a round trip.
 
+use std::path::{Path, PathBuf};
 use telefs_ipc::protocol::{AddDrive, DriveOptions};
 
 pub const GB: u64 = 1_000_000_000;
@@ -136,6 +137,55 @@ impl AddDriveForm {
                 auto_mount: self.auto_mount,
             },
         })
+    }
+}
+
+/// Use an empty picked folder directly; if it already has content, create a fresh child named
+/// after the drive so mounting never overlays existing files.
+pub(crate) fn prepare_picked_mount_folder(
+    picked: &Path,
+    drive_name: &str,
+) -> std::io::Result<PathBuf> {
+    let mut entries = std::fs::read_dir(picked)?;
+    if entries.next().transpose()?.is_none() {
+        return Ok(picked.to_path_buf());
+    }
+
+    let base: String = drive_name
+        .trim()
+        .chars()
+        .map(|character| {
+            if character.is_control() || r#"\/:*?\"<>|"#.contains(character) {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    let base = base.trim_matches([' ', '.']);
+    let base = if base.is_empty() || matches!(base, "." | "..") {
+        "TeleFS"
+    } else {
+        base
+    };
+
+    let mut suffix = 1_u64;
+    loop {
+        let name = if suffix == 1 {
+            base.to_owned()
+        } else {
+            format!("{base}-{suffix}")
+        };
+        let candidate = picked.join(name);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                suffix = suffix
+                    .checked_add(1)
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists))?;
+            }
+            Err(error) => return Err(error),
+        }
     }
 }
 

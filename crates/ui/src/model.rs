@@ -330,6 +330,8 @@ pub enum Action {
     RefreshQr,
     // drives
     OpenAddDrive,
+    ChooseMountFolder,
+    MountFolderPicked(String),
     SubmitAddDrive,
     Mount(DriveId),
     Unmount(DriveId),
@@ -408,6 +410,7 @@ pub enum Action {
     GetWinFsp,
     OpenUrl(String),
     DismissToast(u64),
+    DismissUploadNotice,
     // window and tray
     CloseRequested,
     ConfirmCloseHint,
@@ -420,6 +423,7 @@ pub enum Action {
 pub enum Effect {
     OpenPath(String),
     OpenUrl(String),
+    PickMountFolder,
     CopyText(String),
     SetAutostart(bool),
     /// Remove every start-with-Windows mechanism, remember the opt-out and read the state again.
@@ -1054,6 +1058,26 @@ impl Model {
             Action::OpenAddDrive => {
                 self.dialog = Some(Dialog::AddDrive(AddDriveForm::new(&self.env.free_letters)));
             }
+            Action::ChooseMountFolder => self.effects.push(Effect::PickMountFolder),
+            Action::MountFolderPicked(path) => {
+                if let Some(Dialog::AddDrive(form)) = &mut self.dialog {
+                    match forms::prepare_picked_mount_folder(
+                        std::path::Path::new(&path),
+                        &form.name,
+                    ) {
+                        Ok(path) => {
+                            form.target =
+                                forms::MountTarget::Folder(path.to_string_lossy().into_owned());
+                            form.error = None;
+                        }
+                        Err(_) => {
+                            form.error = Some(
+                                tr("Could not prepare an empty mount folder here.").into_owned(),
+                            );
+                        }
+                    }
+                }
+            }
             Action::SubmitAddDrive => self.submit_add_drive(),
             Action::Mount(id) => self.drive_request(
                 &id,
@@ -1609,6 +1633,12 @@ impl Model {
             Action::GetWinFsp => self.effects.push(Effect::OpenUrl(WINFSP_URL.into())),
             Action::OpenUrl(u) => self.effects.push(Effect::OpenUrl(u)),
             Action::DismissToast(id) => self.toasts.retain(|t| t.id != id),
+            Action::DismissUploadNotice => {
+                if !self.prefs.upload_notice_dismissed {
+                    self.prefs.upload_notice_dismissed = true;
+                    self.save_prefs();
+                }
+            }
             Action::CloseRequested => {
                 if self.zoom_save_at.is_some() {
                     self.save_prefs();

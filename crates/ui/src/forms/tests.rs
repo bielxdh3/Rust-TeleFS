@@ -167,6 +167,34 @@ fn cache_folder_is_optional_and_custom_paths_must_be_absolute() {
 }
 
 #[test]
+fn choosing_an_empty_mount_folder_uses_that_folder_directly() {
+    let temp = tempfile::tempdir().unwrap();
+    let picked = temp.path().join("empty");
+    std::fs::create_dir(&picked).unwrap();
+
+    assert_eq!(
+        prepare_picked_mount_folder(&picked, "Photos").unwrap(),
+        picked
+    );
+}
+
+#[test]
+fn choosing_a_nonempty_mount_folder_creates_the_drive_folder_with_a_numeric_suffix() {
+    let temp = tempfile::tempdir().unwrap();
+    let picked = temp.path().join("selected");
+    std::fs::create_dir(&picked).unwrap();
+    std::fs::write(picked.join("existing.txt"), b"keep").unwrap();
+
+    let first = prepare_picked_mount_folder(&picked, "Photos").unwrap();
+    let second = prepare_picked_mount_folder(&picked, "Photos").unwrap();
+
+    assert_eq!(first, picked.join("Photos"));
+    assert!(first.is_dir(), "the new mount folder must already exist");
+    assert_eq!(second, picked.join("Photos-2"));
+    assert_eq!(std::fs::read(picked.join("existing.txt")).unwrap(), b"keep");
+}
+
+#[test]
 fn a_pasted_telegram_message_leaves_only_its_code() {
     assert_eq!(
         clean_code("Login code: 52814. Do not give this code to anyone!"),
