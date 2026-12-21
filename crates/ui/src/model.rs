@@ -1588,6 +1588,7 @@ impl Model {
             }
             Action::FinishSetup => {
                 self.prefs.setup_done = true;
+                self.mark_first_drive_created_if_needed();
                 self.save_prefs();
                 if self.prefs.start_with_windows {
                     self.effects.push(Effect::EnableAutostartByDefault);
@@ -1924,6 +1925,18 @@ impl Model {
             Some(x) => *x = d,
             None => self.drives.push(d),
         }
+        if self.mark_first_drive_created_if_needed() {
+            self.save_prefs();
+        }
+    }
+
+    fn mark_first_drive_created_if_needed(&mut self) -> bool {
+        if self.prefs.setup_done && !self.prefs.first_drive_created && !self.drives.is_empty() {
+            self.prefs.first_drive_created = true;
+            true
+        } else {
+            false
+        }
     }
 
     fn set_auth(&mut self, a: AuthInfo) {
@@ -2043,7 +2056,12 @@ impl Model {
                 self.set_auth(s.auth.clone());
                 self.agent = Some(s);
             }
-            (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => self.drives = drives,
+            (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
+                self.drives = drives;
+                if self.mark_first_drive_created_if_needed() {
+                    self.save_prefs();
+                }
+            }
             (Pending::Transfers, r) => {
                 self.busy.remove(&Busy::Refresh);
                 if let Ok(ResponseBody::Transfers { transfers }) = r {

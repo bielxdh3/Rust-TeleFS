@@ -3,7 +3,7 @@
 //! Rendering translates the model into egui controls and returns user actions. Agent work stays
 //! behind `Controller` and `Backend`; this module never talks to Telegram, WinFsp, or the pipe.
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::model::{
     Action, Busy, Connection, Controller, Dialog, LoginMethod, LoginStep, Model, Page, Screen,
     ToastKind, TrayEntry, WinFsp,
@@ -76,6 +76,10 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
     cache.update_qr(&ctx, model.qr().map(|(url, _)| url));
     let mut actions = Vec::new();
 
+    if let Some(current_step) = setup_progress_step(model) {
+        setup_progress(ui, current_step);
+    }
+
     // Language is chosen on the welcome screen and in Settings; there is no global picker bar.
     match model.screen() {
         Screen::Welcome => render_welcome(ui, model, &mut actions),
@@ -89,6 +93,112 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
     render_dialog(&ctx, model, &mut actions);
     render_toasts(&ctx, model, &mut actions);
     actions
+}
+
+const SETUP_STEPS: [&str; 4] = [
+    "Language",
+    "Start with Windows",
+    "Sign in to Telegram",
+    "Create your first drive",
+];
+
+fn setup_progress_step(model: &Model) -> Option<usize> {
+    if model.prefs.first_drive_created || (model.prefs.setup_done && !model.drives.is_empty()) {
+        return None;
+    }
+    Some(match model.screen() {
+        Screen::Welcome if model.prefs.lang.is_none() => 0,
+        Screen::Welcome => 1,
+        Screen::Connecting | Screen::Offline | Screen::Loading | Screen::Login(_) => 2,
+        Screen::Main => 3,
+    })
+}
+
+fn setup_progress(ui: &mut egui::Ui, current_step: usize) {
+    let visuals = ui.visuals().clone();
+    ui.horizontal_wrapped(|ui| {
+        for (index, step) in SETUP_STEPS.iter().enumerate() {
+            let status = if index < current_step {
+                "Completed"
+            } else if index == current_step {
+                "Current"
+            } else {
+                "Next"
+            };
+            let title = tr(step).into_owned();
+            let number = (index + 1).to_string();
+            let accessible = trf(
+                "Step {} of 4: {} · {}",
+                &[number.clone(), title.clone(), tr(status).into_owned()],
+            );
+            let item = ui.horizontal(|ui| {
+                let (marker, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                let painter = ui.painter();
+                match status {
+                    "Completed" => {
+                        painter.circle_filled(
+                            marker.center(),
+                            12.0,
+                            visuals.widgets.inactive.bg_fill,
+                        );
+                        painter.text(
+                            marker.center(),
+                            Align2::CENTER_CENTER,
+                            widgets::icon::DONE,
+                            widgets::icon_font(13.0),
+                            visuals.widgets.inactive.fg_stroke.color,
+                        );
+                    }
+                    "Current" => {
+                        painter.circle_filled(marker.center(), 12.0, visuals.selection.bg_fill);
+                        painter.text(
+                            marker.center(),
+                            Align2::CENTER_CENTER,
+                            &number,
+                            FontId::proportional(12.0),
+                            visuals.selection.stroke.color,
+                        );
+                    }
+                    _ => {
+                        painter.circle_stroke(
+                            marker.center(),
+                            11.0,
+                            visuals.widgets.noninteractive.bg_stroke,
+                        );
+                        painter.text(
+                            marker.center(),
+                            Align2::CENTER_CENTER,
+                            &number,
+                            FontId::proportional(12.0),
+                            visuals.weak_text_color(),
+                        );
+                    }
+                }
+                ui.add_space(theme::space::XS);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}/4", index + 1))
+                            .size(12.0)
+                            .color(visuals.weak_text_color()),
+                    );
+                    let color = if status == "Current" {
+                        visuals.text_color()
+                    } else {
+                        visuals.weak_text_color()
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(&title).size(14.0).color(color))
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                });
+            });
+            item.response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, &accessible)
+            });
+            ui.add_space(theme::space::M);
+        }
+    });
+    ui.add_space(theme::space::M);
 }
 
 /// A language picker: one button per language, each named in its own language.
@@ -4443,6 +4553,83 @@ mod tests {
     fn pt(mut state: TestUi) -> TestUi {
         state.model.prefs.lang = Some(crate::i18n::Lang::PtBr);
         state
+    }
+
+    #[test]
+    fn first_run_progress_tracks_language_sign_in_and_first_drive() {
+        let mut state = logged_in_ui();
+        state.model.prefs = crate::settings::UiPrefs::first_run();
+        state.model.env.system_lang = crate::i18n::Lang::EnUs;
+        let mut harness = harness_for(state, vec2(1_080.0, 800.0));
+
+        for label in [
+            "Step 1 of 4: Language · Current",
+            "Step 2 of 4: Start with Windows · Next",
+            "Step 3 of 4: Sign in to Telegram · Next",
+            "Step 4 of 4: Create your first drive · Next",
+        ] {
+            assert_eq!(harness.query_all_by_label(label).count(), 1, "{label}");
+        }
+
+        harness.get_by_label("Português (Brasil)").click();
+        harness.run_steps(4);
+        for label in [
+            "Etapa 1 de 4: Idioma · Concluída",
+            "Etapa 2 de 4: Iniciar com o Windows · Em andamento",
+            "Etapa 3 de 4: Entre no Telegram · Próxima",
+            "Etapa 4 de 4: Crie seu primeiro drive · Próxima",
+        ] {
+            assert_eq!(harness.query_all_by_label(label).count(), 1, "{label}");
+        }
+
+        harness.state_mut().model.prefs.setup_done = true;
+        harness.state_mut().model.auth = Some(AuthInfo::LoggedOut);
+        harness.run_steps(4);
+        assert_eq!(
+            harness
+                .query_all_by_label("Etapa 3 de 4: Entre no Telegram · Em andamento")
+                .count(),
+            1
+        );
+        harness.state_mut().model.auth = Some(AuthInfo::LoggedIn);
+        harness.run_steps(4);
+        assert_eq!(
+            harness
+                .query_all_by_label("Etapa 4 de 4: Crie seu primeiro drive · Em andamento")
+                .count(),
+            1
+        );
+        harness.state_mut().model.drives = vec![sample_drive("first", DriveState::Stopped)];
+        harness.run_steps(4);
+        assert_eq!(
+            harness
+                .query_all_by_label("Etapa 4 de 4: Crie seu primeiro drive · Em andamento")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn first_run_progress_fits_with_normal_and_two_hundred_percent_zoom() {
+        for zoom in [1.0, 2.0] {
+            let mut state = logged_in_ui();
+            state.model.prefs = crate::settings::UiPrefs::first_run();
+            state.model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+            state.model.prefs.zoom = zoom;
+            let harness = harness_for(state, vec2(860.0, 900.0));
+            for label in [
+                "Etapa 1 de 4: Idioma · Concluída",
+                "Etapa 2 de 4: Iniciar com o Windows · Em andamento",
+                "Etapa 3 de 4: Entre no Telegram · Próxima",
+                "Etapa 4 de 4: Crie seu primeiro drive · Próxima",
+            ] {
+                let rect = harness.get_by_label(label).rect();
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= 860.0,
+                    "zoom {zoom}: {label} is clipped at {rect:?}"
+                );
+            }
+        }
     }
 
     #[test]

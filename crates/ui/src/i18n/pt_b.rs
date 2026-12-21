@@ -392,6 +392,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Não quero iniciar com o Windows",
     ),
     ("Start with Windows", "Iniciar com o Windows"),
+    ("Sign in to Telegram", "Entre no Telegram"),
+    ("Step {} of 4: {} · {}", "Etapa {} de 4: {} · {}"),
+    ("Completed", "Concluída"),
+    ("Next", "Próxima"),
     (
         "TeleFS will start with Windows.",
         "O TeleFS vai iniciar com o Windows.",
