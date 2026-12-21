@@ -22,6 +22,44 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(test)]
+std::thread_local! {
+    static DOWNLOAD_TASKS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+struct DownloadTaskProbe;
+
+#[cfg(test)]
+impl DownloadTaskProbe {
+    fn begin() -> Self {
+        DOWNLOAD_TASKS.with(|tasks| {
+            let (active, peak) = tasks.get();
+            let active = active + 1;
+            tasks.set((active, peak.max(active)));
+        });
+        Self
+    }
+
+    fn reset() {
+        DOWNLOAD_TASKS.with(|tasks| tasks.set((0, 0)));
+    }
+
+    fn peak() -> usize {
+        DOWNLOAD_TASKS.with(|tasks| tasks.get().1)
+    }
+}
+
+#[cfg(test)]
+impl Drop for DownloadTaskProbe {
+    fn drop(&mut self) {
+        DOWNLOAD_TASKS.with(|tasks| {
+            let (active, peak) = tasks.get();
+            tasks.set((active.saturating_sub(1), peak));
+        });
+    }
+}
+
 /// Every caption we write starts with this tag; deletion refuses messages without it.
 pub const CAPTION_TAG: &str = "telefs:1";
 
@@ -897,28 +935,38 @@ impl<T: Transport> TelegramStorage<T> {
             return Err(permanent("range out of bounds"));
         }
         let plan = plan_fetches(offset, len, doc.size);
-        let slots = Arc::new(Semaphore::new(inner.cfg.download_parallelism.max(1)));
+        let parallelism = inner.cfg.download_parallelism.max(1);
         let mut tasks = JoinSet::new();
-        for (i, f) in plan.iter().enumerate() {
-            let (inner, slots, f) = (inner.clone(), slots.clone(), *f);
+        let spawn_fetch = |tasks: &mut JoinSet<Result<(usize, Vec<u8>), StorageError>>,
+                           i: usize| {
+            let (inner, f) = (inner.clone(), plan[i]);
             tasks.spawn(async move {
-                let _permit = slots
-                    .acquire_owned()
-                    .await
-                    .map_err(|_| transient("cancelled"))?;
+                #[cfg(test)]
+                let _task = DownloadTaskProbe::begin();
                 let cell = fetch_cell(inner, channel, message, f.offset, f.limit).await?;
                 if cell.len() < f.skip + f.take {
                     return Err(permanent("Telegram returned a short block"));
                 }
-                Ok::<_, StorageError>((i, cell[f.skip..f.skip + f.take].to_vec()))
+                Ok::<_, StorageError>((i, cell))
             });
+        };
+        let mut next = 0;
+        while next < plan.len() && tasks.len() < parallelism {
+            spawn_fetch(&mut tasks, next);
+            next += 1;
         }
-        let mut parts: Vec<Vec<u8>> = vec![Vec::new(); plan.len()];
+        let mut output = vec![0; usize::try_from(len).map_err(|_| permanent("range too large"))?];
         while let Some(done) = tasks.join_next().await {
-            let (i, bytes) = done.map_err(|e| transient(e.to_string()))??;
-            parts[i] = bytes;
+            let (i, cell) = done.map_err(|e| transient(e.to_string()))??;
+            let f = plan[i];
+            let start = (f.offset + f.skip as u64 - offset) as usize;
+            output[start..start + f.take].copy_from_slice(&cell[f.skip..f.skip + f.take]);
+            if next < plan.len() {
+                spawn_fetch(&mut tasks, next);
+                next += 1;
+            }
         }
-        Ok(parts.concat())
+        Ok(output)
     }
 
     /// Read a snapshot after refreshing its message metadata so callers can distinguish a
