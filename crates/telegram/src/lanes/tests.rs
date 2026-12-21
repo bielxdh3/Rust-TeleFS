@@ -720,3 +720,53 @@ fn a_chunk_that_fell_back_to_the_main_connection_is_handled_as_the_main_connecti
         Some(Duration::from_secs(5))
     );
 }
+
+#[test]
+fn slow_lanes_are_hedged_against_the_fast_peer_median_only() {
+    let progress: Vec<_> = (0..8).map(|_| Progress::default()).collect();
+    for (lane, sample) in progress.iter().enumerate() {
+        sample.answered(if lane == 1 {
+            Duration::from_secs(9)
+        } else {
+            Duration::from_millis(650)
+        });
+    }
+    assert_eq!(
+        slow_lane_hedge_delay(&progress, 1),
+        Some(Duration::from_secs(5))
+    );
+    assert_eq!(slow_lane_hedge_delay(&progress, 0), None);
+
+    let uniformly_slow: Vec<_> = (0..8).map(|_| Progress::default()).collect();
+    for lane in &uniformly_slow {
+        lane.answered(Duration::from_secs(9));
+    }
+    assert_eq!(slow_lane_hedge_delay(&uniformly_slow, 1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hedged_request_returns_the_first_successful_copy() {
+    let result = first_success_with_optional_hedge(
+        std::future::pending::<Result<u32, &'static str>>(),
+        Duration::from_secs(5),
+        |_| false,
+        || Some(async { Ok(42) }),
+    )
+    .await;
+    assert_eq!(result, Ok(42));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hedged_flood_wait_is_not_hidden_behind_the_original_request() {
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        first_success_with_optional_hedge(
+            std::future::pending::<Result<u32, &'static str>>(),
+            Duration::from_secs(5),
+            |error| *error == "flood wait",
+            || Some(async { Err("flood wait") }),
+        ),
+    )
+    .await;
+    assert_eq!(result, Ok(Err("flood wait")));
+}
