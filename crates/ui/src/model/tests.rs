@@ -687,6 +687,56 @@ fn the_new_drive_dialog_validates_then_sends() {
 }
 
 #[test]
+fn a_picked_nonempty_folder_is_created_only_when_add_drive_is_submitted() {
+    let temp = tempfile::tempdir().unwrap();
+    let picked = temp.path().join("selected");
+    std::fs::create_dir(&picked).unwrap();
+    std::fs::write(picked.join("existing.txt"), b"keep").unwrap();
+    let candidate = picked.join("Photos");
+
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::OpenAddDrive);
+    let Some(Dialog::AddDrive(form)) = &mut r.c.model.dialog else {
+        panic!("the add-drive dialog should be open");
+    };
+    form.name = "Photos".into();
+
+    r.act(Action::MountFolderPicked(
+        picked.to_string_lossy().into_owned(),
+    ));
+    assert!(
+        !candidate.exists(),
+        "choosing a non-empty parent must only compute the candidate path"
+    );
+
+    r.act(Action::MountFolderPicked(
+        picked.to_string_lossy().into_owned(),
+    ));
+    assert!(
+        !picked.join("Photos-2").exists(),
+        "picking again must not leave a suffixed empty folder"
+    );
+    let Some(Dialog::AddDrive(form)) = &r.m().dialog else {
+        panic!("the add-drive dialog should remain open");
+    };
+    assert_eq!(
+        form.target,
+        MountTarget::Folder(candidate.to_string_lossy().into_owned())
+    );
+
+    r.act(Action::SubmitAddDrive);
+    assert!(
+        candidate.is_dir(),
+        "submission must prepare the mount folder"
+    );
+    let sent = r.take_sent();
+    assert!(
+        matches!(&sent[..], [RequestBody::AddDrive(request)] if request.options.mount_point == candidate.to_string_lossy()),
+        "the created folder must be the submitted mount point: {sent:?}"
+    );
+}
+
+#[test]
 fn a_failed_new_drive_keeps_the_dialog_with_the_reason() {
     let mut r = Rig::logged_in(vec![]);
     r.act(Action::OpenAddDrive);

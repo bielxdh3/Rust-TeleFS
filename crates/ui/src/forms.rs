@@ -35,6 +35,7 @@ pub struct AddDriveForm {
     pub name: String,
     pub label: String,
     pub target: MountTarget,
+    pub(crate) mount_folder_to_create: Option<PathBuf>,
     pub cache_gb: u32,
     pub auto_mount: bool,
     /// Adopt an existing TeleFS channel instead of creating a new one (advanced).
@@ -58,6 +59,7 @@ impl AddDriveForm {
                 },
                 MountTarget::Letter,
             ),
+            mount_folder_to_create: None,
             cache_gb: DEFAULT_CACHE_GB,
             auto_mount: true,
             use_existing_channel: false,
@@ -140,15 +142,24 @@ impl AddDriveForm {
     }
 }
 
-/// Use an empty picked folder directly; if it already has content, create a fresh child named
-/// after the drive so mounting never overlays existing files.
+pub(crate) struct PickedMountFolder {
+    pub path: PathBuf,
+    pub create_on_submit: bool,
+}
+
+/// Use an empty picked folder directly; if it already has content, suggest an unused child named
+/// after the drive so mounting never overlays existing files. The caller creates the child only
+/// after the user submits the add-drive form.
 pub(crate) fn prepare_picked_mount_folder(
     picked: &Path,
     drive_name: &str,
-) -> std::io::Result<PathBuf> {
+) -> std::io::Result<PickedMountFolder> {
     let mut entries = std::fs::read_dir(picked)?;
     if entries.next().transpose()?.is_none() {
-        return Ok(picked.to_path_buf());
+        return Ok(PickedMountFolder {
+            path: picked.to_path_buf(),
+            create_on_submit: false,
+        });
     }
 
     let base: String = drive_name
@@ -177,15 +188,15 @@ pub(crate) fn prepare_picked_mount_folder(
             format!("{base}-{suffix}")
         };
         let candidate = picked.join(name);
-        match std::fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                suffix = suffix
-                    .checked_add(1)
-                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists))?;
-            }
-            Err(error) => return Err(error),
+        if !candidate.exists() {
+            return Ok(PickedMountFolder {
+                path: candidate,
+                create_on_submit: true,
+            });
         }
+        suffix = suffix
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists))?;
     }
 }
 
