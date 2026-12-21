@@ -4,6 +4,7 @@
 //! lock serialize stateful operations for one drive or one login flow.
 
 use crate::config::Paths;
+use crate::distribution;
 use crate::drive::{
     DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes, load_drives,
     load_write_settings, local_data_dirs, new_drive_id, save_drives, volume_config,
@@ -3287,6 +3288,42 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             .ok_or_else(|| err(ErrorCode::Conflict, "agent is shutting down"))?;
         use RequestBody::*;
         match body {
+            CheckForUpdates => {
+                let update = tokio::task::spawn_blocking(distribution::check_for_updates)
+                    .await
+                    .map_err(|error| err(ErrorCode::Internal, error.to_string()))?
+                    .map_err(|message| err(ErrorCode::Internal, message))?;
+                let info = match update {
+                    distribution::UpdateCheck::UpToDate { current_version } => UpdateInfo {
+                        current_version,
+                        available: None,
+                    },
+                    distribution::UpdateCheck::Available {
+                        current_version,
+                        latest_version,
+                        release_notes,
+                    } => UpdateInfo {
+                        current_version,
+                        available: Some(AvailableUpdate {
+                            version: latest_version,
+                            release_notes,
+                        }),
+                    },
+                };
+                Ok(ResponseBody::UpdateCheck(info))
+            }
+            PrepareUpdate { version } => {
+                let prepared_version = version.clone();
+                let path =
+                    tokio::task::spawn_blocking(move || distribution::prepare_update(&version))
+                        .await
+                        .map_err(|error| err(ErrorCode::Internal, error.to_string()))?
+                        .map_err(|message| err(ErrorCode::Internal, message))?;
+                Ok(ResponseBody::UpdatePrepared {
+                    version: prepared_version,
+                    installer_path: path.to_string_lossy().into_owned(),
+                })
+            }
             Status => {
                 let all: Vec<_> = lock(&self.drives).values().cloned().collect();
                 let mut mounted = 0;

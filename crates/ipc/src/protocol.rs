@@ -185,6 +185,12 @@ pub struct FolderChannelInfo {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RequestBody {
     Status,
+    /// Manually query the latest stable GitHub release for TeleFS.
+    CheckForUpdates,
+    /// Download and checksum the installer for a release already shown to the person.
+    PrepareUpdate {
+        version: String,
+    },
     ListDrives,
     AddDrive(AddDrive),
     RemoveDrive {
@@ -541,7 +547,16 @@ impl RequestBody {
                 }
             }
             ImportStatus { .. } | CancelImport { .. } => Ok(()),
+            PrepareUpdate { version } => {
+                s("version", version, 32)?;
+                if version.is_empty() {
+                    Err("A release version is required.".into())
+                } else {
+                    Ok(())
+                }
+            }
             Status
+            | CheckForUpdates
             | ListDrives
             | AuthStatus
             | AuthStartQr
@@ -795,6 +810,20 @@ pub struct SnapshotInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AvailableUpdate {
+    pub version: String,
+    pub release_notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub available: Option<AvailableUpdate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponseBody {
     Ack,
@@ -823,6 +852,11 @@ pub enum ResponseBody {
     },
     Import(ImportInfo),
     Snapshot(SnapshotInfo),
+    UpdateCheck(UpdateInfo),
+    UpdatePrepared {
+        version: String,
+        installer_path: String,
+    },
     AvailableChats {
         chats: Vec<ChatInfo>,
     },
@@ -1260,6 +1294,28 @@ mod wire_tests {
     }
 
     #[test]
+    fn update_requests_round_trip_and_reject_an_oversized_version() {
+        let check = RequestBody::CheckForUpdates;
+        assert!(check.validate().is_ok());
+        let json = serde_json::to_string(&check).unwrap();
+        assert_eq!(serde_json::from_str::<RequestBody>(&json).unwrap(), check);
+
+        let prepare = RequestBody::PrepareUpdate {
+            version: "1.0.2".into(),
+        };
+        assert!(prepare.validate().is_ok());
+        let json = serde_json::to_string(&prepare).unwrap();
+        assert_eq!(serde_json::from_str::<RequestBody>(&json).unwrap(), prepare);
+        assert!(
+            RequestBody::PrepareUpdate {
+                version: "x".repeat(33),
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
     fn drive_read_cache_options_are_accepted() {
         let options = serde_json::from_str::<DriveOptions>(
             r#"{"mount_point":"T:","label":"TeleFS","cache_limit":10000000000,"auto_mount":true,"read_cache":false,"cache_dir":"D:\\TeleFS\\Cache"}"#,
@@ -1337,6 +1393,17 @@ mod wire_tests {
                 size: 5,
                 published_at_ms: 6,
             }),
+            ResponseBody::UpdateCheck(UpdateInfo {
+                current_version: "1.0.1".into(),
+                available: Some(AvailableUpdate {
+                    version: "1.0.2".into(),
+                    release_notes: "notes".into(),
+                }),
+            }),
+            ResponseBody::UpdatePrepared {
+                version: "1.0.2".into(),
+                installer_path: r"D:\Temp\TeleFS-Setup.exe".into(),
+            },
             ResponseBody::AvailableChats {
                 chats: vec![ChatInfo {
                     id: -7,

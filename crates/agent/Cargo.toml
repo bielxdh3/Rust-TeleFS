@@ -23,6 +23,8 @@ telefs-boot = { path = "../boot", version = "1.0.1" }
 telefs-sparse = { path = "../sparse", version = "1.0.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "rustls-webpki-roots"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt-multi-thread", "signal", "macros"] }
 tokio-util.workspace = true

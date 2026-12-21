@@ -2,8 +2,9 @@ use super::*;
 use crate::backend::FakeBackend;
 use crate::forms::{GB, MountTarget};
 use telefs_ipc::protocol::{
-    CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions,
-    DriveTransfers, ErrorBody, FolderChannelInfo, ImportedChatInfo, WriteMode,
+    AvailableUpdate, CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind,
+    DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, DriveTransfers, ErrorBody, FolderChannelInfo,
+    ImportedChatInfo, UpdateInfo, WriteMode,
 };
 
 const UNIX0: i64 = 1_800_000_000;
@@ -1188,6 +1189,90 @@ fn snapshot_now_and_restore_with_confirmation() {
             .unwrap()
             .1
             .contains("was restored from its latest backup")
+    );
+}
+
+#[test]
+fn update_checks_are_manual_and_only_a_prepared_release_opens() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::Navigate(Page::Settings));
+    assert!(
+        r.take_sent().is_empty(),
+        "opening Settings must not check online"
+    );
+
+    r.act(Action::CheckForUpdates);
+    assert_eq!(r.take_sent(), vec![RequestBody::CheckForUpdates]);
+    r.reply(
+        |body| *body == RequestBody::CheckForUpdates,
+        Ok(ResponseBody::UpdateCheck(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: "Small fixes".into(),
+            }),
+        })),
+    );
+    assert_eq!(
+        r.m().update_info,
+        Some(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: "Small fixes".into(),
+            }),
+        })
+    );
+
+    r.act(Action::PrepareUpdate("1.0.2".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::PrepareUpdate {
+            version: "1.0.2".into(),
+        }]
+    );
+    r.reply(
+        |body| matches!(body, RequestBody::PrepareUpdate { .. }),
+        Ok(ResponseBody::UpdatePrepared {
+            version: "1.0.2".into(),
+            installer_path: r"D:\Temp\verified-setup.exe".into(),
+        }),
+    );
+    assert_eq!(
+        r.effects(),
+        vec![Effect::OpenPath(r"D:\Temp\verified-setup.exe".into())]
+    );
+}
+
+#[test]
+fn a_prepared_installer_for_a_different_release_is_not_opened() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::CheckForUpdates);
+    r.take_sent();
+    r.reply(
+        |body| *body == RequestBody::CheckForUpdates,
+        Ok(ResponseBody::UpdateCheck(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: String::new(),
+            }),
+        })),
+    );
+    r.act(Action::PrepareUpdate("1.0.2".into()));
+    r.take_sent();
+    r.reply(
+        |body| matches!(body, RequestBody::PrepareUpdate { .. }),
+        Ok(ResponseBody::UpdatePrepared {
+            version: "1.0.3".into(),
+            installer_path: r"D:\Temp\wrong-version.exe".into(),
+        }),
+    );
+
+    assert!(r.effects().is_empty());
+    assert_eq!(
+        r.m().update_error.as_deref(),
+        Some("The prepared installer did not match the checked release.")
     );
 }
 

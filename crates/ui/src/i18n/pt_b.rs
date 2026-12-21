@@ -1,6 +1,10 @@
 //! pt-BR translations, part 2 (settings, diagnostics, dialogs, forms, toasts, tray, first run).
 
 pub static PT_B: &[(&str, &str)] = &[
+    (
+        "A release version is required.",
+        "A versÃ£o da publicaÃ§Ã£o Ã© obrigatÃ³ria.",
+    ),
     ("Settings", "Configurações"),
     (
         "Choose how TeleFS starts and how the window looks and behaves.",
@@ -12,6 +16,45 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Light", "Claro"),
     ("Dark", "Escuro"),
     ("Interface size", "Tamanho da interface"),
+    ("Software updates", "Atualizações do TeleFS"),
+    (
+        "Check for updates manually. TeleFS does not check in the background.",
+        "Verifique atualizações quando quiser. O TeleFS não procura em segundo plano.",
+    ),
+    ("Check for updates", "Verificar atualizações"),
+    ("Checking for updates…", "Verificando atualizações…"),
+    ("Current version: {}", "Versão atual: {}"),
+    (
+        "You're using the latest version.",
+        "Você está usando a versão mais recente.",
+    ),
+    ("Version {} is available.", "A versão {} está disponível."),
+    ("Release notes", "Notas da versão"),
+    ("Download and install", "Baixar e instalar"),
+    (
+        "Downloading and verifying the installer…",
+        "Baixando e verificando o instalador…",
+    ),
+    (
+        "Could not check for updates. Check your connection and try again.",
+        "Não foi possível verificar atualizações. Confira a conexão e tente de novo.",
+    ),
+    (
+        "Could not verify or download this installer. Check your connection and try again.",
+        "Não foi possível baixar ou verificar o instalador. Confira a conexão e tente de novo.",
+    ),
+    (
+        "The agent returned an update response that this window cannot use.",
+        "O agente enviou uma resposta de atualização que esta janela não reconhece.",
+    ),
+    (
+        "The prepared installer did not match the checked release.",
+        "O instalador preparado não corresponde à versão verificada.",
+    ),
+    (
+        "The agent returned an installer response that this window cannot use.",
+        "O agente enviou uma resposta de instalador que esta janela não reconhece.",
+    ),
     (
         "Windows display scaling is applied automatically; this slider adjusts the interface on top of it.",
         "A escala de tela do Windows é aplicada sozinha; este controle ajusta a interface por cima dela.",

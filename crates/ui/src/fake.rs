@@ -208,6 +208,17 @@ impl FakeAgent {
         let mut s = self.lock();
         let logged_in = s.auth == AuthInfo::LoggedIn;
         match body {
+            CheckForUpdates => Ok(ResponseBody::UpdateCheck(UpdateInfo {
+                current_version: env!("CARGO_PKG_VERSION").into(),
+                available: None,
+            })),
+            PrepareUpdate { version } => Ok(ResponseBody::UpdatePrepared {
+                version,
+                installer_path: std::env::temp_dir()
+                    .join("TeleFS-fake-verified-installer.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            }),
             Status => Ok(ResponseBody::Status(StatusInfo {
                 protocol: PROTOCOL_VERSION,
                 agent_version: "0.1.0 (fake)".into(),

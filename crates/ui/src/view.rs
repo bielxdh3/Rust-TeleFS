@@ -2001,11 +2001,77 @@ fn drive_tone(state: DriveState) -> widgets::Tone {
 }
 
 fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
-    page_heading(
+    let checking = model.is_busy(&Busy::UpdateCheck);
+    let preparing = model.is_busy(&Busy::PrepareUpdate);
+    ui.horizontal_wrapped(|ui| {
+        widgets::title(ui, "Settings", 28.0);
+        if widgets::button(
+            ui,
+            widgets::Kind::Secondary,
+            Some(widgets::icon::REFRESH),
+            if checking {
+                "Checking for updates…"
+            } else {
+                "Check for updates"
+            },
+            !checking && !preparing,
+        )
+        .clicked()
+        {
+            actions.push(Action::CheckForUpdates);
+        }
+    });
+    ui.add_space(theme::space::XS);
+    widgets::muted(
         ui,
-        "Settings",
         "Choose how TeleFS starts and how the window looks and behaves.",
     );
+    ui.add_space(theme::space::L);
+
+    if let Some(error) = &model.update_error {
+        widgets::card(ui, |ui| error_message(ui, error));
+        ui.add_space(theme::space::M);
+    }
+    if let Some(info) = &model.update_info {
+        widgets::card(ui, |ui| {
+            widgets::small_muted(ui, tf!("Current version: {}", info.current_version));
+            if let Some(update) = &info.available {
+                widgets::muted(ui, tf!("Version {} is available.", update.version));
+                if !update.release_notes.trim().is_empty() {
+                    ui.add_space(theme::space::XS);
+                    widgets::small_muted(ui, "Release notes");
+                    egui::ScrollArea::vertical()
+                        .max_height(130.0)
+                        .id_salt("update-release-notes")
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(&update.release_notes)
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        });
+                }
+                ui.add_space(theme::space::S);
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Primary,
+                    Some(widgets::icon::SYNC),
+                    if preparing {
+                        "Downloading and verifying the installer…"
+                    } else {
+                        "Download and install"
+                    },
+                    !checking && !preparing,
+                )
+                .clicked()
+                {
+                    actions.push(Action::PrepareUpdate(update.version.clone()));
+                }
+            } else {
+                widgets::muted(ui, "You're using the latest version.");
+            }
+        });
+        ui.add_space(theme::space::M);
+    }
 
     widgets::card(ui, |ui| {
         widgets::title(ui, "Appearance", 18.0);
@@ -3174,8 +3240,9 @@ mod tests {
     use crate::i18n::Lang;
     use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
     use telefs_ipc::protocol::{
-        AuthInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS,
-        DriveOptions, FolderChannelInfo, ImportedChatInfo, Secret, TransferInfo,
+        AuthInfo, AvailableUpdate, ChatDocumentInfo, ChatInfo, ChatKind,
+        DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, FolderChannelInfo, ImportedChatInfo, Secret,
+        TransferInfo, UpdateInfo,
     };
 
     struct TestUi {
@@ -3224,6 +3291,42 @@ mod tests {
         let copy = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Copiar o log");
         let copied = harness.get_by_label("Copiado");
         assert!(copied.rect().center().distance(copy.rect().center()) < 220.0);
+    }
+
+    #[test]
+    fn updates_are_checked_only_after_a_manual_settings_click() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_000.0));
+        assert!(harness.state().actions.is_empty());
+        assert!(
+            !harness.state().model.is_busy(&Busy::UpdateCheck),
+            "opening Settings must not start an update check"
+        );
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Check for updates")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().actions.contains(&Action::CheckForUpdates));
+        assert!(harness.state().model.is_busy(&Busy::UpdateCheck));
+
+        harness.state_mut().model.update_info = Some(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: "Small fixes".into(),
+            }),
+        });
+        harness.run_steps(2);
+        harness.get_by_label("Version 1.0.2 is available.");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Download and install");
+        harness.state_mut().model.busy.remove(&Busy::UpdateCheck);
+        harness.state_mut().model.prefs.lang = Some(Lang::PtBr);
+        harness.run_steps(2);
+        harness.get_by_label("A versão 1.0.2 está disponível.");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Baixar e instalar");
     }
 
     fn qr_login_ui() -> TestUi {

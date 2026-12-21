@@ -180,6 +180,8 @@ pub enum Busy {
     Unverified(DriveId),
     Logs,
     WriteMode,
+    UpdateCheck,
+    PrepareUpdate,
     Logout,
     Shutdown,
     Refresh,
@@ -197,6 +199,8 @@ impl Busy {
                 | Self::ChatImport(_)
                 | Self::FolderRoute(_)
                 | Self::Restore(_)
+                | Self::UpdateCheck
+                | Self::PrepareUpdate
                 | Self::Logout
                 | Self::Shutdown
         )
@@ -407,6 +411,8 @@ pub enum Action {
     SetWriteMode(WriteMode),
     SetWriteBufferMb(u16),
     SetUploadPartSizeMb(u16),
+    CheckForUpdates,
+    PrepareUpdate(String),
     AskLogout,
     ConfirmLogout,
     AskStopAgent,
@@ -484,6 +490,8 @@ enum Pending {
     Logs,
     Logout,
     Shutdown,
+    UpdateCheck,
+    PrepareUpdate(String),
 }
 
 impl Pending {
@@ -508,6 +516,8 @@ impl Pending {
                 | Self::SetSnapshotInterval(_, _)
                 | Self::SetFolderChannel(_)
                 | Self::Restore(_)
+                | Self::UpdateCheck
+                | Self::PrepareUpdate(_)
                 | Self::Logout
                 | Self::Shutdown
         )
@@ -548,6 +558,8 @@ pub struct Model {
     pub conversation_filter: String,
     pub selected_import_chats: BTreeSet<i64>,
     pub logs: Vec<String>,
+    pub update_info: Option<telefs_ipc::protocol::UpdateInfo>,
+    pub update_error: Option<String>,
     pub prefs: UiPrefs,
     pub env: Environment,
     /// The window may close for real (quit), instead of hiding in the tray.
@@ -626,6 +638,8 @@ impl Model {
             conversation_filter: String::new(),
             selected_import_chats: BTreeSet::new(),
             logs: Vec::new(),
+            update_info: None,
+            update_error: None,
             prefs,
             env,
             quitting: false,
@@ -1692,6 +1706,29 @@ impl Model {
                 self.log_copy_until = None;
                 self.effects.push(Effect::CopyText(self.logs.join("\n")));
             }
+            Action::CheckForUpdates => {
+                if self.busy.insert(Busy::UpdateCheck) {
+                    self.update_info = None;
+                    self.update_error = None;
+                    self.request(RequestBody::CheckForUpdates, Pending::UpdateCheck);
+                }
+            }
+            Action::PrepareUpdate(version) => {
+                let is_available = self
+                    .update_info
+                    .as_ref()
+                    .and_then(|info| info.available.as_ref())
+                    .is_some_and(|update| update.version == version);
+                if is_available && self.busy.insert(Busy::PrepareUpdate) {
+                    self.update_error = None;
+                    self.request(
+                        RequestBody::PrepareUpdate {
+                            version: version.clone(),
+                        },
+                        Pending::PrepareUpdate(version),
+                    );
+                }
+            }
             Action::CheckWinFsp => self.effects.push(Effect::CheckEnvironment),
             Action::GetWinFsp => self.effects.push(Effect::OpenUrl(WINFSP_URL.into())),
             Action::OpenUrl(u) => self.effects.push(Effect::OpenUrl(u)),
@@ -2098,6 +2135,57 @@ impl Model {
             self.request(RequestBody::AuthStatus, Pending::AuthStatus);
         }
         match (p, result) {
+            (Pending::UpdateCheck, r) => {
+                self.busy.remove(&Busy::UpdateCheck);
+                match r {
+                    Ok(ResponseBody::UpdateCheck(info)) => {
+                        self.update_info = Some(info);
+                        self.update_error = None;
+                    }
+                    Err(_) => {
+                        self.update_error = Some(
+                            tr("Could not check for updates. Check your connection and try again.")
+                                .into_owned(),
+                        );
+                    }
+                    Ok(_) => {
+                        self.update_error = Some(
+                            tr("The agent returned an update response that this window cannot use.")
+                                .into_owned(),
+                        );
+                    }
+                }
+            }
+            (Pending::PrepareUpdate(version), r) => {
+                self.busy.remove(&Busy::PrepareUpdate);
+                match r {
+                    Ok(ResponseBody::UpdatePrepared {
+                        version: prepared_version,
+                        installer_path,
+                    }) if prepared_version == version => {
+                        self.update_error = None;
+                        self.effects.push(Effect::OpenPath(installer_path));
+                    }
+                    Ok(ResponseBody::UpdatePrepared { .. }) => {
+                        self.update_error = Some(
+                            tr("The prepared installer did not match the checked release.")
+                                .into_owned(),
+                        );
+                    }
+                    Err(_) => {
+                        self.update_error = Some(
+                            tr("Could not verify or download this installer. Check your connection and try again.")
+                                .into_owned(),
+                        );
+                    }
+                    Ok(_) => {
+                        self.update_error = Some(
+                            tr("The agent returned an installer response that this window cannot use.")
+                                .into_owned(),
+                        );
+                    }
+                }
+            }
             (Pending::Status, Ok(ResponseBody::Status(s))) => {
                 self.set_auth(s.auth.clone());
                 self.agent = Some(s);

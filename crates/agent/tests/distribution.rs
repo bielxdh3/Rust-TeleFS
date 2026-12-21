@@ -1,3 +1,5 @@
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::Path;
 #[cfg(windows)]
 use std::process::{Command, Stdio};
@@ -9,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 #[cfg(windows)]
 use std::{hash::Hash, hash::Hasher};
-use telefs_agent::distribution::{UpdateCheck, check_for_updates, user_install_paths};
+use telefs_agent::distribution::{
+    ReleaseHttp, UpdateCheck, check_for_updates_with, prepare_installer_with, user_install_paths,
+};
 #[cfg(windows)]
 use telefs_ipc::conn::{Handler, serve_connection};
 #[cfg(windows)]
@@ -40,14 +44,141 @@ fn install_and_data_paths_stay_in_the_current_users_profile() {
     );
 }
 
+const RELEASE_API: &str = "https://api.github.com/repos/bielxdh3/Rust-TeleFS/releases/latest";
+
+struct FakeReleaseHttp {
+    responses: BTreeMap<String, Vec<u8>>,
+}
+
+impl ReleaseHttp for FakeReleaseHttp {
+    fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let body = self
+            .responses
+            .get(url)
+            .cloned()
+            .ok_or_else(|| format!("unexpected request: {url}"))?;
+        if body.len() > max_bytes {
+            return Err("fake response exceeded its size limit".into());
+        }
+        Ok(body)
+    }
+}
+
+fn release_http(
+    version: &str,
+    checksum: Option<&str>,
+    installer: Option<&[u8]>,
+) -> FakeReleaseHttp {
+    let tag = format!("v{version}");
+    let installer_name = format!("TeleFS-Setup-x64-{version}-unsigned.exe");
+    let base = format!("https://github.com/bielxdh3/Rust-TeleFS/releases/download/{tag}");
+    let mut responses = BTreeMap::new();
+    let mut assets = vec![format!(
+        r#"{{"name":"SHA256SUMS.txt","browser_download_url":"{base}/SHA256SUMS.txt"}}"#
+    )];
+    if let Some(checksum) = checksum {
+        responses.insert(
+            format!("{base}/SHA256SUMS.txt"),
+            checksum.as_bytes().to_vec(),
+        );
+    }
+    assets.push(format!(
+        r#"{{"name":"{installer_name}","browser_download_url":"{base}/{installer_name}"}}"#
+    ));
+    if let Some(installer) = installer {
+        responses.insert(format!("{base}/{installer_name}"), installer.to_vec());
+    }
+    let api = format!(
+        r#"{{"tag_name":"{tag}","draft":false,"prerelease":false,"body":"Release notes","assets":[{}]}}"#,
+        assets.join(",")
+    );
+    responses.insert(RELEASE_API.into(), api.into_bytes());
+    FakeReleaseHttp { responses }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[test]
-fn update_check_reports_the_stub_without_contacting_a_service() {
+fn update_check_reports_a_new_stable_release_from_fake_http() {
+    let http = release_http("1.0.2", None, None);
     assert_eq!(
-        check_for_updates(),
-        UpdateCheck::NotConfigured {
-            current_version: env!("CARGO_PKG_VERSION")
+        check_for_updates_with(&http, "1.0.1").unwrap(),
+        UpdateCheck::Available {
+            current_version: "1.0.1".into(),
+            latest_version: "1.0.2".into(),
+            release_notes: "Release notes".into(),
         }
     );
+}
+
+#[test]
+fn update_check_reports_up_to_date_and_rejects_untrusted_release_metadata() {
+    let same_release = release_http("1.0.2", None, None);
+    assert_eq!(
+        check_for_updates_with(&same_release, "1.0.2").unwrap(),
+        UpdateCheck::UpToDate {
+            current_version: "1.0.2".into(),
+        }
+    );
+
+    let mut wrong_asset_host = release_http("1.0.2", None, None);
+    let api = wrong_asset_host.responses.get_mut(RELEASE_API).unwrap();
+    let api = String::from_utf8(std::mem::take(api)).unwrap().replace(
+        "https://github.com/bielxdh3/Rust-TeleFS/releases/download/v1.0.2/TeleFS-Setup-x64-1.0.2-unsigned.exe",
+        "https://example.com/TeleFS-Setup-x64-1.0.2-unsigned.exe",
+    );
+    wrong_asset_host
+        .responses
+        .insert(RELEASE_API.into(), api.into_bytes());
+    assert!(check_for_updates_with(&wrong_asset_host, "1.0.1").is_err());
+
+    let mut prerelease = release_http("1.0.2", None, None);
+    let api = prerelease.responses.get_mut(RELEASE_API).unwrap();
+    let api = String::from_utf8(std::mem::take(api))
+        .unwrap()
+        .replace("v1.0.2", "v1.0.2-rc.1");
+    prerelease
+        .responses
+        .insert(RELEASE_API.into(), api.into_bytes());
+    assert!(check_for_updates_with(&prerelease, "1.0.1").is_err());
+}
+
+#[test]
+fn installer_is_written_only_after_matching_the_release_checksum() {
+    let installer = b"verified test installer";
+    let name = "TeleFS-Setup-x64-1.0.2-unsigned.exe";
+    let checksum = format!("{} *{name}\n", sha256_hex(installer));
+    let http = release_http("1.0.2", Some(&checksum), Some(installer));
+    let temp = tempfile::tempdir().unwrap();
+
+    let path = prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path()).unwrap();
+
+    assert!(
+        path.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(name.trim_end_matches(".exe"))
+    );
+    assert_eq!(path.extension().unwrap(), "exe");
+    assert_eq!(std::fs::read(path).unwrap(), installer);
+}
+
+#[test]
+fn a_mismatched_installer_checksum_leaves_no_executable_file() {
+    let expected = b"correct installer";
+    let returned = b"different installer";
+    let name = "TeleFS-Setup-x64-1.0.2-unsigned.exe";
+    let checksum = format!("{} *{name}\n", sha256_hex(expected));
+    let http = release_http("1.0.2", Some(&checksum), Some(returned));
+    let temp = tempfile::tempdir().unwrap();
+
+    assert!(prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path()).is_err());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }
 
 #[test]
