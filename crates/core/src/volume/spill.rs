@@ -768,7 +768,7 @@ impl<S: RemoteStorage> Volume<S> {
         let _permit = self
             .inner
             .uploads
-            .acquire()
+            .acquire_many(upload_permit_weight(remote_len))
             .await
             .map_err(|_| CoreError::Cancelled)?;
         self.inner
