@@ -347,8 +347,8 @@ struct Inner<S> {
     node_cancels: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
     /// Remote reads and deletes.
     remote: Semaphore,
-    /// Part uploads, apart from `remote`: parts take a long time each, and when they held the
-    /// same slots a read of any other file waited for whole parts to finish.
+    /// Bytes of remote part uploads in flight, apart from `remote`: parts take a long time, and
+    /// when they held the same slots a read of any other file waited for whole parts to finish.
     uploads: Semaphore,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
@@ -459,6 +459,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+pub(super) fn upload_permit_weight(remote_len: u64) -> u32 {
+    remote_len.clamp(1, u64::from(u32::MAX)) as u32
+}
+
 impl<S: RemoteStorage> Volume<S> {
     /// Open (or create) a volume in `root`, recovering interrupted uploads.
     pub fn open(root: &Path, storage: Arc<S>, cfg: VolumeConfig) -> Result<Self> {
@@ -564,6 +568,29 @@ impl<S: RemoteStorage> Volume<S> {
                 .max(1)
                 .div_ceil(storage.upload_chunks_per_part().max(1)),
         );
+        let (overhead, storage_block_size) = if cipher.is_some() {
+            (
+                BLOCK_OVERHEAD,
+                cfg.block_size.saturating_sub(BLOCK_OVERHEAD).max(1),
+            )
+        } else {
+            (0, cfg.block_size)
+        };
+        let max_remote_part = storage.max_part_size();
+        let fit = match max_remote_part / (storage_block_size + overhead) {
+            0 => max_remote_part.saturating_sub(overhead).max(1),
+            blocks if overhead > 0 => blocks * storage_block_size,
+            _ => max_remote_part,
+        };
+        let max_plain_part = cfg.part_size.min(fit).max(1);
+        let max_upload_part_bytes = max_plain_part.saturating_add(
+            max_plain_part
+                .div_ceil(storage_block_size)
+                .saturating_mul(overhead),
+        );
+        let max_upload_bytes = max_upload_part_bytes
+            .saturating_mul(max_upload_parts as u64)
+            .clamp(1, u64::from(u32::MAX)) as usize;
         Ok(Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::new(db.clone()),
@@ -573,7 +600,7 @@ impl<S: RemoteStorage> Volume<S> {
                 queue,
                 storage,
                 remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
-                uploads: Semaphore::new(max_upload_parts),
+                uploads: Semaphore::new(max_upload_bytes),
                 max_upload_parts,
                 active_upload_parts: AtomicU64::new(0),
                 recent_runs: Mutex::default(),
@@ -1763,7 +1790,7 @@ impl<S: RemoteStorage> Volume<S> {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
                     }
-                    permit = self.inner.uploads.acquire() => {
+                    permit = self.inner.uploads.acquire_many(upload_permit_weight(remote_len)) => {
                         permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
@@ -1951,7 +1978,7 @@ impl<S: RemoteStorage> Volume<S> {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
                     }
-                    permit = self.inner.uploads.acquire() => {
+                    permit = self.inner.uploads.acquire_many(upload_permit_weight(remote_len)) => {
                         permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
