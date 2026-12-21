@@ -167,6 +167,41 @@ fn cache_folder_is_optional_and_custom_paths_must_be_absolute() {
 }
 
 #[test]
+fn choosing_an_empty_mount_folder_uses_that_folder_directly() {
+    let temp = tempfile::tempdir().unwrap();
+    let picked = temp.path().join("empty");
+    std::fs::create_dir(&picked).unwrap();
+
+    let result = prepare_picked_mount_folder(&picked, "Photos").unwrap();
+    assert_eq!(result.path, picked);
+    assert!(!result.create_on_submit);
+}
+
+#[test]
+fn choosing_a_nonempty_mount_folder_suggests_an_unused_drive_folder_without_creating_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let picked = temp.path().join("selected");
+    std::fs::create_dir(&picked).unwrap();
+    std::fs::write(picked.join("existing.txt"), b"keep").unwrap();
+    std::fs::create_dir(picked.join("Photos")).unwrap();
+
+    let first = prepare_picked_mount_folder(&picked, "Photos").unwrap();
+    let second = prepare_picked_mount_folder(&picked, "Photos").unwrap();
+
+    assert_eq!(first.path, picked.join("Photos-2"));
+    assert_eq!(
+        second.path, first.path,
+        "a repeated pick must not reserve a suffix"
+    );
+    assert!(first.create_on_submit);
+    assert!(
+        !first.path.exists(),
+        "the suggested mount folder stays uncreated"
+    );
+    assert_eq!(std::fs::read(picked.join("existing.txt")).unwrap(), b"keep");
+}
+
+#[test]
 fn a_pasted_telegram_message_leaves_only_its_code() {
     assert_eq!(
         clean_code("Login code: 52814. Do not give this code to anyone!"),

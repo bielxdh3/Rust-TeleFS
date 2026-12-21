@@ -6,7 +6,7 @@
 //!
 //! `cargo run -p telefs-telegram --release --example pipeline_bench --
 //!     [rtt_ms] [cap_mib_s per connection] [connections] [ram|disk] [file_mib] [part_mib]
-//!     [reset_threshold] [reconnect_ms] [buffer_mib]`
+//!     [reset_threshold] [reconnect_ms] [buffer_mib] [upload_parallelism]`
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +36,7 @@ async fn main() {
     let reconnect_ms: u64 = arg(&args, 7, 5000);
     let default_buffer_mib = if mode == "ram" { 256 } else { 512 };
     let buffer_mib: u64 = arg(&args, 8, default_buffer_mib);
+    let upload_parallelism: usize = arg(&args, 9, StorageConfig::default().upload_parallelism);
     let trace = std::env::var_os("TRACE").is_some();
 
     let dir = tempfile::tempdir().expect("temporary volume directory");
@@ -49,7 +50,10 @@ async fn main() {
     let storage = Arc::new(TelegramStorage::new(
         t.clone(),
         ch,
-        StorageConfig::default(),
+        StorageConfig {
+            upload_parallelism,
+            ..StorageConfig::default()
+        },
         CancellationToken::new(),
     ));
     let ram = mode == "ram";
@@ -61,9 +65,15 @@ async fn main() {
         stall_timeout: Duration::from_secs(900),
         ..VolumeConfig::default()
     };
+    let mut password_bytes = [0u8; 32];
+    getrandom::fill(&mut password_bytes).expect("OS randomness for benchmark password");
+    let password = password_bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let key = create_key(
         &MemoryKeyStore::new(),
-        "password1",
+        &password,
         KdfParams {
             memory_kib: 8,
             iterations: 1,
@@ -158,4 +168,14 @@ async fn main() {
         t.current_upload_connections(),
         t.connection_resets(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn benchmark_password_comes_from_os_randomness() {
+        let source = include_str!("pipeline_bench.rs");
+        assert!(!source.contains(&["password", "1"].concat()));
+        assert!(source.contains("getrandom::fill"));
+    }
 }

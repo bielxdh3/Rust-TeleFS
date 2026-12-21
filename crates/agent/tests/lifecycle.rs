@@ -307,6 +307,7 @@ async fn write_mode_request_configures_the_next_mounted_volume() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 8,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         },
     )
     .await;
@@ -330,6 +331,7 @@ async fn changing_ram_buffer_limit_updates_a_mounted_drive() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 8,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         },
     )
     .await;
@@ -344,6 +346,7 @@ async fn changing_ram_buffer_limit_updates_a_mounted_drive() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 16,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         },
     )
     .await;
@@ -376,6 +379,7 @@ async fn mounted_drives_share_one_ram_write_buffer() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 8,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         },
     )
     .await;
@@ -448,6 +452,7 @@ async fn an_open_copy_spills_when_a_restored_dirty_file_uses_staging_quota() {
         RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: (LIMIT / MIB) as u16,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         },
     )
     .await;

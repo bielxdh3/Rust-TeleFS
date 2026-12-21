@@ -91,6 +91,7 @@ fn write_mode_requests_that_race_leave_the_saved_preference_and_the_budget_agree
     let settings = Mutex::new(WriteSettings {
         mode: WriteMode::SaveSsd,
         buffer_limit_mb: 1024,
+        upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
     });
     let budget = RamBudget::new(1024 << 20);
     let (paused_tx, paused_rx) = std::sync::mpsc::channel();
@@ -104,11 +105,12 @@ fn write_mode_requests_that_race_leave_the_saved_preference_and_the_budget_agree
                     resume_rx.recv().unwrap();
                 }));
             });
-            store_write_mode(&settings, &budget, WriteMode::SaveSsd, 512);
+            store_write_mode(&settings, &budget, WriteMode::SaveSsd, 512, 64);
         });
         paused_rx.recv().unwrap();
         // a second request runs meanwhile: it finishes now, or waits until the first is done
-        let second = scope.spawn(|| store_write_mode(&settings, &budget, WriteMode::SaveSsd, 2048));
+        let second =
+            scope.spawn(|| store_write_mode(&settings, &budget, WriteMode::SaveSsd, 2048, 128));
         let deadline = Instant::now() + Duration::from_secs(2);
         while !second.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
@@ -117,10 +119,11 @@ fn write_mode_requests_that_race_leave_the_saved_preference_and_the_budget_agree
         first.join().unwrap();
         second.join().unwrap();
     });
-    let saved = lock(&settings).buffer_limit_mb;
+    let saved = *lock(&settings);
     assert_eq!(
         budget.limit(),
-        u64::from(saved) << 20,
+        u64::from(saved.buffer_limit_mb) << 20,
         "the budget follows the preference that was saved last"
     );
+    assert_eq!(saved.upload_part_size_mb, 128);
 }

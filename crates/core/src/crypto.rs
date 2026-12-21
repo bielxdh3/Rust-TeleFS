@@ -43,7 +43,7 @@ pub struct KdfParams {
 impl Default for KdfParams {
     fn default() -> Self {
         Self {
-            memory_kib: 19 * 1024,
+            memory_kib: 64 * 1024,
             iterations: 2,
             parallelism: 1,
         }

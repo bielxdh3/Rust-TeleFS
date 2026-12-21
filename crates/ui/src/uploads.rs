@@ -34,8 +34,6 @@ const RING_STROKE: f32 = 14.0;
 /// Ring and text side by side need this much width; narrower cards stack them.
 const RING_TEXT_MIN: f32 = RING_SIZE + 16.0 + 170.0;
 const CHART_HEIGHT: f32 = 84.0;
-/// Width of the speed line, in pixels.
-const CHART_LINE_WIDTH: f32 = 2.25;
 const PART_HEIGHT: f32 = 10.0;
 const PART_GAP: f32 = 3.0;
 const PART_MIN_WIDTH: f32 = 10.0;
@@ -159,6 +157,45 @@ impl SpeedHistory {
 }
 
 #[derive(Debug, Default)]
+struct DampedEta {
+    last_sample_at_ms: Option<i64>,
+    seconds: Option<u64>,
+}
+
+impl DampedEta {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Move at most one quarter toward a new estimate. Missing and zero-rate samples leave the
+    /// last estimate in place, so idle gaps do not turn into an enormous or unknown ETA.
+    fn observe(&mut self, sample_at_ms: Option<i64>, estimate: Option<u64>) -> Option<u64> {
+        let Some(sample_at_ms) = sample_at_ms else {
+            return self.seconds;
+        };
+        if self
+            .last_sample_at_ms
+            .is_some_and(|previous| sample_at_ms <= previous)
+        {
+            return self.seconds;
+        }
+        self.last_sample_at_ms = Some(sample_at_ms);
+
+        if let Some(estimate) = estimate {
+            self.seconds = Some(self.seconds.map_or(estimate, |previous| {
+                let max_step = previous.div_ceil(4).max(1);
+                if estimate >= previous {
+                    previous.saturating_add((estimate - previous).min(max_step))
+                } else {
+                    previous.saturating_sub((previous - estimate).min(max_step))
+                }
+            }));
+        }
+        self.seconds
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct UploadsState {
     pub files: BTreeMap<(DriveId, u64), UploadFileProgress>,
     /// Current bytes from the core journal, kept separately from the monotonic UI projection.
@@ -167,6 +204,10 @@ pub struct UploadsState {
     pub drive_filter: Option<DriveId>,
     pub history: SpeedHistory,
     pub history_by_drive: BTreeMap<DriveId, SpeedHistory>,
+    batch_eta: DampedEta,
+    batch_eta_filter: Option<DriveId>,
+    selected_eta: DampedEta,
+    selected_eta_key: Option<(DriveId, u64)>,
     pub current_speed_bytes_per_sec: u64,
     pub speed_by_drive: BTreeMap<DriveId, u64>,
     pub confirmed_today: u64,
@@ -400,10 +441,7 @@ pub fn size_text(bytes: u64) -> String {
 }
 
 pub fn format_speed(bytes_per_sec: u64) -> String {
-    localized(&format!(
-        "{:.1} MB/s",
-        bytes_per_sec as f64 / (1_024.0 * 1_024.0)
-    ))
+    localized(&format!("{:.1} MB/s", bytes_per_sec as f64 / 1_000_000.0))
 }
 
 /// A duration such as 3 min 40 s.
@@ -524,14 +562,6 @@ fn finished_line(file: &UploadFileProgress, now_ms: i64) -> String {
         ),
         None => tr("Done").into_owned(),
     }
-}
-
-fn history_for(state: &UploadsState) -> &SpeedHistory {
-    state
-        .drive_filter
-        .as_ref()
-        .and_then(|drive| state.history_by_drive.get(drive))
-        .unwrap_or(&state.history)
 }
 
 fn confirmed_today_for(state: &UploadsState) -> u64 {
@@ -669,6 +699,8 @@ pub fn render(
     state: &mut UploadsState,
     drives: &[DriveInfo],
     now_ms: i64,
+    failed: u64,
+    failed_bytes: u64,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
     Frame::new()
@@ -680,13 +712,24 @@ pub fn render(
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            actions = page(ui, state, drives, now_ms);
+            actions = page(ui, state, drives, now_ms, failed, failed_bytes);
         });
     actions
 }
 
-fn page(ui: &mut Ui, state: &mut UploadsState, drives: &[DriveInfo], now_ms: i64) -> Vec<Action> {
+fn page(
+    ui: &mut Ui,
+    state: &mut UploadsState,
+    drives: &[DriveInfo],
+    now_ms: i64,
+    failed: u64,
+    failed_bytes: u64,
+) -> Vec<Action> {
     state.ensure_selection();
+    if state.batch_eta_filter != state.drive_filter {
+        state.batch_eta_filter = state.drive_filter.clone();
+        state.batch_eta.reset();
+    }
     let tones = Tones::for_theme(ui.ctx().theme());
     let mut actions = Vec::new();
     ui.horizontal(|ui| {
@@ -718,15 +761,27 @@ fn page(ui: &mut Ui, state: &mut UploadsState, drives: &[DriveInfo], now_ms: i64
         .collect();
     let batch = current_batch(visible_files.iter().map(|(_, file)| file), now_ms);
     let ring = ring_state(&batch);
-    let history = history_for(state);
+    let history = match state.drive_filter.as_ref() {
+        Some(drive) => state.history_by_drive.get(drive).unwrap_or(&state.history),
+        None => &state.history,
+    };
     let speed = history.smoothed_bytes_per_sec(now_ms).unwrap_or(0);
+    let eta_sample_at = (history.span_ms(now_ms) >= MIN_ETA_HISTORY_MS)
+        .then(|| history.samples().back().map(|sample| sample.sampled_at_ms))
+        .flatten();
     let eta = match ring {
-        RingState::Active => eta_from_history(
-            history,
-            now_ms,
-            batch.total_bytes.saturating_sub(batch.sent_bytes),
+        RingState::Active => state.batch_eta.observe(
+            eta_sample_at,
+            eta_from_history(
+                history,
+                now_ms,
+                batch.total_bytes.saturating_sub(batch.sent_bytes),
+            ),
         ),
-        RingState::Finished | RingState::Empty => None,
+        RingState::Finished | RingState::Empty => {
+            state.batch_eta.reset();
+            None
+        }
     };
     let figure = speed_value(ring, speed);
     let sending = visible_files
@@ -766,6 +821,8 @@ fn page(ui: &mut Ui, state: &mut UploadsState, drives: &[DriveInfo], now_ms: i64
         queued,
         confirmed: confirmed_today,
         retrying,
+        failed,
+        failed_bytes,
     };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.x = CARD_GAP;
@@ -819,13 +876,30 @@ fn page(ui: &mut Ui, state: &mut UploadsState, drives: &[DriveInfo], now_ms: i64
             })
         })
         .cloned();
-    let file_eta = selected.as_ref().and_then(|file| {
-        eta_from_history(
-            history,
-            now_ms,
-            file.size.saturating_sub(file.bytes_sent.min(file.size)),
-        )
-    });
+    if state.selected_eta_key != state.selected {
+        state.selected_eta_key = state.selected.clone();
+        state.selected_eta.reset();
+    }
+    let file_eta = selected
+        .as_ref()
+        .and_then(|file| {
+            if !matches!(
+                effective_state(file),
+                UploadFileState::Queued | UploadFileState::Sending
+            ) {
+                state.selected_eta.reset();
+                return None;
+            }
+            Some(state.selected_eta.observe(
+                eta_sample_at,
+                eta_from_history(
+                    history,
+                    now_ms,
+                    file.size.saturating_sub(file.bytes_sent.min(file.size)),
+                ),
+            ))
+        })
+        .flatten();
     // Last use of the history: the measured heights can be stored after it.
     remember_heights(ui, &mut state.header_content, measured);
     remember(ui, &mut state.ring_text_height, ring_text_measured);
@@ -886,6 +960,8 @@ struct ActivityCounts {
     queued: usize,
     confirmed: u64,
     retrying: usize,
+    failed: u64,
+    failed_bytes: u64,
 }
 
 /// The height a header card is given: the tallest content of the last frame, and the content
@@ -1425,7 +1501,15 @@ fn speed_card(
         ui.add_space(theme::space::S);
         speed_chart(ui, tones, history, now_ms, chart_height);
         ui.add_space(theme::space::XS);
-        caption(ui, "Last 5 minutes", TEXT_CAPTION, tones.muted);
+        ui.horizontal_wrapped(|ui| {
+            caption(
+                ui,
+                "5-second bars · dashed average",
+                TEXT_CAPTION,
+                tones.muted,
+            );
+            caption(ui, "Last 5 minutes", TEXT_CAPTION, tones.muted);
+        });
     });
     content - chart_height + CHART_HEIGHT
 }
@@ -1441,32 +1525,71 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, 
         ],
         Stroke::new(1.0, tones.card_border),
     );
-    // Absolute five-second averages use a fixed speed scale, so only the newest slot can change.
     let buckets = history.bucket_averages(now_ms);
-    let points = chart_points(&speed_profile(&buckets), plot);
-    // The area fades from the line down to the baseline: one mesh with a colour per vertex.
-    let top = fade(tones.accent, 96);
-    let bottom = fade(tones.accent, 0);
-    let mut area = Mesh::default();
-    for point in &points {
-        area.colored_vertex(*point, top);
-        area.colored_vertex(Pos2::new(point.x, plot.bottom()), bottom);
+    let profile = speed_profile(&buckets);
+    let bucket_width = plot.width() / profile.len() as f32;
+    let bar_width = (bucket_width * 0.72).max(1.0).min(bucket_width);
+    for (index, value) in profile.iter().enumerate() {
+        if *value <= 0.0 {
+            continue;
+        }
+        let left = plot.left() + bucket_width * index as f32;
+        let top = plot.bottom() - plot.height() * value;
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(left + (bucket_width - bar_width) / 2.0, top),
+                Pos2::new(left + (bucket_width + bar_width) / 2.0, plot.bottom()),
+            ),
+            CornerRadius::same(1),
+            tones.accent,
+        );
     }
-    for index in 0..points.len().saturating_sub(1) {
-        let first = (2 * index) as u32;
-        area.add_triangle(first, first + 1, first + 2);
-        area.add_triangle(first + 1, first + 3, first + 2);
-    }
-    painter.add(Shape::mesh(area));
-    if points.len() > 1 {
-        painter.add(Shape::line(
-            points,
-            Stroke::new(CHART_LINE_WIDTH, tones.accent),
-        ));
+
+    if let Some(average) = speed_average_height(&buckets) {
+        let y = plot.bottom() - plot.height() * average;
+        let dash = 6.0;
+        let gap = 4.0;
+        let stroke = Stroke::new(1.5, tones.text);
+        let mut x = plot.left();
+        while x < plot.right() {
+            let end = (x + dash).min(plot.right());
+            painter.line_segment([Pos2::new(x, y), Pos2::new(end, y)], stroke);
+            x = end + gap;
+        }
     }
 }
 
-/// The chart's line through the curve's values, from the bottom of the plot (zero) to its top.
+/// Scale each bar from half the populated-window average to the window peak.
+pub fn speed_profile(buckets: &[Option<u64>]) -> Vec<f32> {
+    let Some((average, peak)) = speed_window_stats(buckets) else {
+        return vec![0.0; buckets.len()];
+    };
+    let floor = average / 2.0;
+    let scale = peak - floor;
+    buckets
+        .iter()
+        .map(|value| value.map_or(0.0, |rate| ((rate as f64 - floor).max(0.0) / scale) as f32))
+        .collect()
+}
+
+fn speed_average_height(buckets: &[Option<u64>]) -> Option<f32> {
+    let (average, peak) = speed_window_stats(buckets)?;
+    let floor = average / 2.0;
+    Some(((average - floor) / (peak - floor)) as f32)
+}
+
+fn speed_window_stats(buckets: &[Option<u64>]) -> Option<(f64, f64)> {
+    let (sum, count, peak) = buckets
+        .iter()
+        .flatten()
+        .fold((0_u128, 0_u128, 0_u64), |(sum, count, peak), rate| {
+            (sum + u128::from(*rate), count + 1, peak.max(*rate))
+        });
+    (count > 0 && peak > 0).then(|| (sum as f64 / count as f64, peak as f64))
+}
+
+/// Used by the chart-geometry regression tests.
+#[cfg(test)]
 fn chart_points(curve: &[f32], plot: Rect) -> Vec<Pos2> {
     let last = (curve.len() - 1).max(1) as f32;
     curve
@@ -1479,19 +1602,6 @@ fn chart_points(curve: &[f32], plot: Rect) -> Vec<Pos2> {
         .collect()
 }
 
-/// Convert each bucket through one fixed scale so new or expired peaks cannot rescale old points.
-pub fn speed_profile(buckets: &[Option<u64>]) -> Vec<f32> {
-    const SCALE: f64 = 1_000_000.0;
-    buckets
-        .iter()
-        .map(|value| {
-            let rate = value.unwrap_or(0) as f64;
-            (rate / (rate + SCALE)) as f32
-        })
-        .collect()
-}
-
-/// The colour at another alpha, for fading an area down to nothing.
 fn fade(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
@@ -1508,6 +1618,20 @@ fn activity_card(ui: &mut Ui, tones: &Tones, counts: ActivityCounts, height: Car
         ui.columns(2, |columns| {
             count_tile(&mut columns[0], tones, "Confirmed today", counts.confirmed);
             count_tile(&mut columns[1], tones, "Retrying", counts.retrying);
+        });
+        ui.add_space(theme::space::S);
+        ui.horizontal(|ui| {
+            widgets::small_muted(ui, "Failed");
+            ui.add_space(theme::space::XS);
+            ui.label(
+                RichText::new(format!(
+                    "{} · {}",
+                    counts.failed,
+                    format::bytes(counts.failed_bytes)
+                ))
+                .size(TEXT_BODY)
+                .color(tones.text),
+            );
         });
     })
 }
@@ -1574,14 +1698,22 @@ fn file_list(
             .max_height(inner)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for ((drive, node), file) in files {
-                    let key = (drive.clone(), *node);
-                    let selected = state.selected.as_ref() == Some(&key);
-                    if file_row(ui, tones, &key, file, selected, now_ms) {
-                        state.selected = Some(key);
-                    }
-                    ui.add_space(6.0);
-                }
+                Frame::new()
+                    .inner_margin(Margin {
+                        right: theme::space::S as i8,
+                        ..Margin::ZERO
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for ((drive, node), file) in files {
+                            let key = (drive.clone(), *node);
+                            let selected = state.selected.as_ref() == Some(&key);
+                            if file_row(ui, tones, &key, file, selected, now_ms) {
+                                state.selected = Some(key);
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
             });
     });
 }

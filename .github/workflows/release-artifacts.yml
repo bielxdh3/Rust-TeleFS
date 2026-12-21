@@ -16,7 +16,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           target: x86_64-pc-windows-msvc
@@ -37,7 +37,7 @@ jobs:
           $version = ($metadata.packages | Where-Object { $_.name -eq 'telefs-agent' }).version
           if (-not $version) { throw 'Could not read telefs-agent package version' }
           .\distribution\package-release.ps1 -Version $version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: TeleFS-${{ github.sha }}-unsigned
           path: ${{ runner.temp }}/telefs-package-${{ github.run_id }}-${{ github.run_attempt }}/artifacts/

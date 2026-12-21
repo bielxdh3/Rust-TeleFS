@@ -101,7 +101,7 @@ impl Default for VolumeConfig {
             read_cache: true,
             cache_dir: None,
             sparse: None,
-            part_size: 2000 << 20,
+            part_size: 32 << 20,
             block_size: 1 << 20,
             queue: QueueConfig::default(),
             max_remote_concurrency: 8,
@@ -1898,14 +1898,17 @@ impl<S: RemoteStorage> Volume<S> {
                     self.inner.queue.requeue(id)?;
                     return Ok(UploadOutcome::Cancelled);
                 }
+                // Record the attempt as possibly dispatched in one durable commit before the
+                // call. If we crash in the gap before sending, recovery first settles this
+                // identity and safely sends it when the remote has no copy.
                 self.inner.db.tx_durable(|c| {
                     c.execute(
                         "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
                          ON CONFLICT(upload_id) DO UPDATE SET publication_id = excluded.publication_id,
                              node = excluded.node, version = excluded.version, idx = excluded.idx,
                              offset = excluded.offset, len = excluded.len, block_size = excluded.block_size,
-                             overhead = excluded.overhead",
+                             overhead = excluded.overhead, dispatched = 1",
                         (
                             upload_id.as_bytes().as_slice(),
                             publication_id.as_bytes().as_slice(),
@@ -1917,13 +1920,6 @@ impl<S: RemoteStorage> Volume<S> {
                             bs as i64,
                             overhead as i64,
                         ),
-                    )?;
-                    Ok(())
-                })?;
-                self.inner.db.tx_durable(|c| {
-                    c.execute(
-                        "UPDATE upload_attempts SET dispatched = 1 WHERE upload_id = ?1",
-                        [upload_id.as_bytes().as_slice()],
                     )?;
                     Ok(())
                 })?;

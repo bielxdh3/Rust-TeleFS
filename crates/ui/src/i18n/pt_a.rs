@@ -261,6 +261,11 @@ pub static PT_A: &[(&str, &str)] = &[
     ),
     ("Current speed", "Velocidade atual"),
     ("Last 5 minutes", "Últimos 5 minutos"),
+    ("Dismiss upload notice", "Dispensar aviso de envio"),
+    (
+        "5-second bars · dashed average",
+        "Barras de 5 segundos · média em linha tracejada",
+    ),
     ("Activity", "Atividade"),
     ("Sending", "Enviando"),
     ("Confirmed today", "Confirmados hoje"),
@@ -276,6 +281,16 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Received", "Recebido"),
     ("Split into {} parts of {}", "Dividido em {} partes de {}"),
     ("Part size: {}", "Tamanho de cada parte: {}"),
+    ("Advanced", "Avançado"),
+    ("Upload part size", "Tamanho das partes de upload"),
+    (
+        "Applies to new uploads after the next drive mount. Existing files keep their stored part size.",
+        "Aplica-se a novos uploads após a próxima montagem do drive. Os arquivos existentes mantêm o tamanho de parte armazenado.",
+    ),
+    (
+        "Upload part size must be 32, 64, or 128 MiB.",
+        "O tamanho das partes de upload deve ser 32, 64 ou 128 MiB.",
+    ),
     ("{} parts of {}", "{} partes de {}"),
     ("Sending to Telegram", "Enviando para o Telegram"),
     ("{} of {} parts · {}", "{} de {} partes · {}"),

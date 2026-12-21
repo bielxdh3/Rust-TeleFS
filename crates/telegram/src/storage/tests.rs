@@ -685,6 +685,26 @@ async fn cancellation_interrupts_pending_premium_detection() {
     );
 }
 
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn ranged_downloads_keep_only_the_configured_cell_window_alive() {
+    const PARALLELISM: usize = 3;
+    let (t, s, _) = setup_with(StorageConfig {
+        download_parallelism: PARALLELISM,
+        ..StorageConfig::default()
+    });
+    let d = data(12 * 512 * 1024);
+    let remote = put(&s, &d).await;
+    t.set_latency(Duration::from_millis(100));
+
+    DownloadTaskProbe::reset();
+    assert_eq!(s.get_range(&remote, 0, d.len() as u64).await.unwrap(), d);
+    assert_eq!(
+        DownloadTaskProbe::peak(),
+        PARALLELISM,
+        "a range read should keep only its configured number of cell tasks alive"
+    );
+}
+
 #[tokio::test]
 async fn ranged_reads_use_valid_aligned_requests_and_trim() {
     let (t, s) = setup();

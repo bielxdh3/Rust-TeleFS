@@ -23,6 +23,26 @@ use tokio::sync::Notify;
 
 const MAX_TRACKED_UPLOAD_CHUNKS: usize = 64 * 1024;
 
+type ChunkAttempt = Result<(usize, bool, bool), (usize, TgError, bool)>;
+
+fn upload_error_to_return(
+    rebuild_error: Option<TgError>,
+    terminal: Option<TgError>,
+    flood: Option<(usize, TgError)>,
+) -> Option<TgError> {
+    rebuild_error
+        .or(terminal)
+        .or_else(|| flood.and_then(|(lane, error)| (lane == 0).then_some(error)))
+}
+
+#[derive(Clone, Copy)]
+struct UploadChunk {
+    file_id: i64,
+    part: u32,
+    total_parts: u32,
+    big: bool,
+}
+
 #[derive(Default)]
 struct UploadResendState {
     seen: HashSet<(i64, u32)>,
@@ -728,6 +748,8 @@ pub struct GrammersTransport {
     /// made again when the main session's key changes (a new sign-in).
     uploaders: Mutex<Option<UploadLanes>>,
     upload_slots: Arc<tokio::sync::Semaphore>,
+    /// One extra serialized chunk copy across the transport at most.
+    hedge_slots: Arc<tokio::sync::Semaphore>,
     /// Which upload senders are parked after a flood wait or a connection error.
     lanes: crate::lanes::LaneBoard,
     upload_control: crate::lanes::UploadController,
@@ -767,6 +789,7 @@ impl GrammersTransport {
             upload_slots: Arc::new(tokio::sync::Semaphore::new(
                 crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT,
             )),
+            hedge_slots: Arc::new(tokio::sync::Semaphore::new(1)),
             lanes: crate::lanes::LaneBoard::new(UPLOAD_SENDERS),
             upload_control: crate::lanes::UploadController::default(),
             upload_control_update: Mutex::new(()),
@@ -910,6 +933,34 @@ impl GrammersTransport {
         }
     }
 
+    fn report_failed_chunk(&self, lane: usize, error: &TgError, stalled: bool) -> Option<TgError> {
+        match crate::lanes::on_chunk_failure(lane, error) {
+            Some(wait) => {
+                self.note_upload_failure(error, stalled);
+                let now = crate::lanes::now();
+                self.lanes.park(lane, now + wait);
+                self.pause_on_flood(error);
+                tracing::debug!(
+                    "upload connection {lane} parked for {wait:?}: {error:?}; {} parked",
+                    self.lanes.parked(now) + 1
+                );
+                None
+            }
+            None if crate::lanes::rebuilds_upload_connection(lane, error) => {
+                // the senders are made again from the session on the next chunk
+                self.stop_upload_lanes();
+                Some(TgError::Io(format!(
+                    "upload connection {lane} lost its authorization; it is rebuilt from the session"
+                )))
+            }
+            None => {
+                self.note_upload_failure(error, stalled);
+                self.pause_on_flood(error);
+                Some(error.clone())
+            }
+        }
+    }
+
     /// A chunk on `lane` got no answer. The main connection's stalls count towards its rebuild;
     /// an upload connection that stalls twice in separate episodes is dropped, so it reconnects.
     fn stalled_connection(&self, lane: usize) {
@@ -1002,6 +1053,60 @@ impl GrammersTransport {
                 reason = adjustment.reason,
                 "adaptive upload window changed"
             );
+        }
+    }
+
+    async fn upload_chunk_on_lane(
+        &self,
+        lane: usize,
+        client: Client,
+        chunk: UploadChunk,
+        bytes: Arc<Vec<u8>>,
+    ) -> ChunkAttempt {
+        let payload = bytes.clone();
+        let call = async move {
+            if chunk.big {
+                client
+                    .invoke(&tl::functions::upload::SaveBigFilePart {
+                        file_id: chunk.file_id,
+                        file_part: chunk.part as i32,
+                        file_total_parts: chunk.total_parts as i32,
+                        bytes: payload.as_ref().clone(),
+                    })
+                    .await
+                    .map_err(map_err)
+            } else {
+                client
+                    .invoke(&tl::functions::upload::SaveFilePart {
+                        file_id: chunk.file_id,
+                        file_part: chunk.part as i32,
+                        bytes: payload.as_ref().clone(),
+                    })
+                    .await
+                    .map_err(map_err)
+            }
+        };
+        let stall = crate::lanes::chunk_stall(&self.lane_progress[lane], bytes.len());
+        match crate::lanes::answer_within_bytes(&self.lane_progress[lane], stall, bytes.len(), call)
+            .await
+        {
+            Some(Ok(ok)) => Ok((lane, ok, false)),
+            Some(Err(error)) => Err((lane, error, false)),
+            None => {
+                tracing::warn!(
+                    "upload connection {lane}: chunk {} got no answer within {stall:?}; sending it on another connection",
+                    chunk.part
+                );
+                self.stalled_connection(lane);
+                Err((
+                    lane,
+                    TgError::Io(format!(
+                        "chunk {} got no answer within {stall:?}",
+                        chunk.part
+                    )),
+                    true,
+                ))
+            }
         }
     }
 }
@@ -1464,85 +1569,84 @@ impl Transport for GrammersTransport {
                 .await;
             let _probe = probe;
             let (lane, client) = self.upload_client(planned);
-            let call = async {
-                if big {
-                    client
-                        .invoke(&tl::functions::upload::SaveBigFilePart {
-                            file_id,
-                            file_part: part as i32,
-                            file_total_parts: total_parts as i32,
-                            bytes: bytes.as_ref().clone(),
-                        })
-                        .await
-                        .map_err(map_err)
-                } else {
-                    client
-                        .invoke(&tl::functions::upload::SaveFilePart {
-                            file_id,
-                            file_part: part as i32,
-                            bytes: bytes.as_ref().clone(),
-                        })
-                        .await
-                        .map_err(map_err)
-                }
+            let chunk = UploadChunk {
+                file_id,
+                part,
+                total_parts,
+                big,
             };
-            // A connection that never answers is parked like one that failed, so the chunk goes to
-            // another one; the main connection's stall also counts towards a rebuild.
-            let stall = crate::lanes::chunk_stall(&self.lane_progress[lane], bytes.len());
-            let (result, stalled) = match crate::lanes::answer_within_bytes(
-                &self.lane_progress[lane],
-                stall,
-                bytes.len(),
-                call,
-            )
-            .await
+            let first = self.upload_chunk_on_lane(lane, client, chunk, bytes.clone());
+            let attempt = if let Some(delay) =
+                crate::lanes::slow_lane_hedge_delay(&self.lane_progress, lane)
             {
-                Some(result) => (result, false),
-                None => {
-                    tracing::warn!(
-                        "upload connection {lane}: chunk {part} got no answer within {stall:?}; sending it on another connection"
-                    );
-                    self.stalled_connection(lane);
-                    (
-                        Err(TgError::Io(format!(
-                            "chunk {part} got no answer within {stall:?}"
-                        ))),
-                        true,
-                    )
-                }
+                crate::lanes::first_success_with_optional_hedge(
+                    first,
+                    delay,
+                    |(_, error, _)| crate::lanes::flood_wait(error).is_some(),
+                    || {
+                        let other = self.lanes.pick_other(
+                            chunk.part,
+                            crate::lanes::now(),
+                            &self.lane_progress,
+                            bytes.len(),
+                            lane,
+                        )?;
+                        let (other, client) = self.upload_client(other);
+                        if other == lane {
+                            return None;
+                        }
+                        let hedge_slot = self.hedge_slots.clone().try_acquire_owned().ok()?;
+                        let request_slot = self.upload_slots.clone().try_acquire_owned().ok()?;
+                        let bytes = bytes.clone();
+                        Some(async move {
+                            let (_hedge_slot, _request_slot) = (hedge_slot, request_slot);
+                            if self.resend_tracker.note_attempt(chunk.file_id, chunk.part) {
+                                self.resent_upload_copies.fetch_add(1, Ordering::Relaxed);
+                            }
+                            self.upload_chunk_on_lane(other, client, chunk, bytes).await
+                        })
+                    },
+                )
+                .await
+            } else {
+                first
+                    .await
+                    .map(|value| (value, Vec::new()))
+                    .map_err(|error| vec![error])
             };
-            match result {
-                Ok(ok) => {
+            match attempt {
+                Ok(((_, ok, _), failures)) => {
+                    for (failed_lane, error, stalled) in failures {
+                        self.report_failed_chunk(failed_lane, &error, stalled);
+                    }
                     if ok && self.resend_tracker.note_success(file_id, part) {
                         self.note_upload_success(bytes.len(), started);
                     }
                     break ok;
                 }
-                Err(e) => match crate::lanes::on_chunk_failure(lane, &e) {
-                    Some(wait) => {
-                        self.note_upload_failure(&e, stalled);
-                        let now = crate::lanes::now();
-                        self.lanes.park(lane, now + wait);
-                        self.pause_on_flood(&e);
-                        tracing::debug!(
-                            "upload connection {lane} parked for {wait:?}: {e:?}; {} parked",
-                            self.lanes.parked(now) + 1
-                        );
-                        started = crate::lanes::now();
-                    }
-                    None => {
-                        if crate::lanes::rebuilds_upload_connection(lane, &e) {
-                            // the senders are made again from the session on the next chunk
-                            self.stop_upload_lanes();
-                            return Err(TgError::Io(format!(
-                                "upload connection {lane} lost its authorization; it is rebuilt from the session"
-                            )));
+                Err(failures) => {
+                    let flood = failures
+                        .iter()
+                        .find(|(_, error, _)| crate::lanes::flood_wait(error).is_some())
+                        .map(|(lane, error, _)| (*lane, error.clone()));
+                    let mut terminal = None;
+                    let mut rebuild_error = None;
+                    for (failed_lane, error, stalled) in failures {
+                        let rebuild = crate::lanes::rebuilds_upload_connection(failed_lane, &error);
+                        if let Some(return_error) =
+                            self.report_failed_chunk(failed_lane, &error, stalled)
+                        {
+                            if rebuild {
+                                rebuild_error.get_or_insert_with(|| return_error.clone());
+                            }
+                            terminal.get_or_insert(return_error);
                         }
-                        self.note_upload_failure(&e, stalled);
-                        self.pause_on_flood(&e);
-                        return Err(e);
                     }
-                },
+                    if let Some(error) = upload_error_to_return(rebuild_error, terminal, flood) {
+                        return Err(error);
+                    }
+                    started = crate::lanes::now();
+                }
             }
         };
         ok.then_some(())
@@ -1844,6 +1948,34 @@ impl GrammersTransport {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
+
+    #[test]
+    fn secondary_flood_wait_does_not_hide_terminal_or_rebuild_errors() {
+        let flood = TgError::rpc(420, "FLOOD_WAIT", Some(30));
+        let terminal = TgError::Io("main lane failed".into());
+        let rebuild = TgError::Io("upload connection 2 lost its authorization".into());
+
+        assert_eq!(
+            upload_error_to_return(None, Some(terminal.clone()), Some((2, flood.clone()))),
+            Some(terminal)
+        );
+        assert_eq!(
+            upload_error_to_return(
+                Some(rebuild.clone()),
+                Some(TgError::Other("other lane failed".into())),
+                Some((3, flood.clone()))
+            ),
+            Some(rebuild)
+        );
+        assert_eq!(
+            upload_error_to_return(None, None, Some((3, flood.clone()))),
+            None
+        );
+        assert_eq!(
+            upload_error_to_return(None, None, Some((0, flood.clone()))),
+            Some(flood)
+        );
+    }
 
     #[test]
     fn the_resend_tracker_counts_repeated_attempts_but_confirms_bytes_once() {

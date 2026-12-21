@@ -95,9 +95,33 @@ fn harness_with(width: f32, state: UploadsState) -> Harness<'static, UploadsStat
         })
         .build_ui_state(
             |ui, state: &mut UploadsState| {
-                let _ = render(ui, state, &[], 120_000);
+                let _ = render(ui, state, &[], 120_000, 0, 0);
             },
             state,
+        );
+    harness.run_steps(10);
+    harness
+}
+
+struct TimedUploads {
+    uploads: UploadsState,
+    now_ms: i64,
+}
+
+fn timed_uploads_harness(state: UploadsState, now_ms: i64) -> Harness<'static, TimedUploads> {
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            |ui, state: &mut TimedUploads| {
+                let _ = render(ui, &mut state.uploads, &[], state.now_ms, 0, 0);
+            },
+            TimedUploads {
+                uploads: state,
+                now_ms,
+            },
         );
     harness.run_steps(10);
     harness
@@ -213,25 +237,54 @@ fn closed_chart_points_keep_their_values_as_the_visible_window_advances() {
         let at = slot * BUCKET_MS + 500;
         history.push(sample(at, slot as u64 * 1_000_000), at);
     }
-    let before = speed_profile(&history.bucket_averages(300_000));
+    let before = history.bucket_averages(300_000);
 
     history.push(sample(301_000, 99_000_000), 301_000);
-    let after = speed_profile(&history.bucket_averages(301_000));
+    let after = history.bucket_averages(301_000);
 
     assert_eq!(
         &after[..BUCKETS - 1],
         &before[..BUCKETS - 1],
-        "a new sample changed a point whose absolute time bucket had closed"
+        "a new sample changed a closed five-second bucket"
     );
+    assert_ne!(
+        &speed_profile(&after)[..BUCKETS - 1],
+        &speed_profile(&before)[..BUCKETS - 1],
+        "the relative scale follows the new window peak"
+    );
+}
+
+#[test]
+fn chart_bars_use_half_the_window_average_as_floor_and_peak_as_ceiling() {
+    let buckets = [Some(10), Some(20), Some(40), None];
+
+    let profile = speed_profile(&buckets);
+
+    assert_eq!(profile.len(), 4);
+    assert_eq!(profile[0], 0.0, "below the half-average floor");
+    assert!((profile[1] - 0.294_117_66).abs() < 0.001);
+    assert_eq!(profile[2], 1.0, "the window peak is the ceiling");
+    assert_eq!(profile[3], 0.0, "an empty bucket has no bar");
+    assert!(
+        (speed_average_height(&buckets).unwrap() - 0.411_764_7).abs() < 0.001,
+        "the dashed line marks the window average"
+    );
+}
+
+#[test]
+fn the_speed_chart_names_its_five_second_bars_and_dashed_average() {
+    let harness = uploads_harness(1_280.0);
+
+    harness.get_by_label("5-second bars · dashed average");
 }
 
 #[test]
 fn portuguese_numbers_use_a_decimal_comma() {
     set_lang(Lang::PtBr);
-    assert_eq!(format_speed(10_066_329), "9,6 MB/s");
+    assert_eq!(format_speed(10_066_329), "10,1 MB/s");
     assert_eq!(size_text(4_700_000_000), "4,7 GB");
     set_lang(Lang::EnUs);
-    assert_eq!(format_speed(10_066_329), "9.6 MB/s");
+    assert_eq!(format_speed(10_066_329), "10.1 MB/s");
     assert_eq!(size_text(4_700_000_000), "4.7 GB");
 }
 
@@ -552,9 +605,54 @@ fn parts_grid_counts_confirmed_sending_and_queued_parts() {
 
 #[test]
 fn speed_and_eta_use_compact_values() {
-    assert_eq!(format_speed(1_572_864), "1.5 MB/s");
+    assert_eq!(format_speed(1_572_864), "1.6 MB/s");
     assert_eq!(format_duration(220), "3 min 40 s");
     assert_eq!(eta_text(None), None);
+}
+
+#[test]
+fn eta_stays_bounded_when_a_burst_is_followed_by_a_long_idle_gap() {
+    let mut state = UploadsState::default();
+    let mut moving = file(UploadFileState::Sending);
+    moving.size = 3_500_000_000;
+    moving.bytes_sent = 0;
+    state.files.insert(("d1".into(), moving.node), moving);
+    state.selected = Some(("d1".into(), 7));
+    for second in 0..=15_i64 {
+        state
+            .history
+            .push(sample(second * 1_000, 40_000_000), 15_000);
+    }
+    let mut harness = timed_uploads_harness(state, 15_000);
+
+    assert!(
+        harness.query_all_by_label("About 2 min left").count() > 0,
+        "the warmed 40 MB/s series starts near two minutes"
+    );
+
+    let history = &mut harness.state_mut().uploads.history;
+    *history = SpeedHistory::default();
+    for second in 16..=31_i64 {
+        history.push(sample(second * 1_000, 5_000_000), 31_000);
+    }
+    harness.state_mut().now_ms = 31_000;
+    harness.run();
+    assert!(
+        harness.query_all_by_label("About 2 min left").count() > 0,
+        "one abrupt rate shift is damped instead of jumping to its raw estimate"
+    );
+
+    let history = &mut harness.state_mut().uploads.history;
+    *history = SpeedHistory::default();
+    for second in 32..=47_i64 {
+        history.push(sample(second * 1_000, 0), 47_000);
+    }
+    harness.state_mut().now_ms = 47_000;
+    harness.run();
+    assert!(
+        harness.query_all_by_label("About 2 min left").count() > 0,
+        "an idle gap does not erase the last stable estimate"
+    );
 }
 
 #[test]
@@ -584,7 +682,7 @@ fn the_ring_card_and_speed_card_read_in_the_design_order() {
     let harness = uploads_harness(1_280.0);
 
     let title = harness.get_by_label("Speed").rect();
-    let value = harness.get_by_label("1.5 MB/s").rect();
+    let value = harness.get_by_label("1.6 MB/s").rect();
     assert!(
         (title.center().y - value.center().y).abs() < 3.0,
         "the title and the value share a line: {title:?} {value:?}"
@@ -612,7 +710,7 @@ fn each_step_is_one_row_with_a_right_aligned_detail_and_no_state_line() {
     let harness = uploads_harness(1_280.0);
 
     assert_same_row(&harness, "Received from Windows", "1.0 KB");
-    assert_same_row(&harness, "Sending to Telegram", "1 of 4 parts · 1.5 MB/s");
+    assert_same_row(&harness, "Sending to Telegram", "1 of 4 parts · 1.6 MB/s");
     assert_same_row(&harness, "Confirmed in Telegram", "waiting");
     for state_word in ["Waiting", "Current", "Done"] {
         assert_eq!(
@@ -758,6 +856,43 @@ fn a_long_file_name_stays_on_one_line_with_the_full_name_on_hover() {
 }
 
 #[test]
+fn a_scrolling_file_list_keeps_a_gutter_between_names_and_its_scrollbar() {
+    let long = "a-really-long-upload-file-name-that-must-end-before-the-scrollbar.pdf";
+    let mut state = sample_state();
+    state
+        .files
+        .get_mut(&("d1".to_owned(), 7))
+        .expect("the sample file")
+        .name = long.into();
+    for node in 8..48 {
+        state.files.insert(
+            ("d1".into(), node),
+            parts(
+                node,
+                &format!("queued-{node}.txt"),
+                UploadFileState::Queued,
+                2,
+                0,
+                0,
+            ),
+        );
+    }
+    let harness = harness_with(860.0, state);
+    let heading = harness.get_by_label("Files").rect();
+    let row_name = harness
+        .query_all_by_label(long)
+        .filter(|node| node.accesskit_node().role() == Role::Label)
+        .map(|node| node.rect())
+        .find(|rect| rect.left() < heading.left() + LIST_WIDTH)
+        .expect("the long name is visible in the file list");
+
+    assert!(
+        row_name.right() <= heading.left() + LIST_WIDTH - 38.0,
+        "the long name leaves no gutter before the list scrollbar: {row_name:?}"
+    );
+}
+
+#[test]
 fn a_file_row_is_one_click_target_that_selects_the_file() {
     let mut state = sample_state();
     state.files.insert(
@@ -887,7 +1022,7 @@ fn the_speed_figure_reads_idle_unless_uploads_are_moving() {
         "Idle",
         "a stalled upload reads as idle"
     );
-    assert_eq!(speed_value(RingState::Active, 1_572_864), "1.5 MB/s");
+    assert_eq!(speed_value(RingState::Active, 1_572_864), "1.6 MB/s");
     set_lang(Lang::PtBr);
     assert_eq!(speed_value(RingState::Finished, 1_572_864), "Parado");
     set_lang(Lang::EnUs);
@@ -1122,7 +1257,7 @@ fn the_small_text_is_at_least_thirteen_pixels() {
 
     // Lines of 13 and 14 px text are about 16 and 17 px tall; the old 10 px text was about 13 px.
     for (label, min_height) in [
-        ("1 of 4 parts · 1.5 MB/s", 15.0),
+        ("1 of 4 parts · 1.6 MB/s", 15.0),
         ("waiting", 15.0),
         ("Last 5 minutes", 14.0),
         ("Confirmed part", 14.0),
@@ -1541,16 +1676,20 @@ fn a_single_sample_only_changes_its_bucket() {
     let profile = speed_profile(&buckets);
 
     assert!(profile[..BUCKETS - 1].iter().all(|value| *value == 0.0));
-    assert_eq!(profile[BUCKETS - 1], 0.5);
+    assert_eq!(profile[BUCKETS - 1], 1.0);
 }
 
 #[test]
-fn a_new_peak_does_not_rescale_earlier_rates() {
+fn a_new_peak_rescales_earlier_bars_within_the_window() {
     let earlier = speed_profile(&[Some(1_000_000)]);
     let with_peak = speed_profile(&[Some(1_000_000), Some(10_000_000)]);
 
-    assert_eq!(earlier[0], with_peak[0]);
-    assert!(with_peak[1] > with_peak[0]);
+    assert_eq!(earlier[0], 1.0, "the sole rate is the window peak");
+    assert_eq!(
+        with_peak[0], 0.0,
+        "the new average puts the old rate below the floor"
+    );
+    assert_eq!(with_peak[1], 1.0, "the new peak is the window ceiling");
 }
 
 #[test]
@@ -1568,14 +1707,14 @@ fn an_idle_chart_is_a_flat_line_on_the_baseline() {
 }
 
 #[test]
-fn a_steady_rate_stays_flat_on_the_fixed_scale() {
+fn a_steady_rate_fills_the_relative_scale() {
     let buckets = vec![Some(4_000_000); BUCKETS];
 
     let profile = speed_profile(&buckets);
 
     assert!(
-        profile.iter().all(|value| (value - 0.8).abs() < 1e-6),
-        "the steady rate is not flat on the fixed scale: {profile:?}"
+        profile.iter().all(|value| (*value - 1.0).abs() < 1e-6),
+        "the steady rate is not flat at the window peak: {profile:?}"
     );
 }
 
@@ -1856,7 +1995,6 @@ fn moving_state() -> UploadsState {
 
 #[test]
 fn the_speed_and_activity_cards_start_on_one_line_and_end_on_one_line() {
-    let tones = Tones::for_theme(egui::Theme::Dark);
     for name in ["idle", "moving"] {
         for width in [860.0, 1_160.0, 1_280.0] {
             let state = if name == "idle" {
@@ -1874,11 +2012,12 @@ fn the_speed_and_activity_cards_start_on_one_line_and_end_on_one_line() {
                 activity.top()
             );
             let caption = harness.get_by_label("Last 5 minutes").rect();
-            let tiles = tile_rects(&harness, tones.tile);
-            let tiles_bottom = tiles.iter().map(|tile| tile.bottom()).fold(0.0, f32::max);
+            let failed = harness.get_by_label("Failed").rect();
+            let failed_value = harness.get_by_label("0 · 0 B").rect();
+            let activity_bottom = failed.bottom().max(failed_value.bottom());
             assert!(
-                (caption.bottom() - tiles_bottom).abs() <= 1.0,
-                "{name} {width}: the chart caption ends at {} but the tiles at {tiles_bottom}",
+                (caption.bottom() - activity_bottom).abs() <= 1.0,
+                "{name} {width}: the chart caption ends at {} but the Activity card at {activity_bottom}",
                 caption.bottom()
             );
         }

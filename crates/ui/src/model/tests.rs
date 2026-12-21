@@ -687,6 +687,56 @@ fn the_new_drive_dialog_validates_then_sends() {
 }
 
 #[test]
+fn a_picked_nonempty_folder_is_created_only_when_add_drive_is_submitted() {
+    let temp = tempfile::tempdir().unwrap();
+    let picked = temp.path().join("selected");
+    std::fs::create_dir(&picked).unwrap();
+    std::fs::write(picked.join("existing.txt"), b"keep").unwrap();
+    let candidate = picked.join("Photos");
+
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::OpenAddDrive);
+    let Some(Dialog::AddDrive(form)) = &mut r.c.model.dialog else {
+        panic!("the add-drive dialog should be open");
+    };
+    form.name = "Photos".into();
+
+    r.act(Action::MountFolderPicked(
+        picked.to_string_lossy().into_owned(),
+    ));
+    assert!(
+        !candidate.exists(),
+        "choosing a non-empty parent must only compute the candidate path"
+    );
+
+    r.act(Action::MountFolderPicked(
+        picked.to_string_lossy().into_owned(),
+    ));
+    assert!(
+        !picked.join("Photos-2").exists(),
+        "picking again must not leave a suffixed empty folder"
+    );
+    let Some(Dialog::AddDrive(form)) = &r.m().dialog else {
+        panic!("the add-drive dialog should remain open");
+    };
+    assert_eq!(
+        form.target,
+        MountTarget::Folder(candidate.to_string_lossy().into_owned())
+    );
+
+    r.act(Action::SubmitAddDrive);
+    assert!(
+        candidate.is_dir(),
+        "submission must prepare the mount folder"
+    );
+    let sent = r.take_sent();
+    assert!(
+        matches!(&sent[..], [RequestBody::AddDrive(request)] if request.options.mount_point == candidate.to_string_lossy()),
+        "the created folder must be the submitted mount point: {sent:?}"
+    );
+}
+
+#[test]
 fn a_failed_new_drive_keeps_the_dialog_with_the_reason() {
     let mut r = Rig::logged_in(vec![]);
     r.act(Action::OpenAddDrive);
@@ -1603,6 +1653,7 @@ fn failed_write_mode_request_keeps_the_applied_choice_and_allows_retry() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: previous_buffer_limit,
+            upload_part_size_mb: r.m().prefs.upload_part_size_mb,
         }]
     );
     r.reply(
@@ -1628,6 +1679,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         }]
     );
     assert!(r.effects().is_empty());
@@ -1654,6 +1706,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: telefs_ipc::protocol::MAX_WRITE_BUFFER_MB,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         }]
     );
     r.reply(
@@ -1667,6 +1720,34 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
     assert!(matches!(
         r.effects().as_slice(),
         [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == telefs_ipc::protocol::MAX_WRITE_BUFFER_MB
+    ));
+}
+
+#[test]
+fn upload_part_size_change_is_sent_and_persisted_after_ack() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::SetUploadPartSizeMb(64));
+    let request = r.sent().remove(0);
+    assert!(matches!(
+        request,
+        RequestBody::SetWriteMode {
+            upload_part_size_mb: 64,
+            ..
+        }
+    ));
+    assert_eq!(
+        r.m().prefs.upload_part_size_mb,
+        telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB
+    );
+
+    r.reply(
+        |body| matches!(body, RequestBody::SetWriteMode { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().prefs.upload_part_size_mb, 64);
+    assert!(matches!(
+        r.effects().as_slice(),
+        [Effect::SaveSettings(prefs)] if prefs.upload_part_size_mb == 64
     ));
 }
 
@@ -1957,6 +2038,7 @@ fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 3276,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         }]
     );
 }

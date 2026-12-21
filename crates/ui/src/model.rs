@@ -330,6 +330,8 @@ pub enum Action {
     RefreshQr,
     // drives
     OpenAddDrive,
+    ChooseMountFolder,
+    MountFolderPicked(String),
     SubmitAddDrive,
     Mount(DriveId),
     Unmount(DriveId),
@@ -398,6 +400,7 @@ pub enum Action {
     FinishSetup,
     SetWriteMode(WriteMode),
     SetWriteBufferMb(u16),
+    SetUploadPartSizeMb(u16),
     AskLogout,
     ConfirmLogout,
     AskStopAgent,
@@ -408,6 +411,7 @@ pub enum Action {
     GetWinFsp,
     OpenUrl(String),
     DismissToast(u64),
+    DismissUploadNotice,
     // window and tray
     CloseRequested,
     ConfirmCloseHint,
@@ -420,6 +424,7 @@ pub enum Action {
 pub enum Effect {
     OpenPath(String),
     OpenUrl(String),
+    PickMountFolder,
     CopyText(String),
     SetAutostart(bool),
     /// Remove every start-with-Windows mechanism, remember the opt-out and read the state again.
@@ -454,7 +459,7 @@ enum Pending {
     Remove(DriveId),
     ClearCache(DriveId),
     SetStorage(DriveId, u64, bool, Option<String>),
-    WriteMode(WriteMode, u16),
+    WriteMode(WriteMode, u16, u16),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
@@ -1054,6 +1059,29 @@ impl Model {
             Action::OpenAddDrive => {
                 self.dialog = Some(Dialog::AddDrive(AddDriveForm::new(&self.env.free_letters)));
             }
+            Action::ChooseMountFolder => self.effects.push(Effect::PickMountFolder),
+            Action::MountFolderPicked(path) => {
+                if let Some(Dialog::AddDrive(form)) = &mut self.dialog {
+                    match forms::prepare_picked_mount_folder(
+                        std::path::Path::new(&path),
+                        &form.name,
+                    ) {
+                        Ok(picked) => {
+                            form.mount_folder_to_create =
+                                picked.create_on_submit.then(|| picked.path.clone());
+                            form.target = forms::MountTarget::Folder(
+                                picked.path.to_string_lossy().into_owned(),
+                            );
+                            form.error = None;
+                        }
+                        Err(_) => {
+                            form.error = Some(
+                                tr("Could not prepare an empty mount folder here.").into_owned(),
+                            );
+                        }
+                    }
+                }
+            }
             Action::SubmitAddDrive => self.submit_add_drive(),
             Action::Mount(id) => self.drive_request(
                 &id,
@@ -1566,10 +1594,25 @@ impl Model {
                 }
             }
             Action::SetWriteMode(mode) => {
-                self.set_write_settings(mode, self.prefs.write_buffer_mb);
+                self.set_write_settings(
+                    mode,
+                    self.prefs.write_buffer_mb,
+                    self.prefs.upload_part_size_mb,
+                );
             }
             Action::SetWriteBufferMb(buffer_limit_mb) => {
-                self.set_write_settings(self.prefs.write_mode, buffer_limit_mb);
+                self.set_write_settings(
+                    self.prefs.write_mode,
+                    buffer_limit_mb,
+                    self.prefs.upload_part_size_mb,
+                );
+            }
+            Action::SetUploadPartSizeMb(upload_part_size_mb) => {
+                self.set_write_settings(
+                    self.prefs.write_mode,
+                    self.prefs.write_buffer_mb,
+                    upload_part_size_mb,
+                );
             }
             Action::AskLogout => self.dialog = Some(Dialog::Logout),
             Action::ConfirmLogout => {
@@ -1609,6 +1652,12 @@ impl Model {
             Action::GetWinFsp => self.effects.push(Effect::OpenUrl(WINFSP_URL.into())),
             Action::OpenUrl(u) => self.effects.push(Effect::OpenUrl(u)),
             Action::DismissToast(id) => self.toasts.retain(|t| t.id != id),
+            Action::DismissUploadNotice => {
+                if !self.prefs.upload_notice_dismissed {
+                    self.prefs.upload_notice_dismissed = true;
+                    self.save_prefs();
+                }
+            }
             Action::CloseRequested => {
                 if self.zoom_save_at.is_some() {
                     self.save_prefs();
@@ -1736,16 +1785,23 @@ impl Model {
         telefs_ipc::write_buffer::ram_cap_mb(self.env.pc_memory_bytes)
     }
 
-    fn set_write_settings(&mut self, mode: WriteMode, buffer_limit_mb: u16) {
+    fn set_write_settings(
+        &mut self,
+        mode: WriteMode,
+        buffer_limit_mb: u16,
+        upload_part_size_mb: u16,
+    ) {
         if self.is_busy(&Busy::WriteMode) {
             return;
         }
         let mut prefs = self.prefs.clone();
         prefs.write_mode = mode;
         prefs.write_buffer_mb = buffer_limit_mb;
+        prefs.upload_part_size_mb = upload_part_size_mb;
         let prefs = prefs.sanitized_with_cap(self.write_buffer_cap_mb());
         if prefs.write_mode == self.prefs.write_mode
             && prefs.write_buffer_mb == self.prefs.write_buffer_mb
+            && prefs.upload_part_size_mb == self.prefs.upload_part_size_mb
         {
             return;
         }
@@ -1754,8 +1810,13 @@ impl Model {
             RequestBody::SetWriteMode {
                 mode: prefs.write_mode,
                 buffer_limit_mb: prefs.write_buffer_mb,
+                upload_part_size_mb: prefs.upload_part_size_mb,
             },
-            Pending::WriteMode(prefs.write_mode, prefs.write_buffer_mb),
+            Pending::WriteMode(
+                prefs.write_mode,
+                prefs.write_buffer_mb,
+                prefs.upload_part_size_mb,
+            ),
         );
     }
 
@@ -1950,6 +2011,19 @@ impl Model {
         match form.to_request() {
             Err(e) => form.error = Some(e),
             Ok(req) => {
+                let mount_folder_to_create = form
+                    .mount_folder_to_create
+                    .as_ref()
+                    .filter(|path| path.to_string_lossy().as_ref() == req.options.mount_point)
+                    .cloned();
+                if let Some(mount_folder) = mount_folder_to_create
+                    && !mount_folder.exists()
+                    && std::fs::create_dir(&mount_folder).is_err()
+                {
+                    form.error =
+                        Some(tr("Could not prepare an empty mount folder here.").into_owned());
+                    return;
+                }
                 form.error = None;
                 self.busy.insert(Busy::AddDrive);
                 self.request(RequestBody::AddDrive(req), Pending::AddDrive);
@@ -2004,12 +2078,13 @@ impl Model {
                     Ok(_) => {}
                 }
             }
-            (Pending::WriteMode(mode, buffer_limit_mb), r) => {
+            (Pending::WriteMode(mode, buffer_limit_mb, upload_part_size_mb), r) => {
                 self.busy.remove(&Busy::WriteMode);
                 match r {
                     Ok(ResponseBody::Ack) => {
                         self.prefs.write_mode = mode;
                         self.prefs.write_buffer_mb = buffer_limit_mb;
+                        self.prefs.upload_part_size_mb = upload_part_size_mb;
                         self.save_prefs();
                     }
                     Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
