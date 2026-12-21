@@ -1,4 +1,8 @@
 use super::*;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 #[test]
 fn the_global_upload_chunk_window_is_capped_at_128() {
@@ -753,7 +757,7 @@ async fn a_hedged_request_returns_the_first_successful_copy() {
         || Some(async { Ok(42) }),
     )
     .await;
-    assert_eq!(result, Ok(42));
+    assert_eq!(result, Ok((42, Vec::new())));
 }
 
 #[tokio::test(start_paused = true)]
@@ -768,5 +772,124 @@ async fn a_hedged_flood_wait_is_not_hidden_behind_the_original_request() {
         ),
     )
     .await;
-    assert_eq!(result, Ok(Err("flood wait")));
+    assert_eq!(result, Ok(Err(vec!["flood wait"])));
+}
+
+struct DroppedAttempt {
+    lane: usize,
+    dropped: Arc<Mutex<Vec<usize>>>,
+}
+
+impl Drop for DroppedAttempt {
+    fn drop(&mut self) {
+        self.dropped.lock().unwrap().push(self.lane);
+    }
+}
+
+struct FailOnceThenPending {
+    delay: Pin<Box<tokio::time::Sleep>>,
+    error: Option<DroppedAttempt>,
+}
+
+impl Future for FailOnceThenPending {
+    type Output = Result<u32, DroppedAttempt>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.delay.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        this.error
+            .take()
+            .map_or(Poll::Pending, |error| Poll::Ready(Err(error)))
+    }
+}
+
+fn failing_once(lane: usize, dropped: Arc<Mutex<Vec<usize>>>) -> FailOnceThenPending {
+    FailOnceThenPending {
+        delay: Box::pin(tokio::time::sleep(Duration::from_secs(1))),
+        error: Some(DroppedAttempt { lane, dropped }),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_failed_hedged_lanes_are_returned_after_both_copies_fail() {
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let second_dropped = dropped.clone();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        first_success_with_optional_hedge(
+            failing_once(1, dropped.clone()),
+            Duration::ZERO,
+            |_| false,
+            || {
+                Some(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Err(DroppedAttempt {
+                        lane: 2,
+                        dropped: second_dropped,
+                    })
+                })
+            },
+        ),
+    )
+    .await;
+
+    assert!(result.is_ok(), "both failed attempts must reach the caller");
+    let result = result.unwrap();
+    assert!(result.is_err());
+    assert!(dropped.lock().unwrap().is_empty());
+    drop(result);
+    assert_eq!(dropped.lock().unwrap().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_copy_is_returned_with_the_successful_hedge() {
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let result = first_success_with_optional_hedge(
+        failing_once(1, dropped.clone()),
+        Duration::ZERO,
+        |_| false,
+        || {
+            Some(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok(42)
+            })
+        },
+    )
+    .await;
+
+    assert!(result.is_ok());
+    assert!(dropped.lock().unwrap().is_empty());
+    drop(result);
+    assert_eq!(dropped.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_keeps_the_prior_failure_and_stops_the_hedge() {
+    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let flood_dropped = dropped.clone();
+    let result = first_success_with_optional_hedge(
+        failing_once(1, dropped.clone()),
+        Duration::ZERO,
+        |error| error.lane == 2,
+        || {
+            Some(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Err(DroppedAttempt {
+                    lane: 2,
+                    dropped: flood_dropped,
+                })
+            })
+        },
+    )
+    .await;
+
+    assert!(result.is_err());
+    assert!(
+        dropped.lock().unwrap().is_empty(),
+        "the flood and prior error reach the caller"
+    );
+    drop(result);
+    assert_eq!(dropped.lock().unwrap().len(), 2);
 }

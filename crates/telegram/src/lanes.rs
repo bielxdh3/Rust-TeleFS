@@ -161,7 +161,7 @@ pub(crate) async fn first_success_with_optional_hedge<T, E, F1, F2, Make, Stop>(
     delay: Duration,
     stop_on_error: Stop,
     make_second: Make,
-) -> Result<T, E>
+) -> Result<(T, Vec<E>), Vec<E>>
 where
     F1: std::future::Future<Output = Result<T, E>>,
     F2: std::future::Future<Output = Result<T, E>>,
@@ -171,31 +171,47 @@ where
     tokio::pin!(first);
     tokio::select! {
         biased;
-        result = &mut first => return result,
+        result = &mut first => return result.map(|value| (value, Vec::new())).map_err(|error| vec![error]),
         () = tokio::time::sleep(delay) => {}
     }
     let Some(second) = make_second() else {
-        return first.await;
+        return first
+            .await
+            .map(|value| (value, Vec::new()))
+            .map_err(|error| vec![error]);
     };
     tokio::pin!(second);
-    let mut first_error = None;
-    let mut second_error = None;
+    let mut first_finished = false;
+    let mut second_finished = false;
+    let mut errors = Vec::new();
     loop {
         tokio::select! {
             biased;
-            result = &mut first, if first_error.is_none() => match result {
-                Ok(value) => return Ok(value),
-                Err(error) if stop_on_error(&error) => return Err(error),
-                Err(error) => first_error = Some(error),
+            result = &mut first, if !first_finished => match result {
+                Ok(value) => return Ok((value, errors)),
+                Err(error) if stop_on_error(&error) => {
+                    errors.push(error);
+                    return Err(errors);
+                },
+                Err(error) => {
+                    first_finished = true;
+                    errors.push(error);
+                },
             },
-            result = &mut second, if second_error.is_none() => match result {
-                Ok(value) => return Ok(value),
-                Err(error) if stop_on_error(&error) => return Err(error),
-                Err(error) => second_error = Some(error),
+            result = &mut second, if !second_finished => match result {
+                Ok(value) => return Ok((value, errors)),
+                Err(error) if stop_on_error(&error) => {
+                    errors.push(error);
+                    return Err(errors);
+                },
+                Err(error) => {
+                    second_finished = true;
+                    errors.push(error);
+                },
             },
         }
-        if let Some(error) = first_error.take().filter(|_| second_error.is_some()) {
-            return Err(error);
+        if first_finished && second_finished {
+            return Err(errors);
         }
     }
 }
