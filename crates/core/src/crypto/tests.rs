@@ -115,6 +115,31 @@ fn the_default_kdf_cost_works_end_to_end() {
 }
 
 #[test]
+fn new_key_blobs_use_64_mib_while_19_mib_blobs_remain_readable() {
+    let store = MemoryKeyStore::new();
+    let key = create_key(&store, "correct horse", KdfParams::default()).unwrap();
+    let blob = store.load().unwrap().unwrap();
+    let saved = KdfParams {
+        memory_kib: u32::from_le_bytes(blob[2..6].try_into().unwrap()),
+        iterations: u32::from_le_bytes(blob[6..10].try_into().unwrap()),
+        parallelism: u32::from_le_bytes(blob[10..14].try_into().unwrap()),
+    };
+    assert_eq!(saved.memory_kib, 64 * 1024);
+    assert_eq!(saved.iterations, 2);
+    assert_eq!(saved.parallelism, 1);
+    assert_eq!(unlock_key(&store, "correct horse").unwrap(), key);
+
+    let legacy_params = KdfParams {
+        memory_kib: 19 * 1024,
+        iterations: 2,
+        parallelism: 1,
+    };
+    let legacy_key = MasterKey(Zeroizing::new([13u8; 32]));
+    let legacy_blob = wrap(&legacy_key, "correct horse", legacy_params).unwrap();
+    assert_eq!(unwrap_key(&legacy_blob, "correct horse").unwrap(), legacy_key);
+}
+
+#[test]
 fn damaged_or_unknown_blobs_are_refused() {
     let store = MemoryKeyStore::new();
     create_key(&store, "password", CHEAP).unwrap();
