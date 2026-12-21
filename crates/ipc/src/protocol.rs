@@ -109,6 +109,10 @@ fn default_read_cache() -> bool {
     true
 }
 
+fn default_upload_part_size_mb() -> u16 {
+    DEFAULT_UPLOAD_PART_SIZE_MB
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DriveOptions {
@@ -251,6 +255,7 @@ pub enum RequestBody {
     SetWriteMode {
         mode: WriteMode,
         buffer_limit_mb: u16,
+        #[serde(default = "default_upload_part_size_mb")]
         upload_part_size_mb: u16,
     },
     /// Turn block encryption on (creates the key under `password`) or off for new uploads.
@@ -1130,6 +1135,22 @@ mod tests {
         let body = r#"{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":256,"upload_part_size_mb":48}"#;
         let request = serde_json::from_str::<RequestBody>(body).unwrap();
         assert!(request.validate().is_err(), "{body}");
+    }
+
+    #[test]
+    fn legacy_write_mode_requests_default_to_32_mib_upload_parts() {
+        let request: RequestBody = serde_json::from_str(
+            r#"{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":256}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            request,
+            RequestBody::SetWriteMode {
+                mode: WriteMode::SaveSsd,
+                buffer_limit_mb: 256,
+                upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
+            }
+        );
     }
 
     #[test]
