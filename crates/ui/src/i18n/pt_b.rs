@@ -112,7 +112,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Installed", "Instalado"),
     ("Missing", "Ausente"),
     ("Not checked", "Não verificado"),
-    ("Refresh system checks", "Atualizar as verificações"),
     (
         "Open WinFsp download page",
         "Abrir a página de download do WinFsp",

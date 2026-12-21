@@ -2262,7 +2262,7 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 ui,
                 widgets::Kind::Ghost,
                 Some(widgets::icon::REFRESH),
-                "Refresh system checks",
+                "Check again",
                 true,
             )
             .clicked()
@@ -4490,6 +4490,33 @@ mod tests {
             harness.run_steps(4);
             assert!(!harness.state().model.prefs.start_with_windows, "{label}");
         }
+    }
+
+    #[test]
+    fn winfsp_check_action_is_not_labeled_like_an_app_update() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        let mut harness = Harness::builder()
+            .with_size(vec2(1_080.0, 2_000.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    about_page(ui, &state.model, &mut Vec::new());
+                },
+                state,
+            );
+        harness.run_steps(10);
+
+        assert_eq!(
+            (
+                harness.query_all_by_label("Check again").count(),
+                harness.query_all_by_label("Refresh system checks").count(),
+            ),
+            (1, 0)
+        );
     }
 
     #[test]
