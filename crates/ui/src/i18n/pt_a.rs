@@ -415,6 +415,8 @@ pub static PT_A: &[(&str, &str)] = &[
     ),
     ("Loading files…", "Carregando arquivos…"),
     ("List remote files", "Listar arquivos remotos"),
+    ("Removing…", "Removendo…"),
+    ("Remove from this PC", "Remover deste PC"),
     (
         "Telegram is limiting requests right now. Try again in a few minutes.",
         "O Telegram está limitando os pedidos agora. Tente de novo em alguns minutos.",
@@ -466,6 +468,13 @@ pub static PT_A: &[(&str, &str)] = &[
         "Nenhum instantâneo foi publicado nesta sessão da janela.",
     ),
     ("Folder upload routes", "Rotas de envio por pasta"),
+    (
+        "Folder {} · Channel {} · {} files · {}",
+        "Pasta {} · Canal {} · {} arquivos · {}",
+    ),
+    ("Syncing", "Sincronizando"),
+    ("Synced", "Sincronizado"),
+    ("Error", "Erro"),
     ("Add route", "Adicionar rota"),
     (
         "New files use the drive's primary Telegram channel.",

@@ -1798,6 +1798,248 @@ async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
     restarted.shutdown().await;
 }
 
+#[tokio::test]
+async fn imported_dialog_files_stream_from_telegram_in_category_folders() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Shared files");
+    let bytes = b"existing remote bytes".to_vec();
+    let (message_id, _) = fx.transport.seed_document_with_mime(
+        dialog.id,
+        "notes.pdf",
+        "application/pdf",
+        bytes.clone(),
+    );
+    let internal_message = fx.transport.seed_captioned_document(
+        dialog.id,
+        "telefs:1 kind=part id=0000000000000000",
+        b"TeleFS storage object".to_vec(),
+    );
+    let root = format!("/Canais/Shared files ({})", dialog.id);
+    let path = format!("{root}/Documents/notes.pdf");
+    let mutations_before =
+        ["save_file_part", "send_document", "delete_messages"].map(|op| fx.transport.calls(op));
+
+    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    eventually("the imported file in the drive", || async {
+        volume.stat(&path).is_ok()
+    })
+    .await;
+    assert!(volume.stat(&root).unwrap().readonly);
+    assert!(volume.stat(&path).unwrap().readonly);
+    assert!(
+        volume
+            .stat(&format!("{root}/Other/file-{internal_message}"))
+            .is_err()
+    );
+    let handle = volume.open_file(&path).unwrap();
+    assert_eq!(volume.read(handle, 0, 100).await.unwrap(), bytes);
+    assert!(volume.create(&format!("{root}/Documents/new.pdf")).is_err());
+    assert!(
+        volume
+            .rename(&path, &format!("{root}/Documents/renamed.pdf"), false)
+            .is_err()
+    );
+    assert!(volume.delete(&path).is_err());
+    assert_eq!(
+        ["save_file_part", "send_document", "delete_messages"].map(|op| fx.transport.calls(op)),
+        mutations_before,
+        "viewing an import must never upload or delete Telegram messages"
+    );
+
+    fx.transport
+        .delete_messages(
+            ChannelRef {
+                id: dialog.id,
+                access_hash: 0,
+            },
+            &[message_id],
+        )
+        .await
+        .unwrap();
+    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    eventually("the Telegram deletion in the drive", || async {
+        volume.stat(&path).is_err()
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_an_import_cleans_a_stopped_drive_view_and_keeps_telegram_files() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Reference group");
+    let bytes = b"kept in Telegram".to_vec();
+    let (message_id, _) = fx
+        .transport
+        .seed_document(dialog.id, "reference.txt", bytes.clone());
+    let root = format!("/Canais/Reference group ({})", dialog.id);
+    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    eventually("the imported folder", || async {
+        volume.stat(&root).is_ok()
+    })
+    .await;
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        ok(
+            &fx.agent,
+            RequestBody::RemoveImportedChat { chat_id: dialog.id }
+        )
+        .await,
+        ResponseBody::Ack
+    );
+    ok(
+        &fx.agent,
+        RequestBody::Mount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    let remounted = fx.mounter.mounted.lock().unwrap()[1].1.clone();
+    assert!(remounted.stat(&root).is_err());
+    assert_eq!(
+        fx.transport.document_bytes(dialog.id, message_id),
+        Some(bytes)
+    );
+    assert_eq!(
+        ok(&fx.agent, RequestBody::ListImportedChats).await,
+        ResponseBody::ImportedChats { drives: vec![] }
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn mapped_folders_follow_channel_files_renames_and_deletions() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "shared", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let channel = fx.transport.seed_channel("Archive", "mapped channel");
+    let (removed_message, _) = fx.transport.seed_document_with_mime(
+        channel.channel.id,
+        "old.pdf",
+        "application/pdf",
+        b"old".to_vec(),
+    );
+    let (kept_message, _) = fx.transport.seed_document_with_mime(
+        channel.channel.id,
+        "guide.pdf",
+        "application/pdf",
+        b"channel bytes".to_vec(),
+    );
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(channel.channel.id),
+        },
+    )
+    .await;
+    let old_path = "/Archive/Telegram/Documents/old.pdf";
+    let kept_path = "/Archive/Telegram/Documents/guide.pdf";
+    eventually("both channel documents in the mapped folder", || async {
+        volume.stat(old_path).is_ok() && volume.stat(kept_path).is_ok()
+    })
+    .await;
+    eventually("the mapped folder sync status", || async {
+        matches!(
+            ok(
+                &fx.agent,
+                RequestBody::ListFolderChannels {
+                    drive: drive.id.clone(),
+                },
+            )
+            .await,
+            ResponseBody::FolderChannels { mappings, .. }
+                if mappings.iter().any(|mapping| {
+                    mapping.folder == "/Archive"
+                        && mapping.remote_file_count == 2
+                        && mapping.sync_state == FolderSyncState::Synced
+                })
+        )
+    })
+    .await;
+    assert!(volume.stat(kept_path).unwrap().readonly);
+    let handle = volume.open_file(kept_path).unwrap();
+    assert_eq!(volume.read(handle, 0, 100).await.unwrap(), b"channel bytes");
+    volume.close(handle).unwrap();
+
+    fx.transport
+        .delete_messages(channel.channel, &[removed_message])
+        .await
+        .unwrap();
+    ok(
+        &fx.agent,
+        RequestBody::ListFolderChannels {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    eventually("the remote deletion in the mapped folder", || async {
+        volume.stat(old_path).is_err() && volume.stat(kept_path).is_ok()
+    })
+    .await;
+
+    volume.rename("/Archive", "/Library", false).unwrap();
+    let mappings = ok(
+        &fx.agent,
+        RequestBody::ListFolderChannels {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        mappings,
+        ResponseBody::FolderChannels { mappings, .. }
+            if mappings.iter().any(|mapping| mapping.folder == "/Library")
+    ));
+    eventually(
+        "the mapped channel title to follow the folder rename",
+        || async {
+            fx.transport
+                .list_dialogs()
+                .await
+                .unwrap()
+                .iter()
+                .any(|dialog| dialog.id == channel.channel.id && dialog.title == "Library")
+        },
+    )
+    .await;
+    assert!(volume.stat("/Library/Telegram/Documents/guide.pdf").is_ok());
+
+    let deletes_before_folder_removal = fx.transport.calls("delete_messages");
+    volume.delete("/Library").unwrap();
+    assert!(volume.stat("/Library").is_err());
+    assert_eq!(
+        fx.transport.calls("delete_messages"),
+        deletes_before_folder_removal
+    );
+    assert_eq!(
+        fx.transport
+            .document_bytes(channel.channel.id, kept_message),
+        Some(b"channel bytes".to_vec()),
+        "removing the local folder leaves the selected Telegram channel data intact"
+    );
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_restart() {
     let fx = fixture(fast(), true).await;
@@ -3285,6 +3527,7 @@ async fn mounting_legacy_encrypted_snapshot_keeps_local_trusted_folder_routes() 
             encrypted_data: true,
             folder_channels: local_routes.folder_channels.clone(),
             known_channels: local_routes.known_channels.clone(),
+            pending_remote_view_removals: Vec::new(),
         }],
     )
     .unwrap();
@@ -3525,6 +3768,8 @@ async fn explicit_restore_persists_snapshot_routes_for_the_next_mount() {
             folder: "/mapped".into(),
             chat_id: mapped.id,
             channel_id: mapped.id,
+            remote_file_count: 0,
+            sync_state: FolderSyncState::Syncing,
         }]
     );
     let cursor: serde_json::Value = serde_json::from_slice(

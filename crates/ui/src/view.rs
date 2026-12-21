@@ -17,7 +17,8 @@ use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, 
 use qrcodegen::{QrCode, QrCodeEcc};
 use std::hash::{Hash, Hasher};
 use telefs_ipc::protocol::{
-    ChatKind, DriveInfo, DriveState, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
+    ChatKind, DriveInfo, DriveState, FolderSyncState, MAX_SNAPSHOT_INTERVAL_SECS,
+    MIN_SNAPSHOT_INTERVAL_SECS,
 };
 
 /// Ephemeral presentation data. The QR URL is never retained: only a non-reversible hash and its
@@ -1604,6 +1605,22 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 {
                     actions.push(Action::LoadChatDocuments(id));
                 }
+                let removing = model.is_busy(&Busy::ChatRemoval(id));
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    None,
+                    if removing {
+                        "Removing…"
+                    } else {
+                        "Remove from this PC"
+                    },
+                    !removing,
+                )
+                .clicked()
+                {
+                    actions.push(Action::RemoveImportedChat(id));
+                }
             });
             if let Some(documents) = model.chat_documents.get(&id) {
                 ui.add_space(theme::space::S);
@@ -1768,7 +1785,16 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                 .find(|chat| chat.id == route.chat_id)
                                 .map(|chat| chat.title.clone())
                                 .unwrap_or_else(|| tf!("Channel {}", route.channel_id));
-                            widgets::muted(ui, format!("{} → {}", route.folder, channel_name));
+                            widgets::muted(
+                                ui,
+                                tf!(
+                                    "Folder {} · Channel {} · {} files · {}",
+                                    route.folder,
+                                    channel_name,
+                                    route.remote_file_count,
+                                    tr(folder_sync_state_label(route.sync_state))
+                                ),
+                            );
                             if widgets::button(
                                 ui,
                                 widgets::Kind::Ghost,
@@ -1847,6 +1873,14 @@ fn chat_kind_label(kind: ChatKind) -> &'static str {
         ChatKind::SavedMessages => "Saved messages",
         ChatKind::Group => "Group",
         ChatKind::Channel => "Channel",
+    }
+}
+
+fn folder_sync_state_label(state: FolderSyncState) -> &'static str {
+    match state {
+        FolderSyncState::Syncing => "Syncing",
+        FolderSyncState::Synced => "Synced",
+        FolderSyncState::Error => "Error",
     }
 }
 
@@ -3034,7 +3068,7 @@ mod tests {
     use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
     use telefs_ipc::protocol::{
         AuthInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS,
-        DriveOptions, FolderChannelInfo, ImportedChatInfo, Secret, TransferInfo,
+        DriveOptions, FolderChannelInfo, FolderSyncState, ImportedChatInfo, Secret, TransferInfo,
     };
 
     struct TestUi {
@@ -3619,6 +3653,8 @@ mod tests {
                 folder: "/Archive".into(),
                 chat_id: -1001,
                 channel_id: 42,
+                remote_file_count: 3,
+                sync_state: FolderSyncState::Synced,
             }],
         );
 
@@ -3643,7 +3679,12 @@ mod tests {
         harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval");
         harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Project group (Group)");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "List remote files");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Remove from this PC");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chats");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Label,
+            "Folder /Archive · Channel Archive channel · 3 files · Synced",
+        );
 
         harness
             .get_by_role_and_label(egui::accesskit::Role::Button, "Add route")

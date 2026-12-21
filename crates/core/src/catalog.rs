@@ -51,11 +51,13 @@ const COLS: &str = "id, parent, name, kind, size, mtime, ctime, version, atime, 
 
 fn ensure_remote_view_directory(c: &Connection, path: &VPath) -> Result<Node> {
     let Some(parent_path) = path.parent() else {
-        return Err(CoreError::InvalidMove("the volume root cannot be a remote view"));
+        return Err(CoreError::InvalidMove(
+            "the volume root cannot be a remote view",
+        ));
     };
-    let name = path
-        .name()
-        .ok_or(CoreError::InvalidMove("the volume root cannot be a remote view"))?;
+    let name = path.name().ok_or(CoreError::InvalidMove(
+        "the volume root cannot be a remote view",
+    ))?;
     let parent = match resolve(c, &parent_path) {
         Ok(parent) => parent,
         Err(CoreError::NotFound) => ensure_remote_view_directory(c, &parent_path)?,
@@ -268,7 +270,65 @@ fn delete(c: &Connection, id: NodeId) -> Result<()> {
     if id == ROOT_ID {
         return Err(CoreError::InvalidMove("the root cannot be deleted"));
     }
-    get(c, id)?;
+    let node = get(c, id)?;
+    if node.readonly {
+        return Err(CoreError::InvalidMove(
+            "a read-only remote view cannot be changed",
+        ));
+    }
+    if node.kind == NodeKind::Dir {
+        let has_local_child: bool = c.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM nodes child
+                WHERE child.parent = ?1 AND child.deleted = 0
+                  AND NOT EXISTS(SELECT 1 FROM remote_view_directories d WHERE d.node = child.id)
+                  AND NOT EXISTS(SELECT 1 FROM remote_view_files f WHERE f.node = child.id)
+            )",
+            [id as i64],
+            |row| row.get(0),
+        )?;
+        if has_local_child {
+            return Err(CoreError::NotEmpty);
+        }
+        for (child, _) in remote_view_descendants(c, id)?.into_iter().rev() {
+            if child == id {
+                continue;
+            }
+            let remote_file: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM remote_view_files WHERE node = ?1)",
+                [child as i64],
+                |row| row.get(0),
+            )?;
+            if remote_file {
+                c.execute(
+                    "DELETE FROM remote_view_files WHERE node = ?1",
+                    [child as i64],
+                )?;
+                tombstone(c, child)?;
+                continue;
+            }
+            let remote_directory: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM remote_view_directories WHERE node = ?1)",
+                [child as i64],
+                |row| row.get(0),
+            )?;
+            if remote_directory {
+                let remaining: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM nodes WHERE parent = ?1 AND deleted = 0",
+                    [child as i64],
+                    |row| row.get(0),
+                )?;
+                if remaining != 0 {
+                    return Err(CoreError::NotEmpty);
+                }
+                c.execute(
+                    "DELETE FROM remote_view_directories WHERE node = ?1",
+                    [child as i64],
+                )?;
+                tombstone(c, child)?;
+            }
+        }
+    }
     let children: i64 = c.query_row(
         "SELECT COUNT(*) FROM nodes WHERE parent = ?1 AND deleted = 0",
         [id as i64],
@@ -434,7 +494,9 @@ impl Catalog {
     ) -> Result<()> {
         let root = VPath::parse(root)?;
         if root.is_root() {
-            return Err(CoreError::InvalidMove("a remote view cannot replace the volume root"));
+            return Err(CoreError::InvalidMove(
+                "a remote view cannot replace the volume root",
+            ));
         }
         self.db.tx(|c| {
             let mut desired_dirs = HashSet::new();
@@ -515,7 +577,10 @@ impl Catalog {
                     |row| row.get(0),
                 )?;
                 if is_remote_file && !desired_files.contains(id) {
-                    c.execute("DELETE FROM remote_view_files WHERE node = ?1", [*id as i64])?;
+                    c.execute(
+                        "DELETE FROM remote_view_files WHERE node = ?1",
+                        [*id as i64],
+                    )?;
                     tombstone(c, *id)?;
                 }
             }
@@ -536,7 +601,10 @@ impl Catalog {
                 if children != 0 {
                     return Err(CoreError::NotEmpty);
                 }
-                c.execute("DELETE FROM remote_view_directories WHERE node = ?1", [id as i64])?;
+                c.execute(
+                    "DELETE FROM remote_view_directories WHERE node = ?1",
+                    [id as i64],
+                )?;
                 tombstone(c, id)?;
             }
             Ok(())
@@ -558,7 +626,9 @@ impl Catalog {
                 |row| row.get(0),
             )?;
             if !managed {
-                return Err(CoreError::InvalidMove("path is not a read-only remote view"));
+                return Err(CoreError::InvalidMove(
+                    "path is not a read-only remote view",
+                ));
             }
             let descendants = remote_view_descendants(c, root_node.id)?;
             for (id, _) in &descendants {
@@ -568,7 +638,10 @@ impl Catalog {
                     |row| row.get(0),
                 )?;
                 if is_remote_file {
-                    c.execute("DELETE FROM remote_view_files WHERE node = ?1", [*id as i64])?;
+                    c.execute(
+                        "DELETE FROM remote_view_files WHERE node = ?1",
+                        [*id as i64],
+                    )?;
                     tombstone(c, *id)?;
                 }
             }
@@ -589,7 +662,10 @@ impl Catalog {
                 if children != 0 {
                     return Err(CoreError::NotEmpty);
                 }
-                c.execute("DELETE FROM remote_view_directories WHERE node = ?1", [id as i64])?;
+                c.execute(
+                    "DELETE FROM remote_view_directories WHERE node = ?1",
+                    [id as i64],
+                )?;
                 tombstone(c, id)?;
             }
             Ok(())

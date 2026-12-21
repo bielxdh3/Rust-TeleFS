@@ -2,6 +2,57 @@ use super::*;
 use telefs_telegram::auth::AuthError;
 
 #[test]
+fn imported_documents_are_categorized_by_mime_and_safe_file_name() {
+    assert_eq!(document_category("photo.bin", Some("image/jpeg")), "Photos");
+    assert_eq!(document_category("photo.jpg", None), "Photos");
+    assert_eq!(document_category("clip.mp4", None), "Videos");
+    assert_eq!(document_category("track.mp3", None), "Music");
+    assert_eq!(document_category("installer.exe", None), "Programs");
+    assert_eq!(document_category("backup.zip", None), "Archives");
+    assert_eq!(
+        document_category("guide.pdf", Some("application/pdf")),
+        "Documents"
+    );
+    assert_eq!(document_category("blob.data", None), "Other");
+    assert_eq!(safe_remote_file_name("..\\outside.exe", 42), "outside.exe");
+    assert_eq!(safe_remote_file_name("../", 42), "file-42");
+}
+
+#[test]
+fn duplicate_remote_file_names_get_stable_message_id_suffixes() {
+    let documents = [
+        ChatDocument {
+            message_id: 3,
+            name: "report.pdf".into(),
+            size: 1,
+            mime_type: Some("application/pdf".into()),
+            telefs_owned: false,
+        },
+        ChatDocument {
+            message_id: 2,
+            name: "report.pdf".into(),
+            size: 1,
+            mime_type: Some("application/pdf".into()),
+            telefs_owned: false,
+        },
+        ChatDocument {
+            message_id: 4,
+            name: "report (3).pdf".into(),
+            size: 1,
+            mime_type: Some("application/pdf".into()),
+            telefs_owned: false,
+        },
+    ];
+
+    let (_, files) = remote_tree_entries(-1001, &documents);
+    let paths: std::collections::BTreeSet<_> = files.into_iter().map(|file| file.path).collect();
+    assert_eq!(paths.len(), 3);
+    assert!(paths.contains("Documents/report (3).pdf"));
+    assert!(paths.contains("Documents/report (2).pdf"));
+    assert!(!paths.contains("Documents/report.pdf"));
+}
+
+#[test]
 fn build_suffix_is_part_of_the_displayed_agent_version() {
     assert_eq!(agent_version_with_suffix("1.0.0", "r"), "1.0.0-r");
     assert_eq!(agent_version_with_suffix("1.0.0", "s"), "1.0.0-s");

@@ -179,6 +179,19 @@ pub struct FolderChannelInfo {
     pub folder: String,
     pub chat_id: i64,
     pub channel_id: i64,
+    #[serde(default)]
+    pub remote_file_count: u64,
+    #[serde(default)]
+    pub sync_state: FolderSyncState,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderSyncState {
+    #[default]
+    Syncing,
+    Synced,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +316,10 @@ pub enum RequestBody {
     ImportChat {
         chat_id: i64,
     },
+    /// Remove one selected chat from this PC and hide its local read-only folder views.
+    RemoveImportedChat {
+        chat_id: i64,
+    },
     /// List selected dialogs already imported on this PC.
     ListImportedChats,
     /// Read-only listing of documents in one explicitly imported dialog.
@@ -383,7 +400,9 @@ impl RequestBody {
             | ClearCache { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
-            ImportChat { chat_id } | ListImportedChatDocuments { chat_id } => {
+            ImportChat { chat_id }
+            | RemoveImportedChat { chat_id }
+            | ListImportedChatDocuments { chat_id } => {
                 if *chat_id == 0 {
                     Err("chat_id is zero".into())
                 } else {
@@ -1362,6 +1381,8 @@ mod wire_tests {
                     folder: "/Archive".into(),
                     chat_id: -7,
                     channel_id: 9,
+                    remote_file_count: 5,
+                    sync_state: FolderSyncState::Synced,
                 }],
             },
             ResponseBody::Logs {

@@ -3,7 +3,7 @@ use crate::backend::FakeBackend;
 use crate::forms::{GB, MountTarget};
 use telefs_ipc::protocol::{
     CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions,
-    DriveTransfers, ErrorBody, FolderChannelInfo, ImportedChatInfo, WriteMode,
+    DriveTransfers, ErrorBody, FolderChannelInfo, FolderSyncState, ImportedChatInfo, WriteMode,
 };
 
 const UNIX0: i64 = 1_800_000_000;
@@ -1203,6 +1203,8 @@ fn opening_sync_page_loads_chat_choices_and_folder_routes() {
                 folder: "/Archive".into(),
                 chat_id: -1001,
                 channel_id: 42,
+                remote_file_count: 0,
+                sync_state: FolderSyncState::Syncing,
             }],
         }),
     );
@@ -1413,6 +1415,36 @@ fn rig_with_imported_chat() -> Rig {
     r
 }
 
+#[test]
+fn removing_an_import_clears_its_local_listing_after_the_agent_confirms() {
+    let mut r = rig_with_imported_chat();
+    r.c.model.chat_documents.insert(
+        -1001,
+        vec![ChatDocumentInfo {
+            message_id: 4,
+            name: "notes.txt".into(),
+            size: 12,
+        }],
+    );
+    r.c.model.chat_documents_truncated.insert(-1001);
+    r.c.model
+        .chat_documents_error
+        .insert(-1001, "offline".into());
+
+    r.act(Action::RemoveImportedChat(-1001));
+    assert!(r.m().is_busy(&Busy::ChatRemoval(-1001)));
+    r.reply(
+        |body| matches!(body, RequestBody::RemoveImportedChat { chat_id: -1001 }),
+        Ok(ResponseBody::Ack),
+    );
+
+    assert!(!r.m().is_busy(&Busy::ChatRemoval(-1001)));
+    assert!(r.m().imported_chats.is_empty());
+    assert!(!r.m().chat_documents.contains_key(&-1001));
+    assert!(!r.m().chat_documents_truncated.contains(&-1001));
+    assert!(!r.m().chat_documents_error.contains_key(&-1001));
+}
+
 fn listing(body: &RequestBody) -> bool {
     matches!(
         body,
@@ -1560,6 +1592,8 @@ fn folder_channel_selection_sends_the_mapping_and_shows_the_saved_reply() {
                 folder: "/Archive".into(),
                 chat_id: -1001,
                 channel_id: 42,
+                remote_file_count: 0,
+                sync_state: FolderSyncState::Syncing,
             }],
         }),
     );
@@ -1576,6 +1610,8 @@ fn editing_a_folder_route_preselects_its_saved_channel() {
             folder: "/Archive".into(),
             chat_id: -1001,
             channel_id: 42,
+            remote_file_count: 0,
+            sync_state: FolderSyncState::Syncing,
         }],
     );
 
@@ -1832,6 +1868,8 @@ fn logging_out_clears_account_scoped_chat_and_route_state() {
             folder: "/Archive".into(),
             chat_id: -1001,
             channel_id: 42,
+            remote_file_count: 0,
+            sync_state: FolderSyncState::Syncing,
         }],
     );
     r.c.model.conversation_filter = "old account".into();

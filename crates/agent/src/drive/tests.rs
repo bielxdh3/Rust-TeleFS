@@ -20,6 +20,7 @@ fn rec(id: &str) -> DriveRecord {
         encrypted_data: false,
         folder_channels: Default::default(),
         known_channels: Vec::new(),
+        pending_remote_view_removals: Vec::new(),
     }
 }
 

@@ -174,6 +174,7 @@ pub enum Busy {
     FolderChannels(DriveId),
     SnapshotInterval(DriveId),
     ChatImport(i64),
+    ChatRemoval(i64),
     ChatDocuments(i64),
     FolderRoute(DriveId),
     Restore(DriveId),
@@ -195,6 +196,7 @@ impl Busy {
                 | Self::Snapshot(_)
                 | Self::SnapshotInterval(_)
                 | Self::ChatImport(_)
+                | Self::ChatRemoval(_)
                 | Self::FolderRoute(_)
                 | Self::Restore(_)
                 | Self::Logout
@@ -369,6 +371,7 @@ pub enum Action {
     ClearSelectedChats,
     ImportSelectedChats,
     ImportChat(i64),
+    RemoveImportedChat(i64),
     LoadChatDocuments(i64),
     SetSnapshotInterval {
         drive: DriveId,
@@ -470,6 +473,7 @@ enum Pending {
     ImportedChats,
     FolderChannels(DriveId),
     ImportChat(i64),
+    RemoveImportedChat(i64),
     ChatDocuments(i64),
     SetSnapshotInterval(DriveId, u64),
     SetFolderChannel(DriveId),
@@ -497,6 +501,7 @@ impl Pending {
                 | Self::Resolve(_, _, _)
                 | Self::Snapshot(_)
                 | Self::ImportChat(_)
+                | Self::RemoveImportedChat(_)
                 | Self::SetSnapshotInterval(_, _)
                 | Self::SetFolderChannel(_)
                 | Self::Restore(_)
@@ -1423,6 +1428,16 @@ impl Model {
                     );
                 }
             }
+            Action::RemoveImportedChat(chat_id) => {
+                if self.imported_chats.iter().any(|chat| chat.id == chat_id)
+                    && self.busy.insert(Busy::ChatRemoval(chat_id))
+                {
+                    self.request(
+                        RequestBody::RemoveImportedChat { chat_id },
+                        Pending::RemoveImportedChat(chat_id),
+                    );
+                }
+            }
             Action::LoadChatDocuments(chat_id) => {
                 if self.busy.insert(Busy::ChatDocuments(chat_id)) {
                     self.chat_documents_error.remove(&chat_id);
@@ -2212,6 +2227,20 @@ impl Model {
                         }
                     }
                     Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                    Ok(_) => {}
+                }
+            }
+            (Pending::RemoveImportedChat(id), r) => {
+                self.busy.remove(&Busy::ChatRemoval(id));
+                match r {
+                    Ok(ResponseBody::Ack) => {
+                        self.imported_chats.retain(|chat| chat.id != id);
+                        self.chat_documents.remove(&id);
+                        self.chat_documents_truncated.remove(&id);
+                        self.chat_documents_error.remove(&id);
+                        self.selected_import_chats.remove(&id);
+                    }
+                    Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
                     Ok(_) => {}
                 }
             }

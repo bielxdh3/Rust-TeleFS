@@ -40,20 +40,77 @@ async fn remote_view_files_stream_without_upload_and_refuse_mutation() {
 
     let file = fx.vol.stat("/Canais/Archive/Documents/notes.txt").unwrap();
     assert!(file.readonly);
-    let handle = fx.vol.open_file("/Canais/Archive/Documents/notes.txt").unwrap();
+    let handle = fx
+        .vol
+        .open_file("/Canais/Archive/Documents/notes.txt")
+        .unwrap();
     assert_eq!(fx.vol.read(handle, 0, 100).await.unwrap(), bytes);
     assert_eq!(fx.storage.calls(Op::Get), 1, "the read streams on demand");
-    assert_eq!(fx.storage.calls(Op::Put), puts_before_view, "view creation never uploads");
+    assert_eq!(
+        fx.storage.calls(Op::Put),
+        puts_before_view,
+        "view creation never uploads"
+    );
 
-    assert_eq!(kind(fx.vol.create("/Canais/Archive/Documents/new.txt")), ErrorKind::InvalidMove);
-    assert_eq!(kind(fx.vol.write(handle, 0, b"changed").await), ErrorKind::InvalidMove);
-    assert_eq!(kind(fx.vol.rename("/Canais/Archive/Documents/notes.txt", "/renamed.txt", false)), ErrorKind::InvalidMove);
-    assert_eq!(kind(fx.vol.delete("/Canais/Archive/Documents/notes.txt")), ErrorKind::InvalidMove);
-    assert_eq!(kind(fx.vol.delete("/Canais/Archive")), ErrorKind::InvalidMove);
+    assert_eq!(
+        kind(fx.vol.create("/Canais/Archive/Documents/new.txt")),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(fx.vol.write(handle, 0, b"changed").await),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(
+            fx.vol
+                .rename("/Canais/Archive/Documents/notes.txt", "/renamed.txt", false)
+        ),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(fx.vol.delete("/Canais/Archive/Documents/notes.txt")),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(fx.vol.delete("/Canais/Archive")),
+        ErrorKind::InvalidMove
+    );
 
-    fx.vol.remove_readonly_remote_tree("/Canais/Archive").unwrap();
+    fx.vol
+        .remove_readonly_remote_tree("/Canais/Archive")
+        .unwrap();
     assert_eq!(kind(fx.vol.stat("/Canais/Archive")), ErrorKind::NotFound);
-    assert!(fx.storage.contains(&remote), "removing an import never deletes its Telegram file");
+    assert!(
+        fx.storage.contains(&remote),
+        "removing an import never deletes its Telegram file"
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_parent_detaches_remote_views_without_deleting_the_remote_file() {
+    let fx = Fx::new(1024, 1 << 20);
+    let bytes = b"kept in the selected Telegram channel";
+    let remote = fx
+        .storage
+        .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.to_vec()))
+        .await
+        .unwrap();
+    fx.vol.mkdir("/Archive").unwrap();
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive/Telegram",
+            &["Documents".into()],
+            &[RemoteViewFile {
+                path: "Documents/notes.txt".into(),
+                size: bytes.len() as u64,
+                remote: remote.clone(),
+            }],
+        )
+        .unwrap();
+
+    fx.vol.delete("/Archive").unwrap();
+    assert_eq!(kind(fx.vol.stat("/Archive")), ErrorKind::NotFound);
+    assert!(fx.storage.contains(&remote));
 }
 
 // ---------- namespace and handles ----------

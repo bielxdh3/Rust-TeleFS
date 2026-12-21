@@ -648,7 +648,9 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn mkdir(&self, path: &str) -> Result<Node> {
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
         if parent.readonly {
-            return Err(CoreError::InvalidMove("cannot create a child in a read-only directory"));
+            return Err(CoreError::InvalidMove(
+                "cannot create a child in a read-only directory",
+            ));
         }
         self.inner.catalog.mkdir(parent.id, &name)
     }
@@ -727,7 +729,9 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn set_readonly(&self, h: Handle, readonly: bool) -> Result<()> {
         let id = self.node_of(h)?;
         if !readonly && self.inner.catalog.is_remote_view_node(id)? {
-            return Err(CoreError::InvalidMove("a remote view cannot be made writable"));
+            return Err(CoreError::InvalidMove(
+                "a remote view cannot be made writable",
+            ));
         }
         self.inner.catalog.set_readonly(id, readonly)
     }
@@ -742,7 +746,9 @@ impl<S: RemoteStorage> Volume<S> {
         let node = self.resolve(from)?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
         if node.readonly || parent.readonly {
-            return Err(CoreError::InvalidMove("a read-only remote view cannot be changed"));
+            return Err(CoreError::InvalidMove(
+                "a read-only remote view cannot be changed",
+            ));
         }
         let replacing_file = if replace && node.kind == NodeKind::File {
             match self.inner.catalog.lookup(parent.id, &name) {
@@ -788,7 +794,9 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn delete(&self, path: &str) -> Result<()> {
         let node = self.resolve(path)?;
         if node.readonly {
-            return Err(CoreError::InvalidMove("a read-only remote view cannot be changed"));
+            return Err(CoreError::InvalidMove(
+                "a read-only remote view cannot be changed",
+            ));
         }
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
@@ -830,7 +838,9 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn create(&self, path: &str) -> Result<Handle> {
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
         if parent.readonly {
-            return Err(CoreError::InvalidMove("cannot create a child in a read-only directory"));
+            return Err(CoreError::InvalidMove(
+                "cannot create a child in a read-only directory",
+            ));
         }
         let node = self.inner.catalog.create(parent.id, &name)?;
         Ok(self.new_handle(node.id))
@@ -1055,7 +1065,9 @@ impl<S: RemoteStorage> Volume<S> {
         self.ensure_not_quiesced()?;
         let id = self.node_of(h)?;
         if self.file(id)?.readonly {
-            return Err(CoreError::InvalidMove("a read-only remote view cannot be changed"));
+            return Err(CoreError::InvalidMove(
+                "a read-only remote view cannot be changed",
+            ));
         }
         offset
             .checked_add(data.len() as u64)
@@ -1149,7 +1161,9 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         let id = self.node_of(h)?;
         if self.file(id)?.readonly {
-            return Err(CoreError::InvalidMove("a read-only remote view cannot be changed"));
+            return Err(CoreError::InvalidMove(
+                "a read-only remote view cannot be changed",
+            ));
         }
         self.truncate_node(id, len, false).await
     }
