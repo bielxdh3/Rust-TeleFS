@@ -1066,9 +1066,12 @@ impl Model {
                         std::path::Path::new(&path),
                         &form.name,
                     ) {
-                        Ok(path) => {
-                            form.target =
-                                forms::MountTarget::Folder(path.to_string_lossy().into_owned());
+                        Ok(picked) => {
+                            form.mount_folder_to_create =
+                                picked.create_on_submit.then(|| picked.path.clone());
+                            form.target = forms::MountTarget::Folder(
+                                picked.path.to_string_lossy().into_owned(),
+                            );
                             form.error = None;
                         }
                         Err(_) => {
@@ -2008,6 +2011,19 @@ impl Model {
         match form.to_request() {
             Err(e) => form.error = Some(e),
             Ok(req) => {
+                let mount_folder_to_create = form
+                    .mount_folder_to_create
+                    .as_ref()
+                    .filter(|path| path.to_string_lossy().as_ref() == req.options.mount_point)
+                    .cloned();
+                if let Some(mount_folder) = mount_folder_to_create
+                    && !mount_folder.exists()
+                    && std::fs::create_dir(&mount_folder).is_err()
+                {
+                    form.error =
+                        Some(tr("Could not prepare an empty mount folder here.").into_owned());
+                    return;
+                }
                 form.error = None;
                 self.busy.insert(Busy::AddDrive);
                 self.request(RequestBody::AddDrive(req), Pending::AddDrive);
