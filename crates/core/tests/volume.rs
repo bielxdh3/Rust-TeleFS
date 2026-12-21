@@ -2457,8 +2457,8 @@ async fn the_uploader_syncs_each_file_once_off_the_write_path() {
     assert_eq!(after.file_fsyncs - before.file_fsyncs, 4);
     assert_eq!(
         after.durable_commits - before.durable_commits,
-        12,
-        "four cache syncs and three durable journal transitions per part attempt"
+        8,
+        "four cache syncs and two durable journal commits per part attempt"
     );
 }
 

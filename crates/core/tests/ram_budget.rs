@@ -653,6 +653,37 @@ async fn many_closed_small_files_are_uploaded_to_make_ram_room() {
     assert_eq!(vol.stats().unwrap().storage.local_write_staging_bytes, 0);
 }
 
+#[tokio::test]
+async fn a_queued_small_file_uses_one_durable_attempt_commit_before_publish() {
+    let budget = RamBudget::new(SMALL_LIMIT);
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    let vol = small_volume(&dir.path().join("volume"), &budget, storage);
+    for index in 0..4 {
+        let handle = vol.create(&format!("/small-{index}.bin")).unwrap();
+        vol.write(handle, 0, &[index as u8; SMALL_FILE as usize])
+            .await
+            .unwrap();
+        vol.close(handle).unwrap();
+    }
+
+    let before = vol.sync_counters();
+    let reports = vol.run_uploads(4).await.unwrap();
+    let after = vol.sync_counters();
+
+    assert_eq!(reports.len(), 4);
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.outcome == UploadOutcome::Confirmed)
+    );
+    assert_eq!(
+        after.durable_commits - before.durable_commits,
+        8,
+        "each one-part upload needs one durable attempt record and one durable publish"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn several_writers_can_close_many_small_files_under_ram_pressure() {
     let budget = RamBudget::new(SMALL_LIMIT);
