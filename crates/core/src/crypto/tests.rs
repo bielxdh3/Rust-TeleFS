@@ -136,7 +136,10 @@ fn new_key_blobs_use_64_mib_while_19_mib_blobs_remain_readable() {
     };
     let legacy_key = MasterKey(Zeroizing::new([13u8; 32]));
     let legacy_blob = wrap(&legacy_key, "correct horse", legacy_params).unwrap();
-    assert_eq!(unwrap_key(&legacy_blob, "correct horse").unwrap(), legacy_key);
+    assert_eq!(
+        unwrap_key(&legacy_blob, "correct horse").unwrap(),
+        legacy_key
+    );
 }
 
 #[test]
