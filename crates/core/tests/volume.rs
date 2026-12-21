@@ -787,6 +787,11 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        fx.storage.max_in_flight(Op::Put),
+        1,
+        "the byte budget must not admit another part past the count limit"
+    );
 
     token.cancel();
     // The worker must return while the other upload still holds the slot; the bound is only a
