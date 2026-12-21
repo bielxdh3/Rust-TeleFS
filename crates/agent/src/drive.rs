@@ -7,7 +7,10 @@ use telefs_core::cache::Cache;
 use telefs_core::crypto::KeyStore;
 use telefs_core::db::Db;
 use telefs_core::error::{CoreError, Result as CoreResult};
-use telefs_ipc::protocol::{DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, WriteMode};
+use telefs_ipc::protocol::{
+    DEFAULT_SNAPSHOT_INTERVAL_SECS, DEFAULT_UPLOAD_PART_SIZE_MB, DriveOptions,
+    UPLOAD_PART_SIZE_MB_OPTIONS, WriteMode,
+};
 use telefs_ipc::write_buffer::{MIGRATION_MARKER, default_mb, effective_mb, machine_cap_mb};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute};
 
@@ -154,6 +157,7 @@ pub fn volume_config(
 pub struct WriteSettings {
     pub mode: WriteMode,
     pub buffer_limit_mb: u16,
+    pub upload_part_size_mb: u16,
 }
 
 impl Default for WriteSettings {
@@ -161,6 +165,7 @@ impl Default for WriteSettings {
         Self {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: default_mb(machine_cap_mb()),
+            upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
         }
     }
 }
@@ -170,6 +175,7 @@ impl Default for WriteSettings {
 struct UiWriteSettings {
     write_mode: WriteMode,
     write_buffer_mb: u16,
+    upload_part_size_mb: u16,
 }
 
 impl Default for UiWriteSettings {
@@ -178,6 +184,7 @@ impl Default for UiWriteSettings {
         Self {
             write_mode: settings.mode,
             write_buffer_mb: settings.buffer_limit_mb,
+            upload_part_size_mb: settings.upload_part_size_mb,
         }
     }
 }
@@ -207,11 +214,18 @@ pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> WriteSettings {
     WriteSettings {
         mode: settings.write_mode,
         buffer_limit_mb: effective_mb(settings.write_buffer_mb, migrated, cap_mb),
+        upload_part_size_mb: if UPLOAD_PART_SIZE_MB_OPTIONS.contains(&settings.upload_part_size_mb)
+        {
+            settings.upload_part_size_mb
+        } else {
+            DEFAULT_UPLOAD_PART_SIZE_MB
+        },
     }
 }
 
 pub fn apply_write_settings(cfg: &mut telefs_core::volume::VolumeConfig, settings: WriteSettings) {
     cfg.memory_staging = settings.mode == WriteMode::SaveSsd;
+    cfg.part_size = u64::from(settings.upload_part_size_mb) << 20;
     if cfg.memory_staging {
         cfg.staging_limit = Some(u64::from(settings.buffer_limit_mb) << 20);
     }

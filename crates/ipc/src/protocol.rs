@@ -22,6 +22,8 @@ pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 900;
 pub const MIN_WRITE_BUFFER_MB: u16 = 8;
 pub const MAX_WRITE_BUFFER_MB: u16 = 4096;
 pub const DEFAULT_WRITE_BUFFER_MB: u16 = 1024;
+pub const DEFAULT_UPLOAD_PART_SIZE_MB: u16 = 32;
+pub const UPLOAD_PART_SIZE_MB_OPTIONS: [u16; 3] = [DEFAULT_UPLOAD_PART_SIZE_MB, 64, 128];
 
 /// How writes from the mounted filesystem are held until the remote confirms them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -249,6 +251,7 @@ pub enum RequestBody {
     SetWriteMode {
         mode: WriteMode,
         buffer_limit_mb: u16,
+        upload_part_size_mb: u16,
     },
     /// Turn block encryption on (creates the key under `password`) or off for new uploads.
     SetEncryption {
@@ -441,12 +444,16 @@ impl RequestBody {
                 Ok(())
             }
             SetWriteMode {
-                buffer_limit_mb, ..
+                buffer_limit_mb,
+                upload_part_size_mb,
+                ..
             } => {
                 if !(MIN_WRITE_BUFFER_MB..=MAX_WRITE_BUFFER_MB).contains(buffer_limit_mb) {
                     Err(format!(
                         "RAM write buffer must be between {MIN_WRITE_BUFFER_MB} and {MAX_WRITE_BUFFER_MB} MB."
                     ))
+                } else if !UPLOAD_PART_SIZE_MB_OPTIONS.contains(upload_part_size_mb) {
+                    Err("Upload part size must be 32, 64, or 128 MiB.".into())
                 } else {
                     Ok(())
                 }
@@ -1095,18 +1102,34 @@ mod tests {
             ("safer_power_loss", 256),
         ] {
             let request: RequestBody = serde_json::from_str(&format!(
-                r#"{{"type":"set_write_mode","mode":"{mode}","buffer_limit_mb":{buffer_limit_mb}}}"#
+                r#"{{"type":"set_write_mode","mode":"{mode}","buffer_limit_mb":{buffer_limit_mb},"upload_part_size_mb":32}}"#
             ))
             .unwrap();
             assert!(request.validate().is_ok());
         }
         for buffer_limit_mb in [7, 4097] {
             let request: RequestBody = serde_json::from_str(&format!(
-                r#"{{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":{buffer_limit_mb}}}"#
+                r#"{{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":{buffer_limit_mb},"upload_part_size_mb":32}}"#
             ))
             .unwrap();
             assert!(request.validate().is_err());
         }
+    }
+
+    #[test]
+    fn write_settings_accept_only_supported_upload_part_sizes() {
+        for upload_part_size_mb in [32, 64, 128] {
+            let body = format!(
+                r#"{{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":256,"upload_part_size_mb":{upload_part_size_mb}}}"#
+            );
+            let request = serde_json::from_str::<RequestBody>(&body);
+            assert!(request.is_ok(), "{body}: {request:?}");
+            assert!(request.unwrap().validate().is_ok(), "{body}");
+        }
+
+        let body = r#"{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":256,"upload_part_size_mb":48}"#;
+        let request = serde_json::from_str::<RequestBody>(body).unwrap();
+        assert!(request.validate().is_err(), "{body}");
     }
 
     #[test]

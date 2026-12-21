@@ -276,6 +276,12 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Received", "Recebido"),
     ("Split into {} parts of {}", "Dividido em {} partes de {}"),
     ("Part size: {}", "Tamanho de cada parte: {}"),
+    ("Advanced", "Avançado"),
+    ("Upload part size", "Tamanho das partes de upload"),
+    (
+        "Applies to new uploads after the next drive mount. Existing files keep their stored part size.",
+        "Aplica-se a novos uploads após a próxima montagem do drive. Os arquivos existentes mantêm o tamanho de parte armazenado.",
+    ),
     ("{} parts of {}", "{} partes de {}"),
     ("Sending to Telegram", "Enviando para o Telegram"),
     ("{} of {} parts · {}", "{} de {} partes · {}"),

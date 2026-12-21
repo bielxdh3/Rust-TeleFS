@@ -1603,6 +1603,7 @@ fn failed_write_mode_request_keeps_the_applied_choice_and_allows_retry() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: previous_buffer_limit,
+            upload_part_size_mb: r.m().prefs.upload_part_size_mb,
         }]
     );
     r.reply(
@@ -1628,6 +1629,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         }]
     );
     assert!(r.effects().is_empty());
@@ -1654,6 +1656,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
             buffer_limit_mb: telefs_ipc::protocol::MAX_WRITE_BUFFER_MB,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         }]
     );
     r.reply(
@@ -1667,6 +1670,34 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
     assert!(matches!(
         r.effects().as_slice(),
         [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == telefs_ipc::protocol::MAX_WRITE_BUFFER_MB
+    ));
+}
+
+#[test]
+fn upload_part_size_change_is_sent_and_persisted_after_ack() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::SetUploadPartSizeMb(64));
+    let request = r.sent().remove(0);
+    assert!(matches!(
+        request,
+        RequestBody::SetWriteMode {
+            upload_part_size_mb: 64,
+            ..
+        }
+    ));
+    assert_eq!(
+        r.m().prefs.upload_part_size_mb,
+        telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB
+    );
+
+    r.reply(
+        |body| matches!(body, RequestBody::SetWriteMode { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().prefs.upload_part_size_mb, 64);
+    assert!(matches!(
+        r.effects().as_slice(),
+        [Effect::SaveSettings(prefs)] if prefs.upload_part_size_mb == 64
     ));
 }
 
@@ -1957,6 +1988,7 @@ fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
             buffer_limit_mb: 3276,
+            upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         }]
     );
 }

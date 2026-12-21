@@ -263,8 +263,7 @@ impl<S: RemoteStorage> Volume<S> {
             .inner
             .cfg
             .max_remote_concurrency
-            .max(1)
-            .min(IMPORT_PART_WINDOW);
+            .clamp(1, IMPORT_PART_WINDOW);
         let mut next_idx = 0;
         while next_idx < nparts && tasks.len() < part_window {
             let (offset, len) = (next_idx * ps, ps.min(size - next_idx * ps));
