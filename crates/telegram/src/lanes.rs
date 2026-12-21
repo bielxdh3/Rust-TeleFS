@@ -137,6 +137,69 @@ pub fn chunk_stall(progress: &Progress, len: usize) -> Duration {
         .max(CHUNK_STALL_FLOOR)
 }
 
+/// Hedge a chunk only when its selected connection's observed RTT is far above its peers.
+/// The floor avoids extra copies on low-latency links; a uniform slow link has no outlier.
+pub(crate) fn slow_lane_hedge_delay(progress: &[Progress], lane: usize) -> Option<Duration> {
+    let lane_rtt = progress.get(lane)?.round_trip_time()?;
+    let mut peers: Vec<_> = progress
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != lane)
+        .filter_map(|(_, lane)| lane.round_trip_time())
+        .collect();
+    if peers.is_empty() {
+        return None;
+    }
+    peers.sort_unstable();
+    let far_above_median = peers[peers.len() / 2].saturating_mul(4);
+    (lane_rtt > far_above_median).then_some(far_above_median.max(CHUNK_STALL_FLOOR))
+}
+
+/// Start one bounded duplicate after `delay`; keep whichever copy succeeds first.
+pub(crate) async fn first_success_with_optional_hedge<T, E, F1, F2, Make, Stop>(
+    first: F1,
+    delay: Duration,
+    stop_on_error: Stop,
+    make_second: Make,
+) -> Result<T, E>
+where
+    F1: std::future::Future<Output = Result<T, E>>,
+    F2: std::future::Future<Output = Result<T, E>>,
+    Make: FnOnce() -> Option<F2>,
+    Stop: Fn(&E) -> bool,
+{
+    tokio::pin!(first);
+    tokio::select! {
+        biased;
+        result = &mut first => return result,
+        () = tokio::time::sleep(delay) => {}
+    }
+    let Some(second) = make_second() else {
+        return first.await;
+    };
+    tokio::pin!(second);
+    let mut first_error = None;
+    let mut second_error = None;
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut first, if first_error.is_none() => match result {
+                Ok(value) => return Ok(value),
+                Err(error) if stop_on_error(&error) => return Err(error),
+                Err(error) => first_error = Some(error),
+            },
+            result = &mut second, if second_error.is_none() => match result {
+                Ok(value) => return Ok(value),
+                Err(error) if stop_on_error(&error) => return Err(error),
+                Err(error) => second_error = Some(error),
+            },
+        }
+        if let Some(error) = first_error.take().filter(|_| second_error.is_some()) {
+            return Err(error);
+        }
+    }
+}
+
 /// A request that has waited this many times its limit is stalled even if others are answered:
 /// a request lost on a connection that still answers its neighbours would otherwise wait forever.
 const CEILING_FACTOR: u32 = 4;
