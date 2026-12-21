@@ -282,6 +282,10 @@ pub static PT_A: &[(&str, &str)] = &[
         "Applies to new uploads after the next drive mount. Existing files keep their stored part size.",
         "Aplica-se a novos uploads após a próxima montagem do drive. Os arquivos existentes mantêm o tamanho de parte armazenado.",
     ),
+    (
+        "Upload part size must be 32, 64, or 128 MiB.",
+        "O tamanho das partes de upload deve ser 32, 64 ou 128 MiB.",
+    ),
     ("{} parts of {}", "{} partes de {}"),
     ("Sending to Telegram", "Enviando para o Telegram"),
     ("{} of {} parts · {}", "{} de {} partes · {}"),
