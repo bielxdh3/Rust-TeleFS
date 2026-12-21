@@ -650,11 +650,36 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                                         match model.page {
                                             Page::Drives => drives_page(ui, model, actions),
                                             Page::Uploads => {
+                                                if !model.prefs.upload_notice_dismissed {
+                                                    widgets::banner(
+                                                        ui,
+                                                        widgets::Tone::Warning,
+                                                        widgets::icon::INFO,
+                                                        "A local save is not yet a remote copy",
+                                                        "Keep TeleFS online until pending files finish uploading. Failed and unverified items remain visible for a deliberate recovery choice.",
+                                                        |ui| {
+                                                            if widgets::icon_button(
+                                                                ui,
+                                                                widgets::icon::CLOSE,
+                                                                "Dismiss upload notice",
+                                                                true,
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                actions.push(Action::DismissUploadNotice);
+                                                            }
+                                                        },
+                                                    );
+                                                    ui.add_space(theme::space::L);
+                                                }
+                                                let totals = model.total_transfers();
                                                 actions.extend(crate::uploads::render(
                                                     ui,
                                                     &mut model.uploads,
                                                     &model.drives,
                                                     model.unix_now.saturating_mul(1_000),
+                                                    totals.failed,
+                                                    totals.failed_bytes,
                                                 ));
                                                 ui.add_space(theme::space::XL);
                                                 transfer_cards(ui, model, actions);
@@ -1182,59 +1207,6 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
 
 /// Per-drive transfer and disk-write cards, shown under the uploads screen on the same page.
 fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
-    let total = model.total_transfers();
-    let card_width = summary_card_width(ui, 3);
-    ui.with_layout(
-        Layout::left_to_right(Align::Min).with_main_wrap(true),
-        |ui| {
-            summary_card(
-                ui,
-                card_width,
-                "ACTIVE",
-                (total.staged + total.queued + total.uploading).to_string(),
-                "Files in queue",
-                if total.uploading > 0 {
-                    widgets::Tone::Accent
-                } else {
-                    widgets::Tone::Neutral
-                },
-            );
-            summary_card(
-                ui,
-                card_width,
-                "TO CONFIRM",
-                format::bytes(total.pending_bytes),
-                "Local staging is not remote backup",
-                if total.pending_bytes > 0 {
-                    widgets::Tone::Warning
-                } else {
-                    widgets::Tone::Success
-                },
-            );
-            summary_card(
-                ui,
-                card_width,
-                "FAILED",
-                total.failed.to_string(),
-                tf!("{} failed", format::bytes(total.failed_bytes)),
-                if total.failed > 0 {
-                    widgets::Tone::Danger
-                } else {
-                    widgets::Tone::Neutral
-                },
-            );
-        },
-    );
-    ui.add_space(theme::space::L);
-    widgets::banner(
-        ui,
-        widgets::Tone::Warning,
-        widgets::icon::INFO,
-        "A local save is not yet a remote copy",
-        "Keep TeleFS online until pending files finish uploading. Failed and unverified items remain visible for a deliberate recovery choice.",
-        |_| {},
-    );
-    ui.add_space(theme::space::L);
     for drive in &model.drives {
         let id = drive.id.clone();
         let stats = model.transfers.get(&id).copied().unwrap_or_default();
@@ -2388,6 +2360,10 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
             // scrolls only when the window is really too small.
             let body_height = (ctx.content_rect().height() - 160.0).clamp(160.0, 620.0);
             egui::ScrollArea::vertical()
+                .content_margin(egui::Margin {
+                    right: theme::space::M as i8,
+                    ..egui::Margin::ZERO
+                })
                 .max_height(body_height)
                 .min_scrolled_height(body_height)
                 .show(ui, |ui| {
@@ -2672,14 +2648,22 @@ fn add_drive_dialog(
             }
         }
         forms::MountTarget::Folder(path) => {
-            widgets::field(
-                ui,
-                "Empty folder path",
-                path,
-                "D:\\TeleFS\\Archive",
-                false,
-                4096,
-            );
+            let label = widgets::small_muted(ui, "Empty folder path");
+            ui.horizontal(|ui| {
+                let field_width = (ui.available_width() - 124.0).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(path)
+                        .hint_text(r"D:\TeleFS\Archive")
+                        .char_limit(4096)
+                        .desired_width(field_width)
+                        .margin(egui::Margin::symmetric(10, 7)),
+                )
+                .labelled_by(label.id);
+                if widgets::button(ui, widgets::Kind::Secondary, None, "Choose...", true).clicked()
+                {
+                    actions.push(Action::ChooseMountFolder);
+                }
+            });
         }
     }
     ui.add_space(theme::space::S);
@@ -2714,6 +2698,10 @@ fn add_drive_dialog(
         tr("Advanced: use an existing marked channel"),
     );
     if form.use_existing_channel {
+        widgets::small_muted(
+            ui,
+            "Reconnect from another PC or after reinstall with channel_id from drives.json.",
+        );
         widgets::field(ui, "Channel ID", &mut form.channel_id, "-100…", false, 32);
     }
     if let Some(error) = &form.error {
@@ -2935,12 +2923,16 @@ impl eframe::App for DesktopApp {
                         | crate::model::Effect::EnableAutostartByDefault
                 );
             match self.platform.perform(effect) {
-                Ok(Some(env)) => {
+                Ok(Some(crate::platform::PlatformOutput::Environment(env))) => {
                     let still_on = env.autostart;
                     self.controller.model.set_environment(env);
                     if turned_off {
                         self.controller.model.autostart_off_checked(still_on);
                     }
+                }
+                Ok(Some(crate::platform::PlatformOutput::MountFolder(path))) => {
+                    self.controller.model.act(Action::MountFolderPicked(path));
+                    ctx.request_repaint();
                 }
                 Ok(None) => {
                     if copying_logs {
@@ -2967,6 +2959,7 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
     match effect {
         crate::model::Effect::OpenPath(_) => "open the selected path",
         crate::model::Effect::OpenUrl(_) => "open the link",
+        crate::model::Effect::PickMountFolder => "choose the mount folder",
         crate::model::Effect::CopyText(_) => "copy the diagnostics",
         crate::model::Effect::SetAutostart(_) => "change Windows sign-in startup",
         crate::model::Effect::DisableAutostart => "turn off starting with Windows",
@@ -3016,7 +3009,7 @@ mod tests {
     use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
     use telefs_ipc::protocol::{
         AuthInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS,
-        DriveOptions, FolderChannelInfo, ImportedChatInfo, Secret,
+        DriveOptions, FolderChannelInfo, ImportedChatInfo, Secret, TransferInfo,
     };
 
     struct TestUi {
@@ -4201,7 +4194,7 @@ mod tests {
         assert_eq!(texts, 1, "the slider name is shown twice");
     }
 
-    /// The failed-bytes badge read "12.0 MB bytes" (the size already carries its unit).
+    /// The top dashboard shows the failed count and a size whose unit is not repeated.
     #[test]
     fn transfer_summary_does_not_repeat_the_byte_unit() {
         let mut state = logged_in_ui();
@@ -4221,7 +4214,10 @@ mod tests {
             0,
             "unit repeated"
         );
-        harness.get_by_label_contains("failed");
+        assert!(
+            harness.query_all_by_label("1 · 12.0 MB").count() > 0,
+            "the failed count is shown with its unit-bearing size"
+        );
     }
 
     /// The local-write counters existed in the agent but were not shown anywhere. They are an
@@ -4483,6 +4479,77 @@ mod tests {
     }
 
     #[test]
+    fn uploads_dashboard_shows_failed_count_and_size_without_duplicate_summary_cards() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Uploads;
+        state.model.transfers.insert(
+            "d1".into(),
+            TransferInfo {
+                failed: 2,
+                failed_bytes: 2_000_000_000,
+                ..TransferInfo::default()
+            },
+        );
+        let harness = harness_for(state, vec2(1_080.0, 1_400.0));
+
+        assert!(
+            harness.query_all_by_label("2 · 2.0 GB").count() > 0,
+            "the top dashboard shows the failed count and size"
+        );
+        for label in ["ACTIVE", "TO CONFIRM", "FAILED"] {
+            assert_eq!(
+                harness.query_all_by_label(label).count(),
+                0,
+                "the duplicate lower summary card {label} remains"
+            );
+        }
+    }
+
+    #[test]
+    fn the_upload_warning_starts_at_the_top_and_dismissal_is_saved() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Uploads;
+        let mut harness = harness_for(state, vec2(1_080.0, 1_400.0));
+
+        let warning = harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::Status,
+                "A local save is not yet a remote copy",
+            )
+            .rect();
+        let title = harness
+            .get_by_role_and_label(egui::accesskit::Role::Label, "Uploads")
+            .rect();
+        assert!(
+            warning.top() < title.top(),
+            "warning {warning:?}, title {title:?}"
+        );
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Dismiss upload notice")
+            .click();
+        harness.run_steps(4);
+
+        assert_eq!(
+            harness
+                .query_all_by_label("A local save is not yet a remote copy")
+                .count(),
+            0,
+            "the dismissed warning remains visible"
+        );
+        let prefs = serde_json::to_value(&harness.state().model.prefs).unwrap();
+        assert_eq!(prefs["upload_notice_dismissed"], true);
+        assert!(
+            harness
+                .state_mut()
+                .model
+                .take_effects()
+                .iter()
+                .any(|effect| matches!(effect, crate::model::Effect::SaveSettings(_)))
+        );
+    }
+
+    #[test]
     fn the_cache_size_is_explained_where_it_is_chosen() {
         let mut state = pt(logged_in_ui());
         state.model.env.free_letters = vec!['D', 'U'];
@@ -4547,6 +4614,101 @@ mod tests {
                 .query_all_by_label_contains("montagem automática está desligada")
                 .count()
                 >= 1
+        );
+    }
+
+    #[test]
+    fn the_folder_picker_sits_beside_the_editable_mount_path_and_requests_a_pick() {
+        let mut state = logged_in_ui();
+        let mut form = crate::forms::AddDriveForm::new(&['D']);
+        form.target = crate::forms::MountTarget::Folder(String::new());
+        state.model.dialog = Some(Dialog::AddDrive(form));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+
+        let path =
+            harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Empty folder path");
+        let choose = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Choose...");
+        assert!(
+            choose.rect().left() > path.rect().right(),
+            "the folder picker must sit beside the editable path"
+        );
+        assert!(
+            (choose.rect().center().y - path.rect().center().y).abs() < 8.0,
+            "the folder picker is not aligned with the path field"
+        );
+
+        choose.click();
+        harness.run();
+        assert!(
+            harness
+                .state_mut()
+                .model
+                .take_effects()
+                .iter()
+                .any(|effect| format!("{effect:?}") == "PickMountFolder")
+        );
+    }
+
+    #[test]
+    fn a_picked_nonempty_folder_sets_a_new_drive_named_mount_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let picked = temp.path().join("selected");
+        std::fs::create_dir(&picked).unwrap();
+        std::fs::write(picked.join("existing.txt"), b"keep").unwrap();
+
+        let mut state = logged_in_ui();
+        let mut form = crate::forms::AddDriveForm::new(&['D']);
+        form.name = "Photos".into();
+        state.model.dialog = Some(Dialog::AddDrive(form));
+        state
+            .model
+            .act(Action::MountFolderPicked(picked.display().to_string()));
+
+        let Some(Dialog::AddDrive(form)) = state.model.dialog else {
+            panic!("the add-drive dialog should remain open");
+        };
+        assert_eq!(
+            form.target,
+            crate::forms::MountTarget::Folder(picked.join("Photos").display().to_string())
+        );
+        assert_eq!(std::fs::read(picked.join("existing.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn the_existing_channel_hint_fits_on_one_line_and_says_where_to_find_the_id() {
+        let mut state = logged_in_ui();
+        let mut form = crate::forms::AddDriveForm::new(&['D']);
+        form.use_existing_channel = true;
+        state.model.dialog = Some(Dialog::AddDrive(form));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+
+        let hint = harness.get_by_label(
+            "Reconnect from another PC or after reinstall with channel_id from drives.json.",
+        );
+        assert!(
+            hint.rect().height() < 22.0,
+            "hint wrapped: {:?}",
+            hint.rect()
+        );
+    }
+
+    #[test]
+    fn add_drive_fields_leave_room_before_the_scrollbar() {
+        let mut state = logged_in_ui();
+        let mut form = crate::forms::AddDriveForm::new(&['D']);
+        form.use_existing_channel = true;
+        state.model.dialog = Some(Dialog::AddDrive(form));
+        let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+
+        let channel = harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Channel ID")
+            .rect();
+        let close = harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Close dialog")
+            .rect();
+        assert!(
+            close.right() - channel.right() >= 8.0,
+            "the channel field has no gutter before the scroll area edge: {channel:?}, {close:?}"
         );
     }
 

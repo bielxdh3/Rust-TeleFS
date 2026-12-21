@@ -7,6 +7,12 @@ use egui::Context;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
 
+#[derive(Debug)]
+pub enum PlatformOutput {
+    Environment(Environment),
+    MountFolder(String),
+}
+
 #[cfg(test)]
 mod clipboard_writer_tests {
     use super::*;
@@ -555,10 +561,13 @@ impl PlatformRuntime {
     }
 
     /// Carry out a window/Windows effect. A fresh environment is returned for a check request.
-    pub fn perform(&mut self, effect: Effect) -> Result<Option<Environment>, String> {
+    pub fn perform(&mut self, effect: Effect) -> Result<Option<PlatformOutput>, String> {
         match effect {
             Effect::OpenPath(path) => open_item(&path).map(|()| None),
             Effect::OpenUrl(url) => open_item(&url).map(|()| None),
+            Effect::PickMountFolder => {
+                pick_mount_folder().map(|path| path.map(PlatformOutput::MountFolder))
+            }
             Effect::CopyText(text) => {
                 #[cfg(windows)]
                 let mut clipboard = WindowsClipboardWriter {
@@ -572,9 +581,15 @@ impl PlatformRuntime {
 
                 copy_text_effect(Effect::CopyText(text), &mut clipboard).map(|()| None)
             }
-            Effect::SetAutostart(enabled) => self.autostart_effect(enabled),
-            Effect::DisableAutostart => self.autostart_effect(false),
-            Effect::EnableAutostartByDefault => self.autostart_by_default(),
+            Effect::SetAutostart(enabled) => self
+                .autostart_effect(enabled)
+                .map(|env| env.map(PlatformOutput::Environment)),
+            Effect::DisableAutostart => self
+                .autostart_effect(false)
+                .map(|env| env.map(PlatformOutput::Environment)),
+            Effect::EnableAutostartByDefault => self
+                .autostart_by_default()
+                .map(|env| env.map(PlatformOutput::Environment)),
             Effect::SaveSettings(prefs) => {
                 #[cfg(windows)]
                 if let Some(lang) = prefs.lang {
@@ -585,7 +600,7 @@ impl PlatformRuntime {
             }
             Effect::StartAgent => start_agent().map(|()| None),
             Effect::Reconnect => Ok(None),
-            Effect::CheckEnvironment => Ok(Some(detect_environment())),
+            Effect::CheckEnvironment => Ok(Some(PlatformOutput::Environment(detect_environment()))),
             Effect::HideWindow => {
                 self.ctx
                     .send_viewport_cmd(egui::ViewportCommand::Visible(false));
@@ -674,6 +689,63 @@ fn detect_environment() -> Environment {
     {
         Environment::default()
     }
+}
+
+#[cfg(windows)]
+fn pick_mount_folder() -> Result<Option<String>, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::{
+            Input::KeyboardAndMouse::GetActiveWindow,
+            Shell::{
+                BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW,
+                SHGetPathFromIDListEx,
+            },
+        },
+    };
+
+    let title: Vec<u16> = crate::i18n::tr("Choose a folder to mount the drive in.")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut display_name = [0_u16; 260];
+    let dialog = BROWSEINFOW {
+        hwndOwner: unsafe { GetActiveWindow() },
+        pszDisplayName: display_name.as_mut_ptr(),
+        lpszTitle: title.as_ptr(),
+        ulFlags: BIF_NEWDIALOGSTYLE | BIF_RETURNONLYFSDIRS,
+        ..Default::default()
+    };
+    // SAFETY: the dialog points to live, writable/terminated buffers for this call; Windows
+    // returns an owned item id list that is released below.
+    let selected = unsafe { SHBrowseForFolderW(&dialog) };
+    if selected.is_null() {
+        return Ok(None);
+    }
+
+    let mut path = vec![0_u16; 32_768];
+    // SAFETY: `selected` is the item id list returned above, and `path` has writable capacity.
+    let found = unsafe { SHGetPathFromIDListEx(selected, path.as_mut_ptr(), path.len() as u32, 0) };
+    // SAFETY: `selected` is the shell-allocated item id list returned by SHBrowseForFolderW.
+    unsafe { CoTaskMemFree(selected.cast()) };
+    if found == 0 {
+        return Err(crate::i18n::tr("Windows could not read the selected folder.").into_owned());
+    }
+    let end = path
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(path.len());
+    Ok(Some(
+        std::ffi::OsString::from_wide(&path[..end])
+            .to_string_lossy()
+            .into_owned(),
+    ))
+}
+
+#[cfg(not(windows))]
+fn pick_mount_folder() -> Result<Option<String>, String> {
+    Err(crate::i18n::tr("Choosing a mount folder is supported on Windows only.").into_owned())
 }
 
 #[cfg(all(test, windows))]

@@ -46,6 +46,8 @@ pub struct UiPrefs {
     pub close_to_tray: bool,
     /// The "still running in the notification area" note was shown once.
     pub tray_hint_shown: bool,
+    /// The upload warning about local saves was dismissed.
+    pub upload_notice_dismissed: bool,
     /// Start the agent when the window cannot reach it.
     pub start_agent: bool,
     /// Interface language; `None` follows the Windows display language.
@@ -70,6 +72,7 @@ impl Default for UiPrefs {
             zoom: 1.0,
             close_to_tray: true,
             tray_hint_shown: false,
+            upload_notice_dismissed: false,
             start_agent: true,
             lang: None,
             start_with_windows: true,
@@ -259,6 +262,7 @@ mod tests {
             zoom: 1.25,
             close_to_tray: false,
             tray_hint_shown: true,
+            upload_notice_dismissed: false,
             start_agent: false,
             lang: Some(Lang::PtBr),
             start_with_windows: false,
@@ -268,6 +272,25 @@ mod tests {
         };
         f.save(&p).unwrap();
         assert_eq!(f.load(), p);
+    }
+
+    #[test]
+    fn upload_notice_dismissal_round_trips_and_old_settings_show_it() {
+        let dismissed: UiPrefs = serde_json::from_value(serde_json::json!({
+            "upload_notice_dismissed": true
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(dismissed).unwrap()["upload_notice_dismissed"],
+            true
+        );
+
+        let old: UiPrefs = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(
+            serde_json::to_value(old).unwrap()["upload_notice_dismissed"],
+            false,
+            "old settings keep the notice visible until it is dismissed"
+        );
     }
 
     #[test]

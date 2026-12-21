@@ -261,6 +261,11 @@ pub static PT_A: &[(&str, &str)] = &[
     ),
     ("Current speed", "Velocidade atual"),
     ("Last 5 minutes", "Últimos 5 minutos"),
+    ("Dismiss upload notice", "Dispensar aviso de envio"),
+    (
+        "5-second bars · dashed average",
+        "Barras de 5 segundos · média em linha tracejada",
+    ),
     ("Activity", "Atividade"),
     ("Sending", "Enviando"),
     ("Confirmed today", "Confirmados hoje"),
