@@ -133,7 +133,7 @@ impl Queue {
              VALUES (?1, 'staged', ?2, ?3, ?2)
              ON CONFLICT(node) DO UPDATE SET state = 'staged', attempts = 0, next_attempt_at = 0,
                  last_error = NULL, updated_at = ?2, upload_id = ?3, first_byte_at = ?2,
-                 copy_finished_at = NULL, remote_confirmed_at = NULL
+                 copy_finished_at = NULL, remote_confirmed_at = NULL, paused = 0
              WHERE state IN ('remote_confirmed', 'failed')",
             (node as i64, at, upload_id.as_bytes().as_slice()),
         )?;
@@ -171,6 +171,67 @@ impl Queue {
                 .as_deref()
                 .and_then(UploadId::from_bytes)
                 .ok_or_else(|| CoreError::Integrity("upload job has no valid identity".into()))
+        })
+    }
+
+    /// Persist a pause or resume only for the selected publication. Failed paused jobs can be
+    /// resumed as a fresh attempt; all other job state stays intact.
+    pub(crate) fn set_paused(
+        &self,
+        node: NodeId,
+        upload_id: UploadId,
+        paused: bool,
+    ) -> Result<bool> {
+        self.db.tx_durable(|c| {
+            let changed = if paused {
+                c.execute(
+                    "UPDATE upload_jobs SET paused = 1, updated_at = ?1
+                     WHERE node = ?2 AND upload_id = ?3 AND state IN ('staged', 'queued', 'uploading')",
+                    (now_ms(), node as i64, upload_id.as_bytes().as_slice()),
+                )?
+            } else {
+                c.execute(
+                    "UPDATE upload_jobs SET paused = 0,
+                         state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
+                         attempts = CASE WHEN state = 'failed' THEN 0 ELSE attempts END,
+                         next_attempt_at = CASE WHEN state = 'failed' THEN 0 ELSE next_attempt_at END,
+                         last_error = CASE WHEN state = 'failed' THEN NULL ELSE last_error END,
+                         updated_at = ?1
+                     WHERE node = ?2 AND upload_id = ?3 AND paused = 1
+                       AND state IN ('staged', 'queued', 'uploading', 'failed')",
+                    (now_ms(), node as i64, upload_id.as_bytes().as_slice()),
+                )?
+            };
+            Ok(changed > 0)
+        })
+    }
+
+    /// Persistently pause every active upload and return the nodes whose state changed.
+    pub(crate) fn pause_all(&self) -> Result<Vec<NodeId>> {
+        self.db.tx_durable(|c| {
+            let mut statement = c.prepare(
+                "UPDATE upload_jobs SET paused = 1, updated_at = ?1
+                 WHERE paused = 0 AND state IN ('staged', 'queued', 'uploading')
+                 RETURNING node",
+            )?;
+            let rows = statement.query_map([now_ms()], |row| row.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|node| node as NodeId)
+                .collect())
+        })
+    }
+
+    pub(crate) fn is_paused(&self, node: NodeId) -> Result<bool> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT paused FROM upload_jobs WHERE node = ?1",
+                [node as i64],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
         })
     }
 
@@ -287,7 +348,7 @@ impl Queue {
         self.db.tx(|c| {
             Ok(c.query_row(
                 "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-                 WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.next_attempt_at <= ?1
+                 WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.paused = 0 AND j.next_attempt_at <= ?1
                                AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = j.node AND e.write_pending = 1)
                                ORDER BY j.next_attempt_at, j.node LIMIT 1)
                  RETURNING node",
@@ -435,7 +496,7 @@ impl Queue {
             // file is still open for writing (`staged`). Count it as uploading, not as waiting.
             let mut in_flight = c.prepare(
                 "SELECT j.state, COUNT(*) FROM upload_jobs j
-                 WHERE j.state IN ('staged', 'queued') AND EXISTS (
+                 WHERE j.state IN ('staged', 'queued') AND j.paused = 0 AND EXISTS (
                      SELECT 1 FROM upload_attempts a
                      JOIN nodes n ON n.id = j.node
                      WHERE a.node = j.node AND a.version = n.version + 1

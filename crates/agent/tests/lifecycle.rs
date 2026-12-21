@@ -1062,6 +1062,111 @@ async fn cancel_upload_uses_the_volume_delete_path_for_a_sending_file() {
     assert_eq!(drives[0].files[0].state, UploadFileState::Cancelled);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_and_pause_all_uploads_use_the_agent_ipc_and_resume_one_file() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "Pause", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    fx.transport.close_gate("save_file_part");
+    write_file(&volume, "/first.bin", &vec![0x11; 128_000]).await;
+    write_file(&volume, "/second.bin", &vec![0x22; 128_000]).await;
+    eventually("a Telegram part upload to be in flight", || async {
+        fx.transport.in_flight("save_file_part") > 0
+    })
+    .await;
+    let first = volume
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/first.bin")
+        .unwrap();
+
+    assert_eq!(
+        fx.agent
+            .handle(RequestBody::SetUploadPaused {
+                drive: drive.id.clone(),
+                path: first.path.clone(),
+                node: first.node,
+                publication_id: first.publication_id,
+                paused: true,
+            })
+            .await
+            .unwrap(),
+        ResponseBody::Ack
+    );
+    assert_eq!(
+        fx.agent
+            .handle(RequestBody::PauseAllUploads {
+                drive: Some(drive.id.clone()),
+            })
+            .await
+            .unwrap(),
+        ResponseBody::Ack
+    );
+    eventually("paused Telegram parts to leave flight", || async {
+        fx.transport.in_flight("save_file_part") == 0
+    })
+    .await;
+
+    let ResponseBody::UploadProgress { drives } = ok(
+        &fx.agent,
+        RequestBody::UploadProgress {
+            drive: Some(drive.id.clone()),
+        },
+    )
+    .await
+    else {
+        panic!("expected paused upload progress");
+    };
+    assert_eq!(drives[0].files.len(), 2);
+    assert!(
+        drives[0]
+            .files
+            .iter()
+            .all(|file| file.state == UploadFileState::Paused)
+    );
+
+    let local = volume.open_file("/first.bin").unwrap();
+    assert_eq!(volume.read(local, 0, 128_000).await.unwrap(), vec![0x11; 128_000]);
+    volume.close(local).unwrap();
+
+    fx.transport.open_gate("save_file_part");
+    assert_eq!(
+        fx.agent
+            .handle(RequestBody::SetUploadPaused {
+                drive: drive.id.clone(),
+                path: first.path,
+                node: first.node,
+                publication_id: first.publication_id,
+                paused: false,
+            })
+            .await
+            .unwrap(),
+        ResponseBody::Ack
+    );
+    eventually("the resumed upload to be confirmed", || async {
+        volume
+            .upload_progress(0)
+            .unwrap()
+            .0
+            .iter()
+            .any(|file| file.node == first.node && file.state == telefs_core::volume::UploadFileState::Confirmed)
+    })
+    .await;
+    assert!(
+        volume
+            .upload_progress(0)
+            .unwrap()
+            .0
+            .iter()
+            .any(|file| file.path == "/second.bin" && file.state == telefs_core::volume::UploadFileState::Paused)
+    );
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn stale_cancel_identity_conflicts_after_path_reuse_or_publication_change() {
     let fx = fixture(fast(), true).await;

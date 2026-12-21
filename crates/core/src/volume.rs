@@ -1507,6 +1507,9 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(UploadOutcome::Cancelled);
         }
         let node_cancel = self.node_cancel(id);
+        if self.inner.queue.is_paused(id)? {
+            return self.superseded(id);
+        }
         let guard = self.guard(id);
         let snapshot = {
             let st = lock(&guard);
@@ -1796,6 +1799,9 @@ impl<S: RemoteStorage> Volume<S> {
             if token.is_cancelled() {
                 self.inner.queue.requeue(id)?;
                 return Ok(UploadOutcome::Cancelled);
+            }
+            if node_cancel.is_cancelled() {
+                return self.superseded(id);
             }
             let (offset, len) = (idx * ps, ps.min(size - idx * ps));
             let idx = idx as u32;

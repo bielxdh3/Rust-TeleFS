@@ -9,6 +9,7 @@ use crate::storage::{RemoteStorage, UploadId};
 pub enum UploadFileState {
     Queued,
     Sending,
+    Paused,
     Confirmed,
     Failed,
 }
@@ -54,8 +55,8 @@ impl<S: RemoteStorage> Volume<S> {
                 |row| row.get::<_, i64>(0),
             )? as u64;
             let mut statement = c.prepare(
-                "WITH RECURSIVE jobs(node, state, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent) AS (
-                     SELECT n.id, j.state, j.attempts, j.updated_at, j.first_byte_at, j.remote_confirmed_at, n.size, n.version, j.upload_id, n.name, n.parent
+                "WITH RECURSIVE jobs(node, state, paused, attempts, updated_at, first_byte_at, remote_confirmed_at, size, version, upload_id, name, parent) AS (
+                     SELECT n.id, j.state, j.paused, j.attempts, j.updated_at, j.first_byte_at, j.remote_confirmed_at, n.size, n.version, j.upload_id, n.name, n.parent
                      FROM upload_jobs j JOIN nodes n ON n.id = j.node
                      WHERE n.deleted = 0 AND n.kind = 1
                        AND (j.state <> 'remote_confirmed' OR j.updated_at >= ?1)
@@ -66,7 +67,9 @@ impl<S: RemoteStorage> Volume<S> {
                      FROM paths JOIN nodes n ON n.id = paths.parent AND n.deleted = 0
                      WHERE paths.parent <> 1
                  )
-                 SELECT j.node, '/' || paths.path, j.name, j.size, j.state, j.attempts, j.updated_at,
+                 SELECT j.node, '/' || paths.path, j.name, j.size,
+                        CASE WHEN j.paused = 1 AND j.state IN ('staged', 'queued', 'uploading', 'failed') THEN 'paused' ELSE j.state END,
+                        j.attempts, j.updated_at,
                         j.first_byte_at, j.remote_confirmed_at,
                         COALESCE((SELECT COUNT(*) FROM parts p
                                   WHERE p.node = j.node
@@ -78,10 +81,12 @@ impl<S: RemoteStorage> Volume<S> {
                                     AND p.state = CASE WHEN j.state = 'remote_confirmed' THEN 'live' ELSE 'staged' END), 0),
                         COALESCE((SELECT COUNT(*) FROM upload_attempts a
                                   WHERE a.node = j.node
+                                    AND j.paused = 0
                                     AND a.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
                                     AND a.publication_id = j.upload_id AND a.dispatched = 1), 0),
                         COALESCE((SELECT SUM(a.len) FROM upload_attempts a
                                   WHERE a.node = j.node
+                                    AND j.paused = 0
                                     AND a.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
                                     AND a.publication_id = j.upload_id AND a.dispatched = 1), 0),
                         j.upload_id
@@ -129,6 +134,7 @@ impl<S: RemoteStorage> Volume<S> {
                 let state = match raw_state.as_str() {
                     "staged" | "queued" | "unverified" => UploadFileState::Queued,
                     "uploading" => UploadFileState::Sending,
+                    "paused" => UploadFileState::Paused,
                     "remote_confirmed" => UploadFileState::Confirmed,
                     _ => UploadFileState::Failed,
                 };
@@ -201,5 +207,55 @@ impl<S: RemoteStorage> Volume<S> {
         self.cancel_node(node);
         removed?;
         Ok(true)
+    }
+
+    /// Pause or resume one upload only while its path, node and publication identity still match.
+    pub fn set_upload_paused(
+        &self,
+        path: &str,
+        node: u64,
+        publication_id: [u8; 16],
+        paused: bool,
+    ) -> Result<bool> {
+        let Some(expected) = UploadId::from_bytes(&publication_id) else {
+            return Ok(false);
+        };
+        let resolved = match self.resolve(path) {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == crate::error::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if resolved.id != node {
+            return Ok(false);
+        }
+        let guard = self.guard(node);
+        let _state = lock(&guard);
+        let resolved = match self.resolve(path) {
+            Ok(resolved) => resolved,
+            Err(error) if error.kind() == crate::error::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if resolved.id != node {
+            return Ok(false);
+        }
+        let changed = self.inner.queue.set_paused(node, expected, paused)?;
+        if changed && paused {
+            self.cancel_node(node);
+        }
+        Ok(changed)
+    }
+
+    /// Pause active upload jobs for every mounted file in this volume.
+    pub fn pause_all_uploads(&self) -> Result<u64> {
+        let nodes = self.inner.queue.pause_all()?;
+        let count = nodes.len() as u64;
+        for node in nodes {
+            let guard = self.guard(node);
+            let _state = lock(&guard);
+            if self.inner.queue.is_paused(node)? {
+                self.cancel_node(node);
+            }
+        }
+        Ok(count)
     }
 }

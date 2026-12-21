@@ -1094,6 +1094,7 @@ fn upload_file_info(file: CoreUploadFileProgress) -> UploadFileProgress {
         state: match file.state {
             CoreUploadFileState::Queued => UploadFileState::Queued,
             CoreUploadFileState::Sending => UploadFileState::Sending,
+            CoreUploadFileState::Paused => UploadFileState::Paused,
             CoreUploadFileState::Confirmed => UploadFileState::Confirmed,
             CoreUploadFileState::Failed => UploadFileState::Failed,
         },
@@ -2705,6 +2706,24 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::UploadProgress { drives: out })
     }
 
+    async fn pause_all_uploads(&self, only: Option<String>) -> Result<ResponseBody, ErrorBody> {
+        if let Some(id) = only {
+            let (_, volume) = self.volume_of(&id).await?;
+            volume.pause_all_uploads().map_err(core_err)?;
+            return Ok(ResponseBody::Ack);
+        }
+        let drives: Vec<_> = lock(&self.drives)
+            .iter()
+            .map(|(id, drive)| (id.clone(), drive.clone()))
+            .collect();
+        for (_, drive) in drives {
+            if let Some(volume) = drive.run.lock().await.volume.clone() {
+                volume.pause_all_uploads().map_err(core_err)?;
+            }
+        }
+        Ok(ResponseBody::Ack)
+    }
+
     /// Start uploading a file or folder of this PC straight into a drive. Returns at once.
     async fn import_path(
         &self,
@@ -3510,6 +3529,27 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     ))
                 }
             }
+            SetUploadPaused {
+                drive,
+                path,
+                node,
+                publication_id,
+                paused,
+            } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                if volume
+                    .set_upload_paused(&path, node, publication_id, paused)
+                    .map_err(core_err)?
+                {
+                    Ok(ResponseBody::Ack)
+                } else {
+                    Err(err(
+                        ErrorCode::Conflict,
+                        "The selected upload has changed or finished; refresh the upload list.",
+                    ))
+                }
+            }
+            PauseAllUploads { drive } => self.pause_all_uploads(drive).await,
             SetCacheOptions { drive, cache_limit } => {
                 validate_cache_limit(cache_limit)?;
                 let d = self.need_drive(&drive)?;

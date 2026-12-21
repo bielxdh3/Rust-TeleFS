@@ -774,6 +774,9 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner
             .write_buffer_stats
             .add_permit_wait(permit_started.elapsed());
+        if node_cancel.is_cancelled() {
+            return Ok(Spilled::Superseded);
+        }
         // an earlier try under this identity may already have been accepted by the remote
         let earlier_try: bool = self.inner.db.with(|c| {
             Ok(c.query_row(

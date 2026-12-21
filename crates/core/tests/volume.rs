@@ -753,6 +753,76 @@ async fn cancelled_upload_is_requeued_and_resumes_without_duplicates() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pausing_an_in_flight_upload_keeps_local_bytes_and_resumes_after_reopen() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let data = pattern(6000);
+    let handle = fx.put_file("/paused.bin", &data).await;
+    let file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused.bin")
+        .unwrap();
+    fx.storage.set_latency(Duration::from_millis(100));
+    let volume = fx.vol.clone();
+    let upload = tokio::spawn(async move { volume.process_next().await });
+
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused.bin", file.node, file.publication_id, true)
+            .unwrap()
+    );
+    let report = upload.await.unwrap().unwrap().unwrap();
+    assert_eq!(report.outcome, UploadOutcome::Superseded);
+    assert_eq!(fx.vol.active_upload_parts(), 0);
+    assert_eq!(fx.vol.read(handle, 0, data.len()).await.unwrap(), data);
+
+    fx.reopen();
+    let resumed_file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused.bin")
+        .unwrap();
+    assert_eq!(resumed_file.state, telefs_core::volume::UploadFileState::Paused);
+    let reopened = fx.vol.open_file("/paused.bin").unwrap();
+    assert_eq!(fx.vol.read(reopened, 0, data.len()).await.unwrap(), data);
+    let puts_while_paused = fx.storage.calls(Op::Put);
+    assert!(fx.vol.run_uploads(2).await.unwrap().is_empty());
+    assert_eq!(fx.storage.calls(Op::Put), puts_while_paused);
+
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused.bin", file.node, file.publication_id, false)
+            .unwrap()
+    );
+    fx.upload_all().await;
+}
+
+#[tokio::test]
+async fn pause_all_keeps_each_upload_out_of_the_claim_queue() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/one.bin", &pattern(2000)).await;
+    fx.put_file("/two.bin", &pattern(3000)).await;
+
+    assert_eq!(fx.vol.pause_all_uploads().unwrap(), 2);
+    assert!(fx.vol.run_uploads(2).await.unwrap().is_empty());
+    assert!(
+        fx.vol
+            .upload_progress(0)
+            .unwrap()
+            .0
+            .iter()
+            .all(|file| file.state == telefs_core::volume::UploadFileState::Paused)
+    );
+}
+
 /// Regression (review 4901340564): cancellation while waiting for the upload slot must requeue
 /// the claimed job without waiting for the upload currently using that slot. (Uploads have
 /// their own slots, apart from reads: the holder is another file's upload.)

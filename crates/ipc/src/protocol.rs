@@ -227,6 +227,18 @@ pub enum RequestBody {
         node: u64,
         publication_id: [u8; 16],
     },
+    /// Pause or resume one upload only while the selected publication still matches.
+    SetUploadPaused {
+        drive: DriveId,
+        path: String,
+        node: u64,
+        publication_id: [u8; 16],
+        paused: bool,
+    },
+    /// Pause all active uploads on one drive, or across all mounted drives.
+    PauseAllUploads {
+        drive: Option<DriveId>,
+    },
     ListUnverified {
         drive: DriveId,
     },
@@ -463,7 +475,9 @@ impl RequestBody {
                     Ok(())
                 }
             }
-            Transfers { drive } | UploadProgress { drive } => drive.as_deref().map_or(Ok(()), d),
+            Transfers { drive } | UploadProgress { drive } | PauseAllUploads { drive } => {
+                drive.as_deref().map_or(Ok(()), d)
+            }
             CancelUpload { drive, path } => {
                 d(drive)?;
                 s("path", path, MAX_STRING)?;
@@ -482,6 +496,28 @@ impl RequestBody {
                 }
             }
             CancelUploadExact {
+                drive, path, node, ..
+            } => {
+                d(drive)?;
+                s("path", path, MAX_STRING)?;
+                if *node == 0 {
+                    return Err("upload node must be nonzero".into());
+                }
+                let mut components = path.split('/');
+                if !path.starts_with('/')
+                    || path == "/"
+                    || components.next() != Some("")
+                    || components.any(|part| part.is_empty() || part == "." || part == "..")
+                {
+                    Err(
+                        "upload path must be a non-root absolute path without dot components"
+                            .into(),
+                    )
+                } else {
+                    Ok(())
+                }
+            }
+            SetUploadPaused {
                 drive, path, node, ..
             } => {
                 d(drive)?;
@@ -731,6 +767,7 @@ pub struct DriveTransfers {
 pub enum UploadFileState {
     Queued,
     Sending,
+    Paused,
     Confirmed,
     Failed,
     Cancelled,
@@ -1479,6 +1516,31 @@ mod upload_protocol_tests {
             serde_json::from_str::<ResponseBody>(&serde_json::to_string(&response).unwrap())
                 .unwrap(),
             response
+        );
+    }
+
+    #[test]
+    fn upload_pause_requests_and_state_are_available_over_ipc() {
+        let requests = [
+            serde_json::json!({
+                "type": "set_upload_paused",
+                "drive": "d1",
+                "path": "/notes.txt",
+                "node": 7,
+                "publication_id": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                "paused": true
+            }),
+            serde_json::json!({"type": "pause_all_uploads", "drive": null}),
+        ];
+        for request in requests {
+            assert!(
+                serde_json::from_value::<RequestBody>(request).is_ok(),
+                "pause actions must have a wire representation"
+            );
+        }
+        assert!(
+            serde_json::from_str::<UploadFileState>("\"paused\"").is_ok(),
+            "the agent must be able to report a paused upload"
         );
     }
 
