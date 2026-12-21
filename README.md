@@ -82,6 +82,7 @@ Telegram (private channel)
 | File | Size | Connection (upload) | Write buffer | Time to confirmed on Telegram | Average |
 |---|---|---|---|---|---|
 | Windows 11 x64 ISO | 8.7 GB | 120 Mbps | RAM, 1024 MB | 15 min 11 s | 9.6 MB/s (~77 Mbps) |
+| Windows 10 x64 ISO | 4.7 GB | 143 Mbps | RAM, 1024 MB | 15 min 39 s | 5.0 MB/s (~40 Mbps) |
 
 Time counts from the start of the copy until every part is confirmed on Telegram.
 
