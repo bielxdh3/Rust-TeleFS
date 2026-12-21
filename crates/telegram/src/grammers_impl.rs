@@ -25,6 +25,16 @@ const MAX_TRACKED_UPLOAD_CHUNKS: usize = 64 * 1024;
 
 type ChunkAttempt = Result<(usize, bool, bool), (usize, TgError, bool)>;
 
+fn upload_error_to_return(
+    rebuild_error: Option<TgError>,
+    terminal: Option<TgError>,
+    flood: Option<(usize, TgError)>,
+) -> Option<TgError> {
+    rebuild_error
+        .or(terminal)
+        .or_else(|| flood.and_then(|(lane, error)| (lane == 0).then_some(error)))
+}
+
 #[derive(Clone, Copy)]
 struct UploadChunk {
     file_id: i64,
@@ -1618,7 +1628,7 @@ impl Transport for GrammersTransport {
                     let flood = failures
                         .iter()
                         .find(|(_, error, _)| crate::lanes::flood_wait(error).is_some())
-                        .map(|(lane, error, stalled)| (*lane, error.clone(), *stalled));
+                        .map(|(lane, error, _)| (*lane, error.clone()));
                     let mut terminal = None;
                     let mut rebuild_error = None;
                     for (failed_lane, error, stalled) in failures {
@@ -1632,18 +1642,10 @@ impl Transport for GrammersTransport {
                             terminal.get_or_insert(return_error);
                         }
                     }
-                    if let Some((flood_lane, error, _)) = flood {
-                        if flood_lane == 0 {
-                            return Err(error);
-                        }
-                        started = crate::lanes::now();
-                    } else if let Some(error) = rebuild_error {
+                    if let Some(error) = upload_error_to_return(rebuild_error, terminal, flood) {
                         return Err(error);
-                    } else if let Some(error) = terminal {
-                        return Err(error);
-                    } else {
-                        started = crate::lanes::now();
                     }
+                    started = crate::lanes::now();
                 }
             }
         };
@@ -1946,6 +1948,34 @@ impl GrammersTransport {
 mod tests {
     use super::*;
     use crate::secrets::MemorySecretStore;
+
+    #[test]
+    fn secondary_flood_wait_does_not_hide_terminal_or_rebuild_errors() {
+        let flood = TgError::rpc(420, "FLOOD_WAIT", Some(30));
+        let terminal = TgError::Io("main lane failed".into());
+        let rebuild = TgError::Io("upload connection 2 lost its authorization".into());
+
+        assert_eq!(
+            upload_error_to_return(None, Some(terminal.clone()), Some((2, flood.clone()))),
+            Some(terminal)
+        );
+        assert_eq!(
+            upload_error_to_return(
+                Some(rebuild.clone()),
+                Some(TgError::Other("other lane failed".into())),
+                Some((3, flood.clone()))
+            ),
+            Some(rebuild)
+        );
+        assert_eq!(
+            upload_error_to_return(None, None, Some((3, flood.clone()))),
+            None
+        );
+        assert_eq!(
+            upload_error_to_return(None, None, Some((0, flood.clone()))),
+            Some(flood)
+        );
+    }
 
     #[test]
     fn the_resend_tracker_counts_repeated_attempts_but_confirms_bytes_once() {
