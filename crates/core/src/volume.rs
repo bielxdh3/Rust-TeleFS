@@ -190,6 +190,7 @@ pub struct VolumeStats {
 
 mod dirty;
 mod import;
+mod reuse;
 mod spill;
 mod upload_progress;
 
@@ -207,6 +208,7 @@ struct PartRec {
     block_size: u64,
     /// Concatenated blake3 hashes of the stored blocks, 32 bytes per block.
     block_hashes: Vec<u8>,
+    /// Node the blocks were sealed under (differs from the row's node for a copied part).
     node: NodeId,
     /// Bytes encryption adds to each stored block (0 = plaintext). `block_size` is plaintext.
     overhead: u64,
@@ -286,7 +288,8 @@ fn parts_in(
     to: u64,
 ) -> Result<Vec<PartRec>> {
     let mut st = c.prepare(
-        "SELECT idx, offset, len, hash, remote_ref, block_size, block_hashes, version, overhead, node,
+        "SELECT idx, offset, len, hash, remote_ref, block_size, block_hashes, version, overhead,
+                CASE WHEN seal_node < 0 THEN node ELSE seal_node END,
                 CASE WHEN seal_version < 0 THEN version ELSE seal_version END FROM parts
          WHERE node = ?1 AND version = ?2 AND state = ?3 AND offset < ?5 AND offset + len > ?4 ORDER BY idx",
     )?;
@@ -1879,16 +1882,36 @@ impl<S: RemoteStorage> Volume<S> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let (reader, hashes) = match reader() {
-                Ok(r) => r,
-                // the file was deleted or changed meanwhile: its cache entry is gone
-                Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
-                Err(e) => return Err(e),
-            };
-            let remote_len = len + len.div_ceil(bs) * overhead;
             let was_pending = retry_attempts.contains_key(&idx);
             let was_dispatched = retry_attempts.get(&idx).is_some_and(|a| a.dispatched);
-            let remote = {
+            let remote_len = len + len.div_ceil(bs) * overhead;
+            // A copy of a file already on the drive: point at its part instead of sending it.
+            let resident = !was_pending
+                && self
+                    .inner
+                    .cache
+                    .resident_in(id, offset / r, (offset + len - 1) / r)?
+                    .len() as u64
+                    == (offset + len - 1) / r - offset / r + 1;
+            let reused = if resident && self.has_reuse_candidate(idx, offset, len, bs, overhead)? {
+                match reader().and_then(|(r, _)| Ok(r.drain()?)) {
+                    Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
+                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            let is_copy = reused.is_some();
+            let (remote, h, seal) = if let Some(source) = reused {
+                (source.remote, source.hashes, source.seal)
+            } else {
+                let (reader, hashes) = match reader() {
+                    Ok(r) => r,
+                    // the file was deleted or changed meanwhile: its cache entry is gone
+                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                    Err(e) => return Err(e),
+                };
                 let permit = tokio::select! {
                     biased;
                     () = token.cancelled() => {
@@ -1947,7 +1970,7 @@ impl<S: RemoteStorage> Volume<S> {
                     }
                     put = put => put,
                 };
-                match put {
+                let remote = match put {
                     Ok(r) => r,
                     Err(e) if !e.transient && !was_pending => {
                         self.inner.db.tx_durable(|c| {
@@ -1961,21 +1984,24 @@ impl<S: RemoteStorage> Volume<S> {
                     }
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e.into()),
+                };
+                let h = hashes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if h.read != remote_len {
+                    return Err(CoreError::Integrity("the part stream ended early".into()));
                 }
+                (remote, h, reuse::OWN_SEAL)
             };
-            let h = hashes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            if h.read != remote_len {
-                return Err(CoreError::Integrity("the part stream ended early".into()));
-            }
             // A write that reached these bytes while the put was in flight made the copy stale:
             // it is recorded as garbage, never staged, so no later upload can take it (F14).
             let state = lock(&guard);
-            let stale = state.changed(epoch0, offset, offset + len);
+            let mut stale = state.changed(epoch0, offset, offset + len);
             self.hook("upload.checked");
             self.inner.db.tx(|c| {
+                // the original of a copied part may have gone since it was matched
+                stale = stale || (is_copy && !reuse::still_live(c, &remote)?);
                 c.execute(
                     "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
                     (id as i64, target as i64, idx),
@@ -1983,8 +2009,8 @@ impl<S: RemoteStorage> Volume<S> {
                 let state = if stale { "obsolete" } else { "staged" };
                 let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
                 c.execute(
-                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                     (
                         id as i64,
                         target as i64,
@@ -1998,6 +2024,9 @@ impl<S: RemoteStorage> Volume<S> {
                         h.block_bytes(),
                         overhead as i64,
                         at,
+                        h.content.as_slice(),
+                        seal.0,
+                        seal.1,
                     ),
                 )?;
                 c.execute(

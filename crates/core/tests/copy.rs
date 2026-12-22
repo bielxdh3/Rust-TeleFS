@@ -1,0 +1,77 @@
+//! A file copied inside the drive reuses the remote parts of the original.
+
+mod common;
+
+use common::*;
+use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
+use telefs_core::storage::Op;
+
+const PART: u64 = 1024;
+
+/// What Explorer does: read the source and write it to a new file, then close it.
+async fn copy(fx: &Fx, from: &str, to: &str, len: usize) {
+    let source = fx.vol.open_file(from).unwrap();
+    let data = fx.vol.read(source, 0, len).await.unwrap();
+    fx.vol.close(source).unwrap();
+    let target = fx.put_file(to, &data).await;
+    fx.vol.close(target).unwrap();
+    fx.upload_all().await;
+}
+
+async fn contents(fx: &Fx, path: &str, len: usize) -> Vec<u8> {
+    let h = fx.vol.open_file(path).unwrap();
+    let data = fx.vol.read(h, 0, len).await.unwrap();
+    fx.vol.close(h).unwrap();
+    data
+}
+
+async fn copy_sends_nothing_and_stays_independent(mut fx: Fx) {
+    let data = pattern(3 * PART as usize + 100);
+    let h = fx.put_file("/a.bin", &data).await;
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    let sent = fx.storage.calls(Op::Put);
+
+    copy(&fx, "/a.bin", "/b.bin", data.len()).await;
+    assert_eq!(fx.storage.calls(Op::Put), sent, "the copy sends no parts");
+
+    fx.reopen_with_cold_cache();
+    assert_eq!(contents(&fx, "/b.bin", data.len()).await, data);
+
+    let h = fx.vol.open_file("/b.bin").unwrap();
+    fx.vol.write(h, 5, b"changed").await.unwrap();
+    fx.vol.flush(h).unwrap();
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(fx.storage.calls(Op::Put), sent + 1, "only the edited part");
+    fx.reopen_with_cold_cache();
+    assert_eq!(contents(&fx, "/a.bin", data.len()).await, data);
+    assert_eq!(
+        &contents(&fx, "/b.bin", data.len()).await[5..12],
+        b"changed"
+    );
+
+    // Deleting the original must keep the parts the copy still points at.
+    fx.vol.delete("/a.bin").unwrap();
+    fx.vol.purge_tombstones().unwrap();
+    fx.vol.process_deletions(100).await.unwrap();
+    fx.reopen_with_cold_cache();
+    let rest = contents(&fx, "/b.bin", data.len()).await;
+    assert_eq!(rest[PART as usize..], data[PART as usize..]);
+}
+
+#[tokio::test]
+async fn a_copy_reuses_the_remote_parts() {
+    copy_sends_nothing_and_stays_independent(Fx::new(PART, 1 << 20)).await;
+}
+
+#[tokio::test]
+async fn a_copy_on_an_encrypted_drive_reuses_the_remote_parts() {
+    let cheap = KdfParams {
+        memory_kib: 8,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let key = create_key(&MemoryKeyStore::new(), "password1", cheap).unwrap();
+    copy_sends_nothing_and_stays_independent(Fx::encrypted(PART, 1 << 20, key)).await;
+}

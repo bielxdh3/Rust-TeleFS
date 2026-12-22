@@ -100,6 +100,8 @@ impl NodeState {
 pub(crate) struct PartHashes {
     pub blocks: Vec<[u8; 32]>,
     pub whole: [u8; 32],
+    /// Hash of the plaintext; equals `whole` when the part is not encrypted.
+    pub content: [u8; 32],
     pub read: u64,
 }
 
@@ -229,6 +231,7 @@ pub(crate) struct PartReader {
     end: u64,
     block_size: u64,
     whole: blake3::Hasher,
+    content: blake3::Hasher,
     blocks: Vec<[u8; 32]>,
     state: Arc<Mutex<NodeState>>,
     epoch: u64,
@@ -287,6 +290,7 @@ impl PartReader {
             end: start + len,
             block_size,
             whole: blake3::Hasher::new(),
+            content: blake3::Hasher::new(),
             blocks: Vec::new(),
             state,
             epoch,
@@ -373,6 +377,9 @@ impl PartReader {
         };
         self.pos += n as u64;
         let transformed = Instant::now();
+        if self.crypt.is_some() {
+            self.content.update(&plain);
+        }
         let stored = match &self.crypt {
             Some(c) => {
                 let meta = BlockMeta {
@@ -401,6 +408,10 @@ impl PartReader {
             let mut out = self.out.lock().unwrap_or_else(PoisonError::into_inner);
             out.blocks = std::mem::take(&mut self.blocks);
             out.whole = *self.whole.finalize().as_bytes();
+            out.content = match &self.crypt {
+                Some(_) => *self.content.finalize().as_bytes(),
+                None => out.whole,
+            };
             out.read = self.produced;
         }
         if let Some(stats) = &self.buffer_stats {

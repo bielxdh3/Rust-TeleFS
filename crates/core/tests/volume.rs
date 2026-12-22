@@ -1028,7 +1028,8 @@ async fn live_files_are_never_purged() {
 async fn parts_shared_with_a_live_file_are_not_deleted_remotely() {
     let fx = Fx::new(1024, 1 << 20);
     fx.put_file("/a", &pattern(100)).await;
-    fx.put_file("/b", &pattern(100)).await;
+    // different bytes, so that /b first has a part of its own
+    fx.put_file("/b", &[7; 100]).await;
     fx.upload_all().await;
     let (a, b) = (fx.vol.stat("/a").unwrap().id, fx.vol.stat("/b").unwrap().id);
     // make b reference a's remote part, as a future copy-on-write copy would
@@ -2571,7 +2572,8 @@ async fn the_uploader_syncs_each_file_once_off_the_write_path() {
     let fx = Fx::new(1 << 20, 1 << 24);
     for i in 0..4 {
         let h = fx.vol.create(&format!("/f{i}")).unwrap();
-        fx.vol.write(h, 0, &pattern(1000)).await.unwrap();
+        // different bytes per file: identical ones would be one upload and three references
+        fx.vol.write(h, 0, &[i; 1000]).await.unwrap();
         fx.vol.close(h).unwrap();
     }
     let before = fx.vol.sync_counters();

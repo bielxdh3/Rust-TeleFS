@@ -30,9 +30,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (15, include_str!("schema_v15.sql")),
     (16, include_str!("schema_v16.sql")),
     (18, include_str!("schema_v18.sql")),
+    (19, include_str!("schema_v19.sql")),
 ];
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 18;
+pub const CURRENT_SCHEMA_VERSION: u32 = 19;
 
 #[derive(Clone)]
 pub struct Db {
@@ -276,7 +277,7 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
     {
         let mut statement = connection.prepare(
             "SELECT id, node, version, idx, offset, len, hash, remote_ref,
-                    block_size, block_hashes, overhead, seal_version
+                    block_size, block_hashes, overhead, seal_version, seal_node
              FROM parts WHERE state = 'live' ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -299,6 +300,11 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
             if seal >= 0 {
                 hasher.update(b"S");
                 hash_i64(&mut hasher, seal);
+            }
+            let seal_node: i64 = row.get(12)?;
+            if seal_node >= 0 {
+                hasher.update(b"N");
+                hash_i64(&mut hasher, seal_node);
             }
         }
     }
@@ -384,7 +390,7 @@ mod tests {
         let db = Db::open(&dir.path().join("pause-v18.db")).unwrap();
         db.with(|c| {
             let (version, paused_column): (u32, i64) = c.query_row(
-                "SELECT (SELECT MAX(version) FROM schema_migrations),
+                "SELECT (SELECT version FROM schema_migrations WHERE version = 18),
                         (SELECT COUNT(*) FROM pragma_table_info('upload_jobs') WHERE name = 'paused')",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
