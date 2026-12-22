@@ -980,7 +980,7 @@ fn core_err(e: CoreError) -> ErrorBody {
         ErrorKind::BadPassword | ErrorKind::KeyUnavailable => ErrorCode::Locked,
         ErrorKind::InvalidName => ErrorCode::BadRequest,
         ErrorKind::TooLarge => ErrorCode::TooLarge,
-        ErrorKind::SourceChanged => ErrorCode::Conflict,
+        ErrorKind::SourceChanged | ErrorKind::ReadOnly => ErrorCode::Conflict,
         _ => ErrorCode::Internal,
     };
     err(code, e.to_string())
@@ -1459,6 +1459,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let Some(cancel) = run.cancel.clone() else {
                 continue;
             };
+            snap.volume.set_write_blocked(false);
             let id = lock(&d.rec).id.clone();
             run.tasks = self.spawn_background(
                 &id,
@@ -2102,6 +2103,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume
             .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
             .map_err(core_err)?;
+        // An edit held in RAM could be stranded there by a rejected login.
+        volume.set_write_blocked(local_startup_mount && ram_buffer);
         let mounter = self.mounter.clone();
         let (vol2, opts) = (volume.clone(), rec.options.clone());
         let mount = tokio::task::spawn_blocking(move || mounter.mount(vol2, &opts))

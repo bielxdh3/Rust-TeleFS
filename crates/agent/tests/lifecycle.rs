@@ -5565,3 +5565,48 @@ async fn large_files_upload_two_at_a_time_and_let_small_files_pass() {
     settled(&fx.agent, &drive.id).await;
     fx.agent.shutdown().await;
 }
+
+/// With the RAM write buffer an edit made before the login is confirmed could be stranded in
+/// memory by a rejection, so the provisional mount takes none.
+#[tokio::test]
+async fn a_provisional_ram_mount_is_read_only_until_the_session_is_confirmed() {
+    let (fx, _) = restart_with_an_unanswered_session_check().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+
+    let written = async {
+        let h = volume.create("/during.txt")?;
+        volume.write(h, 0, b"typed before the answer").await?;
+        volume.close(h)
+    }
+    .await;
+    assert!(written.is_err(), "a provisional RAM mount accepted a write");
+    assert!(volume.mkdir("/folder").is_err());
+    assert!(volume.rename("/pending.txt", "/moved.txt", false).is_err());
+    assert!(volume.delete("/pending.txt").is_err());
+    assert_eq!(volume.memory_staging_stats().0, 0);
+
+    fx.transport.set_authorized(false);
+    eventually("the login to be rejected", || async {
+        ok(&fx.agent, RequestBody::AuthStatus).await == ResponseBody::Auth(AuthInfo::LoggedOut)
+    })
+    .await;
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives[0].state, DriveState::Stopped);
+    assert_eq!(volume.memory_staging_stats().0, 0);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_provisional_ram_mount_takes_writes_once_the_session_is_confirmed() {
+    let (fx, id) = restart_with_an_unanswered_session_check().await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    eventually("the login to be confirmed", || async {
+        ok(&fx.agent, RequestBody::AuthStatus).await == ResponseBody::Auth(AuthInfo::LoggedIn)
+    })
+    .await;
+    write_file(&volume, "/after.txt", b"typed after the answer").await;
+    settled(&fx.agent, &id).await;
+    fx.agent.shutdown().await;
+}

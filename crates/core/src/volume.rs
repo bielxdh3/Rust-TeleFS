@@ -21,7 +21,7 @@ use crate::stream::{CryptCtx, NodeState, PartReader, WriteBufferStats};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -352,6 +352,8 @@ struct Inner<S> {
     upload_bytes: Semaphore,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
+    /// See [`Volume::set_write_blocked`].
+    write_blocked: AtomicBool,
     /// Part streams currently inside the remote backend call.
     active_upload_parts: AtomicU64,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
@@ -630,6 +632,7 @@ impl<S: RemoteStorage> Volume<S> {
                 upload_slots: Semaphore::new(max_remote_concurrency),
                 upload_bytes: Semaphore::new(max_upload_bytes),
                 max_upload_parts,
+                write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
                 recent_runs: Mutex::default(),
                 cfg,
@@ -673,7 +676,21 @@ impl<S: RemoteStorage> Volume<S> {
 
     // ----- namespace -----
 
+    /// Refuse (or accept again) every change to files and folders. Reads and uploads of what is
+    /// already queued are not affected.
+    pub fn set_write_blocked(&self, blocked: bool) {
+        self.inner.write_blocked.store(blocked, Ordering::SeqCst);
+    }
+
+    pub(crate) fn require_writable(&self) -> Result<()> {
+        if self.inner.write_blocked.load(Ordering::SeqCst) {
+            return Err(CoreError::ReadOnly);
+        }
+        Ok(())
+    }
+
     pub fn mkdir(&self, path: &str) -> Result<Node> {
+        self.require_writable()?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
         self.inner.catalog.mkdir(parent.id, &name)
     }
@@ -725,6 +742,7 @@ impl<S: RemoteStorage> Volume<S> {
         modified: Option<i64>,
         accessed: Option<i64>,
     ) -> Result<()> {
+        self.require_writable()?;
         self.inner
             .catalog
             .set_times(self.node_of(h)?, created, modified, accessed)
@@ -732,6 +750,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Store the read-only attribute (enforcement is up to the caller).
     pub fn set_readonly(&self, h: Handle, readonly: bool) -> Result<()> {
+        self.require_writable()?;
         self.inner.catalog.set_readonly(self.node_of(h)?, readonly)
     }
 
@@ -742,6 +761,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Move/rename. A RAM-staged source is persisted before it replaces an existing file, so a
     /// local persistence failure leaves the old destination untouched.
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<Node> {
+        self.require_writable()?;
         let node = self.resolve(from)?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
         let replacing_file = if replace && node.kind == NodeKind::File {
@@ -786,6 +806,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Delete a file or an empty directory (logical tombstone).
     pub fn delete(&self, path: &str) -> Result<()> {
+        self.require_writable()?;
         let node = self.resolve(path)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
@@ -825,6 +846,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Create a new empty file and open it.
     pub fn create(&self, path: &str) -> Result<Handle> {
+        self.require_writable()?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
         let node = self.inner.catalog.create(parent.id, &name)?;
         Ok(self.new_handle(node.id))
@@ -1025,6 +1047,7 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
+        self.require_writable()?;
         self.ensure_not_quiesced()?;
         let id = self.node_of(h)?;
         offset
@@ -1117,6 +1140,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Set the file length (extending with zeros or discarding the tail).
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
+        self.require_writable()?;
         let id = self.node_of(h)?;
         self.truncate_node(id, len, false).await
     }
@@ -2466,6 +2490,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Decide about recovered unverified data: `keep` queues it for upload; otherwise it is
     /// discarded and the file goes back to its published content (empty if never published).
     pub fn resolve_unverified(&self, path: &str, keep: bool) -> Result<()> {
+        self.require_writable()?;
         let node = self.resolve(path)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);

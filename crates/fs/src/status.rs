@@ -11,6 +11,7 @@ pub const OBJECT_NAME_INVALID: NtStatus = 0xC000_0033u32 as i32;
 pub const OBJECT_NAME_NOT_FOUND: NtStatus = 0xC000_0034u32 as i32;
 pub const OBJECT_NAME_COLLISION: NtStatus = 0xC000_0035u32 as i32;
 pub const OBJECT_PATH_NOT_FOUND: NtStatus = 0xC000_003Au32 as i32;
+pub const MEDIA_WRITE_PROTECTED: NtStatus = 0xC000_00A2u32 as i32;
 pub const DISK_FULL: NtStatus = 0xC000_007Fu32 as i32;
 pub const DEVICE_NOT_READY: NtStatus = 0xC000_00A3u32 as i32;
 pub const FILE_IS_A_DIRECTORY: NtStatus = 0xC000_00BAu32 as i32;
@@ -27,7 +28,7 @@ pub const WRONG_PASSWORD: NtStatus = 0xC000_006Au32 as i32;
 pub const FILE_TOO_LARGE: NtStatus = 0xC000_0904u32 as i32;
 
 /// Every `ErrorKind`, so tests can prove the table is total.
-pub const ALL_KINDS: [ErrorKind; 21] = [
+pub const ALL_KINDS: [ErrorKind; 22] = [
     ErrorKind::NotFound,
     ErrorKind::AlreadyExists,
     ErrorKind::InvalidName,
@@ -49,6 +50,7 @@ pub const ALL_KINDS: [ErrorKind; 21] = [
     ErrorKind::KeyUnavailable,
     ErrorKind::TooLarge,
     ErrorKind::SourceChanged,
+    ErrorKind::ReadOnly,
 ];
 
 pub fn status_of(kind: ErrorKind) -> NtStatus {
@@ -60,6 +62,7 @@ pub fn status_of(kind: ErrorKind) -> NtStatus {
         ErrorKind::IsADirectory => FILE_IS_A_DIRECTORY,
         ErrorKind::NotADirectory => NOT_A_DIRECTORY,
         ErrorKind::NoSpace => DISK_FULL,
+        ErrorKind::ReadOnly => MEDIA_WRITE_PROTECTED,
         ErrorKind::Integrity => FILE_CORRUPT_ERROR,
         // Network/flood problems: the application sees ERROR_NOT_READY and may retry.
         ErrorKind::StorageTransient => DEVICE_NOT_READY,

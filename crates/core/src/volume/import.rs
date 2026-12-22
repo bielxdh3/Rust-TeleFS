@@ -121,6 +121,7 @@ impl<S: RemoteStorage> Volume<S> {
         dest: &str,
         opts: &ImportOptions,
     ) -> Result<ImportReport> {
+        self.require_writable()?;
         let file = File::open(src)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -164,6 +165,7 @@ impl<S: RemoteStorage> Volume<S> {
         dest: &str,
         opts: &ImportOptions,
     ) -> Result<ImportReport> {
+        self.require_writable()?;
         let mut total = ImportReport::default();
         match self.mkdir(dest) {
             Ok(_) | Err(CoreError::AlreadyExists) => {}
