@@ -5449,3 +5449,41 @@ async fn removing_after_only_reading_files_succeeds_but_a_rename_is_refused() {
         fx.agent.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn removing_an_import_leaves_a_colliding_user_folder_and_the_drive_mountable() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Reference group");
+    let root = format!("/Canais/Reference group ({})", dialog.id);
+    let mine = format!("{root}/mine.txt");
+    volume.mkdir("/Canais").unwrap();
+    volume.mkdir(&root).unwrap();
+    volume.close(volume.create(&mine).unwrap()).unwrap();
+
+    // removed while mounted, then removed while stopped and mounted again
+    for stopped in [false, true] {
+        ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+        if stopped {
+            ok(
+                &fx.agent,
+                RequestBody::Unmount {
+                    drive: drive.id.clone(),
+                },
+            )
+            .await;
+        }
+        ok(
+            &fx.agent,
+            RequestBody::RemoveImportedChat { chat_id: dialog.id },
+        )
+        .await;
+    }
+    mount(&fx.agent, &drive.id).await;
+
+    let remounted = fx.mounter.mounted.lock().unwrap()[1].1.clone();
+    assert!(remounted.stat(&mine).is_ok(), "the user's folder was lost");
+    fx.agent.shutdown().await;
+}

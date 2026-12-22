@@ -623,7 +623,7 @@ impl Catalog {
         let root = VPath::parse(root)?;
         let root_node = match self.db.with(|c| resolve(c, &root)) {
             Ok(node) => node,
-            Err(CoreError::NotFound) => return Ok(()),
+            Err(CoreError::NotFound | CoreError::NotADirectory) => return Ok(()),
             Err(error) => return Err(error),
         };
         self.db.tx(|c| {
@@ -633,9 +633,7 @@ impl Catalog {
                 |row| row.get(0),
             )?;
             if !managed {
-                return Err(CoreError::InvalidMove(
-                    "path is not a read-only remote view",
-                ));
+                return Ok(()); // the person's own folder or file: nothing of ours is there
             }
             let descendants = remote_view_descendants(c, root_node.id)?;
             for (id, _) in &descendants {
