@@ -219,6 +219,31 @@ impl Catalog {
         self.db.with(|c| get(c, id))
     }
 
+    /// Identity of a node that is the same on every PC sharing the drive (node ids are not).
+    pub fn uid(&self, id: NodeId) -> Result<String> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT uid FROM nodes WHERE id = ?1 AND deleted = 0",
+                [id as i64],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(CoreError::NotFound)
+        })
+    }
+
+    pub fn by_uid(&self, uid: &str) -> Result<Node> {
+        self.db.with(|c| {
+            c.query_row(
+                &format!("SELECT {COLS} FROM nodes WHERE uid = ?1 AND deleted = 0"),
+                [uid],
+                row_node,
+            )
+            .optional()?
+            .ok_or(CoreError::NotFound)
+        })
+    }
+
     pub fn lookup(&self, parent: NodeId, name: &str) -> Result<Node> {
         self.db
             .with(|c| find(c, parent, name)?.ok_or(CoreError::NotFound))

@@ -31,9 +31,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (16, include_str!("schema_v16.sql")),
     (18, include_str!("schema_v18.sql")),
     (19, include_str!("schema_v19.sql")),
+    (20, include_str!("schema_v20.sql")),
 ];
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 19;
+pub const CURRENT_SCHEMA_VERSION: u32 = 20;
 
 #[derive(Clone)]
 pub struct Db {
@@ -400,6 +401,36 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn two_copies_of_a_shared_catalog_derive_the_same_node_uids() {
+        let upgraded_uids = || -> Vec<String> {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let old: Vec<_> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 19).collect();
+            migrate_with(&mut conn, &old, 19).unwrap();
+            conn.execute_batch(
+                "INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime)
+                 VALUES (2, 1, 'f', 'F', 1, 0, 5000), (3, 1, 'g', 'G', 1, 0, 5000);",
+            )
+            .unwrap();
+            migrate(&mut conn).unwrap();
+            conn.prepare("SELECT uid FROM nodes ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        let first = upgraded_uids();
+
+        assert_eq!(first, upgraded_uids());
+        assert_eq!(
+            first.iter().collect::<HashSet<_>>().len(),
+            3,
+            "root and both files stay distinct"
+        );
     }
 
     #[test]
