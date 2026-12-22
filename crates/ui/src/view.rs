@@ -2403,6 +2403,10 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     });
 }
 
+/// Window height the log leaves to the top bar and its own card heading.
+const LOG_CHROME: f32 = 260.0;
+const LOG_MIN_HEIGHT: f32 = 360.0;
+
 fn theme_label(theme: ThemeChoice) -> &'static str {
     match theme {
         ThemeChoice::System => "System",
@@ -2515,14 +2519,31 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             "The agent returns at most 200 recent lines. Secrets are redacted by the agent before they reach this window.",
         );
         ui.add_space(theme::space::S);
-        egui::ScrollArea::vertical().max_height(340.0).stick_to_bottom(true).show(ui, |ui| {
-            if model.logs.is_empty() {
-                widgets::muted(ui, "No log lines loaded. Select Refresh to request diagnostics from the agent.");
-            } else {
-                for line in &model.logs {
-                    ui.label(RichText::new(short_error(line)).font(FontId::monospace(12.5)));
-                }
-            }
+        let log = ui.scope(|ui| {
+            // Sized from the window, not from what is left of the page: the page itself
+            // scrolls, so the space left under the cards above can be a couple of lines.
+            let height = (ui.ctx().content_rect().height() - LOG_CHROME).max(LOG_MIN_HEIGHT);
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if model.logs.is_empty() {
+                        widgets::muted(ui, "No log lines loaded. Select Refresh to request diagnostics from the agent.");
+                    } else {
+                        for line in &model.logs {
+                            let line: String = line.chars().filter(|c| !c.is_control()).collect();
+                            ui.add(
+                                egui::Label::new(RichText::new(line).font(FontId::monospace(12.5)))
+                                    .wrap(),
+                            );
+                        }
+                    }
+                });
+        });
+        log.response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::accesskit::Role::Group, true, tr("Agent log lines"))
         });
     });
 }
@@ -4802,6 +4823,27 @@ mod tests {
     fn pt(mut state: TestUi) -> TestUi {
         state.model.prefs.lang = Some(crate::i18n::Lang::PtBr);
         state
+    }
+
+    #[test]
+    fn the_agent_log_fills_the_window_and_wraps_long_lines() {
+        let long = format!("{}END", "word ".repeat(80));
+        for width in [860.0, 1_280.0] {
+            let mut heights = Vec::new();
+            for window in [700.0, 1_300.0] {
+                let mut state = logged_in_ui();
+                state.model.page = Page::About;
+                state.model.logs = vec![long.clone(); 40];
+                let harness = harness_for(state, vec2(width, window));
+                let panel = harness.get_by_label("Agent log lines").rect();
+                heights.push(panel.height());
+                let line = harness.query_all_by_label(&long).next();
+                let line = line.expect("the whole line is shown").rect();
+                assert!(line.right() <= width, "line cut at {width}: {line:?}");
+            }
+            assert!(heights[0] >= 360.0, "tiny log at {width}: {heights:?}");
+            assert!(heights[1] >= heights[0] + 400.0, "fixed log: {heights:?}");
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ pub static PT_B: &[(&str, &str)] = &[
         "A versão da publicação é obrigatória.",
     ),
     ("Settings", "Configurações"),
+    ("Agent log lines", "Linhas do log do agente"),
     (
         "Choose how TeleFS starts and how the window looks and behaves.",
         "Escolha como o TeleFS inicia e como a janela se parece e se comporta.",
