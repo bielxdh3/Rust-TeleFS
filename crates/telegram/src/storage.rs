@@ -1115,6 +1115,10 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         self.inner.cfg.upload_parallelism.max(1)
     }
 
+    fn upload_chunk_size(&self) -> u64 {
+        PART_SIZE
+    }
+
     fn max_upload_chunk_window(&self) -> usize {
         crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT
     }

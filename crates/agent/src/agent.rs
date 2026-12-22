@@ -630,7 +630,7 @@ impl<T: Transport> SnapCtx<T> {
             .set_snapshot_floor(Some(0))
             .map_err(|e| e.to_string())?;
         self.volume
-            .run_uploads(2)
+            .run_uploads(UPLOAD_JOBS)
             .await
             .map_err(|e| e.to_string())?;
         let stats = self.volume.stats().map_err(|e| e.to_string())?;
@@ -881,6 +881,9 @@ struct ImportJob {
     info: Mutex<ImportInfo>,
     cancel: CancellationToken,
 }
+
+/// Queued files one drive uploads at once (the volume's `max_remote_concurrency`).
+const UPLOAD_JOBS: usize = 8;
 
 /// Finished imports kept for `ImportStatus`.
 const KEPT_IMPORTS: usize = 32;
@@ -2182,7 +2185,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     () = c.cancelled() => return,
                     () = tokio::time::sleep(tick) => {}
                 }
-                if let Err(e) = vol.run_uploads_cancellable(2, &c).await {
+                if let Err(e) = vol.run_uploads_cancellable(UPLOAD_JOBS, &c).await {
                     tracing::warn!("uploads on {id_s}: {e}");
                 }
                 if let Err(e) = vol.process_deletions(16).await {
@@ -2343,7 +2346,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 let drain_vol = vol.clone();
                 let drain_token = token.clone();
                 let mut drain = tokio::spawn(async move {
-                    let _ = drain_vol.run_uploads_cancellable(2, &drain_token).await;
+                    let _ = drain_vol
+                        .run_uploads_cancellable(UPLOAD_JOBS, &drain_token)
+                        .await;
                 });
                 let mut kept = None;
                 if tokio::time::timeout(budget, &mut drain).await.is_err() {
@@ -2370,7 +2375,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     let upload_budget = deadline
                         .saturating_duration_since(Instant::now())
                         .min(Duration::from_millis(500));
-                    let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
+                    let _ = tokio::time::timeout(upload_budget, vol.run_uploads(UPLOAD_JOBS)).await;
                 }
                 let volume = vol.clone();
                 let spill =

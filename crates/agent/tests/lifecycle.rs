@@ -5494,3 +5494,74 @@ async fn removing_after_only_reading_files_succeeds_but_a_rename_is_refused() {
         fx.agent.shutdown().await;
     }
 }
+
+/// Real `TelegramStorage` limits (the agent's own): many small files must publish side by side,
+/// also when they arrive after the uploader already started on the first one.
+#[tokio::test]
+async fn many_small_files_upload_side_by_side_with_telegram_limits() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "small files", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    hold_uploads(&fx.transport);
+    fx.transport.open_gate("save_file_part");
+
+    write_file(&volume, "/first.txt", b"first").await;
+    eventually("the first file to reach Telegram", || async {
+        fx.transport.in_flight("send_document") == 1
+    })
+    .await;
+    for i in 0..32 {
+        write_file(&volume, &format!("/small-{i}.txt"), b"tiny").await;
+    }
+    let widened = tokio::time::timeout(Duration::from_secs(10), async {
+        while fx.transport.in_flight("send_document") < 8 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok();
+    let in_flight = fx.transport.in_flight("send_document");
+
+    release_uploads(&fx.transport);
+    settled(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+    assert!(
+        widened,
+        "only {in_flight} small files were being published at once"
+    );
+}
+
+/// Files that fill a whole chunk window stay two at a time, and do not keep small ones waiting.
+#[tokio::test]
+async fn large_files_upload_two_at_a_time_and_let_small_files_pass() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "mixed files", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    hold_uploads(&fx.transport);
+    fx.transport.open_gate("save_file_part");
+
+    let large = vec![0x42; 16 << 20];
+    for i in 0..4 {
+        write_file(&volume, &format!("/large-{i}.bin"), &large).await;
+    }
+    eventually("two large files to reach Telegram", || async {
+        fx.transport.in_flight("send_document") >= 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.transport.in_flight("send_document"), 2);
+
+    for i in 0..16 {
+        write_file(&volume, &format!("/small-{i}.txt"), b"tiny").await;
+    }
+    eventually("small files to fill the other slots", || async {
+        fx.transport.in_flight("send_document") == 8
+    })
+    .await;
+
+    release_uploads(&fx.transport);
+    settled(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+}

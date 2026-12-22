@@ -73,6 +73,11 @@ pub trait RemoteStorage: Send + Sync + 'static {
         1
     }
 
+    /// Bytes one upload chunk request carries. The default sends a part as a single request.
+    fn upload_chunk_size(&self) -> u64 {
+        u64::MAX
+    }
+
     /// Backend-wide upload chunk window. Backends without a shared request window leave the
     /// limit to `VolumeConfig::max_remote_concurrency`.
     fn max_upload_chunk_window(&self) -> usize {
