@@ -3,7 +3,7 @@
 pub static PT_B: &[(&str, &str)] = &[
     (
         "A release version is required.",
-        "A versÃ£o da publicaÃ§Ã£o Ã© obrigatÃ³ria.",
+        "A versão da publicação é obrigatória.",
     ),
     ("Settings", "Configurações"),
     (

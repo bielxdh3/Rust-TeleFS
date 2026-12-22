@@ -5,8 +5,10 @@ use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use ureq::tls::{RootCerts, TlsConfig};
 
 pub const PRODUCT_NAME: &str = "TeleFS";
 pub const INSTALL_DIR_COMPONENTS: [&str; 2] = ["Programs", PRODUCT_NAME];
@@ -87,6 +89,14 @@ impl Default for GithubReleaseHttp {
             .https_only(true)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(60)))
+            .tls_config(
+                TlsConfig::builder()
+                    .root_certs(RootCerts::PlatformVerifier)
+                    .unversioned_rustls_crypto_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .build(),
+            )
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),

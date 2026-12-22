@@ -281,6 +281,18 @@ mod tests {
         }
     }
 
+    /// UTF-8 read as Latin-1 turns every accented letter into "Ã" plus a C1/symbol byte.
+    #[test]
+    fn no_portuguese_text_is_double_encoded() {
+        for (en, pt) in pt_entries() {
+            let broken = pt
+                .chars()
+                .zip(pt.chars().skip(1))
+                .any(|(a, b)| a == 'Ã' && ('\u{80}'..='\u{bf}').contains(&b));
+            assert!(!broken, "double-encoded translation for {en:?}: {pt}");
+        }
+    }
+
     #[test]
     fn windows_portuguese_variants_select_pt_br() {
         assert_eq!(Lang::for_windows_langid(0x0416), Lang::PtBr); // Brazil

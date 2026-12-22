@@ -311,11 +311,11 @@ pub static PT_A: &[(&str, &str)] = &[
     ("View upload progress", "Ver progresso dos envios"),
     (
         "upload node must be nonzero",
-        "o identificador do nÃ³ do envio deve ser diferente de zero",
+        "o identificador do nó do envio deve ser diferente de zero",
     ),
     (
         "upload cancellation requires a node and publication identity",
-        "o cancelamento do envio exige a identidade do nÃ³ e da publicaÃ§Ã£o",
+        "o cancelamento do envio exige a identidade do nó e da publicação",
     ),
     (
         "Only a queued or sending upload can be cancelled.",
