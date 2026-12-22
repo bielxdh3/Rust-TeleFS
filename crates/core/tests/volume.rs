@@ -87,6 +87,49 @@ async fn remote_view_files_stream_without_upload_and_refuse_mutation() {
 }
 
 #[tokio::test]
+async fn a_refresh_to_another_document_never_feeds_it_to_an_open_handle() {
+    let fx = Fx::new(1024, 1 << 20);
+    let mut remotes = Vec::new();
+    for bytes in [b"AAAAAAAA", b"BBBBBBBB"] {
+        let remote = fx
+            .storage
+            .put_part(8, std::io::Cursor::new(bytes.to_vec()))
+            .await
+            .unwrap();
+        remotes.push(remote);
+    }
+    let refresh = |remote: &RemoteRef| {
+        fx.vol
+            .replace_readonly_remote_tree(
+                "/Archive",
+                &[],
+                &[RemoteViewFile {
+                    path: "notes.txt".into(),
+                    size: 8,
+                    remote: remote.clone(),
+                }],
+            )
+            .unwrap();
+    };
+
+    refresh(&remotes[0]);
+    let old = fx.vol.open_file("/Archive/notes.txt").unwrap();
+    assert_eq!(fx.vol.read(old, 0, 4).await.unwrap(), b"AAAA");
+    let first = fx.vol.stat("/Archive/notes.txt").unwrap().id;
+
+    // an unchanged document keeps its node and its handles
+    refresh(&remotes[0]);
+    assert_eq!(fx.vol.stat("/Archive/notes.txt").unwrap().id, first);
+    assert_eq!(fx.vol.read(old, 4, 4).await.unwrap(), b"AAAA");
+
+    refresh(&remotes[1]);
+    assert_eq!(kind(fx.vol.read(old, 4, 4).await), ErrorKind::NotFound);
+    assert_ne!(fx.vol.stat("/Archive/notes.txt").unwrap().id, first);
+    let new = fx.vol.open_file("/Archive/notes.txt").unwrap();
+    assert_eq!(fx.vol.read(new, 0, 8).await.unwrap(), b"BBBBBBBB");
+}
+
+#[tokio::test]
 async fn deleting_a_parent_detaches_remote_views_without_deleting_the_remote_file() {
     let fx = Fx::new(1024, 1 << 20);
     let bytes = b"kept in the selected Telegram channel";

@@ -552,15 +552,28 @@ impl Catalog {
                         return Err(CoreError::AlreadyExists);
                     }
                     Some(node) => {
-                        let is_remote: bool = c.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM remote_view_files WHERE node = ?1)",
-                            [node.id as i64],
-                            |row| row.get(0),
-                        )?;
-                        if !is_remote {
+                        let current: Option<String> = c
+                            .query_row(
+                                "SELECT remote_ref FROM remote_view_files WHERE node = ?1",
+                                [node.id as i64],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        let Some(current) = current else {
                             return Err(CoreError::AlreadyExists);
+                        };
+                        if current == file.remote.0 && node.size == file.size {
+                            node
+                        } else {
+                            // Another document behind the same name is another file: open
+                            // handles must fail rather than splice the two together.
+                            c.execute(
+                                "DELETE FROM remote_view_files WHERE node = ?1",
+                                [node.id as i64],
+                            )?;
+                            tombstone(c, node.id)?;
+                            create(c, parent, name)?
                         }
-                        node
                     }
                     None => create(c, parent, name)?,
                 };
@@ -569,8 +582,7 @@ impl Catalog {
                     (file.size as i64, node.id as i64),
                 )?;
                 c.execute(
-                    "INSERT INTO remote_view_files(node, remote_ref) VALUES (?1, ?2)
-                     ON CONFLICT(node) DO UPDATE SET remote_ref = excluded.remote_ref",
+                    "INSERT OR IGNORE INTO remote_view_files(node, remote_ref) VALUES (?1, ?2)",
                     (node.id as i64, &file.remote.0),
                 )?;
                 desired_files.insert(node.id);
