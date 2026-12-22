@@ -1493,6 +1493,108 @@ async fn startup_retries_after_the_first_authorization_call_gets_no_reply() {
     assert_eq!(transport.main_stalls(), 1);
 }
 
+/// A drive with queued, unsent data, restarted while the session check stalls and then keeps
+/// failing for a while, so the auto-mount stays provisional until Telegram answers.
+async fn restart_with_an_unanswered_session_check() -> (Fx, String) {
+    let mut fx = fixture(fast(), true).await;
+    let mut options = opts("X:");
+    options.auto_mount = true;
+    let ResponseBody::Drive(drive) = ok(
+        &fx.agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "Drive".into(),
+            channel: None,
+            options,
+        }),
+    )
+    .await
+    else {
+        panic!()
+    };
+    mount(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+    seed_disk_dirty_file(
+        &fx.paths,
+        &drive.id,
+        "/pending.txt",
+        b"not sent yet",
+        1 << 20,
+    )
+    .await;
+
+    fx.transport.never_answer_next_call("is_authorized");
+    fx.transport
+        .fail_next("is_authorized", 5, TgError::Io("no network".into()));
+    (fx.agent, fx.mounter) = build(&fx.paths, &fx.transport, fast());
+    tokio::time::pause();
+    let startup_agent = fx.agent.clone();
+    let startup = tokio::spawn(async move { startup_agent.start().await });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    startup.await.unwrap();
+    tokio::time::resume();
+    assert_eq!(fx.mounter.mounted.lock().unwrap().len(), 1);
+    (fx, drive.id)
+}
+
+fn upload_calls(t: &FakeTransport) -> usize {
+    (t.calls("save_file_part") + t.calls("send_document")) as usize
+}
+
+#[tokio::test]
+async fn a_rejected_session_stops_provisional_mounts_and_keeps_the_queue() {
+    let (fx, id) = restart_with_an_unanswered_session_check().await;
+    fx.transport.set_authorized(false);
+    let uploads_before = upload_calls(&fx.transport);
+
+    eventually("the login to be rejected", || async {
+        ok(&fx.agent, RequestBody::AuthStatus).await == ResponseBody::Auth(AuthInfo::LoggedOut)
+    })
+    .await;
+
+    assert!(
+        fx.mounter.mounted.lock().unwrap()[0]
+            .2
+            .load(Ordering::SeqCst),
+        "the provisional mount must be gone by the time the window shows the login"
+    );
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives[0].state, DriveState::Stopped);
+    assert_eq!(upload_calls(&fx.transport), uploads_before);
+    fx.agent.shutdown().await;
+    fx.mounter.mounted.lock().unwrap().clear();
+    let volume = Volume::open(
+        &fx.paths.drive_dir(&id).join("vol"),
+        Arc::new(MemoryStorage::new()),
+        VolumeConfig::default(),
+    )
+    .unwrap();
+    assert!(volume.stats().unwrap().queue.pending_bytes > 0);
+}
+
+#[tokio::test]
+async fn provisional_mounts_upload_only_after_the_session_is_confirmed() {
+    let (fx, id) = restart_with_an_unanswered_session_check().await;
+    let uploads_before = upload_calls(&fx.transport);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        ok(&fx.agent, RequestBody::AuthStatus).await,
+        ResponseBody::Auth(AuthInfo::Checking)
+    );
+    assert_eq!(upload_calls(&fx.transport), uploads_before);
+
+    settled(&fx.agent, &id).await;
+    assert!(upload_calls(&fx.transport) > uploads_before);
+    assert!(
+        !fx.mounter.mounted.lock().unwrap()[0]
+            .2
+            .load(Ordering::SeqCst)
+    );
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn start_add_mount_write_upload_snapshot_shutdown() {
     let fx = fixture(fast(), true).await;

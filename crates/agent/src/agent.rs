@@ -213,6 +213,9 @@ struct Running<T: Transport> {
     /// Given to the storage; fired only after the final flush (cancelling it earlier would refuse the flush).
     storage_cancel: Option<CancellationToken>,
     tasks: Vec<JoinHandle<()>>,
+    /// Set while the drive was mounted from local data before Telegram confirmed the login:
+    /// its background work has not started, and this is what starts it.
+    provisional: Option<SnapCtx<T>>,
     last_error: Option<String>,
     /// The volume was opened with the RAM write buffer: its unsaved edits may be saved by upload
     /// only, so a stop must never write them to disk.
@@ -1140,6 +1143,7 @@ impl<T: Transport> Running<T> {
             cancel: None,
             storage_cancel: None,
             tasks: Vec::new(),
+            provisional: None,
             last_error: None,
             ram_buffer: false,
             removed: false,
@@ -1415,18 +1419,79 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 Err(e) => {
                     tracing::warn!("session check failed: {e}");
+                    self.stop_provisional_mounts().await;
                     self.end_session_check();
                     return;
                 }
-                Ok(_) => {
+                Ok(AuthState::LoggedIn) => {
                     tracing::info!("Telegram is reachable again; the saved login was checked");
                     break;
+                }
+                Ok(_) => {
+                    tracing::warn!("the saved login was rejected");
+                    self.stop_provisional_mounts().await;
+                    self.end_session_check();
+                    return;
                 }
             }
         }
         if !self.shutting_down.is_cancelled() {
+            self.start_provisional_work().await;
             self.mount_auto_drives(false).await;
             self.end_session_check();
+        }
+    }
+
+    fn all_drives(&self) -> Vec<Arc<Drive<T>>> {
+        lock(&self.drives).values().cloned().collect()
+    }
+
+    /// The login was confirmed: give the drives mounted before that their background work.
+    async fn start_provisional_work(&self) {
+        for d in self.all_drives() {
+            let mut run = d.run.lock().await;
+            let Some(snap) = run.provisional.take() else {
+                continue;
+            };
+            let Some(cancel) = run.cancel.clone() else {
+                continue;
+            };
+            let id = lock(&d.rec).id.clone();
+            run.tasks = self.spawn_background(
+                &id,
+                snap.volume.clone(),
+                snap,
+                cancel,
+                d.snapshot_interval.subscribe(),
+            );
+        }
+    }
+
+    /// The login was rejected: unmount what was mounted before the answer. Queued and staged
+    /// data stays on disk (or, for the RAM buffer, the volume stays open) for after a login.
+    async fn stop_provisional_mounts(&self) {
+        for d in self.all_drives() {
+            if d.run.lock().await.provisional.is_none() {
+                continue;
+            }
+            let stop = loop {
+                match Self::stop_drive(&d, self.timings.shutdown_timeout).await {
+                    Stop::InProgress if !self.shutting_down.is_cancelled() => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    stop => break stop,
+                }
+            };
+            if let Stop::Blocked(message) = stop {
+                // a later, logged-in unmount must be free to upload what is left
+                d.run.lock().await.provisional = None;
+                let id = lock(&d.rec).id.clone();
+                self.emit(Event::Notice {
+                    drive: Some(id),
+                    message,
+                });
+            }
+            self.emit_drive(&d).await;
         }
     }
 
@@ -2057,13 +2122,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             lock: d.snap.clone(),
             routing: d.routing.clone(),
         };
-        let tasks = self.spawn_background(
-            &rec.id,
-            volume.clone(),
-            snap,
-            cancel.clone(),
-            d.snapshot_interval.subscribe(),
-        );
+        let tasks = if local_startup_mount {
+            run.provisional = Some(snap);
+            Vec::new()
+        } else {
+            self.spawn_background(
+                &rec.id,
+                volume.clone(),
+                snap,
+                cancel.clone(),
+                d.snapshot_interval.subscribe(),
+            )
+        };
         run.volume = Some(volume);
         run.ram_buffer = ram_buffer;
         run.storage = Some(storage);
@@ -2260,7 +2330,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .min(Duration::from_millis(500));
             // parts a writer left on the network finish or stop before the RAM writes are saved
             vol.stop_part_uploads(upload_budget).await;
-            if run.ram_buffer {
+            // A drive whose login was never confirmed may hold nothing but queued data that is
+            // already on disk: it stops like a disk-backed one, without sending anything.
+            let on_disk_only = run.provisional.is_some() && vol.memory_staging_stats().0 == 0;
+            if run.ram_buffer && !on_disk_only {
                 // The RAM buffer never reaches the disk: its edits are saved by upload alone, so the
                 // stop waits for the uploads within its budget and otherwise is refused. A drain still
                 // running at the deadline is cancelled, which requeues its jobs; it is kept and awaited
@@ -2292,10 +2365,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 run.last_error = None;
             } else {
-                let upload_budget = deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(500));
-                let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
+                // nothing is sent for a login that was never confirmed: the queue is on disk
+                if run.provisional.is_none() {
+                    let upload_budget = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(500));
+                    let _ = tokio::time::timeout(upload_budget, vol.run_uploads(2)).await;
+                }
                 let volume = vol.clone();
                 let spill =
                     tokio::task::spawn_blocking(move || volume.persist_pending_writes_to_disk())
@@ -2329,6 +2405,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
             run.volume = None;
         }
+        run.provisional = None;
         run.storage = None;
         if let Some(c) = run.storage_cancel.take() {
             c.cancel();
