@@ -59,6 +59,8 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
             label: name.into(),
             cache_limit: 10 * GB,
             read_cache: true,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
             cache_dir: None,
             auto_mount: true,
         },
@@ -433,12 +435,16 @@ impl FakeAgent {
                 drive,
                 cache_limit,
                 read_cache,
+                cache_unlimited,
+                cache_retention,
                 cache_dir,
             } => {
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].options.cache_limit = cache_limit;
                 s.drives[i].options.read_cache = read_cache;
                 s.drives[i].options.cache_dir = cache_dir;
+                s.drives[i].options.cache_unlimited = cache_unlimited;
+                s.drives[i].options.cache_retention = cache_retention;
                 Ok(ResponseBody::Ack)
             }
             SetWriteMode { .. } => Ok(ResponseBody::Ack),

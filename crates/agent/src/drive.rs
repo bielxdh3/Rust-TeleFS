@@ -138,9 +138,15 @@ pub fn volume_config(
     drive_id: &str,
 ) -> telefs_core::volume::VolumeConfig {
     let cache_dir = cache_dir_for_drive(options, root, drive_id);
+    let cache_limit = if options.cache_unlimited {
+        u64::MAX
+    } else {
+        options.cache_limit
+    };
     telefs_core::volume::VolumeConfig {
-        cache_limit: options.cache_limit,
-        staging_limit: Some(staging_limit(options.cache_limit)),
+        cache_limit,
+        staging_limit: Some(staging_limit(cache_limit)),
+        cache_retention: Some(options.cache_retention.duration()),
         read_cache: options.read_cache,
         cache_dir: Some(cache_dir.clone()),
         disk_free_reserve_percent: DISK_FREE_RESERVE_PERCENT,

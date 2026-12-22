@@ -190,6 +190,8 @@ fn opts(mp: &str) -> DriveOptions {
         label: "TeleFS".into(),
         cache_limit: 1 << 30,
         read_cache: true,
+        cache_unlimited: false,
+        cache_retention: Default::default(),
         cache_dir: None,
         auto_mount: false,
     }
@@ -4314,6 +4316,8 @@ async fn a_mounted_drive_rejects_read_cache_changes() {
             drive: d.id.clone(),
             cache_limit: d.options.cache_limit,
             read_cache: false,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
             cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
         })
         .await
@@ -4350,6 +4354,8 @@ async fn a_cache_folder_cannot_change_while_dirty_data_is_local() {
             drive: d.id.clone(),
             cache_limit: d.options.cache_limit,
             read_cache: d.options.read_cache,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
             cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
         })
         .await

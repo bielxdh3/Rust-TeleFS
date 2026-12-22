@@ -1066,7 +1066,12 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
         retries: s.queue.retries,
         obsolete_parts: s.queue.obsolete_parts,
         cache_used: s.cache.used,
-        cache_limit: s.cache.limit,
+        // 0 = no size limit (see `DriveOptions::cache_unlimited`)
+        cache_limit: if s.cache.limit == u64::MAX {
+            0
+        } else {
+            s.cache.limit
+        },
         cache_dirty_bytes: s.cache.dirty_bytes,
         read_cache_bytes: s.storage.read_cache_bytes,
         upload_queue_bytes: s.storage.upload_queue_bytes,
@@ -2075,6 +2080,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let work = tokio::spawn(async move {
             let mut last: Option<TransferInfo> = None;
             let mut last_purge = Instant::now();
+            if let Err(e) = vol.expire_read_cache() {
+                tracing::warn!("read cache retention on {id_s}: {e}");
+            }
             loop {
                 tokio::select! {
                     () = c.cancelled() => return,
@@ -2090,6 +2098,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     last_purge = Instant::now();
                     if let Err(e) = vol.purge_tombstones() {
                         tracing::warn!("purge on {id_s}: {e}");
+                    }
+                    if let Err(e) = vol.expire_read_cache() {
+                        tracing::warn!("read cache retention on {id_s}: {e}");
                     }
                 }
                 if let Ok(s) = vol.stats() {
@@ -3562,6 +3573,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 cache_limit,
                 read_cache,
                 cache_dir,
+                cache_unlimited,
+                cache_retention,
             } => {
                 validate_cache_limit(cache_limit)?;
                 validate_cache_location(cache_dir.as_deref())?;
@@ -3597,6 +3610,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     rec.options.cache_limit = cache_limit;
                     rec.options.read_cache = read_cache;
                     rec.options.cache_dir = cache_dir;
+                    rec.options.cache_unlimited = cache_unlimited;
+                    rec.options.cache_retention = cache_retention;
                 }
                 if let Err(error) = self.save() {
                     lock(&d.rec).options = old_options;

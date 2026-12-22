@@ -244,6 +244,8 @@ pub enum Dialog {
         cache_gb: u32,
         read_cache: bool,
         cache_dir: String,
+        unlimited: bool,
+        retention: telefs_ipc::protocol::CacheRetention,
         error: Option<String>,
     },
     Unlock {
@@ -470,7 +472,7 @@ enum Pending {
     Unmount(DriveId),
     Remove(DriveId),
     ClearCache(DriveId),
-    SetStorage(DriveId, u64, bool, Option<String>),
+    SetStorage(DriveId, Box<telefs_ipc::protocol::DriveOptions>),
     WriteMode(WriteMode, u16, u16),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
@@ -746,7 +748,7 @@ impl Model {
             t.retries += s.retries;
             t.obsolete_parts += s.obsolete_parts;
             t.cache_used += s.cache_used;
-            t.cache_limit += s.cache_limit;
+            t.cache_limit = t.cache_limit.saturating_add(s.cache_limit);
             t.cache_dirty_bytes += s.cache_dirty_bytes;
         }
         t
@@ -1220,6 +1222,8 @@ impl Model {
                         cache_gb: gb,
                         read_cache: d.options.read_cache,
                         cache_dir: d.options.cache_dir.clone().unwrap_or_default(),
+                        unlimited: d.options.cache_unlimited,
+                        retention: d.options.cache_retention,
                         error: None,
                     });
                 }
@@ -1230,6 +1234,8 @@ impl Model {
                     cache_gb,
                     read_cache,
                     cache_dir,
+                    unlimited,
+                    retention,
                     error,
                 }) = &mut self.dialog
                 {
@@ -1249,17 +1255,27 @@ impl Model {
                         }
                     };
                     *error = None;
-                    let (id, limit, enabled) =
-                        (drive.clone(), u64::from(*cache_gb) * forms::GB, *read_cache);
+                    let (id, unlimited, retention) = (drive.clone(), *unlimited, *retention);
+                    let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
+                    let Some(mut options) = self.drive(&id).map(|d| d.options.clone()) else {
+                        return;
+                    };
+                    options.cache_limit = limit;
+                    options.read_cache = enabled;
+                    options.cache_dir = cache_dir.clone();
+                    options.cache_unlimited = unlimited;
+                    options.cache_retention = retention;
                     self.drive_request(
                         &id,
                         RequestBody::SetStorageOptions {
                             drive: id.clone(),
                             cache_limit: limit,
                             read_cache: enabled,
-                            cache_dir: cache_dir.clone(),
+                            cache_dir,
+                            cache_unlimited: unlimited,
+                            cache_retention: retention,
                         },
-                        Pending::SetStorage(id.clone(), limit, enabled, cache_dir),
+                        Pending::SetStorage(id.clone(), Box::new(options)),
                     );
                 }
             }
@@ -2496,11 +2512,9 @@ impl Model {
                         self.unverified.remove(&id);
                         tf!("{} was removed from this PC.", name)
                     }
-                    Pending::SetStorage(_, limit, read_cache, cache_dir) => {
+                    Pending::SetStorage(_, options) => {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
-                            d.options.cache_limit = limit;
-                            d.options.read_cache = read_cache;
-                            d.options.cache_dir = cache_dir;
+                            d.options = *options;
                         }
                         tr("The cache settings apply the next time the drive is mounted.")
                             .into_owned()

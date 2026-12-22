@@ -885,6 +885,20 @@ pub static PT_B: &[(&str, &str)] = &[
         "O cache guarda no disco os arquivos que você já abriu, para não baixar de novo. Ele só cresce conforme você abre arquivos, até esse tamanho. Ele grava no disco: para poupar um SSD, escolha uma pasta num HD ou desligue o cache de leitura em \"Configurar o cache\" do disco.",
     ),
     ("Cache folder", "Pasta do cache"),
+    ("Use a size limit", "Usar um limite de tamanho"),
+    ("Don't use a size limit", "Não usar limite de tamanho"),
+    (
+        "Without a size limit the cache still leaves 10% of the disk free.",
+        "Sem limite de tamanho, o cache ainda deixa 10% do disco livre.",
+    ),
+    (
+        "Delete what hasn't been opened in",
+        "Apagar o que não é aberto há",
+    ),
+    ("days", "dias"),
+    ("weeks", "semanas"),
+    ("months", "meses"),
+    ("{} used, no size limit", "{} em uso, sem limite de tamanho"),
     ("English (US)", "English (US)"),
     ("Português (Brasil)", "Português (Brasil)"),
     (

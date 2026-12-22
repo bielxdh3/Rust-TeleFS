@@ -84,6 +84,8 @@ pub struct VolumeConfig {
     /// Share (percent) of the cache disk that dirty data on disk must leave free; `0` = no
     /// reserve. Needs `free_space`.
     pub disk_free_reserve_percent: u8,
+    /// Drop clean cached files not opened for this long (`None` keeps them until size needs them).
+    pub cache_retention: Option<Duration>,
     /// How to read the free and total bytes of the cache folder's disk.
     pub free_space: Option<FreeSpace>,
     /// RAM shared with the other volumes of the agent. A volume with RAM staging keeps its
@@ -109,6 +111,7 @@ impl Default for VolumeConfig {
             direct_mode: false,
             boot_id: None,
             disk_free_reserve_percent: 0,
+            cache_retention: None,
             free_space: None,
             ram_budget: None,
         }
@@ -2533,6 +2536,20 @@ impl<S: RemoteStorage> Volume<S> {
     /// dropped files are downloaded again on the next read.
     pub fn clear_read_cache(&self) -> Result<u64> {
         self.inner.cache.clear_clean()
+    }
+
+    /// Drop cached files not opened within `cache_retention`; returns the bytes freed.
+    pub fn expire_read_cache(&self) -> Result<u64> {
+        self.expire_read_cache_at(now_ms())
+    }
+
+    /// [`Volume::expire_read_cache`] with the caller's clock (ms since the Unix epoch).
+    pub fn expire_read_cache_at(&self, now_ms: i64) -> Result<u64> {
+        let Some(retention) = self.inner.cfg.cache_retention else {
+            return Ok(0);
+        };
+        let age = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+        self.inner.cache.expire_clean(now_ms.saturating_sub(age))
     }
 
     /// Persist the local-write counters now (they are also saved when the volume is dropped

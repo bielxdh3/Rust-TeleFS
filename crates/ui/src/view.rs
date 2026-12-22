@@ -16,6 +16,7 @@ use crate::{
 use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, vec2};
 use qrcodegen::{QrCode, QrCodeEcc};
 use std::hash::{Hash, Hasher};
+use telefs_ipc::protocol::{CacheRetention, MAX_RETENTION_AMOUNT, RetentionUnit};
 use telefs_ipc::protocol::{
     ChatKind, DriveInfo, DriveState, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
 };
@@ -1014,6 +1015,63 @@ fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 }
 
+/// Size mode, size slider and retention, shared by the add-drive and drive settings dialogs.
+fn cache_limits(
+    ui: &mut egui::Ui,
+    gb: &mut u32,
+    unlimited: &mut bool,
+    retention: &mut CacheRetention,
+) {
+    ui.radio_value(unlimited, false, tr("Use a size limit"));
+    ui.add_enabled_ui(!*unlimited, |ui| {
+        ui.horizontal(|ui| {
+            let label = ui.label(tr("Local cache size"));
+            ui.add(
+                egui::Slider::new(
+                    gb,
+                    *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
+                )
+                .suffix(" GB"),
+            )
+            .labelled_by(label.id);
+        });
+    });
+    ui.radio_value(unlimited, true, tr("Don't use a size limit"));
+    if *unlimited {
+        widgets::small_muted(
+            ui,
+            "Without a size limit the cache still leaves 10% of the disk free.",
+        );
+    }
+    ui.add_space(theme::space::S);
+    ui.horizontal(|ui| {
+        let label = ui.label(tr("Delete what hasn't been opened in"));
+        ui.add(egui::DragValue::new(&mut retention.amount).range(1..=MAX_RETENTION_AMOUNT))
+            .labelled_by(label.id);
+        egui::ComboBox::from_id_salt("cache_retention_unit")
+            .selected_text(tr(unit_name(retention.unit)))
+            .show_ui(ui, |ui| {
+                for unit in [
+                    RetentionUnit::Days,
+                    RetentionUnit::Weeks,
+                    RetentionUnit::Months,
+                ] {
+                    ui.selectable_value(&mut retention.unit, unit, tr(unit_name(unit)));
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
+}
+
+fn unit_name(unit: RetentionUnit) -> &'static str {
+    match unit {
+        RetentionUnit::Days => "days",
+        RetentionUnit::Weeks => "weeks",
+        RetentionUnit::Months => "months",
+    }
+}
+
 fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut Vec<Action>) {
     let id = drive.id.clone();
     let busy = model.is_busy(&Busy::Drive(id.clone()));
@@ -1074,7 +1132,11 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 widgets::small_muted(ui, "LOCAL STAGING CACHE");
                 widgets::meter(
                     ui,
-                    format::ratio(transfer.cache_used, cache_limit),
+                    if drive.options.cache_unlimited {
+                        0.0
+                    } else {
+                        format::ratio(transfer.cache_used, cache_limit)
+                    },
                     widgets::Tone::Accent,
                     240.0,
                     "Local cache usage",
@@ -1083,11 +1145,15 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
             ui.vertical(|ui| {
                 widgets::muted(
                     ui,
-                    tf!(
-                        "{} of {} used",
-                        format::bytes(transfer.cache_used),
-                        format::bytes(cache_limit)
-                    ),
+                    if drive.options.cache_unlimited {
+                        tf!("{} used, no size limit", format::bytes(transfer.cache_used))
+                    } else {
+                        tf!(
+                            "{} of {} used",
+                            format::bytes(transfer.cache_used),
+                            format::bytes(cache_limit)
+                        )
+                    },
                 );
                 if transfer.cache_dirty_bytes > 0 {
                     widgets::small_muted(
@@ -2412,12 +2478,14 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         cache_gb,
                         read_cache,
                         cache_dir,
+                        unlimited,
+                        retention,
                         error,
                         ..
                     } => {
                         widgets::muted(ui, "Choose the maximum local cache size for this drive.");
                         ui.add_space(theme::space::M);
-                        ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text(tr("Local cache size")).suffix(" GB"));
+                        cache_limits(ui, cache_gb, unlimited, retention);
                         widgets::small_muted(ui, CACHE_EXPLAINED);
                         widgets::small_muted(ui, "Dirty data waiting for remote confirmation is never evicted silently.");
                         ui.add_space(theme::space::S);
@@ -2693,17 +2761,12 @@ fn add_drive_dialog(
         }
     }
     ui.add_space(theme::space::S);
-    ui.horizontal(|ui| {
-        let label = ui.label(tr("Local cache size"));
-        ui.add(
-            egui::Slider::new(
-                &mut form.cache_gb,
-                *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
-            )
-            .suffix(" GB"),
-        )
-        .labelled_by(label.id);
-    });
+    cache_limits(
+        ui,
+        &mut form.cache_gb,
+        &mut form.cache_unlimited,
+        &mut form.cache_retention,
+    );
     widgets::small_muted(ui, CACHE_EXPLAINED);
     ui.checkbox(
         &mut form.auto_mount,
@@ -3580,6 +3643,8 @@ mod tests {
                 label: "TeleFS".into(),
                 cache_limit: 1_000_000_000,
                 read_cache: true,
+                cache_unlimited: false,
+                cache_retention: Default::default(),
                 cache_dir: None,
                 auto_mount: false,
             },
@@ -3678,6 +3743,8 @@ mod tests {
                 label: "TeleFS".into(),
                 cache_limit: 1_000_000_000,
                 read_cache: true,
+                cache_unlimited: false,
+                cache_retention: Default::default(),
                 cache_dir: None,
                 auto_mount: false,
             },
@@ -4063,6 +4130,8 @@ mod tests {
                 label: "TeleFS".into(),
                 cache_limit: 10_000_000_000,
                 read_cache: true,
+                cache_unlimited: false,
+                cache_retention: Default::default(),
                 cache_dir: None,
                 auto_mount: true,
             },
@@ -4752,6 +4821,33 @@ mod tests {
         harness.get_by_label("Enable read cache");
         harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size");
         harness.get_by_label("Cache folder");
+    }
+
+    #[test]
+    fn the_cache_can_drop_its_size_limit_and_expire_by_age() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::SpinButton,
+            "Delete what hasn't been opened in",
+        );
+        harness.get_by_label("Use a size limit");
+        let slider = |h: &egui_kittest::Harness<'_, _>| {
+            h.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size")
+                .accesskit_node()
+                .is_disabled()
+        };
+        assert!(!slider(&harness));
+        harness.get_by_label("Don't use a size limit").click();
+        harness.run_steps(4);
+        assert!(slider(&harness), "the slider is greyed out without a limit");
     }
 
     #[test]

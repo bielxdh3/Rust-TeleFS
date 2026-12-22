@@ -71,6 +71,8 @@ fn the_disk_queue_may_use_the_whole_cache_and_leaves_ten_percent_of_the_disk_fre
         label: "TeleFS".into(),
         cache_limit,
         read_cache: true,
+        cache_unlimited: false,
+        cache_retention: Default::default(),
         cache_dir: Some(root.join("cache").to_string_lossy().into_owned()),
         auto_mount: false,
     };

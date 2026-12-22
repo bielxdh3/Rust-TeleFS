@@ -5,6 +5,7 @@ use telefs_ipc::protocol::{
     CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions,
     DriveTransfers, ErrorBody, FolderChannelInfo, ImportedChatInfo, WriteMode,
 };
+use telefs_ipc::protocol::{CacheRetention, RetentionUnit};
 
 const UNIX0: i64 = 1_800_000_000;
 
@@ -40,6 +41,8 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
             label: "TeleFS".into(),
             cache_limit: 10 * GB,
             read_cache: true,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
             cache_dir: None,
             auto_mount: true,
         },
@@ -775,6 +778,21 @@ fn drive_settings_change_the_cache_limit() {
     *cache_gb = 25;
     *read_cache = false;
     *cache_dir = r"D:\TeleFS\cache".into();
+    let weeks = CacheRetention {
+        amount: 2,
+        unit: RetentionUnit::Weeks,
+    };
+    if let Some(Dialog::DriveSettings {
+        unlimited,
+        retention,
+        ..
+    }) = &mut r.c.model.dialog
+    {
+        assert!(!*unlimited);
+        assert_eq!(*retention, CacheRetention::default());
+        *unlimited = true;
+        *retention = weeks;
+    }
     r.act(Action::SubmitDriveSettings);
     assert_eq!(
         r.sent(),
@@ -782,6 +800,8 @@ fn drive_settings_change_the_cache_limit() {
             drive: "d1".into(),
             cache_limit: 25 * GB,
             read_cache: false,
+            cache_unlimited: true,
+            cache_retention: weeks,
             cache_dir: Some(r"D:\TeleFS\cache".into()),
         }]
     );
@@ -791,6 +811,8 @@ fn drive_settings_change_the_cache_limit() {
     );
     assert_eq!(r.m().dialog, None);
     assert_eq!(r.m().drives[0].options.cache_limit, 25 * GB);
+    assert!(r.m().drives[0].options.cache_unlimited);
+    assert_eq!(r.m().drives[0].options.cache_retention, weeks);
     assert!(!r.m().drives[0].options.read_cache);
     assert_eq!(
         r.m().drives[0].options.cache_dir.as_deref(),

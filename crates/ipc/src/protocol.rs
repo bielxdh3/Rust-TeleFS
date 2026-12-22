@@ -104,6 +104,55 @@ pub struct Request {
     pub body: RequestBody,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetentionUnit {
+    Days,
+    Weeks,
+    /// 30 days.
+    Months,
+}
+
+/// Cached files not opened for this long are dropped from the read cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheRetention {
+    pub amount: u16,
+    pub unit: RetentionUnit,
+}
+
+pub const MAX_RETENTION_AMOUNT: u16 = 999;
+
+impl Default for CacheRetention {
+    fn default() -> Self {
+        Self {
+            amount: 30,
+            unit: RetentionUnit::Days,
+        }
+    }
+}
+
+impl CacheRetention {
+    pub fn duration(self) -> std::time::Duration {
+        let days = match self.unit {
+            RetentionUnit::Days => 1,
+            RetentionUnit::Weeks => 7,
+            RetentionUnit::Months => 30,
+        };
+        std::time::Duration::from_secs(u64::from(self.amount) * days * 24 * 3600)
+    }
+
+    fn validate(self) -> Result<(), String> {
+        if (1..=MAX_RETENTION_AMOUNT).contains(&self.amount) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Cache retention must be between 1 and {MAX_RETENTION_AMOUNT}."
+            ))
+        }
+    }
+}
+
 /// Mount options of a drive (a drive = volume + mount point + options).
 fn default_read_cache() -> bool {
     true
@@ -121,6 +170,12 @@ pub struct DriveOptions {
     pub label: String,
     /// Local cache limit in bytes.
     pub cache_limit: u64,
+    /// No size limit: only the disk's free-space reserve bounds the cache. `cache_limit` is
+    /// kept for when a limit is chosen again.
+    #[serde(default)]
+    pub cache_unlimited: bool,
+    #[serde(default)]
+    pub cache_retention: CacheRetention,
     /// Keep downloaded blocks for later reads.
     #[serde(default = "default_read_cache")]
     pub read_cache: bool,
@@ -263,6 +318,10 @@ pub enum RequestBody {
         cache_limit: u64,
         read_cache: bool,
         cache_dir: Option<String>,
+        #[serde(default)]
+        cache_unlimited: bool,
+        #[serde(default)]
+        cache_retention: CacheRetention,
     },
     SetWriteMode {
         mode: WriteMode,
@@ -373,6 +432,7 @@ impl RequestBody {
                 {
                     return Err("Cache limit must be between 1 and 500 GB.".into());
                 }
+                a.options.cache_retention.validate()?;
                 if let Some(path) = &a.options.cache_dir {
                     s("cache folder", path, MAX_STRING)?;
                     if path.trim().is_empty() {
@@ -446,9 +506,11 @@ impl RequestBody {
                 drive,
                 cache_limit,
                 cache_dir,
+                cache_retention,
                 ..
             } => {
                 d(drive)?;
+                cache_retention.validate()?;
                 if !(MIN_CACHE_LIMIT_BYTES..=MAX_CACHE_LIMIT_BYTES).contains(cache_limit) {
                     return Err("Cache limit must be between 1 and 500 GB.".into());
                 }
@@ -1033,6 +1095,8 @@ mod tests {
                     label: "TeleFS".into(),
                     cache_limit: MIN_CACHE_LIMIT_BYTES,
                     read_cache: true,
+                    cache_unlimited: false,
+                    cache_retention: Default::default(),
                     cache_dir: None,
                     auto_mount: false,
                 },
@@ -1265,6 +1329,8 @@ mod wire_tests {
                 label: "L".into(),
                 cache_limit: 1,
                 read_cache: true,
+                cache_unlimited: false,
+                cache_retention: Default::default(),
                 cache_dir: None,
                 auto_mount: true,
             },
