@@ -416,7 +416,6 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Loading files…", "Carregando arquivos…"),
     ("List remote files", "Listar arquivos remotos"),
     ("Removing…", "Removendo…"),
-    ("Remove from this PC", "Remover deste PC"),
     (
         "Telegram is limiting requests right now. Try again in a few minutes.",
         "O Telegram está limitando os pedidos agora. Tente de novo em alguns minutos.",
