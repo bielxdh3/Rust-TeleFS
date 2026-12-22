@@ -447,16 +447,15 @@ impl<S: RemoteStorage> Volume<S> {
                 crypt(upload_id),
             );
             // Every wait below yields to cancellation: the slot, transfer and backoff.
-            let permit = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(CoreError::Cancelled),
-                permit = self
-                    .inner
-                    .uploads
-                    .acquire_many(upload_permit_weight(remote_len)) =>
-                {
-                    permit.map_err(|_| CoreError::Cancelled)?
-                }
+            let Some(permit) = upload_permits(
+                &self.inner.upload_slots,
+                &self.inner.upload_bytes,
+                remote_len,
+                &cancel,
+            )
+            .await?
+            else {
+                return Err(CoreError::Cancelled);
             };
             // Journal only once a slot is held: nothing has left the machine before this.
             self.journal_attempt(

@@ -24,7 +24,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -347,9 +347,10 @@ struct Inner<S> {
     node_cancels: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
     /// Remote reads and deletes.
     remote: Semaphore,
-    /// Bytes of remote part uploads in flight, apart from `remote`: parts take a long time, and
-    /// when they held the same slots a read of any other file waited for whole parts to finish.
-    uploads: Semaphore,
+    /// Number of concurrent remote part calls, apart from `remote` reads and deletes.
+    upload_slots: Semaphore,
+    /// Bytes of remote part uploads in flight, apart from `remote`.
+    upload_bytes: Semaphore,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// Part streams currently inside the remote backend call.
@@ -463,6 +464,27 @@ pub(super) fn upload_permit_weight(remote_len: u64) -> u32 {
     remote_len.clamp(1, u64::from(u32::MAX)) as u32
 }
 
+async fn upload_permits<'a>(
+    slots: &'a Semaphore,
+    bytes: &'a Semaphore,
+    remote_len: u64,
+    cancel: &CancellationToken,
+) -> Result<Option<(SemaphorePermit<'a>, SemaphorePermit<'a>)>> {
+    let slot = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(None),
+        permit = slots.acquire() => permit.map_err(|_| CoreError::Cancelled)?,
+    };
+    let byte_permit = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(None),
+        permit = bytes.acquire_many(upload_permit_weight(remote_len)) => {
+            permit.map_err(|_| CoreError::Cancelled)?
+        }
+    };
+    Ok(Some((slot, byte_permit)))
+}
+
 impl<S: RemoteStorage> Volume<S> {
     /// Open (or create) a volume in `root`, recovering interrupted uploads.
     pub fn open(root: &Path, storage: Arc<S>, cfg: VolumeConfig) -> Result<Self> {
@@ -562,7 +584,8 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        let max_upload_parts = cfg.max_remote_concurrency.max(1).min(
+        let max_remote_concurrency = cfg.max_remote_concurrency.max(1);
+        let max_upload_parts = max_remote_concurrency.min(
             storage
                 .max_upload_chunk_window()
                 .max(1)
@@ -599,8 +622,9 @@ impl<S: RemoteStorage> Volume<S> {
                 write_buffer_stats,
                 queue,
                 storage,
-                remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
-                uploads: Semaphore::new(max_upload_bytes),
+                remote: Semaphore::new(max_remote_concurrency),
+                upload_slots: Semaphore::new(max_remote_concurrency),
+                upload_bytes: Semaphore::new(max_upload_bytes),
                 max_upload_parts,
                 active_upload_parts: AtomicU64::new(0),
                 recent_runs: Mutex::default(),
@@ -1798,14 +1822,18 @@ impl<S: RemoteStorage> Volume<S> {
                 attempt.len + attempt.len.div_ceil(attempt.block_size) * attempt.overhead;
             let remote = {
                 let permit_started = Instant::now();
-                let permit = tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
+                let permit = match upload_permits(
+                    &self.inner.upload_slots,
+                    &self.inner.upload_bytes,
+                    remote_len,
+                    token,
+                )
+                .await?
+                {
+                    Some(permit) => permit,
+                    None => {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
-                    }
-                    permit = self.inner.uploads.acquire_many(upload_permit_weight(remote_len)) => {
-                        permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
                 self.inner
@@ -1986,14 +2014,18 @@ impl<S: RemoteStorage> Volume<S> {
             let was_pending = retry_attempts.contains_key(&idx);
             let was_dispatched = retry_attempts.get(&idx).is_some_and(|a| a.dispatched);
             let remote = {
-                let permit = tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
+                let permit = match upload_permits(
+                    &self.inner.upload_slots,
+                    &self.inner.upload_bytes,
+                    remote_len,
+                    token,
+                )
+                .await?
+                {
+                    Some(permit) => permit,
+                    None => {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
-                    }
-                    permit = self.inner.uploads.acquire_many(upload_permit_weight(remote_len)) => {
-                        permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
                 if token.is_cancelled() {
