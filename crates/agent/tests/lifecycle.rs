@@ -5610,3 +5610,77 @@ async fn a_provisional_ram_mount_takes_writes_once_the_session_is_confirmed() {
     settled(&fx.agent, &id).await;
     fx.agent.shutdown().await;
 }
+
+/// An agent restarted with one auto-mount drive and a saved, still valid login.
+async fn restartable_drive() -> Fx {
+    let mut fx = fixture(fast(), true).await;
+    let mut options = opts("X:");
+    options.auto_mount = true;
+    ok(
+        &fx.agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "Drive".into(),
+            channel: None,
+            options,
+        }),
+    )
+    .await;
+    fx.agent.shutdown().await;
+    (fx.agent, fx.mounter) = build(&fx.paths, &fx.transport, fast());
+    fx
+}
+
+async fn in_flight(t: &FakeTransport, op: &'static str) {
+    eventually(op, || async { t.in_flight(op) == 1 }).await;
+}
+
+/// Signs out while the session check is unanswered; the old session's answer arrives after the
+/// drives were stopped and before Telegram confirmed the sign-out.
+async fn sign_out_across_the_session_check(fx: &Fx) {
+    in_flight(&fx.transport, "is_authorized").await;
+    fx.transport.close_gate("log_out");
+    let agent = fx.agent.clone();
+    let logout = tokio::spawn(async move { agent.handle(RequestBody::AuthLogout).await });
+    in_flight(&fx.transport, "log_out").await;
+    fx.transport.open_gate("is_authorized");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    fx.transport.open_gate("log_out");
+    logout.await.unwrap().unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let mounted = fx.mounter.mounted.lock().unwrap().clone();
+    assert!(
+        mounted.iter().all(|m| m.2.load(Ordering::SeqCst)),
+        "a drive was mounted with the session that was being signed out"
+    );
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives[0].state, DriveState::Stopped);
+    assert_eq!(
+        ok(&fx.agent, RequestBody::AuthStatus).await,
+        ResponseBody::Auth(AuthInfo::LoggedOut)
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_startup_check_finishing_during_logout_mounts_nothing() {
+    let fx = restartable_drive().await;
+    fx.transport.close_gate("is_authorized");
+    let agent = fx.agent.clone();
+    let startup = tokio::spawn(async move { agent.start().await });
+    sign_out_across_the_session_check(&fx).await;
+    startup.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_retried_check_finishing_during_logout_mounts_nothing() {
+    let fx = restartable_drive().await;
+    fx.transport
+        .fail_next("is_authorized", 1, TgError::Io("no network".into()));
+    fx.agent.start().await;
+    // no await since `start` returned: the retry has not run yet
+    fx.transport.close_gate("is_authorized");
+    sign_out_across_the_session_check(&fx).await;
+}

@@ -201,6 +201,19 @@ impl Drop for RequestPermit {
     }
 }
 
+/// How a try at checking the saved login ended.
+enum SessionCheck<'a> {
+    /// Telegram (or the timeout) answered; the auth transition is still held.
+    Answered(
+        tokio::sync::MutexGuard<'a, ()>,
+        Result<AuthState, AuthError>,
+    ),
+    /// An auth request needed the transition first: check again later.
+    Interrupted,
+    /// Signed out or logging in anew: there is no saved login to check.
+    Obsolete,
+}
+
 struct Running<T: Transport> {
     volume: Option<Vol<T>>,
     storage: Option<TelegramStorage<T>>,
@@ -859,6 +872,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     request_gate: Arc<RequestGate>,
     /// Ensures an older QR task has stopped before another auth flow changes the state.
     auth_transition: AsyncMutex<()>,
+    /// Auth requests waiting for `auth_transition`: an unanswered session check gives way to them.
+    auth_waiting: watch::Sender<usize>,
     /// Set by a sign-out in this process: shutdown must not write the revoked session back.
     signed_out: std::sync::atomic::AtomicBool,
     qr: Mutex<Option<QrRun>>,
@@ -1232,6 +1247,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             session_pending: std::sync::atomic::AtomicBool::new(true),
             request_gate: Arc::new(RequestGate::new()),
             auth_transition: AsyncMutex::new(()),
+            auth_waiting: watch::Sender::new(0),
             signed_out: std::sync::atomic::AtomicBool::new(false),
             qr: Mutex::new(None),
             imports: Mutex::new(BTreeMap::new()),
@@ -1388,21 +1404,66 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     pub async fn start(self: &Arc<Self>) {
         self.session_pending
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Err(e) = self.auth.check().await {
-            if session_error_is_transient(&e) {
-                let timed_out = matches!(&e, AuthError::SessionCheckTimeout(_));
-                tracing::warn!("session check failed ({e}); retrying in the background");
-                if timed_out {
-                    self.mount_auto_drives(true).await;
+        // held until the mounts the answer allows are done, so a sign-out cannot run in between
+        let _auth_transition = match self.check_session().await {
+            SessionCheck::Obsolete => return self.end_session_check(),
+            SessionCheck::Interrupted => return self.spawn_session_retry(),
+            SessionCheck::Answered(guard, answer) => {
+                if let Err(e) = answer {
+                    if session_error_is_transient(&e) {
+                        let timed_out = matches!(&e, AuthError::SessionCheckTimeout(_));
+                        tracing::warn!("session check failed ({e}); retrying in the background");
+                        if timed_out {
+                            self.mount_auto_drives(true).await;
+                        }
+                        return self.spawn_session_retry();
+                    }
+                    tracing::warn!("session check failed: {e}");
                 }
-                let agent = self.clone();
-                tokio::spawn(async move { agent.retry_session_check().await });
-                return;
+                guard
             }
-            tracing::warn!("session check failed: {e}");
-        }
+        };
         self.mount_auto_drives(false).await;
         self.end_session_check();
+    }
+
+    fn spawn_session_retry(self: &Arc<Self>) {
+        let agent = self.clone();
+        tokio::spawn(async move { agent.retry_session_check().await });
+    }
+
+    /// Ask Telegram about the saved login, holding the auth transition. An auth request that
+    /// arrives first drops the unanswered check, so its late answer cannot restore a session.
+    async fn check_session(&self) -> SessionCheck<'_> {
+        let guard = self.auth_transition.lock().await;
+        // signed out, or a new login is under way: the saved login is no longer the question
+        if self.signed_out.load(std::sync::atomic::Ordering::SeqCst)
+            || !matches!(
+                self.auth.state(),
+                AuthState::LoggedOut | AuthState::LoggedIn
+            )
+        {
+            return SessionCheck::Obsolete;
+        }
+        let mut waiting = self.auth_waiting.subscribe();
+        tokio::select! {
+            biased;
+            _ = waiting.wait_for(|n| *n > 0) => SessionCheck::Interrupted,
+            answer = self.auth.check() => SessionCheck::Answered(guard, answer),
+        }
+    }
+
+    async fn lock_auth_transition(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        /// Also uncounts a request that was dropped while it waited.
+        struct Waiting<'a>(&'a watch::Sender<usize>);
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                self.0.send_modify(|n| *n -= 1);
+            }
+        }
+        self.auth_waiting.send_modify(|n| *n += 1);
+        let _waiting = Waiting(&self.auth_waiting);
+        self.auth_transition.lock().await
     }
 
     /// Check the session again after 2 s, 4 s, 8 s ... up to 60 s apart, until it answers (or
@@ -1416,32 +1477,37 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 () = self.shutting_down.cancelled() => return,
                 () = tokio::time::sleep(pause) => {}
             }
-            match self.auth.check().await {
+            let (_auth_transition, answer) = match self.check_session().await {
+                SessionCheck::Interrupted => continue,
+                SessionCheck::Obsolete => {
+                    self.stop_provisional_mounts().await;
+                    return self.end_session_check();
+                }
+                SessionCheck::Answered(guard, answer) => (guard, answer),
+            };
+            match answer {
                 Err(e) if session_error_is_transient(&e) => {
                     pause = (pause * 2).min(longest);
+                    continue;
                 }
                 Err(e) => {
                     tracing::warn!("session check failed: {e}");
                     self.stop_provisional_mounts().await;
-                    self.end_session_check();
-                    return;
                 }
                 Ok(AuthState::LoggedIn) => {
                     tracing::info!("Telegram is reachable again; the saved login was checked");
-                    break;
+                    if self.shutting_down.is_cancelled() {
+                        return;
+                    }
+                    self.start_provisional_work().await;
+                    self.mount_auto_drives(false).await;
                 }
                 Ok(_) => {
                     tracing::warn!("the saved login was rejected");
                     self.stop_provisional_mounts().await;
-                    self.end_session_check();
-                    return;
                 }
             }
-        }
-        if !self.shutting_down.is_cancelled() {
-            self.start_provisional_work().await;
-            self.mount_auto_drives(false).await;
-            self.end_session_check();
+            return self.end_session_check();
         }
     }
 
@@ -3452,7 +3518,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             AuthStatus => Ok(ResponseBody::Auth(self.auth_info())),
             AuthStartQr => {
-                let _auth_transition = self.auth_transition.lock().await;
+                let _auth_transition = self.lock_auth_transition().await;
                 self.stop_qr().await;
                 let token = CancellationToken::new();
                 let auth = self.auth.clone();
@@ -3475,7 +3541,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthRequestCode { phone } => {
-                let _auth_transition = self.auth_transition.lock().await;
+                let _auth_transition = self.lock_auth_transition().await;
                 self.stop_qr().await;
                 self.auth
                     .request_code(phone.expose())
@@ -3484,7 +3550,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthSubmitCode { code } => {
-                let _auth_transition = self.auth_transition.lock().await;
+                let _auth_transition = self.lock_auth_transition().await;
                 self.stop_qr().await;
                 self.auth
                     .submit_code(code.expose())
@@ -3493,7 +3559,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthSubmitPassword { password } => {
-                let _auth_transition = self.auth_transition.lock().await;
+                let _auth_transition = self.lock_auth_transition().await;
                 self.stop_qr().await;
                 self.auth
                     .submit_password(password.expose())
@@ -3502,7 +3568,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 Ok(ResponseBody::Auth(self.auth_info()))
             }
             AuthLogout => {
-                let _auth_transition = self.auth_transition.lock().await;
+                let _auth_transition = self.lock_auth_transition().await;
                 self.stop_qr().await;
                 // Fence: a mounted drive would keep uploading with the session being revoked. A
                 // drive that cannot stop keeps the session, so nothing is wiped from under it.
@@ -3510,6 +3576,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let outcome = self.auth.logout().await;
                 self.signed_out
                     .store(true, std::sync::atomic::Ordering::SeqCst);
+                // signed out: nothing is left to check
+                self.end_session_check();
                 outcome.map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
                 Ok(ResponseBody::Auth(self.auth_info()))
             }
