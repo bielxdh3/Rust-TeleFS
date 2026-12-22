@@ -14,7 +14,7 @@ use egui::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telefs_ipc::protocol::{
     DriveId, DriveInfo, DriveUploadProgress, UploadFileProgress, UploadFileState,
-    UploadThroughputSample,
+    UploadThroughputSample, WriteMode,
 };
 
 const HISTORY_MS: i64 = 5 * 60 * 1_000;
@@ -213,6 +213,7 @@ pub struct UploadsState {
     pub confirmed_today: u64,
     pub confirmed_today_by_drive: BTreeMap<DriveId, u64>,
     pub canceling: BTreeSet<(DriveId, u64)>,
+    pub pausing: BTreeSet<(DriveId, u64)>,
     /// Uploads seen in progress while this window was open. They stay listed once finished.
     pub session: BTreeSet<(DriveId, u64)>,
     /// Columns of the part grid in the last frame; the grid fills the width.
@@ -278,7 +279,7 @@ impl UploadsState {
                 }
                 if matches!(
                     file.state,
-                    UploadFileState::Queued | UploadFileState::Sending
+                    UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused
                 ) {
                     self.session.insert(key.clone());
                 }
@@ -302,7 +303,7 @@ impl UploadsState {
         self.files.retain(|key, file| {
             let active = matches!(
                 file.state,
-                UploadFileState::Queued | UploadFileState::Sending
+                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused
             );
             let finished_recently = file
                 .finished_at_ms
@@ -315,10 +316,11 @@ impl UploadsState {
             files.get(key).is_some_and(|file| {
                 matches!(
                     file.state,
-                    UploadFileState::Queued | UploadFileState::Sending
+                    UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused
                 )
             })
         });
+        self.pausing.retain(|key| files.contains_key(key));
         self.ensure_selection();
     }
 
@@ -367,15 +369,36 @@ impl UploadsState {
         }
         self.canceling.remove(&(drive.to_owned(), node));
     }
+
+    pub fn mark_paused_if_current(
+        &mut self,
+        drive: &str,
+        node: u64,
+        publication_id: [u8; 16],
+        paused: bool,
+    ) {
+        if let Some(file) = self.files.get_mut(&(drive.to_owned(), node))
+            && file.publication_id == publication_id
+        {
+            file.state = if paused {
+                file.in_flight_parts = 0;
+                UploadFileState::Paused
+            } else {
+                UploadFileState::Queued
+            };
+        }
+        self.pausing.remove(&(drive.to_owned(), node));
+    }
 }
 
 fn state_order(state: UploadFileState) -> u8 {
     match state {
         UploadFileState::Sending => 0,
         UploadFileState::Queued => 1,
-        UploadFileState::Failed => 2,
-        UploadFileState::Confirmed => 3,
-        UploadFileState::Cancelled => 4,
+        UploadFileState::Paused => 2,
+        UploadFileState::Failed => 3,
+        UploadFileState::Confirmed => 4,
+        UploadFileState::Cancelled => 5,
     }
 }
 
@@ -383,6 +406,7 @@ pub fn state_label(state: UploadFileState) -> String {
     tr(match state {
         UploadFileState::Queued => "Queued",
         UploadFileState::Sending => "Sending",
+        UploadFileState::Paused => "Paused",
         UploadFileState::Confirmed => "Confirmed",
         UploadFileState::Failed => "Failed",
         UploadFileState::Cancelled => "Cancelled by you",
@@ -394,6 +418,7 @@ pub fn state_icon(state: UploadFileState) -> &'static str {
     match state {
         UploadFileState::Queued => widgets::icon::HISTORY,
         UploadFileState::Sending => widgets::icon::UPLOAD,
+        UploadFileState::Paused => widgets::icon::STOP,
         UploadFileState::Confirmed => widgets::icon::DONE,
         UploadFileState::Failed => widgets::icon::WARNING,
         UploadFileState::Cancelled => widgets::icon::CLOSE,
@@ -516,6 +541,7 @@ fn status_line(file: &UploadFileProgress, now_ms: i64) -> String {
         UploadFileState::Queued => {
             state_timer(file, now_ms).unwrap_or_else(|| tr("Queued").into_owned())
         }
+        UploadFileState::Paused => tr("Paused").into_owned(),
         UploadFileState::Confirmed => finished_line(file, now_ms),
         UploadFileState::Failed => tr("Failed").into_owned(),
         UploadFileState::Cancelled => tr("Cancelled by you").into_owned(),
@@ -533,6 +559,7 @@ fn state_timer(file: &UploadFileProgress, now_ms: i64) -> Option<String> {
         UploadFileState::Sending => file
             .started_at_ms
             .map(|started| trf("Sending for {}", &[since(started)])),
+        UploadFileState::Paused => None,
         UploadFileState::Confirmed => {
             file.started_at_ms
                 .zip(file.finished_at_ms)
@@ -701,6 +728,7 @@ pub fn render(
     now_ms: i64,
     failed: u64,
     failed_bytes: u64,
+    write_mode: WriteMode,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
     Frame::new()
@@ -712,7 +740,7 @@ pub fn render(
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            actions = page(ui, state, drives, now_ms, failed, failed_bytes);
+            actions = page(ui, state, drives, now_ms, failed, failed_bytes, write_mode);
         });
     actions
 }
@@ -724,6 +752,7 @@ fn page(
     now_ms: i64,
     failed: u64,
     failed_bytes: u64,
+    write_mode: WriteMode,
 ) -> Vec<Action> {
     state.ensure_selection();
     if state.batch_eta_filter != state.drive_filter {
@@ -732,8 +761,27 @@ fn page(
     }
     let tones = Tones::for_theme(ui.ctx().theme());
     let mut actions = Vec::new();
-    ui.horizontal(|ui| {
+    let pause_all_drive = state.drive_filter.clone();
+    let can_pause_all = state.files.iter().any(|((drive, _), file)| {
+        state
+            .drive_filter
+            .as_ref()
+            .is_none_or(|selected| selected == drive)
+            && matches!(
+                effective_state(file),
+                UploadFileState::Queued | UploadFileState::Sending
+            )
+    });
+    ui.horizontal_wrapped(|ui| {
         widgets::title(ui, "Uploads", 22.0);
+        if can_pause_all
+            && upload_action_button(ui, Kind::Secondary, widgets::icon::STOP, "Pause all", true)
+                .clicked()
+        {
+            actions.push(Action::PauseAllUploads {
+                drive: pause_all_drive,
+            });
+        }
         if let Some(id) = state.drive_filter.as_deref() {
             let name = drives
                 .iter()
@@ -759,6 +807,21 @@ fn page(
         })
         .map(|(key, file)| (key.clone(), file.clone()))
         .collect();
+    if write_mode == WriteMode::SaveSsd
+        && visible_files
+            .iter()
+            .any(|(_, file)| effective_state(file) == UploadFileState::Paused)
+    {
+        widgets::banner(
+            ui,
+            widgets::Tone::Neutral,
+            widgets::icon::INFO,
+            "RAM buffer",
+            "If Explorer is still copying in RAM mode, it waits when the buffer is full.",
+            |_| {},
+        );
+        ui.add_space(theme::space::M);
+    }
     let batch = current_batch(visible_files.iter().map(|(_, file)| file), now_ms);
     let ring = ring_state(&batch);
     let history = match state.drive_filter.as_ref() {
@@ -907,10 +970,12 @@ fn page(
     let canceling = key
         .as_ref()
         .is_some_and(|key| state.canceling.contains(key));
+    let pausing = key.as_ref().is_some_and(|key| state.pausing.contains(key));
     let detail = Detail {
         file: selected.as_ref(),
         key,
         canceling,
+        pausing,
         speed,
         eta: file_eta,
         now_ms,
@@ -1080,7 +1145,7 @@ pub fn current_batch<'a>(
     let mut batch = Batch::default();
     for file in files {
         match effective_state(file) {
-            UploadFileState::Queued | UploadFileState::Sending => {
+            UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused => {
                 batch.active += 1;
                 batch.total_bytes = batch.total_bytes.saturating_add(file.size);
                 batch.sent_bytes = batch
@@ -1733,7 +1798,9 @@ fn file_row(
         UploadFileState::Sending => tones.accent,
         UploadFileState::Confirmed => tones.success,
         UploadFileState::Failed => tones.danger,
-        UploadFileState::Queued | UploadFileState::Cancelled => tones.muted,
+        UploadFileState::Queued | UploadFileState::Paused | UploadFileState::Cancelled => {
+            tones.muted
+        }
     };
     let content = ui.scope(|ui| {
         ui.set_width(ui.available_width());
@@ -1787,6 +1854,7 @@ struct Detail<'a> {
     file: Option<&'a UploadFileProgress>,
     key: Option<(DriveId, u64)>,
     canceling: bool,
+    pausing: bool,
     speed: u64,
     eta: Option<u64>,
     now_ms: i64,
@@ -1847,13 +1915,28 @@ fn detail_header(
     detail: &Detail<'_>,
     actions: &mut Vec<Action>,
 ) {
-    let can_cancel = matches!(
-        effective_state(file),
-        UploadFileState::Queued | UploadFileState::Sending
+    let state = effective_state(file);
+    let can_control = matches!(
+        state,
+        UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused
     );
+    let is_paused = state == UploadFileState::Paused;
+    let action_label = if is_paused {
+        "Resume upload"
+    } else {
+        "Pause upload"
+    };
+    let action_icon = if is_paused {
+        widgets::icon::PLAY
+    } else {
+        widgets::icon::STOP
+    };
     ui.horizontal(|ui| {
-        let reserve = if can_cancel {
-            cancel_width(ui, "Cancel upload") + theme::space::L
+        let reserve = if can_control {
+            cancel_width(ui, "Cancel upload")
+                + ui.spacing().item_spacing.x
+                + action_button_width(ui, action_icon, action_label)
+                + theme::space::L
         } else {
             0.0
         };
@@ -1875,7 +1958,7 @@ fn detail_header(
             };
             widgets::muted(ui, line);
         });
-        if can_cancel {
+        if can_control {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if cancel_button(ui, tones, !detail.canceling).clicked()
                     && let Some((drive, node)) = detail.key.clone()
@@ -1887,9 +1970,54 @@ fn detail_header(
                         publication_id: file.publication_id,
                     });
                 }
+                if upload_action_button(
+                    ui,
+                    Kind::Secondary,
+                    action_icon,
+                    action_label,
+                    !detail.pausing,
+                )
+                .clicked()
+                    && let Some((drive, node)) = detail.key.clone()
+                {
+                    actions.push(Action::SetUploadPaused {
+                        drive,
+                        node,
+                        path: file.path.clone(),
+                        publication_id: file.publication_id,
+                        paused: !is_paused,
+                    });
+                }
             });
         }
     });
+}
+
+fn action_button_width(ui: &Ui, icon: &str, label: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text =
+        ui.painter()
+            .layout_no_wrap(tr(label).into_owned(), font.clone(), Color32::PLACEHOLDER);
+    let glyph = ui.painter().layout_no_wrap(
+        icon.to_owned(),
+        widgets::icon_font(font.size + 1.0),
+        Color32::PLACEHOLDER,
+    );
+    2.0 * ui.spacing().button_padding.x + glyph.size().x + theme::space::S + text.size().x
+}
+
+fn upload_action_button(
+    ui: &mut Ui,
+    kind: Kind,
+    icon: &str,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = CANCEL_HEIGHT;
+        widgets::button(ui, kind, Some(icon), label, enabled)
+    })
+    .inner
 }
 
 /// (icon width, label width) of the cancel button's content.

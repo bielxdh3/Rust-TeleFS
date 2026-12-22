@@ -7,8 +7,11 @@ use egui_kittest::{
     Harness,
     kittest::{NodeT as _, Queryable as _},
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 use telefs_ipc::protocol::{
     DriveUploadProgress, TransferInfo, UploadFileProgress, UploadFileState, UploadThroughputSample,
+    WriteMode,
 };
 
 const MINUTE_MS: i64 = 60_000;
@@ -88,14 +91,22 @@ fn sample_state() -> UploadsState {
 }
 
 fn harness_with(width: f32, state: UploadsState) -> Harness<'static, UploadsState> {
+    harness_with_mode(width, state, WriteMode::SaveSsd)
+}
+
+fn harness_with_mode(
+    width: f32,
+    state: UploadsState,
+    write_mode: WriteMode,
+) -> Harness<'static, UploadsState> {
     let mut harness = Harness::builder()
         .with_size(vec2(width, 1_000.0))
         .with_context_setup(|ctx| {
             crate::fonts::install(ctx);
         })
         .build_ui_state(
-            |ui, state: &mut UploadsState| {
-                let _ = render(ui, state, &[], 120_000, 0, 0);
+            move |ui, state: &mut UploadsState| {
+                let _ = render(ui, state, &[], 120_000, 0, 0, write_mode);
             },
             state,
         );
@@ -116,7 +127,15 @@ fn timed_uploads_harness(state: UploadsState, now_ms: i64) -> Harness<'static, T
         })
         .build_ui_state(
             |ui, state: &mut TimedUploads| {
-                let _ = render(ui, &mut state.uploads, &[], state.now_ms, 0, 0);
+                let _ = render(
+                    ui,
+                    &mut state.uploads,
+                    &[],
+                    state.now_ms,
+                    0,
+                    0,
+                    WriteMode::SaveSsd,
+                );
             },
             TimedUploads {
                 uploads: state,
@@ -129,6 +148,89 @@ fn timed_uploads_harness(state: UploadsState, now_ms: i64) -> Harness<'static, T
 
 fn uploads_harness(width: f32) -> Harness<'static, UploadsState> {
     harness_with(width, sample_state())
+}
+
+#[test]
+fn upload_details_show_pause_or_resume_and_pause_all_controls() {
+    let active = uploads_harness(1_280.0);
+    let buttons = |harness: &Harness<'static, UploadsState>, label: &str| {
+        harness
+            .query_all_by_label(label)
+            .filter(|node| node.accesskit_node().role() == Role::Button)
+            .count()
+    };
+    assert_eq!(buttons(&active, "Pause upload"), 1);
+    assert_eq!(buttons(&active, "Pause all"), 1);
+
+    let mut paused_state = sample_state();
+    paused_state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Paused;
+    let paused = harness_with(1_280.0, paused_state);
+    assert_eq!(buttons(&paused, "Resume upload"), 1);
+    assert_eq!(buttons(&paused, "Pause upload"), 0);
+}
+
+#[test]
+fn upload_pause_buttons_emit_ui_actions() {
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&actions);
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                captured.borrow_mut().extend(render(
+                    ui,
+                    state,
+                    &[],
+                    120_000,
+                    0,
+                    0,
+                    WriteMode::SaveSsd,
+                ));
+            },
+            sample_state(),
+        );
+    harness.run_steps(10);
+
+    harness
+        .get_by_role_and_label(Role::Button, "Pause all")
+        .click();
+    harness.run();
+    assert_eq!(
+        actions.borrow().as_slice(),
+        [Action::PauseAllUploads { drive: None }]
+    );
+
+    actions.borrow_mut().clear();
+    let pause_button = harness.get_by_role_and_label(Role::Button, "Pause upload");
+    let pause = pause_button.rect();
+    let cancel = harness
+        .get_by_role_and_label(Role::Button, "Cancel upload")
+        .rect();
+    assert!(
+        !pause.intersects(cancel),
+        "pause {pause:?} overlaps cancel {cancel:?}"
+    );
+    assert!(
+        !pause_button.accesskit_node().is_disabled(),
+        "pause button is disabled at {pause:?}"
+    );
+    pause_button.click();
+    harness.run();
+    assert!(
+        actions.borrow().as_slice()
+            == [Action::SetUploadPaused {
+                drive: "d1".into(),
+                node: 7,
+                path: "/notes.txt".into(),
+                publication_id: [1; 16],
+                paused: true,
+            }],
+        "pause click at {pause:?} emitted {:?}",
+        actions.borrow()
+    );
 }
 
 fn click_at(harness: &mut Harness<'static, UploadsState>, pos: egui::Pos2) {
@@ -557,6 +659,7 @@ fn state_labels_and_icons_distinguish_each_upload_outcome() {
     let states = [
         UploadFileState::Queued,
         UploadFileState::Sending,
+        UploadFileState::Paused,
         UploadFileState::Confirmed,
         UploadFileState::Failed,
         UploadFileState::Cancelled,
@@ -568,6 +671,7 @@ fn state_labels_and_icons_distinguish_each_upload_outcome() {
         [
             "Queued",
             "Sending",
+            "Paused",
             "Confirmed",
             "Failed",
             "Cancelled by you"
@@ -580,12 +684,61 @@ fn state_labels_and_icons_distinguish_each_upload_outcome() {
 fn upload_labels_follow_the_selected_language() {
     crate::i18n::set_lang(Lang::PtBr);
     assert_eq!(state_label(UploadFileState::Sending), "Enviando");
+    assert_eq!(state_label(UploadFileState::Paused), "Pausado");
     assert_eq!(
         state_label(UploadFileState::Cancelled),
         "Cancelado por você"
     );
     crate::i18n::set_lang(Lang::EnUs);
     assert_eq!(state_label(UploadFileState::Sending), "Sending");
+}
+
+#[test]
+fn paused_uploads_remain_in_the_list_and_overall_batch() {
+    let mut paused = file(UploadFileState::Paused);
+    paused.in_flight_parts = 0;
+    let mut state = UploadsState::default();
+    state.update(vec![drive("d1", vec![paused])], 120_000);
+
+    let paused = state.files.get(&(String::from("d1"), 7)).unwrap();
+    assert_eq!(status_line(paused, 120_000), "Paused");
+    let batch = current_batch(state.files.values(), 120_000);
+    assert_eq!(batch.active, 1);
+    assert_eq!(batch.total_bytes, paused.size);
+}
+
+#[test]
+fn paused_upload_explains_when_a_ram_mode_copy_must_wait() {
+    let mut state = sample_state();
+    state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Paused;
+
+    let harness = harness_with(1_280.0, state);
+
+    assert_eq!(
+        harness
+            .query_all_by_label(
+                "If Explorer is still copying in RAM mode, it waits when the buffer is full."
+            )
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn paused_upload_does_not_show_the_ram_buffer_note_in_disk_mode() {
+    let mut state = sample_state();
+    state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Paused;
+
+    let harness = harness_with_mode(1_280.0, state, WriteMode::SaferPowerLoss);
+
+    assert_eq!(
+        harness
+            .query_all_by_label(
+                "If Explorer is still copying in RAM mode, it waits when the buffer is full."
+            )
+            .count(),
+        0
+    );
 }
 
 #[test]
@@ -1471,6 +1624,67 @@ fn cancel_upload_request_carries_the_selected_node_and_publication() {
     let request = serde_json::to_value(request).unwrap();
     assert_eq!(request["node"], 7);
     assert_eq!(request["publication_id"], serde_json::json!(vec![0x2A; 16]));
+}
+
+#[test]
+fn canceling_a_paused_upload_sends_the_exact_ipc_request() {
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    let publication_id = [0x2A; 16];
+    let mut upload = file(UploadFileState::Paused);
+    upload.publication_id = publication_id;
+    model.uploads.files.insert(("d1".into(), 7), upload);
+
+    model.act(Action::CancelUploadExact {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id,
+    });
+
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::CancelUploadExact {
+            drive, path, node, publication_id: sent_id
+        } if drive == "d1" && path == "/notes.txt" && *node == 7 && *sent_id == publication_id
+    )));
+}
+
+#[test]
+fn pause_upload_actions_send_identity_scoped_ipc_requests() {
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    let publication_id = [0x2A; 16];
+    let mut upload = file(UploadFileState::Sending);
+    upload.publication_id = publication_id;
+    model.uploads.files.insert(("d1".into(), 7), upload);
+
+    model.act(Action::SetUploadPaused {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id,
+        paused: true,
+    });
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::SetUploadPaused {
+            drive, path, node, publication_id: sent_id, paused: true
+        } if drive == "d1" && path == "/notes.txt" && *node == 7 && *sent_id == publication_id
+    )));
+
+    model.act(Action::PauseAllUploads {
+        drive: Some("d1".into()),
+    });
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::PauseAllUploads { drive: Some(drive) }
+            if drive == "d1"
+    )));
 }
 
 #[test]

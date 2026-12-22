@@ -680,6 +680,7 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                                                     model.unix_now.saturating_mul(1_000),
                                                     totals.failed,
                                                     totals.failed_bytes,
+                                                    model.prefs.write_mode,
                                                 ));
                                                 ui.add_space(theme::space::XL);
                                                 transfer_cards(ui, model, actions);

@@ -319,6 +319,16 @@ pub enum Action {
         path: String,
         publication_id: [u8; 16],
     },
+    SetUploadPaused {
+        drive: DriveId,
+        node: u64,
+        path: String,
+        publication_id: [u8; 16],
+        paused: bool,
+    },
+    PauseAllUploads {
+        drive: Option<DriveId>,
+    },
     Reconnect,
     StartAgent,
     // login
@@ -450,6 +460,8 @@ enum Pending {
     Transfers,
     UploadProgress,
     CancelUpload(DriveId, u64, [u8; 16]),
+    SetUploadPaused(DriveId, u64, [u8; 16], bool),
+    PauseAllUploads(Option<DriveId>),
     AuthStatus,
     Login,
     StartQr,
@@ -948,7 +960,9 @@ impl Model {
                 let active = self.uploads.files.get(&key).is_some_and(|file| {
                     matches!(
                         file.state,
-                        UploadFileState::Queued | UploadFileState::Sending
+                        UploadFileState::Queued
+                            | UploadFileState::Sending
+                            | UploadFileState::Paused
                     )
                 });
                 if active && self.uploads.canceling.insert(key) {
@@ -971,7 +985,9 @@ impl Model {
                 let active = self.uploads.files.get(&key).is_some_and(|file| {
                     matches!(
                         file.state,
-                        UploadFileState::Queued | UploadFileState::Sending
+                        UploadFileState::Queued
+                            | UploadFileState::Sending
+                            | UploadFileState::Paused
                     )
                 });
                 if active && self.uploads.canceling.insert(key) {
@@ -983,6 +999,55 @@ impl Model {
                             publication_id,
                         },
                         Pending::CancelUpload(drive, node, publication_id),
+                    );
+                }
+            }
+            Action::SetUploadPaused {
+                drive,
+                node,
+                path,
+                publication_id,
+                paused,
+            } => {
+                let key = (drive.clone(), node);
+                let can_change = self.uploads.files.get(&key).is_some_and(|file| {
+                    file.publication_id == publication_id
+                        && if paused {
+                            matches!(
+                                file.state,
+                                UploadFileState::Queued | UploadFileState::Sending
+                            )
+                        } else {
+                            file.state == UploadFileState::Paused
+                        }
+                });
+                if can_change && self.uploads.pausing.insert(key) {
+                    self.request(
+                        RequestBody::SetUploadPaused {
+                            drive: drive.clone(),
+                            path,
+                            node,
+                            publication_id,
+                            paused,
+                        },
+                        Pending::SetUploadPaused(drive, node, publication_id, paused),
+                    );
+                }
+            }
+            Action::PauseAllUploads { drive } => {
+                let has_active = self.uploads.files.iter().any(|((id, _), file)| {
+                    drive.as_ref().is_none_or(|selected| selected == id)
+                        && matches!(
+                            file.state,
+                            UploadFileState::Queued | UploadFileState::Sending
+                        )
+                });
+                if has_active {
+                    self.request(
+                        RequestBody::PauseAllUploads {
+                            drive: drive.clone(),
+                        },
+                        Pending::PauseAllUploads(drive),
                     );
                 }
             }
@@ -2078,6 +2143,26 @@ impl Model {
                     Ok(_) => {}
                 }
             }
+            (Pending::SetUploadPaused(drive, node, publication_id, paused), result) => match result
+            {
+                Ok(ResponseBody::Ack) => {
+                    self.uploads
+                        .mark_paused_if_current(&drive, node, publication_id, paused);
+                    self.load_upload_progress();
+                }
+                Err(error) => {
+                    self.uploads.pausing.remove(&(drive, node));
+                    self.toast(ToastKind::Error, error.message().to_owned());
+                }
+                Ok(_) => {
+                    self.uploads.pausing.remove(&(drive, node));
+                }
+            },
+            (Pending::PauseAllUploads(_drive), result) => match result {
+                Ok(ResponseBody::Ack) => self.load_upload_progress(),
+                Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
+                Ok(_) => {}
+            },
             (Pending::WriteMode(mode, buffer_limit_mb, upload_part_size_mb), r) => {
                 self.busy.remove(&Busy::WriteMode);
                 match r {

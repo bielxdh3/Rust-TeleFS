@@ -367,6 +367,16 @@ impl FakeAgent {
                     .collect(),
             }),
             UploadProgress { .. } => Ok(ResponseBody::UploadProgress { drives: vec![] }),
+            SetUploadPaused { drive, .. } => {
+                Self::find(&mut s, &drive)?;
+                Ok(ResponseBody::Ack)
+            }
+            PauseAllUploads { drive } => {
+                if let Some(drive) = drive {
+                    Self::find(&mut s, &drive)?;
+                }
+                Ok(ResponseBody::Ack)
+            }
             CancelUpload { drive, .. } => {
                 Self::find(&mut s, &drive)?;
                 Ok(ResponseBody::Ack)

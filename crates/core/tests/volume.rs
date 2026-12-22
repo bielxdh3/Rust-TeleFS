@@ -790,7 +790,10 @@ async fn pausing_an_in_flight_upload_keeps_local_bytes_and_resumes_after_reopen(
         .into_iter()
         .find(|file| file.path == "/paused.bin")
         .unwrap();
-    assert_eq!(resumed_file.state, telefs_core::volume::UploadFileState::Paused);
+    assert_eq!(
+        resumed_file.state,
+        telefs_core::volume::UploadFileState::Paused
+    );
     let reopened = fx.vol.open_file("/paused.bin").unwrap();
     assert_eq!(fx.vol.read(reopened, 0, data.len()).await.unwrap(), data);
     let puts_while_paused = fx.storage.calls(Op::Put);

@@ -1130,7 +1130,10 @@ async fn pause_and_pause_all_uploads_use_the_agent_ipc_and_resume_one_file() {
     );
 
     let local = volume.open_file("/first.bin").unwrap();
-    assert_eq!(volume.read(local, 0, 128_000).await.unwrap(), vec![0x11; 128_000]);
+    assert_eq!(
+        volume.read(local, 0, 128_000).await.unwrap(),
+        vec![0x11; 128_000]
+    );
     volume.close(local).unwrap();
 
     fx.transport.open_gate("save_file_part");
@@ -1148,12 +1151,9 @@ async fn pause_and_pause_all_uploads_use_the_agent_ipc_and_resume_one_file() {
         ResponseBody::Ack
     );
     eventually("the resumed upload to be confirmed", || async {
-        volume
-            .upload_progress(0)
-            .unwrap()
-            .0
-            .iter()
-            .any(|file| file.node == first.node && file.state == telefs_core::volume::UploadFileState::Confirmed)
+        volume.upload_progress(0).unwrap().0.iter().any(|file| {
+            file.node == first.node && file.state == telefs_core::volume::UploadFileState::Confirmed
+        })
     })
     .await;
     assert!(
@@ -1162,7 +1162,8 @@ async fn pause_and_pause_all_uploads_use_the_agent_ipc_and_resume_one_file() {
             .unwrap()
             .0
             .iter()
-            .any(|file| file.path == "/second.bin" && file.state == telefs_core::volume::UploadFileState::Paused)
+            .any(|file| file.path == "/second.bin"
+                && file.state == telefs_core::volume::UploadFileState::Paused)
     );
     fx.agent.shutdown().await;
 }
