@@ -885,6 +885,20 @@ pub static PT_B: &[(&str, &str)] = &[
         "O cache guarda no disco os arquivos que você já abriu, para não baixar de novo. Ele só cresce conforme você abre arquivos, até esse tamanho. Ele grava no disco: para poupar um SSD, escolha uma pasta num HD ou desligue o cache de leitura em \"Configurar o cache\" do disco.",
     ),
     ("Cache folder", "Pasta do cache"),
+    ("Every so often", "De tempos em tempos"),
+    ("Once a day at a set time", "Uma vez por dia em um horário"),
+    (
+        "If the PC is off at that time, it syncs at the next start.",
+        "Se o PC estiver desligado nesse horário, sincroniza na próxima inicialização.",
+    ),
+    ("Hour", "Hora"),
+    ("Minute", "Minuto"),
+    ("Apply time", "Aplicar horário"),
+    ("daily at {}", "todo dia às {}"),
+    (
+        "the sync time must be within one day",
+        "o horário da sincronização precisa estar dentro de um dia",
+    ),
     ("Use a size limit", "Usar um limite de tamanho"),
     ("Don't use a size limit", "Não usar limite de tamanho"),
     (

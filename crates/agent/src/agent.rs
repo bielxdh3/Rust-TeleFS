@@ -10,6 +10,7 @@ use crate::drive::{
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
+use crate::schedule::{Clock, latest_occurrence};
 use crate::snapshots::{self, Ledger};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -106,6 +107,9 @@ pub struct Timings {
     /// How often to check for a snapshot published by another PC.
     pub remote_check_every: Duration,
     pub purge_every: Duration,
+    /// How often a daily sync looks at the clock.
+    pub schedule_poll: Duration,
+    pub clock: Clock,
     /// Total time `shutdown` may spend flushing and unmounting.
     pub shutdown_timeout: Duration,
     pub kdf: KdfParams,
@@ -118,6 +122,8 @@ impl Default for Timings {
             snapshot_every: Duration::from_secs(DEFAULT_SNAPSHOT_INTERVAL_SECS),
             remote_check_every: Duration::from_secs(60),
             purge_every: Duration::from_secs(3600),
+            schedule_poll: Duration::from_secs(30),
+            clock: Clock::default(),
             shutdown_timeout: Duration::from_secs(20),
             kdf: KdfParams::default(),
         }
@@ -229,13 +235,37 @@ struct Drive<T: Transport> {
     /// One catalog snapshot publication at a time (periodic and on request), so the ledger and the
     /// snapshot floor are updated in the order the head moved.
     snap: Arc<tokio::sync::Mutex<()>>,
-    snapshot_interval: watch::Sender<Duration>,
+    schedule: watch::Sender<Schedule>,
+}
+
+/// When a mounted drive publishes its catalog.
+#[derive(Clone, Copy)]
+struct Schedule {
+    every: Duration,
+    /// Minutes after local midnight; overrides `every`.
+    daily_at: Option<u16>,
+}
+
+impl Schedule {
+    fn of(rec: &DriveRecord) -> Self {
+        Self {
+            every: Duration::from_secs(rec.snapshot_interval_secs),
+            daily_at: rec.snapshot_daily_at,
+        }
+    }
+}
+
+/// A failed daily run is tried again after this long.
+const DAILY_RETRY_SECS: i64 = 15 * 60;
+
+/// Holds the Unix time of the last daily run of a drive.
+fn daily_run_file(drive_dir: &Path) -> PathBuf {
+    drive_dir.join("daily-sync")
 }
 
 impl<T: Transport> Drive<T> {
     fn new(rec: DriveRecord, restore_error: Option<String>) -> Self {
-        let (snapshot_interval, _) =
-            watch::channel(Duration::from_secs(rec.snapshot_interval_secs));
+        let (schedule, _) = watch::channel(Schedule::of(&rec));
         let routing = RemoteRouting {
             folder_channels: rec.folder_channels.clone(),
             known_channels: rec.known_channels.clone(),
@@ -246,7 +276,7 @@ impl<T: Transport> Drive<T> {
             run: tokio::sync::Mutex::new(Running::empty()),
             restore_error: Mutex::new(restore_error),
             snap: Arc::new(tokio::sync::Mutex::new(())),
-            snapshot_interval,
+            schedule,
         }
     }
 }
@@ -1585,6 +1615,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         &self,
         id: &str,
         interval_secs: u64,
+        daily_at: Option<u16>,
     ) -> Result<ResponseBody, ErrorBody> {
         if !(MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS).contains(&interval_secs) {
             return Err(err(
@@ -1593,18 +1624,34 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             ));
         }
         let d = self.need_drive(id)?;
+        if daily_at.is_some_and(|minute| minute >= 24 * 60) {
+            return Err(err(
+                ErrorCode::BadRequest,
+                "the sync time must be within one day",
+            ));
+        }
+        // A new daily time counts from now: nothing before it was missed.
+        if daily_at.is_some() {
+            let dir = self.paths.drive_dir(id);
+            let now = self.timings.clock.now().0.to_string();
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(daily_run_file(&dir), now))
+                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        }
         let previous = {
             let mut rec = lock(&d.rec);
-            let previous = rec.snapshot_interval_secs;
+            let previous = (rec.snapshot_interval_secs, rec.snapshot_daily_at);
             rec.snapshot_interval_secs = interval_secs;
+            rec.snapshot_daily_at = daily_at;
             previous
         };
         if let Err(e) = self.save() {
-            lock(&d.rec).snapshot_interval_secs = previous;
+            let mut rec = lock(&d.rec);
+            (rec.snapshot_interval_secs, rec.snapshot_daily_at) = previous;
             return Err(e);
         }
-        d.snapshot_interval
-            .send_replace(Duration::from_secs(interval_secs));
+        let schedule = Schedule::of(&lock(&d.rec));
+        d.schedule.send_replace(schedule);
         let info = self.info(&d).await;
         self.emit(Event::Drive(info.clone()));
         Ok(ResponseBody::Drive(info))
@@ -1829,6 +1876,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             options: rec.options,
             encrypted: rec.encrypted,
             snapshot_interval_secs: rec.snapshot_interval_secs,
+            snapshot_daily_at: rec.snapshot_daily_at,
             mounted_at: run.mount_point(),
             last_error: run.last_error.clone().or(restore_error),
         }
@@ -2039,7 +2087,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             volume.clone(),
             snap,
             cancel.clone(),
-            d.snapshot_interval.subscribe(),
+            d.schedule.subscribe(),
         );
         run.volume = Some(volume);
         run.ram_buffer = ram_buffer;
@@ -2062,7 +2110,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume: Vol<T>,
         snap: SnapCtx<T>,
         cancel: CancellationToken,
-        mut snapshot_interval: watch::Receiver<Duration>,
+        mut schedule: watch::Receiver<Schedule>,
     ) -> Vec<JoinHandle<()>> {
         // Sub-second timings exist only for tests; they replace the per-drive interval, which
         // production values never go below `MIN_SNAPSHOT_INTERVAL_SECS`.
@@ -2119,24 +2167,48 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let snapshot_task = {
             let (events, id_s) = (self.events.clone(), id.to_owned());
             let cancel = cancel.clone();
+            let (poll, clock) = (self.timings.schedule_poll, self.timings.clock.clone());
+            let last_run_file = daily_run_file(&self.paths.drive_dir(&id_s));
             tokio::spawn(async move {
-                let mut every =
-                    test_snapshot_every.unwrap_or_else(|| *snapshot_interval.borrow_and_update());
+                let mut current = *schedule.borrow_and_update();
+                let mut retry_after = 0;
                 loop {
+                    let wait = match current.daily_at {
+                        Some(_) => poll,
+                        None => test_snapshot_every.unwrap_or(current.every),
+                    };
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => return,
-                        changed = snapshot_interval.changed() => {
+                        changed = schedule.changed() => {
                             if changed.is_err() { return; }
-                            every = test_snapshot_every
-                                .unwrap_or_else(|| *snapshot_interval.borrow_and_update());
+                            current = *schedule.borrow_and_update();
+                            retry_after = 0;
                             continue;
                         }
-                        () = tokio::time::sleep(every) => {}
+                        () = tokio::time::sleep(wait) => {}
                     }
-                    match snap_publish.publish().await {
+                    let now = clock.now();
+                    if let Some(at) = current.daily_at {
+                        let last = std::fs::read_to_string(&last_run_file)
+                            .ok()
+                            .and_then(|text| text.trim().parse::<i64>().ok());
+                        let Some(last) = last else {
+                            // no history to have missed: count from now
+                            if let Err(e) = std::fs::write(&last_run_file, now.0.to_string()) {
+                                tracing::warn!("daily sync of {id_s}: {e}");
+                            }
+                            continue;
+                        };
+                        if now.0 < retry_after || last >= latest_occurrence(now.0, now.1, at) {
+                            continue;
+                        }
+                        retry_after = now.0 + DAILY_RETRY_SECS;
+                    }
+                    let done = match snap_publish.publish().await {
                         Ok(SnapshotPublish::Published(h)) => {
-                            tracing::info!("snapshot {} of {id_s} published", h.seq)
+                            tracing::info!("snapshot {} of {id_s} published", h.seq);
+                            true
                         }
                         Ok(SnapshotPublish::Conflict(conflict)) => {
                             let message = conflict.message();
@@ -2145,6 +2217,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 drive: Some(id_s.clone()),
                                 message,
                             });
+                            true
                         }
                         Err(e) => {
                             tracing::warn!("snapshot of {id_s} failed: {e}");
@@ -2152,7 +2225,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 drive: Some(id_s.clone()),
                                 message: format!("snapshot failed: {e}"),
                             });
+                            false
                         }
+                    };
+                    if done
+                        && current.daily_at.is_some()
+                        && let Err(e) = std::fs::write(&last_run_file, now.0.to_string())
+                    {
+                        tracing::warn!("daily sync of {id_s}: {e}");
                     }
                 }
             })
@@ -2466,6 +2546,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .snapshot_every
                 .as_secs()
                 .clamp(MIN_SNAPSHOT_INTERVAL_SECS, MAX_SNAPSHOT_INTERVAL_SECS),
+            snapshot_daily_at: None,
             encrypted_data: false,
             folder_channels: BTreeMap::new(),
             known_channels: Vec::new(),
@@ -3699,7 +3780,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             SetSnapshotInterval {
                 drive,
                 interval_secs,
-            } => self.set_snapshot_interval(&drive, interval_secs).await,
+                daily_at,
+            } => {
+                self.set_snapshot_interval(&drive, interval_secs, daily_at)
+                    .await
+            }
             SetFolderChannel {
                 drive,
                 folder,

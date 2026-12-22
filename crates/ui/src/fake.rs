@@ -66,6 +66,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
         },
         encrypted,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+        snapshot_daily_at: None,
         mounted_at: (state == DriveState::Mounted).then(|| mount_point.into()),
         last_error: None,
     }
@@ -263,6 +264,7 @@ impl FakeAgent {
                     options: a.options,
                     encrypted: false,
                     snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+                    snapshot_daily_at: None,
                     mounted_at: None,
                     last_error: None,
                 };
@@ -526,6 +528,7 @@ impl FakeAgent {
             SetSnapshotInterval {
                 drive,
                 interval_secs,
+                daily_at,
             } => {
                 if !(MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS)
                     .contains(&interval_secs)
@@ -537,6 +540,7 @@ impl FakeAgent {
                 }
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].snapshot_interval_secs = interval_secs;
+                s.drives[i].snapshot_daily_at = daily_at;
                 let d = s.drives[i].clone();
                 Ok(self.changed(&d))
             }

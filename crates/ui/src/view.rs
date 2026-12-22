@@ -1742,6 +1742,29 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 let mut interval = pending.unwrap_or(drive.snapshot_interval_secs);
                 let mut commit = false;
                 ui.add_enabled_ui(!interval_busy, |ui| {
+                    let mut daily = drive.snapshot_daily_at.is_some();
+                    let chosen = ui
+                        .radio_value(&mut daily, false, tr("Every so often"))
+                        .changed()
+                        | ui.radio_value(&mut daily, true, tr("Once a day at a set time"))
+                            .changed();
+                    if chosen {
+                        actions.push(Action::SetSnapshotInterval {
+                            drive: id.clone(),
+                            interval_secs: drive.snapshot_interval_secs,
+                            daily_at: daily.then_some(DEFAULT_DAILY_AT),
+                        });
+                    }
+                    if let Some(at) = drive.snapshot_daily_at {
+                        daily_time(ui, id.as_str(), at, |minute| {
+                            actions.push(Action::SetSnapshotInterval {
+                                drive: id.clone(),
+                                interval_secs: drive.snapshot_interval_secs,
+                                daily_at: Some(minute),
+                            });
+                        });
+                        return;
+                    }
                     let response = ui.add(
                         egui::Slider::new(
                             &mut interval,
@@ -1780,12 +1803,20 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     actions.push(Action::SetSnapshotInterval {
                         drive: id.clone(),
                         interval_secs: interval,
+                        daily_at: None,
                     });
                 } else if interval == drive.snapshot_interval_secs && pending.is_some() {
                     ui.data_mut(|data| data.remove_temp::<u64>(pending_id));
                 }
             });
-            widgets::small_muted(ui, "Allowed cadence: 5 minutes to 24 hours.");
+            widgets::small_muted(
+                ui,
+                if drive.snapshot_daily_at.is_some() {
+                    "If the PC is off at that time, it syncs at the next start."
+                } else {
+                    "Allowed cadence: 5 minutes to 24 hours."
+                },
+            );
             ui.add_space(theme::space::M);
             if let Some(snapshot) = snapshot {
                 widgets::muted(
@@ -1915,6 +1946,31 @@ fn chat_kind_label(kind: ChatKind) -> &'static str {
         ChatKind::Group => "Group",
         ChatKind::Channel => "Channel",
     }
+}
+
+/// 03:00, the time a new daily sync starts with.
+const DEFAULT_DAILY_AT: u16 = 3 * 60;
+
+/// Hour and minute fields; the change is sent with its button, not on every step.
+fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(u16)) {
+    let pending_id = ui.scope_id().with(("daily-sync-pending", drive));
+    let mut minute_of_day: u16 = ui.data(|data| data.get_temp(pending_id)).unwrap_or(saved);
+    ui.horizontal(|ui| {
+        let (mut hour, mut minute) = (minute_of_day / 60, minute_of_day % 60);
+        let label = ui.label(tr("Hour"));
+        ui.add(egui::DragValue::new(&mut hour).range(0..=23))
+            .labelled_by(label.id);
+        let label = ui.label(tr("Minute"));
+        ui.add(egui::DragValue::new(&mut minute).range(0..=59))
+            .labelled_by(label.id);
+        minute_of_day = hour * 60 + minute;
+        if minute_of_day != saved
+            && widgets::button(ui, widgets::Kind::Secondary, None, "Apply time", true).clicked()
+        {
+            apply(minute_of_day);
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(pending_id, minute_of_day));
 }
 
 fn snapshot_interval_label(seconds: u64) -> String {
@@ -3650,6 +3706,7 @@ mod tests {
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            snapshot_daily_at: None,
             mounted_at: None,
             last_error: None,
         });
@@ -3731,6 +3788,24 @@ mod tests {
     }
 
     #[test]
+    fn a_daily_sync_time_can_be_chosen_instead_of_the_interval() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness.get_by_label("Once a day at a set time").click();
+        harness.run_steps(4);
+        assert!(harness.state().actions.iter().any(|action| matches!(
+            action,
+            Action::SetSnapshotInterval {
+                daily_at: Some(180),
+                ..
+            }
+        )));
+    }
+
+    #[test]
     fn the_snapshot_interval_is_sent_once_when_the_gesture_ends() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
@@ -3750,6 +3825,7 @@ mod tests {
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            snapshot_daily_at: None,
             mounted_at: None,
             last_error: None,
         });
@@ -4137,6 +4213,7 @@ mod tests {
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            snapshot_daily_at: None,
             mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
             last_error: None,
         }

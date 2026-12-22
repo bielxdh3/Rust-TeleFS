@@ -357,6 +357,10 @@ pub enum RequestBody {
     SetSnapshotInterval {
         drive: DriveId,
         interval_secs: u64,
+        /// Minutes after local midnight: sync once a day at that time instead of on the
+        /// interval.
+        #[serde(default)]
+        daily_at: Option<u16>,
     },
     /// Bind a first-level folder to an existing selected Telegram channel; `null` removes the binding.
     SetFolderChannel {
@@ -465,8 +469,12 @@ impl RequestBody {
             SetSnapshotInterval {
                 drive,
                 interval_secs,
+                daily_at,
             } => {
                 d(drive)?;
+                if daily_at.is_some_and(|minute| minute >= 24 * 60) {
+                    return Err("the sync time must be within one day".into());
+                }
                 if !(MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS)
                     .contains(interval_secs)
                 {
@@ -724,6 +732,8 @@ pub struct DriveInfo {
     pub options: DriveOptions,
     pub encrypted: bool,
     pub snapshot_interval_secs: u64,
+    #[serde(default)]
+    pub snapshot_daily_at: Option<u16>,
     /// Mount point actually in use while mounted (`*:` resolves to a letter).
     pub mounted_at: Option<String>,
     pub last_error: Option<String>,
@@ -1336,6 +1346,7 @@ mod wire_tests {
             },
             encrypted: true,
             snapshot_interval_secs: 900,
+            snapshot_daily_at: None,
             mounted_at: Some("X:".into()),
             last_error: None,
         }

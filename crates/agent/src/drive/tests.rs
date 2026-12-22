@@ -19,6 +19,7 @@ fn rec(id: &str) -> DriveRecord {
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+        snapshot_daily_at: None,
         encrypted_data: false,
         folder_channels: Default::default(),
         known_channels: Vec::new(),

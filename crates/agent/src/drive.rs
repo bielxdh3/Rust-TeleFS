@@ -28,6 +28,9 @@ pub struct DriveRecord {
     pub encrypted: bool,
     #[serde(default = "default_snapshot_interval_secs")]
     pub snapshot_interval_secs: u64,
+    /// Minutes after local midnight; overrides the interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_daily_at: Option<u16>,
     /// Set once the drive was mounted with its key: from then on remote parts and snapshots may
     /// be encrypted, and only that key can read them, so encryption can no longer be turned off.
     #[serde(default)]

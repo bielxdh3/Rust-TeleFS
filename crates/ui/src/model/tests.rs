@@ -48,6 +48,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+        snapshot_daily_at: None,
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
     }
@@ -1358,6 +1359,7 @@ fn snapshot_interval_change_updates_the_drive_after_the_agent_acknowledges_it() 
     r.act(Action::SetSnapshotInterval {
         drive: "d1".into(),
         interval_secs: 3_333,
+        daily_at: None,
     });
 
     assert_eq!(
@@ -1365,6 +1367,7 @@ fn snapshot_interval_change_updates_the_drive_after_the_agent_acknowledges_it() 
         vec![RequestBody::SetSnapshotInterval {
             drive: "d1".into(),
             interval_secs: 3_333,
+            daily_at: None,
         }]
     );
     assert!(r.m().is_busy(&Busy::SnapshotInterval("d1".into())));

@@ -120,6 +120,8 @@ fn fast() -> Timings {
         snapshot_every: Duration::from_secs(3600),
         remote_check_every: Duration::from_secs(3600),
         purge_every: Duration::from_secs(3600),
+        schedule_poll: Duration::from_secs(30),
+        clock: Default::default(),
         shutdown_timeout: Duration::from_secs(10),
         kdf: KdfParams {
             memory_kib: 8,
@@ -1943,6 +1945,7 @@ async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_resta
         RequestBody::SetSnapshotInterval {
             drive: drive.id.clone(),
             interval_secs: 300,
+            daily_at: None,
         },
     )
     .await;
@@ -3415,6 +3418,7 @@ async fn mounting_legacy_encrypted_snapshot_keeps_local_trusted_folder_routes() 
             options: opts(mount_point.to_str().unwrap()),
             encrypted: true,
             snapshot_interval_secs: 3600,
+            snapshot_daily_at: None,
             encrypted_data: true,
             folder_channels: local_routes.folder_channels.clone(),
             known_channels: local_routes.known_channels.clone(),
@@ -5340,4 +5344,58 @@ async fn removing_after_only_reading_files_succeeds_but_a_rename_is_refused() {
         }
         fx.agent.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daily_sync_runs_at_its_time_and_catches_up_after_a_missed_one() {
+    const DAY: i64 = 24 * 3600;
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(100 * DAY + 2 * 3600));
+    let clock = now.clone();
+    let mut t = fast();
+    t.clock = telefs_agent::schedule::Clock::new(move || (clock.load(Ordering::SeqCst), 0));
+    t.schedule_poll = Duration::from_millis(20);
+    let fx = fixture(t, true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"a").await;
+    settled(&fx.agent, &d.id).await;
+    let ResponseBody::Drive(info) = ok(
+        &fx.agent,
+        RequestBody::SetSnapshotInterval {
+            drive: d.id.clone(),
+            interval_secs: 900,
+            daily_at: Some(3 * 60),
+        },
+    )
+    .await
+    else {
+        panic!()
+    };
+    assert_eq!(info.snapshot_daily_at, Some(180));
+    let published = || fx.transport.calls("send_document");
+    let before = published();
+    let quiet = || tokio::time::sleep(Duration::from_millis(300));
+    quiet().await;
+    assert_eq!(published(), before, "02:00 is not due yet");
+
+    now.store(100 * DAY + 3 * 3600 + 1, Ordering::SeqCst);
+    eventually("the 03:00 run", || async { published() > before }).await;
+    let ran = published();
+    quiet().await;
+    assert_eq!(published(), ran, "once a day");
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: d.id.clone(),
+        },
+    )
+    .await;
+    now.store(103 * DAY + 12 * 3600, Ordering::SeqCst);
+    mount(&fx.agent, &d.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap().last().unwrap().1.clone();
+    write_file(&volume, "/b.txt", b"b").await;
+    eventually("the missed run", || async { published() > ran }).await;
+    fx.agent.shutdown().await;
 }

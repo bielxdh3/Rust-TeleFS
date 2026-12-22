@@ -385,6 +385,7 @@ pub enum Action {
     SetSnapshotInterval {
         drive: DriveId,
         interval_secs: u64,
+        daily_at: Option<u16>,
     },
     SetFolderChannel {
         drive: DriveId,
@@ -1516,6 +1517,7 @@ impl Model {
             Action::SetSnapshotInterval {
                 drive,
                 interval_secs,
+                daily_at,
             } => {
                 if !(MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS)
                     .contains(&interval_secs)
@@ -1532,6 +1534,7 @@ impl Model {
                         RequestBody::SetSnapshotInterval {
                             drive: drive.clone(),
                             interval_secs,
+                            daily_at,
                         },
                         Pending::SetSnapshotInterval(drive, interval_secs),
                     );
@@ -2354,13 +2357,14 @@ impl Model {
                 self.busy.remove(&Busy::SnapshotInterval(id.clone()));
                 match r {
                     Ok(ResponseBody::Drive(drive)) => {
+                        let schedule = match drive.snapshot_daily_at {
+                            Some(minute) => tf!("daily at {}", format::time_of_day(minute)),
+                            None => format::duration_secs(interval_secs),
+                        };
                         self.upsert(drive);
                         self.toast(
                             ToastKind::Success,
-                            tf!(
-                                "Snapshot schedule set to {}.",
-                                format::duration_secs(interval_secs)
-                            ),
+                            tf!("Snapshot schedule set to {}.", schedule),
                         );
                     }
                     Err(e) => self.fail(&id, &e),
