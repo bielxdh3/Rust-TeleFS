@@ -349,7 +349,7 @@ struct Inner<S> {
     /// Number of concurrent remote part calls, kept separate so small parts can fill lanes.
     upload_slots: Semaphore,
     /// Bytes of remote part uploads in flight, apart from `remote`.
-    upload_bytes: Semaphore,
+    upload_bytes: UploadBytes,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -461,8 +461,26 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(super) fn upload_permit_weight(remote_len: u64) -> u32 {
-    remote_len.clamp(1, u64::from(u32::MAX)) as u32
+/// Bytes of the parts on the network at once.
+pub(super) struct UploadBytes {
+    permits: Semaphore,
+    capacity: u32,
+}
+
+impl UploadBytes {
+    fn new(capacity: usize) -> Self {
+        let capacity = u32::try_from(capacity).unwrap_or(u32::MAX).max(1);
+        Self {
+            permits: Semaphore::new(capacity as usize),
+            capacity,
+        }
+    }
+
+    /// A part larger than the whole budget takes all of it and so goes alone: a dispatched part
+    /// keeps its journaled size, whatever part size the volume was reopened with.
+    fn weight(&self, remote_len: u64) -> u32 {
+        remote_len.clamp(1, u64::from(self.capacity)) as u32
+    }
 }
 
 /// Queued files large enough to fill a part's chunk window that upload at the same time.
@@ -472,7 +490,7 @@ const QUEUE_POLL: Duration = Duration::from_millis(100);
 
 async fn upload_permits<'a>(
     slots: &'a Semaphore,
-    bytes: &'a Semaphore,
+    bytes: &'a UploadBytes,
     remote_len: u64,
     cancel: &CancellationToken,
 ) -> Result<Option<(SemaphorePermit<'a>, SemaphorePermit<'a>)>> {
@@ -484,7 +502,7 @@ async fn upload_permits<'a>(
     let byte_permit = tokio::select! {
         biased;
         () = cancel.cancelled() => return Ok(None),
-        permit = bytes.acquire_many(upload_permit_weight(remote_len)) => {
+        permit = bytes.permits.acquire_many(bytes.weight(remote_len)) => {
             permit.map_err(|_| CoreError::Cancelled)?
         }
     };
@@ -630,7 +648,7 @@ impl<S: RemoteStorage> Volume<S> {
                 storage,
                 remote: Semaphore::new(max_remote_concurrency),
                 upload_slots: Semaphore::new(max_remote_concurrency),
-                upload_bytes: Semaphore::new(max_upload_bytes),
+                upload_bytes: UploadBytes::new(max_upload_bytes),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),

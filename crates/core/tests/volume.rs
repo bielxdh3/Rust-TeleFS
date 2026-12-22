@@ -2717,3 +2717,38 @@ async fn a_cache_file_that_lost_a_block_is_repaired_by_the_next_fetch() {
         "the repaired blocks are read from the cache, not from the remote"
     );
 }
+
+/// A dispatched part keeps its journaled size. Reopened with a smaller part size, that size is
+/// larger than the whole upload byte budget: it is sent alone instead of waiting for ever.
+#[tokio::test]
+async fn a_dispatched_part_larger_than_the_reopened_byte_budget_is_still_uploaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(MemoryStorage::new());
+    let mut before = config(4096, 1 << 20);
+    before.max_remote_concurrency = 1;
+    let vol = Volume::open(&root, storage.clone(), before.clone()).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &[7; 4096]).await.unwrap();
+    vol.flush(h).unwrap();
+    vol.close(h).unwrap();
+    storage.fail_next(Op::Put, 1, Fault::Transient);
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    drop(vol);
+
+    let mut after = before;
+    after.part_size = 1024;
+    let vol = Volume::open(&root, storage.clone(), after).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), vol.process_next())
+        .await
+        .expect("the dispatched part never got its byte permits")
+        .unwrap()
+        .expect("the job is due");
+
+    assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    let h = vol.open_file("/f").unwrap();
+    assert_eq!(vol.read(h, 0, 4096).await.unwrap(), [7; 4096]);
+}
