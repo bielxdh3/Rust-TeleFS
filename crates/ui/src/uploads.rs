@@ -1921,10 +1921,11 @@ fn detail_header(
         UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused
     );
     let is_paused = state == UploadFileState::Paused;
-    let action_label = if is_paused {
-        "Resume upload"
-    } else {
-        "Pause upload"
+    let action_label = match (is_paused, detail.pausing) {
+        (true, true) => "Resuming...",
+        (false, true) => "Pausing...",
+        (true, false) => "Resume upload",
+        (false, false) => "Pause upload",
     };
     let action_icon = if is_paused {
         widgets::icon::PLAY

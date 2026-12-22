@@ -170,6 +170,26 @@ fn upload_details_show_pause_or_resume_and_pause_all_controls() {
 }
 
 #[test]
+fn pending_pause_and_resume_buttons_show_the_pending_action_and_disable_input() {
+    let mut pausing_state = sample_state();
+    pausing_state.pausing.insert(("d1".into(), 7));
+    let pausing = harness_with(1_280.0, pausing_state);
+    let button = pausing.get_by_role_and_label(Role::Button, "Pausing...");
+    assert!(button.accesskit_node().is_disabled());
+
+    let mut resuming_state = sample_state();
+    resuming_state
+        .files
+        .get_mut(&("d1".into(), 7))
+        .unwrap()
+        .state = UploadFileState::Paused;
+    resuming_state.pausing.insert(("d1".into(), 7));
+    let resuming = harness_with(1_280.0, resuming_state);
+    let button = resuming.get_by_role_and_label(Role::Button, "Resuming...");
+    assert!(button.accesskit_node().is_disabled());
+}
+
+#[test]
 fn upload_pause_buttons_emit_ui_actions() {
     let actions = Rc::new(RefCell::new(Vec::new()));
     let captured = Rc::clone(&actions);
@@ -967,6 +987,37 @@ fn the_cancel_button_draws_a_focus_ring_when_the_keyboard_reaches_it() {
     assert!(
         drawn,
         "the focused Cancel button draws no focus ring around {ring:?}"
+    );
+}
+
+#[test]
+fn the_pause_button_draws_a_focus_ring_when_the_keyboard_reaches_it() {
+    let mut harness = uploads_harness(1_280.0);
+    for _ in 0..60 {
+        if harness
+            .get_by_role_and_label(Role::Button, "Pause upload")
+            .is_focused()
+        {
+            break;
+        }
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+    }
+    let pause = harness.get_by_role_and_label(Role::Button, "Pause upload");
+    assert!(pause.is_focused(), "Tab must reach the Pause button");
+    assert!(
+        pause.rect().height() >= 44.0,
+        "target too small: {:?}",
+        pause.rect()
+    );
+    let ring = pause.rect().expand(2.0);
+    let color = Tones::for_theme(harness.ctx.theme()).focus;
+    let drawn = outlines_in(&harness, color).into_iter().any(|found| {
+        (found.min - ring.min).length() < 0.5 && (found.max - ring.max).length() < 0.5
+    });
+    assert!(
+        drawn,
+        "the focused Pause button draws no focus ring around {ring:?}"
     );
 }
 

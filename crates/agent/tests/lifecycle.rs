@@ -1128,6 +1128,12 @@ async fn pause_and_pause_all_uploads_use_the_agent_ipc_and_resume_one_file() {
             .iter()
             .all(|file| file.state == UploadFileState::Paused)
     );
+    let second = drives[0]
+        .files
+        .iter()
+        .find(|file| file.path == "/second.bin")
+        .map(|file| (file.path.clone(), file.node, file.publication_id))
+        .unwrap();
 
     let local = volume.open_file("/first.bin").unwrap();
     assert_eq!(
@@ -1165,6 +1171,25 @@ async fn pause_and_pause_all_uploads_use_the_agent_ipc_and_resume_one_file() {
             .any(|file| file.path == "/second.bin"
                 && file.state == telefs_core::volume::UploadFileState::Paused)
     );
+    assert_eq!(
+        fx.agent
+            .handle(RequestBody::SetUploadPaused {
+                drive: drive.id.clone(),
+                path: second.0,
+                node: second.1,
+                publication_id: second.2,
+                paused: false,
+            })
+            .await
+            .unwrap(),
+        ResponseBody::Ack
+    );
+    eventually("the second upload to be confirmed", || async {
+        volume.upload_progress(0).unwrap().0.iter().any(|file| {
+            file.node == second.1 && file.state == telefs_core::volume::UploadFileState::Confirmed
+        })
+    })
+    .await;
     fx.agent.shutdown().await;
 }
 

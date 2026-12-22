@@ -234,6 +234,8 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Pause upload", "Pausar envio"),
     ("Resume upload", "Retomar envio"),
     ("Pause all", "Pausar tudo"),
+    ("Pausing...", "Pausando..."),
+    ("Resuming...", "Retomando..."),
     ("RAM buffer", "Buffer de RAM"),
     (
         "If Explorer is still copying in RAM mode, it waits when the buffer is full.",

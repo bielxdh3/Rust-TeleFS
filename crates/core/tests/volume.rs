@@ -809,6 +809,56 @@ async fn pausing_an_in_flight_upload_keeps_local_bytes_and_resumes_after_reopen(
 }
 
 #[tokio::test]
+async fn pausing_a_ram_staged_upload_survives_a_graceful_restart() {
+    let mut cfg = config(1000, 1 << 20);
+    cfg.memory_staging = true;
+    let mut fx = Fx::with_config(cfg);
+    let data = pattern(6000);
+    let handle = fx.put_file("/paused-ram.bin", &data).await;
+    let file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused-ram.bin")
+        .unwrap();
+
+    assert!(fx.vol.memory_staging_stats().0 > 0);
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused-ram.bin", file.node, file.publication_id, true)
+            .unwrap()
+    );
+    assert_eq!(fx.vol.read(handle, 0, data.len()).await.unwrap(), data);
+
+    fx.vol.persist_pending_writes_to_disk().unwrap();
+    fx.reopen();
+    let resumed_file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused-ram.bin")
+        .unwrap();
+    assert_eq!(
+        resumed_file.state,
+        telefs_core::volume::UploadFileState::Paused
+    );
+    let reopened = fx.vol.open_file("/paused-ram.bin").unwrap();
+    assert_eq!(fx.vol.read(reopened, 0, data.len()).await.unwrap(), data);
+    assert!(fx.vol.run_uploads(2).await.unwrap().is_empty());
+
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused-ram.bin", file.node, file.publication_id, false)
+            .unwrap()
+    );
+    fx.upload_all().await;
+}
+
+#[tokio::test]
 async fn pause_all_keeps_each_upload_out_of_the_claim_queue() {
     let fx = Fx::new(1000, 1 << 20);
     fx.put_file("/one.bin", &pattern(2000)).await;
