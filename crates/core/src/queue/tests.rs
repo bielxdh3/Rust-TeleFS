@@ -309,3 +309,22 @@ fn without_a_reboot_unsynced_data_is_still_queued() {
     f.q.recover(false).unwrap();
     assert_eq!(f.state(n), JobState::Queued);
 }
+
+#[test]
+fn claiming_the_next_upload_does_not_read_the_whole_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("q.db")).unwrap();
+    let plan: Vec<String> = db
+        .with(|c| {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {CLAIM_NEXT}"))?;
+            let rows = st.query_map([0i64], |r| r.get::<_, String>(3))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap();
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.starts_with("SCAN") || step.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+}

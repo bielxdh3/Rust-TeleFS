@@ -118,6 +118,13 @@ fn set_state(c: &Connection, node: NodeId, state: JobState) -> Result<()> {
     Ok(())
 }
 
+/// Runs once per uploaded file, so it must find the next due job without reading the queue.
+const CLAIM_NEXT: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
+     WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.next_attempt_at <= ?1
+                   AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = j.node AND e.write_pending = 1)
+                   ORDER BY j.next_attempt_at, j.node LIMIT 1)
+     RETURNING node";
+
 impl Queue {
     pub fn new(db: Db, cfg: QueueConfig) -> Self {
         Self { db, cfg }
@@ -285,17 +292,9 @@ impl Queue {
     pub fn claim_next(&self) -> Result<Option<NodeId>> {
         let now = now_ms();
         self.db.tx(|c| {
-            Ok(c.query_row(
-                "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-                 WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.next_attempt_at <= ?1
-                               AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = j.node AND e.write_pending = 1)
-                               ORDER BY j.next_attempt_at, j.node LIMIT 1)
-                 RETURNING node",
-                [now],
-                |r| r.get::<_, i64>(0),
-            )
-            .optional()?
-            .map(|n| n as u64))
+            Ok(c.query_row(CLAIM_NEXT, [now], |r| r.get::<_, i64>(0))
+                .optional()?
+                .map(|n| n as u64))
         })
     }
 
@@ -399,7 +398,7 @@ impl Queue {
     }
 
     pub fn stats(&self) -> Result<QueueStats> {
-        self.db.with(|c| {
+        self.db.report(|c| {
             let mut s = QueueStats::default();
             let mut st = c.prepare(
                 "SELECT j.state, COUNT(*), COALESCE(SUM(n.size), 0)
