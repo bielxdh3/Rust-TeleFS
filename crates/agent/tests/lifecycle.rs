@@ -5487,3 +5487,49 @@ async fn removing_an_import_leaves_a_colliding_user_folder_and_the_drive_mountab
     assert!(remounted.stat(&mine).is_ok(), "the user's folder was lost");
     fx.agent.shutdown().await;
 }
+
+#[tokio::test]
+async fn removing_an_import_survives_a_failure_between_its_two_writes() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Reference group");
+    fx.transport
+        .seed_document(dialog.id, "reference.txt", b"remote".to_vec());
+    let root = format!("/Canais/Reference group ({})", dialog.id);
+    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    eventually("the imported folder", || async {
+        volume.stat(&root).is_ok()
+    })
+    .await;
+    let unmount = RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    ok(&fx.agent, unmount.clone()).await;
+
+    // the registry cannot be rewritten: the removal stops between its two writes
+    let paths = fx.paths.clone();
+    let blocker = paths.imported_chats_file().with_extension("json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    let remove = RequestBody::RemoveImportedChat { chat_id: dialog.id };
+    assert!(fx.agent.handle(remove.clone()).await.is_err());
+    let saved = std::fs::read_to_string(paths.drives_file()).unwrap();
+    assert!(
+        saved.contains(&root),
+        "no cleanup intent was saved: {saved}"
+    );
+
+    // still imported, so a mount must not take its folder away
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[1].1.clone();
+    assert!(volume.stat(&root).is_ok());
+    ok(&fx.agent, unmount).await;
+
+    std::fs::remove_dir(&blocker).unwrap();
+    ok(&fx.agent, remove).await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[2].1.clone();
+    assert!(volume.stat(&root).is_err());
+    fx.agent.shutdown().await;
+}

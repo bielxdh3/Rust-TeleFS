@@ -21,6 +21,7 @@ use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
+use telefs_core::path::{MAX_COMPONENT_UTF16, validate_component};
 use telefs_core::volume::{
     ImportOptions, RemoteViewFile, UploadFileProgress as CoreUploadFileProgress,
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
@@ -168,6 +169,9 @@ fn document_category(name: &str, mime_type: Option<&str>) -> &'static str {
     }
 }
 
+/// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
+const MAX_REMOTE_NAME_UTF16: usize = MAX_COMPONENT_UTF16 - 40;
+
 fn safe_remote_file_name(name: &str, id: i64) -> String {
     let leaf = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let mut safe = leaf
@@ -181,24 +185,26 @@ fn safe_remote_file_name(name: &str, id: i64) -> String {
             }
         })
         .collect::<String>();
+    let mut units = 0;
     safe = safe
         .trim()
-        .trim_end_matches([' ', '.'])
         .chars()
-        .take(240)
-        .collect();
-    if safe.is_empty() || safe == "." || safe == ".." {
+        .take_while(|ch| {
+            units += ch.len_utf16();
+            units <= MAX_REMOTE_NAME_UTF16
+        })
+        .collect::<String>()
+        .trim_end_matches([' ', '.'])
+        .to_owned();
+    if safe.is_empty() {
         return format!("file-{id}");
     }
-    let stem = safe.split('.').next().unwrap_or_default();
-    if [
-        "con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8",
-        "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
-    ]
-    .iter()
-    .any(|reserved| stem.eq_ignore_ascii_case(reserved))
-    {
+    // the catalog decides what a name may be; a device name only needs a prefix
+    if validate_component(&safe).is_err() {
         safe.insert(0, '_');
+    }
+    if validate_component(&safe).is_err() {
+        return format!("file-{id}");
     }
     safe
 }
@@ -1810,30 +1816,33 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 
     async fn remove_imported_chat(&self, chat_id: i64) -> Result<ResponseBody, ErrorBody> {
-        let chat = {
+        let not_imported = || err(ErrorCode::NotFound, "this chat is not imported");
+        let root = lock(&self.imported_chats)
+            .get(&chat_id)
+            .map(imported_chat_root)
+            .ok_or_else(not_imported)?;
+        let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
+        // Saved before the chat leaves the registry: stopped in between, the chat is still
+        // listed and can be removed again, and no folder is left without its cleanup.
+        for drive in &drives {
+            let mut record = lock(&drive.rec);
+            if !record.pending_remote_view_removals.contains(&root) {
+                record.pending_remote_view_removals.push(root.clone());
+            }
+        }
+        self.save()?;
+        {
             let _persist = lock(&self.persist);
             let mut chats = lock(&self.imported_chats);
-            let chat = chats
-                .remove(&chat_id)
-                .ok_or_else(|| err(ErrorCode::NotFound, "this chat is not imported"))?;
+            let chat = chats.remove(&chat_id).ok_or_else(not_imported)?;
             let all: Vec<_> = chats.values().cloned().collect();
             if let Err(error) = save_imported_chats(&self.paths.imported_chats_file(), &all) {
                 chats.insert(chat_id, chat);
                 return Err(err(ErrorCode::Internal, error));
             }
-            chat
-        };
+        }
         self.notify_remote_views_changed();
-        let root = imported_chat_root(&chat);
-        let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
         for drive in drives {
-            {
-                let mut record = lock(&drive.rec);
-                if !record.pending_remote_view_removals.contains(&root) {
-                    record.pending_remote_view_removals.push(root.clone());
-                }
-            }
-            self.save()?;
             if let Some(volume) = drive.run.lock().await.volume.clone() {
                 let _sync_guard = drive.remote_views.lock.lock().await;
                 volume
@@ -2362,10 +2371,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
         .map_err(core_err)?;
         if !rec.pending_remote_view_removals.is_empty() {
-            for view in &rec.pending_remote_view_removals {
+            // a chat still listed had its removal stopped half way: its folder stays
+            let listed: HashSet<_> = lock(&self.imported_chats)
+                .values()
+                .map(imported_chat_root)
+                .collect();
+            let (kept, due): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut rec.pending_remote_view_removals)
+                    .into_iter()
+                    .partition(|view| listed.contains(view));
+            for view in &due {
                 volume.remove_readonly_remote_tree(view).map_err(core_err)?;
             }
-            rec.pending_remote_view_removals.clear();
+            rec.pending_remote_view_removals = kept;
             *lock(&d.rec) = rec.clone();
             self.save()?;
         }

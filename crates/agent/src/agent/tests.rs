@@ -178,3 +178,38 @@ fn write_mode_requests_that_race_leave_the_saved_preference_and_the_budget_agree
     );
     assert_eq!(saved.upload_part_size_mb, 128);
 }
+
+#[test]
+fn imported_names_are_valid_catalog_components_with_their_suffixes() {
+    use telefs_core::path::validate_component;
+    for title in [
+        "a".repeat(300),
+        "\u{1f4c1}".repeat(240),
+        format!("{}. tail", "b".repeat(214)),
+        "CONIN$".into(),
+        "com\u{b9}.txt".into(),
+    ] {
+        let chat = ImportedChatInfo {
+            id: i64::MIN,
+            title: title.clone(),
+            kind: ChatKind::Group,
+        };
+        let root = imported_chat_root(&chat);
+        let folder = root.strip_prefix("/Canais/").unwrap();
+        validate_component(folder).unwrap_or_else(|error| panic!("{title:?}: {error}"));
+
+        // the same name twice: both get a message id suffix
+        let document = |message_id| ChatDocument {
+            message_id,
+            name: title.clone(),
+            size: 1,
+            mime_type: None,
+            telefs_owned: false,
+        };
+        let (_, files) = remote_tree_entries(1, &[document(i32::MAX - 1), document(i32::MAX)]);
+        for file in files {
+            let (_, name) = file.path.split_once('/').unwrap();
+            validate_component(name).unwrap_or_else(|error| panic!("{title:?}: {error}"));
+        }
+    }
+}
