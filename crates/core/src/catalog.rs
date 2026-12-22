@@ -266,12 +266,30 @@ fn rename(
     Ok((get(c, id)?, replaced))
 }
 
+/// Whether `node` belongs to a read-only remote view. The read-only attribute alone does not
+/// count; testing it first spares writable nodes the lookup.
+fn in_remote_view(c: &Connection, node: &Node) -> Result<bool> {
+    if !node.readonly {
+        return Ok(false);
+    }
+    c.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM remote_view_directories WHERE node = ?1
+            UNION ALL
+            SELECT 1 FROM remote_view_files WHERE node = ?1
+        )",
+        [node.id as i64],
+        |row| row.get(0),
+    )
+    .map_err(CoreError::from)
+}
+
 fn delete(c: &Connection, id: NodeId) -> Result<()> {
     if id == ROOT_ID {
         return Err(CoreError::InvalidMove("the root cannot be deleted"));
     }
     let node = get(c, id)?;
-    if node.readonly {
+    if in_remote_view(c, &node)? {
         return Err(CoreError::InvalidMove(
             "a read-only remote view cannot be changed",
         ));
@@ -469,19 +487,8 @@ impl Catalog {
         })
     }
 
-    pub fn is_remote_view_node(&self, id: NodeId) -> Result<bool> {
-        self.db.with(|c| {
-            c.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM remote_view_directories WHERE node = ?1
-                    UNION ALL
-                    SELECT 1 FROM remote_view_files WHERE node = ?1
-                )",
-                [id as i64],
-                |row| row.get(0),
-            )
-            .map_err(CoreError::from)
-        })
+    pub fn in_remote_view(&self, node: &Node) -> Result<bool> {
+        self.db.with(|c| in_remote_view(c, node))
     }
 
     /// Reconcile a subtree backed by existing remote documents. Stale local entries are

@@ -113,6 +113,27 @@ async fn deleting_a_parent_detaches_remote_views_without_deleting_the_remote_fil
     assert!(fx.storage.contains(&remote));
 }
 
+#[tokio::test]
+async fn the_readonly_attribute_alone_does_not_make_a_remote_view() {
+    let fx = Fx::new(1024, 1 << 20);
+    let v = &fx.vol;
+    v.mkdir("/docs").unwrap();
+    let dir = v.open_dir("/docs").unwrap();
+    v.set_readonly(dir, true).unwrap();
+    let h = v.create("/docs/a.txt").unwrap();
+    // a file may be created with the attribute already set and filled afterwards
+    v.set_readonly(h, true).unwrap();
+    v.write(h, 0, b"hello").await.unwrap();
+    v.truncate(h, 4).await.unwrap();
+    assert_eq!(v.read(h, 0, 10).await.unwrap(), b"hell");
+    v.close(h).unwrap();
+    v.mkdir("/docs/sub").unwrap();
+    v.rename("/docs/a.txt", "/docs/b.txt", false).unwrap();
+    v.delete("/docs/b.txt").unwrap();
+    v.delete("/docs/sub").unwrap();
+    v.delete("/docs").unwrap();
+}
+
 // ---------- namespace and handles ----------
 
 #[tokio::test]

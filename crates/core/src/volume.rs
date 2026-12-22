@@ -671,7 +671,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub fn mkdir(&self, path: &str) -> Result<Node> {
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
-        if parent.readonly {
+        if self.inner.catalog.in_remote_view(&parent)? {
             return Err(CoreError::InvalidMove(
                 "cannot create a child in a read-only directory",
             ));
@@ -752,7 +752,12 @@ impl<S: RemoteStorage> Volume<S> {
     /// Store the read-only attribute (enforcement is up to the caller).
     pub fn set_readonly(&self, h: Handle, readonly: bool) -> Result<()> {
         let id = self.node_of(h)?;
-        if !readonly && self.inner.catalog.is_remote_view_node(id)? {
+        if !readonly
+            && self
+                .inner
+                .catalog
+                .in_remote_view(&self.inner.catalog.get(id)?)?
+        {
             return Err(CoreError::InvalidMove(
                 "a remote view cannot be made writable",
             ));
@@ -769,7 +774,9 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<Node> {
         let node = self.resolve(from)?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
-        if node.readonly || parent.readonly {
+        if self.inner.catalog.in_remote_view(&node)?
+            || self.inner.catalog.in_remote_view(&parent)?
+        {
             return Err(CoreError::InvalidMove(
                 "a read-only remote view cannot be changed",
             ));
@@ -817,7 +824,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Delete a file or an empty directory (logical tombstone).
     pub fn delete(&self, path: &str) -> Result<()> {
         let node = self.resolve(path)?;
-        if node.readonly {
+        if self.inner.catalog.in_remote_view(&node)? {
             return Err(CoreError::InvalidMove(
                 "a read-only remote view cannot be changed",
             ));
@@ -861,7 +868,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Create a new empty file and open it.
     pub fn create(&self, path: &str) -> Result<Handle> {
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
-        if parent.readonly {
+        if self.inner.catalog.in_remote_view(&parent)? {
             return Err(CoreError::InvalidMove(
                 "cannot create a child in a read-only directory",
             ));
@@ -1040,7 +1047,11 @@ impl<S: RemoteStorage> Volume<S> {
                 return Ok(Vec::new());
             }
             let len = len.min((node.size - offset).min(usize::MAX as u64) as usize);
-            let remote_view = self.inner.catalog.remote_view_file(id)?;
+            // Only read-only nodes can be remote views: writable files skip the lookup.
+            let remote_view = match node.readonly {
+                true => self.inner.catalog.remote_view_file(id)?,
+                false => None,
+            };
             if remote_view.is_none() && self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
                 drop(_st);
                 return self.read_dirty(id, offset, len).await;
@@ -1088,17 +1099,12 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
         self.ensure_not_quiesced()?;
         let id = self.node_of(h)?;
-        if self.file(id)?.readonly {
-            return Err(CoreError::InvalidMove(
-                "a read-only remote view cannot be changed",
-            ));
-        }
         offset
             .checked_add(data.len() as u64)
             .filter(|end| *end <= MAX_FILE_SIZE)
             .ok_or(CoreError::TooLarge)?;
         if data.is_empty() {
-            self.file(id)?;
+            self.ensure_not_remote_view(&self.file(id)?)?;
             return Ok(()); // nothing to change: no download, no dirty data
         }
         let _writer = if self.inner.cfg.memory_staging {
@@ -1184,11 +1190,6 @@ impl<S: RemoteStorage> Volume<S> {
     /// Set the file length (extending with zeros or discarding the tail).
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         let id = self.node_of(h)?;
-        if self.file(id)?.readonly {
-            return Err(CoreError::InvalidMove(
-                "a read-only remote view cannot be changed",
-            ));
-        }
         self.truncate_node(id, len, false).await
     }
 
@@ -1244,6 +1245,15 @@ impl<S: RemoteStorage> Volume<S> {
             .get(&h.0)
             .copied()
             .ok_or(CoreError::BadHandle)
+    }
+
+    fn ensure_not_remote_view(&self, node: &Node) -> Result<()> {
+        if self.inner.catalog.in_remote_view(node)? {
+            return Err(CoreError::InvalidMove(
+                "a read-only remote view cannot be changed",
+            ));
+        }
+        Ok(())
     }
 
     fn file(&self, id: NodeId) -> Result<Node> {
