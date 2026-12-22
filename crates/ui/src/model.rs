@@ -582,7 +582,7 @@ pub struct Model {
 
 fn localized_notice(message: &str) -> String {
     if let Some(detail) = message.strip_prefix("snapshot failed: ") {
-        return tf!("Snapshot failed: {}", detail);
+        return tf!("Backup failed: {}", detail);
     }
     if let Some(detail) = message.strip_prefix("QR login: ") {
         return tf!("QR sign-in failed: {}", detail);

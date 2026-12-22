@@ -774,7 +774,7 @@ pub static PT_B: &[(&str, &str)] = &[
         "Could not query the scheduled task {}",
         "Não foi possível consultar a tarefa agendada {}",
     ),
-    ("Snapshot failed: {}", "Falha ao criar o instantâneo: {}"),
+    ("Backup failed: {}", "Falha no backup: {}"),
     ("QR sign-in failed: {}", "Falha no login por QR: {}"),
     (
         "Remote snapshot head {} changed; the local catalog was kept as a conflict copy at {}",

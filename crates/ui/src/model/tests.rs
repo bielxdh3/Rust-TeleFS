@@ -1061,10 +1061,7 @@ fn notices_are_shown_and_stick_to_their_drive() {
 fn agent_notice_templates_are_localized_before_they_reach_toasts() {
     crate::i18n::set_lang(crate::i18n::Lang::PtBr);
     let notices = [
-        (
-            "snapshot failed: disk full",
-            "Falha ao criar o instantâneo: disk full",
-        ),
+        ("snapshot failed: disk full", "Falha no backup: disk full"),
         ("QR login: timed out", "Falha no login por QR: timed out"),
         (
             "remote snapshot head 7 changed; the local catalog was kept as a conflict copy at D:\\TeleFS\\drive",

@@ -114,8 +114,12 @@ fn setup_progress_step(model: &Model) -> Option<usize> {
 
 fn setup_progress(ui: &mut egui::Ui, current_step: usize) {
     let visuals = ui.visuals().clone();
-    ui.horizontal_wrapped(|ui| {
+    // Explicit columns: a wrapped row cannot move a whole step down, so the last one was
+    // squeezed into a sliver on narrow windows (200% scaling).
+    let per_row = if ui.available_width() < 720.0 { 2 } else { 4 };
+    ui.columns(per_row, |columns| {
         for (index, step) in SETUP_STEPS.iter().enumerate() {
+            let ui = &mut columns[index % per_row];
             let status = if index < current_step {
                 "Completed"
             } else if index == current_step {
@@ -1905,8 +1909,21 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     actions.push(Action::AskRestore(id.clone()));
                 }
             });
-            if drive.state != DriveState::Mounted && !snapshot_busy {
-                widgets::small_muted(ui, "Mount the drive before making a backup.");
+            let hint = match drive.state {
+                DriveState::Locked => {
+                    Some(tf!("Unlock {} before restoring its backup.", drive.name))
+                }
+                DriveState::Error => Some(tf!(
+                    "Fix the issue with {} before restoring its backup.",
+                    drive.name
+                )),
+                DriveState::Stopped if !snapshot_busy => {
+                    Some(tr("Mount the drive before making a backup.").into_owned())
+                }
+                DriveState::Stopped | DriveState::Mounted => None,
+            };
+            if let Some(hint) = hint {
+                widgets::small_muted(ui, &hint);
             }
         });
         ui.add_space(theme::space::M);
@@ -4843,6 +4860,62 @@ mod tests {
             }
             assert!(heights[0] >= 360.0, "tiny log at {width}: {heights:?}");
             assert!(heights[1] >= heights[0] + 400.0, "fixed log: {heights:?}");
+        }
+    }
+
+    #[test]
+    fn the_setup_step_bar_fits_at_200_percent_scaling() {
+        for (lang, steps) in [
+            (
+                Lang::EnUs,
+                [
+                    "Step 1 of 4: Language · Completed",
+                    "Step 2 of 4: Start with Windows · Current",
+                    "Step 3 of 4: Sign in to Telegram · Next",
+                    "Step 4 of 4: Create your first drive · Next",
+                ],
+            ),
+            (
+                Lang::PtBr,
+                [
+                    "Etapa 1 de 4: Idioma · Concluída",
+                    "Etapa 2 de 4: Iniciar com o Windows · Em andamento",
+                    "Etapa 3 de 4: Entre no Telegram · Próxima",
+                    "Etapa 4 de 4: Crie seu primeiro drive · Próxima",
+                ],
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.prefs = crate::settings::UiPrefs::first_run();
+            state.model.prefs.lang = Some(lang);
+            let harness = harness_for(state, vec2(540.0, 700.0));
+            for label in steps {
+                let step = harness.get_by_label(label).rect();
+                assert!(step.right() <= 540.0, "{label} cut: {step:?}");
+                assert!(step.height() <= 80.0, "{label} squeezed: {step:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_disabled_restore_says_what_to_do_first() {
+        for (drive_state, hint) in [
+            (
+                DriveState::Locked,
+                "Unlock d1 name before restoring its backup.",
+            ),
+            (
+                DriveState::Error,
+                "Fix the issue with d1 name before restoring its backup.",
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            let mut drive = sample_drive("d1", drive_state);
+            drive.name = "d1 name".into();
+            state.model.drives.push(drive);
+            let harness = harness_for(state, vec2(1_080.0, 1_000.0));
+            assert_eq!(harness.query_all_by_label(hint).count(), 1, "{hint}");
         }
     }
 
