@@ -20,6 +20,8 @@
 - A damaged preview cache is read again from Telegram instead of being served.
 - Sync conflict copies of very long names stay openable.
 - Unmounting stops a grouped upload in progress; it is reconciled on the next run.
+- Drive sync no longer confirms changes it has not read yet.
+- Truncating a file while it is being written no longer risks a crash.
 
 ## 1.1.0
 

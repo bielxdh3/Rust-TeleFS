@@ -66,3 +66,26 @@ async fn the_end_of_the_file_stays_in_the_buffer_until_close() {
     fx.vol.close(h).unwrap();
     fx.upload_all().await;
 }
+
+#[tokio::test]
+async fn start_ready_parts_after_a_zero_length_truncate_is_a_noop() {
+    let mut cfg = config(1024, 1 << 20);
+    cfg.memory_staging = true;
+    cfg.staging_limit = Some(2048);
+    cfg.block_size = 256;
+    let fx = Fx::with_config(cfg);
+
+    let h = fx.vol.create("/written.bin").unwrap();
+    fx.vol.write(h, 0, &[7; 1536]).await.unwrap();
+    let buffer = fx.vol.create("/buffer.bin").unwrap();
+    fx.vol.write(buffer, 0, &[9; 512]).await.unwrap();
+    assert_eq!(fx.vol.memory_staging_stats().0, 2048);
+
+    // The callback runs after write returns; another handle truncates before it gets here.
+    let truncate_handle = fx.vol.open_file("/written.bin").unwrap();
+    fx.vol.truncate(truncate_handle, 0).await.unwrap();
+    assert_eq!(fx.vol.memory_staging_stats().0, 512);
+
+    fx.vol.start_ready_parts(h, 0, 1536).await.unwrap();
+    assert_eq!(fx.vol.active_upload_parts(), 0);
+}
