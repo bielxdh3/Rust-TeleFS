@@ -26,7 +26,8 @@ pub const MAX_DRIVE_SIZE_BYTES: u64 = 8 << 50;
 pub const DEFAULT_DRIVE_SIZE_BYTES: u64 = 100 << 40;
 /// Thumbnail and icon cache of a drive: 0 (off) up to 10 GB.
 pub const MAX_PREVIEW_BYTES: u64 = 10_000_000_000;
-pub const DEFAULT_PREVIEW_BYTES: u64 = 1_000_000_000;
+/// Off until the user turns it on: preloading downloads from Telegram in the background.
+pub const DEFAULT_PREVIEW_BYTES: u64 = 0;
 pub const MIN_CACHE_LIMIT_BYTES: u64 = 1_000_000_000;
 pub const MAX_CACHE_LIMIT_BYTES: u64 = 500_000_000_000;
 pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
@@ -1569,12 +1570,13 @@ mod wire_tests {
     }
 
     #[test]
-    fn the_thumbnail_cache_is_off_to_10_gb_and_defaults_to_1_gb() {
+    fn the_thumbnail_cache_goes_from_off_to_10_gb_and_defaults_to_off() {
         let old: DriveOptions = serde_json::from_str(
             r#"{"mount_point":"T:","label":"TeleFS","cache_limit":10000000000,"auto_mount":true}"#,
         )
         .unwrap();
-        assert_eq!(old.preview_limit, 1_000_000_000);
+        assert_eq!(old.preview_limit, 0);
+        assert_eq!(DEFAULT_PREVIEW_BYTES, 0, "new drives start with it off");
         let request = |preview_limit| RequestBody::SetStorageOptions {
             drive: "d1".into(),
             cache_limit: MIN_CACHE_LIMIT_BYTES,

@@ -5207,6 +5207,21 @@ async fn a_new_drive_size_is_saved_even_while_mounted() {
 async fn a_mounted_drive_preloads_thumbnails_in_the_background() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
+    // off by default: the user turns it on in the drive settings, before mounting
+    ok(
+        &fx.agent,
+        RequestBody::SetStorageOptions {
+            drive: d.id.clone(),
+            cache_limit: d.options.cache_limit,
+            read_cache: d.options.read_cache,
+            cache_dir: None,
+            cache_unlimited: d.options.cache_unlimited,
+            cache_retention: d.options.cache_retention,
+            size_bytes: None,
+            preview_limit: Some(1 << 20),
+        },
+    )
+    .await;
     mount(&fx.agent, &d.id).await;
     let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     write_file(&vol, "/photo.jpg", &[7; 4096]).await;
