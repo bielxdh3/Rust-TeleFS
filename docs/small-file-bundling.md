@@ -88,3 +88,12 @@ The document name and size reveal how much was bundled, not the file names or bo
 2. Bundling uploader with crash recovery.
 3. Encryption and snapshot tests.
 4. Compaction.
+
+## Not done yet
+
+- Compaction (step 4). A mostly dead bundle keeps its whole document.
+- A waiting period before a small bundle is sent.
+- The bundle buffer (at most one part) is not counted in the RAM write budget.
+- Upload progress shows bundle members as queued until the document is confirmed.
+- Speed on a real account has not been measured.
+
