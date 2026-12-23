@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const PROTOCOL_VERSION: u16 = 2;
+/// How long the agent may spend asking for the latest release; a client waits a little longer.
+pub const UPDATE_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+/// How long the agent may spend preparing an update: release details, checksums and the
+/// installer download. A client waits a little longer, so the agent's answer reaches it.
+pub const UPDATE_PREPARE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4 * 60);
 
 /// Longest accepted string field (paths, names, messages).
 pub const MAX_STRING: usize = 4096;
@@ -14,6 +19,14 @@ pub const MAX_SECRET: usize = 256;
 pub const MAX_LIST: usize = 512;
 /// Most log lines a client may ask for.
 pub const MAX_LOG_LINES: u32 = 1000;
+/// Size a drive shows in Windows, in binary units (what Explorer displays). It is only what the
+/// system reports: the storage itself has no total limit.
+pub const MIN_DRIVE_SIZE_BYTES: u64 = 1 << 30;
+pub const MAX_DRIVE_SIZE_BYTES: u64 = 8 << 50;
+pub const DEFAULT_DRIVE_SIZE_BYTES: u64 = 100 << 40;
+/// Thumbnail and icon cache of a drive: 0 (off) up to 10 GB.
+pub const MAX_PREVIEW_BYTES: u64 = 10_000_000_000;
+pub const DEFAULT_PREVIEW_BYTES: u64 = 1_000_000_000;
 pub const MIN_CACHE_LIMIT_BYTES: u64 = 1_000_000_000;
 pub const MAX_CACHE_LIMIT_BYTES: u64 = 500_000_000_000;
 pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
@@ -158,6 +171,30 @@ fn default_read_cache() -> bool {
     true
 }
 
+fn default_drive_size_bytes() -> u64 {
+    DEFAULT_DRIVE_SIZE_BYTES
+}
+
+fn default_preview_limit() -> u64 {
+    DEFAULT_PREVIEW_BYTES
+}
+
+fn check_preview_limit(bytes: u64) -> Result<(), String> {
+    if bytes <= MAX_PREVIEW_BYTES {
+        Ok(())
+    } else {
+        Err("The thumbnail cache can use at most 10 GB.".into())
+    }
+}
+
+fn check_drive_size(bytes: u64) -> Result<(), String> {
+    if (MIN_DRIVE_SIZE_BYTES..=MAX_DRIVE_SIZE_BYTES).contains(&bytes) {
+        Ok(())
+    } else {
+        Err("The drive size must be between 1 GB and 8 PB.".into())
+    }
+}
+
 fn default_upload_part_size_mb() -> u16 {
     DEFAULT_UPLOAD_PART_SIZE_MB
 }
@@ -184,6 +221,12 @@ pub struct DriveOptions {
     pub cache_dir: Option<String>,
     /// Mount automatically when the agent starts.
     pub auto_mount: bool,
+    /// Size shown by Windows; see [`DEFAULT_DRIVE_SIZE_BYTES`].
+    #[serde(default = "default_drive_size_bytes")]
+    pub size_bytes: u64,
+    /// Thumbnail and icon cache limit in bytes; 0 is off.
+    #[serde(default = "default_preview_limit")]
+    pub preview_limit: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,12 +277,31 @@ pub struct FolderChannelInfo {
     pub folder: String,
     pub chat_id: i64,
     pub channel_id: i64,
+    #[serde(default)]
+    pub remote_file_count: u64,
+    #[serde(default)]
+    pub sync_state: FolderSyncState,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderSyncState {
+    #[default]
+    Syncing,
+    Synced,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RequestBody {
     Status,
+    /// Manually query the latest stable GitHub release for TeleFS.
+    CheckForUpdates,
+    /// Download and checksum the installer for a release already shown to the person.
+    PrepareUpdate {
+        version: String,
+    },
     ListDrives,
     AddDrive(AddDrive),
     RemoveDrive {
@@ -322,6 +384,12 @@ pub enum RequestBody {
         cache_unlimited: bool,
         #[serde(default)]
         cache_retention: CacheRetention,
+        /// `None` keeps the drive's size.
+        #[serde(default)]
+        size_bytes: Option<u64>,
+        /// `None` keeps the drive's thumbnail cache limit.
+        #[serde(default)]
+        preview_limit: Option<u64>,
     },
     SetWriteMode {
         mode: WriteMode,
@@ -388,6 +456,10 @@ pub enum RequestBody {
     ImportChat {
         chat_id: i64,
     },
+    /// Remove one selected chat from this PC and hide its local read-only folder views.
+    RemoveImportedChat {
+        chat_id: i64,
+    },
     /// List selected dialogs already imported on this PC.
     ListImportedChats,
     /// Read-only listing of documents in one explicitly imported dialog.
@@ -447,6 +519,8 @@ impl RequestBody {
                     return Err("Cache limit must be between 1 and 500 GB.".into());
                 }
                 a.options.cache_retention.validate()?;
+                check_drive_size(a.options.size_bytes)?;
+                check_preview_limit(a.options.preview_limit)?;
                 if let Some(path) = &a.options.cache_dir {
                     s("cache folder", path, MAX_STRING)?;
                     if path.trim().is_empty() {
@@ -469,7 +543,9 @@ impl RequestBody {
             | ClearCache { drive }
             | SnapshotNow { drive }
             | RestoreCatalog { drive } => d(drive),
-            ImportChat { chat_id } | ListImportedChatDocuments { chat_id } => {
+            ImportChat { chat_id }
+            | RemoveImportedChat { chat_id }
+            | ListImportedChatDocuments { chat_id } => {
                 if *chat_id == 0 {
                     Err("chat_id is zero".into())
                 } else {
@@ -530,10 +606,18 @@ impl RequestBody {
                 cache_limit,
                 cache_dir,
                 cache_retention,
+                size_bytes,
+                preview_limit,
                 ..
             } => {
                 d(drive)?;
                 cache_retention.validate()?;
+                if let Some(bytes) = size_bytes {
+                    check_drive_size(*bytes)?;
+                }
+                if let Some(bytes) = preview_limit {
+                    check_preview_limit(*bytes)?;
+                }
                 if !(MIN_CACHE_LIMIT_BYTES..=MAX_CACHE_LIMIT_BYTES).contains(cache_limit) {
                     return Err("Cache limit must be between 1 and 500 GB.".into());
                 }
@@ -662,7 +746,16 @@ impl RequestBody {
                 }
             }
             ImportStatus { .. } | CancelImport { .. } => Ok(()),
+            PrepareUpdate { version } => {
+                s("version", version, 32)?;
+                if version.is_empty() {
+                    Err("A release version is required.".into())
+                } else {
+                    Ok(())
+                }
+            }
             Status
+            | CheckForUpdates
             | ListDrives
             | AuthStatus
             | AuthStartQr
@@ -749,6 +842,9 @@ pub struct DriveInfo {
     pub snapshot_interval_secs: u64,
     #[serde(default)]
     pub snapshot_daily_at: Option<u16>,
+    /// Unix milliseconds of the most recently published catalog snapshot, if known locally.
+    #[serde(default)]
+    pub last_snapshot_at_ms: Option<i64>,
     /// Mount point actually in use while mounted (`*:` resolves to a letter).
     pub mounted_at: Option<String>,
     pub last_error: Option<String>,
@@ -910,6 +1006,23 @@ pub struct CacheInfo {
 pub struct SnapshotInfo {
     pub message_id: i32,
     pub size: u64,
+    /// Unix milliseconds when the catalog included in this snapshot was exported.
+    #[serde(default)]
+    pub published_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AvailableUpdate {
+    pub version: String,
+    pub release_notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub available: Option<AvailableUpdate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -941,6 +1054,11 @@ pub enum ResponseBody {
     },
     Import(ImportInfo),
     Snapshot(SnapshotInfo),
+    UpdateCheck(UpdateInfo),
+    UpdatePrepared {
+        version: String,
+        installer_path: String,
+    },
     AvailableChats {
         chats: Vec<ChatInfo>,
     },
@@ -1139,6 +1257,8 @@ mod tests {
                     cache_retention: Default::default(),
                     cache_dir: None,
                     auto_mount: false,
+                    size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
+                    preview_limit: DEFAULT_PREVIEW_BYTES,
                 },
             })
         };
@@ -1373,10 +1493,13 @@ mod wire_tests {
                 cache_retention: Default::default(),
                 cache_dir: None,
                 auto_mount: true,
+                size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
+                preview_limit: DEFAULT_PREVIEW_BYTES,
             },
             encrypted: true,
             snapshot_interval_secs: 900,
             snapshot_daily_at: None,
+            last_snapshot_at_ms: Some(1_700_000_000_000),
             mounted_at: Some("X:".into()),
             last_error: None,
         }
@@ -1394,6 +1517,90 @@ mod wire_tests {
         let json = serde_json::to_string(&body).unwrap();
         assert_eq!(json, r#"{"type":"cache_cleared","freed_bytes":42}"#);
         assert_eq!(serde_json::from_str::<ResponseBody>(&json).unwrap(), body);
+    }
+
+    #[test]
+    fn update_requests_round_trip_and_reject_an_oversized_version() {
+        let check = RequestBody::CheckForUpdates;
+        assert!(check.validate().is_ok());
+        let json = serde_json::to_string(&check).unwrap();
+        assert_eq!(serde_json::from_str::<RequestBody>(&json).unwrap(), check);
+
+        let prepare = RequestBody::PrepareUpdate {
+            version: "1.0.2".into(),
+        };
+        assert!(prepare.validate().is_ok());
+        let json = serde_json::to_string(&prepare).unwrap();
+        assert_eq!(serde_json::from_str::<RequestBody>(&json).unwrap(), prepare);
+        assert!(
+            RequestBody::PrepareUpdate {
+                version: "x".repeat(33),
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_drive_saved_without_a_size_shows_100_tb() {
+        let old: DriveOptions = serde_json::from_str(
+            r#"{"mount_point":"T:","label":"TeleFS","cache_limit":10000000000,"auto_mount":true}"#,
+        )
+        .unwrap();
+        assert_eq!(old.size_bytes, 100 << 40);
+    }
+
+    #[test]
+    fn a_drive_size_outside_1_gb_to_8_pb_is_refused() {
+        let request = |size_bytes| RequestBody::SetStorageOptions {
+            drive: "d1".into(),
+            cache_limit: MIN_CACHE_LIMIT_BYTES,
+            read_cache: true,
+            cache_dir: None,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
+            size_bytes,
+            preview_limit: None,
+        };
+        for ok in [None, Some(1 << 30), Some(8 << 50)] {
+            assert!(request(ok).validate().is_ok(), "{ok:?}");
+        }
+        for bad in [0, (1 << 30) - 1, (8 << 50) + 1] {
+            assert!(request(Some(bad)).validate().is_err(), "{bad}");
+            let mut options: DriveOptions = serde_json::from_str(
+                r#"{"mount_point":"T:","label":"L","cache_limit":10000000000,"auto_mount":true}"#,
+            )
+            .unwrap();
+            options.size_bytes = bad;
+            let add = RequestBody::AddDrive(AddDrive {
+                name: "v".into(),
+                channel: None,
+                options,
+            });
+            assert!(add.validate().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_thumbnail_cache_is_off_to_10_gb_and_defaults_to_1_gb() {
+        let old: DriveOptions = serde_json::from_str(
+            r#"{"mount_point":"T:","label":"TeleFS","cache_limit":10000000000,"auto_mount":true}"#,
+        )
+        .unwrap();
+        assert_eq!(old.preview_limit, 1_000_000_000);
+        let request = |preview_limit| RequestBody::SetStorageOptions {
+            drive: "d1".into(),
+            cache_limit: MIN_CACHE_LIMIT_BYTES,
+            read_cache: true,
+            cache_dir: None,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
+            size_bytes: None,
+            preview_limit,
+        };
+        assert!(request(Some(0)).validate().is_ok());
+        assert!(request(Some(10_000_000_000)).validate().is_ok());
+        assert!(request(Some(10_000_000_001)).validate().is_err());
     }
 
     #[test]
@@ -1472,7 +1679,19 @@ mod wire_tests {
             ResponseBody::Snapshot(SnapshotInfo {
                 message_id: 4,
                 size: 5,
+                published_at_ms: 6,
             }),
+            ResponseBody::UpdateCheck(UpdateInfo {
+                current_version: "1.0.1".into(),
+                available: Some(AvailableUpdate {
+                    version: "1.0.2".into(),
+                    release_notes: "notes".into(),
+                }),
+            }),
+            ResponseBody::UpdatePrepared {
+                version: "1.0.2".into(),
+                installer_path: r"D:\Temp\TeleFS-Setup.exe".into(),
+            },
             ResponseBody::AvailableChats {
                 chats: vec![ChatInfo {
                     id: -7,
@@ -1506,6 +1725,8 @@ mod wire_tests {
                     folder: "/Archive".into(),
                     chat_id: -7,
                     channel_id: 9,
+                    remote_file_count: 5,
+                    sync_state: FolderSyncState::Synced,
                 }],
             },
             ResponseBody::Logs {

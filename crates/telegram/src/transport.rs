@@ -122,6 +122,9 @@ pub struct ChatDocument {
     pub message_id: i32,
     pub name: String,
     pub size: u64,
+    pub mime_type: Option<String>,
+    /// True for TeleFS' own part, snapshot, and control documents.
+    pub telefs_owned: bool,
 }
 
 /// What a chat's file listing found. `truncated` means older files may exist that were not
@@ -252,6 +255,24 @@ pub trait Transport: Send + Sync + 'static {
         dialog: i64,
         limit: usize,
     ) -> impl Future<Output = TgResult<ChatListing>> + Send;
+    /// Refresh document metadata in any explicitly selected dialog. The default supports
+    /// broadcast channels for transports that only implement the older channel lookup.
+    fn get_dialog_message(
+        &self,
+        dialog: i64,
+        id: i32,
+    ) -> impl Future<Output = TgResult<Option<Message>>> + Send {
+        async move {
+            let channel = self
+                .list_dialogs()
+                .await?
+                .into_iter()
+                .find(|item| item.id == dialog)
+                .and_then(|item| item.channel)
+                .ok_or_else(|| TgError::Other("selected dialog cannot be read".into()))?;
+            self.get_message(channel, id).await
+        }
+    }
     /// Delete a channel created by this request when its local registration cannot be committed.
     fn delete_channel(&self, channel: ChannelRef) -> impl Future<Output = TgResult<()>> + Send;
     fn set_about(
@@ -259,6 +280,18 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         about: &str,
     ) -> impl Future<Output = TgResult<()>> + Send;
+    /// Rename an existing writable channel selected for a mapped drive folder.
+    fn set_title(
+        &self,
+        _channel: ChannelRef,
+        _title: &str,
+    ) -> impl Future<Output = TgResult<()>> + Send {
+        async {
+            Err(TgError::Other(
+                "channel title changes are not supported".into(),
+            ))
+        }
+    }
 
     // ----- messages and files -----
     fn save_file_part(
@@ -336,6 +369,25 @@ pub trait Transport: Send + Sync + 'static {
         offset: u64,
         limit: u32,
     ) -> impl Future<Output = TgResult<Vec<u8>>> + Send;
+    /// Fetch one aligned cell and copy the requested `skip..skip + output.len()` range directly
+    /// into `output`. Implementations may override this to avoid returning a per-cell `Vec`.
+    fn get_file_into(
+        &self,
+        doc: &DocRef,
+        dc: Option<i32>,
+        offset: u64,
+        limit: u32,
+        skip: usize,
+        output: &mut [u8],
+    ) -> impl Future<Output = TgResult<usize>> + Send {
+        async move {
+            let bytes = self.get_file(doc, dc, offset, limit).await?;
+            let start = skip.min(bytes.len());
+            let copied = output.len().min(bytes.len() - start);
+            output[..copied].copy_from_slice(&bytes[start..start + copied]);
+            Ok(copied)
+        }
+    }
 }
 
 #[cfg(test)]

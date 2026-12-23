@@ -39,6 +39,9 @@ pub struct DriveRecord {
     pub folder_channels: std::collections::BTreeMap<String, ChannelRoute>,
     #[serde(default)]
     pub known_channels: Vec<ChannelRef>,
+    /// Imported view roots to remove before this drive is next mounted.
+    #[serde(default)]
+    pub pending_remote_view_removals: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -151,6 +154,7 @@ pub fn volume_config(
         staging_limit: Some(staging_limit(cache_limit)),
         cache_retention: Some(options.cache_retention.duration()),
         read_cache: options.read_cache,
+        preview_limit: options.preview_limit,
         cache_dir: Some(cache_dir.clone()),
         disk_free_reserve_percent: DISK_FREE_RESERVE_PERCENT,
         free_space: Some(telefs_core::volume::FreeSpace::new(move || {

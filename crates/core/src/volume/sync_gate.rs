@@ -105,7 +105,8 @@ impl<S: RemoteStorage> Volume<S> {
             const THEIRS: &str = "SELECT id FROM nodes WHERE kind = 1
                  AND uid NOT IN (SELECT uid FROM sync_nodes)
                  AND id NOT IN (SELECT node FROM upload_jobs)
-                 AND id NOT IN (SELECT node FROM cache_entries)";
+                 AND id NOT IN (SELECT node FROM cache_entries)
+                 AND id NOT IN (SELECT node FROM remote_view_files)";
             c.execute(
                 &format!("DELETE FROM parts WHERE node IN ({THEIRS})"),
                 [],

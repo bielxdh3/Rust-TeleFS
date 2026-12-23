@@ -137,10 +137,10 @@ pub fn chunk_stall(progress: &Progress, len: usize) -> Duration {
         .max(CHUNK_STALL_FLOOR)
 }
 
-/// Hedge a chunk only when its selected connection's observed RTT is far above its peers.
-/// The floor avoids extra copies on low-latency links; a uniform slow link has no outlier.
+/// Start a bounded duplicate after a request exceeds four times the median known peer RTT.
+/// Using the peer deadline catches a tail request before its lane's own RTT estimate updates.
 pub(crate) fn slow_lane_hedge_delay(progress: &[Progress], lane: usize) -> Option<Duration> {
-    let lane_rtt = progress.get(lane)?.round_trip_time()?;
+    progress.get(lane)?;
     let mut peers: Vec<_> = progress
         .iter()
         .enumerate()
@@ -152,7 +152,7 @@ pub(crate) fn slow_lane_hedge_delay(progress: &[Progress], lane: usize) -> Optio
     }
     peers.sort_unstable();
     let far_above_median = peers[peers.len() / 2].saturating_mul(4);
-    (lane_rtt > far_above_median).then_some(far_above_median.max(CHUNK_STALL_FLOOR))
+    Some(far_above_median.max(CHUNK_STALL_FLOOR))
 }
 
 /// Start one bounded duplicate after `delay`; keep whichever copy succeeds first.
@@ -733,7 +733,9 @@ impl Drop for LaneProbe {
 
 #[derive(Default)]
 struct ChunkBatch {
-    window_start: Option<Instant>,
+    /// Disjoint, ordered spans during which a confirmed chunk of this sample was on the wire.
+    busy: Vec<(Instant, Instant)>,
+    active: Duration,
     bytes: u64,
     samples: usize,
     rtt_nanos: u128,
@@ -754,6 +756,29 @@ struct ControllerState {
     last_decrease: Option<Instant>,
     /// Last independent timeout episode that cut the request window.
     last_stall_backoff: Option<Instant>,
+}
+
+/// Transfer time a throughput sample covers, at least. Time with no chunk on the wire (waiting
+/// for a connection, a flood pause, a retry delay) does not count.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+
+impl ChunkBatch {
+    /// Count `[from, to]` once in the sample's active time. Chunks are confirmed in order, so
+    /// only the latest spans can overlap it.
+    fn cover(&mut self, mut from: Instant, mut to: Instant) {
+        while let Some(&(start, end)) = self.busy.last()
+            && end >= from
+        {
+            self.busy.pop();
+            self.active -= end.saturating_duration_since(start);
+            from = from.min(start);
+            to = to.max(end);
+        }
+        if to > from {
+            self.busy.push((from, to));
+            self.active += to.duration_since(from);
+        }
+    }
 }
 
 /// Shared AIMD policy for the production and fake upload transports.
@@ -845,8 +870,9 @@ impl UploadController {
             .take()
     }
 
-    /// Record one successful chunk. Each fixed-size sample batch can grow the pool only when its
-    /// measured throughput exceeds the previous batch.
+    /// Record one confirmed chunk, on the wire from `started` to `finished`. A sample ends at the
+    /// first confirmation after [`SAMPLE_INTERVAL`] of transfer time (and no fewer chunks than
+    /// fill the pool once); the pool grows only when its throughput exceeds the previous one's.
     pub fn succeeded(
         &self,
         bytes: usize,
@@ -858,28 +884,23 @@ impl UploadController {
         let previous_window_end = state.last_window_end;
         {
             let batch = &mut state.batch;
-            if batch.samples == 0 {
-                batch.window_start =
-                    Some(previous_window_end.map_or(started, |previous| started.max(previous)));
-            }
+            let from = previous_window_end.map_or(started, |previous| started.max(previous));
+            batch.cover(from, finished);
             batch.bytes = batch.bytes.saturating_add(bytes as u64);
             batch.samples += 1;
             batch.rtt_nanos = batch
                 .rtt_nanos
                 .saturating_add(finished.saturating_duration_since(started).as_nanos());
-            if batch.samples < target_samples {
+            if batch.samples < target_samples || batch.active < SAMPLE_INTERVAL {
                 return None;
             }
         }
 
-        let window_start = state.batch.window_start.unwrap_or(finished);
         let window_end = previous_window_end.map_or(finished, |previous| finished.max(previous));
         let batch_bytes = state.batch.bytes;
         let batch_samples = state.batch.samples;
         let batch_rtt_nanos = state.batch.rtt_nanos;
-        let elapsed = window_end
-            .saturating_duration_since(window_start)
-            .max(Duration::from_millis(1));
+        let elapsed = state.batch.active;
         let throughput = batch_bytes as f64 / elapsed.as_secs_f64();
         let throughput_grew = state
             .last_throughput

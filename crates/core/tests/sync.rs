@@ -105,3 +105,58 @@ async fn only_what_changed_since_the_last_record_is_sent() {
     send_all(&fx, &mut log);
     assert!(fx.vol.sync_pending().unwrap().is_empty());
 }
+
+/// An imported chat shown as read-only folders belongs to this PC: the others have their own.
+#[tokio::test]
+async fn read_only_remote_views_are_not_published() {
+    use telefs_core::catalog::RemoteViewFile;
+    use telefs_core::storage::RemoteRef;
+
+    let fx = Fx::new(PART, 1 << 20);
+    let file = |path: &str, size| RemoteViewFile {
+        path: path.into(),
+        size,
+        remote: RemoteRef(format!("chat-{path}")),
+    };
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Channels/news",
+            &["photos".to_owned()],
+            &[file("photos/a.jpg", 10), file("empty.txt", 0)],
+        )
+        .unwrap();
+
+    let pending = fx.vol.sync_pending().unwrap();
+
+    assert!(pending.is_empty(), "{:?}", names(&pending));
+}
+
+/// A folder another PC made under the view's name goes beside it; the view is not renamed.
+#[tokio::test]
+async fn a_remote_view_keeps_its_name_when_another_pc_uses_it() {
+    let (a, b) = (Fx::new(PART, 1 << 20), Fx::new(PART, 1 << 20));
+    b.vol
+        .replace_readonly_remote_tree("/Channels", &[], &[])
+        .unwrap();
+    a.vol.mkdir("/Channels").unwrap();
+
+    for record in a.vol.sync_pending().unwrap() {
+        b.vol.sync_merge(&record, 1, "A", "B").unwrap();
+    }
+
+    let mut names: Vec<_> = b
+        .vol
+        .list("/")
+        .unwrap()
+        .into_iter()
+        .map(|n| (n.name, n.readonly))
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            ("Channels".to_owned(), true),
+            ("Channels (conflict from A)".to_owned(), false)
+        ]
+    );
+}

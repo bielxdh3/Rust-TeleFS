@@ -847,14 +847,8 @@ fn page(
         }
     };
     let figure = speed_value(ring, speed);
-    let sending = visible_files
-        .iter()
-        .filter(|(_, file)| effective_state(file) == UploadFileState::Sending)
-        .count();
-    let queued = visible_files
-        .iter()
-        .filter(|(_, file)| effective_state(file) == UploadFileState::Queued)
-        .count();
+    let (queued_parts, in_flight_parts) =
+        upload_part_counts(visible_files.iter().map(|(_, file)| file));
     let retrying = visible_files
         .iter()
         .filter(|(_, file)| {
@@ -880,8 +874,8 @@ fn page(
     // Three cards in a row need room for the words in their tiles; narrower, they stack.
     let stacked = ui.available_width() < HEADER_ROW_MIN;
     let counts = ActivityCounts {
-        sending,
-        queued,
+        in_flight_parts,
+        queued_parts,
         confirmed: confirmed_today,
         retrying,
         failed,
@@ -1021,12 +1015,34 @@ fn page(
 /// The counts of the activity card.
 #[derive(Debug, Clone, Copy)]
 struct ActivityCounts {
-    sending: usize,
-    queued: usize,
+    in_flight_parts: u64,
+    queued_parts: u64,
     confirmed: u64,
     retrying: usize,
     failed: u64,
     failed_bytes: u64,
+}
+
+fn upload_part_counts<'a>(files: impl IntoIterator<Item = &'a UploadFileProgress>) -> (u64, u64) {
+    files
+        .into_iter()
+        .fold((0_u64, 0_u64), |(queued, in_flight), file| {
+            let queued = if matches!(
+                file.state,
+                UploadFileState::Queued | UploadFileState::Sending
+            ) {
+                queued
+                    .saturating_add(u64::from(file.total_parts.saturating_sub(
+                        file.confirmed_parts.saturating_add(file.in_flight_parts),
+                    )))
+            } else {
+                queued
+            };
+            (
+                queued,
+                in_flight.saturating_add(u64::from(file.in_flight_parts)),
+            )
+        })
 }
 
 /// The height a header card is given: the tallest content of the last frame, and the content
@@ -1676,8 +1692,13 @@ fn activity_card(ui: &mut Ui, tones: &Tones, counts: ActivityCounts, height: Car
         card_heading(ui, "Activity", None);
         ui.add_space(theme::space::S);
         ui.columns(2, |columns| {
-            count_tile(&mut columns[0], tones, "Sending", counts.sending);
-            count_tile(&mut columns[1], tones, "Queued", counts.queued);
+            count_tile(
+                &mut columns[0],
+                tones,
+                "In flight parts",
+                counts.in_flight_parts,
+            );
+            count_tile(&mut columns[1], tones, "Queued parts", counts.queued_parts);
         });
         ui.add_space(theme::space::S);
         ui.columns(2, |columns| {

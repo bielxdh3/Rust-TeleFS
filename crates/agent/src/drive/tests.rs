@@ -16,6 +16,8 @@ fn rec(id: &str) -> DriveRecord {
             cache_retention: Default::default(),
             cache_dir: None,
             auto_mount: true,
+            size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+            preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -23,6 +25,7 @@ fn rec(id: &str) -> DriveRecord {
         encrypted_data: false,
         folder_channels: Default::default(),
         known_channels: Vec::new(),
+        pending_remote_view_removals: Vec::new(),
     }
 }
 
@@ -164,6 +167,8 @@ fn custom_read_cache_uses_a_drive_specific_folder_and_can_be_disabled() {
         cache_retention: Default::default(),
         cache_dir: Some(r"E:\TeleFS-cache".into()),
         auto_mount: true,
+        size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+        preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
     };
     let cfg = volume_config(&drive, Path::new("volume"), "drive-1");
     assert!(!cfg.read_cache);

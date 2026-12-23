@@ -777,6 +777,56 @@ fn parts_grid_counts_confirmed_sending_and_queued_parts() {
 }
 
 #[test]
+fn upload_activity_shows_one_thousand_queued_parts_two_in_flight_and_the_speed() {
+    let mut files: Vec<_> = (0..1_000)
+        .map(|node| {
+            let mut file = parts(
+                node,
+                &format!("small-{node}.txt"),
+                UploadFileState::Queued,
+                1,
+                0,
+                0,
+            );
+            file.size = 8_192;
+            file.part_size_bytes = 8_192;
+            file
+        })
+        .collect();
+    files.push(parts(
+        1_000,
+        "uploading-small-file.txt",
+        UploadFileState::Queued,
+        2,
+        0,
+        2,
+    ));
+    let mut drive_status = drive("d1", files);
+    drive_status.sample = sample(120_000, 2_000_000);
+    let mut state = UploadsState::default();
+    state.update(vec![drive_status], 120_000);
+    let harness = harness_with(1_280.0, state);
+
+    assert_eq!(
+        harness.query_all_by_label("In flight parts").count(),
+        1,
+        "the activity card labels its in-flight part count"
+    );
+    assert_eq!(
+        harness.query_all_by_label("Queued parts").count(),
+        1,
+        "the activity card labels its queued part count"
+    );
+    assert_eq!(
+        harness.query_all_by_label("2.0 MB/s").count(),
+        1,
+        "the speed figure remains visible with queued work"
+    );
+    assert_eq!(harness.query_all_by_label("2").count(), 1);
+    assert_eq!(harness.query_all_by_label("1000").count(), 1);
+}
+
+#[test]
 fn speed_and_eta_use_compact_values() {
     assert_eq!(format_speed(1_572_864), "1.6 MB/s");
     assert_eq!(format_duration(220), "3 min 40 s");
@@ -1870,7 +1920,12 @@ fn the_activity_tile_labels_show_every_line_of_their_text_in_portuguese() {
     crate::i18n::set_lang(Lang::PtBr);
     for width in [860.0, 1_160.0] {
         let harness = harness_with(width, UploadsState::default());
-        for label in ["Sending", "Queued", "Confirmed today", "Retrying"] {
+        for label in [
+            "In flight parts",
+            "Queued parts",
+            "Confirmed today",
+            "Retrying",
+        ] {
             let text = tr(label).into_owned();
             let rect = harness.get_by_label(&text).rect();
             let (natural, line) = harness.ctx.fonts_mut(|fonts| {
@@ -1908,8 +1963,8 @@ fn every_activity_tile_has_the_same_spacing_from_its_label_to_its_value() {
         let mut gaps = Vec::new();
         let mut below = Vec::new();
         for (tile, label) in tiles.iter().zip([
-            "Enviando",
-            "Na fila",
+            "Partes em envio",
+            "Partes na fila",
             "Confirmados hoje",
             "Tentando novamente",
         ]) {

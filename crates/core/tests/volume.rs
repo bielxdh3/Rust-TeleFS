@@ -8,11 +8,200 @@ use telefs_core::error::ErrorKind;
 use telefs_core::error::StorageError;
 use telefs_core::queue::JobState;
 use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
-use telefs_core::volume::{UploadOutcome, Volume};
+use telefs_core::volume::{RemoteViewFile, UploadOutcome, Volume};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 fn kind<T: std::fmt::Debug>(r: telefs_core::error::Result<T>) -> ErrorKind {
     r.unwrap_err().kind()
+}
+
+#[tokio::test]
+async fn remote_view_files_stream_without_upload_and_refuse_mutation() {
+    let fx = Fx::new(1024, 1 << 20);
+    let bytes = b"stored in Telegram already";
+    let remote = fx
+        .storage
+        .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.to_vec()))
+        .await
+        .unwrap();
+    let puts_before_view = fx.storage.calls(Op::Put);
+
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Canais/Archive",
+            &["Photos".into(), "Documents".into()],
+            &[RemoteViewFile {
+                path: "Documents/notes.txt".into(),
+                size: bytes.len() as u64,
+                remote: remote.clone(),
+            }],
+        )
+        .unwrap();
+
+    let file = fx.vol.stat("/Canais/Archive/Documents/notes.txt").unwrap();
+    assert!(file.readonly);
+    let handle = fx
+        .vol
+        .open_file("/Canais/Archive/Documents/notes.txt")
+        .unwrap();
+    assert_eq!(fx.vol.read(handle, 0, 100).await.unwrap(), bytes);
+    assert_eq!(fx.storage.calls(Op::Get), 1, "the read streams on demand");
+    assert_eq!(
+        fx.storage.calls(Op::Put),
+        puts_before_view,
+        "view creation never uploads"
+    );
+
+    assert_eq!(
+        kind(fx.vol.create("/Canais/Archive/Documents/new.txt")),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(fx.vol.write(handle, 0, b"changed").await),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(
+            fx.vol
+                .rename("/Canais/Archive/Documents/notes.txt", "/renamed.txt", false)
+        ),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(fx.vol.delete("/Canais/Archive/Documents/notes.txt")),
+        ErrorKind::InvalidMove
+    );
+    assert_eq!(
+        kind(fx.vol.delete("/Canais/Archive")),
+        ErrorKind::InvalidMove
+    );
+
+    fx.vol
+        .remove_readonly_remote_tree("/Canais/Archive")
+        .unwrap();
+    assert_eq!(kind(fx.vol.stat("/Canais/Archive")), ErrorKind::NotFound);
+    assert!(
+        fx.storage.contains(&remote),
+        "removing an import never deletes its Telegram file"
+    );
+}
+
+#[tokio::test]
+async fn a_remote_view_refuses_new_timestamps() {
+    let fx = Fx::new(1024, 1 << 20);
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive",
+            &[],
+            &[RemoteViewFile {
+                path: "notes.txt".into(),
+                size: 4,
+                remote: RemoteRef("tg-dialog1:1:1".into()),
+            }],
+        )
+        .unwrap();
+    for handle in [
+        fx.vol.open_file("/Archive/notes.txt").unwrap(),
+        fx.vol.open_dir("/Archive").unwrap(),
+    ] {
+        let before = fx.vol.fstat(handle).unwrap();
+        assert_eq!(
+            kind(fx.vol.set_times(handle, Some(1), Some(2), Some(3))),
+            ErrorKind::InvalidMove
+        );
+        assert_eq!(fx.vol.fstat(handle).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_to_another_document_never_feeds_it_to_an_open_handle() {
+    let fx = Fx::new(1024, 1 << 20);
+    let mut remotes = Vec::new();
+    for bytes in [b"AAAAAAAA", b"BBBBBBBB"] {
+        let remote = fx
+            .storage
+            .put_part(8, std::io::Cursor::new(bytes.to_vec()))
+            .await
+            .unwrap();
+        remotes.push(remote);
+    }
+    let refresh = |remote: &RemoteRef| {
+        fx.vol
+            .replace_readonly_remote_tree(
+                "/Archive",
+                &[],
+                &[RemoteViewFile {
+                    path: "notes.txt".into(),
+                    size: 8,
+                    remote: remote.clone(),
+                }],
+            )
+            .unwrap();
+    };
+
+    refresh(&remotes[0]);
+    let old = fx.vol.open_file("/Archive/notes.txt").unwrap();
+    assert_eq!(fx.vol.read(old, 0, 4).await.unwrap(), b"AAAA");
+    let first = fx.vol.stat("/Archive/notes.txt").unwrap().id;
+
+    // an unchanged document keeps its node and its handles
+    refresh(&remotes[0]);
+    assert_eq!(fx.vol.stat("/Archive/notes.txt").unwrap().id, first);
+    assert_eq!(fx.vol.read(old, 4, 4).await.unwrap(), b"AAAA");
+
+    refresh(&remotes[1]);
+    assert_eq!(kind(fx.vol.read(old, 4, 4).await), ErrorKind::NotFound);
+    assert_ne!(fx.vol.stat("/Archive/notes.txt").unwrap().id, first);
+    let new = fx.vol.open_file("/Archive/notes.txt").unwrap();
+    assert_eq!(fx.vol.read(new, 0, 8).await.unwrap(), b"BBBBBBBB");
+}
+
+#[tokio::test]
+async fn deleting_a_parent_detaches_remote_views_without_deleting_the_remote_file() {
+    let fx = Fx::new(1024, 1 << 20);
+    let bytes = b"kept in the selected Telegram channel";
+    let remote = fx
+        .storage
+        .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.to_vec()))
+        .await
+        .unwrap();
+    fx.vol.mkdir("/Archive").unwrap();
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive/Telegram",
+            &["Documents".into()],
+            &[RemoteViewFile {
+                path: "Documents/notes.txt".into(),
+                size: bytes.len() as u64,
+                remote: remote.clone(),
+            }],
+        )
+        .unwrap();
+
+    fx.vol.delete("/Archive").unwrap();
+    assert_eq!(kind(fx.vol.stat("/Archive")), ErrorKind::NotFound);
+    assert!(fx.storage.contains(&remote));
+}
+
+#[tokio::test]
+async fn the_readonly_attribute_alone_does_not_make_a_remote_view() {
+    let fx = Fx::new(1024, 1 << 20);
+    let v = &fx.vol;
+    v.mkdir("/docs").unwrap();
+    let dir = v.open_dir("/docs").unwrap();
+    v.set_readonly(dir, true).unwrap();
+    let h = v.create("/docs/a.txt").unwrap();
+    // a file may be created with the attribute already set and filled afterwards
+    v.set_readonly(h, true).unwrap();
+    v.write(h, 0, b"hello").await.unwrap();
+    v.truncate(h, 4).await.unwrap();
+    assert_eq!(v.read(h, 0, 10).await.unwrap(), b"hell");
+    v.close(h).unwrap();
+    v.mkdir("/docs/sub").unwrap();
+    v.rename("/docs/a.txt", "/docs/b.txt", false).unwrap();
+    v.delete("/docs/b.txt").unwrap();
+    v.delete("/docs/sub").unwrap();
+    v.delete("/docs").unwrap();
 }
 
 // ---------- namespace and handles ----------
@@ -910,6 +1099,11 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        fx.storage.max_in_flight(Op::Put),
+        1,
+        "the byte budget must not admit another part past the count limit"
+    );
 
     token.cancel();
     // The worker must return while the other upload still holds the slot; the bound is only a
@@ -2859,4 +3053,39 @@ async fn a_drain_that_is_dropped_mid_upload_leaves_the_job_claimable() {
 
     let stats = fx.vol.stats().unwrap().queue;
     assert_eq!((stats.uploading, stats.pending_bytes), (0, 0), "{stats:?}");
+}
+
+/// A dispatched part keeps its journaled size. Reopened with a smaller part size, that size is
+/// larger than the whole upload byte budget: it is sent alone instead of waiting for ever.
+#[tokio::test]
+async fn a_dispatched_part_larger_than_the_reopened_byte_budget_is_still_uploaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    let storage = Arc::new(MemoryStorage::new());
+    let mut before = config(4096, 1 << 20);
+    before.max_remote_concurrency = 1;
+    let vol = Volume::open(&root, storage.clone(), before.clone()).unwrap();
+    let h = vol.create("/f").unwrap();
+    vol.write(h, 0, &[7; 4096]).await.unwrap();
+    vol.flush(h).unwrap();
+    vol.close(h).unwrap();
+    storage.fail_next(Op::Put, 1, Fault::Transient);
+    assert_eq!(
+        vol.process_next().await.unwrap().unwrap().outcome,
+        UploadOutcome::Retry
+    );
+    drop(vol);
+
+    let mut after = before;
+    after.part_size = 1024;
+    let vol = Volume::open(&root, storage.clone(), after).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), vol.process_next())
+        .await
+        .expect("the dispatched part never got its byte permits")
+        .unwrap()
+        .expect("the job is due");
+
+    assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    let h = vol.open_file("/f").unwrap();
+    assert_eq!(vol.read(h, 0, 4096).await.unwrap(), [7; 4096]);
 }

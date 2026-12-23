@@ -247,13 +247,13 @@ impl<S: RemoteStorage> Volume<S> {
         let mut q = self.inner.queue.stats()?;
         if self.inner.cfg.memory_staging && q.queued > 0 {
             let mut reports = Vec::new();
-            while let Some(report) = self.process_next_cancellable(&self.inner.quiesce).await? {
+            while let Some(batch) = self.process_batch(&self.inner.quiesce).await? {
                 // Return the writer as soon as its retry can fit. Unrelated uploads are
                 // still queued for the uploader.
                 if self.reservation_fits(id, refusal)? {
                     return Ok(());
                 }
-                reports.push(report);
+                reports.extend(batch);
             }
             let mut transient_failure = false;
             for report in reports
@@ -765,12 +765,16 @@ impl<S: RemoteStorage> Volume<S> {
         let reader = reader.watch_range(offset, end);
         let remote_len = len + len.div_ceil(bs) * overhead;
         let permit_started = Instant::now();
-        let _permit = self
-            .inner
-            .uploads
-            .acquire()
-            .await
-            .map_err(|_| CoreError::Cancelled)?;
+        let Some(_permit) = upload_permits(
+            &self.inner.upload_slots,
+            &self.inner.upload_bytes,
+            remote_len,
+            &node_cancel,
+        )
+        .await?
+        else {
+            return Ok(Spilled::Superseded);
+        };
         self.inner
             .write_buffer_stats
             .add_permit_wait(permit_started.elapsed());

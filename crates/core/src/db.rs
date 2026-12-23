@@ -29,20 +29,26 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (14, include_str!("schema_v14.sql")),
     (15, include_str!("schema_v15.sql")),
     (16, include_str!("schema_v16.sql")),
+    (17, include_str!("schema_v17.sql")),
     (18, include_str!("schema_v18.sql")),
     (19, include_str!("schema_v19.sql")),
     (20, include_str!("schema_v20.sql")),
-    (21, include_str!("schema_v21.sql")),
     (22, include_str!("schema_v22.sql")),
     (23, include_str!("schema_v23.sql")),
     (24, include_str!("schema_v24.sql")),
+    (25, include_str!("schema_v25.sql")),
+    (26, include_str!("schema_v26.sql")),
 ];
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 24;
+pub const CURRENT_SCHEMA_VERSION: u32 = 26;
 
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// WAL readers do not wait for the writer, so lookups and listings never sit behind its
+    /// commits; the slower reports have a connection of their own and do not hold those up.
+    read: Arc<Mutex<Connection>>,
+    report: Arc<Mutex<Connection>>,
     durable_commits: Arc<AtomicU64>,
 }
 
@@ -106,8 +112,26 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         migrate(&mut conn)?;
+        index_upload_queue(&mut conn)?;
+        let reader = || -> Result<Arc<Mutex<Connection>>> {
+            let reader = Connection::open(path)?;
+            reader.pragma_update(None, "query_only", true)?;
+            reader.busy_timeout(std::time::Duration::from_secs(10))?;
+            Ok(Arc::new(Mutex::new(reader)))
+        };
+        // An in-memory or temporary database exists only in its own connection: another one
+        // would open an empty database, so reads share it.
+        let private = conn.path().is_none_or(str::is_empty);
+        let conn = Arc::new(Mutex::new(conn));
+        let (read, report) = if private {
+            (conn.clone(), conn.clone())
+        } else {
+            (reader()?, reader()?)
+        };
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            conn,
+            read,
+            report,
             durable_commits: Arc::default(),
         })
     }
@@ -150,7 +174,7 @@ impl Db {
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
-            "DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts;
+            "DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts; DELETE FROM bundle_members;
              UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
              UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
                  WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)
@@ -176,6 +200,17 @@ impl Db {
     /// Run `f` without a transaction (reads, single statements).
     pub fn with<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
         f(&self.conn.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Run the read-only `f` on one snapshot of the committed state, without waiting for a
+    /// write in progress. For lookups and listings; never for a read that a write depends on.
+    pub fn read<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+        snapshot_read(&self.read, f)
+    }
+
+    /// Like [`Db::read`], for the progress and statistics queries that walk many rows.
+    pub fn report<R>(&self, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+        snapshot_read(&self.report, f)
     }
 
     /// Run `f` in a transaction: commit on `Ok`, roll back on `Err`.
@@ -216,6 +251,16 @@ impl Db {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         out
     }
+}
+
+fn snapshot_read<R>(
+    conn: &Mutex<Connection>,
+    f: impl FnOnce(&Connection) -> Result<R>,
+) -> Result<R> {
+    let conn = conn.lock().unwrap_or_else(PoisonError::into_inner);
+    // Dropped unfinished: it only pins one snapshot for the statements of `f`.
+    let tx = conn.unchecked_transaction()?;
+    f(&tx)
 }
 
 fn hash_field(hasher: &mut blake3::Hasher, tag: u8, value: &[u8]) {
@@ -322,6 +367,46 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
     Ok(*hasher.finalize().as_bytes())
 }
 
+/// Indexes the upload queue. `blocked` mirrors `cache_entries.write_pending` onto the job, so
+/// claiming never walks the jobs being written. Additive, and kept by triggers for releases that
+/// do not know the column, so it takes no schema version.
+fn index_upload_queue(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_jobs') WHERE name = 'blocked')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")?;
+    }
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_job AFTER INSERT ON upload_jobs BEGIN
+             UPDATE upload_jobs SET blocked = EXISTS(
+                 SELECT 1 FROM cache_entries WHERE node = NEW.node AND write_pending = 1)
+             WHERE node = NEW.node;
+         END;
+         CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_entry AFTER INSERT ON cache_entries BEGIN
+             UPDATE upload_jobs SET blocked = NEW.write_pending WHERE node = NEW.node;
+         END;
+         CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_write
+         AFTER UPDATE OF write_pending ON cache_entries BEGIN
+             UPDATE upload_jobs SET blocked = NEW.write_pending WHERE node = NEW.node;
+         END;
+         CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_gone AFTER DELETE ON cache_entries BEGIN
+             UPDATE upload_jobs SET blocked = 0 WHERE node = OLD.node;
+         END;
+         UPDATE upload_jobs SET blocked = 1 - blocked WHERE blocked <> EXISTS(
+             SELECT 1 FROM cache_entries e WHERE e.node = upload_jobs.node AND e.write_pending = 1);
+         CREATE INDEX IF NOT EXISTS upload_jobs_due
+             ON upload_jobs(state, next_attempt_at, node);
+         CREATE INDEX IF NOT EXISTS upload_jobs_claim
+             ON upload_jobs(state, blocked, next_attempt_at, node);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<()> {
     migrate_with(conn, MIGRATIONS, CURRENT_SCHEMA_VERSION)
 }
@@ -375,6 +460,83 @@ mod tests {
             next_retention_timestamp(Some(1_000), 500) > 1_000,
             "a backward wall-clock jump must not make post-snapshot parts appear older"
         );
+    }
+
+    /// Run `read` while another thread is in the middle of a write transaction.
+    fn answers_during_a_write<T: Send>(db: &Db, read: impl FnOnce() -> T + Send) -> bool {
+        let (entered, in_write) = std::sync::mpsc::channel();
+        let (release, finish) = std::sync::mpsc::channel::<()>();
+        let (answered, answer) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                db.tx(|_| {
+                    entered.send(()).unwrap();
+                    finish.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            });
+            in_write.recv().unwrap();
+            scope.spawn(move || answered.send(read()).unwrap());
+            // only bounds the failure: a read on its own connection answers at once
+            let ok = answer
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
+            release.send(()).unwrap();
+            ok
+        })
+    }
+
+    #[test]
+    fn catalog_reads_do_not_wait_for_a_write_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("r.db")).unwrap();
+        let catalog = crate::catalog::Catalog::new(db.clone());
+        catalog.create(crate::catalog::ROOT_ID, "a").unwrap();
+        assert!(answers_during_a_write(&db, || {
+            catalog.list(crate::catalog::ROOT_ID).unwrap()
+        }));
+        let queue = crate::queue::Queue::new(db.clone(), Default::default());
+        assert!(answers_during_a_write(&db, || queue.stats().unwrap()));
+    }
+
+    #[test]
+    fn a_private_database_is_read_back_after_a_write() {
+        for path in [":memory:", "", "file::memory:"] {
+            let db = Db::open(Path::new(path)).unwrap();
+            let catalog = crate::catalog::Catalog::new(db.clone());
+            catalog.create(crate::catalog::ROOT_ID, "a").unwrap();
+            let listed = catalog.list(crate::catalog::ROOT_ID).unwrap();
+            assert_eq!(listed.len(), 1, "{path:?}");
+            let queue = crate::queue::Queue::new(db, Default::default());
+            queue.stats().unwrap();
+        }
+    }
+
+    #[test]
+    fn upgrading_counts_the_files_already_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+            )
+            .unwrap();
+            for &(version, sql) in MIGRATIONS.iter().take(16) {
+                c.execute_batch(sql).unwrap();
+                c.execute("INSERT INTO schema_migrations VALUES (?1, 0)", [version])
+                    .unwrap();
+            }
+            c.execute_batch(
+                "INSERT INTO nodes(parent, name, name_key, kind, size, mtime, ctime, deleted)
+                 VALUES (1, 'a', 'A', 1, 10, 0, 0, 0), (1, 'b', 'B', 1, 32, 0, 0, 0),
+                        (1, 'gone', 'GONE', 1, 999, 0, 0, 1)",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(crate::catalog::Catalog::new(db).used_bytes().unwrap(), 42);
     }
 
     #[test]
@@ -601,6 +763,41 @@ mod tests {
             (2, 0, 0, 0)
         );
         assert!(db.export_to(&out).is_err(), "never overwrites");
+    }
+
+    #[test]
+    fn a_1_0_1_database_is_upgraded_to_the_current_schema_and_keeps_its_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.0.1.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            // 1.0.1 shipped schema 16
+            migrate_with(&mut c, &MIGRATIONS[..16], 16).unwrap();
+            c.execute_batch(
+                "INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime)
+                     VALUES (2, 1, 'f', 'F', 1, 0, 0);
+                 INSERT INTO cache_entries(node, dirty, bytes, version, last_access)
+                     VALUES (2, 1, 7, 0, 0);
+                 INSERT INTO upload_jobs(node, state, updated_at) VALUES (2, 'queued', 0);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.with(|c| {
+            let applied: Vec<u32> = c
+                .prepare("SELECT version FROM schema_migrations ORDER BY version")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(applied, MIGRATIONS.iter().map(|m| m.0).collect::<Vec<_>>());
+            let job: (String, bool, bool) = c.query_row(
+                "SELECT state, paused, blocked FROM upload_jobs WHERE node = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(job, ("queued".into(), false, false));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

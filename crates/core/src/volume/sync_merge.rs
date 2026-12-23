@@ -205,12 +205,21 @@ fn claim(
     let Some(holder) = taken(c, folder, name, except)? else {
         return Ok(name.to_owned());
     };
+    // an imported chat's folder is this PC's own and cannot be renamed under the agent
+    let view: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM nodes n JOIN remote_view_directories d ON d.node = n.id
+                        WHERE n.uid = ?1 UNION ALL
+                        SELECT 1 FROM nodes n JOIN remote_view_files f ON f.node = n.id
+                        WHERE n.uid = ?1)",
+        [&holder],
+        |r| r.get(0),
+    )?;
     let earlier: Option<i64> = c.query_row(
         "SELECT MAX(revision) FROM sync_history WHERE uid = ?1 AND kind = ?2",
         (&holder, PLACE),
         |r| r.get(0),
     )?;
-    if earlier.is_some_and(|theirs| theirs < arrival.revision) {
+    if view || earlier.is_some_and(|theirs| theirs < arrival.revision) {
         return conflict_name(c, folder, name, arrival.from, dir, except);
     }
     let (id, holder_dir): (i64, bool) = c.query_row(

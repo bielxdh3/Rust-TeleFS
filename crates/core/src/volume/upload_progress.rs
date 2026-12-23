@@ -48,7 +48,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// dispatched part counts from the catalog journal.
     pub fn upload_progress(&self, day_start_ms: i64) -> Result<(Vec<UploadFileProgress>, u64)> {
         let (_, _, part_size) = self.part_geometry();
-        let (files, confirmed_today) = self.inner.db.with(|c| {
+        let (files, confirmed_today) = self.inner.db.report(|c| {
             let confirmed_today = c.query_row(
                 "SELECT COUNT(*) FROM upload_jobs WHERE state = 'remote_confirmed' AND updated_at >= ?1",
                 [day_start_ms],
@@ -168,6 +168,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Delete a queued or active upload only if the selected node and publication still match.
     pub fn cancel_upload(&self, path: &str, node: u64, publication_id: [u8; 16]) -> Result<bool> {
+        self.require_writable()?;
         let Some(expected) = UploadId::from_bytes(&publication_id) else {
             return Ok(false);
         };

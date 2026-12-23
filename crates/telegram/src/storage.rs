@@ -10,6 +10,9 @@
 use crate::error::{Action, TgError, classify};
 use crate::ranges::{self, BIG_FILE, PART_SIZE, plan_fetches};
 use crate::transport::{ChannelRef, ChannelRoute, DocRef, DocumentUpload, Message, Transport};
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesUnordered;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,6 +69,10 @@ pub const CAPTION_TAG: &str = "telefs:1";
 /// The word in a tagged document's caption that identifies its publication.
 pub(crate) fn upload_marker(id: &UploadId) -> String {
     format!("tfspub{}", hex(id.as_bytes()))
+}
+
+pub fn is_telefs_caption(text: &str) -> bool {
+    text.split_whitespace().next() == Some(CAPTION_TAG)
 }
 
 /// How many times the marker search is asked after RANDOM_ID_DUPLICATE before giving up.
@@ -142,7 +149,9 @@ struct Inner<T> {
     channel: ChannelRef,
     cfg: StorageConfig,
     premium: AtomicBool,
-    docs: Mutex<HashMap<(ChannelRef, i32), DocRef>>,
+    /// See [`TelegramStorage::set_held`].
+    held: AtomicBool,
+    docs: Mutex<HashMap<(MessageSource, i32), DocRef>>,
     routes: Mutex<Routing>,
     cancel: CancellationToken,
     /// Answers of the chunk uploads, to tell a slow uplink from a stuck one.
@@ -156,6 +165,7 @@ struct Inner<T> {
 struct Routing {
     folders: HashMap<String, ChannelRef>,
     allowed: HashSet<ChannelRef>,
+    allowed_dialogs: HashSet<i64>,
 }
 
 pub struct TelegramStorage<T> {
@@ -208,6 +218,24 @@ pub fn decode_ref(r: &RemoteRef) -> Option<(ChannelRef, i32)> {
     it.next().is_none().then_some((channel, message))
 }
 
+/// `tg-dialog1:<account-local dialog id>:<message id>` identifies a selected existing message.
+pub fn encode_dialog_ref(dialog: i64, message: i32) -> RemoteRef {
+    RemoteRef(format!("tg-dialog1:{dialog}:{message}"))
+}
+
+pub fn decode_dialog_ref(r: &RemoteRef) -> Option<(i64, i32)> {
+    let mut it = r.0.strip_prefix("tg-dialog1:")?.split(':');
+    let dialog = it.next()?.parse().ok()?;
+    let message = it.next()?.parse().ok()?;
+    it.next().is_none().then_some((dialog, message))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MessageSource {
+    Channel(ChannelRef),
+    Dialog(i64),
+}
+
 #[derive(Default)]
 struct Retry {
     attempts: u32,
@@ -249,7 +277,10 @@ impl<T: Transport> Inner<T> {
                 let wait = Duration::from_secs(u64::from(secs));
                 st.floods += 1;
                 if wait > self.cfg.flood_cap || st.floods > self.cfg.max_floods {
-                    return Err(transient(format!("flood wait of {secs} s: {e}")));
+                    return Err(StorageError::transient_after(
+                        format!("flood wait of {secs} s: {e}"),
+                        wait.saturating_add(Duration::from_secs(1)),
+                    ));
                 }
                 // The wait is Telegram's, not work the operation can do faster. Giving up before it
                 // ends only spends the caller's attempts on refusals, so a wait that does not fit
@@ -469,31 +500,49 @@ impl<T: Transport> Inner<T> {
         }
     }
 
+    #[cfg(test)]
     fn cached(&self, channel: ChannelRef, id: i32) -> Option<DocRef> {
+        self.cached_from(MessageSource::Channel(channel), id)
+    }
+
+    fn cached_from(&self, source: MessageSource, id: i32) -> Option<DocRef> {
         self.docs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&(channel, id))
+            .get(&(source, id))
             .cloned()
     }
 
     fn remember(&self, channel: ChannelRef, id: i32, doc: DocRef) {
+        self.remember_from(MessageSource::Channel(channel), id, doc);
+    }
+
+    fn remember_from(&self, source: MessageSource, id: i32, doc: DocRef) {
         let mut docs = self.docs.lock().unwrap_or_else(PoisonError::into_inner);
         if docs.len() > 50_000 {
             docs.clear();
         }
-        docs.insert((channel, id), doc);
+        docs.insert((source, id), doc);
     }
 
     /// Re-read the message to get its document and a fresh file reference.
-    async fn refresh(&self, channel: ChannelRef, id: i32) -> Result<DocRef, StorageError> {
-        let msg = self
-            .call("get_message", || self.t.get_message(channel, id))
-            .await?;
+    async fn refresh_from(&self, source: MessageSource, id: i32) -> Result<DocRef, StorageError> {
+        let msg = match source {
+            MessageSource::Channel(channel) => {
+                self.call("get_message", || self.t.get_message(channel, id))
+                    .await?
+            }
+            MessageSource::Dialog(dialog) => {
+                self.call("get_dialog_message", || {
+                    self.t.get_dialog_message(dialog, id)
+                })
+                .await?
+            }
+        };
         let doc = msg
             .and_then(|m| m.doc)
             .ok_or_else(|| permanent(format!("message {id} is gone or has no document")))?;
-        self.remember(channel, id, doc.clone());
+        self.remember_from(source, id, doc.clone());
         Ok(doc)
     }
 
@@ -510,26 +559,31 @@ impl<T: Transport> Inner<T> {
         Ok(())
     }
 
-    async fn doc(&self, channel: ChannelRef, id: i32) -> Result<DocRef, StorageError> {
-        match self.cached(channel, id) {
+    async fn doc_from(&self, source: MessageSource, id: i32) -> Result<DocRef, StorageError> {
+        match self.cached_from(source, id) {
             Some(d) => Ok(d),
-            None => self.refresh(channel, id).await,
+            None => self.refresh_from(source, id).await,
         }
     }
 }
 
-async fn fetch_cell<T: Transport>(
+async fn fetch_cell_into<T: Transport>(
     inner: Arc<Inner<T>>,
-    channel: ChannelRef,
+    source: MessageSource,
     id: i32,
-    offset: u64,
-    limit: u64,
-) -> Result<Vec<u8>, StorageError> {
+    fetch: ranges::Fetch,
+    output: &mut [u8],
+) -> Result<(), StorageError> {
+    if output.len() != fetch.take {
+        return Err(permanent("download output slice has the wrong length"));
+    }
+    #[cfg(test)]
+    let _task = DownloadTaskProbe::begin();
     let (mut st, mut refreshed, mut migrations, mut reauths) = (Retry::default(), false, 0, 0);
-    let mut doc = inner.doc(channel, id).await?;
+    let mut doc = inner.doc_from(source, id).await?;
     let mut dc = None;
     // a getFile the server never answers is cut at this time and sent again, like the metadata calls
-    let timeout = crate::lanes::scaled_for_chunk(inner.cfg.call_timeout, limit as usize);
+    let timeout = crate::lanes::scaled_for_chunk(inner.cfg.call_timeout, fetch.limit as usize);
     loop {
         inner.check_deadline("get_file", &st)?;
         let limit_now = timeout.min(inner.cfg.operation_deadline - st.active);
@@ -537,7 +591,17 @@ async fn fetch_cell<T: Transport>(
         let response = tokio::select! {
             biased;
             () = inner.cancel.cancelled() => return Err(transient("cancelled")),
-            response = tokio::time::timeout(limit_now, inner.t.get_file(&doc, dc, offset, limit as u32)) => {
+            response = tokio::time::timeout(
+                limit_now,
+                inner.t.get_file_into(
+                    &doc,
+                    dc,
+                    fetch.offset,
+                    fetch.limit as u32,
+                    fetch.skip,
+                    output,
+                ),
+            ) => {
                 response.unwrap_or_else(|_| {
                     tracing::warn!("get_file got no answer within {limit_now:?}; sending it again");
                     inner.t.main_call_stalled();
@@ -547,17 +611,18 @@ async fn fetch_cell<T: Transport>(
         };
         st.active += started.elapsed();
         match response {
-            Ok(bytes) => return Ok(bytes),
+            Ok(copied) if copied == output.len() => return Ok(()),
+            Ok(_) => return Err(permanent("Telegram returned a short block")),
             Err(e) => match classify(&e) {
                 Action::FileMigrate(d) if migrations < 3 => {
                     migrations += 1;
                     dc = Some(d);
                     doc.dc = d;
-                    inner.remember(channel, id, doc.clone());
+                    inner.remember_from(source, id, doc.clone());
                 }
                 Action::RefreshFileReference if !refreshed => {
                     refreshed = true;
-                    doc = inner.refresh(channel, id).await?;
+                    doc = inner.refresh_from(source, id).await?;
                     // the refetched document names its data center; an explicit one from before is stale
                     dc = None;
                 }
@@ -573,6 +638,19 @@ async fn fetch_cell<T: Transport>(
             },
         }
     }
+}
+
+fn spawn_fetch<'a, T: Transport>(
+    tasks: &mut FuturesUnordered<BoxFuture<'a, Result<(), StorageError>>>,
+    inner: Arc<Inner<T>>,
+    source: MessageSource,
+    message: i32,
+    fetch: ranges::Fetch,
+    output: &'a mut [u8],
+) {
+    tasks.push(Box::pin(fetch_cell_into(
+        inner, source, message, fetch, output,
+    )));
 }
 
 async fn upload_part<T: Transport>(
@@ -659,10 +737,12 @@ impl<T: Transport> TelegramStorage<T> {
                 channel,
                 cfg,
                 premium: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 docs: Mutex::default(),
                 routes: Mutex::new(Routing {
                     folders: HashMap::new(),
                     allowed: HashSet::from([channel]),
+                    allowed_dialogs: HashSet::new(),
                 }),
                 cancel,
                 chunk_progress: crate::lanes::Progress::default(),
@@ -702,6 +782,16 @@ impl<T: Transport> TelegramStorage<T> {
         routes.allowed = allowed;
     }
 
+    /// Replace the account-local dialog IDs that may back read-only imported files.
+    pub fn configure_dialog_views(&self, dialogs: &[i64]) {
+        let mut routes = self
+            .inner
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        routes.allowed_dialogs = dialogs.iter().copied().collect();
+    }
+
     fn route_for(&self, folder: Option<&str>) -> ChannelRef {
         let routes = self
             .inner
@@ -735,8 +825,30 @@ impl<T: Transport> TelegramStorage<T> {
             .contains(&channel)
     }
 
+    fn allows_dialog(&self, dialog: i64) -> bool {
+        self.inner
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allowed_dialogs
+            .contains(&dialog)
+    }
+
     /// Ask Telegram whether the account is premium (8000 parts instead of 4000).
     /// The answer only raises the part limit, so a probe with no answer gives up after one call
+    /// While held, every operation a mounted volume asks for fails as transient without a
+    /// Telegram request: for a drive mounted before its saved login is confirmed.
+    pub fn set_held(&self, held: bool) {
+        self.inner.held.store(held, Ordering::SeqCst);
+    }
+
+    fn check_held(&self) -> Result<(), StorageError> {
+        if self.inner.held.load(Ordering::SeqCst) {
+            return Err(transient("waiting for the saved login to be confirmed"));
+        }
+        Ok(())
+    }
+
     /// timeout and the default limit stays: the mount does not wait for it.
     pub async fn detect_premium(&self) -> Result<bool, TgError> {
         let limit = self.inner.cfg.call_timeout;
@@ -923,54 +1035,58 @@ impl<T: Transport> TelegramStorage<T> {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
-        self.read_range_from(self.inner.channel, message, offset, len)
-            .await
+        self.read_range_from(
+            MessageSource::Channel(self.inner.channel),
+            message,
+            offset,
+            len,
+        )
+        .await
     }
 
     async fn read_range_from(
         &self,
-        channel: ChannelRef,
+        source: MessageSource,
         message: i32,
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
         let inner = &self.inner;
-        let doc = inner.doc(channel, message).await?;
+        let doc = inner.doc_from(source, message).await?;
         if offset.checked_add(len).is_none_or(|end| end > doc.size) {
             return Err(permanent("range out of bounds"));
         }
         let plan = plan_fetches(offset, len, doc.size);
         let parallelism = inner.cfg.download_parallelism.max(1);
-        let mut tasks = JoinSet::new();
-        let spawn_fetch = |tasks: &mut JoinSet<Result<(usize, Vec<u8>), StorageError>>,
-                           i: usize| {
-            let (inner, f) = (inner.clone(), plan[i]);
-            tasks.spawn(async move {
-                #[cfg(test)]
-                let _task = DownloadTaskProbe::begin();
-                let cell = fetch_cell(inner, channel, message, f.offset, f.limit).await?;
-                if cell.len() < f.skip + f.take {
-                    return Err(permanent("Telegram returned a short block"));
-                }
-                Ok::<_, StorageError>((i, cell))
-            });
-        };
-        let mut next = 0;
-        while next < plan.len() && tasks.len() < parallelism {
-            spawn_fetch(&mut tasks, next);
-            next += 1;
-        }
         let mut output = vec![0; usize::try_from(len).map_err(|_| permanent("range too large"))?];
-        while let Some(done) = tasks.join_next().await {
-            let (i, cell) = done.map_err(|e| transient(e.to_string()))??;
-            let f = plan[i];
-            let start = (f.offset + f.skip as u64 - offset) as usize;
-            output[start..start + f.take].copy_from_slice(&cell[f.skip..f.skip + f.take]);
-            if next < plan.len() {
-                spawn_fetch(&mut tasks, next);
-                next += 1;
+        let mut output_slices = Vec::with_capacity(plan.len());
+        let mut remaining = output.as_mut_slice();
+        for fetch in &plan {
+            let (slice, tail) = remaining.split_at_mut(fetch.take);
+            output_slices.push(slice);
+            remaining = tail;
+        }
+        if !remaining.is_empty() {
+            return Err(permanent("download cells do not cover the requested range"));
+        }
+
+        let mut tasks = FuturesUnordered::<BoxFuture<'_, Result<(), StorageError>>>::new();
+        let mut fetches = plan.into_iter();
+        let mut slices = output_slices.into_iter();
+        for _ in 0..parallelism {
+            let (Some(fetch), Some(slice)) = (fetches.next(), slices.next()) else {
+                break;
+            };
+            spawn_fetch(&mut tasks, inner.clone(), source, message, fetch, slice);
+        }
+        while let Some(done) = tasks.next().await {
+            done?;
+            if let (Some(fetch), Some(slice)) = (fetches.next(), slices.next()) {
+                spawn_fetch(&mut tasks, inner.clone(), source, message, fetch, slice);
             }
         }
+        drop(tasks);
+        drop(slices);
         Ok(output)
     }
 
@@ -1045,7 +1161,7 @@ impl<T: Transport> TelegramStorage<T> {
             .docs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(channel, message));
+            .remove(&(MessageSource::Channel(channel), message));
         Ok(())
     }
 }
@@ -1120,6 +1236,10 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         self.inner.cfg.upload_parallelism.max(1)
     }
 
+    fn upload_chunk_size(&self) -> u64 {
+        PART_SIZE
+    }
+
     fn max_upload_chunk_window(&self) -> usize {
         crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT
     }
@@ -1152,6 +1272,10 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         self.put_part_with_id_to(None, id, len, data).await
     }
 
+    fn same_destination(&self, a: Option<&str>, b: Option<&str>) -> bool {
+        self.route_for(a) == self.route_for(b)
+    }
+
     async fn put_part_with_id_to<R: AsyncRead + Send + Unpin>(
         &self,
         namespace: Option<String>,
@@ -1159,6 +1283,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         len: u64,
         data: R,
     ) -> Result<RemoteRef, StorageError> {
+        self.check_held()?;
         let channel = self.route_for(namespace.as_deref());
         let (msg, _) = self
             .put_tagged_with_id(channel, "part", len, data, id)
@@ -1167,6 +1292,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     }
 
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        self.check_held()?;
         match self.search_part(id).await? {
             PartSearch::Found(remote) => Ok(Some(remote)),
             PartSearch::Absent(marker) => Err(transient(format!(
@@ -1177,6 +1303,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     }
 
     async fn settle_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        self.check_held()?;
         // A search can lag behind a publication, so an absence is searched for again over the same
         // growing waits as a duplicate publication (find_published) before it counts as absence.
         for lookup in 0..MARKER_LOOKUPS {
@@ -1201,12 +1328,32 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
-        let (channel, message) = self.own_message(r)?;
-        self.read_range_from(channel, message, offset, len).await
+        self.check_held()?;
+        if let Some((channel, message)) = decode_ref(r) {
+            if !self.allows(channel) {
+                return Err(permanent("the reference points to an unconfigured channel"));
+            }
+            return self
+                .read_range_from(MessageSource::Channel(channel), message, offset, len)
+                .await;
+        }
+        if let Some((dialog, message)) = decode_dialog_ref(r) {
+            if !self.allows_dialog(dialog) {
+                return Err(permanent("the reference points to an unconfigured dialog"));
+            }
+            return self
+                .read_range_from(MessageSource::Dialog(dialog), message, offset, len)
+                .await;
+        }
+        Err(permanent("malformed remote reference"))
     }
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        self.check_held()?;
         let (channel, message) = self.own_message(r)?;
+        if channel != self.inner.channel {
+            return Ok(());
+        }
         self.delete_message_from(channel, message).await
     }
 }

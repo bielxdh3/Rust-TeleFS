@@ -98,7 +98,9 @@ fn rows(c: &Connection, uid: Option<&str>) -> Result<Vec<Row>> {
                 s.parent, s.name, s.version, s.mtime, s.readonly, s.revision, n.size,
                 EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = n.id AND e.dirty = 1)
          FROM nodes n JOIN nodes p ON p.id = n.parent LEFT JOIN sync_nodes s ON s.uid = n.uid
-         WHERE n.deleted = 0 AND (?1 IS NULL OR (n.uid = ?1 AND n.uid <> ''))",
+         WHERE n.deleted = 0 AND (?1 IS NULL OR (n.uid = ?1 AND n.uid <> ''))
+           AND n.id NOT IN (SELECT node FROM remote_view_directories
+                            UNION ALL SELECT node FROM remote_view_files)",
     )?;
     let rows = st.query_map([uid], |r| {
         let sent = match r.get::<_, Option<String>>(11)? {

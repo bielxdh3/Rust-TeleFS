@@ -21,6 +21,8 @@ pub struct FakeAgent {
     pub mount_delay: Duration,
     /// How long listing an imported chat's files takes (it walks the whole history).
     pub listing_delay: Duration,
+    /// How long checking for or preparing an update takes (both ask GitHub).
+    pub update_delay: Duration,
 }
 
 struct State {
@@ -63,10 +65,13 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
             cache_retention: Default::default(),
             cache_dir: None,
             auto_mount: true,
+            size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+            preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
         },
         encrypted,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
         snapshot_daily_at: None,
+        last_snapshot_at_ms: None,
         mounted_at: (state == DriveState::Mounted).then(|| mount_point.into()),
         last_error: None,
     }
@@ -79,6 +84,7 @@ impl FakeAgent {
             events: broadcast::channel(64).0,
             mount_delay: Duration::ZERO,
             listing_delay: Duration::ZERO,
+            update_delay: Duration::ZERO,
         }
     }
 
@@ -210,6 +216,17 @@ impl FakeAgent {
         let mut s = self.lock();
         let logged_in = s.auth == AuthInfo::LoggedIn;
         match body {
+            CheckForUpdates => Ok(ResponseBody::UpdateCheck(UpdateInfo {
+                current_version: env!("CARGO_PKG_VERSION").into(),
+                available: None,
+            })),
+            PrepareUpdate { version } => Ok(ResponseBody::UpdatePrepared {
+                version,
+                installer_path: std::env::temp_dir()
+                    .join("TeleFS-fake-verified-installer.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            }),
             Status => Ok(ResponseBody::Status(StatusInfo {
                 protocol: PROTOCOL_VERSION,
                 agent_version: "0.1.0 (fake)".into(),
@@ -265,6 +282,7 @@ impl FakeAgent {
                     encrypted: false,
                     snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
                     snapshot_daily_at: None,
+                    last_snapshot_at_ms: None,
                     mounted_at: None,
                     last_error: None,
                 };
@@ -440,6 +458,8 @@ impl FakeAgent {
                 cache_unlimited,
                 cache_retention,
                 cache_dir,
+                size_bytes,
+                preview_limit,
             } => {
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].options.cache_limit = cache_limit;
@@ -447,6 +467,12 @@ impl FakeAgent {
                 s.drives[i].options.cache_dir = cache_dir;
                 s.drives[i].options.cache_unlimited = cache_unlimited;
                 s.drives[i].options.cache_retention = cache_retention;
+                if let Some(size) = size_bytes {
+                    s.drives[i].options.size_bytes = size;
+                }
+                if let Some(limit) = preview_limit {
+                    s.drives[i].options.preview_limit = limit;
+                }
                 Ok(ResponseBody::Ack)
             }
             SetWriteMode { .. } => Ok(ResponseBody::Ack),
@@ -513,6 +539,7 @@ impl FakeAgent {
                 Ok(ResponseBody::Snapshot(SnapshotInfo {
                     message_id: s.next_message,
                     size: 182_272,
+                    published_at_ms: unix_now().saturating_mul(1_000),
                 }))
             }
             RestoreCatalog { drive } => {
@@ -573,6 +600,13 @@ impl FakeAgent {
                 s.imported_chats.insert(chat_id, imported.clone());
                 Ok(ResponseBody::ImportedChat(imported))
             }
+            RemoveImportedChat { chat_id } => {
+                if s.imported_chats.remove(&chat_id).is_some() {
+                    Ok(ResponseBody::Ack)
+                } else {
+                    Err(err(ErrorCode::NotFound, "this chat is not imported"))
+                }
+            }
             ListImportedChats => {
                 if !logged_in {
                     return Err(err(ErrorCode::Unauthenticated, "log in to Telegram first"));
@@ -626,6 +660,8 @@ impl FakeAgent {
                         folder,
                         chat_id,
                         channel_id: chat_id,
+                        remote_file_count: 0,
+                        sync_state: FolderSyncState::Synced,
                     });
                 } else if let Some(mappings) = s.folder_channels.get_mut(&drive) {
                     mappings.retain(|mapping| !mapping.folder.eq_ignore_ascii_case(&folder));
@@ -661,10 +697,19 @@ impl Handler for FakeAgent {
         if matches!(body, RequestBody::Mount { .. }) && !self.mount_delay.is_zero() {
             tokio::time::sleep(self.mount_delay).await;
         }
-        if matches!(body, RequestBody::ListImportedChatDocuments { .. })
-            && !self.listing_delay.is_zero()
+        if matches!(
+            body,
+            RequestBody::ListAvailableChats | RequestBody::ListImportedChatDocuments { .. }
+        ) && !self.listing_delay.is_zero()
         {
             tokio::time::sleep(self.listing_delay).await;
+        }
+        if matches!(
+            body,
+            RequestBody::CheckForUpdates | RequestBody::PrepareUpdate { .. }
+        ) && !self.update_delay.is_zero()
+        {
+            tokio::time::sleep(self.update_delay).await;
         }
         self.handle_now(body)
     }

@@ -108,6 +108,51 @@ async fn folder_routes_store_and_read_parts_in_only_configured_channels() {
 }
 
 #[tokio::test]
+async fn an_imported_group_document_is_read_by_dialog_and_message_id() {
+    let (transport, storage) = setup();
+    let dialog = transport.seed_group("Shared files");
+    storage.configure_dialog_views(&[dialog.id]);
+    let bytes = b"download the existing Telegram file".to_vec();
+    let (message_id, size) = transport.seed_document(dialog.id, "notes.txt", bytes.clone());
+    let remote = RemoteRef(format!("tg-dialog1:{}:{message_id}", dialog.id));
+
+    assert_eq!(storage.get_range(&remote, 0, size).await.unwrap(), bytes);
+    assert_eq!(transport.calls("save_file_part"), 0);
+    assert_eq!(transport.calls("send_document"), 0);
+}
+
+#[tokio::test]
+async fn deleting_a_local_routed_part_keeps_the_selected_channel_copy() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let (transport, storage) = setup();
+    let archive = transport
+        .seed_channel("Archive", "user-owned channel")
+        .channel;
+    let route = ChannelRoute {
+        dialog_id: archive.id,
+        channel: archive,
+        node_id: None,
+    };
+    storage.configure_routes(&BTreeMap::from([("Archive".into(), route)]), &[archive]);
+    let bytes = b"preserve the channel backup";
+    let remote = storage
+        .put_part_to(Some("Archive".into()), bytes.len() as u64, &bytes[..])
+        .await
+        .unwrap();
+    let (_, message) = decode_ref(&remote).unwrap();
+
+    storage.delete(&remote).await.unwrap();
+
+    assert_eq!(
+        transport.document_bytes(archive.id, message),
+        Some(bytes.to_vec())
+    );
+    assert_eq!(transport.calls("delete_messages"), 0);
+}
+
+#[tokio::test]
 async fn limits_and_bad_streams_are_permanent_errors() {
     let (t, s) = setup();
     assert_eq!(s.max_part_size(), 2_097_152_000);
@@ -733,6 +778,36 @@ async fn ranged_reads_use_valid_aligned_requests_and_trim() {
     assert!(!oob.transient && oob.message.contains("out of bounds"));
 }
 
+#[tokio::test]
+async fn ranged_download_writes_each_cell_into_adjacent_output_slices() {
+    let (t, s) = setup();
+    let d = data(4 * 512 * 1024 + 200);
+    let remote = put(&s, &d).await;
+    let offset = 7usize;
+    let len = 2 * 512 * 1024 + 20;
+
+    let output = s
+        .get_range(&remote, offset as u64, len as u64)
+        .await
+        .unwrap();
+
+    assert_eq!(output, d[offset..offset + len]);
+    let mut ranges = t.file_output_ranges();
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    assert_eq!(ranges.len(), 3, "one output slice per fetched cell");
+    assert_eq!(
+        ranges.iter().map(|(_, len)| *len).sum::<usize>(),
+        output.len()
+    );
+    for pair in ranges.windows(2) {
+        assert_eq!(
+            pair[0].0 + pair[0].1,
+            pair[1].0,
+            "each fetch writes directly into a disjoint, adjacent slice of the final output"
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn any_range_reads_back_exactly(size in 1usize..(2 * MIB as usize + 7), a in 0usize..4_000_000, b in 0usize..1_500_000) {
@@ -1290,6 +1365,26 @@ async fn a_45_second_flood_wait_on_publish_is_waited_out_without_a_stall() {
         "the refused try and the success"
     );
     assert!(decode_ref(&remote).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_wait_over_one_hour_is_returned_for_the_upload_queue() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(3601)),
+    );
+
+    let error = s.put_part(100, &data(100)[..]).await.unwrap_err();
+
+    assert!(error.transient, "{error:?}");
+    assert_eq!(
+        error.retry_after,
+        Some(Duration::from_secs(3602)),
+        "queue retry time must include Telegram's full wait"
+    );
+    assert_eq!(t.calls("send_document"), 1, "do not retry before the wait");
 }
 
 #[tokio::test(start_paused = true)]
