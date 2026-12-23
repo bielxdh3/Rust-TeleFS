@@ -99,3 +99,39 @@ async fn a_pc_that_joins_deletes_nothing_until_it_hears_from_the_first_one() {
 
     assert_eq!(b.process_deletions(100).await.unwrap(), 0, "A still has it");
 }
+
+#[tokio::test]
+async fn enrolling_joins_once_and_keeps_what_this_pc_made_itself() {
+    let a = Fx::new(PART, 1 << 20);
+    let mut log = Vec::new();
+    a.vol.sync_enroll("A").unwrap();
+    write(&a.vol, "/f", &pattern(100)).await;
+    a.upload_all().await;
+    publish(&a.vol, &mut log);
+    write(&a.vol, "/theirs-unfinished", &pattern(40)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("vol");
+    std::fs::create_dir_all(&root).unwrap();
+    a.vol.export_catalog(&root.join("catalog.db")).unwrap();
+    let b = Volume::open(&root, a.storage.clone(), a.cfg.clone()).unwrap();
+    // B uses the drive for a while before sync is switched on there
+    write(&b, "/mine-waiting", &pattern(20)).await;
+    write(&b, "/mine-uploaded", &pattern(30)).await;
+    b.run_uploads(2).await.unwrap();
+    write(&b, "/mine-new", &pattern(5)).await;
+
+    b.sync_enroll("B").unwrap();
+    b.sync_enroll("B").unwrap();
+    b.run_uploads(2).await.unwrap();
+
+    let mut sent: Vec<_> = Vec::new();
+    publish(&b, &mut sent);
+    assert!(
+        b.stat("/theirs-unfinished").is_err(),
+        "A has not finished it"
+    );
+    assert_eq!(sent.len(), 3, "{sent:?}");
+    for name in ["/f", "/mine-waiting", "/mine-uploaded", "/mine-new"] {
+        assert!(b.stat(name).is_ok(), "{name}");
+    }
+}

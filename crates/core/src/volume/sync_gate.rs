@@ -100,23 +100,62 @@ impl<S: RemoteStorage> Volume<S> {
     /// nothing until `source` acks.
     pub fn sync_join(&self, source: &str) -> Result<()> {
         self.inner.db.tx_durable(|c| {
+            // Files `source` had not published. A snapshot carries no uploads or cache, so a
+            // file with either was made here and stays.
+            const THEIRS: &str = "SELECT id FROM nodes WHERE kind = 1
+                 AND uid NOT IN (SELECT uid FROM sync_nodes)
+                 AND id NOT IN (SELECT node FROM upload_jobs)
+                 AND id NOT IN (SELECT node FROM cache_entries)";
+            c.execute(
+                &format!("DELETE FROM parts WHERE node IN ({THEIRS})"),
+                [],
+            )?;
+            c.execute(
+                &format!(
+                    "UPDATE nodes SET deleted = 1, uid = lower(hex(randomblob(16)))
+                     WHERE id IN ({THEIRS})"
+                ),
+                [],
+            )?;
             c.execute_batch(
-                "DELETE FROM parts WHERE state <> 'live';
-                 DELETE FROM parts WHERE node IN (SELECT id FROM nodes
-                     WHERE id <> 1 AND uid NOT IN (SELECT uid FROM sync_nodes));
-                 UPDATE nodes SET deleted = 1, uid = lower(hex(randomblob(16)))
-                     WHERE id <> 1 AND uid NOT IN (SELECT uid FROM sync_nodes);
+                "DELETE FROM parts WHERE state <> 'live' AND node NOT IN
+                     (SELECT node FROM upload_jobs);
                  DELETE FROM sync_nodes
                      WHERE uid NOT IN (SELECT uid FROM nodes WHERE deleted = 0);
                  UPDATE sync_nodes SET (parent, name, version, mtime, readonly) =
                      (SELECT p.uid, n.name, n.version, n.mtime, n.readonly
                       FROM nodes n JOIN nodes p ON p.id = n.parent
-                      WHERE n.uid = sync_nodes.uid AND n.uid <> '');
+                      WHERE n.uid = sync_nodes.uid AND n.uid <> '')
+                     WHERE uid NOT IN (SELECT n.uid FROM nodes n JOIN upload_jobs j ON j.node = n.id);
                  DELETE FROM sync_devices;
                  DELETE FROM sync_checkpoints;
                  DELETE FROM meta WHERE key = 'sync_acked';",
             )?;
             acked(c, source, 0)
+        })
+    }
+
+    /// Call before syncing as `device`: a catalog that was another PC's joins it first.
+    pub fn sync_enroll(&self, device: &str) -> Result<()> {
+        const OWNER: &str = "sync_device";
+        let owner: Option<String> = self.inner.db.with(|c| {
+            Ok(
+                c.query_row("SELECT value FROM meta_text WHERE key = ?1", [OWNER], |r| {
+                    r.get(0)
+                })
+                .optional()?,
+            )
+        })?;
+        if let Some(source) = owner.as_deref().filter(|source| *source != device) {
+            self.sync_join(source)?;
+        }
+        self.inner.db.tx_durable(|c| {
+            c.execute(
+                "INSERT INTO meta_text(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = ?2",
+                (OWNER, device),
+            )?;
+            Ok(())
         })
     }
 
