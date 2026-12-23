@@ -5684,3 +5684,199 @@ async fn a_retried_check_finishing_during_logout_mounts_nothing() {
     fx.transport.close_gate("is_authorized");
     sign_out_across_the_session_check(&fx).await;
 }
+
+/// A restarted agent whose auto-mount drive has no local catalog, so mounting it starts with a
+/// remote restore, and Telegram does not answer that.
+async fn restart_with_an_unanswered_restore(logged_in_start: bool) -> (Fx, String) {
+    let fx = restartable_drive().await;
+    let id = load_drives(&fx.paths.drives_file()).unwrap()[0].id.clone();
+    fx.transport.close_gate("pinned_messages");
+    if logged_in_start {
+        let agent = fx.agent.clone();
+        tokio::spawn(async move { agent.start().await });
+        in_flight(&fx.transport, "pinned_messages").await;
+    }
+    (fx, id)
+}
+
+/// The answer to a request that must not wait for the unanswered restore.
+async fn promptly(a: &Ag, what: &str, b: RequestBody) -> Result<ResponseBody, ErrorBody> {
+    tokio::time::timeout(Duration::from_secs(5), a.handle(b))
+        .await
+        .unwrap_or_else(|_| panic!("{what} waited for the remote"))
+}
+
+async fn assert_signed_out_and_unmounted(fx: &Fx) {
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(fx.mounter.mounted.lock().unwrap().is_empty());
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives[0].state, DriveState::Stopped);
+}
+
+#[tokio::test]
+async fn the_window_is_not_left_checking_while_a_startup_mount_restores() {
+    let (fx, _) = restart_with_an_unanswered_restore(true).await;
+    assert_eq!(
+        promptly(&fx.agent, "AuthStatus", RequestBody::AuthStatus).await,
+        Ok(ResponseBody::Auth(AuthInfo::LoggedIn))
+    );
+    promptly(&fx.agent, "ListDrives", RequestBody::ListDrives)
+        .await
+        .unwrap();
+    fx.transport.open_gate("pinned_messages");
+    eventually("the restored drive to mount", || async {
+        fx.mounter.mounted.lock().unwrap().len() == 1
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn logout_does_not_wait_for_a_startup_restore_and_nothing_mounts() {
+    let (fx, _) = restart_with_an_unanswered_restore(true).await;
+    promptly(&fx.agent, "AuthLogout", RequestBody::AuthLogout)
+        .await
+        .unwrap();
+    fx.transport.open_gate("pinned_messages");
+    assert_signed_out_and_unmounted(&fx).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn logout_does_not_wait_for_a_catalog_restore_request() {
+    let (fx, drive) = restart_with_an_unanswered_restore(false).await;
+    fx.transport.set_authorized(true);
+    let mut records = load_drives(&fx.paths.drives_file()).unwrap();
+    records[0].options.auto_mount = false;
+    save_drives(&fx.paths.drives_file(), &records).unwrap();
+    let (agent, _) = build(&fx.paths, &fx.transport, fast());
+    agent.start().await;
+    let restoring = agent.clone();
+    let request = tokio::spawn(async move {
+        restoring
+            .handle(RequestBody::RestoreCatalog { drive })
+            .await
+    });
+    in_flight(&fx.transport, "pinned_messages").await;
+    promptly(&agent, "AuthLogout", RequestBody::AuthLogout)
+        .await
+        .unwrap();
+    assert!(request.await.unwrap().is_err());
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn logout_does_not_wait_for_an_encryption_key_lookup() {
+    let (fx, drive) = restart_with_an_unanswered_restore(false).await;
+    let mut records = load_drives(&fx.paths.drives_file()).unwrap();
+    records[0].options.auto_mount = false;
+    save_drives(&fx.paths.drives_file(), &records).unwrap();
+    let (agent, _) = build(&fx.paths, &fx.transport, fast());
+    agent.start().await;
+    let looking = agent.clone();
+    let request = tokio::spawn(async move {
+        looking
+            .handle(RequestBody::SetEncryption {
+                drive,
+                enabled: true,
+                password: Secret::new("password1"),
+            })
+            .await
+    });
+    in_flight(&fx.transport, "pinned_messages").await;
+    promptly(&agent, "AuthLogout", RequestBody::AuthLogout)
+        .await
+        .unwrap();
+    assert!(request.await.unwrap().is_err());
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_mount_request_that_is_restoring() {
+    let (fx, drive) = restart_with_an_unanswered_restore(false).await;
+    let mut records = load_drives(&fx.paths.drives_file()).unwrap();
+    records[0].options.auto_mount = false;
+    save_drives(&fx.paths.drives_file(), &records).unwrap();
+    let (agent, mounter) = build(&fx.paths, &fx.transport, fast());
+    agent.start().await;
+    let mounting = agent.clone();
+    let request = tokio::spawn(async move { mounting.handle(RequestBody::Mount { drive }).await });
+    in_flight(&fx.transport, "pinned_messages").await;
+    tokio::time::timeout(Duration::from_secs(5), agent.shutdown())
+        .await
+        .expect("shutdown waited for the remote restore");
+    assert!(request.await.unwrap().is_err());
+    assert!(mounter.mounted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_mount_requested_during_sign_out_mounts_nothing() {
+    let fx = restartable_drive().await;
+    let id = load_drives(&fx.paths.drives_file()).unwrap()[0].id.clone();
+    let mut records = load_drives(&fx.paths.drives_file()).unwrap();
+    records[0].options.auto_mount = false;
+    save_drives(&fx.paths.drives_file(), &records).unwrap();
+    let (agent, mounter) = build(&fx.paths, &fx.transport, fast());
+    agent.start().await;
+    fx.transport.close_gate("log_out");
+    let signing_out = agent.clone();
+    let logout = tokio::spawn(async move { signing_out.handle(RequestBody::AuthLogout).await });
+    in_flight(&fx.transport, "log_out").await;
+    let mounted = agent.handle(RequestBody::Mount { drive: id }).await;
+    fx.transport.open_gate("log_out");
+    logout.await.unwrap().unwrap();
+    assert!(mounted.is_err(), "a drive mounted during sign-out");
+    assert!(mounter.mounted.lock().unwrap().is_empty());
+    agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn unmount_cancels_a_mount_that_is_still_restoring() {
+    let (fx, id) = restart_with_an_unanswered_restore(true).await;
+    promptly(&fx.agent, "Unmount", RequestBody::Unmount { drive: id })
+        .await
+        .unwrap();
+    fx.transport.open_gate("pinned_messages");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(fx.mounter.mounted.lock().unwrap().is_empty());
+    let ResponseBody::Drives { drives } = ok(&fx.agent, RequestBody::ListDrives).await else {
+        panic!()
+    };
+    assert_eq!(drives[0].state, DriveState::Stopped);
+    fx.agent.shutdown().await;
+}
+
+/// A manual snapshot is still waited for by a stop, but only within the stop budget, and it does
+/// not freeze the drive list.
+#[tokio::test]
+async fn a_slow_manual_snapshot_delays_sign_out_only_by_the_stop_budget() {
+    let fx = fixture(short_stop(), true).await;
+    let drive = add(&fx.agent, "snapshot", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"content").await;
+    settled(&fx.agent, &drive.id).await;
+    fx.transport.close_gate("pin_message");
+    let (agent, id) = (fx.agent.clone(), drive.id.clone());
+    let snapshot =
+        tokio::spawn(async move { agent.handle(RequestBody::SnapshotNow { drive: id }).await });
+    in_flight(&fx.transport, "pin_message").await;
+
+    promptly(&fx.agent, "ListDrives", RequestBody::ListDrives)
+        .await
+        .unwrap();
+    let refused = promptly(&fx.agent, "AuthLogout", RequestBody::AuthLogout).await;
+    assert_eq!(refused.unwrap_err().code, ErrorCode::Conflict);
+    assert!(
+        !fx.mounter.mounted.lock().unwrap()[0]
+            .2
+            .load(Ordering::SeqCst)
+    );
+
+    fx.transport.open_gate("pin_message");
+    snapshot.await.unwrap().unwrap();
+    ok(&fx.agent, RequestBody::AuthLogout).await;
+    fx.agent.shutdown().await;
+}

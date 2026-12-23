@@ -14,6 +14,7 @@ use crate::snapshots::{self, Ledger};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use telefs_core::cache::RamBudget;
@@ -201,6 +202,17 @@ impl Drop for RequestPermit {
     }
 }
 
+const REMOTE_CANCELLED: &str = "the wait for Telegram was cancelled";
+
+/// Counts one sign-out or shutdown preparation while it lives.
+struct Ending<'a>(&'a AtomicUsize);
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// How a try at checking the saved login ended.
 enum SessionCheck<'a> {
     /// Telegram (or the timeout) answered; the auth transition is still held.
@@ -229,6 +241,8 @@ struct Running<T: Transport> {
     /// Set while the drive was mounted from local data before Telegram confirmed the login:
     /// its background work has not started, and this is what starts it.
     provisional: Option<SnapCtx<T>>,
+    /// Cancels the remote call under way without this lock, if any. See [`Agent::off_lock`].
+    remote: Option<CancellationToken>,
     last_error: Option<String>,
     /// The volume was opened with the RAM write buffer: its unsaved edits may be saved by upload
     /// only, so a stop must never write them to disk.
@@ -242,6 +256,11 @@ struct Drive<T: Transport> {
     rec: Mutex<DriveRecord>,
     routing: Arc<Mutex<RemoteRouting>>,
     run: tokio::sync::Mutex<Running<T>>,
+    /// Orders mount, remove, restore and encryption changes, which may wait for Telegram. Taken
+    /// before `run`; stopping a drive and reporting on it do not need it.
+    lifecycle: tokio::sync::Mutex<()>,
+    /// Held while a requested snapshot is published: a stop waits for it, within its budget.
+    publishing: tokio::sync::Mutex<()>,
     /// A per-drive restore recovery failure blocks mounting while healthy drives continue.
     restore_error: Mutex<Option<String>>,
     /// One catalog snapshot publication at a time (periodic and on request), so the ledger and the
@@ -261,6 +280,8 @@ impl<T: Transport> Drive<T> {
         Self {
             rec: Mutex::new(rec),
             routing: Arc::new(Mutex::new(routing)),
+            lifecycle: tokio::sync::Mutex::new(()),
+            publishing: tokio::sync::Mutex::new(()),
             run: tokio::sync::Mutex::new(Running::empty()),
             restore_error: Mutex::new(restore_error),
             snap: Arc::new(tokio::sync::Mutex::new(())),
@@ -874,6 +895,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     auth_transition: AsyncMutex<()>,
     /// Auth requests waiting for `auth_transition`: an unanswered session check gives way to them.
     auth_waiting: watch::Sender<usize>,
+    /// Sign-outs and shutdown preparations under way: no drive is mounted or restored meanwhile.
+    ending: AtomicUsize,
     /// Set by a sign-out in this process: shutdown must not write the revoked session back.
     signed_out: std::sync::atomic::AtomicBool,
     qr: Mutex<Option<QrRun>>,
@@ -1162,6 +1185,7 @@ impl<T: Transport> Running<T> {
             storage_cancel: None,
             tasks: Vec::new(),
             provisional: None,
+            remote: None,
             last_error: None,
             ram_buffer: false,
             removed: false,
@@ -1248,6 +1272,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             request_gate: Arc::new(RequestGate::new()),
             auth_transition: AsyncMutex::new(()),
             auth_waiting: watch::Sender::new(0),
+            ending: AtomicUsize::new(0),
             signed_out: std::sync::atomic::AtomicBool::new(false),
             qr: Mutex::new(None),
             imports: Mutex::new(BTreeMap::new()),
@@ -1423,8 +1448,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 guard
             }
         };
-        self.mount_auto_drives(false).await;
         self.end_session_check();
+        // a mount may restore from the remote: auth requests must not wait for that
+        drop(_auth_transition);
+        self.mount_auto_drives(false).await;
     }
 
     fn spawn_session_retry(self: &Arc<Self>) {
@@ -1453,6 +1480,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
     }
 
+    fn ending(&self) -> Ending<'_> {
+        self.ending.fetch_add(1, Ordering::SeqCst);
+        Ending(&self.ending)
+    }
+
     async fn lock_auth_transition(&self) -> tokio::sync::MutexGuard<'_, ()> {
         /// Also uncounts a request that was dropped while it waited.
         struct Waiting<'a>(&'a watch::Sender<usize>);
@@ -1477,7 +1509,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 () = self.shutting_down.cancelled() => return,
                 () = tokio::time::sleep(pause) => {}
             }
-            let (_auth_transition, answer) = match self.check_session().await {
+            let (auth_transition, answer) = match self.check_session().await {
                 SessionCheck::Interrupted => continue,
                 SessionCheck::Obsolete => {
                     self.stop_provisional_mounts().await;
@@ -1500,7 +1532,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         return;
                     }
                     self.start_provisional_work().await;
-                    self.mount_auto_drives(false).await;
+                    self.end_session_check();
+                    drop(auth_transition);
+                    return self.mount_auto_drives(false).await;
                 }
                 Ok(_) => {
                     tracing::warn!("the saved login was rejected");
@@ -1508,6 +1542,40 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
             return self.end_session_check();
+        }
+    }
+
+    /// Refuse to start on a drive while the session is ending.
+    fn ensure_available(&self) -> Result<(), ErrorBody> {
+        if self.ending.load(Ordering::SeqCst) > 0 || self.shutting_down.is_cancelled() {
+            return Err(err(ErrorCode::Conflict, "TeleFS is signing out or closing"));
+        }
+        Ok(())
+    }
+
+    /// Await a remote call for a drive without holding its lock, so that status, unmount,
+    /// sign-out and shutdown do not wait for Telegram. The caller holds the drive's `lifecycle`,
+    /// and the answer is discarded if the drive was stopped before it came.
+    async fn off_lock<'d, F: std::future::Future>(
+        &self,
+        d: &'d Drive<T>,
+        mut run: tokio::sync::MutexGuard<'d, Running<T>>,
+        remote: F,
+    ) -> Result<(tokio::sync::MutexGuard<'d, Running<T>>, F::Output), ErrorBody> {
+        let stop = CancellationToken::new();
+        run.remote = Some(stop.clone());
+        drop(run);
+        let answer = tokio::select! {
+            biased;
+            () = stop.cancelled() => None,
+            () = self.shutting_down.cancelled() => None,
+            answer = remote => Some(answer),
+        };
+        let mut run = d.run.lock().await;
+        run.remote = None;
+        match answer {
+            Some(answer) if !stop.is_cancelled() && !run.removed => Ok((run, answer)),
+            _ => Err(err(ErrorCode::Conflict, REMOTE_CANCELLED)),
         }
     }
 
@@ -1606,6 +1674,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 && !enc
                 && (self.auth.state() == AuthState::LoggedIn || can_mount_from_pending)
                 && let Err(e) = self.do_mount(&d, allow_pending_local).await
+                // cancelled or overtaken by a sign-out: the drive is not in error
+                && e.message != REMOTE_CANCELLED
+                && self.ending.load(Ordering::SeqCst) == 0
+                && !self.shutting_down.is_cancelled()
+                && (allow_pending_local || self.auth.state() == AuthState::LoggedIn)
             {
                 tracing::warn!("auto-mount of {id} failed: {}", e.message);
                 d.run.lock().await.last_error = Some(e.message);
@@ -2040,6 +2113,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if !local_startup_mount {
             self.require_login()?;
         }
+        let _lifecycle = d.lifecycle.lock().await;
         let mut run = d.run.lock().await;
         if run.removed {
             return Err(err(ErrorCode::NotFound, "no such drive"));
@@ -2052,6 +2126,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         if run.mount.is_some() {
             return Ok(());
+        }
+        self.ensure_available()?;
+        if !local_startup_mount {
+            self.require_login()?;
         }
         if run.volume.is_some() {
             return Err(err(
@@ -2098,9 +2176,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage_cancel.clone(),
         );
         storage.configure_routes(&rec.folder_channels, &rec.known_channels);
-        let mut cfg = volume_config(&rec.options, &root, &rec.id);
-        apply_write_settings(&mut cfg, *lock(&self.write_settings));
-        cfg.ram_budget = Some(Arc::clone(&self.ram_budget));
         if !root.join("catalog.db").exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
@@ -2122,7 +2197,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     folder_channels: rec.folder_channels.clone(),
                     known_channels: rec.known_channels.clone(),
                 });
-            match store.restore_to_with_routing(&staged).await {
+            let (relocked, restored) = self
+                .off_lock(d, run, store.restore_to_with_routing(&staged))
+                .await
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&staged);
+                })?;
+            run = relocked;
+            // settings may have changed while the lock was free
+            rec = lock(&d.rec).clone();
+            match restored {
                 Ok((_, routing, restored_head_id)) => {
                     let bytes = std::fs::read(&staged)
                         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
@@ -2155,6 +2239,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
             let _ = std::fs::remove_file(staged);
         }
+        let mut cfg = volume_config(&rec.options, &root, &rec.id);
+        apply_write_settings(&mut cfg, *lock(&self.write_settings));
+        cfg.ram_budget = Some(Arc::clone(&self.ram_budget));
         let key = run.key.clone();
         let st = storage.clone();
         let ram_buffer = cfg.memory_staging;
@@ -2356,6 +2443,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn stop_drive(d: &Arc<Drive<T>>, budget: Duration) -> Stop {
         let deadline = Instant::now() + budget;
         let mut run = d.run.lock().await;
+        if let Some(stop) = run.remote.take() {
+            stop.cancel();
+        }
+        // before anything is torn down: a refused stop leaves the drive as it was
+        let left = deadline.saturating_duration_since(Instant::now());
+        if tokio::time::timeout(left, d.publishing.lock())
+            .await
+            .is_err()
+        {
+            tracing::warn!("a snapshot is still being saved; still in progress");
+            return Stop::InProgress;
+        }
         if let Some(c) = run.cancel.take() {
             c.cancel();
         }
@@ -2490,6 +2589,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     /// Prepare every mounted drive before acknowledging a normal agent shutdown. If a local
     /// fallback cannot be written, the caller sees an error and the process stays available.
     async fn prepare_shutdown(&self) -> Result<(), ErrorBody> {
+        let _ending = self.ending();
         self.stop_all_drives("shutdown").await
     }
 
@@ -2690,10 +2790,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn remove_drive(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         let d = self.need_drive(id)?;
+        let _lifecycle = d.lifecycle.lock().await;
         let mut run = d.run.lock().await;
         if run.removed {
             return Err(err(ErrorCode::NotFound, "no such drive"));
         }
+        self.ensure_available()?;
         if run.active() {
             return Err(err(ErrorCode::Conflict, "unmount the drive first"));
         }
@@ -3061,6 +3163,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         password: &Secret,
     ) -> Result<ResponseBody, ErrorBody> {
         let d = self.need_drive(id)?;
+        let _lifecycle = d.lifecycle.lock().await;
         let mut run = d.run.lock().await;
         if run.active() {
             return Err(err(
@@ -3074,6 +3177,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "save pending writes to disk before changing encryption",
             ));
         }
+        self.ensure_available()?;
         let ks = FileKeyStore(self.paths.drive_dir(id).join("key.bin"));
         if enabled {
             if password.expose().is_empty() {
@@ -3092,10 +3196,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         StorageConfig::default(),
                         CancellationToken::new(),
                     );
-                    let latest = SnapshotStore::new(storage, None)
-                        .latest()
-                        .await
-                        .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                    let store = SnapshotStore::new(storage, None);
+                    let (relocked, latest) = self.off_lock(&d, run, store.latest()).await?;
+                    run = relocked;
+                    let latest = latest.map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
                     if let Some((_, head)) = latest.filter(|(_, head)| head.encrypted) {
                         let blob = head.key_envelope.ok_or_else(|| {
                             err(
@@ -3135,12 +3239,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn snapshot_now(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
         let d = self.need_drive(id)?;
-        // The lifecycle lock stays held while publishing, so an Unmount cannot finish (and let the
-        // drive be restored) in the middle of a manual snapshot.
+        // No restore or remove may run beside the publication, and an Unmount cannot finish in the
+        // middle of it; the drive can still be listed.
+        let _lifecycle = d.lifecycle.lock().await;
         let run = d.run.lock().await;
+        self.ensure_available()?;
         let ctx = self
             .snap_ctx(&d, &run)
             .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
+        // taken before `run` is released, so no stop can slip in between
+        let _publishing = d.publishing.lock().await;
+        drop(run);
         let head = match ctx
             .publish()
             .await
@@ -3161,7 +3270,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         self.require_login()?;
         let d = self.need_drive(id)?;
         let rec = lock(&d.rec).clone();
+        let _lifecycle = d.lifecycle.lock().await;
         let run = d.run.lock().await;
+        self.ensure_available()?;
         if run.active() {
             return Err(err(
                 ErrorCode::Conflict,
@@ -3223,14 +3334,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         std::fs::create_dir_all(&tmp).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         let staged = tmp.join(format!("restore-{id}.db"));
         let _ = std::fs::remove_file(&staged);
-        let (_, routing, restored_head_id) = SnapshotStore::new(storage, run.key.clone())
-            .with_trusted_legacy_routing(RemoteRouting {
+        let store = SnapshotStore::new(storage, run.key.clone()).with_trusted_legacy_routing(
+            RemoteRouting {
                 folder_channels: rec.folder_channels.clone(),
                 known_channels: rec.known_channels.clone(),
-            })
-            .restore_to_with_routing(&staged)
+            },
+        );
+        let (_run, restored) = self
+            .off_lock(&d, run, store.restore_to_with_routing(&staged))
             .await
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&staged);
+            })?;
+        // settings may have changed while the lock was free
+        let rec = lock(&d.rec).clone();
+        let (_, routing, restored_head_id) =
+            restored.map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
 
         std::fs::create_dir_all(&root).map_err(|e| {
             err(
@@ -3570,6 +3689,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             AuthLogout => {
                 let _auth_transition = self.lock_auth_transition().await;
                 self.stop_qr().await;
+                let _ending = self.ending();
                 // Fence: a mounted drive would keep uploading with the session being revoked. A
                 // drive that cannot stop keeps the session, so nothing is wiped from under it.
                 self.stop_all_drives("sign-out").await?;
