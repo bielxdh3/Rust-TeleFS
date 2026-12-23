@@ -5973,7 +5973,7 @@ async fn a_daily_run_of_the_old_time_does_not_overwrite_the_new_times_marker() {
     let marker = fx.paths.drive_dir(&d.id).join("daily-sync-day");
     assert_eq!(
         std::fs::read_to_string(marker).unwrap(),
-        "100",
+        "100 540",
         "today's 09:00 passed before it was chosen, so it stays served"
     );
     fx.agent.shutdown().await;
@@ -6445,4 +6445,46 @@ async fn a_provisional_mount_asks_telegram_nothing_until_the_session_is_confirme
     assert_eq!(volume.read(h, 0, 16).await.unwrap(), b"only on Telegram");
     volume.close(h).unwrap();
     fx.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_between_saving_a_daily_time_and_its_marker_runs_nothing_retroactively() {
+    const DAY: i64 = 24 * 3600;
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(100 * DAY + 10 * 3600));
+    let clock = now.clone();
+    let mut t = fast();
+    t.clock = telefs_agent::schedule::Clock::new(move || (clock.load(Ordering::SeqCst), 0));
+    t.schedule_poll = Duration::from_millis(20);
+    let fx = fixture(t.clone(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    ok(
+        &fx.agent,
+        RequestBody::SetSnapshotInterval {
+            drive: d.id.clone(),
+            interval_secs: 900,
+            daily_at: Some(18 * 60),
+        },
+    )
+    .await;
+    fx.agent.shutdown().await;
+
+    // what a crash leaves: the new time is saved, the marker is still the old time's
+    let mut records = load_drives(&fx.paths.drives_file()).unwrap();
+    records[0].snapshot_daily_at = Some(9 * 60);
+    save_drives(&fx.paths.drives_file(), &records).unwrap();
+
+    let (agent, mounter) = build(&fx.paths, &fx.transport, t);
+    agent.start().await;
+    let before = fx.transport.calls("send_document");
+    mount(&agent, &d.id).await;
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"a").await;
+    settled(&agent, &d.id).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fx.transport.calls("send_document"),
+        before + 1,
+        "only the file: today's 09:00 passed before it was chosen"
+    );
+    agent.shutdown().await;
 }

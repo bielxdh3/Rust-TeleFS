@@ -285,12 +285,28 @@ struct Drive<T: Transport> {
     schedule: watch::Sender<Schedule>,
 }
 
+/// The marker names its daily time because it and the drive records cannot be written in one
+/// step: after a crash between the two, the marker of another time counts as no history.
+fn daily_marker(day: i64, at: u16) -> String {
+    format!("{day} {at}")
+}
+
+fn served_day(marker: &str, at: u16) -> Option<i64> {
+    let (day, minute) = marker.trim().split_once(' ')?;
+    (minute.parse() == Ok(at)).then(|| day.parse().ok())?
+}
+
 /// Records `day` as served, unless the schedule changed since the caller read it: the new one
 /// wrote its own marker. The borrow keeps the schedule from changing until the write is done.
-fn mark_served(schedule: &watch::Receiver<Schedule>, marker: &Path, day: i64, drive: &str) {
+fn mark_served(
+    schedule: &watch::Receiver<Schedule>,
+    marker: &Path,
+    (day, at): (i64, u16),
+    drive: &str,
+) {
     let current = schedule.borrow();
     if !current.has_changed()
-        && let Err(e) = std::fs::write(marker, day.to_string())
+        && let Err(e) = std::fs::write(marker, daily_marker(day, at))
     {
         tracing::warn!("daily sync of {drive}: {e}");
     }
@@ -316,7 +332,8 @@ impl Schedule {
 /// A failed daily run is tried again after this long.
 const DAILY_RETRY_SECS: i64 = 15 * 60;
 
-/// Holds the local day whose daily run of a drive was last served.
+/// Holds the local day whose daily run of a drive was last served, and the daily time (minute of
+/// the day) it was served for: see [`daily_marker`].
 fn daily_run_file(drive_dir: &Path) -> PathBuf {
     drive_dir.join("daily-sync-day")
 }
@@ -1903,7 +1920,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             if let Some(at) = daily_at {
                 let dir = self.paths.drive_dir(id);
                 let now = self.timings.clock.now();
-                let served = latest_occurrence_day(now.0, now.1, at).to_string();
+                let served = daily_marker(latest_occurrence_day(now.0, now.1, at), at);
                 let marker = daily_run_file(&dir);
                 if let Err(e) =
                     std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&marker, served))
@@ -2495,10 +2512,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         day = latest_occurrence_day(now.0, now.1, at);
                         let last = std::fs::read_to_string(&last_run_file)
                             .ok()
-                            .and_then(|text| text.trim().parse::<i64>().ok());
+                            .and_then(|text| served_day(&text, at));
                         let Some(last) = last else {
                             // no history to have missed: count from now
-                            mark_served(&schedule, &last_run_file, day, &id_s);
+                            mark_served(&schedule, &last_run_file, (day, at), &id_s);
                             continue;
                         };
                         if now.0 < retry_after || last >= day {
@@ -2529,8 +2546,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             false
                         }
                     };
-                    if done && current.daily_at.is_some() {
-                        mark_served(&schedule, &last_run_file, day, &id_s);
+                    if done && let Some(at) = current.daily_at {
+                        mark_served(&schedule, &last_run_file, (day, at), &id_s);
                     }
                 }
             })
