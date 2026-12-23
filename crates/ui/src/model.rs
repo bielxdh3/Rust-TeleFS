@@ -1086,6 +1086,7 @@ impl Model {
                         file.state,
                         UploadFileState::Queued
                             | UploadFileState::Sending
+                            | UploadFileState::Pausing
                             | UploadFileState::Paused
                     )
                 });

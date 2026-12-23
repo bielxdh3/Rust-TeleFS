@@ -4,6 +4,7 @@
 
 - Snapshot heads are accepted on synced drives only when their catalog is tied to a validated sync-log position.
 - Pause and resume one upload or all of them; a paused upload stays paused after a restart, keeps the parts already confirmed and lets a large part that is already being sent finish.
+- Cancelling an upload remains available while a large in-flight part finishes pausing.
 - Upload pause and resume controls return to the correct state after reconnecting.
 - Back up the file list once a day at a set time.
 - Limit the read cache by age as well as size, or set no size limit.

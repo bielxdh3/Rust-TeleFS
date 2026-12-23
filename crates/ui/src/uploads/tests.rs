@@ -1755,6 +1755,67 @@ fn canceling_a_paused_upload_sends_the_exact_ipc_request() {
 }
 
 #[test]
+fn clicking_cancel_during_pausing_sends_the_selected_publication() {
+    let publication_id = [0x2A; 16];
+    let mut state = sample_state();
+    let upload = state.files.get_mut(&("d1".into(), 7)).unwrap();
+    upload.state = UploadFileState::Pausing;
+    upload.publication_id = publication_id;
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&actions);
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                captured.borrow_mut().extend(render(
+                    ui,
+                    state,
+                    &[],
+                    120_000,
+                    0,
+                    0,
+                    WriteMode::SaveSsd,
+                ));
+            },
+            state,
+        );
+    harness.run_steps(10);
+    harness
+        .get_by_role_and_label(Role::Button, "Cancel upload")
+        .click();
+    harness.run();
+
+    let action = actions.borrow_mut().pop().expect("cancel button action");
+    assert!(matches!(
+        &action,
+        Action::CancelUploadExact {
+            drive,
+            node,
+            path,
+            publication_id: sent_id,
+        } if drive == "d1" && *node == 7 && path == "/notes.txt" && *sent_id == publication_id
+    ));
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    let mut upload = file(UploadFileState::Pausing);
+    upload.publication_id = publication_id;
+    model.uploads.files.insert(("d1".into(), 7), upload);
+    model.act(action);
+
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::CancelUploadExact {
+            drive, path, node, publication_id: sent_id
+        } if drive == "d1" && path == "/notes.txt" && *node == 7 && *sent_id == publication_id
+    )));
+}
+
+#[test]
 fn pause_upload_actions_send_identity_scoped_ipc_requests() {
     let now = std::time::Instant::now();
     let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
