@@ -124,6 +124,8 @@ impl Previews {
             .is_ok();
         if stored {
             entries.insert(key.to_owned(), len);
+        } else {
+            let _ = std::fs::remove_file(tmp);
         }
         stored
     }
@@ -468,6 +470,47 @@ mod tests {
     }
 
     use std::sync::Barrier;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_preview_write_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let previews = Previews::open(dir.path().join(PREVIEW_DIR), 1, None).unwrap();
+        let tmp = previews.dir.join("broken.tmp");
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+
+        assert!(!previews.put("broken", &[1]));
+
+        assert!(std::fs::symlink_metadata(&tmp).is_err());
+        assert!(previews.put("next", &[2]));
+    }
+
+    #[test]
+    fn failed_preview_rename_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let previews = Previews::open(dir.path().join(PREVIEW_DIR), 1, None).unwrap();
+        std::fs::create_dir(previews.dir.join("blocked")).unwrap();
+        let tmp = previews.dir.join("blocked.tmp");
+
+        assert!(!previews.put("blocked", &[1]));
+
+        assert!(!tmp.exists());
+        assert!(previews.put("next", &[2]));
+    }
+
+    #[test]
+    fn open_removes_temporary_files_left_by_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let preview_dir = dir.path().join(PREVIEW_DIR);
+        std::fs::create_dir_all(&preview_dir).unwrap();
+        let tmp = preview_dir.join("abandoned.tmp");
+        std::fs::write(&tmp, [0; 4]).unwrap();
+
+        let previews = Previews::open(preview_dir, 1, None).unwrap();
+
+        assert!(!tmp.exists());
+        assert!(previews.put("next", &[2]));
+    }
 
     #[test]
     fn concurrent_puts_do_not_exceed_preview_capacity() {

@@ -26,6 +26,8 @@
 - Very long conflict names no longer stall sync, changing the write buffer size cannot crash a write, and the thumbnail index no longer grows with old versions.
 - A file imported or created on a new PC before its first sync is kept.
 - Concurrent thumbnail loading stays within the cache limit.
+- Shutting down during a new PC's first sync no longer puts its local files at risk.
+- A thumbnail that fails to save leaves no temporary file behind.
 
 ## 1.1.0
 
