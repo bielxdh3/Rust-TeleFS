@@ -194,6 +194,11 @@ impl<S: RemoteStorage> Volume<S> {
             Ok((live, files))
         })?;
         self.inner.previews.retain(&live);
+        let current: HashSet<_> = files
+            .iter()
+            .map(|(id, _, version, _)| (*id as NodeId, *version as u64))
+            .collect();
+        lock(&self.inner.previews.done).retain(|entry| current.contains(entry));
         let mut failures = 0;
         for (id, name, version, size) in files {
             let (id, version, size) = (id as u64, version as u64, size as u64);
@@ -377,5 +382,76 @@ impl<S: RemoteStorage> Volume<S> {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::QueueConfig;
+    use crate::storage::MemoryStorage;
+    use crate::volume::{UploadOutcome, VolumeConfig};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn done_index_keeps_only_live_file_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(MemoryStorage::new());
+        let volume = Volume::open(
+            &dir.path().join("vol"),
+            storage,
+            VolumeConfig {
+                cache_limit: 1 << 20,
+                preview_limit: 1 << 20,
+                read_cache: false,
+                part_size: 1024,
+                block_size: 256,
+                queue: QueueConfig {
+                    retry_base: Duration::ZERO,
+                    max_attempts: 4,
+                },
+                purge_grace: Duration::ZERO,
+                ..VolumeConfig::default()
+            },
+        )
+        .unwrap();
+        let handle = volume.create("/photo.jpg").unwrap();
+        volume.write(handle, 0, &[1; 512]).await.unwrap();
+        volume.flush(handle).unwrap();
+        assert_eq!(
+            volume.run_uploads(1).await.unwrap()[0].outcome,
+            UploadOutcome::Confirmed
+        );
+        let id = volume.stat("/photo.jpg").unwrap().id;
+        let first_version = volume.stat("/photo.jpg").unwrap().version;
+        volume
+            .preload_previews(&CancellationToken::new())
+            .await
+            .unwrap();
+
+        volume.write(handle, 0, &[2; 512]).await.unwrap();
+        volume.flush(handle).unwrap();
+        assert_eq!(
+            volume.run_uploads(1).await.unwrap()[0].outcome,
+            UploadOutcome::Confirmed
+        );
+        let current_version = volume.stat("/photo.jpg").unwrap().version;
+        assert!(current_version > first_version);
+        volume
+            .preload_previews(&CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            *lock(&volume.inner.previews.done),
+            HashSet::from([(id, current_version)])
+        );
+
+        volume.delete("/photo.jpg").unwrap();
+        volume
+            .preload_previews(&CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(lock(&volume.inner.previews.done).is_empty());
     }
 }
