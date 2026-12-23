@@ -5,7 +5,7 @@
 use super::sync::{adopt, inside, node_of_uid};
 use super::*;
 use crate::catalog::ROOT_ID;
-use crate::path::{name_key, validate_component};
+use crate::path::{MAX_COMPONENT_UTF16, name_key, validate_component};
 
 pub(super) const CONTENT: i64 = 0;
 pub(super) const PLACE: i64 = 1;
@@ -153,6 +153,17 @@ fn free_name(
     conflict_name(c, folder, name, pc, dir, except)
 }
 
+fn take_utf16(s: &str, limit: usize) -> &str {
+    let mut units = 0;
+    for (at, ch) in s.char_indices() {
+        units += ch.len_utf16();
+        if units > limit {
+            return &s[..at];
+        }
+    }
+    s
+}
+
 fn conflict_name(
     c: &Connection,
     folder: NodeId,
@@ -165,7 +176,6 @@ fn conflict_name(
         Some(dot) if !dir && dot > 0 => name.split_at(dot),
         _ => (name, ""),
     };
-    let stem: String = stem.chars().take(150).collect();
     let pc: String = pc
         .chars()
         .filter(|c| c.is_alphanumeric() || " -_".contains(*c))
@@ -177,8 +187,19 @@ fn conflict_name(
         } else {
             String::new()
         };
-        let candidate = format!("{stem} (conflict from {pc}){count}{ext}");
-        if taken(c, folder, &candidate, except)?.is_none() {
+        let suffix = format!(" (conflict from {pc}){count}");
+        let ext = take_utf16(
+            ext,
+            MAX_COMPONENT_UTF16.saturating_sub(suffix.encode_utf16().count()),
+        );
+        let stem = take_utf16(
+            stem,
+            MAX_COMPONENT_UTF16
+                .saturating_sub(suffix.encode_utf16().count() + ext.encode_utf16().count()),
+        );
+        let candidate = format!("{stem}{suffix}{ext}");
+        if validate_component(&candidate).is_ok() && taken(c, folder, &candidate, except)?.is_none()
+        {
             return Ok(candidate);
         }
     }

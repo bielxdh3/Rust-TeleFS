@@ -515,6 +515,8 @@ impl<S: RemoteStorage> Volume<S> {
             );
             // cut: the journal stays, so the next pass asks the remote first
             tokio::select! {
+                biased;
+                () = token.cancelled() => None,
                 put = tokio::time::timeout(ATTEMPT_BUDGET, send) => Some(put.unwrap_or_else(|_| {
                     Err(StorageError::transient(
                         "bundle upload exceeded its time budget",

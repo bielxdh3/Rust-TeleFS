@@ -16,6 +16,9 @@
 - Signing out and shutting down cancel stalled authentication requests.
 - Folder mirroring creates a separate folder when a channel name matches an existing folder.
 - Concurrent upload writers recheck stale plans before sending parts, so completed parts are not resent.
+- A damaged preview cache is read again from Telegram instead of being served.
+- Sync conflict copies of very long names stay openable.
+- Unmounting stops a grouped upload in progress; it is reconciled on the next run.
 
 ## 1.1.0
 
