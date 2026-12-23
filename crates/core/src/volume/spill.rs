@@ -508,10 +508,21 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(());
         }
         let id = self.node_of(h)?;
+        // The end of the file stays local until it is closed: it is what gets read back right
+        // after the copy, and it is queued then anyway.
+        let size = self.file(id)?.size;
+        let Some(keep) = self
+            .inner
+            .cache
+            .entry(id)?
+            .map(|e| [(size - 1) / e.res_block])
+        else {
+            return Ok(());
+        };
         let window = self.spill_window(id);
         tokio::select! {
             biased;
-            started = self.top_up_window(id, &[], &window) => started,
+            started = self.top_up_window(id, &keep, &window) => started,
             () = std::future::ready(()) => Ok(()),
         }
     }
