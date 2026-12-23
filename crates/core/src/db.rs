@@ -34,9 +34,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (20, include_str!("schema_v20.sql")),
     (21, include_str!("schema_v21.sql")),
     (22, include_str!("schema_v22.sql")),
+    (23, include_str!("schema_v23.sql")),
 ];
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 22;
+pub const CURRENT_SCHEMA_VERSION: u32 = 23;
 
 #[derive(Clone)]
 pub struct Db {
@@ -280,7 +281,7 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
     {
         let mut statement = connection.prepare(
             "SELECT id, node, version, idx, offset, len, hash, remote_ref,
-                    block_size, block_hashes, overhead, seal_version, seal_node
+                    block_size, block_hashes, overhead, seal_version, seal_node, ref_offset
              FROM parts WHERE state = 'live' ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -308,6 +309,12 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
             if seal_node >= 0 {
                 hasher.update(b"N");
                 hash_i64(&mut hasher, seal_node);
+            }
+            // only bundled parts have one, so other catalogs keep their identity
+            let ref_offset: i64 = row.get(13)?;
+            if ref_offset != 0 {
+                hasher.update(b"R");
+                hash_i64(&mut hasher, ref_offset);
             }
         }
     }

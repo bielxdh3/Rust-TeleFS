@@ -1,12 +1,4 @@
--- What this PC last told the others about each node (docs/rust/SYNC.md). Pending changes are the
--- difference from `nodes`; a drive without sync leaves the table empty.
-CREATE TABLE sync_nodes(
-    uid      TEXT PRIMARY KEY,
-    parent   TEXT NOT NULL,
-    name     TEXT NOT NULL,
-    dir      INTEGER NOT NULL,
-    version  INTEGER NOT NULL,
-    mtime    INTEGER NOT NULL,
-    readonly INTEGER NOT NULL,
-    revision INTEGER NOT NULL
-) WITHOUT ROWID;
+-- A small file may be one member of a bundle: a remote document holding many files back to
+-- back. Its part starts `ref_offset` bytes into that document.
+ALTER TABLE parts ADD COLUMN ref_offset INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX parts_remote_ref ON parts(remote_ref);

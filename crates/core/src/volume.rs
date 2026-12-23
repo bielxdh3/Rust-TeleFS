@@ -220,6 +220,8 @@ struct PartRec {
     overhead: u64,
     /// Version the blocks were sealed under (differs from `version` for a reused part).
     seal: u64,
+    /// Where the part starts in the remote document: not 0 for a member of a bundle.
+    ref_offset: u64,
 }
 
 #[derive(Clone)]
@@ -248,6 +250,7 @@ impl PartRec {
             node: self.node,
             overhead: self.overhead,
             seal: self.seal,
+            ref_offset: self.ref_offset,
         }
     }
 
@@ -271,6 +274,7 @@ impl PartRec {
 
 fn part_row(r: &Row) -> rusqlite::Result<PartRec> {
     Ok(PartRec {
+        ref_offset: r.get::<_, i64>(11)? as u64,
         idx: r.get(0)?,
         offset: r.get::<_, i64>(1)? as u64,
         len: r.get::<_, i64>(2)? as u64,
@@ -296,7 +300,7 @@ fn parts_in(
     let mut st = c.prepare(
         "SELECT idx, offset, len, hash, remote_ref, block_size, block_hashes, version, overhead,
                 CASE WHEN seal_node < 0 THEN node ELSE seal_node END,
-                CASE WHEN seal_version < 0 THEN version ELSE seal_version END FROM parts
+                CASE WHEN seal_version < 0 THEN version ELSE seal_version END, ref_offset FROM parts
          WHERE node = ?1 AND version = ?2 AND state = ?3 AND offset < ?5 AND offset + len > ?4 ORDER BY idx",
     )?;
     let rows = st.query_map(
@@ -1209,7 +1213,7 @@ impl<S: RemoteStorage> Volume<S> {
                 .map_err(|_| CoreError::Cancelled)?;
             self.inner
                 .storage
-                .get_range(&p.remote, start, end - start)
+                .get_range(&p.remote, p.ref_offset + start, end - start)
                 .await?
         };
         if data.len() as u64 != end - start {
