@@ -21,6 +21,8 @@ const MAX_INSTALLER: usize = 64 * 1024 * 1024;
 const MAX_RELEASE_NOTES: usize = 8 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const UPDATES_DIR: &str = "TeleFS-updates";
+/// The longest a single request may take.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
 static NEXT_UPDATE_FILE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,14 +84,16 @@ pub trait ReleaseHttp: Send + Sync {
 /// Ureq is blocking, so callers in the agent move these requests to a blocking worker.
 pub struct GithubReleaseHttp {
     agent: ureq::Agent,
+    /// When the whole operation must be over, redirects included.
+    deadline: Instant,
 }
 
-impl Default for GithubReleaseHttp {
-    fn default() -> Self {
+impl GithubReleaseHttp {
+    fn until(deadline: Instant) -> Self {
         let config = ureq::Agent::config_builder()
             .https_only(true)
             .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(60)))
+            .timeout_global(Some(HTTP_TIMEOUT))
             .tls_config(
                 TlsConfig::builder()
                     .root_certs(RootCerts::PlatformVerifier)
@@ -101,18 +105,20 @@ impl Default for GithubReleaseHttp {
             .build();
         Self {
             agent: ureq::Agent::new_with_config(config),
+            deadline,
         }
     }
 }
 
 impl ReleaseHttp for GithubReleaseHttp {
     fn get(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
-        let mut current = url.to_owned();
-        for _ in 0..=MAX_REDIRECTS {
-            validate_github_url(&current)?;
+        follow_redirects(url, self.deadline, |current, timeout| {
             let response = self
                 .agent
-                .get(&current)
+                .get(current)
+                .config()
+                .timeout_global(Some(timeout))
+                .build()
                 .header("User-Agent", "TeleFS")
                 .header("Accept", "application/vnd.github+json")
                 .call()
@@ -124,16 +130,12 @@ impl ReleaseHttp for GithubReleaseHttp {
                     .get("location")
                     .and_then(|value| value.to_str().ok())
                     .ok_or_else(|| "GitHub sent a redirect without a valid location".to_owned())?;
-                if !location.starts_with("https://") {
-                    return Err("GitHub sent a non-HTTPS download redirect".into());
-                }
-                current = location.to_owned();
-                continue;
+                return Ok(Hop::Redirect(location.to_owned()));
             }
             if status != 200 {
                 return Err(format!("GitHub returned HTTP {status}"));
             }
-            return response
+            response
                 .into_body()
                 .with_config()
                 .limit(
@@ -141,10 +143,41 @@ impl ReleaseHttp for GithubReleaseHttp {
                         .map_err(|_| "HTTP response size limit is too large".to_owned())?,
                 )
                 .read_to_vec()
-                .map_err(|error| format!("Could not read the GitHub response: {error}"));
-        }
-        Err("GitHub sent too many download redirects".into())
+                .map(Hop::Body)
+                .map_err(|error| format!("Could not read the GitHub response: {error}"))
+        })
     }
+}
+
+enum Hop {
+    Redirect(String),
+    Body(Vec<u8>),
+}
+
+/// One request per hop, each given the time it may take.
+fn follow_redirects(
+    url: &str,
+    deadline: Instant,
+    mut call: impl FnMut(&str, Duration) -> Result<Hop, String>,
+) -> Result<Vec<u8>, String> {
+    let mut current = url.to_owned();
+    for _ in 0..=MAX_REDIRECTS {
+        validate_github_url(&current)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("GitHub took too long to answer. Try again.".into());
+        }
+        match call(&current, left.min(HTTP_TIMEOUT))? {
+            Hop::Body(body) => return Ok(body),
+            Hop::Redirect(location) => {
+                if !location.starts_with("https://") {
+                    return Err("GitHub sent a non-HTTPS download redirect".into());
+                }
+                current = location;
+            }
+        }
+    }
+    Err("GitHub sent too many download redirects".into())
 }
 
 fn validate_github_url(url: &str) -> Result<(), String> {
@@ -409,13 +442,13 @@ fn save_verified_installer(
     Err("Could not allocate a unique installer file".into())
 }
 
-pub fn check_for_updates() -> Result<UpdateCheck, String> {
-    check_for_updates_with(&GithubReleaseHttp::default(), CURRENT_VERSION)
+pub fn check_for_updates(deadline: Instant) -> Result<UpdateCheck, String> {
+    check_for_updates_with(&GithubReleaseHttp::until(deadline), CURRENT_VERSION)
 }
 
 pub fn prepare_update(version: &str, deadline: Instant) -> Result<PathBuf, String> {
     prepare_installer_with(
-        &GithubReleaseHttp::default(),
+        &GithubReleaseHttp::until(deadline),
         CURRENT_VERSION,
         version,
         &std::env::temp_dir(),
@@ -426,6 +459,33 @@ pub fn prepare_update(version: &str, deadline: Instant) -> Result<PathBuf, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_redirect_chain_stays_inside_the_operation_deadline() {
+        let url = "https://github.com/a";
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut given = Vec::new();
+        let body = follow_redirects(url, deadline, |_, timeout| {
+            given.push(timeout);
+            Ok(if given.len() < 3 {
+                Hop::Redirect(url.to_owned())
+            } else {
+                Hop::Body(Vec::new())
+            })
+        });
+        assert_eq!(body, Ok(Vec::new()));
+        assert!(
+            given
+                .iter()
+                .all(|timeout| *timeout <= Duration::from_secs(10)),
+            "{given:?}"
+        );
+
+        let expired = follow_redirects(url, Instant::now(), |_, _| {
+            panic!("no request starts after the deadline")
+        });
+        assert!(expired.is_err(), "{expired:?}");
+    }
 
     #[test]
     fn a_write_that_crosses_the_deadline_leaves_no_installer() {
