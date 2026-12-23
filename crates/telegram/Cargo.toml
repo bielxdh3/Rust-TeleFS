@@ -20,6 +20,7 @@ grammers = [
 [dependencies]
 telefs-core = { path = "../core", version = "1.0.1" }
 blake3.workspace = true
+futures-util = "0.3"
 getrandom.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true

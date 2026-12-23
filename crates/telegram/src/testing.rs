@@ -47,6 +47,7 @@ struct Inner {
     faults: HashMap<&'static str, VecDeque<TgError>>,
     calls: HashMap<&'static str, u64>,
     file_requests: Vec<(u64, u32, Option<i32>)>,
+    file_output_ranges: Vec<(usize, usize)>,
     latency: std::time::Duration,
     /// Chunk uploads started so far, counted from 1 in the order they began.
     upload_part_calls: u64,
@@ -431,6 +432,11 @@ impl FakeTransport {
     /// `(offset, limit, dc)` of every `get_file`.
     pub fn file_requests(&self) -> Vec<(u64, u32, Option<i32>)> {
         self.g().file_requests.clone()
+    }
+
+    /// `(address, length)` of each output slice passed to `get_file_into`.
+    pub fn file_output_ranges(&self) -> Vec<(usize, usize)> {
+        self.g().file_output_ranges.clone()
     }
 
     /// Make every file reference handed out so far stale (FILE_REFERENCE_EXPIRED).
@@ -1401,6 +1407,57 @@ impl Transport for FakeTransport {
         let start = (offset as usize).min(bytes.len());
         let end = (offset as usize + limit as usize).min(bytes.len());
         Ok(bytes[start..end].to_vec())
+    }
+
+    async fn get_file_into(
+        &self,
+        doc: &DocRef,
+        dc: Option<i32>,
+        offset: u64,
+        limit: u32,
+        skip: usize,
+        output: &mut [u8],
+    ) -> TgResult<usize> {
+        self.enter("get_file").await?;
+        let mut g = self.g();
+        g.file_requests.push((offset, limit, dc));
+        if !ranges::valid_get_file(offset, u64::from(limit)) {
+            return Err(rpc(
+                400,
+                if !offset.is_multiple_of(4096) {
+                    "OFFSET_INVALID"
+                } else {
+                    "LIMIT_INVALID"
+                },
+            ));
+        }
+        let home = g.doc_dc.get(&doc.id).copied().unwrap_or(2);
+        if dc.unwrap_or(doc.dc) != home {
+            return Err(TgError::rpc(303, "FILE_MIGRATE", Some(home as u32)));
+        }
+        if g.dc_authorization_required && home != ACCOUNT_HOME_DC && !g.imported_dcs.contains(&home)
+        {
+            return Err(rpc(401, "AUTH_KEY_UNREGISTERED"));
+        }
+        if g.refs
+            .get(&doc.id)
+            .map(|r| r != &doc.file_reference)
+            .unwrap_or(true)
+        {
+            return Err(rpc(400, "FILE_REFERENCE_EXPIRED"));
+        }
+        let bytes = g
+            .messages
+            .values()
+            .find_map(|m| m.doc.as_ref().filter(|d| d.0 == doc.id).map(|d| &d.1))
+            .ok_or_else(|| rpc(400, "LOCATION_INVALID"))?;
+        let cell_start = (offset as usize).min(bytes.len());
+        let start = cell_start.saturating_add(skip).min(bytes.len());
+        let copied = output.len().min(bytes.len() - start);
+        output[..copied].copy_from_slice(&bytes[start..start + copied]);
+        g.file_output_ranges
+            .push((output.as_ptr() as usize, output.len()));
+        Ok(copied)
     }
 }
 

@@ -10,6 +10,9 @@
 use crate::error::{Action, TgError, classify};
 use crate::ranges::{self, BIG_FILE, PART_SIZE, plan_fetches};
 use crate::transport::{ChannelRef, ChannelRoute, DocRef, DocumentUpload, Message, Transport};
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesUnordered;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -516,18 +519,23 @@ impl<T: Transport> Inner<T> {
     }
 }
 
-async fn fetch_cell<T: Transport>(
+async fn fetch_cell_into<T: Transport>(
     inner: Arc<Inner<T>>,
     channel: ChannelRef,
     id: i32,
-    offset: u64,
-    limit: u64,
-) -> Result<Vec<u8>, StorageError> {
+    fetch: ranges::Fetch,
+    output: &mut [u8],
+) -> Result<(), StorageError> {
+    if output.len() != fetch.take {
+        return Err(permanent("download output slice has the wrong length"));
+    }
+    #[cfg(test)]
+    let _task = DownloadTaskProbe::begin();
     let (mut st, mut refreshed, mut migrations, mut reauths) = (Retry::default(), false, 0, 0);
     let mut doc = inner.doc(channel, id).await?;
     let mut dc = None;
     // a getFile the server never answers is cut at this time and sent again, like the metadata calls
-    let timeout = crate::lanes::scaled_for_chunk(inner.cfg.call_timeout, limit as usize);
+    let timeout = crate::lanes::scaled_for_chunk(inner.cfg.call_timeout, fetch.limit as usize);
     loop {
         inner.check_deadline("get_file", &st)?;
         let limit_now = timeout.min(inner.cfg.operation_deadline - st.active);
@@ -535,7 +543,17 @@ async fn fetch_cell<T: Transport>(
         let response = tokio::select! {
             biased;
             () = inner.cancel.cancelled() => return Err(transient("cancelled")),
-            response = tokio::time::timeout(limit_now, inner.t.get_file(&doc, dc, offset, limit as u32)) => {
+            response = tokio::time::timeout(
+                limit_now,
+                inner.t.get_file_into(
+                    &doc,
+                    dc,
+                    fetch.offset,
+                    fetch.limit as u32,
+                    fetch.skip,
+                    output,
+                ),
+            ) => {
                 response.unwrap_or_else(|_| {
                     tracing::warn!("get_file got no answer within {limit_now:?}; sending it again");
                     inner.t.main_call_stalled();
@@ -545,7 +563,8 @@ async fn fetch_cell<T: Transport>(
         };
         st.active += started.elapsed();
         match response {
-            Ok(bytes) => return Ok(bytes),
+            Ok(copied) if copied == output.len() => return Ok(()),
+            Ok(_) => return Err(permanent("Telegram returned a short block")),
             Err(e) => match classify(&e) {
                 Action::FileMigrate(d) if migrations < 3 => {
                     migrations += 1;
@@ -571,6 +590,19 @@ async fn fetch_cell<T: Transport>(
             },
         }
     }
+}
+
+fn spawn_fetch<'a, T: Transport>(
+    tasks: &mut FuturesUnordered<BoxFuture<'a, Result<(), StorageError>>>,
+    inner: Arc<Inner<T>>,
+    channel: ChannelRef,
+    message: i32,
+    fetch: ranges::Fetch,
+    output: &'a mut [u8],
+) {
+    tasks.push(Box::pin(fetch_cell_into(
+        inner, channel, message, fetch, output,
+    )));
 }
 
 async fn upload_part<T: Transport>(
@@ -939,36 +971,35 @@ impl<T: Transport> TelegramStorage<T> {
         }
         let plan = plan_fetches(offset, len, doc.size);
         let parallelism = inner.cfg.download_parallelism.max(1);
-        let mut tasks = JoinSet::new();
-        let spawn_fetch = |tasks: &mut JoinSet<Result<(usize, Vec<u8>), StorageError>>,
-                           i: usize| {
-            let (inner, f) = (inner.clone(), plan[i]);
-            tasks.spawn(async move {
-                #[cfg(test)]
-                let _task = DownloadTaskProbe::begin();
-                let cell = fetch_cell(inner, channel, message, f.offset, f.limit).await?;
-                if cell.len() < f.skip + f.take {
-                    return Err(permanent("Telegram returned a short block"));
-                }
-                Ok::<_, StorageError>((i, cell))
-            });
-        };
-        let mut next = 0;
-        while next < plan.len() && tasks.len() < parallelism {
-            spawn_fetch(&mut tasks, next);
-            next += 1;
-        }
         let mut output = vec![0; usize::try_from(len).map_err(|_| permanent("range too large"))?];
-        while let Some(done) = tasks.join_next().await {
-            let (i, cell) = done.map_err(|e| transient(e.to_string()))??;
-            let f = plan[i];
-            let start = (f.offset + f.skip as u64 - offset) as usize;
-            output[start..start + f.take].copy_from_slice(&cell[f.skip..f.skip + f.take]);
-            if next < plan.len() {
-                spawn_fetch(&mut tasks, next);
-                next += 1;
+        let mut output_slices = Vec::with_capacity(plan.len());
+        let mut remaining = output.as_mut_slice();
+        for fetch in &plan {
+            let (slice, tail) = remaining.split_at_mut(fetch.take);
+            output_slices.push(slice);
+            remaining = tail;
+        }
+        if !remaining.is_empty() {
+            return Err(permanent("download cells do not cover the requested range"));
+        }
+
+        let mut tasks = FuturesUnordered::<BoxFuture<'_, Result<(), StorageError>>>::new();
+        let mut fetches = plan.into_iter();
+        let mut slices = output_slices.into_iter();
+        for _ in 0..parallelism {
+            let (Some(fetch), Some(slice)) = (fetches.next(), slices.next()) else {
+                break;
+            };
+            spawn_fetch(&mut tasks, inner.clone(), channel, message, fetch, slice);
+        }
+        while let Some(done) = tasks.next().await {
+            done?;
+            if let (Some(fetch), Some(slice)) = (fetches.next(), slices.next()) {
+                spawn_fetch(&mut tasks, inner.clone(), channel, message, fetch, slice);
             }
         }
+        drop(tasks);
+        drop(slices);
         Ok(output)
     }
 

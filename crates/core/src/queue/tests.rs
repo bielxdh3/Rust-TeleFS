@@ -234,7 +234,11 @@ fn server_retry_after_uses_the_requested_delay_without_spending_attempts() {
         job.next_attempt_at >= before + wait.as_millis() as i64,
         "the retry must not run before Telegram's wait ends: {job:?}"
     );
-    assert_eq!(f.q.claim_next().unwrap(), None, "the server wait is not elapsed");
+    assert_eq!(
+        f.q.claim_next().unwrap(),
+        None,
+        "the server wait is not elapsed"
+    );
 }
 
 #[test]

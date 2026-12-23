@@ -733,6 +733,36 @@ async fn ranged_reads_use_valid_aligned_requests_and_trim() {
     assert!(!oob.transient && oob.message.contains("out of bounds"));
 }
 
+#[tokio::test]
+async fn ranged_download_writes_each_cell_into_adjacent_output_slices() {
+    let (t, s) = setup();
+    let d = data(4 * 512 * 1024 + 200);
+    let remote = put(&s, &d).await;
+    let offset = 7usize;
+    let len = 2 * 512 * 1024 + 20;
+
+    let output = s
+        .get_range(&remote, offset as u64, len as u64)
+        .await
+        .unwrap();
+
+    assert_eq!(output, d[offset..offset + len]);
+    let mut ranges = t.file_output_ranges();
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    assert_eq!(ranges.len(), 3, "one output slice per fetched cell");
+    assert_eq!(
+        ranges.iter().map(|(_, len)| *len).sum::<usize>(),
+        output.len()
+    );
+    for pair in ranges.windows(2) {
+        assert_eq!(
+            pair[0].0 + pair[0].1,
+            pair[1].0,
+            "each fetch writes directly into a disjoint, adjacent slice of the final output"
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn any_range_reads_back_exactly(size in 1usize..(2 * MIB as usize + 7), a in 0usize..4_000_000, b in 0usize..1_500_000) {
