@@ -191,6 +191,24 @@ pub struct VolumeStats {
     pub storage: StorageDiagnostics,
 }
 
+/// Releases a claimed job when its upload is dropped before it settles (a caller's timeout, or
+/// another worker's error ending the drain). A settled job is no longer `uploading`.
+struct Claim<'a> {
+    queue: &'a Queue,
+    node: NodeId,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.queue.release_claim(self.node) {
+            tracing::warn!(
+                "could not release the upload claim of node {}: {e}",
+                self.node
+            );
+        }
+    }
+}
+
 mod dirty;
 mod import;
 mod reuse;
@@ -1399,12 +1417,24 @@ impl<S: RemoteStorage> Volume<S> {
         &self,
         token: &CancellationToken,
     ) -> Result<Option<UploadReport>> {
+        self.claim_and_upload(token, false).await
+    }
+
+    async fn claim_and_upload(
+        &self,
+        token: &CancellationToken,
+        release_on_drop: bool,
+    ) -> Result<Option<UploadReport>> {
         if token.is_cancelled() {
             return Ok(None);
         }
         let Some(node) = self.inner.queue.claim_next()? else {
             return Ok(None);
         };
+        let claim = release_on_drop.then(|| Claim {
+            queue: &self.inner.queue,
+            node,
+        });
         let result = match tokio::time::timeout(ATTEMPT_BUDGET, self.upload(node, token)).await {
             Ok(result) => result,
             // cut: the journal entry of the part in flight stays, and the job is rescheduled
@@ -1433,6 +1463,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
         };
         let _ = self.inner.cache.flush_counters();
+        drop(claim);
         Ok(Some(UploadReport { node, outcome }))
     }
 
@@ -1454,7 +1485,8 @@ impl<S: RemoteStorage> Volume<S> {
             let (vol, token) = (self.clone(), token.clone());
             set.spawn(async move {
                 let mut done = Vec::new();
-                while let Some(r) = vol.process_next_cancellable(&token).await? {
+                // a drain can be dropped as a whole, so it gives its claims back
+                while let Some(r) = vol.claim_and_upload(&token, true).await? {
                     done.push(r);
                 }
                 Ok::<_, CoreError>(done)

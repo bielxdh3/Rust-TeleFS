@@ -375,6 +375,18 @@ impl Queue {
         })
     }
 
+    /// Give a job back if it is still claimed (whoever was uploading it is gone).
+    pub(crate) fn release_claim(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET state = 'queued', updated_at = ?1
+                 WHERE node = ?2 AND state = 'uploading'",
+                (now_ms(), node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
     /// Give a claimed job back without penalty (its data changed while uploading).
     pub fn requeue(&self, node: NodeId) -> Result<()> {
         self.db.tx(|c| set_state(c, node, JobState::Queued))

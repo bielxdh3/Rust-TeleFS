@@ -2837,3 +2837,26 @@ async fn a_cache_file_that_lost_a_block_is_repaired_by_the_next_fetch() {
         "the repaired blocks are read from the cache, not from the remote"
     );
 }
+
+/// A caller that gives up on a drain (a timeout, or another worker's error) must not leave the
+/// job claimed: nothing would ever pick it up again while the drive stays open.
+#[tokio::test]
+async fn a_drain_that_is_dropped_mid_upload_leaves_the_job_claimable() {
+    let fx = Fx::new(1024, 1 << 20);
+    let h = fx.put_file("/a.bin", &[7; 100]).await;
+    fx.vol.close(h).unwrap();
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let drain = tokio::spawn(async move { vol.run_uploads(1).await });
+    while fx.storage.calls(Op::Put) == 0 {
+        tokio::task::yield_now().await;
+    }
+    drain.abort();
+    assert!(drain.await.is_err(), "the drain was dropped");
+    fx.storage.open_gate(Op::Put);
+
+    fx.vol.run_uploads(1).await.unwrap();
+
+    let stats = fx.vol.stats().unwrap().queue;
+    assert_eq!((stats.uploading, stats.pending_bytes), (0, 0), "{stats:?}");
+}
