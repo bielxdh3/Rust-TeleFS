@@ -5725,3 +5725,38 @@ async fn a_synced_drive_shows_each_pc_what_the_other_writes() {
     second.shutdown().await;
     first.agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_synced_drive_reports_where_it_stands() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let mut events = fx.agent.subscribe();
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"a").await;
+
+    let told = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Sync(status)) = events.recv().await
+                && status.on
+                && status.pending == 0
+                && volume.stat("/a.txt").unwrap().version > 0
+            {
+                return status;
+            }
+        }
+    })
+    .await
+    .expect("the drive says it is up to date");
+
+    assert_eq!((told.drive, told.conflicts), (drive.id, 0));
+    fx.agent.shutdown().await;
+}

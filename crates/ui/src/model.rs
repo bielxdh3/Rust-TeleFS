@@ -13,6 +13,7 @@ use crate::{format, phone, uploads::UploadsState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{Duration, Instant};
+use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
     AuthInfo, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState, ErrorCode, Event,
     FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
@@ -382,6 +383,10 @@ pub enum Action {
     ImportSelectedChats,
     ImportChat(i64),
     LoadChatDocuments(i64),
+    SetDriveSync {
+        drive: DriveId,
+        enabled: bool,
+    },
     SetSnapshotInterval {
         drive: DriveId,
         interval_secs: u64,
@@ -486,6 +491,7 @@ enum Pending {
     FolderChannels(DriveId),
     ImportChat(i64),
     ChatDocuments(i64),
+    SetDriveSync(DriveId, bool),
     SetSnapshotInterval(DriveId, u64),
     SetFolderChannel(DriveId),
     Restore(DriveId),
@@ -532,6 +538,8 @@ pub struct Model {
     pub login: LoginForm,
     pub drives: Vec<DriveInfo>,
     pub transfers: BTreeMap<DriveId, TransferInfo>,
+    /// Told by the agent for each mounted drive.
+    pub sync: BTreeMap<DriveId, SyncStatus>,
     pub uploads: UploadsState,
     pub page: Page,
     pub dialog: Option<Dialog>,
@@ -614,6 +622,7 @@ impl Model {
             login: LoginForm::default(),
             drives: Vec::new(),
             transfers: BTreeMap::new(),
+            sync: BTreeMap::new(),
             uploads: UploadsState::default(),
             page: Page::default(),
             dialog: None,
@@ -914,6 +923,9 @@ impl Model {
             Incoming::Event(e) => match e {
                 Event::Auth(a) => self.set_auth(a),
                 Event::Drive(d) => self.upsert(d),
+                Event::Sync(status) => {
+                    self.sync.insert(status.drive.clone(), status);
+                }
                 Event::Transfers(t) => {
                     self.transfers.insert(t.drive, t.stats);
                 }
@@ -1511,6 +1523,18 @@ impl Model {
                     self.request(
                         RequestBody::ListImportedChatDocuments { chat_id },
                         Pending::ChatDocuments(chat_id),
+                    );
+                }
+            }
+            Action::SetDriveSync { drive, enabled } => {
+                if self.drive(&drive).is_some() {
+                    self.card_errors.remove(&drive);
+                    self.request(
+                        RequestBody::SetDriveSync {
+                            drive: drive.clone(),
+                            enabled,
+                        },
+                        Pending::SetDriveSync(drive, enabled),
                     );
                 }
             }
@@ -2353,6 +2377,16 @@ impl Model {
                     }
                 }
             }
+            (Pending::SetDriveSync(id, enabled), r) => match r {
+                Ok(_) => {
+                    if let Some(status) = self.sync.get_mut(&id) {
+                        status.on = enabled;
+                    }
+                }
+                Err(e) => {
+                    self.card_errors.insert(id, e.message().to_owned());
+                }
+            },
             (Pending::SetSnapshotInterval(id, interval_secs), r) => {
                 self.busy.remove(&Busy::SnapshotInterval(id.clone()));
                 match r {

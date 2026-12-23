@@ -564,6 +564,17 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(())
     }
 
+    /// How many files and folders are conflict copies waiting to be looked at.
+    pub fn sync_conflicts(&self) -> Result<u64> {
+        self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM nodes WHERE deleted = 0 AND name LIKE '% (conflict from %'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )? as u64)
+        })
+    }
+
     /// Message `revision` is this PC's own: read, with nothing to apply.
     pub fn sync_skip(&self, revision: i64) -> Result<()> {
         self.inner.db.tx(|c| advance(c, revision))

@@ -1007,4 +1007,22 @@ pub static PT_B: &[(&str, &str)] = &[
         "O cache contém dados sem confirmação remota. Aguarde o envio terminar antes de mudar o local.",
     ),
     ("cache folder is empty", "a pasta do cache está vazia"),
+    (
+        "Keep this drive in step with my other PCs",
+        "Manter este drive em sincronia com meus outros PCs",
+    ),
+    (
+        "Turn it on here first, then on the other PC.",
+        "Ligue primeiro aqui e depois no outro PC.",
+    ),
+    ("Up to date", "Em dia"),
+    ("Changes still to send: {}", "Alterações a enviar: {}"),
+    (
+        "Conflicting copies to review: {}",
+        "Cópias em conflito para revisar: {}",
+    ),
+    (
+        "Their names say which PC they came from.",
+        "O nome de cada uma diz de qual PC veio.",
+    ),
 ];

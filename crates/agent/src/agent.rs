@@ -28,6 +28,7 @@ use telefs_core::volume::{
 };
 use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data};
 use telefs_ipc::conn::Handler;
+use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::*;
 use telefs_telegram::auth::{Auth, AuthError, AuthState};
 use telefs_telegram::channel::ChannelManager;
@@ -319,6 +320,24 @@ impl<T: Transport> SnapCtx<T> {
     /// This PC's name, while the drive is being synced.
     fn sync_device(&self) -> Option<String> {
         sync_setting(&self.sync_file).and_then(|(on, device)| on.then_some(device))
+    }
+
+    /// Where the drive stands, for the window.
+    fn sync_status(&self, drive: &str) -> Result<SyncStatus, String> {
+        let on = self.sync_device().is_some();
+        let count = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        let pending = if on {
+            let records = self.volume.sync_pending().map_err(|e| e.to_string())?;
+            count(records.len() as u64)
+        } else {
+            0
+        };
+        Ok(SyncStatus {
+            drive: drive.to_owned(),
+            on,
+            pending,
+            conflicts: count(self.volume.sync_conflicts().map_err(|e| e.to_string())?),
+        })
     }
 
     /// Apply what the other PCs posted and post what changed here.
@@ -2247,6 +2266,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 };
                 if let Err(e) = result {
                     tracing::warn!("sync of {id_s}: {e}");
+                }
+                match synced.sync_status(&id_s) {
+                    Ok(status) => {
+                        let _ = events.send(Event::Sync(status));
+                    }
+                    Err(e) => tracing::warn!("sync status of {id_s}: {e}"),
                 }
                 if let Err(e) = vol.process_deletions(16).await {
                     tracing::warn!("deletions on {id_s}: {e}");
