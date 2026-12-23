@@ -78,12 +78,12 @@ impl Previews {
         lock(&self.entries).contains_key(key)
     }
 
-    fn get(&self, key: &str, len: u64) -> Option<Vec<u8>> {
+    fn get(&self, key: &str, hash: &[u8], len: u64) -> Option<Vec<u8>> {
         if !self.contains(key) {
             return None;
         }
         let data = std::fs::read(self.dir.join(key)).ok()?;
-        (data.len() as u64 == len).then_some(data)
+        (data.len() as u64 == len && blake3::hash(&data).as_bytes() == hash).then_some(data)
     }
 
     /// Whether an entry of `len` bytes still fits, within the limit and the disk's reserve.
@@ -142,7 +142,8 @@ fn le32(b: &[u8], at: usize) -> Option<u32> {
 impl<S: RemoteStorage> Volume<S> {
     /// Block `k` of `p`, when the preview cache holds it.
     pub(super) fn preview_hit(&self, p: &PartRec, k: u64) -> Option<Vec<u8>> {
-        self.inner.previews.get(&block_key(p, k)?, p.block_len(k))
+        let hash = p.block_hashes.get(k as usize * 32..(k as usize + 1) * 32)?;
+        self.inner.previews.get(&key(hash)?, hash, p.block_len(k))
     }
 
     pub(super) fn preview_has(&self, p: &PartRec, k: u64) -> bool {

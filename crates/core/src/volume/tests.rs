@@ -1210,3 +1210,35 @@ async fn a_cancelled_oversized_request_holds_neither_a_slot_nor_bytes() {
     assert!(alone.is_some());
     assert_eq!(bytes.permits.available_permits(), 0);
 }
+
+#[tokio::test]
+async fn a_same_length_corrupt_preview_block_is_refetched_from_remote() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    fx.cfg.preview_limit = 1 << 20;
+    let v = fx.open("A");
+    let bytes = pattern(512);
+    let h = put(&v, "/photo.jpg", &bytes).await;
+    upload_all(&v).await;
+    v.preload_previews(&CancellationToken::new()).await.unwrap();
+
+    let preview_dir = fx.dir.path().join("vol/cache").join(PREVIEW_DIR);
+    let entry = std::fs::read_dir(preview_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut corrupt = std::fs::read(&entry).unwrap();
+    let len = corrupt.len();
+    corrupt[0] ^= 0xff;
+    std::fs::write(&entry, &corrupt).unwrap();
+    assert_eq!(std::fs::metadata(&entry).unwrap().len(), len as u64);
+
+    let gets = fx.storage.calls(Op::Get);
+    assert_eq!(v.read(h, 0, bytes.len()).await.unwrap(), bytes);
+    assert!(
+        fx.storage.calls(Op::Get) > gets,
+        "corrupt preview was refetched"
+    );
+}
