@@ -36,6 +36,8 @@ pub(super) struct Previews {
     reserve: Option<(u8, FreeSpace)>,
     /// Size of every stored entry, by name.
     entries: Mutex<HashMap<String, u64>>,
+    /// Files (node, version) already preloaded in this session.
+    done: Mutex<HashSet<(NodeId, u64)>>,
 }
 
 impl Previews {
@@ -68,6 +70,7 @@ impl Previews {
             limit,
             reserve,
             entries: Mutex::new(entries),
+            done: Mutex::default(),
         })
     }
 
@@ -200,6 +203,9 @@ impl<S: RemoteStorage> Volume<S> {
             if !program && !MEDIA.contains(&ext.as_str()) {
                 continue;
             }
+            if lock(&self.inner.previews.done).contains(&(id, version)) {
+                continue;
+            }
             if self.uploads_waiting()? {
                 break;
             }
@@ -214,7 +220,10 @@ impl<S: RemoteStorage> Volume<S> {
                     .map(|head| head.is_some())
             };
             match outcome {
-                Ok(true) => failures = 0,
+                Ok(true) => {
+                    failures = 0;
+                    lock(&self.inner.previews.done).insert((id, version));
+                }
                 Ok(false) => break, // full
                 Err(e) => {
                     failures += 1;

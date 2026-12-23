@@ -19,6 +19,9 @@ pub const MAX_LOG_LINES: u32 = 1000;
 pub const MIN_DRIVE_SIZE_BYTES: u64 = 1 << 30;
 pub const MAX_DRIVE_SIZE_BYTES: u64 = 8 << 50;
 pub const DEFAULT_DRIVE_SIZE_BYTES: u64 = 100 << 40;
+/// Thumbnail and icon cache of a drive: 0 (off) up to 10 GB.
+pub const MAX_PREVIEW_BYTES: u64 = 10_000_000_000;
+pub const DEFAULT_PREVIEW_BYTES: u64 = 1_000_000_000;
 pub const MIN_CACHE_LIMIT_BYTES: u64 = 1_000_000_000;
 pub const MAX_CACHE_LIMIT_BYTES: u64 = 500_000_000_000;
 pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
@@ -118,6 +121,18 @@ fn default_drive_size_bytes() -> u64 {
     DEFAULT_DRIVE_SIZE_BYTES
 }
 
+fn default_preview_limit() -> u64 {
+    DEFAULT_PREVIEW_BYTES
+}
+
+fn check_preview_limit(bytes: u64) -> Result<(), String> {
+    if bytes <= MAX_PREVIEW_BYTES {
+        Ok(())
+    } else {
+        Err("The thumbnail cache can use at most 10 GB.".into())
+    }
+}
+
 fn check_drive_size(bytes: u64) -> Result<(), String> {
     if (MIN_DRIVE_SIZE_BYTES..=MAX_DRIVE_SIZE_BYTES).contains(&bytes) {
         Ok(())
@@ -149,6 +164,9 @@ pub struct DriveOptions {
     /// Size shown by Windows; see [`DEFAULT_DRIVE_SIZE_BYTES`].
     #[serde(default = "default_drive_size_bytes")]
     pub size_bytes: u64,
+    /// Thumbnail and icon cache limit in bytes; 0 is off.
+    #[serde(default = "default_preview_limit")]
+    pub preview_limit: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +292,9 @@ pub enum RequestBody {
         /// `None` keeps the drive's size.
         #[serde(default)]
         size_bytes: Option<u64>,
+        /// `None` keeps the drive's thumbnail cache limit.
+        #[serde(default)]
+        preview_limit: Option<u64>,
     },
     SetWriteMode {
         mode: WriteMode,
@@ -385,6 +406,7 @@ impl RequestBody {
                     return Err("Cache limit must be between 1 and 500 GB.".into());
                 }
                 check_drive_size(a.options.size_bytes)?;
+                check_preview_limit(a.options.preview_limit)?;
                 if let Some(path) = &a.options.cache_dir {
                     s("cache folder", path, MAX_STRING)?;
                     if path.trim().is_empty() {
@@ -459,11 +481,15 @@ impl RequestBody {
                 cache_limit,
                 cache_dir,
                 size_bytes,
+                preview_limit,
                 ..
             } => {
                 d(drive)?;
                 if let Some(bytes) = size_bytes {
                     check_drive_size(*bytes)?;
+                }
+                if let Some(bytes) = preview_limit {
+                    check_preview_limit(*bytes)?;
                 }
                 if !(MIN_CACHE_LIMIT_BYTES..=MAX_CACHE_LIMIT_BYTES).contains(cache_limit) {
                     return Err("Cache limit must be between 1 and 500 GB.".into());
@@ -1027,6 +1053,7 @@ mod tests {
                     cache_dir: None,
                     auto_mount: false,
                     size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
+                    preview_limit: DEFAULT_PREVIEW_BYTES,
                 },
             })
         };
@@ -1260,6 +1287,7 @@ mod wire_tests {
                 cache_dir: None,
                 auto_mount: true,
                 size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
+                preview_limit: DEFAULT_PREVIEW_BYTES,
             },
             encrypted: true,
             snapshot_interval_secs: 900,
@@ -1299,6 +1327,7 @@ mod wire_tests {
             read_cache: true,
             cache_dir: None,
             size_bytes,
+            preview_limit: None,
         };
         for ok in [None, Some(1 << 30), Some(8 << 50)] {
             assert!(request(ok).validate().is_ok(), "{ok:?}");
@@ -1317,6 +1346,26 @@ mod wire_tests {
             });
             assert!(add.validate().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_thumbnail_cache_is_off_to_10_gb_and_defaults_to_1_gb() {
+        let old: DriveOptions = serde_json::from_str(
+            r#"{"mount_point":"T:","label":"TeleFS","cache_limit":10000000000,"auto_mount":true}"#,
+        )
+        .unwrap();
+        assert_eq!(old.preview_limit, 1_000_000_000);
+        let request = |preview_limit| RequestBody::SetStorageOptions {
+            drive: "d1".into(),
+            cache_limit: MIN_CACHE_LIMIT_BYTES,
+            read_cache: true,
+            cache_dir: None,
+            size_bytes: None,
+            preview_limit,
+        };
+        assert!(request(Some(0)).validate().is_ok());
+        assert!(request(Some(10_000_000_000)).validate().is_ok());
+        assert!(request(Some(10_000_000_001)).validate().is_err());
     }
 
     #[test]

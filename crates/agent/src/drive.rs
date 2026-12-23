@@ -142,6 +142,7 @@ pub fn volume_config(
         cache_limit: options.cache_limit,
         staging_limit: Some(staging_limit(options.cache_limit)),
         read_cache: options.read_cache,
+        preview_limit: options.preview_limit,
         cache_dir: Some(cache_dir.clone()),
         disk_free_reserve_percent: DISK_FREE_RESERVE_PERCENT,
         free_space: Some(telefs_core::volume::FreeSpace::new(move || {

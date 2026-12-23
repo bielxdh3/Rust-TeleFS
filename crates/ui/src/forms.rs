@@ -12,6 +12,8 @@ pub const GB: u64 = 1_000_000_000;
 pub const DEFAULT_CACHE_GB: u32 = 10;
 /// Allowed staging cache range, in GB.
 pub const CACHE_GB_RANGE: std::ops::RangeInclusive<u32> = 1..=500;
+/// Largest thumbnail and icon cache, in GB; 0 is off.
+pub const MAX_PREVIEW_GB: u32 = (telefs_ipc::protocol::MAX_PREVIEW_BYTES / GB) as u32;
 /// Shortest password accepted for a new encryption key.
 /// Matches the minimum enforced by `telefs_core::crypto::create_key`.
 pub const MIN_PASSWORD: usize = 6;
@@ -201,6 +203,7 @@ impl AddDriveForm {
                 cache_dir: None,
                 auto_mount: self.auto_mount,
                 size_bytes,
+                preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
             },
         })
     }

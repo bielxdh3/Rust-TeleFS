@@ -243,6 +243,7 @@ pub enum Dialog {
         drive: DriveId,
         cache_gb: u32,
         size: forms::DriveSize,
+        preview_gb: u32,
         read_cache: bool,
         cache_dir: String,
         error: Option<String>,
@@ -459,7 +460,7 @@ enum Pending {
     Unmount(DriveId),
     Remove(DriveId),
     ClearCache(DriveId),
-    SetStorage(DriveId, u64, bool, Option<String>, u64),
+    SetStorage(DriveId, u64, bool, Option<String>, u64, u64),
     WriteMode(WriteMode, u16, u16),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
@@ -1155,6 +1156,7 @@ impl Model {
                         drive: id,
                         cache_gb: gb,
                         size: forms::DriveSize::from_bytes(d.options.size_bytes),
+                        preview_gb: (d.options.preview_limit / forms::GB) as u32,
                         read_cache: d.options.read_cache,
                         cache_dir: d.options.cache_dir.clone().unwrap_or_default(),
                         error: None,
@@ -1166,6 +1168,7 @@ impl Model {
                     drive,
                     cache_gb,
                     size,
+                    preview_gb,
                     read_cache,
                     cache_dir,
                     error,
@@ -1194,6 +1197,8 @@ impl Model {
                         }
                     };
                     *error = None;
+                    let preview_limit =
+                        u64::from((*preview_gb).min(forms::MAX_PREVIEW_GB)) * forms::GB;
                     let (id, limit, enabled) =
                         (drive.clone(), u64::from(*cache_gb) * forms::GB, *read_cache);
                     self.drive_request(
@@ -1204,8 +1209,16 @@ impl Model {
                             read_cache: enabled,
                             cache_dir: cache_dir.clone(),
                             size_bytes: Some(size_bytes),
+                            preview_limit: Some(preview_limit),
                         },
-                        Pending::SetStorage(id.clone(), limit, enabled, cache_dir, size_bytes),
+                        Pending::SetStorage(
+                            id.clone(),
+                            limit,
+                            enabled,
+                            cache_dir,
+                            size_bytes,
+                            preview_limit,
+                        ),
                     );
                 }
             }
@@ -2422,12 +2435,13 @@ impl Model {
                         self.unverified.remove(&id);
                         tf!("{} was removed from this PC.", name)
                     }
-                    Pending::SetStorage(_, limit, read_cache, cache_dir, size_bytes) => {
+                    Pending::SetStorage(_, limit, read_cache, cache_dir, size_bytes, preview) => {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
                             d.options.cache_limit = limit;
                             d.options.read_cache = read_cache;
                             d.options.cache_dir = cache_dir;
                             d.options.size_bytes = size_bytes;
+                            d.options.preview_limit = preview;
                         }
                         tr("The drive settings apply the next time the drive is mounted.")
                             .into_owned()

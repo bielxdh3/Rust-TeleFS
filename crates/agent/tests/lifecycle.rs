@@ -193,6 +193,7 @@ fn opts(mp: &str) -> DriveOptions {
         cache_dir: None,
         auto_mount: false,
         size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+        preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
     }
 }
 
@@ -4183,11 +4184,27 @@ async fn a_new_drive_size_is_saved_even_while_mounted() {
         read_cache: d.options.read_cache,
         cache_dir: None,
         size_bytes,
+        preview_limit: None,
     };
     fx.agent.handle(set(Some(2 << 50))).await.unwrap();
     fx.agent.handle(set(None)).await.unwrap();
     let saved = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
     assert_eq!(saved[0].options.size_bytes, 2 << 50);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mounted_drive_preloads_thumbnails_in_the_background() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/photo.jpg", &[7; 4096]).await;
+    let previews = fx.paths.drive_dir(&d.id).join("vol/cache/previews");
+    eventually("the photo to be preloaded", || async {
+        std::fs::read_dir(&previews).is_ok_and(|mut files| files.next().is_some())
+    })
+    .await;
     fx.agent.shutdown().await;
 }
 
@@ -4205,6 +4222,7 @@ async fn a_mounted_drive_rejects_read_cache_changes() {
             read_cache: false,
             cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
             size_bytes: None,
+            preview_limit: None,
         })
         .await
         .unwrap_err();
@@ -4242,6 +4260,7 @@ async fn a_cache_folder_cannot_change_while_dirty_data_is_local() {
             read_cache: d.options.read_cache,
             cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
             size_bytes: None,
+            preview_limit: None,
         })
         .await
         .unwrap_err();

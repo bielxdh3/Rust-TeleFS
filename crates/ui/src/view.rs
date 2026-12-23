@@ -2410,6 +2410,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         drive,
                         cache_gb,
                         size,
+                        preview_gb,
                         read_cache,
                         cache_dir,
                         error,
@@ -2421,6 +2422,13 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text(tr("Local cache size")).suffix(" GB"));
                         widgets::small_muted(ui, CACHE_EXPLAINED);
                         widgets::small_muted(ui, "Dirty data waiting for remote confirmation is never evicted silently.");
+                        ui.add_space(theme::space::S);
+                        ui.add(
+                            egui::Slider::new(preview_gb, 0..=forms::MAX_PREVIEW_GB)
+                                .text(tr("Thumbnail and icon cache"))
+                                .suffix(" GB"),
+                        );
+                        widgets::small_muted(ui, "Downloads the start of photos, videos and documents and the icons of programs in the background, so Explorer draws them quickly. 0 GB turns it off.");
                         ui.add_space(theme::space::S);
                         ui.add_enabled_ui(!drive_settings_mounted, |ui| {
                             ui.checkbox(read_cache, tr("Enable read cache"));
@@ -3608,6 +3616,7 @@ mod tests {
                 cache_dir: None,
                 auto_mount: false,
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+                preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -3707,6 +3716,7 @@ mod tests {
                 cache_dir: None,
                 auto_mount: false,
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+                preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -4093,6 +4103,7 @@ mod tests {
                 cache_dir: None,
                 auto_mount: true,
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+                preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,

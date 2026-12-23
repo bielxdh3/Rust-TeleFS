@@ -72,6 +72,7 @@ fn a_valid_form_becomes_the_request() {
             cache_dir: None,
             auto_mount: true,
             size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+            preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
         }
     );
     let mut f = valid();
