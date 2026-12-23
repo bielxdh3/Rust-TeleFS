@@ -55,6 +55,8 @@ pub struct VolumeConfig {
     pub memory_staging: bool,
     /// How long a writer waits for the write queue to drain before failing with `NoSpace`.
     pub stall_timeout: Duration,
+    /// Size of the thumbnail and icon cache, apart from the read cache; 0 turns it off.
+    pub preview_limit: u64,
     /// Keep downloaded blocks for later reads. `false` stores nothing: every read goes to the
     /// remote.
     pub read_cache: bool,
@@ -101,6 +103,7 @@ impl Default for VolumeConfig {
             staging_limit: None,
             memory_staging: false,
             stall_timeout: Duration::from_secs(600),
+            preview_limit: 0,
             read_cache: true,
             cache_dir: None,
             sparse: None,
@@ -195,7 +198,9 @@ pub struct VolumeStats {
 mod bundle;
 mod dirty;
 mod import;
+mod preview;
 mod reuse;
+pub(crate) use preview::PREVIEW_DIR;
 mod spill;
 mod upload_progress;
 
@@ -375,6 +380,7 @@ struct Inner<S> {
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
+    previews: preview::Previews,
     recent_runs: Mutex<Vec<RecentRun>>,
     /// Last journal row looked at by `reconcile_pending_attempts`; the next batch starts
     /// after it, so rows whose lookup keeps failing cannot starve the ones behind them.
@@ -562,6 +568,14 @@ impl<S: RemoteStorage> Volume<S> {
         let db = Db::open(&root.join("catalog.db"))?;
         let write_buffer_stats = Arc::new(WriteBufferStats::default());
         let cache_dir = cfg.cache_dir.clone().unwrap_or_else(|| root.join("cache"));
+        let previews = preview::Previews::open(
+            cache_dir.join(PREVIEW_DIR),
+            cfg.preview_limit,
+            cfg.free_space
+                .clone()
+                .filter(|_| cfg.disk_free_reserve_percent > 0)
+                .map(|space| (cfg.disk_free_reserve_percent, space)),
+        )?;
         let mut cache = Cache::open(db.clone(), cache_dir, cfg.cache_limit)?
             .with_read_cache(cfg.read_cache && !cfg.direct_mode);
         if let Some(limit) = cfg.staging_limit {
@@ -670,6 +684,7 @@ impl<S: RemoteStorage> Volume<S> {
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
+                previews,
                 recent_runs: Mutex::default(),
                 cfg,
                 cipher,
@@ -1383,6 +1398,7 @@ impl<S: RemoteStorage> Volume<S> {
                 .inner
                 .cache
                 .has_block(id, version, p.offset + (k1 + 1) * p.block_size)?
+            && !self.preview_has(p, k1 + 1)
         {
             k1 += 1;
         }
@@ -1556,6 +1572,11 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 if let Some(d) = self.recent_run_bytes(id, node.version, f, t) {
                     out.extend_from_slice(&d);
+                    k += 1;
+                    continue;
+                }
+                if let Some(d) = self.preview_hit(&p, k) {
+                    out.extend_from_slice(&d[(f - bstart) as usize..(t - bstart) as usize]);
                     k += 1;
                     continue;
                 }
@@ -2783,6 +2804,11 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub fn upload_state(&self, path: &str) -> Result<Option<JobInfo>> {
         self.inner.queue.job(self.resolve(path)?.id)
+    }
+
+    /// Total size of the files stored on the drive; cheap enough for every free-space query.
+    pub fn used_bytes(&self) -> Result<u64> {
+        self.inner.catalog.used_bytes()
     }
 
     pub fn stats(&self) -> Result<VolumeStats> {

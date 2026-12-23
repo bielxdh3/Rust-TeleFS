@@ -1411,6 +1411,9 @@ fn validate_cache_location(path: Option<&str>) -> Result<(), ErrorBody> {
     Ok(())
 }
 
+/// A preload pass runs once per this many ticks (one minute in production).
+const PREVIEW_EVERY_TICKS: u32 = 12;
+
 fn validate_cache_limit(limit: u64) -> Result<(), ErrorBody> {
     if !(MIN_CACHE_LIMIT_BYTES..=MAX_CACHE_LIMIT_BYTES).contains(&limit) {
         return Err(err(
@@ -2144,8 +2147,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .map(imported_chat_root)
             .ok_or_else(not_imported)?;
         let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
-        // Saved before the chat leaves the registry: stopped in between, the chat is still
-        // listed and can be removed again, and no folder is left without its cleanup.
+        // Intent first, then the folders, and the registry last: whatever fails, the chat is
+        // still listed and can be removed again, and no folder is left without its cleanup.
         for drive in &drives {
             let mut record = lock(&drive.rec);
             if !record.pending_remote_view_removals.contains(&root) {
@@ -2153,6 +2156,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         }
         self.save()?;
+        // No sync pass may put a folder back before the chat has left the registry. The run
+        // lock comes first, as everywhere, and keeps a mount out meanwhile.
+        let mut held = Vec::new();
+        for drive in &drives {
+            let run = drive.run.lock().await;
+            held.push((run, drive.remote_views.lock.lock().await));
+        }
+        let mut removed = Vec::new();
+        for (drive, (run, _)) in drives.iter().zip(&held) {
+            if let Some(volume) = &run.volume {
+                volume
+                    .remove_readonly_remote_tree(&root)
+                    .map_err(core_err)?;
+                removed.push(drive);
+            }
+        }
         {
             let _persist = lock(&self.persist);
             let mut chats = lock(&self.imported_chats);
@@ -2163,19 +2182,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 return Err(err(ErrorCode::Internal, error));
             }
         }
-        self.notify_remote_views_changed();
-        for drive in drives {
-            if let Some(volume) = drive.run.lock().await.volume.clone() {
-                let _sync_guard = drive.remote_views.lock.lock().await;
-                volume
-                    .remove_readonly_remote_tree(&root)
-                    .map_err(core_err)?;
-                lock(&drive.rec)
-                    .pending_remote_view_removals
-                    .retain(|pending| pending != &root);
-                self.save()?;
-            }
+        for drive in removed {
+            lock(&drive.rec)
+                .pending_remote_view_removals
+                .retain(|pending| pending != &root);
         }
+        drop(held);
+        // The removal is recorded now: an intent that stays behind is only redone at mount.
+        if let Err(error) = self.save() {
+            tracing::warn!("imported chat {chat_id} removed, cleanup not cleared: {error:?}");
+        }
+        self.notify_remote_views_changed();
         self.configure_imported_dialogs().await;
         Ok(ResponseBody::Ack)
     }
@@ -3019,8 +3036,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 snap.routing.clone(),
                 remote_views.statuses.clone(),
             );
-            let (vol, c, events, id_s) =
-                (volume, cancel.clone(), self.events.clone(), id.to_owned());
+            let (vol, c, events, id_s) = (
+                volume.clone(),
+                cancel.clone(),
+                self.events.clone(),
+                id.to_owned(),
+            );
             tokio::spawn(async move {
                 let mut synced_titles = HashMap::<(u64, i64), String>::new();
                 loop {
@@ -3212,7 +3233,26 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             })
         };
-        vec![work, snapshot_task, remote_watch, imported_views]
+        // Thumbnails and icons, in a task of their own so they never delay uploads.
+        let previews = {
+            let (vol, id_s, cancel) = (volume, id.to_owned(), cancel);
+            let every = tick.saturating_mul(PREVIEW_EVERY_TICKS);
+            tokio::spawn(async move {
+                let mut wait = tick;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                    wait = every;
+                    if let Err(error) = vol.preload_previews(&cancel).await {
+                        tracing::warn!("thumbnail preload on {id_s}: {error}");
+                    }
+                }
+            })
+        };
+        vec![work, snapshot_task, remote_watch, imported_views, previews]
     }
 
     /// Stop background work, unmount, try a short upload pass, then save any remaining RAM writes
@@ -4760,6 +4800,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 cache_dir,
                 cache_unlimited,
                 cache_retention,
+                size_bytes,
+                preview_limit,
             } => {
                 validate_cache_limit(cache_limit)?;
                 validate_cache_location(cache_dir.as_deref())?;
@@ -4797,6 +4839,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     rec.options.cache_dir = cache_dir;
                     rec.options.cache_unlimited = cache_unlimited;
                     rec.options.cache_retention = cache_retention;
+                    if let Some(size) = size_bytes {
+                        rec.options.size_bytes = size; // applies at the next mount
+                    }
+                    if let Some(limit) = preview_limit {
+                        rec.options.preview_limit = limit; // applies at the next mount
+                    }
                 }
                 if let Err(error) = self.save() {
                     lock(&d.rec).options = old_options;

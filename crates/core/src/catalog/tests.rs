@@ -260,3 +260,28 @@ fn rename_reports_the_node_it_actually_replaced() {
     let (_, replaced) = cat.rename_replacing(c.id, ROOT_ID, "d", false).unwrap();
     assert_eq!(replaced, None);
 }
+
+#[test]
+fn used_bytes_follows_every_change_of_the_stored_files() {
+    let (_d, cat, db) = setup();
+    assert_eq!(cat.used_bytes().unwrap(), 0);
+    let docs = cat.mkdir(ROOT_ID, "Docs").unwrap();
+    let a = cat.create(docs.id, "a").unwrap();
+    let b = cat.create(docs.id, "b").unwrap();
+    cat.set_size(a.id, 700).unwrap();
+    cat.set_size(b.id, 5 << 40).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 700 + (5 << 40));
+    cat.set_size(a.id, 100).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 100 + (5 << 40));
+    cat.rename(a.id, docs.id, "b", true).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 100, "the replaced file is gone");
+    cat.delete(a.id).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 0);
+    // The counter is read, not recomputed from the nodes.
+    db.with(|c| {
+        c.execute("UPDATE usage SET bytes = 42", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 42);
+}

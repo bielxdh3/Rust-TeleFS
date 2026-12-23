@@ -2,6 +2,60 @@ use super::*;
 use telefs_telegram::auth::AuthError;
 
 #[test]
+fn every_category_is_reached_by_each_of_its_extensions_and_mime_types() {
+    let extensions: [(&str, &str); 6] = [
+        (
+            "Programs",
+            "exe msi dll sys bat cmd ps1 sh appx msix apk deb rpm dmg pkg",
+        ),
+        ("Archives", "zip rar 7z tar gz tgz bz2 xz zst cab iso"),
+        (
+            "Photos",
+            "png jpg jpeg gif bmp webp tif tiff heic heif avif",
+        ),
+        ("Videos", "mp4 m4v mov avi mkv webm wmv mpeg mpg 3gp"),
+        ("Music", "mp3 wav flac aac m4a ogg opus wma alac"),
+        (
+            "Documents",
+            "pdf txt md rtf csv tsv doc docx xls xlsx ppt pptx odt ods odp epub",
+        ),
+    ];
+    for (category, list) in extensions {
+        for extension in list.split_whitespace() {
+            for name in [
+                format!("file.{extension}"),
+                format!("FILE.{}", extension.to_uppercase()),
+            ] {
+                assert_eq!(document_category(&name, None), category, "{name}");
+            }
+        }
+    }
+    for (category, mime) in [
+        ("Programs", "application/x-msdownload"),
+        ("Programs", "application/vnd.microsoft.portable-executable"),
+        ("Archives", "application/zip"),
+        ("Archives", "application/x-7z-compressed"),
+        ("Archives", "application/x-rar-compressed"),
+        ("Photos", "IMAGE/PNG"),
+        ("Videos", "video/quicktime"),
+        ("Music", "audio/ogg"),
+        ("Documents", "text/plain"),
+        ("Documents", "application/pdf"),
+        ("Documents", "application/msword"),
+        (
+            "Documents",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+        ("Other", "application/octet-stream"),
+    ] {
+        assert_eq!(document_category("unnamed", Some(mime)), category, "{mime}");
+    }
+    for name in ["unnamed", "blob.data", "trailing."] {
+        assert_eq!(document_category(name, None), "Other", "{name}");
+    }
+}
+
+#[test]
 fn imported_documents_are_categorized_by_mime_and_safe_file_name() {
     assert_eq!(document_category("photo.bin", Some("image/jpeg")), "Photos");
     assert_eq!(document_category("photo.jpg", None), "Photos");

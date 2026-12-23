@@ -28,6 +28,7 @@ pub fn config(part_size: u64, cache_limit: u64) -> VolumeConfig {
         staging_limit: None,
         memory_staging: false,
         stall_timeout: Duration::from_secs(5),
+        preview_limit: 0,
         read_cache: true,
         cache_dir: None,
         sparse: None,

@@ -215,6 +215,33 @@ fn transient_failures_back_off_then_fail_after_max_attempts() {
 }
 
 #[test]
+fn server_retry_after_uses_the_requested_delay_without_spending_attempts() {
+    let f = fx(Duration::from_secs(2), 2);
+    let n = f.queued("flooded", 1);
+    f.q.claim_next().unwrap();
+    let wait = Duration::from_secs(2 * 60 * 60);
+    let before = now_ms();
+
+    assert_eq!(
+        f.q.fail_attempt(n, &StorageError::transient_after("flood wait", wait))
+            .unwrap(),
+        JobState::Queued
+    );
+
+    let job = f.q.job(n).unwrap().unwrap();
+    assert_eq!(job.attempts, 0, "a server wait is not a failed retry");
+    assert!(
+        job.next_attempt_at >= before + wait.as_millis() as i64,
+        "the retry must not run before Telegram's wait ends: {job:?}"
+    );
+    assert_eq!(
+        f.q.claim_next().unwrap(),
+        None,
+        "the server wait is not elapsed"
+    );
+}
+
+#[test]
 fn permanent_failure_fails_at_once_and_can_be_retried() {
     let f = fx(Duration::ZERO, 5);
     let n = f.queued("a", 1);

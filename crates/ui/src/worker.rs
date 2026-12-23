@@ -662,6 +662,8 @@ mod tests {
                     auto_mount: false,
                     cache_unlimited: false,
                     cache_retention: Default::default(),
+                    size_bytes: 100 << 40,
+                    preview_limit: 1_000_000_000,
                 },
             }),
         ] {
