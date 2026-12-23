@@ -9,7 +9,7 @@
 ${StrStr}
 
 !ifndef VERSION
-  !define VERSION "1.0.2"
+  !define VERSION "1.2.0"
 !endif
 !ifndef OUTPUT_DIR
   !define OUTPUT_DIR "."

@@ -19,6 +19,8 @@ pub struct FakeAgent {
     events: broadcast::Sender<Event>,
     /// How long a mount takes (to exercise busy states).
     pub mount_delay: Duration,
+    /// How long an unmount takes.
+    pub unmount_delay: Duration,
     /// How long listing an imported chat's files takes (it walks the whole history).
     pub listing_delay: Duration,
     /// How long checking for or preparing an update takes (both ask GitHub).
@@ -65,6 +67,8 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
             cache_retention: Default::default(),
             cache_dir: None,
             auto_mount: true,
+            size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+            preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
         },
         encrypted,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -81,6 +85,7 @@ impl FakeAgent {
             state: Mutex::new(state),
             events: broadcast::channel(64).0,
             mount_delay: Duration::ZERO,
+            unmount_delay: Duration::ZERO,
             listing_delay: Duration::ZERO,
             update_delay: Duration::ZERO,
         }
@@ -456,6 +461,8 @@ impl FakeAgent {
                 cache_unlimited,
                 cache_retention,
                 cache_dir,
+                size_bytes,
+                preview_limit,
             } => {
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].options.cache_limit = cache_limit;
@@ -463,6 +470,12 @@ impl FakeAgent {
                 s.drives[i].options.cache_dir = cache_dir;
                 s.drives[i].options.cache_unlimited = cache_unlimited;
                 s.drives[i].options.cache_retention = cache_retention;
+                if let Some(size) = size_bytes {
+                    s.drives[i].options.size_bytes = size;
+                }
+                if let Some(limit) = preview_limit {
+                    s.drives[i].options.preview_limit = limit;
+                }
                 Ok(ResponseBody::Ack)
             }
             SetWriteMode { .. } => Ok(ResponseBody::Ack),
@@ -685,6 +698,9 @@ impl Handler for FakeAgent {
     async fn handle(&self, body: RequestBody) -> Result<ResponseBody, ErrorBody> {
         if matches!(body, RequestBody::Mount { .. }) && !self.mount_delay.is_zero() {
             tokio::time::sleep(self.mount_delay).await;
+        }
+        if matches!(body, RequestBody::Unmount { .. }) && !self.unmount_delay.is_zero() {
+            tokio::time::sleep(self.unmount_delay).await;
         }
         if matches!(
             body,

@@ -33,9 +33,12 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (18, include_str!("schema_v18.sql")),
     (19, include_str!("schema_v19.sql")),
     (20, include_str!("schema_v20.sql")),
+    (24, include_str!("schema_v24.sql")),
+    // 21 to 23 belong to the sync branch
+    (25, include_str!("schema_v25.sql")),
 ];
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 20;
+pub const CURRENT_SCHEMA_VERSION: u32 = 25;
 
 #[derive(Clone)]
 pub struct Db {
@@ -169,7 +172,7 @@ impl Db {
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
-            "DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts;
+            "DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts; DELETE FROM bundle_members;
              UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
              UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
                  WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)
@@ -322,7 +325,7 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
     {
         let mut statement = connection.prepare(
             "SELECT id, node, version, idx, offset, len, hash, remote_ref,
-                    block_size, block_hashes, overhead, seal_version, seal_node
+                    block_size, block_hashes, overhead, seal_version, seal_node, ref_offset
              FROM parts WHERE state = 'live' ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -350,6 +353,12 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
             if seal_node >= 0 {
                 hasher.update(b"N");
                 hash_i64(&mut hasher, seal_node);
+            }
+            // only bundled parts have one, so other catalogs keep their identity
+            let ref_offset: i64 = row.get(13)?;
+            if ref_offset != 0 {
+                hasher.update(b"R");
+                hash_i64(&mut hasher, ref_offset);
             }
         }
     }
@@ -500,6 +509,32 @@ mod tests {
             let queue = crate::queue::Queue::new(db, Default::default());
             queue.stats().unwrap();
         }
+    }
+
+    #[test]
+    fn upgrading_counts_the_files_already_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+            )
+            .unwrap();
+            for &(version, sql) in MIGRATIONS.iter().take(16) {
+                c.execute_batch(sql).unwrap();
+                c.execute("INSERT INTO schema_migrations VALUES (?1, 0)", [version])
+                    .unwrap();
+            }
+            c.execute_batch(
+                "INSERT INTO nodes(parent, name, name_key, kind, size, mtime, ctime, deleted)
+                 VALUES (1, 'a', 'A', 1, 10, 0, 0, 0), (1, 'b', 'B', 1, 32, 0, 0, 0),
+                        (1, 'gone', 'GONE', 1, 999, 0, 0, 1)",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(crate::catalog::Catalog::new(db).used_bytes().unwrap(), 42);
     }
 
     #[test]

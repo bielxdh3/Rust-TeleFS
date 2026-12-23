@@ -55,6 +55,8 @@ pub struct VolumeConfig {
     pub memory_staging: bool,
     /// How long a writer waits for the write queue to drain before failing with `NoSpace`.
     pub stall_timeout: Duration,
+    /// Size of the thumbnail and icon cache, apart from the read cache; 0 turns it off.
+    pub preview_limit: u64,
     /// Keep downloaded blocks for later reads. `false` stores nothing: every read goes to the
     /// remote.
     pub read_cache: bool,
@@ -101,6 +103,7 @@ impl Default for VolumeConfig {
             staging_limit: None,
             memory_staging: false,
             stall_timeout: Duration::from_secs(600),
+            preview_limit: 0,
             read_cache: true,
             cache_dir: None,
             sparse: None,
@@ -192,9 +195,12 @@ pub struct VolumeStats {
     pub storage: StorageDiagnostics,
 }
 
+mod bundle;
 mod dirty;
 mod import;
+mod preview;
 mod reuse;
+pub(crate) use preview::PREVIEW_DIR;
 mod spill;
 mod upload_progress;
 
@@ -218,6 +224,8 @@ struct PartRec {
     overhead: u64,
     /// Version the blocks were sealed under (differs from `version` for a reused part).
     seal: u64,
+    /// Where the part starts in the remote document: not 0 for a member of a bundle.
+    ref_offset: u64,
 }
 
 #[derive(Clone)]
@@ -246,6 +254,7 @@ impl PartRec {
             node: self.node,
             overhead: self.overhead,
             seal: self.seal,
+            ref_offset: self.ref_offset,
         }
     }
 
@@ -269,6 +278,7 @@ impl PartRec {
 
 fn part_row(r: &Row) -> rusqlite::Result<PartRec> {
     Ok(PartRec {
+        ref_offset: r.get::<_, i64>(11)? as u64,
         idx: r.get(0)?,
         offset: r.get::<_, i64>(1)? as u64,
         len: r.get::<_, i64>(2)? as u64,
@@ -294,7 +304,7 @@ fn parts_in(
     let mut st = c.prepare(
         "SELECT idx, offset, len, hash, remote_ref, block_size, block_hashes, version, overhead,
                 CASE WHEN seal_node < 0 THEN node ELSE seal_node END,
-                CASE WHEN seal_version < 0 THEN version ELSE seal_version END FROM parts
+                CASE WHEN seal_version < 0 THEN version ELSE seal_version END, ref_offset FROM parts
          WHERE node = ?1 AND version = ?2 AND state = ?3 AND offset < ?5 AND offset + len > ?4 ORDER BY idx",
     )?;
     let rows = st.query_map(
@@ -357,6 +367,10 @@ struct Inner<S> {
     upload_slots: Semaphore,
     /// Bytes of remote part uploads in flight, apart from `remote`.
     upload_bytes: UploadBytes,
+    /// Largest file that is packed with others into one document; 0 = never.
+    bundle_limit: AtomicU64,
+    /// One bundle is sent or settled at a time, which bounds its memory to one part.
+    bundling: tokio::sync::Mutex<()>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -366,6 +380,7 @@ struct Inner<S> {
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
     /// the cache cannot hold (it is bigger than the cache limit) do not download the same block
     /// again for every read.
+    previews: preview::Previews,
     recent_runs: Mutex<Vec<RecentRun>>,
     /// Last journal row looked at by `reconcile_pending_attempts`; the next batch starts
     /// after it, so rows whose lookup keeps failing cannot starve the ones behind them.
@@ -553,6 +568,14 @@ impl<S: RemoteStorage> Volume<S> {
         let db = Db::open(&root.join("catalog.db"))?;
         let write_buffer_stats = Arc::new(WriteBufferStats::default());
         let cache_dir = cfg.cache_dir.clone().unwrap_or_else(|| root.join("cache"));
+        let previews = preview::Previews::open(
+            cache_dir.join(PREVIEW_DIR),
+            cfg.preview_limit,
+            cfg.free_space
+                .clone()
+                .filter(|_| cfg.disk_free_reserve_percent > 0)
+                .map(|space| (cfg.disk_free_reserve_percent, space)),
+        )?;
         let mut cache = Cache::open(db.clone(), cache_dir, cfg.cache_limit)?
             .with_read_cache(cfg.read_cache && !cfg.direct_mode);
         if let Some(limit) = cfg.staging_limit {
@@ -656,9 +679,12 @@ impl<S: RemoteStorage> Volume<S> {
                 remote: Semaphore::new(max_remote_concurrency),
                 upload_slots: Semaphore::new(max_remote_concurrency),
                 upload_bytes: UploadBytes::new(max_upload_bytes),
+                bundle_limit: AtomicU64::new(0),
+                bundling: tokio::sync::Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
+                previews,
                 recent_runs: Mutex::default(),
                 cfg,
                 cipher,
@@ -1372,6 +1398,7 @@ impl<S: RemoteStorage> Volume<S> {
                 .inner
                 .cache
                 .has_block(id, version, p.offset + (k1 + 1) * p.block_size)?
+            && !self.preview_has(p, k1 + 1)
         {
             k1 += 1;
         }
@@ -1398,7 +1425,7 @@ impl<S: RemoteStorage> Volume<S> {
                 .map_err(|_| CoreError::Cancelled)?;
             self.inner
                 .storage
-                .get_range(&p.remote, start, end - start)
+                .get_range(&p.remote, p.ref_offset + start, end - start)
                 .await?
         };
         if data.len() as u64 != end - start {
@@ -1548,6 +1575,11 @@ impl<S: RemoteStorage> Volume<S> {
                     k += 1;
                     continue;
                 }
+                if let Some(d) = self.preview_hit(&p, k) {
+                    out.extend_from_slice(&d[(f - bstart) as usize..(t - bstart) as usize]);
+                    k += 1;
+                    continue;
+                }
                 let k1 = self.missing_run(id, node.version, &p, k, b1)?;
                 let data = self.fetch_run(&p, k, k1).await?;
                 self.remember_run(id, node.version, p.offset + k * p.block_size, &data);
@@ -1606,6 +1638,11 @@ impl<S: RemoteStorage> Volume<S> {
                 "upload attempt exceeded its time budget",
             ))),
         };
+        self.finish_attempt(node, result)
+    }
+
+    /// Record how the attempt of a claimed job ended.
+    fn finish_attempt(&self, node: NodeId, result: Result<UploadOutcome>) -> Result<UploadReport> {
         let outcome = match result {
             Ok(o) => o,
             Err(e) => {
@@ -1656,6 +1693,8 @@ impl<S: RemoteStorage> Volume<S> {
         };
         let mut set = JoinSet::new();
         let mut large = 0;
+        // Only one worker gathers small files: more would each claim one and wait for the lock.
+        let mut bundling = false;
         let mut all = Vec::new();
         loop {
             while set.len() < workers.max(1) && !token.is_cancelled() {
@@ -1664,13 +1703,28 @@ impl<S: RemoteStorage> Volume<S> {
                 } else {
                     window_filling
                 };
-                let Some((node, size)) = self.inner.queue.claim_next_up_to(max_size)? else {
+                let above = if bundling {
+                    Some(self.inner.bundle_limit.load(Ordering::SeqCst))
+                } else {
+                    None
+                };
+                let Some((node, size)) = self.inner.queue.claim_next_between(above, max_size)?
+                else {
                     break;
                 };
                 let is_large = size > window_filling;
                 large += usize::from(is_large);
+                let is_bundle = self.bundles(node)?;
+                bundling |= is_bundle;
                 let (vol, token) = (self.clone(), token.clone());
-                set.spawn(async move { (is_large, vol.upload_claimed(node, &token).await) });
+                set.spawn(async move {
+                    let reports = if is_bundle {
+                        vol.upload_bundle(node, &token).await
+                    } else {
+                        vol.upload_claimed(node, &token).await.map(|r| vec![r])
+                    };
+                    (is_large, is_bundle, reports)
+                });
             }
             if set.is_empty() {
                 return Ok(all);
@@ -1678,9 +1732,11 @@ impl<S: RemoteStorage> Volume<S> {
             // Also wake without a finished job: files queued meanwhile take the free slots.
             tokio::select! {
                 Some(done) = set.join_next() => {
-                    let (was_large, report) = done.map_err(|_| CoreError::Cancelled)?;
+                    let (was_large, was_bundle, reports) =
+                        done.map_err(|_| CoreError::Cancelled)?;
                     large -= usize::from(was_large);
-                    all.push(report?);
+                    bundling &= !was_bundle;
+                    all.extend(reports?);
                 }
                 () = tokio::time::sleep(QUEUE_POLL) => {}
             }
@@ -2137,6 +2193,7 @@ impl<S: RemoteStorage> Volume<S> {
                 None
             };
             let is_copy = reused.is_some();
+            let ref_offset = reused.as_ref().map_or(0, |source| source.ref_offset);
             let (remote, h, seal) = if let Some(source) = reused {
                 (source.remote, source.hashes, source.seal)
             } else {
@@ -2247,8 +2304,8 @@ impl<S: RemoteStorage> Volume<S> {
                 let state = if stale { "obsolete" } else { "staged" };
                 let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
                 c.execute(
-                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version, ref_offset)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                     (
                         id as i64,
                         target as i64,
@@ -2265,6 +2322,7 @@ impl<S: RemoteStorage> Volume<S> {
                         h.content.as_slice(),
                         seal.0,
                         seal.1,
+                        ref_offset,
                     ),
                 )?;
                 c.execute(
@@ -2520,6 +2578,15 @@ impl<S: RemoteStorage> Volume<S> {
     /// stay queued (ten failed attempts park a part).
     pub async fn process_deletions(&self, limit: usize) -> Result<usize> {
         self.reconcile_pending_attempts(limit.max(1)).await?;
+        // a bundle nobody will send again still has to be found, to collect its document
+        if let Ok(_alone) = self.inner.bundling.try_lock() {
+            match tokio::time::timeout(ATTEMPT_BUDGET, self.settle_bundles()).await {
+                // no answer in time: a later pass asks again
+                Err(_) => {}
+                Ok(Err(CoreError::Storage(e))) if e.transient => {}
+                Ok(other) => other?,
+            }
+        }
         let todo: Vec<RemoteRef> = self.inner.db.with(|c| {
             let mut st = c.prepare(
                 "SELECT remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10
@@ -2737,6 +2804,11 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub fn upload_state(&self, path: &str) -> Result<Option<JobInfo>> {
         self.inner.queue.job(self.resolve(path)?.id)
+    }
+
+    /// Total size of the files stored on the drive; cheap enough for every free-space query.
+    pub fn used_bytes(&self) -> Result<u64> {
+        self.inner.catalog.used_bytes()
     }
 
     pub fn stats(&self) -> Result<VolumeStats> {

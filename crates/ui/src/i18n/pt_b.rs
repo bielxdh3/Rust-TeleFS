@@ -1043,7 +1043,32 @@ pub static PT_B: &[(&str, &str)] = &[
         "Choose the maximum local cache size for this drive.",
         "Escolha o tamanho máximo do cache local deste drive.",
     ),
-    ("Save cache settings", "Salvar configurações do cache"),
+    ("Save settings", "Salvar configurações"),
+    ("Thumbnail and icon cache", "Cache de miniaturas e ícones"),
+    (
+        "The thumbnail cache can use at most 10 GB.",
+        "O cache de miniaturas pode usar no máximo 10 GB.",
+    ),
+    (
+        "Downloads the start of photos, videos and documents and the icons of programs in the background, so Explorer draws them quickly. 0 GB turns it off.",
+        "Baixa em segundo plano o começo de fotos, vídeos e documentos e os ícones de programas, para o Explorador desenhá-los rápido. 0 GB desliga.",
+    ),
+    (
+        "The cache settings apply the next time the drive is mounted.",
+        "As configurações do cache serão aplicadas quando o drive for montado novamente.",
+    ),
+    (
+        "Drive size shown by Windows",
+        "Tamanho do drive exibido pelo Windows",
+    ),
+    (
+        "This is only what Windows shows: your storage has no total limit.",
+        "Isso é só o que o Windows exibe: o armazenamento não tem limite total.",
+    ),
+    (
+        "The drive size must be between 1 GB and 8 PB.",
+        "O tamanho do drive deve ficar entre 1 GB e 8 PB.",
+    ),
     (
         "Each drive keeps its cache in a separate subfolder here.",
         "Cada drive guarda o próprio cache em uma subpasta separada deste local.",
@@ -1057,8 +1082,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "Desmonte o drive antes de alterar as configurações do cache de leitura.",
     ),
     (
-        "The cache settings apply the next time the drive is mounted.",
-        "As configurações do cache serão aplicadas quando o drive for montado novamente.",
+        "The drive settings apply the next time the drive is mounted.",
+        "As configurações do drive serão aplicadas quando ele for montado novamente.",
     ),
     (
         "Use a full path for the cache folder.",

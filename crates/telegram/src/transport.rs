@@ -362,6 +362,25 @@ pub trait Transport: Send + Sync + 'static {
         offset: u64,
         limit: u32,
     ) -> impl Future<Output = TgResult<Vec<u8>>> + Send;
+    /// Fetch one aligned cell and copy the requested `skip..skip + output.len()` range directly
+    /// into `output`. Implementations may override this to avoid returning a per-cell `Vec`.
+    fn get_file_into(
+        &self,
+        doc: &DocRef,
+        dc: Option<i32>,
+        offset: u64,
+        limit: u32,
+        skip: usize,
+        output: &mut [u8],
+    ) -> impl Future<Output = TgResult<usize>> + Send {
+        async move {
+            let bytes = self.get_file(doc, dc, offset, limit).await?;
+            let start = skip.min(bytes.len());
+            let copied = output.len().min(bytes.len() - start);
+            output[..copied].copy_from_slice(&bytes[start..start + copied]);
+            Ok(copied)
+        }
+    }
 }
 
 #[cfg(test)]

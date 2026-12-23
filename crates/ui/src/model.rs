@@ -250,6 +250,8 @@ pub enum Dialog {
     DriveSettings {
         drive: DriveId,
         cache_gb: u32,
+        size: forms::DriveSize,
+        preview_gb: u32,
         read_cache: bool,
         cache_dir: String,
         unlimited: bool,
@@ -1291,6 +1293,8 @@ impl Model {
                     self.dialog = Some(Dialog::DriveSettings {
                         drive: id,
                         cache_gb: gb,
+                        size: forms::DriveSize::from_bytes(d.options.size_bytes),
+                        preview_gb: (d.options.preview_limit / forms::GB) as u32,
                         read_cache: d.options.read_cache,
                         cache_dir: d.options.cache_dir.clone().unwrap_or_default(),
                         unlimited: d.options.cache_unlimited,
@@ -1303,6 +1307,8 @@ impl Model {
                 if let Some(Dialog::DriveSettings {
                     drive,
                     cache_gb,
+                    size,
+                    preview_gb,
                     read_cache,
                     cache_dir,
                     unlimited,
@@ -1318,6 +1324,13 @@ impl Model {
                         ));
                         return;
                     }
+                    let size_bytes = match size.bytes() {
+                        Ok(bytes) => bytes,
+                        Err(message) => {
+                            *error = Some(message);
+                            return;
+                        }
+                    };
                     let cache_dir = match forms::cache_dir(cache_dir) {
                         Ok(path) => path,
                         Err(message) => {
@@ -1326,6 +1339,8 @@ impl Model {
                         }
                     };
                     *error = None;
+                    let preview_limit =
+                        u64::from((*preview_gb).min(forms::MAX_PREVIEW_GB)) * forms::GB;
                     let (id, unlimited, retention) = (drive.clone(), *unlimited, *retention);
                     let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
                     let Some(mut options) = self.drive(&id).map(|d| d.options.clone()) else {
@@ -1336,6 +1351,8 @@ impl Model {
                     options.cache_dir = cache_dir.clone();
                     options.cache_unlimited = unlimited;
                     options.cache_retention = retention;
+                    options.size_bytes = size_bytes;
+                    options.preview_limit = preview_limit;
                     self.drive_request(
                         &id,
                         RequestBody::SetStorageOptions {
@@ -1345,6 +1362,8 @@ impl Model {
                             cache_dir,
                             cache_unlimited: unlimited,
                             cache_retention: retention,
+                            size_bytes: Some(size_bytes),
+                            preview_limit: Some(preview_limit),
                         },
                         Pending::SetStorage(id.clone(), Box::new(options)),
                     );
@@ -2759,7 +2778,7 @@ impl Model {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
                             d.options = *options;
                         }
-                        tr("The cache settings apply the next time the drive is mounted.")
+                        tr("The drive settings apply the next time the drive is mounted.")
                             .into_owned()
                     }
                     Pending::ClearCache(_) => tf!("Freed {}", crate::format::bytes(freed)),

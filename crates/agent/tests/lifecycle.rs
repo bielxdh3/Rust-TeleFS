@@ -196,6 +196,8 @@ fn opts(mp: &str) -> DriveOptions {
         cache_retention: Default::default(),
         cache_dir: None,
         auto_mount: false,
+        size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+        preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
     }
 }
 
@@ -2745,6 +2747,50 @@ async fn a_folder_renamed_before_the_cleanup_still_loses_its_telegram_folder() {
     fx.agent.shutdown().await;
 }
 
+/// An error must mean the chat is still imported, so the same removal can be asked again.
+#[tokio::test]
+async fn a_failed_folder_cleanup_leaves_the_import_to_be_removed_again() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Reference group");
+    fx.transport
+        .seed_document(dialog.id, "reference.txt", b"remote".to_vec());
+    let root = format!("/Canais/Reference group ({})", dialog.id);
+    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    eventually("the imported file", || async {
+        volume
+            .stat(&format!("{root}/Documents/reference.txt"))
+            .is_ok()
+    })
+    .await;
+
+    let catalog = fx.paths.drive_dir(&drive.id).join("vol").join("catalog.db");
+    let catalog = rusqlite::Connection::open(catalog).unwrap();
+    catalog
+        .execute_batch(
+            "CREATE TRIGGER stop_removal BEFORE DELETE ON remote_view_files
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END",
+        )
+        .unwrap();
+    let remove = RequestBody::RemoveImportedChat { chat_id: dialog.id };
+    assert!(fx.agent.handle(remove.clone()).await.is_err());
+    let ResponseBody::ImportedChats { drives: chats } =
+        ok(&fx.agent, RequestBody::ListImportedChats).await
+    else {
+        panic!("not a chat list")
+    };
+    assert!(chats.iter().any(|chat| chat.id == dialog.id), "{chats:?}");
+
+    catalog.execute_batch("DROP TRIGGER stop_removal").unwrap();
+    ok(&fx.agent, remove).await;
+    assert!(volume.stat(&root).is_err());
+    let records = load_drives(&fx.paths.drives_file()).unwrap();
+    assert!(records[0].pending_remote_view_removals.is_empty());
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_restart() {
     let fx = fixture(fast(), true).await;
@@ -5136,6 +5182,43 @@ async fn read_cache_settings_are_saved_for_each_drive() {
 }
 
 #[tokio::test]
+async fn a_new_drive_size_is_saved_even_while_mounted() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let set = |size_bytes| RequestBody::SetStorageOptions {
+        drive: d.id.clone(),
+        cache_limit: d.options.cache_limit,
+        read_cache: d.options.read_cache,
+        cache_dir: None,
+        cache_unlimited: false,
+        cache_retention: Default::default(),
+        size_bytes,
+        preview_limit: None,
+    };
+    fx.agent.handle(set(Some(2 << 50))).await.unwrap();
+    fx.agent.handle(set(None)).await.unwrap();
+    let saved = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].options.size_bytes, 2 << 50);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_mounted_drive_preloads_thumbnails_in_the_background() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let vol = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&vol, "/photo.jpg", &[7; 4096]).await;
+    let previews = fx.paths.drive_dir(&d.id).join("vol/cache/previews");
+    eventually("the photo to be preloaded", || async {
+        std::fs::read_dir(&previews).is_ok_and(|mut files| files.next().is_some())
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_mounted_drive_rejects_read_cache_changes() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
@@ -5150,6 +5233,8 @@ async fn a_mounted_drive_rejects_read_cache_changes() {
             cache_unlimited: false,
             cache_retention: Default::default(),
             cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
+            size_bytes: None,
+            preview_limit: None,
         })
         .await
         .unwrap_err();
@@ -5188,6 +5273,8 @@ async fn a_cache_folder_cannot_change_while_dirty_data_is_local() {
             cache_unlimited: false,
             cache_retention: Default::default(),
             cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
+            size_bytes: None,
+            preview_limit: None,
         })
         .await
         .unwrap_err();
@@ -7105,6 +7192,36 @@ async fn removing_an_import_survives_a_failure_between_its_two_writes() {
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[2].1.clone();
     assert!(volume.stat(&root).is_err());
+    fx.agent.shutdown().await;
+}
+
+/// A mounted drive packs the small files that pile up while an upload is under way.
+#[tokio::test]
+async fn a_mounted_drive_uploads_waiting_small_files_together() {
+    let fx = fixture(fast(), true).await;
+    fx.agent.set_bundle_limit(1 << 20);
+    let drive = add(&fx.agent, "small files", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    fx.transport.close_gate("send_document");
+
+    write_file(&volume, "/first.txt", b"first").await;
+    eventually("the first file to reach Telegram", || async {
+        fx.transport.in_flight("send_document") >= 1
+    })
+    .await;
+    for i in 0..40 {
+        write_file(&volume, &format!("/small-{i}.txt"), b"tiny").await;
+    }
+    fx.transport.open_gate("send_document");
+    settled(&fx.agent, &drive.id).await;
+
+    let sends = fx.transport.calls("send_document");
+    assert!(sends <= 4, "{sends} documents were sent for 41 small files");
+    volume.clear_read_cache().unwrap();
+    let h = volume.open_file("/small-39.txt").unwrap();
+    assert_eq!(volume.read(h, 0, 4).await.unwrap(), b"tiny");
+    volume.close(h).unwrap();
     fx.agent.shutdown().await;
 }
 

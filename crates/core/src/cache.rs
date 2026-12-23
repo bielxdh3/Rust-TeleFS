@@ -373,7 +373,7 @@ impl Cache {
                 .map(|(n, _)| cache.file_name(*n as u64))
                 .collect();
             for stray in on_disk.difference(&known) {
-                if stray != QUARANTINE {
+                if stray != QUARANTINE && stray != crate::volume::PREVIEW_DIR {
                     let _ = cache.quarantine(stray); // best effort: retried at the next open
                 }
             }

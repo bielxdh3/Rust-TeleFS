@@ -1,0 +1,667 @@
+//! Small files bundled into one remote document (issue #35).
+
+mod common;
+
+use common::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use telefs_core::crypto::create_key;
+use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
+use telefs_core::volume::{UploadOutcome, Volume};
+use tokio::io::AsyncRead;
+use tokio_util::sync::CancellationToken;
+
+const MIB: u64 = 1 << 20;
+
+/// A volume that bundles files of up to 1 MiB, holding `files` (path, fill byte, length).
+async fn bundling(files: &[(&str, u8, usize)]) -> Fx {
+    let fx = Fx::new(32 * MIB, 1 << 30);
+    fx.vol.set_bundle_limit(MIB);
+    fill(&fx, files).await;
+    fx
+}
+
+async fn fill(fx: &Fx, files: &[(&str, u8, usize)]) {
+    for (path, byte, len) in files {
+        fx.put_file(path, &vec![*byte; *len]).await;
+    }
+}
+
+async fn assert_reads(fx: &mut Fx, files: &[(&str, u8, usize)]) {
+    fx.vol.clear_read_cache().unwrap();
+    for (path, byte, len) in files {
+        let h = fx.vol.open_file(path).unwrap();
+        assert_eq!(
+            fx.vol.read(h, 0, *len).await.unwrap(),
+            vec![*byte; *len],
+            "{path}"
+        );
+        fx.vol.close(h).unwrap();
+    }
+}
+
+const THREE: [(&str, u8, usize); 3] = [("/a", 1, 300), ("/b", 2, 500), ("/c", 3, 700)];
+
+#[tokio::test]
+async fn small_files_upload_as_one_document() {
+    let mut fx = bundling(&THREE).await;
+    let reports = fx.vol.run_uploads(2).await.unwrap();
+
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    assert_eq!(reports.len(), 3);
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed)
+    );
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    fx.reopen();
+    assert_reads(&mut fx, &THREE).await;
+}
+
+#[tokio::test]
+async fn without_a_bundle_limit_every_file_is_its_own_document() {
+    let fx = Fx::new(32 * MIB, 1 << 30);
+    fill(&fx, &THREE).await;
+    fx.vol.run_uploads(2).await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Put), 3);
+}
+
+/// One channel per first-level folder.
+#[derive(Default)]
+struct PerFolder(MemoryStorage);
+
+impl RemoteStorage for PerFolder {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, telefs_core::error::StorageError> {
+        self.0.put_part(len, data).await
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, telefs_core::error::StorageError> {
+        self.0.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, r: &RemoteRef) -> Result<(), telefs_core::error::StorageError> {
+        self.0.delete(r).await
+    }
+}
+
+/// The first-level folder picks the remote channel, so it also separates bundles.
+#[tokio::test]
+async fn folders_that_upload_to_different_places_get_different_bundles() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(PerFolder::default());
+    let vol = Volume::open(dir.path(), storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    vol.mkdir("/x").unwrap();
+    vol.mkdir("/y").unwrap();
+    for path in ["/x/1", "/y/1", "/x/2", "/y/2"] {
+        let h = vol.create(path).unwrap();
+        // distinct contents: identical files would be referenced instead of sent
+        vol.write(h, 0, format!("{path:>10}").as_bytes())
+            .await
+            .unwrap();
+        vol.close(h).unwrap();
+    }
+    vol.run_uploads(1).await.unwrap();
+    assert_eq!(storage.0.calls(Op::Put), 2);
+}
+
+#[tokio::test]
+async fn a_failed_bundle_keeps_every_file_and_is_sent_again() {
+    let mut fx = bundling(&THREE).await;
+    fx.storage.fail_next(Op::Put, 1, Fault::Transient);
+    let reports = fx.vol.run_uploads(1).await.unwrap();
+    let count = |o| reports.iter().filter(|r| r.outcome == o).count();
+    assert_eq!(count(UploadOutcome::Retry), 3);
+    assert_eq!(count(UploadOutcome::Confirmed), 3);
+    assert_eq!(fx.storage.calls(Op::Put), 2);
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_reads(&mut fx, &THREE).await;
+}
+
+/// The remote takes the document and the answer is lost.
+#[derive(Default)]
+struct LosesOneAnswer {
+    inner: MemoryStorage,
+    lost: AtomicBool,
+    /// Lookups fail while set.
+    offline: AtomicBool,
+}
+
+impl RemoteStorage for LosesOneAnswer {
+    fn same_destination(&self, _a: Option<&str>, _b: Option<&str>) -> bool {
+        true
+    }
+
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, telefs_core::error::StorageError> {
+        self.inner.put_part(len, data).await
+    }
+
+    async fn put_part_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        id: UploadId,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, telefs_core::error::StorageError> {
+        let remote = self.inner.put_part_with_id(id, len, data).await?;
+        if !self.lost.swap(true, Ordering::SeqCst) {
+            return Err(telefs_core::error::StorageError::transient("answer lost"));
+        }
+        Ok(remote)
+    }
+
+    async fn resolve_part_upload(
+        &self,
+        id: UploadId,
+    ) -> Result<Option<RemoteRef>, telefs_core::error::StorageError> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(telefs_core::error::StorageError::transient("offline"));
+        }
+        self.inner.resolve_part_upload(id).await
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, telefs_core::error::StorageError> {
+        self.inner.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, r: &RemoteRef) -> Result<(), telefs_core::error::StorageError> {
+        self.inner.delete(r).await
+    }
+}
+
+#[tokio::test]
+async fn a_bundle_the_remote_accepted_is_adopted_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(LosesOneAnswer::default());
+    let open = || {
+        let vol = Volume::open(dir.path(), storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+        vol.set_bundle_limit(MIB);
+        vol
+    };
+    let vol = open();
+    for (path, byte, len) in THREE {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, &vec![byte; len]).await.unwrap();
+        vol.flush(h).unwrap();
+        vol.close(h).unwrap();
+    }
+    // the answer is lost and the lookup fails too, until the attempts run out
+    storage.offline.store(true, Ordering::SeqCst);
+    vol.run_uploads(1).await.unwrap();
+    assert!(vol.stats().unwrap().queue.failed > 0);
+    drop(vol);
+
+    storage.offline.store(false, Ordering::SeqCst);
+    let vol = open();
+    vol.retry_failed().unwrap();
+    vol.run_uploads(1).await.unwrap();
+    assert_eq!(vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_eq!(
+        storage.inner.calls(Op::Put),
+        1,
+        "the bytes must not be sent again"
+    );
+    vol.clear_read_cache().unwrap();
+    for (path, byte, len) in THREE {
+        let h = vol.open_file(path).unwrap();
+        assert_eq!(vol.read(h, 0, len).await.unwrap(), vec![byte; len]);
+    }
+}
+
+#[tokio::test]
+async fn files_changed_or_deleted_while_their_bundle_is_sent_keep_the_newest_state() {
+    let fx = bundling(&THREE).await;
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 1).await;
+
+    let h = fx.vol.open_file("/a").unwrap();
+    fx.vol.write(h, 0, &[9; 300]).await.unwrap();
+    fx.vol.close(h).unwrap();
+    fx.vol.delete("/b").unwrap();
+    fx.storage.open_gate(Op::Put);
+    uploading.await.unwrap().unwrap();
+    fx.vol.run_uploads(1).await.unwrap();
+
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    let mut fx = fx;
+    assert_reads(&mut fx, &[("/a", 9, 300), ("/c", 3, 700)]).await;
+}
+
+/// The shared document goes only when no member needs it.
+#[tokio::test]
+async fn a_bundle_is_deleted_with_its_last_member() {
+    let fx = bundling(&THREE).await;
+    fx.vol.run_uploads(1).await.unwrap();
+
+    for path in ["/a", "/b"] {
+        fx.vol.delete(path).unwrap();
+    }
+    fx.vol.purge_tombstones().unwrap();
+    fx.vol.process_deletions(10).await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Delete), 0);
+
+    fx.vol.delete("/c").unwrap();
+    fx.vol.purge_tombstones().unwrap();
+    fx.vol.process_deletions(10).await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Delete), 1);
+}
+
+#[tokio::test]
+async fn encrypted_members_read_back_and_are_not_stored_in_plain() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = telefs_core::crypto::MemoryKeyStore::new();
+    let kdf = telefs_core::crypto::KdfParams {
+        memory_kib: 8,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let key = create_key(&keys, "password1", kdf).unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    let vol = Volume::open_encrypted(dir.path(), storage.clone(), config(32 * MIB, 1 << 30), &key)
+        .unwrap();
+    vol.set_bundle_limit(MIB);
+    for (path, byte, len) in THREE {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, &vec![byte; len]).await.unwrap();
+        vol.flush(h).unwrap();
+        vol.close(h).unwrap();
+    }
+    vol.run_uploads(1).await.unwrap();
+    assert_eq!(storage.calls(Op::Put), 1);
+
+    let db = rusqlite::Connection::open(dir.path().join("catalog.db")).unwrap();
+    let remote: String = db
+        .query_row("SELECT remote_ref FROM parts LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let stored_len: i64 = db
+        .query_row("SELECT SUM(len + overhead) FROM parts", [], |r| r.get(0))
+        .unwrap();
+    let stored = storage
+        .get_range(&RemoteRef(remote), 0, stored_len as u64)
+        .await
+        .unwrap();
+    assert!(!stored.windows(16).any(|w| w == [1; 16] || w == [2; 16]));
+
+    vol.clear_read_cache().unwrap();
+    for (path, byte, len) in THREE {
+        let h = vol.open_file(path).unwrap();
+        assert_eq!(vol.read(h, 0, len).await.unwrap(), vec![byte; len]);
+    }
+}
+
+#[tokio::test]
+async fn a_snapshot_carries_offsets_and_no_upload_journal() {
+    let fx = bundling(&THREE).await;
+    // every attempt fails, so the last bundle's journal rows stay
+    fx.storage.fail_next(Op::Put, 4, Fault::Transient);
+    fx.vol.run_uploads(1).await.unwrap();
+    let dest = fx.dir.path().join("journal.db");
+    fx.vol.export_catalog(&dest).unwrap();
+    let copy = rusqlite::Connection::open(&dest).unwrap();
+    let journal: i64 = copy
+        .query_row("SELECT COUNT(*) FROM bundle_members", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(journal, 0);
+
+    fx.vol.retry_failed().unwrap();
+    fx.vol.run_uploads(1).await.unwrap();
+    let dest = fx.dir.path().join("offsets.db");
+    fx.vol.export_catalog(&dest).unwrap();
+    let copy = rusqlite::Connection::open(&dest).unwrap();
+    let offsets: i64 = copy
+        .query_row(
+            "SELECT COUNT(DISTINCT ref_offset) FROM parts WHERE state = 'live'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(offsets, 3);
+}
+
+/// A catalog whose members share one document, each at its own `ref_offset`, reads every file.
+#[tokio::test]
+async fn members_of_a_bundle_are_read_from_their_offset() {
+    let mut fx = Fx::new(1 << 20, 1 << 20);
+    fx.put_file("/a.bin", &[1; 300]).await;
+    fx.put_file("/b.bin", &[2; 500]).await;
+    fx.vol.run_uploads(1).await.unwrap();
+
+    let bundle = [[1u8; 300].as_slice(), [2u8; 500].as_slice()].concat();
+    let remote = fx.storage.put_part(800, bundle.as_slice()).await.unwrap();
+    let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    for (name, at) in [("a.bin", 0), ("b.bin", 300)] {
+        db.execute(
+            "UPDATE parts SET remote_ref = ?1, ref_offset = ?2
+             WHERE node = (SELECT id FROM nodes WHERE name = ?3)",
+            (&remote.0, at, name),
+        )
+        .unwrap();
+    }
+    drop(db);
+    fx.vol.clear_read_cache().unwrap();
+    fx.reopen();
+
+    for (path, byte, len) in [("/a.bin", 1u8, 300), ("/b.bin", 2, 500)] {
+        let h = fx.vol.open_file(path).unwrap();
+        assert_eq!(
+            fx.vol.read(h, 0, len).await.unwrap(),
+            vec![byte; len],
+            "{path}"
+        );
+    }
+}
+
+/// A later version that keeps a bundled part must keep where it sits in the bundle.
+#[tokio::test]
+async fn a_reused_part_keeps_its_offset_in_the_bundle() {
+    let mut fx = Fx::new(1024, 1 << 20);
+    fx.put_file("/a.bin", &[9; 1024]).await;
+    fx.vol.run_uploads(1).await.unwrap();
+
+    let bundle = [[0u8; 100].as_slice(), [9u8; 1024].as_slice()].concat();
+    let remote = fx.storage.put_part(1124, bundle.as_slice()).await.unwrap();
+    let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    db.execute(
+        "UPDATE parts SET remote_ref = ?1, ref_offset = 100",
+        [&remote.0],
+    )
+    .unwrap();
+    drop(db);
+    fx.vol.clear_read_cache().unwrap();
+    fx.reopen();
+
+    let h = fx.vol.open_file("/a.bin").unwrap();
+    fx.vol.write(h, 1024, &[5; 10]).await.unwrap();
+    fx.vol.close(h).unwrap();
+    fx.vol.run_uploads(1).await.unwrap();
+    fx.vol.clear_read_cache().unwrap();
+    fx.reopen();
+
+    let h = fx.vol.open_file("/a.bin").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 1024).await.unwrap(), vec![9; 1024]);
+}
+
+#[tokio::test]
+async fn members_held_in_ram_are_released_once_the_bundle_is_confirmed() {
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.memory_staging = true;
+    cfg.staging_limit = Some(8 * MIB);
+    let mut fx = Fx::with_config(cfg);
+    fx.vol.set_bundle_limit(MIB);
+    fill(&fx, &THREE).await;
+    assert!(fx.vol.memory_staging_stats().0 > 0);
+
+    fx.vol.run_uploads(1).await.unwrap();
+
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    assert_eq!(fx.vol.memory_staging_stats().0, 0);
+    assert_reads(&mut fx, &THREE).await;
+}
+
+/// A full RAM buffer makes the writer drain the queue itself: that bundles too.
+#[tokio::test]
+async fn a_writer_that_needs_room_sends_bundles() {
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.memory_staging = true;
+    cfg.staging_limit = Some(64 << 10);
+    cfg.block_size = 4096;
+    let fx = Fx::with_config(cfg);
+    fx.vol.set_bundle_limit(MIB);
+    for i in 0..100 {
+        fx.put_file(&format!("/f{i}"), &[7; 4096]).await;
+    }
+    let puts = fx.storage.calls(Op::Put);
+    assert!(
+        puts > 0 && puts <= 20,
+        "{puts} documents for 100 small files"
+    );
+}
+
+/// A send that never answers ends with the attempt budget, as a single part does.
+#[tokio::test(start_paused = true)]
+async fn a_bundle_send_that_never_answers_is_given_up() {
+    let fx = bundling(&THREE).await;
+    fx.storage.close_gate(Op::Put);
+    let budget = telefs_core::queue::ATTEMPT_BUDGET;
+
+    let reports = tokio::time::timeout(budget * 20, fx.vol.run_uploads(1))
+        .await
+        .expect("the bundle send was never given up")
+        .unwrap();
+
+    assert!(reports.iter().any(|r| r.outcome == UploadOutcome::Failed));
+    assert!(
+        fx.vol.stats().unwrap().queue.pending_bytes + fx.vol.stats().unwrap().queue.failed_bytes
+            > 0
+    );
+}
+
+async fn put_three<S: RemoteStorage>(vol: &Volume<S>) {
+    for (path, byte, len) in THREE {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, &vec![byte; len]).await.unwrap();
+        vol.close(h).unwrap();
+    }
+}
+
+/// A worker cancelled while another bundle is on its way gives up at once and gives its job back.
+#[tokio::test]
+async fn a_cancelled_bundle_worker_returns_and_leaves_no_job_claimed() {
+    let fx = bundling(&THREE).await;
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let first = tokio::spawn(async move { vol.run_uploads(1).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 1).await;
+    fx.put_file("/late", &[4; 100]).await;
+
+    let cancel = CancellationToken::new();
+    let (vol, token) = (fx.vol.clone(), cancel.clone());
+    let second = tokio::spawn(async move { vol.run_uploads_cancellable(1, &token).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("the cancelled worker waited for the other bundle")
+        .unwrap()
+        .unwrap();
+
+    fx.storage.open_gate(Op::Put);
+    first.await.unwrap().unwrap();
+    fx.vol.run_uploads(1).await.unwrap();
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+}
+
+/// Refuses the first send and never answers a lookup.
+#[derive(Default)]
+struct SilentLookup {
+    inner: MemoryStorage,
+    asked: AtomicBool,
+}
+
+impl RemoteStorage for SilentLookup {
+    fn same_destination(&self, _a: Option<&str>, _b: Option<&str>) -> bool {
+        true
+    }
+
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, telefs_core::error::StorageError> {
+        self.inner.put_part(len, data).await
+    }
+
+    async fn resolve_part_upload(
+        &self,
+        _id: UploadId,
+    ) -> Result<Option<RemoteRef>, telefs_core::error::StorageError> {
+        self.asked.store(true, Ordering::SeqCst);
+        std::future::pending().await
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, telefs_core::error::StorageError> {
+        self.inner.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, r: &RemoteRef) -> Result<(), telefs_core::error::StorageError> {
+        self.inner.delete(r).await
+    }
+}
+
+/// A volume with a journaled bundle whose lookup will never answer.
+async fn with_a_silent_lookup(dir: &std::path::Path) -> (Volume<SilentLookup>, Arc<SilentLookup>) {
+    let storage = Arc::new(SilentLookup::default());
+    let vol = Volume::open(dir, storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    storage.inner.fail_next(Op::Put, 1, Fault::Transient);
+    put_three(&vol).await;
+    (vol, storage)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bundle_lookup_that_never_answers_is_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vol, _) = with_a_silent_lookup(dir.path()).await;
+    let budget = telefs_core::queue::ATTEMPT_BUDGET;
+
+    tokio::time::timeout(budget * 40, vol.run_uploads(1))
+        .await
+        .expect("the lookup was never given up")
+        .unwrap();
+
+    assert!(vol.stats().unwrap().queue.failed > 0);
+}
+
+#[tokio::test]
+async fn cancelling_stops_waiting_for_a_bundle_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vol, storage) = with_a_silent_lookup(dir.path()).await;
+    let cancel = CancellationToken::new();
+    let (worker, token) = (vol.clone(), cancel.clone());
+    let run = tokio::spawn(async move { worker.run_uploads_cancellable(1, &token).await });
+    wait_until(|| storage.asked.load(Ordering::SeqCst)).await;
+    cancel.cancel();
+
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the cancelled worker waited for the lookup")
+        .unwrap()
+        .unwrap();
+    // nothing stayed claimed: the queue still holds all three
+    assert_eq!(vol.stats().unwrap().queue.queued, 3);
+}
+
+/// Each sealed member is longer than its plaintext: the document must still fit the remote.
+#[tokio::test]
+async fn an_encrypted_bundle_stays_within_the_largest_part() {
+    const MAX: u64 = 64 << 10;
+    let keys = telefs_core::crypto::MemoryKeyStore::new();
+    let kdf = telefs_core::crypto::KdfParams {
+        memory_kib: 8,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let key = create_key(&keys, "password1", kdf).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    storage.set_max_part_size(MAX);
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.block_size = 4096;
+    let vol = Volume::open_encrypted(dir.path(), storage, cfg, &key).unwrap();
+    vol.set_bundle_limit(MIB);
+    for i in 0..200 {
+        let h = vol.create(&format!("/f{i}")).unwrap();
+        vol.write(h, 0, &[7; 1000]).await.unwrap();
+        vol.close(h).unwrap();
+    }
+
+    vol.run_uploads(1).await.unwrap();
+
+    let db = rusqlite::Connection::open(dir.path().join("catalog.db")).unwrap();
+    let largest: i64 = db
+        .query_row(
+            "SELECT MAX(ref_offset + len + overhead) FROM parts",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(largest as u64 <= MAX, "a document of {largest} bytes");
+}
+
+/// A copy of a bundled file points at the same member, not at the start of the document.
+#[tokio::test]
+async fn copies_of_bundled_files_reference_their_member_and_send_nothing() {
+    let mut fx = bundling(&THREE).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    let copies = [("/b2", 2, 500), ("/c2", 3, 700)];
+    fill(&fx, &copies).await;
+
+    fx.vol.run_uploads(1).await.unwrap();
+
+    assert_eq!(fx.storage.calls(Op::Put), 1, "a copy was sent again");
+    assert_reads(&mut fx, &copies).await;
+}
+
+#[tokio::test]
+async fn a_paused_file_stays_out_of_the_bundle_until_resumed() {
+    let mut fx = bundling(&THREE).await;
+    let paused = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|f| f.path == "/b")
+        .unwrap();
+    let pause = |on| {
+        fx.vol
+            .set_upload_paused("/b", paused.node, paused.publication_id, on)
+            .unwrap()
+    };
+    assert!(pause(true));
+
+    fx.vol.run_uploads(1).await.unwrap();
+
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 500);
+    assert!(pause(false));
+    fx.vol.run_uploads(1).await.unwrap();
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_reads(&mut fx, &THREE).await;
+}
+
+/// The eight workers of a drive gather one bundle at a time instead of claiming a file each.
+#[tokio::test]
+async fn eight_workers_gather_small_files_into_one_bundle() {
+    let fx = bundling(&[]).await;
+    for i in 0..40 {
+        fx.put_file(&format!("/s{i}"), &[1; 100]).await;
+    }
+    fx.vol.run_uploads(8).await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+}

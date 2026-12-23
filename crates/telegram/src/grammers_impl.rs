@@ -1566,7 +1566,6 @@ impl Transport for GrammersTransport {
     ) -> TgResult<()> {
         // A throttled or failing upload sender is parked, concurrency is cut, and this chunk is
         // retried on the next free connection. The main connection's errors reach the caller.
-        let mut started = crate::lanes::now();
         let ok = loop {
             // A flood wait pauses every connection: until it is over nothing is sent, and the
             // caller gets the wait that remains.
@@ -1582,6 +1581,8 @@ impl Transport for GrammersTransport {
                 .await;
             let _probe = probe;
             let (lane, client) = self.upload_client(planned);
+            // after the wait for a connection: queue time is not transfer time
+            let started = crate::lanes::now();
             let chunk = UploadChunk {
                 file_id,
                 part,
@@ -1658,7 +1659,6 @@ impl Transport for GrammersTransport {
                     if let Some(error) = upload_error_to_return(rebuild_error, terminal, flood) {
                         return Err(error);
                     }
-                    started = crate::lanes::now();
                 }
             }
         };
@@ -1946,6 +1946,23 @@ impl Transport for GrammersTransport {
         offset: u64,
         limit: u32,
     ) -> TgResult<Vec<u8>> {
+        let mut output = vec![0; limit as usize];
+        let copied = self
+            .get_file_into(doc, dc, offset, limit, 0, &mut output)
+            .await?;
+        output.truncate(copied);
+        Ok(output)
+    }
+
+    async fn get_file_into(
+        &self,
+        doc: &DocRef,
+        dc: Option<i32>,
+        offset: u64,
+        limit: u32,
+        skip: usize,
+        output: &mut [u8],
+    ) -> TgResult<usize> {
         let req = tl::functions::upload::GetFile {
             precise: false,
             cdn_supported: false, // a CDN redirect is only possible when we opt in
@@ -1965,7 +1982,12 @@ impl Transport for GrammersTransport {
             .await
             .map_err(map_err)?
         {
-            tl::enums::upload::File::File(f) => Ok(f.bytes),
+            tl::enums::upload::File::File(f) => {
+                let start = skip.min(f.bytes.len());
+                let copied = output.len().min(f.bytes.len() - start);
+                output[..copied].copy_from_slice(&f.bytes[start..start + copied]);
+                Ok(copied)
+            }
             tl::enums::upload::File::CdnRedirect(_) => Err(other("unexpected CDN redirect")),
         }
     }

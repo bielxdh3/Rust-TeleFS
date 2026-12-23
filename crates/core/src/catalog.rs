@@ -363,6 +363,16 @@ impl Catalog {
         Self { db }
     }
 
+    /// Total size of the live files (confirmed or still pending upload), from a counter the
+    /// database keeps; it never walks the nodes.
+    pub fn used_bytes(&self) -> Result<u64> {
+        self.db.with(|c| {
+            let bytes: i64 =
+                c.query_row("SELECT bytes FROM usage WHERE id = 1", [], |r| r.get(0))?;
+            Ok(bytes as u64)
+        })
+    }
+
     pub fn get(&self, id: NodeId) -> Result<Node> {
         self.db.read(|c| get(c, id))
     }
