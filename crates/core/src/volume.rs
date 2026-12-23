@@ -397,6 +397,12 @@ struct Inner<S> {
     remote: Semaphore,
     /// Number of concurrent remote part calls, kept separate so small parts can fill lanes.
     upload_slots: Semaphore,
+    /// Bundle preparation and publication slots; unlike a lock, these let bundles overlap.
+    bundle_slots: Semaphore,
+    /// Number of permits maintenance paths reserve to exclude all active bundle jobs.
+    bundle_slot_count: u32,
+    /// Destinations with a bundle worker gathering or publishing files.
+    bundle_destinations: Arc<Mutex<Vec<Option<String>>>>,
     /// Bytes of remote part uploads in flight, apart from `remote`.
     upload_bytes: UploadBytes,
     /// Largest file that is packed with others into one document; 0 = never.
@@ -405,8 +411,11 @@ struct Inner<S> {
     bundle_wait_ms: AtomicU64,
     /// Woken when a file is paused: a bundle on its way holding it is stopped.
     paused: tokio::sync::Notify,
-    /// One bundle is sent or settled at a time, which bounds its memory to one part.
-    bundling: tokio::sync::Mutex<()>,
+    /// Prevent recovery from treating a bundle journal as abandoned while it is active.
+    active_bundle_ids: Mutex<HashSet<UploadId>>,
+    /// Prevent two workers from reconciling the same journal at once.
+    settling_bundle_ids: Mutex<HashSet<UploadId>>,
+    bundle_settled: tokio::sync::Notify,
     /// Shared documents whose bytes did not match on download: left alone until restart.
     damaged_documents: Mutex<HashSet<String>>,
     /// Maximum part writers this backend's chunk window can feed at once.
@@ -524,6 +533,23 @@ type Hook = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 pub struct Volume<S> {
     inner: Arc<Inner<S>>,
+}
+
+struct BundleDestinationGuard {
+    active: Arc<Mutex<Vec<Option<String>>>>,
+    namespace: Option<String>,
+}
+
+impl Drop for BundleDestinationGuard {
+    fn drop(&mut self) {
+        let mut active = lock(&self.active);
+        if let Some(index) = active
+            .iter()
+            .position(|namespace| namespace == &self.namespace)
+        {
+            active.remove(index);
+        }
+    }
 }
 
 impl<S> Clone for Volume<S> {
@@ -733,11 +759,16 @@ impl<S: RemoteStorage> Volume<S> {
                 storage,
                 remote: Semaphore::new(max_remote_concurrency),
                 upload_slots: Semaphore::new(max_remote_concurrency),
+                bundle_slots: Semaphore::new(max_remote_concurrency),
+                bundle_slot_count: max_remote_concurrency as u32,
+                bundle_destinations: Arc::new(Mutex::default()),
                 upload_bytes: UploadBytes::new(max_upload_bytes),
                 bundle_limit: AtomicU64::new(0),
                 bundle_wait_ms: AtomicU64::new(0),
                 paused: tokio::sync::Notify::new(),
-                bundling: tokio::sync::Mutex::default(),
+                active_bundle_ids: Mutex::default(),
+                settling_bundle_ids: Mutex::default(),
+                bundle_settled: tokio::sync::Notify::new(),
                 damaged_documents: Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
@@ -1759,6 +1790,50 @@ impl<S: RemoteStorage> Volume<S> {
             .await
     }
 
+    fn try_bundle_destination(&self, namespace: Option<String>) -> Option<BundleDestinationGuard> {
+        let mut active = lock(&self.inner.bundle_destinations);
+        if active.iter().any(|destination| {
+            self.inner
+                .storage
+                .same_destination(destination.as_deref(), namespace.as_deref())
+        }) {
+            return None;
+        }
+        active.push(namespace.clone());
+        Some(BundleDestinationGuard {
+            active: self.inner.bundle_destinations.clone(),
+            namespace,
+        })
+    }
+
+    fn claim_bundle(
+        &self,
+        limit: u64,
+        max_size: u64,
+    ) -> Result<Option<(NodeId, u64, BundleDestinationGuard)>> {
+        if limit == 0 {
+            return Ok(None);
+        }
+        for id in self.inner.queue.due_small(limit, bundle::CANDIDATES)? {
+            let node = match self.inner.catalog.get(id) {
+                Ok(node) => node,
+                Err(CoreError::NotFound) => continue,
+                Err(e) => return Err(e),
+            };
+            if node.size > max_size {
+                continue;
+            }
+            let namespace = upload_namespace(&self.inner.catalog, &node)?;
+            let Some(destination) = self.try_bundle_destination(namespace) else {
+                continue;
+            };
+            if self.inner.queue.claim(id)? {
+                return Ok(Some((id, node.size, destination)));
+            }
+        }
+        Ok(None)
+    }
+
     /// Like [`Volume::run_uploads`]; cancelling `token` stops claiming and requeues active jobs
     /// between remote parts after recording any part already in flight.
     pub async fn run_uploads_cancellable(
@@ -1779,8 +1854,6 @@ impl<S: RemoteStorage> Volume<S> {
         };
         let mut set = JoinSet::new();
         let mut large = 0;
-        // Only one worker gathers small files: more would each claim one and wait for the lock.
-        let mut bundling = false;
         let mut all = Vec::new();
         loop {
             while set.len() < workers.max(1) && !token.is_cancelled() {
@@ -1789,19 +1862,26 @@ impl<S: RemoteStorage> Volume<S> {
                 } else {
                     window_filling
                 };
-                let above = if bundling {
-                    Some(self.inner.bundle_limit.load(Ordering::SeqCst))
+                let bundle_limit = self
+                    .inner
+                    .bundle_limit
+                    .load(Ordering::SeqCst)
+                    .min(self.part_geometry().2);
+                let (node, size, destination) = if let Some((node, size, destination)) =
+                    self.claim_bundle(bundle_limit, max_size)?
+                {
+                    (node, size, Some(destination))
                 } else {
-                    None
-                };
-                let Some((node, size)) = self.inner.queue.claim_next_between(above, max_size)?
-                else {
-                    break;
+                    let above = (bundle_limit > 0).then_some(bundle_limit);
+                    let Some((node, size)) =
+                        self.inner.queue.claim_next_between(above, max_size)?
+                    else {
+                        break;
+                    };
+                    (node, size, None)
                 };
                 let is_large = size > window_filling;
                 large += usize::from(is_large);
-                let is_bundle = self.bundles(node)?;
-                bundling |= is_bundle;
                 let claim = Claim {
                     vol: self.clone(),
                     node,
@@ -1811,8 +1891,8 @@ impl<S: RemoteStorage> Volume<S> {
                 set.spawn(async move {
                     // the whole guard: capturing only its fields would copy `settled`
                     let mut claim = claim;
-                    let reports = if is_bundle {
-                        claim.vol.upload_bundle(node, &token).await
+                    let reports = if let Some(destination) = destination {
+                        claim.vol.upload_bundle(node, &token, destination).await
                     } else {
                         claim
                             .vol
@@ -1821,7 +1901,7 @@ impl<S: RemoteStorage> Volume<S> {
                             .map(|r| vec![r])
                     };
                     claim.settled = reports.is_ok();
-                    (is_large, is_bundle, reports)
+                    (is_large, reports)
                 });
             }
             if set.is_empty() {
@@ -1830,10 +1910,8 @@ impl<S: RemoteStorage> Volume<S> {
             // Also wake without a finished job: files queued meanwhile take the free slots.
             tokio::select! {
                 Some(done) = set.join_next() => {
-                    let (was_large, was_bundle, reports) =
-                        done.map_err(|_| CoreError::Cancelled)?;
+                    let (was_large, reports) = done.map_err(|_| CoreError::Cancelled)?;
                     large -= usize::from(was_large);
-                    bundling &= !was_bundle;
                     all.extend(reports?);
                 }
                 () = tokio::time::sleep(QUEUE_POLL) => {}
@@ -2695,7 +2773,11 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn process_deletions(&self, limit: usize) -> Result<usize> {
         self.reconcile_pending_attempts(limit.max(1)).await?;
         // a bundle nobody will send again still has to be found, to collect its document
-        if let Ok(_alone) = self.inner.bundling.try_lock() {
+        if let Ok(_alone) = self
+            .inner
+            .bundle_slots
+            .try_acquire_many(self.inner.bundle_slot_count)
+        {
             match tokio::time::timeout(ATTEMPT_BUDGET, self.settle_bundles()).await {
                 // no answer in time: a later pass asks again
                 Err(_) => {}

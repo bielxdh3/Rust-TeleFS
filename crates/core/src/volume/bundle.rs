@@ -20,7 +20,7 @@ const ALIVE: &str = "p.state = 'live' AND NOT EXISTS (
 /// Most times a small group waits for more files, however steadily they keep coming.
 const MAX_WAITS: u32 = 5;
 /// Due small jobs looked at for one bundle; those of other folders are left for theirs.
-const CANDIDATES: usize = 4 * MAX_MEMBERS;
+pub(super) const CANDIDATES: usize = 4 * MAX_MEMBERS;
 
 struct Member {
     node: NodeId,
@@ -67,8 +67,45 @@ impl Drop for Claims<'_> {
     }
 }
 
-/// What a worker found to do once it holds the bundle lock.
-enum Gathered<'a> {
+struct BundleIdGuard<'a> {
+    ids: &'a Mutex<HashSet<UploadId>>,
+    id: UploadId,
+    changed: Option<&'a tokio::sync::Notify>,
+}
+
+impl<'a> BundleIdGuard<'a> {
+    fn claim(ids: &'a Mutex<HashSet<UploadId>>, id: UploadId) -> Option<Self> {
+        lock(ids).insert(id).then_some(Self {
+            ids,
+            id,
+            changed: None,
+        })
+    }
+
+    fn claim_settlement(
+        ids: &'a Mutex<HashSet<UploadId>>,
+        changed: &'a tokio::sync::Notify,
+        id: UploadId,
+    ) -> Option<Self> {
+        lock(ids).insert(id).then_some(Self {
+            ids,
+            id,
+            changed: Some(changed),
+        })
+    }
+}
+
+impl Drop for BundleIdGuard<'_> {
+    fn drop(&mut self) {
+        lock(self.ids).remove(&self.id);
+        if let Some(changed) = self.changed {
+            changed.notify_waiters();
+        }
+    }
+}
+
+/// What a worker found after gathering its bundle members.
+enum Gathered {
     Nothing,
     /// One file, for the ordinary path.
     Alone(NodeId),
@@ -78,7 +115,6 @@ enum Gathered<'a> {
         data: Vec<u8>,
         /// The RAM budget charge for `data`.
         _charged: Vec<RamBudgetReservation>,
-        _lock: tokio::sync::MutexGuard<'a, ()>,
     },
 }
 
@@ -145,12 +181,18 @@ impl<S: RemoteStorage> Volume<S> {
         if token.is_cancelled() {
             return Ok(None);
         }
-        let Some(node) = self.inner.queue.claim_next()? else {
+        let limit = self
+            .inner
+            .bundle_limit
+            .load(Ordering::SeqCst)
+            .min(self.part_geometry().2);
+        if let Some((node, _, destination)) = self.claim_bundle(limit, u64::MAX)? {
+            return self.upload_bundle(node, token, destination).await.map(Some);
+        }
+        let above = (limit > 0).then_some(limit);
+        let Some((node, _)) = self.inner.queue.claim_next_between(above, u64::MAX)? else {
             return Ok(None);
         };
-        if self.bundles(node)? {
-            return self.upload_bundle(node, token).await.map(Some);
-        }
         Ok(Some(vec![self.upload_claimed(node, token).await?]))
     }
 
@@ -170,22 +212,28 @@ impl<S: RemoteStorage> Volume<S> {
         &self,
         first: NodeId,
         token: &CancellationToken,
+        _destination: BundleDestinationGuard,
     ) -> Result<Vec<UploadReport>> {
         let mut claims = Claims {
             queue: &self.inner.queue,
             open: vec![first],
         };
         let mut reports = Vec::new();
-        // waiting for the lock, the remote's answer and the reads: all can be given up
+        // waiting for a bundle slot, the remote's answer and the reads can be given up
         let gathered = tokio::select! {
             biased;
             () = token.cancelled() => None,
             gathered = tokio::time::timeout(
                 ATTEMPT_BUDGET,
-                self.gather_bundle(first, &mut claims, &mut reports),
+                async {
+                    let slot = self.inner.bundle_slots.acquire().await
+                        .map_err(|_| CoreError::Cancelled)?;
+                    let gathered = self.gather_bundle(first, &mut claims, &mut reports).await?;
+                    Ok::<_, CoreError>((slot, gathered))
+                },
             ) => Some(gathered),
         };
-        let gathered = match gathered {
+        let (slot, gathered) = match gathered {
             None => {
                 reports.extend(claims.open.iter().map(|&node| UploadReport {
                     node,
@@ -203,8 +251,9 @@ impl<S: RemoteStorage> Volume<S> {
             Some(Ok(gathered)) => gathered?,
         };
         match gathered {
-            Gathered::Nothing => {}
+            Gathered::Nothing => drop(slot),
             Gathered::Alone(id) => {
+                drop(slot);
                 claims.end(id);
                 reports.push(self.upload_claimed(id, token).await?);
             }
@@ -213,10 +262,10 @@ impl<S: RemoteStorage> Volume<S> {
                 members,
                 data,
                 _charged,
-                _lock,
             } => {
                 self.send_bundle(namespace, members, data, token, &mut reports)
                     .await?;
+                drop(slot);
                 claims.open.clear();
             }
         }
@@ -230,8 +279,7 @@ impl<S: RemoteStorage> Volume<S> {
         first: NodeId,
         claims: &mut Claims<'_>,
         reports: &mut Vec<UploadReport>,
-    ) -> Result<Gathered<'_>> {
-        let lock = self.inner.bundling.lock().await;
+    ) -> Result<Gathered> {
         if let Err(e) = self.settle_bundles().await {
             claims.end(first);
             reports.push(self.finish_attempt(first, Err(e))?);
@@ -332,7 +380,6 @@ impl<S: RemoteStorage> Volume<S> {
                 members,
                 data,
                 _charged: charged,
-                _lock: lock,
             },
         })
     }
@@ -481,6 +528,8 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(());
         };
         let upload_id = UploadId::new_random()?;
+        let _active = BundleIdGuard::claim(&self.inner.active_bundle_ids, upload_id)
+            .ok_or_else(|| CoreError::Integrity("duplicate active bundle identity".into()))?;
         self.inner.db.tx_durable(|c| {
             let mut st = c.prepare(
                 "INSERT INTO bundle_members(upload_id, node, version, publication_id, ref_offset,
@@ -668,32 +717,54 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Ask the remote about journaled bundles: adopt what it holds, forget what it does not.
-    /// Only the holder of `bundling` may call this.
     pub(super) async fn settle_bundles(&self) -> Result<()> {
-        let journaled: Vec<Vec<u8>> = self.inner.db.with(|c| {
-            let mut st = c.prepare("SELECT DISTINCT upload_id FROM bundle_members")?;
-            let rows = st.query_map([], |r| r.get(0))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })?;
-        for raw in journaled {
-            let upload_id = UploadId::from_bytes(&raw)
-                .ok_or_else(|| CoreError::Integrity("invalid bundle identity".into()))?;
-            let remote = match self.inner.storage.settle_part_upload(upload_id).await {
-                Ok(remote) => remote,
-                Err(e) if e.transient => return Err(e.into()),
-                // a backend that cannot look uploads up sends again
-                Err(_) => None,
-            };
-            if let Some(remote) = remote {
-                self.adopt_bundle(upload_id, &remote).await?;
-            } else {
-                self.inner.db.tx(|c| {
-                    c.execute("DELETE FROM bundle_members WHERE upload_id = ?1", [&raw])?;
-                    Ok(())
-                })?;
+        loop {
+            let settled = self.inner.bundle_settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            let journaled: Vec<Vec<u8>> = self.inner.db.with(|c| {
+                let mut st = c.prepare("SELECT DISTINCT upload_id FROM bundle_members")?;
+                let rows = st.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })?;
+            let mut wait_for_settlement = false;
+            for raw in journaled {
+                let upload_id = UploadId::from_bytes(&raw)
+                    .ok_or_else(|| CoreError::Integrity("invalid bundle identity".into()))?;
+                // A live send still owns its journal; it will be reconciled after its outcome.
+                if lock(&self.inner.active_bundle_ids).contains(&upload_id) {
+                    continue;
+                }
+                let Some(_settling) = BundleIdGuard::claim_settlement(
+                    &self.inner.settling_bundle_ids,
+                    &self.inner.bundle_settled,
+                    upload_id,
+                ) else {
+                    // Another worker is resolving this id; retry after it notifies us.
+                    wait_for_settlement = true;
+                    continue;
+                };
+                let remote = match self.inner.storage.settle_part_upload(upload_id).await {
+                    Ok(remote) => remote,
+                    Err(e) if e.transient => return Err(e.into()),
+                    // a backend that cannot look uploads up sends again
+                    Err(_) => None,
+                };
+                if let Some(remote) = remote {
+                    self.adopt_bundle(upload_id, &remote).await?;
+                } else {
+                    self.inner.db.tx(|c| {
+                        c.execute("DELETE FROM bundle_members WHERE upload_id = ?1", [&raw])?;
+                        Ok(())
+                    })?;
+                }
             }
+            if wait_for_settlement {
+                settled.await;
+                continue;
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
     async fn adopt_bundle(&self, upload_id: UploadId, remote: &RemoteRef) -> Result<()> {
@@ -817,7 +888,11 @@ impl<S: RemoteStorage> Volume<S> {
         if self.inner.bundle_limit.load(Ordering::SeqCst) == 0 {
             return Ok(());
         }
-        let Ok(_alone) = self.inner.bundling.try_lock() else {
+        let Ok(_alone) = self
+            .inner
+            .bundle_slots
+            .try_acquire_many(self.inner.bundle_slot_count)
+        else {
             return Ok(());
         };
         // Other PCs refer to synced documents; enrollment protects the gap before the first

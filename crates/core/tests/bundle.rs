@@ -673,6 +673,93 @@ async fn eight_workers_gather_small_files_into_one_bundle() {
     assert_eq!(fx.storage.calls(Op::Put), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grouping_keeps_eight_publications_in_flight_and_improves_fake_transport_time() {
+    let mut measurements = Vec::new();
+    let latency = Duration::from_secs(1);
+
+    for grouping in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(PerFolder::default());
+        storage.0.set_latency(latency);
+        let mut cfg = config(32 * MIB, 1 << 30);
+        cfg.max_remote_concurrency = 8;
+        let vol = Volume::open(dir.path(), storage.clone(), cfg).unwrap();
+        vol.set_bundle_wait(Duration::ZERO);
+        if grouping {
+            vol.set_bundle_limit(MIB);
+        }
+
+        for folder in 0..8 {
+            vol.mkdir(&format!("/folder-{folder}")).unwrap();
+        }
+        // Queue one member per destination first, so eight workers can gather eight bundles.
+        for member in 0..2 {
+            for folder in 0..8 {
+                let path = format!("/folder-{folder}/file-{member}");
+                let data = vec![(folder * 2 + member) as u8; 1024];
+                let h = vol.create(&path).unwrap();
+                vol.write(h, 0, &data).await.unwrap();
+                vol.close(h).unwrap();
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let upload = {
+            let vol = vol.clone();
+            tokio::spawn(async move { vol.run_uploads(8).await })
+        };
+        let reached_eight = tokio::time::timeout(Duration::from_secs(10), async {
+            while storage.0.max_in_flight(Op::Put) < 8 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let peak = storage.0.max_in_flight(Op::Put);
+        let journaled = if grouping && reached_eight {
+            let db = rusqlite::Connection::open(dir.path().join("catalog.db")).unwrap();
+            db.query_row("SELECT COUNT(*) FROM bundle_members", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        } else {
+            0
+        };
+        let reports = upload.await.unwrap().unwrap();
+        let elapsed = started.elapsed();
+        let sends = storage.0.calls(Op::Put);
+
+        assert_eq!(reports.len(), 16);
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.outcome == UploadOutcome::Confirmed),
+            "{reports:?}"
+        );
+        assert_eq!(sends, if grouping { 8 } else { 16 });
+        assert_eq!(peak, 8, "grouping={grouping} used only {peak} remote slots");
+        if grouping {
+            assert_eq!(
+                journaled, 16,
+                "a concurrent bundle send lost its recovery journal"
+            );
+        }
+        measurements.push((elapsed, sends, peak));
+    }
+
+    let (off_elapsed, off_sends, off_peak) = measurements[0];
+    let (on_elapsed, on_sends, on_peak) = measurements[1];
+    eprintln!(
+        "same 16-file set, fake transport latency {latency:?}/PUT: grouping off {off_sends} PUTs in {off_elapsed:?} (peak {off_peak}); on {on_sends} PUTs in {on_elapsed:?} (peak {on_peak}); speedup {:.2}x",
+        off_elapsed.as_secs_f64() / on_elapsed.as_secs_f64()
+    );
+    assert!(
+        on_elapsed < off_elapsed,
+        "grouping did not improve this controlled fake-transport workload"
+    );
+}
+
 /// The bundle buffer is part of the RAM write buffer: writers leave a share of it free, and a
 /// bundle is never larger than that share.
 #[tokio::test]
