@@ -17,6 +17,8 @@ pub struct RamBudget {
     used: AtomicU64,
     staging_used: AtomicU64,
     upload_headroom: u64,
+    /// Largest bundle buffer to keep room for; 0 without bundling.
+    bundle_max: AtomicU64,
     peak_upload_used: AtomicU64,
     released: watch::Sender<u64>,
 }
@@ -36,6 +38,7 @@ impl RamBudget {
             used: AtomicU64::new(0),
             staging_used: AtomicU64::new(0),
             upload_headroom,
+            bundle_max: AtomicU64::new(0),
             peak_upload_used: AtomicU64::new(0),
             released,
         })
@@ -62,7 +65,19 @@ impl RamBudget {
 
     /// The portion of the aggregate budget reserved for dirty write blocks.
     pub fn staging_limit(&self) -> u64 {
-        self.staging_limit.load(Ordering::Acquire)
+        self.staging_limit.load(Ordering::Acquire) - self.bundle_share()
+    }
+
+    /// Keep room for a bundle buffer of up to `max` bytes inside the write buffer.
+    pub(crate) fn set_bundle_max(&self, max: u64) {
+        self.bundle_max.store(max, Ordering::Release);
+    }
+
+    /// What writers leave free so that small files can be copied into a bundle even when the
+    /// buffer is full of them: at most an eighth of the buffer.
+    pub(crate) fn bundle_share(&self) -> u64 {
+        let buffer = self.staging_limit.load(Ordering::Acquire);
+        self.bundle_max.load(Ordering::Acquire).min(buffer / 8)
     }
 
     /// All charged RAM, including dirty staging and transient upload payloads.

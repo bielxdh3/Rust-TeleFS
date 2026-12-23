@@ -6,6 +6,7 @@
 //! until the part row is committed.
 
 use super::*;
+use crate::cache::RamBudgetReservation;
 use crate::queue::JobState;
 use tokio::io::AsyncReadExt;
 
@@ -68,6 +69,8 @@ enum Gathered<'a> {
         namespace: Option<String>,
         members: Vec<Member>,
         data: Vec<u8>,
+        /// The RAM budget charge for `data`.
+        _charged: Vec<RamBudgetReservation>,
         _lock: tokio::sync::MutexGuard<'a, ()>,
     },
 }
@@ -85,6 +88,13 @@ impl<S: RemoteStorage> Volume<S> {
     /// Pack files of up to `limit` bytes into shared documents (0 turns it off).
     pub fn set_bundle_limit(&self, limit: u64) {
         self.inner.bundle_limit.store(limit, Ordering::SeqCst);
+        if let Some(budget) = &self.inner.cfg.ram_budget {
+            budget.set_bundle_max(if limit == 0 {
+                0
+            } else {
+                self.part_geometry().2
+            });
+        }
     }
 
     /// Upload the next due job, together with other small ones when bundling is on.
@@ -162,6 +172,7 @@ impl<S: RemoteStorage> Volume<S> {
                 namespace,
                 members,
                 data,
+                _charged,
                 _lock,
             } => {
                 self.send_bundle(namespace, members, data, token, &mut reports)
@@ -203,7 +214,14 @@ impl<S: RemoteStorage> Volume<S> {
         let (overhead, block_size, room) = self.part_geometry();
         // what the remote receives is longer than the files when they are sealed
         let stored = |len: u64| len + len.div_ceil(block_size) * overhead;
-        let largest = self.inner.storage.max_part_size();
+        // the buffer is charged to the RAM budget, which writers leave a share of free for it
+        let budget = self.inner.cfg.ram_budget.as_ref();
+        let largest = self
+            .inner
+            .storage
+            .max_part_size()
+            .min(budget.map_or(u64::MAX, |b| b.bundle_share()));
+        let mut charged = Vec::new();
         let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
         let namespace = upload_namespace(&self.inner.catalog, &self.inner.catalog.get(first)?)?;
         let mut members: Vec<Member> = Vec::new();
@@ -230,6 +248,19 @@ impl<S: RemoteStorage> Volume<S> {
                     continue;
                 }
                 claims.open.push(id);
+            }
+            if let Some(budget) = budget {
+                let size = stored(self.inner.catalog.get(id).map_or(0, |n| n.size));
+                match budget.try_reserve_owned(size) {
+                    Some(charge) if size <= largest => charged.push(charge),
+                    // no room to copy it: the ordinary path streams it
+                    _ if id == first => return Ok(Gathered::Alone(id)),
+                    _ => {
+                        claims.end(id);
+                        self.inner.queue.requeue(id)?;
+                        break;
+                    }
+                }
             }
             match self.prepare_member(id, &mut data).await {
                 Ok(Prepared::Member(member)) => {
@@ -259,6 +290,7 @@ impl<S: RemoteStorage> Volume<S> {
                 namespace,
                 members,
                 data,
+                _charged: charged,
                 _lock: lock,
             },
         })

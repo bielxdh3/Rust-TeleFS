@@ -665,3 +665,60 @@ async fn eight_workers_gather_small_files_into_one_bundle() {
     fx.vol.run_uploads(8).await.unwrap();
     assert_eq!(fx.storage.calls(Op::Put), 1);
 }
+
+/// The bundle buffer is part of the RAM write buffer: writers leave a share of it free, and a
+/// bundle is never larger than that share.
+#[tokio::test]
+async fn a_bundle_buffer_comes_out_of_the_ram_budget() {
+    let budget = telefs_core::cache::RamBudget::new(8 * MIB);
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.memory_staging = true;
+    cfg.staging_limit = Some(8 * MIB);
+    cfg.ram_budget = Some(budget.clone());
+    let mut fx = Fx::with_config(cfg);
+    fx.vol.set_bundle_limit(MIB);
+    assert_eq!(budget.staging_limit(), 7 * MIB, "writers leave an eighth");
+    let files: Vec<String> = (0..40).map(|i| format!("/f{i}")).collect();
+    for (i, path) in files.iter().enumerate() {
+        fx.put_file(path, &[i as u8; 64 << 10]).await;
+    }
+
+    fx.vol.run_uploads(1).await.unwrap();
+
+    let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    let largest: i64 = db
+        .query_row("SELECT MAX(ref_offset + len) FROM parts", [], |r| r.get(0))
+        .unwrap();
+    assert!(largest as u64 <= MIB, "a bundle of {largest} bytes");
+    assert!(fx.storage.calls(Op::Put) < 10);
+    assert_eq!(budget.used(), 0, "every charge is returned");
+    for (i, path) in files.iter().enumerate() {
+        assert_reads(&mut fx, &[(path.as_str(), i as u8, 64 << 10)]).await;
+    }
+
+    fx.vol.set_bundle_limit(0);
+    assert_eq!(budget.staging_limit(), 8 * MIB);
+}
+
+/// A full buffer of small files still goes out in bundles.
+#[tokio::test]
+async fn a_full_shared_ram_budget_still_bundles() {
+    let budget = telefs_core::cache::RamBudget::new(MIB);
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.memory_staging = true;
+    cfg.staging_limit = Some(MIB);
+    cfg.block_size = 4096;
+    cfg.ram_budget = Some(budget);
+    let fx = Fx::with_config(cfg);
+    fx.vol.set_bundle_limit(MIB);
+    for i in 0..600 {
+        let mut content = [7; 4096];
+        content[..2].copy_from_slice(&(i as u16).to_le_bytes());
+        fx.put_file(&format!("/f{i}"), &content).await;
+    }
+    let puts = fx.storage.calls(Op::Put);
+    assert!(
+        puts > 0 && puts <= 40,
+        "{puts} documents for 600 small files"
+    );
+}

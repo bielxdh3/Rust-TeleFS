@@ -95,6 +95,8 @@ The document name and size reveal how much was bundled, not the file names or bo
   file identical to a published part is never put in a bundle.
 - A paused file is left out of bundles.
 - One worker gathers a bundle at a time; the others upload larger files meanwhile.
+- The bundle buffer is charged to the RAM write budget. Writers leave a share of it free for that
+  (one part, at most an eighth of the buffer), which also caps a bundle's size.
 - Sync records must carry `ref_offset` before the sync branch and bundling are combined.
 
 ## Not done yet
@@ -103,7 +105,6 @@ The document name and size reveal how much was bundled, not the file names or bo
   concurrency, pause, retry after unmount), so turning it on needs a decision about them.
 - Compaction (step 4). A mostly dead bundle keeps its whole document.
 - A waiting period before a small bundle is sent.
-- The bundle buffer (at most one part) is not counted in the RAM write budget.
 - Upload progress shows bundle members as queued until the document is confirmed.
 - Speed on a real account has not been measured.
 
