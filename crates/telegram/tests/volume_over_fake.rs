@@ -519,12 +519,11 @@ async fn a_thousand_tiny_files_keep_seven_upload_connections_busy() {
     assert_eq!(volume.stats().unwrap().queue.queued, FILES as u64);
 
     let cancel = CancellationToken::new();
-    let workers: Vec<_> = (0..CONNECTIONS)
-        .map(|_| {
-            let (volume, cancel) = (volume.clone(), cancel.clone());
-            tokio::spawn(async move { volume.process_next_cancellable(&cancel).await })
-        })
-        .collect();
+    // the agent's entry point, so that a scheduler that serializes the files fails here
+    let drain = {
+        let (volume, cancel) = (volume.clone(), cancel.clone());
+        tokio::spawn(async move { volume.run_uploads_cancellable(CONNECTIONS, &cancel).await })
+    };
 
     let mut peak_busy_connections = 0;
     let reached_min_connections = tokio::time::timeout(Duration::from_millis(500), async {
@@ -539,9 +538,7 @@ async fn a_thousand_tiny_files_keep_seven_upload_connections_busy() {
     .await
     .is_ok();
     cancel.cancel();
-    for worker in workers {
-        let _ = worker.await;
-    }
+    drain.await.unwrap().unwrap();
 
     assert!(
         reached_min_connections,
