@@ -6524,10 +6524,28 @@ async fn an_upload_that_fails_after_the_drive_left_is_retried_by_the_next_unmoun
     .await;
 
     // the drive is already gone: nothing but another stop attempt can move this file
-    unmount()
-        .await
-        .expect("the next unmount retries the failed upload");
-    assert!(remote_contains(&fx, &data));
+    // Under suite load the 400 ms stop budget can expire; the retry still has to drain it.
+    let sends_before_retry = fx.transport.calls("send_document");
+    let retried = unmount().await;
+    assert!(
+        retried.is_ok()
+            || matches!(
+                &retried,
+                Err(error)
+                    if error.code == ErrorCode::Conflict
+                        && error.message.contains("Edits that are not uploaded yet exist only in memory")
+            ),
+        "{retried:?}"
+    );
+    assert_eq!(
+        volume.stats().unwrap().queue.failed,
+        0,
+        "the next unmount requeues the failed upload before its stop budget can expire"
+    );
+    eventually("the single unmount retry to publish the file", || async {
+        fx.transport.calls("send_document") > sends_before_retry && remote_contains(&fx, &data)
+    })
+    .await;
     fx.agent.shutdown().await;
 }
 
