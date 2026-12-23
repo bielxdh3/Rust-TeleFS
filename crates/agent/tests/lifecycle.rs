@@ -7142,3 +7142,59 @@ async fn a_mount_is_refused_while_a_timed_out_stop_is_still_ending_the_tasks() {
     mount(&fx.agent, &d.id).await;
     fx.agent.shutdown().await;
 }
+
+/// Regression: a refused unmount says to keep TeleFS open until the edits are uploaded, so they
+/// must go on uploading without another unmount, also the files no uploader had started yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_keep_uploading_after_a_refused_unmount() {
+    // The drive's own uploader never wakes: the refusal comes from the stop's upload wait.
+    refused_unmount_then_uploads(Duration::from_secs(3600), "only in memory").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_keep_uploading_after_a_timed_out_unmount() {
+    // The drive's own uploader is inside a held upload and cannot end within the budget.
+    refused_unmount_then_uploads(fast().tick, "in progress").await;
+}
+
+async fn refused_unmount_then_uploads(tick: Duration, refusal: &str) {
+    let fx = fixture_with_write_settings(
+        Timings {
+            tick,
+            ..short_stop()
+        },
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Refused unmount", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    for i in 0..40u8 {
+        write_file(&volume, &format!("/{i}.bin"), &[i; 4096]).await;
+    }
+    // let an uploader that does wake reach the held call
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let refused = fx
+        .agent
+        .handle(RequestBody::Unmount {
+            drive: drive.id.clone(),
+        })
+        .await
+        .expect_err("the uploads are still held");
+    assert!(refused.message.contains(refusal), "{refused:?}");
+
+    release_uploads(&fx.transport);
+    eventually("every edit to be uploaded", || async {
+        volume.ram_only_uploads().unwrap().0 == 0
+    })
+    .await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    fx.agent.shutdown().await;
+}
