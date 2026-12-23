@@ -324,6 +324,22 @@ pub(super) fn inside(c: &Connection, mut folder: NodeId, id: NodeId) -> Result<b
 
 /// Point node `id` at another PC's parts, as its content version `version`.
 pub(super) fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncContent) -> Result<()> {
+    let mut offset = 0u64;
+    for (idx, part) in content.parts.iter().enumerate() {
+        if part.idx as usize != idx || part.offset != offset || part.len == 0 {
+            return Err(CoreError::Integrity(
+                "sync parts do not cover the file".into(),
+            ));
+        }
+        offset = offset.checked_add(part.len).ok_or_else(|| {
+            CoreError::Integrity("sync parts exceed the supported file size".into())
+        })?;
+    }
+    if offset != content.size {
+        return Err(CoreError::Integrity(
+            "sync parts do not cover the file".into(),
+        ));
+    }
     c.execute(
         "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
         (id as i64, next_retention_timestamp_tx(c)?),
