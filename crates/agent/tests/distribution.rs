@@ -236,6 +236,39 @@ fn a_new_installer_replaces_the_ones_left_in_temp() {
 }
 
 #[test]
+fn a_second_preparation_keeps_the_installer_the_first_one_delivered() {
+    let installer = b"verified test installer";
+    let name = "TeleFS-Setup-x64-1.0.2-unsigned.exe";
+    let checksum = format!("{} *{name}\n", sha256_hex(installer));
+    let http = release_http("1.0.2", Some(&checksum), Some(installer));
+    let temp = tempfile::tempdir().unwrap();
+    let prepare =
+        || prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path(), far_off()).unwrap();
+
+    let first = prepare();
+    // one of this agent's own, delivered long ago
+    let finished = first.with_file_name(format!(
+        "TeleFS-Setup-x64-1.0.1-unsigned-{}-999.exe",
+        std::process::id()
+    ));
+    std::fs::write(&finished, b"old").unwrap();
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&finished)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+
+    let second = prepare();
+
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read(&first).unwrap(), installer);
+    assert_eq!(std::fs::read(&second).unwrap(), installer);
+    assert!(!finished.exists());
+}
+
+#[test]
 fn installer_section_flag_references_follow_their_declarations() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let section_declarations: Vec<_> = installer

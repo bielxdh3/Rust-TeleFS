@@ -346,35 +346,49 @@ pub fn prepare_installer_with(
     in_time()?;
     let updates = temp_dir.join(UPDATES_DIR);
     let path = save_verified_installer(&updates, &release.version_text, &installer, in_time)?;
-    // one installer at a time; earlier releases wrote theirs straight into TEMP
-    remove_old_installers(&updates, &path);
-    remove_old_installers(temp_dir, &path);
+    // earlier releases wrote theirs straight into TEMP
+    remove_finished_installers(&updates);
+    remove_finished_installers(temp_dir);
     Ok(path)
 }
 
-/// Delete the installers earlier preparations left in `dir`. One that is running stays.
-fn remove_old_installers(dir: &Path, keep: &Path) {
+/// How long an installer this process prepared is left for the window to open.
+const DELIVERY_GRACE: Duration = Duration::from_secs(60 * 60);
+
+/// Delete the installers in `dir` that nobody can still be writing or about to open: those of
+/// an earlier agent, and our own once the grace is over. One that is running stays.
+fn remove_finished_installers(dir: &Path) {
+    let ours = std::process::id().to_string();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path != keep
-            && entry
-                .file_name()
-                .to_str()
-                .is_some_and(is_prepared_installer)
-        {
-            let _ = std::fs::remove_file(path);
+        let name = entry.file_name();
+        let Some(process) = name.to_str().and_then(prepared_installer_process) else {
+            continue;
+        };
+        // an unknown age counts as recent
+        let recent = || {
+            entry
+                .metadata()
+                .and_then(|data| data.modified())
+                .map_or(true, |at| {
+                    at.elapsed().map_or(true, |age| age < DELIVERY_GRACE)
+                })
+        };
+        if process != ours || !recent() {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
 
-/// Only the names [`save_verified_installer`] makes: a downloaded release has no `-pid-n` suffix.
-fn is_prepared_installer(name: &str) -> bool {
+/// The process that prepared `name`, for the names [`save_verified_installer`] makes only: a
+/// downloaded release has no `-pid-n` suffix.
+fn prepared_installer_process(name: &str) -> Option<&str> {
     let number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     name.strip_prefix("TeleFS-Setup-x64-")
         .and_then(|rest| rest.strip_suffix(".exe"))
         .and_then(|rest| rest.split_once("-unsigned-"))
         .and_then(|(_, suffix)| suffix.split_once('-'))
-        .is_some_and(|(process, sequence)| number(process) && number(sequence))
+        .filter(|(process, sequence)| number(process) && number(sequence))
+        .map(|(process, _)| process)
 }
 
 fn checksum_for(file: &[u8], expected_name: &str) -> Result<String, String> {
