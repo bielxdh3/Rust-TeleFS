@@ -99,6 +99,9 @@ fn save_imported_chats(path: &Path, chats: &[ImportedChatInfo]) -> Result<(), St
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
+/// How long renaming a mapped channel may take: the folder sync waits for it.
+const CHANNEL_RENAME_DEADLINE: Duration = Duration::from_secs(30);
+
 fn document_category(name: &str, mime_type: Option<&str>) -> &'static str {
     let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let extension = leaf
@@ -2751,7 +2754,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 let renamed = tokio::select! {
                                     biased;
                                     () = c.cancelled() => return,
-                                    result = transport.set_title(route.channel, &current_name) => result,
+                                    result = tokio::time::timeout(
+                                        CHANNEL_RENAME_DEADLINE,
+                                        transport.set_title(route.channel, &current_name),
+                                    ) => result
+                                        .map_err(|_| "no answer in time".to_owned())
+                                        .and_then(|done| done.map_err(|error| error.to_string())),
                                 };
                                 match renamed {
                                     Ok(()) => {
