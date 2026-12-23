@@ -21,7 +21,7 @@ pub struct FakeAgent {
     pub mount_delay: Duration,
     /// How long listing an imported chat's files takes (it walks the whole history).
     pub listing_delay: Duration,
-    /// How long preparing an update takes (it downloads the installer).
+    /// How long checking for or preparing an update takes (both ask GitHub).
     pub update_delay: Duration,
 }
 
@@ -657,12 +657,18 @@ impl Handler for FakeAgent {
         if matches!(body, RequestBody::Mount { .. }) && !self.mount_delay.is_zero() {
             tokio::time::sleep(self.mount_delay).await;
         }
-        if matches!(body, RequestBody::ListImportedChatDocuments { .. })
-            && !self.listing_delay.is_zero()
+        if matches!(
+            body,
+            RequestBody::ListAvailableChats | RequestBody::ListImportedChatDocuments { .. }
+        ) && !self.listing_delay.is_zero()
         {
             tokio::time::sleep(self.listing_delay).await;
         }
-        if matches!(body, RequestBody::PrepareUpdate { .. }) && !self.update_delay.is_zero() {
+        if matches!(
+            body,
+            RequestBody::CheckForUpdates | RequestBody::PrepareUpdate { .. }
+        ) && !self.update_delay.is_zero()
+        {
             tokio::time::sleep(self.update_delay).await;
         }
         self.handle_now(body)

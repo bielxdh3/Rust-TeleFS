@@ -3289,8 +3289,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
         use RequestBody::*;
         match body {
             CheckForUpdates => {
-                let update = tokio::task::spawn_blocking(distribution::check_for_updates)
+                let task = tokio::task::spawn_blocking(distribution::check_for_updates);
+                // the check only reads: a request still running past the budget is harmless
+                let update = tokio::time::timeout(UPDATE_CHECK_BUDGET, task)
                     .await
+                    .map_err(|_| {
+                        err(
+                            ErrorCode::Internal,
+                            "Checking for updates took too long. Try again.".to_owned(),
+                        )
+                    })?
                     .map_err(|error| err(ErrorCode::Internal, error.to_string()))?
                     .map_err(|message| err(ErrorCode::Internal, message))?;
                 let info = match update {
