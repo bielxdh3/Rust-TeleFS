@@ -21,10 +21,10 @@ use crate::stream::{CryptCtx, NodeState, PartReader, WriteBufferStats};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -352,11 +352,14 @@ struct Inner<S> {
     node_cancels: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
     /// Remote reads and deletes.
     remote: Semaphore,
-    /// Part uploads, apart from `remote`: parts take a long time each, and when they held the
-    /// same slots a read of any other file waited for whole parts to finish.
-    uploads: Semaphore,
+    /// Number of concurrent remote part calls, kept separate so small parts can fill lanes.
+    upload_slots: Semaphore,
+    /// Bytes of remote part uploads in flight, apart from `remote`.
+    upload_bytes: UploadBytes,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
+    /// See [`Volume::set_write_blocked`].
+    write_blocked: AtomicBool,
     /// Part streams currently inside the remote backend call.
     active_upload_parts: AtomicU64,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
@@ -464,6 +467,54 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Bytes of the parts on the network at once.
+pub(super) struct UploadBytes {
+    permits: Semaphore,
+    capacity: u32,
+}
+
+impl UploadBytes {
+    fn new(capacity: usize) -> Self {
+        let capacity = u32::try_from(capacity).unwrap_or(u32::MAX).max(1);
+        Self {
+            permits: Semaphore::new(capacity as usize),
+            capacity,
+        }
+    }
+
+    /// A part larger than the whole budget takes all of it and so goes alone: a dispatched part
+    /// keeps its journaled size, whatever part size the volume was reopened with.
+    fn weight(&self, remote_len: u64) -> u32 {
+        remote_len.clamp(1, u64::from(self.capacity)) as u32
+    }
+}
+
+/// Queued files large enough to fill a part's chunk window that upload at the same time.
+const LARGE_UPLOAD_JOBS: usize = 2;
+/// How often a running upload pass looks for newly queued files while it has free slots.
+const QUEUE_POLL: Duration = Duration::from_millis(100);
+
+async fn upload_permits<'a>(
+    slots: &'a Semaphore,
+    bytes: &'a UploadBytes,
+    remote_len: u64,
+    cancel: &CancellationToken,
+) -> Result<Option<(SemaphorePermit<'a>, SemaphorePermit<'a>)>> {
+    let slot = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(None),
+        permit = slots.acquire() => permit.map_err(|_| CoreError::Cancelled)?,
+    };
+    let byte_permit = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(None),
+        permit = bytes.permits.acquire_many(bytes.weight(remote_len)) => {
+            permit.map_err(|_| CoreError::Cancelled)?
+        }
+    };
+    Ok(Some((slot, byte_permit)))
+}
+
 impl<S: RemoteStorage> Volume<S> {
     /// Open (or create) a volume in `root`, recovering interrupted uploads.
     pub fn open(root: &Path, storage: Arc<S>, cfg: VolumeConfig) -> Result<Self> {
@@ -563,12 +614,36 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        let max_upload_parts = cfg.max_remote_concurrency.max(1).min(
+        let max_remote_concurrency = cfg.max_remote_concurrency.max(1);
+        let max_upload_parts = max_remote_concurrency.min(
             storage
                 .max_upload_chunk_window()
                 .max(1)
                 .div_ceil(storage.upload_chunks_per_part().max(1)),
         );
+        let (overhead, storage_block_size) = if cipher.is_some() {
+            (
+                BLOCK_OVERHEAD,
+                cfg.block_size.saturating_sub(BLOCK_OVERHEAD).max(1),
+            )
+        } else {
+            (0, cfg.block_size)
+        };
+        let max_remote_part = storage.max_part_size();
+        let fit = match max_remote_part / (storage_block_size + overhead) {
+            0 => max_remote_part.saturating_sub(overhead).max(1),
+            blocks if overhead > 0 => blocks * storage_block_size,
+            _ => max_remote_part,
+        };
+        let max_plain_part = cfg.part_size.min(fit).max(1);
+        let max_upload_part_bytes = max_plain_part.saturating_add(
+            max_plain_part
+                .div_ceil(storage_block_size)
+                .saturating_mul(overhead),
+        );
+        let max_upload_bytes = max_upload_part_bytes
+            .saturating_mul(max_upload_parts as u64)
+            .clamp(1, u64::from(u32::MAX)) as usize;
         Ok(Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::new(db.clone()),
@@ -577,9 +652,11 @@ impl<S: RemoteStorage> Volume<S> {
                 write_buffer_stats,
                 queue,
                 storage,
-                remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
-                uploads: Semaphore::new(max_upload_parts),
+                remote: Semaphore::new(max_remote_concurrency),
+                upload_slots: Semaphore::new(max_remote_concurrency),
+                upload_bytes: UploadBytes::new(max_upload_bytes),
                 max_upload_parts,
+                write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
                 recent_runs: Mutex::default(),
                 cfg,
@@ -623,7 +700,21 @@ impl<S: RemoteStorage> Volume<S> {
 
     // ----- namespace -----
 
+    /// Refuse (or accept again) every change to files and folders. Reads and uploads of what is
+    /// already queued are not affected.
+    pub fn set_write_blocked(&self, blocked: bool) {
+        self.inner.write_blocked.store(blocked, Ordering::SeqCst);
+    }
+
+    pub(crate) fn require_writable(&self) -> Result<()> {
+        if self.inner.write_blocked.load(Ordering::SeqCst) {
+            return Err(CoreError::ReadOnly);
+        }
+        Ok(())
+    }
+
     pub fn mkdir(&self, path: &str) -> Result<Node> {
+        self.require_writable()?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
         self.inner.catalog.mkdir(parent.id, &name)
     }
@@ -675,6 +766,7 @@ impl<S: RemoteStorage> Volume<S> {
         modified: Option<i64>,
         accessed: Option<i64>,
     ) -> Result<()> {
+        self.require_writable()?;
         self.inner
             .catalog
             .set_times(self.node_of(h)?, created, modified, accessed)
@@ -682,6 +774,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Store the read-only attribute (enforcement is up to the caller).
     pub fn set_readonly(&self, h: Handle, readonly: bool) -> Result<()> {
+        self.require_writable()?;
         self.inner.catalog.set_readonly(self.node_of(h)?, readonly)
     }
 
@@ -692,6 +785,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Move/rename. A RAM-staged source is persisted before it replaces an existing file, so a
     /// local persistence failure leaves the old destination untouched.
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<Node> {
+        self.require_writable()?;
         let node = self.resolve(from)?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
         let replacing_file = if replace && node.kind == NodeKind::File {
@@ -736,6 +830,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Delete a file or an empty directory (logical tombstone).
     pub fn delete(&self, path: &str) -> Result<()> {
+        self.require_writable()?;
         let node = self.resolve(path)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
@@ -775,6 +870,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Create a new empty file and open it.
     pub fn create(&self, path: &str) -> Result<Handle> {
+        self.require_writable()?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
         let node = self.inner.catalog.create(parent.id, &name)?;
         Ok(self.new_handle(node.id))
@@ -975,6 +1071,7 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
+        self.require_writable()?;
         self.ensure_not_quiesced()?;
         let id = self.node_of(h)?;
         offset
@@ -1067,6 +1164,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Set the file length (extending with zeros or discarding the tail).
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
+        self.require_writable()?;
         let id = self.node_of(h)?;
         self.truncate_node(id, len, false).await
     }
@@ -1398,6 +1496,15 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(node) = self.inner.queue.claim_next()? else {
             return Ok(None);
         };
+        self.upload_claimed(node, token).await.map(Some)
+    }
+
+    /// Run the attempt of a job this caller has claimed, and record how it ended.
+    async fn upload_claimed(
+        &self,
+        node: NodeId,
+        token: &CancellationToken,
+    ) -> Result<UploadReport> {
         let result = match tokio::time::timeout(ATTEMPT_BUDGET, self.upload(node, token)).await {
             Ok(result) => result,
             // cut: the journal entry of the part in flight stays, and the job is rescheduled
@@ -1426,7 +1533,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
         };
         let _ = self.inner.cache.flush_counters();
-        Ok(Some(UploadReport { node, outcome }))
+        Ok(UploadReport { node, outcome })
     }
 
     /// Drain all due jobs with up to `workers` concurrent uploads.
@@ -1442,22 +1549,48 @@ impl<S: RemoteStorage> Volume<S> {
         workers: usize,
         token: &CancellationToken,
     ) -> Result<Vec<UploadReport>> {
+        // A file this large fills the chunk window of a whole part: only a few go at once. A
+        // smaller one takes as many chunk slots as it has chunks, so many go side by side.
+        let per_part = self.inner.storage.upload_chunks_per_part();
+        let window_filling = if per_part > 1 {
+            self.inner
+                .storage
+                .upload_chunk_size()
+                .saturating_mul(per_part as u64 - 1)
+        } else {
+            u64::MAX
+        };
         let mut set = JoinSet::new();
-        for _ in 0..workers.max(1) {
-            let (vol, token) = (self.clone(), token.clone());
-            set.spawn(async move {
-                let mut done = Vec::new();
-                while let Some(r) = vol.process_next_cancellable(&token).await? {
-                    done.push(r);
-                }
-                Ok::<_, CoreError>(done)
-            });
-        }
+        let mut large = 0;
         let mut all = Vec::new();
-        while let Some(res) = set.join_next().await {
-            all.extend(res.map_err(|_| CoreError::Cancelled)??);
+        loop {
+            while set.len() < workers.max(1) && !token.is_cancelled() {
+                let max_size = if large < LARGE_UPLOAD_JOBS {
+                    u64::MAX
+                } else {
+                    window_filling
+                };
+                let Some((node, size)) = self.inner.queue.claim_next_up_to(max_size)? else {
+                    break;
+                };
+                let is_large = size > window_filling;
+                large += usize::from(is_large);
+                let (vol, token) = (self.clone(), token.clone());
+                set.spawn(async move { (is_large, vol.upload_claimed(node, &token).await) });
+            }
+            if set.is_empty() {
+                return Ok(all);
+            }
+            // Also wake without a finished job: files queued meanwhile take the free slots.
+            tokio::select! {
+                Some(done) = set.join_next() => {
+                    let (was_large, report) = done.map_err(|_| CoreError::Cancelled)?;
+                    large -= usize::from(was_large);
+                    all.push(report?);
+                }
+                () = tokio::time::sleep(QUEUE_POLL) => {}
+            }
         }
-        Ok(all)
     }
 
     /// Send one part under its identity, or adopt the copy the remote already holds. A put that
@@ -1704,14 +1837,18 @@ impl<S: RemoteStorage> Volume<S> {
                 attempt.len + attempt.len.div_ceil(attempt.block_size) * attempt.overhead;
             let remote = {
                 let permit_started = Instant::now();
-                let permit = tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
+                let permit = match upload_permits(
+                    &self.inner.upload_slots,
+                    &self.inner.upload_bytes,
+                    remote_len,
+                    token,
+                )
+                .await?
+                {
+                    Some(permit) => permit,
+                    None => {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
-                    }
-                    permit = self.inner.uploads.acquire() => {
-                        permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
                 self.inner
@@ -1915,14 +2052,18 @@ impl<S: RemoteStorage> Volume<S> {
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e),
                 };
-                let permit = tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
+                let permit = match upload_permits(
+                    &self.inner.upload_slots,
+                    &self.inner.upload_bytes,
+                    remote_len,
+                    token,
+                )
+                .await?
+                {
+                    Some(permit) => permit,
+                    None => {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
-                    }
-                    permit = self.inner.uploads.acquire() => {
-                        permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
                 if token.is_cancelled() {
@@ -2405,6 +2546,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Decide about recovered unverified data: `keep` queues it for upload; otherwise it is
     /// discarded and the file goes back to its published content (empty if never published).
     pub fn resolve_unverified(&self, path: &str, keep: bool) -> Result<()> {
+        self.require_writable()?;
         let node = self.resolve(path)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);

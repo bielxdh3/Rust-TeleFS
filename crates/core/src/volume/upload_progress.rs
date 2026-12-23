@@ -168,6 +168,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Delete a queued or active upload only if the selected node and publication still match.
     pub fn cancel_upload(&self, path: &str, node: u64, publication_id: [u8; 16]) -> Result<bool> {
+        self.require_writable()?;
         let Some(expected) = UploadId::from_bytes(&publication_id) else {
             return Ok(false);
         };

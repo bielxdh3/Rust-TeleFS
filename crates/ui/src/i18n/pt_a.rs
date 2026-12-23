@@ -16,6 +16,10 @@ pub static PT_A: &[(&str, &str)] = &[
         "O agente do TeleFS não está em execução.",
     ),
     (
+        "The TeleFS agent is starting. This window will connect automatically.",
+        "O agente do TeleFS está iniciando. Esta janela vai se conectar automaticamente.",
+    ),
+    (
         "TeleFS does not have the Telegram access data it needs to start.",
         "O TeleFS não tem os dados de acesso ao Telegram de que precisa para iniciar.",
     ),
@@ -61,6 +65,14 @@ pub static PT_A: &[(&str, &str)] = &[
     (
         "The desktop window can close while the agent keeps running.",
         "A janela pode ser fechada e o agente continua rodando.",
+    ),
+    (
+        "Starting the agent and connecting to Telegram...",
+        "Iniciando o agente e conectando ao Telegram...",
+    ),
+    (
+        "Drives with local data can mount while the agent connects to Telegram.",
+        "Drives com dados locais podem ser montados enquanto o agente se conecta ao Telegram.",
     ),
     (
         "Checking account and drives",
@@ -279,6 +291,7 @@ pub static PT_A: &[(&str, &str)] = &[
     ),
     ("Activity", "Atividade"),
     ("Sending", "Enviando"),
+    ("In flight parts", "Partes em envio"),
     ("Confirmed today", "Confirmados hoje"),
     ("Retrying", "Tentando novamente"),
     ("Bytes sent", "Enviado"),
@@ -338,6 +351,7 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Disk writes", "Gravação no disco"),
     ("Staged", "Em espera"),
     ("Queued", "Na fila"),
+    ("Queued parts", "Partes na fila"),
     ("Uploading", "Enviando"),
     ("Retry count", "Tentativas"),
     ("Confirmed", "Confirmados"),

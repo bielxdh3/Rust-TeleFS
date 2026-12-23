@@ -137,6 +137,8 @@ struct Inner<T> {
     channel: ChannelRef,
     cfg: StorageConfig,
     premium: AtomicBool,
+    /// See [`TelegramStorage::set_held`].
+    held: AtomicBool,
     docs: Mutex<HashMap<(ChannelRef, i32), DocRef>>,
     routes: Mutex<Routing>,
     cancel: CancellationToken,
@@ -654,6 +656,7 @@ impl<T: Transport> TelegramStorage<T> {
                 channel,
                 cfg,
                 premium: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 docs: Mutex::default(),
                 routes: Mutex::new(Routing {
                     folders: HashMap::new(),
@@ -732,6 +735,19 @@ impl<T: Transport> TelegramStorage<T> {
 
     /// Ask Telegram whether the account is premium (8000 parts instead of 4000).
     /// The answer only raises the part limit, so a probe with no answer gives up after one call
+    /// While held, every operation a mounted volume asks for fails as transient without a
+    /// Telegram request: for a drive mounted before its saved login is confirmed.
+    pub fn set_held(&self, held: bool) {
+        self.inner.held.store(held, Ordering::SeqCst);
+    }
+
+    fn check_held(&self) -> Result<(), StorageError> {
+        if self.inner.held.load(Ordering::SeqCst) {
+            return Err(transient("waiting for the saved login to be confirmed"));
+        }
+        Ok(())
+    }
+
     /// timeout and the default limit stays: the mount does not wait for it.
     pub async fn detect_premium(&self) -> Result<bool, TgError> {
         let limit = self.inner.cfg.call_timeout;
@@ -1115,6 +1131,10 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         self.inner.cfg.upload_parallelism.max(1)
     }
 
+    fn upload_chunk_size(&self) -> u64 {
+        PART_SIZE
+    }
+
     fn max_upload_chunk_window(&self) -> usize {
         crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT
     }
@@ -1154,6 +1174,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         len: u64,
         data: R,
     ) -> Result<RemoteRef, StorageError> {
+        self.check_held()?;
         let channel = self.route_for(namespace.as_deref());
         let (msg, _) = self
             .put_tagged_with_id(channel, "part", len, data, id)
@@ -1162,6 +1183,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     }
 
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        self.check_held()?;
         match self.search_part(id).await? {
             PartSearch::Found(remote) => Ok(Some(remote)),
             PartSearch::Absent(marker) => Err(transient(format!(
@@ -1172,6 +1194,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     }
 
     async fn settle_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        self.check_held()?;
         // A search can lag behind a publication, so an absence is searched for again over the same
         // growing waits as a duplicate publication (find_published) before it counts as absence.
         for lookup in 0..MARKER_LOOKUPS {
@@ -1196,11 +1219,13 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
+        self.check_held()?;
         let (channel, message) = self.own_message(r)?;
         self.read_range_from(channel, message, offset, len).await
     }
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        self.check_held()?;
         let (channel, message) = self.own_message(r)?;
         self.delete_message_from(channel, message).await
     }

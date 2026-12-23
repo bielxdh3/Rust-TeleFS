@@ -232,6 +232,31 @@ async fn check_reflects_server_authorization() {
     assert_eq!(f.auth.check().await.unwrap(), AuthState::LoggedIn);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_session_check_that_gets_no_reply_times_out_and_reports_the_stall() {
+    let f = fx();
+    f.t.never_answer_next_call("is_authorized");
+    let auth = f.auth.clone();
+    let check = tokio::spawn(async move { auth.check().await });
+    tokio::task::yield_now().await;
+    assert!(
+        !check.is_finished(),
+        "the fake Telegram call should be stalled"
+    );
+
+    tokio::time::advance(Duration::from_secs(30)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        check.is_finished(),
+        "startup must not wait for Telegram to reset a stalled session check"
+    );
+    assert!(matches!(
+        check.await.unwrap(),
+        Err(AuthError::SessionCheckTimeout(_))
+    ));
+    assert_eq!(f.t.main_stalls(), 1);
+}
+
 #[tokio::test]
 async fn logout_wipes_the_session_even_if_the_server_is_unreachable() {
     let f = fx();

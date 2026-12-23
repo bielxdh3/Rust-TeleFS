@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.2
+
+- Startup no longer hangs when Telegram does not answer: the app connects to the agent right away and shows the connection state.
+- The upload screen now shows queued and in-flight parts.
+- Many small files upload in parallel instead of two at a time.
+
 ## 1.0.1
 
 - Slow upload connections no longer hold back a file: stuck parts are re-sent on another connection.

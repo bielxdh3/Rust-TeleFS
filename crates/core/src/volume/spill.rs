@@ -765,12 +765,16 @@ impl<S: RemoteStorage> Volume<S> {
         let reader = reader.watch_range(offset, end);
         let remote_len = len + len.div_ceil(bs) * overhead;
         let permit_started = Instant::now();
-        let _permit = self
-            .inner
-            .uploads
-            .acquire()
-            .await
-            .map_err(|_| CoreError::Cancelled)?;
+        let Some(_permit) = upload_permits(
+            &self.inner.upload_slots,
+            &self.inner.upload_bytes,
+            remote_len,
+            &node_cancel,
+        )
+        .await?
+        else {
+            return Ok(Spilled::Superseded);
+        };
         self.inner
             .write_buffer_stats
             .add_permit_wait(permit_started.elapsed());

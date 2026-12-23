@@ -198,6 +198,9 @@ async fn cancel_requests(requests: &mut JoinSet<()>) {
 /// "agent not running" case; the raw Windows text ("The system cannot find the file specified.
 /// (os error 2)") is localised and meaningless to them.
 fn describe_connect_error(error: &io::Error) -> String {
+    if error.raw_os_error() == Some(231) {
+        return "The TeleFS agent is starting. This window will connect automatically.".to_owned();
+    }
     match error.kind() {
         io::ErrorKind::NotFound => "The TeleFS agent is not running.".to_owned(),
         _ => error.to_string(),
@@ -722,5 +725,14 @@ mod tests {
         );
         let other = io::Error::other("pipe closed");
         assert_eq!(describe_connect_error(&other), "pipe closed");
+    }
+
+    #[test]
+    fn a_busy_agent_pipe_is_explained_as_starting() {
+        let busy = io::Error::from_raw_os_error(231);
+        assert_eq!(
+            describe_connect_error(&busy),
+            "The TeleFS agent is starting. This window will connect automatically."
+        );
     }
 }

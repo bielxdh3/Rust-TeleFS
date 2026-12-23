@@ -359,19 +359,26 @@ impl Queue {
 
     /// Atomically take the next due queued job (queued -> uploading).
     pub fn claim_next(&self) -> Result<Option<NodeId>> {
+        Ok(self.claim_next_up_to(u64::MAX)?.map(|(node, _)| node))
+    }
+
+    /// Like [`Queue::claim_next`], passing over files larger than `max_size` bytes. Also returns
+    /// the size of the claimed file.
+    pub(crate) fn claim_next_up_to(&self, max_size: u64) -> Result<Option<(NodeId, u64)>> {
         let now = now_ms();
+        let max_size = i64::try_from(max_size).unwrap_or(i64::MAX);
         self.db.tx(|c| {
             Ok(c.query_row(
                 "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
                  WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.paused = 0 AND j.next_attempt_at <= ?1
                                AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = j.node AND e.write_pending = 1)
+                               AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
                                ORDER BY j.next_attempt_at, j.node LIMIT 1)
-                 RETURNING node",
-                [now],
-                |r| r.get::<_, i64>(0),
+                 RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)",
+                [now, max_size],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
             )
-            .optional()?
-            .map(|n| n as u64))
+            .optional()?)
         })
     }
 
