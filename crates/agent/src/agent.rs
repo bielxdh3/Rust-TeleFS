@@ -651,7 +651,7 @@ impl<T: Transport> SnapCtx<T> {
     }
 
     /// Where the drive stands, for the window.
-    fn sync_status(&self, drive: &str) -> Result<SyncStatus, String> {
+    fn sync_status(&self, drive: &str, remote_check_succeeded: bool) -> Result<SyncStatus, String> {
         let on = self.sync_device().is_some();
         let count = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
         let pending = if on {
@@ -664,6 +664,7 @@ impl<T: Transport> SnapCtx<T> {
             drive: drive.to_owned(),
             devices: self.volume.sync_devices().map_err(|e| e.to_string())?,
             on,
+            remote_check_succeeded,
             pending,
             conflicts: count(self.volume.sync_conflicts().map_err(|e| e.to_string())?),
         })
@@ -3170,7 +3171,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         false
                     }
                 };
-                match synced.sync_status(&sync_id) {
+                match synced.sync_status(&sync_id, sync_succeeded) {
                     Ok(status) => {
                         let _ = sync_events.send(Event::Sync(status));
                     }

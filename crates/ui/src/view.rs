@@ -2135,10 +2135,13 @@ fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, actions: &mut Vec<Action
         widgets::small_muted(ui, "Turn it on here first, then on the other PC.");
         return;
     }
-    if status.pending == 0 {
+    if status.remote_check_succeeded && status.pending == 0 {
         widgets::muted(ui, tr("Up to date"));
-    } else {
+    } else if status.pending > 0 {
         widgets::muted(ui, tf!("Changes still to send: {}", status.pending));
+    }
+    if !status.remote_check_succeeded {
+        widgets::muted(ui, tr("Could not check changes from other PCs"));
     }
     if status.conflicts > 0 {
         widgets::muted(
@@ -4296,6 +4299,7 @@ mod tests {
             SyncStatus {
                 drive: "a".into(),
                 on: false,
+                remote_check_succeeded: false,
                 pending: 0,
                 conflicts: 0,
                 devices: Vec::new(),
@@ -4315,10 +4319,49 @@ mod tests {
         );
 
         let status = harness.state_mut().model.sync.get_mut("a").unwrap();
-        (status.on, status.pending, status.conflicts) = (true, 3, 2);
+        status.on = true;
+        status.remote_check_succeeded = true;
+        harness.run_steps(4);
+        harness.get_by_label("Up to date");
+
+        let status = harness.state_mut().model.sync.get_mut("a").unwrap();
+        (status.pending, status.conflicts) = (3, 2);
         harness.run_steps(4);
         harness.get_by_label("Changes still to send: 3");
         harness.get_by_label("Conflicting copies to review: 2");
+    }
+
+    #[test]
+    fn a_failed_remote_history_check_is_not_shown_as_up_to_date_in_either_language() {
+        for (lang, expected) in [
+            (
+                crate::i18n::Lang::EnUs,
+                "Could not check changes from other PCs",
+            ),
+            (
+                crate::i18n::Lang::PtBr,
+                "Não foi possível verificar alterações de outros PCs",
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            let status: SyncStatus = serde_json::from_value(serde_json::json!({
+                "drive": "a",
+                "on": true,
+                "pending": 0,
+                "conflicts": 0,
+                "devices": [],
+                "remote_check_succeeded": false
+            }))
+            .unwrap();
+            state.model.sync.insert("a".into(), status);
+
+            let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+            harness.run_steps(4);
+            harness.get_by_label(expected);
+        }
     }
 
     #[test]
@@ -4332,6 +4375,7 @@ mod tests {
             SyncStatus {
                 drive: "a".into(),
                 on: true,
+                remote_check_succeeded: true,
                 pending: 0,
                 conflicts: 0,
                 devices: vec!["Laptop 1a2b".into()],

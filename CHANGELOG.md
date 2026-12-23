@@ -8,6 +8,7 @@
 - Files copied inside a drive reuse the parts already on Telegram instead of uploading them again.
 - Check for updates from the app; the downloaded installer is verified before it is offered.
 - Keep a drive in step between your PCs: off by default, switched on per drive.
+- Sync reports when remote changes could not be checked instead of showing the drive as up to date.
 - Live sync recovers a published record after a crash; long chat listings resume where they stopped.
 - Uploads continue while drive sync reads remote history.
 - Group small files into one upload (experimental, off by default).

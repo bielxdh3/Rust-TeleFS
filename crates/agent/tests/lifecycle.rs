@@ -7649,6 +7649,48 @@ async fn a_synced_drive_reports_where_it_stands() {
     .expect("the drive says it is up to date");
 
     assert_eq!((told.drive, told.conflicts), (drive.id, 0));
+    assert!(told.remote_check_succeeded);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_remote_history_read_with_no_local_changes_is_not_confirmed_as_current() {
+    let mut timings = fast();
+    timings.tick = Duration::from_millis(500);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let mut events = fx.agent.subscribe();
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+
+    let current = next_sync(&mut events, |status| status.on && status.pending == 0).await;
+    assert_eq!(
+        current.pending, 0,
+        "the local queue is empty before the failure"
+    );
+
+    fx.transport
+        .fail_next("history_after", 3, TgError::Io("offline".into()));
+    // The loop may have entered one read just before the failure was armed. Two events cover
+    // that in-flight success and the first failed read without timing assumptions.
+    let _ = next_sync(&mut events, |status| status.on && status.pending == 0).await;
+    let failed = next_sync(&mut events, |status| status.on && status.pending == 0).await;
+
+    assert_eq!(
+        failed.pending, 0,
+        "remote failure does not add local pending work"
+    );
+    assert_eq!(
+        serde_json::to_value(&failed).unwrap()["remote_check_succeeded"],
+        false
+    );
     fx.agent.shutdown().await;
 }
 

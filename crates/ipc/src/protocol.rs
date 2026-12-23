@@ -1119,6 +1119,9 @@ pub enum Event {
 pub struct SyncStatus {
     pub drive: DriveId,
     pub on: bool,
+    /// Whether the latest remote sync check completed successfully.
+    #[serde(default)]
+    pub remote_check_succeeded: bool,
     /// Changes made here that the other PCs have not been told about.
     pub pending: u32,
     /// Files and folders kept beside an original that another PC changed too.
