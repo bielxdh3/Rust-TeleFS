@@ -514,13 +514,28 @@ impl<S: RemoteStorage> Volume<S> {
                 data.as_slice(),
             );
             // cut: the journal stays, so the next pass asks the remote first
-            tokio::time::timeout(ATTEMPT_BUDGET, send)
-                .await
-                .unwrap_or_else(|_| {
+            tokio::select! {
+                put = tokio::time::timeout(ATTEMPT_BUDGET, send) => Some(put.unwrap_or_else(|_| {
                     Err(StorageError::transient(
                         "bundle upload exceeded its time budget",
                     ))
-                })
+                })),
+                paused = self.a_member_is_paused(&members) => {
+                    paused?;
+                    None
+                }
+            }
+        };
+        let Some(put) = put else {
+            // give them all back: the others go again without the paused one
+            for m in &members {
+                self.inner.queue.requeue(m.node)?;
+                reports.push(UploadReport {
+                    node: m.node,
+                    outcome: UploadOutcome::Cancelled,
+                });
+            }
+            return Ok(());
         };
         match put {
             Ok(remote) => {
@@ -553,6 +568,21 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(())
     }
 
+    /// Returns once one of `members` is paused.
+    async fn a_member_is_paused(&self, members: &[Member]) -> Result<()> {
+        loop {
+            let paused = self.inner.paused.notified();
+            tokio::pin!(paused);
+            paused.as_mut().enable(); // before looking, so no pause slips between
+            for m in members {
+                if self.inner.queue.is_paused(m.node)? {
+                    return Ok(());
+                }
+            }
+            paused.await;
+        }
+    }
+
     /// Record the part of a member of a document that is on the remote, and drop its journal row.
     /// It becomes the file's published version only if the file is still as it was read
     /// (`unchanged_since`); otherwise the part is garbage and `None` is returned.
@@ -566,6 +596,7 @@ impl<S: RemoteStorage> Volume<S> {
         let guard = self.guard(m.node);
         let mut st = lock(&guard);
         let current = unchanged_since == Some(st.epoch)
+            && !self.inner.queue.is_paused(m.node)?
             && self.inner.cache.entry(m.node)?.is_some_and(|e| e.dirty)
             && self
                 .inner
