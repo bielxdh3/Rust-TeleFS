@@ -118,6 +118,14 @@ fn set_state(c: &Connection, node: NodeId, state: JobState) -> Result<()> {
     Ok(())
 }
 
+/// Runs once per uploaded file, so it must find the next due job without reading the queue.
+const CLAIM_NEXT: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
+     WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
+                   AND j.paused = 0 AND j.next_attempt_at <= ?1
+                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
+                   ORDER BY j.next_attempt_at, j.node LIMIT 1)
+     RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)";
+
 impl Queue {
     pub fn new(db: Db, cfg: QueueConfig) -> Self {
         Self { db, cfg }
@@ -368,16 +376,9 @@ impl Queue {
         let now = now_ms();
         let max_size = i64::try_from(max_size).unwrap_or(i64::MAX);
         self.db.tx(|c| {
-            Ok(c.query_row(
-                "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-                 WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.paused = 0 AND j.next_attempt_at <= ?1
-                               AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = j.node AND e.write_pending = 1)
-                               AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
-                               ORDER BY j.next_attempt_at, j.node LIMIT 1)
-                 RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)",
-                [now, max_size],
-                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
-            )
+            Ok(c.query_row(CLAIM_NEXT, [now, max_size], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+            })
             .optional()?)
         })
     }
@@ -482,7 +483,7 @@ impl Queue {
     }
 
     pub fn stats(&self) -> Result<QueueStats> {
-        self.db.with(|c| {
+        self.db.report(|c| {
             let mut s = QueueStats::default();
             let mut st = c.prepare(
                 "SELECT j.state, COUNT(*), COALESCE(SUM(n.size), 0)

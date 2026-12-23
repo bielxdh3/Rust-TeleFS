@@ -216,7 +216,7 @@ impl Catalog {
     }
 
     pub fn get(&self, id: NodeId) -> Result<Node> {
-        self.db.with(|c| get(c, id))
+        self.db.read(|c| get(c, id))
     }
 
     /// Identity of a node that is the same on every PC sharing the drive (node ids are not).
@@ -246,11 +246,11 @@ impl Catalog {
 
     pub fn lookup(&self, parent: NodeId, name: &str) -> Result<Node> {
         self.db
-            .with(|c| find(c, parent, name)?.ok_or(CoreError::NotFound))
+            .read(|c| find(c, parent, name)?.ok_or(CoreError::NotFound))
     }
 
     pub fn resolve(&self, path: &VPath) -> Result<Node> {
-        self.db.with(|c| resolve(c, path))
+        self.db.read(|c| resolve(c, path))
     }
 
     /// Parent directory node and leaf name of a non-root path.
@@ -260,7 +260,7 @@ impl Catalog {
         };
         let parent = self
             .db
-            .with(|c| resolve(c, &parent).and_then(|p| dir(c, p.id)))?;
+            .read(|c| resolve(c, &parent).and_then(|p| dir(c, p.id)))?;
         Ok((parent, name.to_owned()))
     }
 
@@ -273,7 +273,7 @@ impl Catalog {
     }
 
     pub fn list(&self, dir_id: NodeId) -> Result<Vec<Node>> {
-        self.db.with(|c| {
+        self.db.read(|c| {
             dir(c, dir_id)?;
             let mut st = c.prepare(&format!(
                 "SELECT {COLS} FROM nodes WHERE parent = ?1 AND deleted = 0 ORDER BY name_key"

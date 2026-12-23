@@ -348,3 +348,70 @@ fn without_a_reboot_unsynced_data_is_still_queued() {
     f.q.recover(false).unwrap();
     assert_eq!(f.state(n), JobState::Queued);
 }
+
+#[test]
+fn claiming_the_next_upload_does_not_read_the_whole_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("q.db")).unwrap();
+    let plan: Vec<String> = db
+        .with(|c| {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {CLAIM_NEXT}"))?;
+            let rows = st.query_map([0, i64::MAX], |r| r.get::<_, String>(3))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap();
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.starts_with("SCAN") || step.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn claiming_past_many_blocked_jobs_does_not_walk_them() {
+    let f = fx(Duration::ZERO, 3);
+    f.db.tx(|c| {
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 5099)
+             INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime)
+                 SELECT i, 1, 'b' || i, 'b' || i, 1, 0, 0 FROM n;
+             INSERT INTO cache_entries(node, dirty, bytes, version, last_access, write_pending)
+                 SELECT id, 1, 1, 0, 0, 1 FROM nodes WHERE id >= 100;
+             INSERT INTO upload_jobs(node, state, updated_at)
+                 SELECT id, 'queued', 0 FROM nodes WHERE id >= 100;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let ready = f.queued("ready", 1);
+    let claim = || {
+        f.db.with(|c| {
+            let mut st = c.prepare(CLAIM_NEXT)?;
+            let node: i64 = st.query_row([now_ms(), i64::MAX], |r| r.get(0))?;
+            Ok((
+                node as u64,
+                st.get_status(rusqlite::StatementStatus::VmStep),
+            ))
+        })
+        .unwrap()
+    };
+
+    let (node, steps) = claim();
+    assert_eq!(node, ready);
+    assert!(
+        steps < 1000,
+        "{steps} steps to claim one job past 5000 blocked ones"
+    );
+
+    // a finished write makes its job claimable again
+    f.db.with(|c| {
+        c.execute(
+            "UPDATE cache_entries SET write_pending = 0 WHERE node = 4000",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(claim().0, 4000);
+}
