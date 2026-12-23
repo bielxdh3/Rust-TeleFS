@@ -62,7 +62,11 @@ pub fn write<S: RemoteStorage>(
         return Ok(0);
     };
     if n > 0 {
-        rt.block_on(vol.write(h, off, &data[..n]))?;
+        rt.block_on(async {
+            vol.write(h, off, &data[..n]).await?;
+            // a cancel waits for this call: keep the upload ahead of the buffer
+            vol.start_ready_parts(h, off, n as u64).await
+        })?;
     }
     Ok(n)
 }
