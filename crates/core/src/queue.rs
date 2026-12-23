@@ -120,8 +120,8 @@ fn set_state(c: &Connection, node: NodeId, state: JobState) -> Result<()> {
 
 /// Runs once per uploaded file, so it must find the next due job without reading the queue.
 const CLAIM_NEXT: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-     WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.next_attempt_at <= ?1
-                   AND NOT EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = j.node AND e.write_pending = 1)
+     WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
+                   AND j.next_attempt_at <= ?1
                    ORDER BY j.next_attempt_at, j.node LIMIT 1)
      RETURNING node";
 

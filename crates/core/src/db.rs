@@ -102,11 +102,7 @@ impl Db {
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         migrate(&mut conn)?;
-        // An index only, so it takes no schema version.
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS upload_jobs_due
-             ON upload_jobs(state, next_attempt_at, node)",
-        )?;
+        index_upload_queue(&mut conn)?;
         let reader = || -> Result<Arc<Mutex<Connection>>> {
             let reader = Connection::open(path)?;
             reader.pragma_update(None, "query_only", true)?;
@@ -348,6 +344,46 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
         }
     }
     Ok(*hasher.finalize().as_bytes())
+}
+
+/// Indexes the upload queue. `blocked` mirrors `cache_entries.write_pending` onto the job, so
+/// claiming never walks the jobs being written. Additive, and kept by triggers for releases that
+/// do not know the column, so it takes no schema version.
+fn index_upload_queue(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let present: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_jobs') WHERE name = 'blocked')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !present {
+        tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")?;
+    }
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_job AFTER INSERT ON upload_jobs BEGIN
+             UPDATE upload_jobs SET blocked = EXISTS(
+                 SELECT 1 FROM cache_entries WHERE node = NEW.node AND write_pending = 1)
+             WHERE node = NEW.node;
+         END;
+         CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_entry AFTER INSERT ON cache_entries BEGIN
+             UPDATE upload_jobs SET blocked = NEW.write_pending WHERE node = NEW.node;
+         END;
+         CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_write
+         AFTER UPDATE OF write_pending ON cache_entries BEGIN
+             UPDATE upload_jobs SET blocked = NEW.write_pending WHERE node = NEW.node;
+         END;
+         CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_gone AFTER DELETE ON cache_entries BEGIN
+             UPDATE upload_jobs SET blocked = 0 WHERE node = OLD.node;
+         END;
+         UPDATE upload_jobs SET blocked = 1 - blocked WHERE blocked <> EXISTS(
+             SELECT 1 FROM cache_entries e WHERE e.node = upload_jobs.node AND e.write_pending = 1);
+         CREATE INDEX IF NOT EXISTS upload_jobs_due
+             ON upload_jobs(state, next_attempt_at, node);
+         CREATE INDEX IF NOT EXISTS upload_jobs_claim
+             ON upload_jobs(state, blocked, next_attempt_at, node);",
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
