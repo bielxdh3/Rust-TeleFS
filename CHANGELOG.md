@@ -3,6 +3,7 @@
 ## 1.2.0
 
 - Pause and resume one upload or all of them; a paused upload stays paused after a restart, keeps the parts already confirmed and lets a large part that is already being sent finish.
+- Upload pause and resume controls return to the correct state after reconnecting.
 - Back up the file list once a day at a set time.
 - Limit the read cache by age as well as size, or set no size limit.
 - Files copied inside a drive reuse the parts already on Telegram instead of uploading them again.

@@ -1,6 +1,7 @@
 use super::*;
+use crate::backend::Incoming;
 use crate::i18n::{Lang, set_lang};
-use crate::model::{Action, Connection, Model};
+use crate::model::{Action, Connection, Model, Page};
 use crate::settings::UiPrefs;
 use egui::{accesskit::Role, vec2};
 use egui_kittest::{
@@ -10,8 +11,8 @@ use egui_kittest::{
 use std::cell::RefCell;
 use std::rc::Rc;
 use telefs_ipc::protocol::{
-    DriveUploadProgress, TransferInfo, UploadFileProgress, UploadFileState, UploadThroughputSample,
-    WriteMode,
+    DriveUploadProgress, ResponseBody, TransferInfo, UploadFileProgress, UploadFileState,
+    UploadThroughputSample, WriteMode,
 };
 
 const MINUTE_MS: i64 = 60_000;
@@ -1786,6 +1787,64 @@ fn pause_upload_actions_send_identity_scoped_ipc_requests() {
         telefs_ipc::protocol::RequestBody::PauseAllUploads { drive: Some(drive) }
             if drive == "d1"
     )));
+}
+
+#[test]
+fn reconnect_makes_a_paused_upload_resumable_after_a_lost_pause_reply() {
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    model.page = Page::Uploads;
+
+    model
+        .uploads
+        .files
+        .insert(("d1".into(), 7), file(UploadFileState::Sending));
+
+    model.act(Action::SetUploadPaused {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id: [1; 16],
+        paused: true,
+    });
+    let _ = model.take_requests();
+
+    model.handle(Incoming::Disconnected {
+        reason: "event pipe closed".into(),
+    });
+
+    model.handle(Incoming::Connected);
+    let upload_progress_tag = model
+        .take_requests()
+        .into_iter()
+        .find_map(|(tag, request)| {
+            matches!(
+                request,
+                telefs_ipc::protocol::RequestBody::UploadProgress { drive: None }
+            )
+            .then_some(tag)
+        })
+        .expect("reconnect should refresh upload progress");
+
+    let paused = file(UploadFileState::Paused);
+    model.handle(Incoming::Reply {
+        tag: upload_progress_tag,
+        result: Ok(ResponseBody::UploadProgress {
+            drives: vec![drive("d1", vec![paused])],
+        }),
+    });
+
+    let harness = harness_with(1_280.0, model.uploads);
+    let resume_buttons = harness
+        .query_all_by_label("Resume upload")
+        .filter(|node| node.accesskit_node().role() == Role::Button)
+        .count();
+    assert_eq!(
+        resume_buttons, 1,
+        "the refreshed paused upload should be resumable after its old request was dropped"
+    );
 }
 
 #[test]
