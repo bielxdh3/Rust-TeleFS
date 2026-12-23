@@ -342,6 +342,45 @@ fn the_upload_pool_starts_at_four_and_rising_chunk_batches_grow_to_eight() {
 }
 
 #[test]
+fn waiting_with_nothing_on_the_wire_does_not_lower_the_measured_goodput() {
+    let controller = UploadController::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    for _ in 0..32 {
+        controller.succeeded(512 * 1024, at(0), at(1_000));
+    }
+    assert_eq!(controller.window_limit(), 80);
+
+    // 40 chunks in one second of transfer, split by ten seconds in a queue or a retry pause
+    for _ in 0..20 {
+        controller.succeeded(512 * 1024, at(1_000), at(1_500));
+    }
+    for _ in 0..20 {
+        controller.succeeded(512 * 1024, at(11_500), at(12_000));
+    }
+    assert_eq!(controller.window_limit(), 96, "20 MiB/s beats 16 MiB/s");
+}
+
+#[test]
+fn a_sample_covers_a_fixed_interval_of_transfer_however_fast_chunks_confirm() {
+    let controller = UploadController::default();
+    controller.set_connections(MAX_UPLOAD_CONNECTIONS);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    for _ in 0..MAX_UPLOAD_CONNECTIONS * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(1 << 20, at(0), at(100));
+    }
+    assert!(
+        controller.take_cap_batch().is_none(),
+        "100 ms is too short to judge"
+    );
+    controller.succeeded(1 << 20, at(100), at(500));
+    let (_, bytes_per_sec) = controller.take_cap_batch().expect("the interval ended");
+    let confirmed = (MAX_UPLOAD_CONNECTIONS * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART + 1) << 20;
+    assert!((bytes_per_sec - confirmed as f64 / 0.5).abs() < 1.0);
+}
+
+#[test]
 fn a_reset_burst_halves_the_pool_to_a_minimum_of_two() {
     let controller = UploadController::default();
     assert_eq!(controller.failed(), Some((4, 2)));
