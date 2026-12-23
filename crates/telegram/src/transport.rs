@@ -346,6 +346,18 @@ pub trait Transport: Send + Sync + 'static {
     ) -> impl Future<Output = TgResult<Option<i32>>> + Send {
         async { Ok(None) }
     }
+    /// The private broadcast channels the account created, from the dialog list alone.
+    fn private_channels(&self) -> impl Future<Output = TgResult<Vec<DialogInfo>>> + Send {
+        async { Ok(Vec::new()) }
+    }
+    /// The channel's description.
+    fn channel_about(&self, _channel: ChannelRef) -> impl Future<Output = TgResult<String>> + Send {
+        async { Ok(String::new()) }
+    }
+    /// The dialog ID of a channel the account is in.
+    fn dialog_id(&self, channel: ChannelRef) -> i64 {
+        channel.id
+    }
     fn delete_messages(
         &self,
         channel: ChannelRef,

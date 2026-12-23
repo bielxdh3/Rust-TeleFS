@@ -40,6 +40,8 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+mod mirror;
+
 type Vol<T> = Volume<TelegramStorage<T>>;
 
 #[derive(Serialize, Deserialize)]
@@ -1078,6 +1080,8 @@ fn export_catalog<S: telefs_core::storage::RemoteStorage>(
 }
 
 pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
+    /// Held while folder mirroring is changed or acted on.
+    mirroring: AsyncMutex<()>,
     transport: Arc<T>,
     auth: Arc<Auth<T>>,
     mounter: Arc<M>,
@@ -1482,6 +1486,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             next_import: std::sync::atomic::AtomicU64::new(1),
             upload_rates: Mutex::new(BTreeMap::new()),
             cancelled_uploads: Mutex::new(BTreeMap::new()),
+            mirroring: AsyncMutex::new(()),
         });
         // Forward login state changes to subscribers.
         let mut rx = agent.auth.subscribe();
@@ -1497,6 +1502,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         });
         Self::spawn_upload_diagnostics(&agent);
+        Self::spawn_folder_mirroring(&agent);
         Ok(agent)
     }
 
@@ -2112,6 +2118,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             None
         };
 
+        self.apply_folder_route(&drive, &node, name, selected)
+            .await?;
+        self.list_folder_channels(id).await
+    }
+
+    /// Persist the route of one top-level folder (`None` removes it) and act on it.
+    async fn apply_folder_route(
+        &self,
+        drive: &Arc<Drive<T>>,
+        node: &telefs_core::catalog::Node,
+        name: &str,
+        selected: Option<ChannelRoute>,
+    ) -> Result<(), ErrorBody> {
         // Older routing data has no node_id: the folder name identifies those routes.
         let key = telefs_core::path::name_key(name);
         let of_folder = |existing: &str, route: &ChannelRoute| {
@@ -2201,7 +2220,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.save()?;
         }
         self.notify_remote_views_changed();
-        self.list_folder_channels(id).await
+        Ok(())
     }
 
     fn emit(&self, e: Event) {
@@ -2600,6 +2619,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             })
         };
         let imported_views = {
+            let mirror_file = self.mirror_file(id);
             let (transport, chats, mut changes, sync_lock, routing, statuses) = (
                 self.transport.clone(),
                 self.imported_chats.clone(),
@@ -2761,6 +2781,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             folder_path.rsplit('/').next().unwrap_or(&folder).to_owned();
                         if let Some(node_id) = route.node_id {
                             let key = (node_id, route.dialog_id);
+                            // a channel mirrored into a folder keeps its own title until the
+                            // folder is renamed here
+                            if mirror::keeps_title(&mirror_file, node_id, &current_name) {
+                                synced_titles.insert(key, current_name.clone());
+                            }
                             if synced_titles.get(&key) != Some(&current_name) {
                                 drop(_sync_guard);
                                 let renamed = tokio::select! {
@@ -4299,6 +4324,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 chat_id,
             } => self.set_folder_channel(&drive, &folder, chat_id).await,
             ListFolderChannels { drive } => self.list_folder_channels(&drive).await,
+            GetFolderMirroring { drive } => self.folder_mirroring(&drive),
+            SetFolderMirroring { drive, enabled } => {
+                self.set_folder_mirroring(&drive, enabled).await
+            }
             Diagnostics { max_lines } => Ok(ResponseBody::Logs {
                 lines: logging::tail(&self.paths.logs_dir(), max_lines as usize),
             }),

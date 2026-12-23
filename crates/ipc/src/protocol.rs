@@ -310,6 +310,15 @@ pub enum RequestBody {
     ListFolderChannels {
         drive: DriveId,
     },
+    /// Whether new top-level folders and new private channels mirror each other on a drive.
+    GetFolderMirroring {
+        drive: DriveId,
+    },
+    /// Turn that mirroring on or off; it is off until asked for.
+    SetFolderMirroring {
+        drive: DriveId,
+        enabled: bool,
+    },
     /// Explicitly list dialogs the user may choose to import as read-only drives.
     ListAvailableChats,
     /// Explicitly import one selected dialog as a local read-only drive listing.
@@ -424,7 +433,9 @@ impl RequestBody {
                     Ok(())
                 }
             }
-            ListFolderChannels { drive } => d(drive),
+            ListFolderChannels { drive }
+            | GetFolderMirroring { drive }
+            | SetFolderMirroring { drive, .. } => d(drive),
             SetFolderChannel { drive, folder, .. } => {
                 d(drive)?;
                 s("folder", folder, MAX_STRING)?;
@@ -852,6 +863,10 @@ pub enum ResponseBody {
     FolderChannels {
         drive: DriveId,
         mappings: Vec<FolderChannelInfo>,
+    },
+    FolderMirroring {
+        drive: DriveId,
+        enabled: bool,
     },
     Logs {
         lines: Vec<String>,

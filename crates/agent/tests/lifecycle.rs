@@ -5852,3 +5852,120 @@ async fn removing_an_import_survives_a_failure_between_its_two_writes() {
     assert!(volume.stat(&root).is_err());
     fx.agent.shutdown().await;
 }
+
+async fn mirroring(fx: &Fx, drive: &str, enabled: bool) {
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderMirroring {
+            drive: drive.into(),
+            enabled,
+        },
+    )
+    .await;
+}
+
+async fn mirrored_folders(fx: &Fx, drive: &str) -> Vec<String> {
+    let request = RequestBody::ListFolderChannels {
+        drive: drive.into(),
+    };
+    match ok(&fx.agent, request).await {
+        ResponseBody::FolderChannels { mappings, .. } => {
+            mappings.into_iter().map(|mapping| mapping.folder).collect()
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn folders_are_not_mirrored_until_the_person_turns_it_on() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "plain", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let channels = fx.transport.calls("create_channel");
+    volume.mkdir("/Fotos").unwrap();
+    fx.transport.seed_channel("Created on the phone", "");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.transport.calls("create_channel"), channels);
+    assert!(volume.stat("/Created on the phone").is_err());
+    assert!(mirrored_folders(&fx, &drive.id).await.is_empty());
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_new_top_level_folder_gets_a_private_channel() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Before").unwrap();
+    mirroring(&fx, &drive.id, true).await;
+    let channels = fx.transport.calls("create_channel");
+
+    volume.mkdir("/Fotos").unwrap();
+    volume.mkdir("/Fotos/Inside").unwrap();
+    eventually("a channel for the new folder", || async {
+        mirrored_folders(&fx, &drive.id).await == ["/Fotos"]
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        fx.transport.calls("create_channel"),
+        channels + 1,
+        "one channel, for the new top-level folder only"
+    );
+    assert_eq!(mirrored_folders(&fx, &drive.id).await, ["/Fotos"]);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_private_channel_created_later_shows_up_as_a_folder() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    fx.transport.seed_channel("Older", "");
+    mirroring(&fx, &drive.id, true).await;
+
+    fx.transport
+        .seed_channel("Another PC's drive", "telefs-volume:1:abc123");
+    let phone = fx.transport.seed_channel("Viagem: 2026", "");
+    fx.transport.seed_document_with_mime(
+        phone.channel.id,
+        "beach.jpg",
+        "image/jpeg",
+        b"picture".to_vec(),
+    );
+    eventually("the channel's folder and file", || async {
+        volume
+            .stat("/Viagem_ 2026/Telegram/Photos/beach.jpg")
+            .is_ok()
+    })
+    .await;
+    assert_eq!(mirrored_folders(&fx, &drive.id).await, ["/Viagem_ 2026"]);
+    // the folder name had to differ; the person's channel is not renamed to match
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        fx.transport
+            .list_dialogs()
+            .await
+            .unwrap()
+            .iter()
+            .any(|dialog| dialog.title == "Viagem: 2026")
+    );
+    assert!(volume.stat("/Older").is_err());
+    assert!(volume.stat("/Another PC's drive").is_err());
+
+    // removing the folder keeps the channel, and it does not come straight back
+    volume.delete("/Viagem_ 2026").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(volume.stat("/Viagem_ 2026").is_err());
+    assert!(fx.transport.about_of(phone.channel.id).is_some());
+    fx.agent.shutdown().await;
+}

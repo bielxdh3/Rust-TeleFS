@@ -987,6 +987,25 @@ impl Transport for FakeTransport {
         Ok(info)
     }
 
+    async fn private_channels(&self) -> TgResult<Vec<DialogInfo>> {
+        self.enter("private_channels").await?;
+        let g = self.g();
+        Ok(g.channels
+            .iter()
+            .map(|c| DialogInfo {
+                id: c.channel.id,
+                title: c.title.clone(),
+                kind: DialogKind::Channel,
+                channel: Some(c.channel),
+            })
+            .collect())
+    }
+
+    async fn channel_about(&self, channel: ChannelRef) -> TgResult<String> {
+        self.enter("channel_about").await?;
+        Ok(self.about_of(channel.id).unwrap_or_default())
+    }
+
     async fn owned_channels(&self) -> TgResult<Vec<ChannelInfo>> {
         self.enter("owned_channels").await?;
         Ok(self.g().channels.clone())

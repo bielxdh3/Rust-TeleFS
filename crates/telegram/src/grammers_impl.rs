@@ -1345,6 +1345,53 @@ impl Transport for GrammersTransport {
             .ok_or_else(|| other("createChannel returned no channel"))
     }
 
+    async fn private_channels(&self) -> TgResult<Vec<DialogInfo>> {
+        let client = self.client();
+        let mut dialogs = client.iter_dialogs();
+        let mut out = Vec::new();
+        while let Some(d) = dialogs.next().await.map_err(map_err)? {
+            if let grammers_client::peer::Peer::Channel(ch) = d.peer()
+                && ch.raw.creator
+                && ch.raw.broadcast
+                && ch.raw.username.is_none()
+                && let Some(access_hash) = ch.raw.access_hash
+                && let Some(id) = d.peer_id().bot_api_dialog_id()
+            {
+                out.push(DialogInfo {
+                    id,
+                    title: d.peer().name().unwrap_or_default().to_owned(),
+                    kind: DialogKind::Channel,
+                    channel: Some(ChannelRef {
+                        id: ch.raw.id,
+                        access_hash,
+                    }),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn channel_about(&self, channel: ChannelRef) -> TgResult<String> {
+        let full = self
+            .client()
+            .invoke(&tl::functions::channels::GetFullChannel {
+                channel: input_channel(channel),
+            })
+            .await
+            .map_err(map_err)?;
+        let tl::enums::messages::ChatFull::Full(full) = full;
+        Ok(match full.full_chat {
+            tl::enums::ChatFull::ChannelFull(f) => f.about,
+            _ => String::new(),
+        })
+    }
+
+    fn dialog_id(&self, channel: ChannelRef) -> i64 {
+        PeerId::channel(channel.id)
+            .and_then(|id| id.bot_api_dialog_id())
+            .unwrap_or(channel.id)
+    }
+
     async fn owned_channels(&self) -> TgResult<Vec<ChannelInfo>> {
         // Only the dialog list's channel entries are read, and only those we created.
         let mut candidate_dialogs = Vec::new();
