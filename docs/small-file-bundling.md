@@ -11,10 +11,11 @@ Packed into 32 MiB documents it is about 160, so the send rate and FloodWait sto
 
 - A file whose whole content is at most 1 MiB. Larger files keep their own parts.
 - A bundle is one remote document: the stored bytes of each member, one after the other.
-- All members of a bundle share one upload namespace (the first-level folder), because that is what
-  picks the remote channel. Files of different first-level folders go in different bundles.
-- A bundle is sent when it reaches the part size, or when no new small file has arrived for 2 s, or
-  on unmount.
+- A bundle takes the small files that are due when the uploader reaches the first of them, up to the
+  part size or 1000 files. Files queued while a bundle is being sent form the next one. There is no
+  waiting period (the proposal had 2 s): it can be added if bundles turn out too small.
+- Members share one remote destination, which the adapter decides from the first-level folder's
+  channel route. A lone small file goes the ordinary way.
 
 ## Catalog
 
@@ -23,20 +24,21 @@ the remote document. Each member keeps its own `parts` row (`idx` 0, its own has
 share one `remote_ref`.
 
 `upload_attempts` is keyed by upload identity, one row per part. A bundle needs one identity for
-many parts, so it gets two new tables written before the send:
+many parts, so it has its own journal, written durably before the send:
 
-- `bundles(upload_id PRIMARY KEY, len, dispatched)`
 - `bundle_members(upload_id, node, version, publication_id, ref_offset, len, hash, block_size,
-  block_hashes, overhead)`: the hashes must be known before the send, or a bundle found after a
-  crash could not be adopted.
+  block_hashes, overhead)`, one row per member. The hashes must be known before the send, or a
+  bundle found after a crash could not be adopted.
 
-Both are local bookkeeping and are removed from exported snapshots. `parts(remote_ref)` gets an
-index, since deletion looks parts up by it and a bundle shares one reference among many rows.
-One bundle is sent (or settled) at a time, which bounds its memory to one part.
+After a crash, or a send without an answer, the identity is looked up on the remote before anything
+is sent again. A member whose file still reads as journaled is published; one that changed gets an
+obsolete row, so the document is collected when nothing else needs it. If the remote does not hold
+the document the rows are dropped and the files are sent again. Dirty data is kept until the part
+row is committed, as before.
 
-After a crash the identity is looked up on the remote, exactly as for a part today. If it is there,
-the members that are still current get their rows; if not, the bundle is dropped and the files stay
-queued. Dirty data is kept until the row is committed, as now.
+The journal is local bookkeeping and is removed from exported snapshots. `parts(remote_ref)` has an
+index, since deletion looks parts up by it and a bundle shares one reference among many rows. One
+bundle is sent or settled at a time, which bounds its memory to one part.
 
 ## Reads
 

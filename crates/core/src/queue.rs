@@ -298,6 +298,36 @@ impl Queue {
         })
     }
 
+    /// Due jobs of files of 1 to `max_size` bytes, in claim order.
+    pub(crate) fn due_small(&self, max_size: u64, limit: usize) -> Result<Vec<NodeId>> {
+        let max_size = i64::try_from(max_size).unwrap_or(i64::MAX);
+        self.db.with(|c| {
+            let mut st = c.prepare(
+                "SELECT j.node FROM upload_jobs j JOIN nodes n ON n.id = j.node
+                 WHERE j.state = 'queued' AND j.blocked = 0 AND j.next_attempt_at <= ?1
+                   AND n.deleted = 0 AND n.size BETWEEN 1 AND ?2
+                 ORDER BY j.next_attempt_at, j.node LIMIT ?3",
+            )?;
+            let rows = st.query_map((now_ms(), max_size, limit as i64), |r| r.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|n| n as u64)
+                .collect())
+        })
+    }
+
+    /// Take one particular queued job; `false` when it is no longer free to take.
+    pub(crate) fn claim(&self, node: NodeId) -> Result<bool> {
+        self.db.tx(|c| {
+            Ok(c.execute(
+                "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
+                 WHERE node = ?2 AND state = 'queued' AND blocked = 0",
+                (now_ms(), node as i64),
+            )? > 0)
+        })
+    }
+
     /// Give a claimed job back without penalty (its data changed while uploading).
     pub fn requeue(&self, node: NodeId) -> Result<()> {
         self.db.tx(|c| set_state(c, node, JobState::Queued))

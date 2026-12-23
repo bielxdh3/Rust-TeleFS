@@ -188,6 +188,7 @@ pub struct VolumeStats {
     pub storage: StorageDiagnostics,
 }
 
+mod bundle;
 mod dirty;
 mod import;
 mod spill;
@@ -353,6 +354,10 @@ struct Inner<S> {
     /// Part uploads, apart from `remote`: parts take a long time each, and when they held the
     /// same slots a read of any other file waited for whole parts to finish.
     uploads: Semaphore,
+    /// Largest file that is packed with others into one document; 0 = never.
+    bundle_limit: AtomicU64,
+    /// One bundle is sent or settled at a time, which bounds its memory to one part.
+    bundling: tokio::sync::Mutex<()>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// Part streams currently inside the remote backend call.
@@ -577,6 +582,8 @@ impl<S: RemoteStorage> Volume<S> {
                 storage,
                 remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
                 uploads: Semaphore::new(max_upload_parts),
+                bundle_limit: AtomicU64::new(0),
+                bundling: tokio::sync::Mutex::default(),
                 max_upload_parts,
                 active_upload_parts: AtomicU64::new(0),
                 recent_runs: Mutex::default(),
@@ -1396,6 +1403,15 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(node) = self.inner.queue.claim_next()? else {
             return Ok(None);
         };
+        self.upload_claimed(node, token).await.map(Some)
+    }
+
+    /// Run the attempt of a job this caller has claimed.
+    async fn upload_claimed(
+        &self,
+        node: NodeId,
+        token: &CancellationToken,
+    ) -> Result<UploadReport> {
         let result = match tokio::time::timeout(ATTEMPT_BUDGET, self.upload(node, token)).await {
             Ok(result) => result,
             // cut: the journal entry of the part in flight stays, and the job is rescheduled
@@ -1403,6 +1419,11 @@ impl<S: RemoteStorage> Volume<S> {
                 "upload attempt exceeded its time budget",
             ))),
         };
+        self.finish_attempt(node, result)
+    }
+
+    /// Record how the attempt of a claimed job ended.
+    fn finish_attempt(&self, node: NodeId, result: Result<UploadOutcome>) -> Result<UploadReport> {
         let outcome = match result {
             Ok(o) => o,
             Err(e) => {
@@ -1424,7 +1445,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
         };
         let _ = self.inner.cache.flush_counters();
-        Ok(Some(UploadReport { node, outcome }))
+        Ok(UploadReport { node, outcome })
     }
 
     /// Drain all due jobs with up to `workers` concurrent uploads.
@@ -1445,8 +1466,8 @@ impl<S: RemoteStorage> Volume<S> {
             let (vol, token) = (self.clone(), token.clone());
             set.spawn(async move {
                 let mut done = Vec::new();
-                while let Some(r) = vol.process_next_cancellable(&token).await? {
-                    done.push(r);
+                while let Some(reports) = vol.process_batch(&token).await? {
+                    done.extend(reports);
                 }
                 Ok::<_, CoreError>(done)
             });
@@ -2251,6 +2272,13 @@ impl<S: RemoteStorage> Volume<S> {
     /// stay queued (ten failed attempts park a part).
     pub async fn process_deletions(&self, limit: usize) -> Result<usize> {
         self.reconcile_pending_attempts(limit.max(1)).await?;
+        // a bundle nobody will send again still has to be found, to collect its document
+        if let Ok(_alone) = self.inner.bundling.try_lock() {
+            match self.settle_bundles().await {
+                Err(CoreError::Storage(e)) if e.transient => {}
+                other => other?,
+            }
+        }
         let todo: Vec<RemoteRef> = self.inner.db.with(|c| {
             let mut st = c.prepare(
                 "SELECT remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10

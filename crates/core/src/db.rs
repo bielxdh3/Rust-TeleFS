@@ -166,7 +166,7 @@ impl Db {
         self.with(|c| Ok(c.execute("VACUUM INTO ?1", [path])?))?;
         let copy = Connection::open(dest)?;
         copy.execute_batch(
-            "DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts;
+            "DELETE FROM cache_blocks; DELETE FROM dirty_blocks; DELETE FROM cache_entries; DELETE FROM upload_jobs; DELETE FROM upload_attempts; DELETE FROM bundle_members;
              UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
              UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
                  WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)

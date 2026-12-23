@@ -1,0 +1,553 @@
+//! Small files packed into one remote document (see `docs/small-file-bundling.md`).
+//!
+//! Each member is sealed and hashed on its own and gets an ordinary part row pointing into the
+//! shared document. The members are journaled with their hashes before the send, so a document
+//! the remote accepted without answering is adopted instead of sent again. Dirty data is kept
+//! until the part row is committed.
+
+use super::*;
+use crate::queue::JobState;
+use tokio::io::AsyncReadExt;
+
+/// Most files in one bundle: bounds the time its members wait and its catalog work.
+const MAX_MEMBERS: usize = 1000;
+/// Due small jobs looked at for one bundle; those of other folders are left for theirs.
+const CANDIDATES: usize = 4 * MAX_MEMBERS;
+
+struct Member {
+    node: NodeId,
+    /// The version being published.
+    target: u64,
+    publication_id: UploadId,
+    ref_offset: u64,
+    len: u64,
+    block_size: u64,
+    overhead: u64,
+    hash: [u8; 32],
+    block_hashes: Vec<u8>,
+    /// Change counter of the file when its bytes were read.
+    epoch: u64,
+    /// No other upload of the file runs beside this one.
+    _uploading: tokio::sync::OwnedMutexGuard<()>,
+}
+
+enum Prepared {
+    /// Read into the bundle.
+    Member(Member),
+    /// Nothing to bundle: the job was ended.
+    Done(UploadOutcome),
+    /// The ordinary path handles this one.
+    Alone,
+}
+
+impl<S: RemoteStorage> Volume<S> {
+    /// Pack files of up to `limit` bytes into shared documents (0 turns it off).
+    pub fn set_bundle_limit(&self, limit: u64) {
+        self.inner.bundle_limit.store(limit, Ordering::SeqCst);
+    }
+
+    /// Upload the next due job, together with other small ones when bundling is on.
+    pub(super) async fn process_batch(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<Option<Vec<UploadReport>>> {
+        if token.is_cancelled() {
+            return Ok(None);
+        }
+        let Some(node) = self.inner.queue.claim_next()? else {
+            return Ok(None);
+        };
+        if self.bundles(node)? {
+            return self.upload_bundle(node, token).await.map(Some);
+        }
+        Ok(Some(vec![self.upload_claimed(node, token).await?]))
+    }
+
+    fn bundles(&self, id: NodeId) -> Result<bool> {
+        let limit = self.inner.bundle_limit.load(Ordering::SeqCst);
+        if limit == 0 {
+            return Ok(false);
+        }
+        match self.inner.catalog.get(id) {
+            Ok(node) => Ok(node.size > 0 && node.size <= limit.min(self.part_geometry().2)),
+            Err(CoreError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn upload_bundle(
+        &self,
+        first: NodeId,
+        token: &CancellationToken,
+    ) -> Result<Vec<UploadReport>> {
+        let alone = self.inner.bundling.lock().await;
+        if let Err(e) = self.settle_bundles().await {
+            return Ok(vec![self.finish_attempt(first, Err(e))?]);
+        }
+        // settling may have adopted this very file
+        if self
+            .inner
+            .queue
+            .job(first)?
+            .is_some_and(|j| j.state != JobState::Uploading)
+        {
+            return Ok(vec![UploadReport {
+                node: first,
+                outcome: UploadOutcome::Confirmed,
+            }]);
+        }
+        let room = self.part_geometry().2;
+        let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
+        let namespace = upload_namespace(&self.inner.catalog, &self.inner.catalog.get(first)?)?;
+        let mut reports = Vec::new();
+        let mut members: Vec<Member> = Vec::new();
+        let (mut data, mut plain) = (Vec::new(), 0);
+        let others = self.inner.queue.due_small(limit, CANDIDATES)?;
+        for id in std::iter::once(first).chain(others.into_iter().filter(|id| *id != first)) {
+            if members.len() == MAX_MEMBERS || token.is_cancelled() {
+                break;
+            }
+            if id != first {
+                let node = match self.inner.catalog.get(id) {
+                    Ok(node) => node,
+                    Err(CoreError::NotFound) => continue,
+                    Err(e) => return Err(e),
+                };
+                if plain + node.size > room
+                    || !self.inner.storage.same_destination(
+                        namespace.as_deref(),
+                        upload_namespace(&self.inner.catalog, &node)?.as_deref(),
+                    )
+                    || !self.inner.queue.claim(id)?
+                {
+                    continue;
+                }
+            }
+            match self.prepare_member(id, &mut data).await {
+                Ok(Prepared::Member(member)) => {
+                    plain += member.len;
+                    members.push(member);
+                }
+                Ok(Prepared::Done(outcome)) => reports.push(UploadReport { node: id, outcome }),
+                Ok(Prepared::Alone) if id == first => {
+                    drop(alone);
+                    return Ok(vec![self.upload_claimed(id, token).await?]);
+                }
+                Ok(Prepared::Alone) => self.inner.queue.requeue(id)?,
+                Err(e) => reports.push(self.finish_attempt(id, Err(e))?),
+            }
+        }
+        // a lone file goes the ordinary way
+        if let [member] = members.as_slice() {
+            let id = member.node;
+            drop(members);
+            drop(alone);
+            reports.push(self.upload_claimed(id, token).await?);
+            return Ok(reports);
+        }
+        if !members.is_empty() {
+            self.send_bundle(namespace, members, data, token, &mut reports)
+                .await?;
+        }
+        let _ = self.inner.cache.flush_counters();
+        Ok(reports)
+    }
+
+    /// Append the stored bytes of a claimed small file to `data`.
+    async fn prepare_member(&self, id: NodeId, data: &mut Vec<u8>) -> Result<Prepared> {
+        if self.writer_parts_in_flight(id) {
+            return Ok(Prepared::Alone);
+        }
+        let Ok(uploading) = self.upload_lock(id).try_lock_owned() else {
+            return Ok(Prepared::Alone);
+        };
+        let guard = self.guard(id);
+        let snapshot = {
+            let st = lock(&guard);
+            if self.inner.cache.write_pending(id)? {
+                self.inner.queue.mark_unverified(id)?;
+                return Ok(Prepared::Done(UploadOutcome::Cancelled));
+            }
+            match self.inner.catalog.get(id) {
+                Ok(n) if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) => {
+                    Some((n, st.epoch))
+                }
+                Ok(_) | Err(CoreError::NotFound) => None,
+                Err(e) => return Err(e),
+            }
+        };
+        let Some((node, epoch)) = snapshot else {
+            return Ok(Prepared::Done(self.drop_job(id)?));
+        };
+        // parts already on the way or on the remote belong to the ordinary path
+        let started: bool = self.inner.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM upload_attempts WHERE node = ?1)
+                     OR EXISTS (SELECT 1 FROM parts WHERE node = ?1 AND state = 'staged')",
+                [id as i64],
+                |r| r.get(0),
+            )?)
+        })?;
+        if started || !self.bundles(id)? {
+            return Ok(Prepared::Alone);
+        }
+        self.sync_before_upload(id, epoch)?;
+        let publication_id = self.inner.queue.upload_id(id)?;
+        let at = data.len();
+        let (hashes, block_size, overhead) = match self
+            .read_member(id, &node, epoch, publication_id, data)
+            .await
+        {
+            Ok(read) => read,
+            // the file changed or went away while it was read
+            Err(_) if lock(&guard).epoch != epoch => {
+                data.truncate(at);
+                return Ok(Prepared::Done(self.superseded(id)?));
+            }
+            Err(e) => {
+                data.truncate(at);
+                return Err(e);
+            }
+        };
+        Ok(Prepared::Member(Member {
+            node: id,
+            target: node.version + 1,
+            publication_id,
+            ref_offset: at as u64,
+            len: node.size,
+            block_size,
+            overhead,
+            hash: hashes.whole,
+            block_hashes: hashes.block_bytes(),
+            epoch,
+            _uploading: uploading,
+        }))
+    }
+
+    /// The stored (sealed, if encrypted) bytes of a whole file, appended to `data`.
+    async fn read_member(
+        &self,
+        id: NodeId,
+        node: &Node,
+        epoch: u64,
+        publication_id: UploadId,
+        data: &mut Vec<u8>,
+    ) -> Result<(PartHashes, u64, u64)> {
+        let (overhead, bs, _) = self.part_geometry();
+        let (len, target) = (node.size, node.version + 1);
+        let ent = self
+            .inner
+            .cache
+            .entry(id)?
+            .filter(|e| e.dirty)
+            .ok_or_else(|| CoreError::Integrity("dirty cache entry vanished".into()))?;
+        let rv = self.remote_view(node, ent.base_len)?;
+        let crypt = self.inner.cipher.as_ref().map(|cipher| CryptCtx {
+            cipher: cipher.clone(),
+            node: id,
+            version: target,
+            part: 0,
+            upload_id: publication_id.for_part(0, 0, len, bs, overhead, target),
+        });
+        let guard = self.guard(id);
+        let (mut reader, hashes) =
+            self.part_reader(id, node, &ent, &rv, &guard, epoch, (0, len, bs), crypt)?;
+        let at = data.len();
+        reader.read_to_end(data).await?;
+        let hashes = lock(&hashes).clone();
+        let stored = len + len.div_ceil(bs) * overhead;
+        if hashes.read != stored || (data.len() - at) as u64 != stored {
+            return Err(CoreError::Integrity("the part stream ended early".into()));
+        }
+        Ok((hashes, bs, overhead))
+    }
+
+    async fn send_bundle(
+        &self,
+        namespace: Option<String>,
+        members: Vec<Member>,
+        data: Vec<u8>,
+        token: &CancellationToken,
+        reports: &mut Vec<UploadReport>,
+    ) -> Result<()> {
+        let permit = tokio::select! {
+            biased;
+            () = token.cancelled() => None,
+            permit = self.inner.uploads.acquire() => {
+                Some(permit.map_err(|_| CoreError::Cancelled)?)
+            }
+        };
+        let Some(_permit) = permit else {
+            for m in &members {
+                self.inner.queue.requeue(m.node)?;
+                reports.push(UploadReport {
+                    node: m.node,
+                    outcome: UploadOutcome::Cancelled,
+                });
+            }
+            return Ok(());
+        };
+        let upload_id = UploadId::new_random()?;
+        self.inner.db.tx_durable(|c| {
+            let mut st = c.prepare(
+                "INSERT INTO bundle_members(upload_id, node, version, publication_id, ref_offset,
+                                            len, hash, block_size, block_hashes, overhead)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for m in &members {
+                st.execute((
+                    upload_id.as_bytes().as_slice(),
+                    m.node as i64,
+                    m.target as i64,
+                    m.publication_id.as_bytes().as_slice(),
+                    m.ref_offset as i64,
+                    m.len as i64,
+                    m.hash.as_slice(),
+                    m.block_size as i64,
+                    &m.block_hashes,
+                    m.overhead as i64,
+                ))?;
+            }
+            Ok(())
+        })?;
+        let put = {
+            let _active = ActiveUploadPart::new(&self.inner.active_upload_parts);
+            let send = self.inner.storage.put_part_with_id_to(
+                namespace,
+                upload_id,
+                data.len() as u64,
+                data.as_slice(),
+            );
+            // cut: the journal stays, so the next pass asks the remote first
+            tokio::time::timeout(ATTEMPT_BUDGET, send)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(StorageError::transient(
+                        "bundle upload exceeded its time budget",
+                    ))
+                })
+        };
+        match put {
+            Ok(remote) => {
+                let mut committed = Vec::new();
+                for m in &members {
+                    let outcome = self.commit_member(upload_id, m, &remote, Some(m.epoch))?;
+                    let outcome = match outcome {
+                        Some(outcome) => outcome,
+                        // changed or deleted while the bundle was on its way
+                        None => self.superseded(m.node)?,
+                    };
+                    if outcome == UploadOutcome::Confirmed {
+                        committed.push((m.node, m.epoch));
+                    }
+                    reports.push(UploadReport {
+                        node: m.node,
+                        outcome,
+                    });
+                }
+                self.release_published(&committed)?;
+            }
+            // The journal stays: the next pass asks the remote before anything is sent again.
+            Err(e) => {
+                for m in &members {
+                    reports.push(self.finish_attempt(m.node, Err(e.clone().into()))?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record the part of a member of a document that is on the remote, and drop its journal row.
+    /// It becomes the file's published version only if the file is still as it was read
+    /// (`unchanged_since`); otherwise the part is garbage and `None` is returned.
+    fn commit_member(
+        &self,
+        upload_id: UploadId,
+        m: &Member,
+        remote: &RemoteRef,
+        unchanged_since: Option<u64>,
+    ) -> Result<Option<UploadOutcome>> {
+        let guard = self.guard(m.node);
+        let mut st = lock(&guard);
+        let current = unchanged_since == Some(st.epoch)
+            && self.inner.cache.entry(m.node)?.is_some_and(|e| e.dirty)
+            && self
+                .inner
+                .catalog
+                .get(m.node)
+                .is_ok_and(|n| n.version + 1 == m.target && n.size == m.len);
+        self.inner.db.tx(|c| {
+            let (state, at) = if current {
+                ("staged", 0)
+            } else {
+                ("obsolete", next_retention_timestamp_tx(c)?)
+            };
+            c.execute(
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state,
+                                   block_size, block_hashes, overhead, obsolete_at, ref_offset)
+                 VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                (
+                    m.node as i64,
+                    m.target as i64,
+                    m.len as i64,
+                    m.hash.as_slice(),
+                    &remote.0,
+                    state,
+                    m.block_size as i64,
+                    &m.block_hashes,
+                    m.overhead as i64,
+                    at,
+                    m.ref_offset as i64,
+                ),
+            )?;
+            c.execute(
+                "DELETE FROM bundle_members WHERE upload_id = ?1 AND node = ?2",
+                (upload_id.as_bytes().as_slice(), m.node as i64),
+            )?;
+            if current {
+                publish(c, m.node, m.target - 1, m.len, 1)?;
+            }
+            Ok(())
+        })?;
+        if !current {
+            return Ok(None);
+        }
+        st.staged = false;
+        st.unsynced = false;
+        Ok(Some(UploadOutcome::Confirmed))
+    }
+
+    /// Make the published members durable with one flush, then drop the local copies that are
+    /// not kept as cache.
+    fn release_published(&self, published: &[(NodeId, u64)]) -> Result<()> {
+        if published.is_empty() {
+            return Ok(());
+        }
+        self.inner.db.retention_timestamp()?; // a durable commit: it flushes the ones before it
+        if self.inner.cache.read_cache_enabled() && !self.inner.cache.memory_staging_enabled() {
+            return Ok(());
+        }
+        for &(node, epoch) in published {
+            let guard = self.guard(node);
+            let st = lock(&guard);
+            if st.epoch == epoch {
+                self.inner.cache.remove(node)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ask the remote about journaled bundles: adopt what it holds, forget what it does not.
+    /// Only the holder of `bundling` may call this.
+    pub(super) async fn settle_bundles(&self) -> Result<()> {
+        let journaled: Vec<Vec<u8>> = self.inner.db.with(|c| {
+            let mut st = c.prepare("SELECT DISTINCT upload_id FROM bundle_members")?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })?;
+        for raw in journaled {
+            let upload_id = UploadId::from_bytes(&raw)
+                .ok_or_else(|| CoreError::Integrity("invalid bundle identity".into()))?;
+            let remote = match self.inner.storage.settle_part_upload(upload_id).await {
+                Ok(remote) => remote,
+                Err(e) if e.transient => return Err(e.into()),
+                // a backend that cannot look uploads up sends again
+                Err(_) => None,
+            };
+            if let Some(remote) = remote {
+                self.adopt_bundle(upload_id, &remote).await?;
+            } else {
+                self.inner.db.tx(|c| {
+                    c.execute("DELETE FROM bundle_members WHERE upload_id = ?1", [&raw])?;
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn adopt_bundle(&self, upload_id: UploadId, remote: &RemoteRef) -> Result<()> {
+        type Row = (u64, u64, Vec<u8>, u64, u64, Vec<u8>, u64, Vec<u8>, u64);
+        let rows: Vec<Row> = self.inner.db.with(|c| {
+            let mut st = c.prepare(
+                "SELECT node, version, publication_id, ref_offset, len, hash, block_size,
+                        block_hashes, overhead
+                 FROM bundle_members WHERE upload_id = ?1",
+            )?;
+            let rows = st.query_map([upload_id.as_bytes().as_slice()], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, i64>(4)? as u64,
+                    r.get(5)?,
+                    r.get::<_, i64>(6)? as u64,
+                    r.get(7)?,
+                    r.get::<_, i64>(8)? as u64,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })?;
+        let mut published = Vec::new();
+        for (
+            node,
+            target,
+            publication,
+            ref_offset,
+            len,
+            hash,
+            block_size,
+            block_hashes,
+            overhead,
+        ) in rows
+        {
+            // an upload of this file is running: its row waits for the next pass
+            let Ok(uploading) = self.upload_lock(node).try_lock_owned() else {
+                continue;
+            };
+            let bad = || CoreError::Integrity("invalid bundle journal row".into());
+            let member = Member {
+                node,
+                target,
+                publication_id: UploadId::from_bytes(&publication).ok_or_else(bad)?,
+                ref_offset,
+                len,
+                block_size,
+                overhead,
+                hash: hash.try_into().map_err(|_| bad())?,
+                block_hashes,
+                epoch: lock(&self.guard(node)).epoch,
+                _uploading: uploading,
+            };
+            let unchanged = self.still_the_same(&member).await?.then_some(member.epoch);
+            if self
+                .commit_member(upload_id, &member, remote, unchanged)?
+                .is_some()
+            {
+                published.push((node, member.epoch));
+            }
+        }
+        self.release_published(&published)
+    }
+
+    /// Would reading the file now give the bytes that were journaled?
+    async fn still_the_same(&self, m: &Member) -> Result<bool> {
+        let node = match self.inner.catalog.get(m.node) {
+            Ok(node) => node,
+            Err(CoreError::NotFound) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if node.version + 1 != m.target
+            || node.size != m.len
+            || !self.inner.cache.entry(m.node)?.is_some_and(|e| e.dirty)
+        {
+            return Ok(false);
+        }
+        let mut data = Vec::new();
+        Ok(self
+            .read_member(m.node, &node, m.epoch, m.publication_id, &mut data)
+            .await
+            .is_ok_and(|(hashes, ..)| hashes.whole == m.hash))
+    }
+}
