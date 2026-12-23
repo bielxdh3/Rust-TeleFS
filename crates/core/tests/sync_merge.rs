@@ -1,0 +1,277 @@
+//! Two PCs that change the same things before seeing each other end up with the same drive
+//! (docs/rust/SYNC.md).
+
+mod common;
+
+use common::*;
+use std::collections::BTreeMap;
+use telefs_core::volume::{SyncRecord, Volume};
+
+const PART: u64 = 1024;
+const NAMES: [&str; 2] = ["A", "B"];
+
+struct Pcs {
+    a: Fx,
+    _dir: tempfile::TempDir,
+    b: Vol,
+    /// The channel: record `i` is message `i + 1`.
+    log: Vec<(usize, SyncRecord)>,
+    read: [usize; 2],
+}
+
+impl Pcs {
+    fn new() -> Self {
+        let a = Fx::new(PART, 1 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let b = Volume::open(&dir.path().join("vol"), a.storage.clone(), a.cfg.clone()).unwrap();
+        Self {
+            a,
+            _dir: dir,
+            b,
+            log: Vec::new(),
+            read: [0, 0],
+        }
+    }
+
+    fn vol(&self, pc: usize) -> &Vol {
+        if pc == 0 { &self.a.vol } else { &self.b }
+    }
+
+    async fn publish(&mut self, pc: usize) {
+        self.vol(pc).run_uploads(2).await.unwrap();
+        for _ in 0..10 {
+            let pending = self.vol(pc).sync_pending().unwrap();
+            if pending.is_empty() {
+                return;
+            }
+            for record in pending {
+                let revision = self.log.len() as i64 + 1;
+                self.vol(pc).sync_sent(&record, revision).unwrap();
+                self.log.push((pc, record));
+            }
+        }
+        panic!("PC {pc} never runs out of things to publish");
+    }
+
+    fn receive(&mut self, pc: usize) {
+        for i in self.read[pc]..self.log.len() {
+            let (from, record) = &self.log[i];
+            if *from != pc {
+                self.vol(pc)
+                    .sync_merge(record, i as i64 + 1, NAMES[*from], NAMES[pc])
+                    .unwrap();
+            }
+        }
+        self.read[pc] = self.log.len();
+    }
+
+    /// Both publish before either reads, then keep going until neither has anything to say.
+    async fn settle(&mut self) {
+        for _ in 0..5 {
+            let before = self.log.len();
+            for pc in 0..2 {
+                self.publish(pc).await;
+            }
+            for pc in 0..2 {
+                self.receive(pc);
+            }
+            if self.log.len() == before && self.read == [before, before] {
+                return;
+            }
+        }
+        panic!("the two PCs keep answering each other: {:?}", self.log);
+    }
+
+    /// The drive as both PCs see it: path -> contents (`None` for a folder).
+    async fn agreed_tree(&self) -> BTreeMap<String, Option<String>> {
+        let a = tree(&self.a.vol).await;
+        assert_eq!(
+            a,
+            tree(&self.b).await,
+            "the PCs disagree; log: {:#?}",
+            self.log
+        );
+        a
+    }
+}
+
+async fn tree(vol: &Vol) -> BTreeMap<String, Option<String>> {
+    let mut out = BTreeMap::new();
+    let mut folders = vec![String::new()];
+    while let Some(folder) = folders.pop() {
+        let at = if folder.is_empty() { "/" } else { &folder };
+        for node in vol.list(at).unwrap() {
+            let path = format!("{folder}/{}", node.name);
+            if vol.list(&path).is_ok() {
+                folders.push(path.clone());
+                out.insert(path, None);
+            } else {
+                let h = vol.open_file(&path).unwrap();
+                let data = vol.read(h, 0, node.size as usize).await.unwrap();
+                vol.close(h).unwrap();
+                out.insert(path, Some(String::from_utf8(data).unwrap()));
+            }
+        }
+    }
+    out
+}
+
+async fn write(vol: &Vol, path: &str, data: &str) {
+    let h = match vol.open_file(path) {
+        Ok(h) => h,
+        Err(_) => vol.create(path).unwrap(),
+    };
+    vol.truncate(h, 0).await.unwrap();
+    vol.write(h, 0, data.as_bytes()).await.unwrap();
+    vol.close(h).unwrap();
+}
+
+fn files(list: &[(&str, &str)]) -> BTreeMap<String, Option<String>> {
+    list.iter()
+        .map(|(path, data)| ((*path).into(), Some((*data).into())))
+        .collect()
+}
+
+/// Both PCs start with `/f.txt`.
+async fn shared() -> Pcs {
+    let mut pcs = Pcs::new();
+    write(&pcs.a.vol, "/f.txt", "shared").await;
+    pcs.settle().await;
+    pcs
+}
+
+#[tokio::test]
+async fn two_edits_keep_both_and_the_earlier_one_keeps_the_name() {
+    let mut pcs = shared().await;
+    write(&pcs.a.vol, "/f.txt", "from a").await;
+    write(&pcs.b, "/f.txt", "from b").await;
+    pcs.settle().await;
+    assert_eq!(
+        pcs.agreed_tree().await,
+        files(&[("/f.txt", "from a"), ("/f (conflict from B).txt", "from b")])
+    );
+}
+
+#[tokio::test]
+async fn a_pc_that_edited_twice_before_reading_gets_one_conflict_copy() {
+    let mut pcs = shared().await;
+    write(&pcs.a.vol, "/f.txt", "from a").await;
+    pcs.publish(0).await;
+    write(&pcs.b, "/f.txt", "b one").await;
+    pcs.publish(1).await;
+    write(&pcs.a.vol, "/f.txt", "a again").await;
+    pcs.publish(0).await;
+    write(&pcs.b, "/f.txt", "b two").await;
+    pcs.settle().await;
+    assert_eq!(
+        pcs.agreed_tree().await,
+        files(&[("/f.txt", "a again"), ("/f (conflict from B).txt", "b two")])
+    );
+}
+
+#[tokio::test]
+async fn two_new_items_with_one_name_keep_both() {
+    let mut pcs = Pcs::new();
+    write(&pcs.a.vol, "/n.txt", "from a").await;
+    write(&pcs.b, "/n.txt", "from b").await;
+    pcs.a.vol.mkdir("/d").unwrap();
+    pcs.b.mkdir("/d").unwrap();
+    write(&pcs.b, "/d/inside", "x").await;
+    pcs.settle().await;
+    let mut expected = files(&[
+        ("/n.txt", "from a"),
+        ("/n (conflict from B).txt", "from b"),
+        ("/d (conflict from B)/inside", "x"),
+    ]);
+    expected.insert("/d".into(), None);
+    expected.insert("/d (conflict from B)".into(), None);
+    assert_eq!(pcs.agreed_tree().await, expected);
+}
+
+#[tokio::test]
+async fn an_edit_survives_a_delete_in_either_order() {
+    for editor in [0, 1] {
+        let mut pcs = shared().await;
+        write(pcs.vol(editor), "/f.txt", "edited").await;
+        pcs.vol(1 - editor).delete("/f.txt").unwrap();
+        pcs.settle().await;
+        assert_eq!(
+            pcs.agreed_tree().await,
+            files(&[("/f.txt", "edited")]),
+            "PC {editor} edited"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_earlier_of_two_moves_stays_and_a_move_merges_with_an_edit() {
+    let mut pcs = shared().await;
+    pcs.a.vol.rename("/f.txt", "/a.txt", false).unwrap();
+    pcs.b.rename("/f.txt", "/b.txt", false).unwrap();
+    pcs.settle().await;
+    assert_eq!(pcs.agreed_tree().await, files(&[("/a.txt", "shared")]));
+
+    for mover in [0, 1] {
+        let mut pcs = shared().await;
+        pcs.vol(mover)
+            .rename("/f.txt", "/moved.txt", false)
+            .unwrap();
+        write(pcs.vol(1 - mover), "/f.txt", "edited").await;
+        pcs.settle().await;
+        assert_eq!(
+            pcs.agreed_tree().await,
+            files(&[("/moved.txt", "edited")]),
+            "PC {mover} moved"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unpublished_local_file_steps_aside_and_is_published_after() {
+    let mut pcs = shared().await;
+    write(&pcs.a.vol, "/f.txt", "from a").await;
+    pcs.publish(0).await;
+    // B has not uploaded or published when A's record arrives
+    write(&pcs.b, "/f.txt", "b, local only").await;
+    pcs.receive(1);
+    pcs.settle().await;
+    assert_eq!(
+        pcs.agreed_tree().await,
+        files(&[
+            ("/f.txt", "from a"),
+            ("/f (conflict from B).txt", "b, local only")
+        ])
+    );
+}
+
+#[tokio::test]
+async fn a_folder_that_got_a_new_file_survives_its_delete() {
+    for adder in [0, 1] {
+        let mut pcs = Pcs::new();
+        pcs.a.vol.mkdir("/d").unwrap();
+        pcs.settle().await;
+        write(pcs.vol(adder), "/d/new", "kept").await;
+        pcs.vol(1 - adder).delete("/d").unwrap();
+        pcs.settle().await;
+        let mut expected = files(&[("/d/new", "kept")]);
+        expected.insert("/d".into(), None);
+        assert_eq!(pcs.agreed_tree().await, expected, "PC {adder} added");
+    }
+}
+
+#[tokio::test]
+async fn a_moved_file_survives_a_delete_in_either_order() {
+    for mover in [0, 1] {
+        let mut pcs = shared().await;
+        pcs.vol(mover)
+            .rename("/f.txt", "/moved.txt", false)
+            .unwrap();
+        pcs.vol(1 - mover).delete("/f.txt").unwrap();
+        pcs.settle().await;
+        assert_eq!(
+            pcs.agreed_tree().await,
+            files(&[("/moved.txt", "shared")]),
+            "PC {mover} moved"
+        );
+    }
+}

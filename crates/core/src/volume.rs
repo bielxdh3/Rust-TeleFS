@@ -196,6 +196,7 @@ mod import;
 mod reuse;
 mod spill;
 mod sync;
+mod sync_merge;
 mod upload_progress;
 pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
 

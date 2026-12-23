@@ -1,5 +1,6 @@
 //! Changes to tell the other PCs that share this drive (docs/rust/SYNC.md).
 
+use super::sync_merge::{CONTENT, PLACE, mark};
 use super::*;
 use crate::catalog::ROOT_ID;
 use crate::path::{name_key, validate_component};
@@ -241,7 +242,16 @@ fn position(c: &Connection) -> Result<i64> {
     .unwrap_or(0))
 }
 
-fn node_of_uid(c: &Connection, uid: &str) -> Result<Option<NodeId>> {
+fn advance(c: &Connection, revision: i64) -> Result<()> {
+    c.execute(
+        "INSERT INTO meta(key, value) VALUES ('sync_position', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = ?1",
+        [revision],
+    )?;
+    Ok(())
+}
+
+pub(super) fn node_of_uid(c: &Connection, uid: &str) -> Result<Option<NodeId>> {
     Ok(c.query_row(
         "SELECT id FROM nodes WHERE uid = ?1 AND uid <> '' AND deleted = 0",
         [uid],
@@ -283,7 +293,7 @@ fn free_place(c: &Connection, parent: &str, name: &str, id: NodeId) -> Result<Op
 }
 
 /// Is `folder` the node `id` or somewhere below it?
-fn inside(c: &Connection, mut folder: NodeId, id: NodeId) -> Result<bool> {
+pub(super) fn inside(c: &Connection, mut folder: NodeId, id: NodeId) -> Result<bool> {
     while folder != ROOT_ID {
         if folder == id {
             return Ok(true);
@@ -298,7 +308,7 @@ fn inside(c: &Connection, mut folder: NodeId, id: NodeId) -> Result<bool> {
 }
 
 /// Point node `id` at another PC's parts, as its content version `version`.
-fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncContent) -> Result<()> {
+pub(super) fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncContent) -> Result<()> {
     c.execute(
         "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
         (id as i64, next_retention_timestamp_tx(c)?),
@@ -402,6 +412,12 @@ fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied,
                     uid, parent, name, dir, version, mtime_ms, readonly, revision,
                 ),
             )?;
+            if content.is_some() || record.base == 0 {
+                mark(c, uid, CONTENT, revision)?;
+            }
+            if record.base == 0 {
+                mark(c, uid, PLACE, revision)?;
+            }
         }
         SyncChange::Move { parent, name } => {
             let Some(row) = unchanged(c, uid, record.base)? else {
@@ -421,6 +437,7 @@ fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied,
                 "UPDATE sync_nodes SET parent = ?2, name = ?3, revision = ?4 WHERE uid = ?1",
                 (uid, parent, name, revision),
             )?;
+            mark(c, uid, PLACE, revision)?;
         }
         SyncChange::Delete => {
             // gone on both PCs already: nothing to compare
@@ -471,11 +488,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             let outcome = apply(c, record, revision)?;
             if outcome.0 == Applied::Done {
-                c.execute(
-                    "INSERT INTO meta(key, value) VALUES ('sync_position', ?1)
-                     ON CONFLICT(key) DO UPDATE SET value = ?1",
-                    [revision],
-                )?;
+                advance(c, revision)?;
             }
             Ok(outcome)
         })?;
@@ -488,6 +501,38 @@ impl<S: RemoteStorage> Volume<S> {
             self.cancel_node(id);
         }
         Ok(applied)
+    }
+
+    /// [`Volume::sync_apply`], settling a collision so both PCs keep everything.
+    pub fn sync_merge(
+        &self,
+        record: &SyncRecord,
+        revision: i64,
+        from: &str,
+        me: &str,
+    ) -> Result<()> {
+        if self.sync_apply(record, revision)? == Applied::Done {
+            return Ok(());
+        }
+        let id = self
+            .inner
+            .db
+            .with(|c| node_of_uid(c, &sync_merge::target(c, record)?))?;
+        let guard = id.map(|id| self.guard(id));
+        let mut state = guard.as_ref().map(|g| lock(g));
+        let stale = self.inner.db.tx_durable(|c| {
+            let stale = sync_merge::merge(c, record, revision, from, me)?;
+            advance(c, revision)?;
+            Ok(stale)
+        })?;
+        if let Some(stale) = stale {
+            if let Some(state) = state.as_mut() {
+                state.bump_all();
+            }
+            self.inner.cache.discard_file(stale)?;
+            self.cancel_node(stale);
+        }
+        Ok(())
     }
 
     /// The last record applied from another PC (0: none).
@@ -551,12 +596,19 @@ impl<S: RemoteStorage> Volume<S> {
                             revision,
                         ),
                     )?;
+                    if content.is_some() || record.base == 0 {
+                        mark(c, &record.uid, CONTENT, revision)?;
+                    }
+                    if record.base == 0 {
+                        mark(c, &record.uid, PLACE, revision)?;
+                    }
                 }
                 SyncChange::Move { parent, name } => {
                     c.execute(
                         "UPDATE sync_nodes SET parent = ?2, name = ?3, revision = ?4 WHERE uid = ?1",
                         (&record.uid, parent, name, revision),
                     )?;
+                    mark(c, &record.uid, PLACE, revision)?;
                 }
                 SyncChange::Delete => {
                     c.execute("DELETE FROM sync_nodes WHERE uid = ?1", [&record.uid])?;

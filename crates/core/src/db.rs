@@ -33,9 +33,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (19, include_str!("schema_v19.sql")),
     (20, include_str!("schema_v20.sql")),
     (21, include_str!("schema_v21.sql")),
+    (22, include_str!("schema_v22.sql")),
 ];
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 21;
+pub const CURRENT_SCHEMA_VERSION: u32 = 22;
 
 #[derive(Clone)]
 pub struct Db {

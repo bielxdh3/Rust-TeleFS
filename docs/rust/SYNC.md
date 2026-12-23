@@ -106,13 +106,8 @@ Each step ships on its own with tests, and does nothing for drives without sync.
 1. A uid for every node. Existing nodes derive it from `(id, ctime)`, so two PCs that already
    share a catalog through a snapshot agree on it.
 2. Pending changes and their records.
-3. Apply and merge rules, tested with two volumes over one in-memory channel.
-   - Done: records that collide with nothing are applied; a colliding one changes nothing and is
-     reported as a conflict.
-   - Next: a collision with a change this PC has not published renames the local item aside.
-   - Next: two records already in the log that were made on the same base. The later one must
-     become the same conflict copy on every PC, including the one that wrote it, so each PC has to
-     run its own records through the same rules instead of only noting them as sent.
+3. Apply and merge rules, tested with two PCs over one in-memory channel. Done, except two folders
+   moved into each other at the same time, which each PC keeps as it had them.
 4. Channel log in the Telegram adapter: encode and seal records, send, read after a position.
 5. Acks and the deletion gate.
 6. Agent loop, joining a drive, device removal.
