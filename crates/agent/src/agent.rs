@@ -1346,11 +1346,18 @@ const BUNDLE_WAIT: Duration = Duration::from_secs(2);
 /// Finished imports kept for `ImportStatus`.
 const KEPT_IMPORTS: usize = 32;
 
-struct AuthCancellationReset<'a>(&'a Mutex<CancellationToken>);
+struct AuthCancellationReset<'a> {
+    auth_cancellation: &'a Mutex<CancellationToken>,
+    request_gate: &'a RequestGate,
+}
 
 impl Drop for AuthCancellationReset<'_> {
     fn drop(&mut self) {
-        *lock(self.0) = CancellationToken::new();
+        let gate = lock(&self.request_gate.state);
+        // Shutdown owns the cancelled token after closing request admission.
+        if !gate.closed {
+            *lock(self.auth_cancellation) = CancellationToken::new();
+        }
     }
 }
 
@@ -3733,8 +3740,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let budget = self.timings.shutdown_timeout;
         let mut told = BTreeSet::new();
         loop {
-            self.cancel_auth_transitions();
             self.request_gate.close();
+            self.cancel_auth_transitions();
             self.request_gate.drain().await;
             self.stop_qr().await;
             let all: Vec<_> = lock(&self.drives).values().cloned().collect();
@@ -4910,7 +4917,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             AuthLogout => {
                 self.cancel_auth_transitions();
-                let _auth_reset = AuthCancellationReset(&self.auth_cancellation);
+                let _auth_reset = AuthCancellationReset {
+                    auth_cancellation: &self.auth_cancellation,
+                    request_gate: &self.request_gate,
+                };
                 let _auth_transition = self.lock_auth_transition().await;
                 self.stop_qr().await;
                 let _ending = self.ending();

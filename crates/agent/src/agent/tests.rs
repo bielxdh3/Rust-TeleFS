@@ -267,3 +267,26 @@ fn imported_names_are_valid_catalog_components_with_their_suffixes() {
         }
     }
 }
+
+#[test]
+fn logout_reset_does_not_replace_cancelled_auth_after_shutdown_closes_gate() {
+    let request_gate = std::sync::Arc::new(RequestGate::new());
+    let auth_cancellation = std::sync::Mutex::new(tokio_util::sync::CancellationToken::new());
+    let reset = AuthCancellationReset {
+        auth_cancellation: &auth_cancellation,
+        request_gate: &request_gate,
+    };
+
+    request_gate.close();
+    lock(&auth_cancellation).cancel();
+    drop(reset);
+
+    assert!(
+        request_gate.enter().is_none(),
+        "shutdown admitted a request after closing the gate"
+    );
+    assert!(
+        lock(&auth_cancellation).is_cancelled(),
+        "logout reset replaced shutdown cancellation"
+    );
+}

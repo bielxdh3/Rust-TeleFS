@@ -12,7 +12,7 @@
 - Group small files into one upload (experimental, off by default).
 - Cancelling a copy returns sooner: large files start uploading before the write buffer fills.
 - The upload speed chart has a text description for screen readers.
-- Signing out no longer hangs when Telegram does not answer.
+- Signing out and shutting down cancel stalled authentication requests.
 - Folder mirroring creates a separate folder when a channel name matches an existing folder.
 - Concurrent upload writers recheck stale plans before sending parts, so completed parts are not resent.
 
