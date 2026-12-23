@@ -2134,7 +2134,7 @@ async fn an_unlink_stopped_before_its_cleanup_is_finished_by_the_next_mount() {
     assert!(records[0].folder_channels.is_empty());
     assert_eq!(
         records[0].pending_remote_view_removals,
-        ["/Archive/Telegram"]
+        [format!("node:{}", volume.stat("/Archive").unwrap().id)]
     );
     catalog.execute_batch("DROP TRIGGER stop_removal").unwrap();
 
@@ -2258,6 +2258,60 @@ async fn a_stalled_channel_rename_does_not_stop_the_folder_sync() {
         volume.stat("/Library/Telegram/Documents/third.pdf").is_ok()
     })
     .await;
+    fx.agent.shutdown().await;
+}
+
+/// The unfinished cleanup follows the folder, not the path it had when it was unlinked.
+#[tokio::test]
+async fn a_folder_renamed_before_the_cleanup_still_loses_its_telegram_folder() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "shared", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let channel = fx.transport.seed_channel("Archive", "mapped channel");
+    fx.transport.seed_document_with_mime(
+        channel.channel.id,
+        "guide.pdf",
+        "application/pdf",
+        b"channel bytes".to_vec(),
+    );
+    let link = |folder: &str, chat_id| RequestBody::SetFolderChannel {
+        drive: drive.id.clone(),
+        folder: folder.into(),
+        chat_id,
+    };
+    ok(&fx.agent, link("/Archive", Some(channel.channel.id))).await;
+    eventually("the channel document in the mapped folder", || async {
+        volume.stat("/Archive/Telegram/Documents/guide.pdf").is_ok()
+    })
+    .await;
+
+    let catalog = fx.paths.drive_dir(&drive.id).join("vol").join("catalog.db");
+    let catalog = rusqlite::Connection::open(catalog).unwrap();
+    catalog
+        .execute_batch(
+            "CREATE TRIGGER stop_removal BEFORE DELETE ON remote_view_files
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END",
+        )
+        .unwrap();
+    assert!(fx.agent.handle(link("/Archive", None)).await.is_err());
+    catalog.execute_batch("DROP TRIGGER stop_removal").unwrap();
+    volume.rename("/Archive", "/Library", false).unwrap();
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[1].1.clone();
+    assert!(volume.stat("/Library/Telegram").is_err());
+    assert!(volume.stat("/Library").is_ok());
     fx.agent.shutdown().await;
 }
 

@@ -2104,8 +2104,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             telefs_core::path::name_key(existing) == key || route.node_id == Some(node.id)
         };
         // Saved with the route change: stopped before the folder is removed, the next mount
-        // still removes it.
-        let view = path_for_node(&volume, node.id).map(|path| format!("{path}/Telegram"));
+        // still removes it. It names the folder by node, which a rename does not change.
+        let view = format!("{FOLDER_VIEW}{}", node.id);
         let mut cleanup = None;
         let previous = {
             let mut rec = lock(&drive.rec);
@@ -2120,7 +2120,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         old.dialog_id != new.dialog_id || old.channel != new.channel
                     })
             });
-            if route_changed && let Some(view) = view {
+            if route_changed {
                 if !rec.pending_remote_view_removals.contains(&view) {
                     rec.pending_remote_view_removals.push(view.clone());
                 }
@@ -2180,9 +2180,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             && let Some(volume) = drive.run.lock().await.volume.clone()
         {
             let _sync_guard = drive.remote_views.lock.lock().await;
-            volume
-                .remove_readonly_remote_tree(&view)
-                .map_err(core_err)?;
+            remove_pending_view(&volume, &view).map_err(core_err)?;
             lock(&drive.rec)
                 .pending_remote_view_removals
                 .retain(|pending| pending != &view);
@@ -2409,7 +2407,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     .into_iter()
                     .partition(|view| listed.contains(view));
             for view in &due {
-                volume.remove_readonly_remote_tree(view).map_err(core_err)?;
+                remove_pending_view(&volume, view).map_err(core_err)?;
             }
             rec.pending_remote_view_removals = kept;
             *lock(&d.rec) = rec.clone();
@@ -3872,6 +3870,23 @@ fn raw_channel_id(id: i64) -> Result<i64, ErrorBody> {
             "that is not a Telegram channel id; use the number or the -100... form",
         )
     })
+}
+
+/// A pending removal is the path of an imported view, or this prefix and the node of a mapped
+/// folder whose `Telegram` view goes. Paths start with `/`, so the two never meet.
+const FOLDER_VIEW: &str = "node:";
+
+fn remove_pending_view<S: telefs_core::storage::RemoteStorage>(
+    volume: &Volume<S>,
+    view: &str,
+) -> telefs_core::error::Result<()> {
+    match view
+        .strip_prefix(FOLDER_VIEW)
+        .and_then(|id| id.parse().ok())
+    {
+        Some(folder) => volume.remove_readonly_remote_child(folder, "Telegram"),
+        None => volume.remove_readonly_remote_tree(view),
+    }
 }
 
 fn path_for_node<S: telefs_core::storage::RemoteStorage>(

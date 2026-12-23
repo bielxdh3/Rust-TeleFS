@@ -633,7 +633,17 @@ impl Catalog {
     /// Remove one read-only remote subtree while retaining all remote messages.
     pub fn remove_readonly_remote_tree(&self, root: &str) -> Result<()> {
         let root = VPath::parse(root)?;
-        let root_node = match self.db.with(|c| resolve(c, &root)) {
+        self.remove_remote_view(self.db.with(|c| resolve(c, &root)))
+    }
+
+    /// Like [`Catalog::remove_readonly_remote_tree`], for the subtree called `name` under
+    /// `parent`, wherever that folder is now.
+    pub fn remove_readonly_remote_child(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.remove_remote_view(self.lookup(parent, name))
+    }
+
+    fn remove_remote_view(&self, root: Result<Node>) -> Result<()> {
+        let root_node = match root {
             Ok(node) => node,
             Err(CoreError::NotFound | CoreError::NotADirectory) => return Ok(()),
             Err(error) => return Err(error),

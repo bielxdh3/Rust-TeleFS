@@ -715,6 +715,12 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.catalog.remove_readonly_remote_tree(root)
     }
 
+    pub fn remove_readonly_remote_child(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.inner
+            .catalog
+            .remove_readonly_remote_child(parent, name)
+    }
+
     pub fn list(&self, path: &str) -> Result<Vec<Node>> {
         self.inner.catalog.list(self.resolve(path)?.id)
     }
