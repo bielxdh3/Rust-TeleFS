@@ -188,18 +188,20 @@ fn conflict_name(
             String::new()
         };
         let suffix = format!(" (conflict from {pc}){count}");
-        let ext = take_utf16(
-            ext,
-            MAX_COMPONENT_UTF16.saturating_sub(suffix.encode_utf16().count()),
-        );
+        let suffix_len = suffix.encode_utf16().count();
+        if suffix_len > MAX_COMPONENT_UTF16 {
+            return Err(CoreError::InvalidName(
+                "conflict name suffix exceeds 255 UTF-16 units".into(),
+            ));
+        }
+        let ext = take_utf16(ext, MAX_COMPONENT_UTF16 - suffix_len).trim_end_matches([' ', '.']);
         let stem = take_utf16(
             stem,
-            MAX_COMPONENT_UTF16
-                .saturating_sub(suffix.encode_utf16().count() + ext.encode_utf16().count()),
+            MAX_COMPONENT_UTF16 - suffix_len - ext.encode_utf16().count(),
         );
         let candidate = format!("{stem}{suffix}{ext}");
-        if validate_component(&candidate).is_ok() && taken(c, folder, &candidate, except)?.is_none()
-        {
+        validate_component(&candidate)?;
+        if taken(c, folder, &candidate, except)?.is_none() {
             return Ok(candidate);
         }
     }

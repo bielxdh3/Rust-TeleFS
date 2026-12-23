@@ -260,6 +260,26 @@ async fn a_folder_that_got_a_new_file_survives_its_delete() {
 }
 
 #[tokio::test]
+async fn conflict_copy_trims_a_truncated_extension_before_validating() {
+    let mut pcs = Pcs::new();
+    let name = format!("f.x{}y", " ".repeat(240));
+    let path = format!("/{name}");
+    write(&pcs.a.vol, &path, "from a").await;
+    write(&pcs.b, &path, "from b").await;
+
+    pcs.settle().await;
+
+    let expected = BTreeMap::from([
+        (path, Some("from a".to_owned())),
+        (
+            "/f (conflict from B).x".to_owned(),
+            Some("from b".to_owned()),
+        ),
+    ]);
+    assert_eq!(pcs.agreed_tree().await, expected);
+}
+
+#[tokio::test]
 async fn a_moved_file_survives_a_delete_in_either_order() {
     for mover in [0, 1] {
         let mut pcs = shared().await;

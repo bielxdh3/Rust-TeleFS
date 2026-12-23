@@ -65,7 +65,8 @@ impl RamBudget {
 
     /// The portion of the aggregate budget reserved for dirty write blocks.
     pub fn staging_limit(&self) -> u64 {
-        self.staging_limit.load(Ordering::Acquire) - self.bundle_share()
+        let buffer = self.staging_limit.load(Ordering::Acquire);
+        buffer - self.bundle_share_for(buffer)
     }
 
     /// Keep room for a bundle buffer of up to `max` bytes inside the write buffer.
@@ -77,6 +78,10 @@ impl RamBudget {
     /// buffer is full of them: at most an eighth of the buffer.
     pub(crate) fn bundle_share(&self) -> u64 {
         let buffer = self.staging_limit.load(Ordering::Acquire);
+        self.bundle_share_for(buffer)
+    }
+
+    fn bundle_share_for(&self, buffer: u64) -> u64 {
         self.bundle_max.load(Ordering::Acquire).min(buffer / 8)
     }
 
@@ -331,6 +336,40 @@ mod tests {
             budget.used(),
             0,
             "dropping a chunk returns its shared charge"
+        );
+    }
+
+    #[test]
+    fn changing_bundle_budget_never_mixes_staging_limit_snapshots() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::Barrier;
+        use std::thread;
+
+        let low = 8 << 20;
+        let high = 256 << 20;
+        let budget = RamBudget::new(low);
+        budget.set_bundle_max(high);
+        let start = Barrier::new(2);
+        let reader_ok = thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                start.wait();
+                for i in 0..2_000_000 {
+                    budget.set_limit(if i % 2 == 0 { high } else { low });
+                }
+            });
+            let reader = scope.spawn(|| {
+                start.wait();
+                (0..2_000_000).all(|_| {
+                    catch_unwind(AssertUnwindSafe(|| budget.staging_limit()))
+                        .is_ok_and(|limit| limit == low - low / 8 || limit == high - high / 8)
+                })
+            });
+            writer.join().unwrap();
+            reader.join().unwrap()
+        });
+        assert!(
+            reader_ok,
+            "staging limit used mismatched bundle budget snapshots"
         );
     }
 }
