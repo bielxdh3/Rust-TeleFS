@@ -4,6 +4,7 @@ mod common;
 
 use common::*;
 use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
+use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::{Applied, SyncRecord, Volume};
 
 const PART: u64 = 1024;
@@ -144,4 +145,50 @@ async fn a_record_that_collides_with_a_local_change_leaves_the_local_bytes_alone
     }
     assert_eq!(read(&pcs.b, "/f.txt").await, b"mine, not uploaded");
     assert_eq!(read(&pcs.b, "/n.txt").await, b"new on b");
+}
+
+#[tokio::test]
+async fn a_new_empty_file_reaches_the_other_pc() {
+    let mut pcs = Pair::new(Fx::new(PART, 1 << 20));
+    let h = pcs.a.vol.create("/empty.txt").unwrap();
+    pcs.a.vol.close(h).unwrap();
+    pcs.a_to_b().await;
+    assert_eq!(read(&pcs.b, "/empty.txt").await, b"");
+
+    write(&pcs.a.vol, "/empty.txt", b"not any more").await;
+    pcs.a_to_b().await;
+    assert_eq!(read(&pcs.b, "/empty.txt").await, b"not any more");
+}
+
+/// Put the bytes of every part of `name` 100 bytes into a shared document, as bundling does.
+async fn move_into_a_bundle(fx: &mut Fx, name: &str, data: &[u8]) {
+    let bundle = [[0u8; 100].as_slice(), data].concat();
+    let remote = fx
+        .storage
+        .put_part(bundle.len() as u64, bundle.as_slice())
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    db.execute(
+        "UPDATE parts SET remote_ref = ?1, ref_offset = 100
+         WHERE node = (SELECT id FROM nodes WHERE name = ?2)",
+        (&remote.0, name),
+    )
+    .unwrap();
+    drop(db);
+    fx.vol.clear_read_cache().unwrap();
+    fx.reopen();
+}
+
+#[tokio::test]
+async fn a_synced_bundled_part_is_read_from_its_offset() {
+    let mut pcs = Pair::new(Fx::new(PART, 1 << 20));
+    let data = pattern(600);
+    write(&pcs.a.vol, "/b.bin", &data).await;
+    pcs.a.upload_all().await;
+    move_into_a_bundle(&mut pcs.a, "b.bin", &data).await;
+
+    pcs.a_to_b().await;
+
+    assert_eq!(read(&pcs.b, "/b.bin").await, data);
 }

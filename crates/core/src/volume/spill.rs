@@ -814,8 +814,8 @@ impl<S: RemoteStorage> Volume<S> {
             None
         };
         let is_copy = reused.is_some();
-        let (remote, h, seal) = if let Some(source) = reused {
-            (source.remote, source.hashes, source.seal)
+        let (remote, h, place) = if let Some(source) = reused {
+            (source.remote, source.hashes, source.place)
         } else {
             self.inner.db.tx_durable(|c| {
             c.execute(
@@ -881,7 +881,7 @@ impl<S: RemoteStorage> Volume<S> {
             if h.read != remote_len {
                 return Err(CoreError::Integrity("the part stream ended early".into()));
             }
-            (remote, h, super::reuse::OWN_SEAL)
+            (remote, h, super::reuse::OWN_PLACE)
         };
         self.hook("spill.sent");
         // Record the part and, only if nothing changed it meanwhile, forget its blocks'
@@ -907,8 +907,8 @@ impl<S: RemoteStorage> Volume<S> {
             let state = if stale { "obsolete" } else { "staged" };
             let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version, ref_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 (
                     id as i64,
                     target as i64,
@@ -923,8 +923,9 @@ impl<S: RemoteStorage> Volume<S> {
                     overhead as i64,
                     at,
                     h.content.as_slice(),
-                    seal.0,
-                    seal.1,
+                    place.0,
+                    place.1,
+                    place.2,
                 ),
             )?;
             c.execute(

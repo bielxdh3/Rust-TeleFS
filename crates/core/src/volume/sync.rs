@@ -18,6 +18,8 @@ pub struct SyncPart {
     pub seal_node: u64,
     pub seal_version: u64,
     pub content_hash: Option<Vec<u8>>,
+    /// Where the part starts inside its document (bundled small files).
+    pub ref_offset: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +68,9 @@ struct Row {
     mtime_ms: i64,
     ctime_ms: i64,
     version: u64,
+    size: u64,
+    /// Content here that is not on the remote.
+    dirty: bool,
     readonly: bool,
     /// An upload of newer content is not confirmed yet.
     busy: bool,
@@ -88,7 +93,8 @@ fn rows(c: &Connection, uid: Option<&str>) -> Result<Vec<Row>> {
         "SELECT n.id, n.parent, n.uid, p.uid, n.name, n.kind, n.mtime, n.ctime, n.version, n.readonly,
                 EXISTS (SELECT 1 FROM upload_jobs j
                         WHERE j.node = n.id AND j.state <> 'remote_confirmed'),
-                s.parent, s.name, s.version, s.mtime, s.readonly, s.revision
+                s.parent, s.name, s.version, s.mtime, s.readonly, s.revision, n.size,
+                EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = n.id AND e.dirty = 1)
          FROM nodes n JOIN nodes p ON p.id = n.parent LEFT JOIN sync_nodes s ON s.uid = n.uid
          WHERE n.deleted = 0 AND (?1 IS NULL OR (n.uid = ?1 AND n.uid <> ''))",
     )?;
@@ -116,6 +122,8 @@ fn rows(c: &Connection, uid: Option<&str>) -> Result<Vec<Row>> {
             version: r.get::<_, i64>(8)? as u64,
             readonly: r.get(9)?,
             busy: r.get(10)?,
+            size: r.get::<_, i64>(17)? as u64,
+            dirty: r.get(18)?,
             sent,
         })
     })?;
@@ -126,7 +134,8 @@ fn content(c: &Connection, id: NodeId, version: u64) -> Result<SyncContent> {
     let mut st = c.prepare(
         "SELECT idx, offset, len, hash, remote_ref, block_size, block_hashes, overhead,
                 CASE WHEN seal_node < 0 THEN node ELSE seal_node END,
-                CASE WHEN seal_version < 0 THEN version ELSE seal_version END, content_hash
+                CASE WHEN seal_version < 0 THEN version ELSE seal_version END, content_hash,
+                ref_offset
          FROM parts WHERE node = ?1 AND version = ?2 AND state = 'live' ORDER BY idx",
     )?;
     let parts = st
@@ -143,6 +152,7 @@ fn content(c: &Connection, id: NodeId, version: u64) -> Result<SyncContent> {
                 seal_node: r.get::<_, i64>(8)? as u64,
                 seal_version: r.get::<_, i64>(9)? as u64,
                 content_hash: r.get(10)?,
+                ref_offset: r.get::<_, i64>(11)? as u64,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -178,8 +188,8 @@ fn change(c: &Connection, row: &Row) -> Result<Option<SyncRecord>> {
     }
     let new_content = !row.dir && row.sent.as_ref().is_none_or(|s| s.version != row.version);
     let needed = match &row.sent {
-        // a file that was never published has nothing another PC could read
-        None => row.dir || row.version > 0,
+        // an empty file never uploads anything; any other needs a confirmed version to be read
+        None => row.dir || row.version > 0 || (row.size == 0 && !row.dirty),
         Some(s) => {
             s.readonly != row.readonly || new_content || (!row.dir && s.mtime_ms != row.mtime_ms)
         }
@@ -316,8 +326,8 @@ pub(super) fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncCont
     for part in &content.parts {
         c.execute(
             "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size,
-                               block_hashes, overhead, seal_node, seal_version, content_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'live', ?8, ?9, ?10, ?11, ?12, ?13)",
+                               block_hashes, overhead, seal_node, seal_version, content_hash, ref_offset)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'live', ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             rusqlite::params![
                 id as i64,
                 version as i64,
@@ -332,6 +342,7 @@ pub(super) fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncCont
                 part.seal_node as i64,
                 part.seal_version as i64,
                 part.content_hash,
+                part.ref_offset as i64,
             ],
         )?;
     }
