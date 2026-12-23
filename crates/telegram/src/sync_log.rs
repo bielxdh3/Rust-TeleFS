@@ -79,7 +79,7 @@ impl<T: Transport> SyncLog<T> {
         let mut moved = 0;
         for entry in self.read_after(volume.sync_position()?).await? {
             if entry.from == device {
-                volume.sync_skip(entry.revision)?;
+                volume.sync_read_own(&entry.record, entry.revision)?;
             } else {
                 volume.sync_merge(&entry.record, entry.revision, &entry.from, device)?;
                 moved += 1;

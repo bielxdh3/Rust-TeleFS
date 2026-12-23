@@ -4,6 +4,7 @@ use super::sync_merge::{CONTENT, PLACE, mark};
 use super::*;
 use crate::catalog::ROOT_ID;
 use crate::path::{name_key, validate_component};
+use rusqlite::OptionalExtension;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SyncPart {
@@ -575,6 +576,36 @@ impl<S: RemoteStorage> Volume<S> {
                 |r| r.get::<_, i64>(0),
             )? as u64)
         })
+    }
+
+    /// This PC read back its own record, posted as `revision`. Usually it was noted when it was
+    /// sent; a PC that stopped in between notes it now, or it would not know the others have it.
+    pub fn sync_read_own(&self, record: &SyncRecord, revision: i64) -> Result<()> {
+        if record.change != SyncChange::Ack {
+            let (noted, known): (Option<i64>, bool) = self.inner.db.with(|c| {
+                Ok((
+                    c.query_row(
+                        "SELECT revision FROM sync_nodes WHERE uid = ?1",
+                        [&record.uid],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                    c.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM sync_history WHERE revision = ?1)",
+                        [revision],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })?;
+            let unnoted = match record.change {
+                SyncChange::Put { .. } => !known && noted.is_none_or(|at| at < revision),
+                _ => noted.is_some_and(|at| at < revision),
+            };
+            if unnoted {
+                self.sync_sent(record, revision)?;
+            }
+        }
+        self.sync_skip(revision)
     }
 
     /// Message `revision` is this PC's own: read, with nothing to apply.
