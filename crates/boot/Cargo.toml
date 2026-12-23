@@ -1,6 +1,6 @@
 [package]
 name = "telefs-boot"
-version = "1.0.2"
+version = "1.2.0"
 description = "Identity of the current OS boot, passed to telefs-core through VolumeConfig::boot_id"
 edition.workspace = true
 rust-version.workspace = true

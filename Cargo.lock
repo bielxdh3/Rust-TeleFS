@@ -4113,7 +4113,7 @@ dependencies = [
 
 [[package]]
 name = "telefs-agent"
-version = "1.0.2"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "getrandom 0.3.4",
@@ -4141,14 +4141,14 @@ dependencies = [
 
 [[package]]
 name = "telefs-boot"
-version = "1.0.2"
+version = "1.2.0"
 dependencies = [
  "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "telefs-core"
-version = "1.0.2"
+version = "1.2.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -4166,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "telefs-fs"
-version = "1.0.2"
+version = "1.2.0"
 dependencies = [
  "telefs-core",
  "telefs-sparse",
@@ -4180,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "telefs-ipc"
-version = "1.0.2"
+version = "1.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4191,7 +4191,7 @@ dependencies = [
 
 [[package]]
 name = "telefs-sparse"
-version = "1.0.2"
+version = "1.2.0"
 dependencies = [
  "telefs-core",
  "tempfile",
@@ -4201,7 +4201,7 @@ dependencies = [
 
 [[package]]
 name = "telefs-telegram"
-version = "1.0.2"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "futures-util",
@@ -4227,7 +4227,7 @@ dependencies = [
 
 [[package]]
 name = "telefs-ui"
-version = "1.0.2"
+version = "1.2.0"
 dependencies = [
  "eframe",
  "egui",
@@ -5364,7 +5364,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "winfsp-sys"
-version = "1.0.2"
+version = "1.2.0"
 
 [[package]]
 name = "winit"
