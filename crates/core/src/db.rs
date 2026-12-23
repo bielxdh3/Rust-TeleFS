@@ -183,6 +183,15 @@ impl Db {
               WHERE kind = 1;
              VACUUM;",
         )?;
+        // Keep the snapshot's creation boundary so a joining PC can retain newer local files,
+        // including imports and empty files that have no upload or cache row.
+        let node_floor: i64 =
+            copy.query_row("SELECT COALESCE(MAX(id), 0) FROM nodes", [], |r| r.get(0))?;
+        copy.execute(
+            "INSERT INTO meta(key, value) VALUES ('sync_join_node_floor', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [node_floor],
+        )?;
         let fingerprint = fingerprint
             .then(|| -> Result<_> {
                 Ok((

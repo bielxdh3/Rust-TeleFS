@@ -88,7 +88,11 @@ impl Previews {
 
     /// Whether an entry of `len` bytes still fits, within the limit and the disk's reserve.
     fn has_room(&self, key: &str, len: u64) -> bool {
-        let used: u64 = lock(&self.entries)
+        self.has_room_in(&lock(&self.entries), key, len)
+    }
+
+    fn has_room_in(&self, entries: &HashMap<String, u64>, key: &str, len: u64) -> bool {
+        let used: u64 = entries
             .iter()
             .filter(|(k, _)| *k != key)
             .map(|(_, l)| l)
@@ -101,11 +105,19 @@ impl Previews {
 
     /// `false` when there is no room (or the file cannot be written).
     fn put(&self, key: &str, data: &[u8]) -> bool {
+        self.put_after_preflight(key, data, || {})
+    }
+
+    fn put_after_preflight(&self, key: &str, data: &[u8], after_preflight: impl FnOnce()) -> bool {
         let len = data.len() as u64;
         if !self.has_room(key, len) {
             return false;
         }
+        after_preflight();
         let mut entries = lock(&self.entries);
+        if !self.has_room_in(&entries, key, len) {
+            return false;
+        }
         let tmp = self.dir.join(format!("{key}.tmp"));
         let stored = std::fs::write(&tmp, data)
             .and_then(|()| std::fs::rename(&tmp, self.dir.join(key)))
@@ -377,5 +389,35 @@ impl<S: RemoteStorage> Volume<S> {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn concurrent_puts_do_not_exceed_preview_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let previews = Previews::open(dir.path().join(PREVIEW_DIR), 1, None).unwrap();
+        let barrier = Barrier::new(2);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                previews.put_after_preflight("first", &[1], || {
+                    barrier.wait();
+                })
+            });
+            let second = scope.spawn(|| {
+                previews.put_after_preflight("second", &[2], || {
+                    barrier.wait();
+                })
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+
+        assert_eq!(usize::from(first) + usize::from(second), 1);
+        assert_eq!(lock(&previews.entries).values().sum::<u64>(), 1);
     }
 }
