@@ -786,7 +786,19 @@ impl<S: RemoteStorage> Volume<S> {
                 |r| r.get(0),
             )?)
         })?;
-        self.inner.db.tx_durable(|c| {
+        let copy_source =
+            || self.part_reader(id, &node, &ent, &rv, &guard, epoch, (offset, len, bs), None);
+        let forwarded = match earlier_try {
+            true => None,
+            false => {
+                self.forwarded_part(&node, upload_id, (offset, len, bs), copy_source)
+                    .await?
+            }
+        };
+        let (remote, h) = if let Some(forwarded) = forwarded {
+            forwarded
+        } else {
+            self.inner.db.tx_durable(|c| {
             c.execute(
                 "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
@@ -805,51 +817,53 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        // A deleted or replaced file stops its in-flight part at once; the journal row stays so
-        // a part the remote committed anyway is settled by the reconciliation pass.
-        tracing::info!("starting write-buffer part upload");
-        let put = self.put_part_once(
-            upload_namespace(&self.inner.catalog, &node)?,
-            upload_id,
-            remote_len,
-            reader,
-            earlier_try,
-        );
-        let put = tokio::select! {
-            biased;
-            () = node_cancel.cancelled() => return Ok(Spilled::Superseded),
-            put = put => put,
-        };
-        let remote = match put {
-            Ok(r) => r,
-            Err(e) => {
-                let changed = lock(&guard).changed(epoch, offset, end);
-                if changed {
-                    // Only a put that never took the whole stream (and no earlier try) is
-                    // known not to have been accepted. A lost answer is not a rejection: the
-                    // row stays so the reconciliation pass finds and collects the object.
-                    let sent = hashes.lock().unwrap_or_else(PoisonError::into_inner).read;
-                    if !earlier_try && sent < remote_len {
-                        self.inner.db.tx(|c| {
-                            c.execute(
-                                "DELETE FROM upload_attempts WHERE upload_id = ?1",
-                                [upload_id.as_bytes().as_slice()],
-                            )?;
-                            Ok(())
-                        })?;
+            // A deleted or replaced file stops its in-flight part at once; the journal row stays so
+            // a part the remote committed anyway is settled by the reconciliation pass.
+            tracing::info!("starting write-buffer part upload");
+            let put = self.put_part_once(
+                upload_namespace(&self.inner.catalog, &node)?,
+                upload_id,
+                remote_len,
+                reader,
+                earlier_try,
+            );
+            let put = tokio::select! {
+                biased;
+                () = node_cancel.cancelled() => return Ok(Spilled::Superseded),
+                put = put => put,
+            };
+            let remote = match put {
+                Ok(r) => r,
+                Err(e) => {
+                    let changed = lock(&guard).changed(epoch, offset, end);
+                    if changed {
+                        // Only a put that never took the whole stream (and no earlier try) is
+                        // known not to have been accepted. A lost answer is not a rejection: the
+                        // row stays so the reconciliation pass finds and collects the object.
+                        let sent = hashes.lock().unwrap_or_else(PoisonError::into_inner).read;
+                        if !earlier_try && sent < remote_len {
+                            self.inner.db.tx(|c| {
+                                c.execute(
+                                    "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                                    [upload_id.as_bytes().as_slice()],
+                                )?;
+                                Ok(())
+                            })?;
+                        }
+                        return Ok(Spilled::Superseded);
                     }
-                    return Ok(Spilled::Superseded);
+                    return Err(e.into());
                 }
-                return Err(e.into());
+            };
+            let h = hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if h.read != remote_len {
+                return Err(CoreError::Integrity("the part stream ended early".into()));
             }
+            (remote, h)
         };
-        let h = hashes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if h.read != remote_len {
-            return Err(CoreError::Integrity("the part stream ended early".into()));
-        }
         self.hook("spill.sent");
         // Record the part and, only if nothing changed it meanwhile, forget its blocks'
         // residency in one durable transaction; the bytes go afterwards.

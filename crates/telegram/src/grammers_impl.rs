@@ -1533,6 +1533,52 @@ impl Transport for GrammersTransport {
         Ok(())
     }
 
+    async fn forward_document(
+        &self,
+        from: ChannelRef,
+        message: i32,
+        to: ChannelRef,
+        random_id: i64,
+    ) -> TgResult<Option<i32>> {
+        let updates = self
+            .client()
+            .invoke(&tl::functions::messages::ForwardMessages {
+                silent: true,
+                background: false,
+                with_my_score: false,
+                drop_author: true,
+                drop_media_captions: false,
+                noforwards: false,
+                allow_paid_floodskip: false,
+                from_ephemeral: false,
+                from_peer: input_peer(from),
+                id: vec![message],
+                random_id: vec![random_id],
+                to_peer: input_peer(to),
+                top_msg_id: None,
+                reply_to: None,
+                schedule_date: None,
+                schedule_repeat_period: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                video_timestamp: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+            })
+            .await
+            .map_err(map_err)?;
+        let updates = match updates {
+            tl::enums::Updates::Updates(u) => u.updates,
+            tl::enums::Updates::Combined(u) => u.updates,
+            _ => vec![],
+        };
+        Ok(updates.into_iter().find_map(|update| match update {
+            tl::enums::Update::MessageId(sent) if sent.random_id == random_id => Some(sent.id),
+            _ => None,
+        }))
+    }
+
     async fn set_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
         self.client()
             .invoke(&tl::functions::channels::EditTitle {

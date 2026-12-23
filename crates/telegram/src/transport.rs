@@ -336,6 +336,16 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         marker: &str,
     ) -> impl Future<Output = TgResult<Vec<Message>>> + Send;
+    /// Forward a document message into another channel. `None` when unsupported.
+    fn forward_document(
+        &self,
+        _from: ChannelRef,
+        _message: i32,
+        _to: ChannelRef,
+        _random_id: i64,
+    ) -> impl Future<Output = TgResult<Option<i32>>> + Send {
+        async { Ok(None) }
+    }
     fn delete_messages(
         &self,
         channel: ChannelRef,

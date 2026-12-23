@@ -190,6 +190,7 @@ pub struct VolumeStats {
 }
 
 mod dirty;
+mod forward;
 mod import;
 mod spill;
 mod upload_progress;
@@ -2040,39 +2041,49 @@ impl<S: RemoteStorage> Volume<S> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let (reader, hashes) = match reader() {
-                Ok(r) => r,
-                // the file was deleted or changed meanwhile: its cache entry is gone
-                Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
-                Err(e) => return Err(e),
-            };
             let remote_len = len + len.div_ceil(bs) * overhead;
             let was_pending = retry_attempts.contains_key(&idx);
             let was_dispatched = retry_attempts.get(&idx).is_some_and(|a| a.dispatched);
-            let remote = {
-                let permit = match upload_permits(
-                    &self.inner.upload_slots,
-                    &self.inner.upload_bytes,
-                    remote_len,
-                    token,
-                )
-                .await?
-                {
-                    Some(permit) => permit,
-                    None => {
+            let forwarded = match was_pending {
+                true => None,
+                false => {
+                    self.forwarded_part(&node, upload_id, (offset, len, bs), &reader)
+                        .await?
+                }
+            };
+            let (remote, h) = if let Some(forwarded) = forwarded {
+                forwarded
+            } else {
+                let (reader, hashes) = match reader() {
+                    Ok(r) => r,
+                    // the file was deleted or changed meanwhile: its cache entry is gone
+                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                    Err(e) => return Err(e),
+                };
+                let remote = {
+                    let permit = match upload_permits(
+                        &self.inner.upload_slots,
+                        &self.inner.upload_bytes,
+                        remote_len,
+                        token,
+                    )
+                    .await?
+                    {
+                        Some(permit) => permit,
+                        None => {
+                            self.inner.queue.requeue(id)?;
+                            return Ok(UploadOutcome::Cancelled);
+                        }
+                    };
+                    if token.is_cancelled() {
+                        drop(permit);
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
                     }
-                };
-                if token.is_cancelled() {
-                    drop(permit);
-                    self.inner.queue.requeue(id)?;
-                    return Ok(UploadOutcome::Cancelled);
-                }
-                // Record the attempt as possibly dispatched in one durable commit before the
-                // call. If we crash in the gap before sending, recovery first settles this
-                // identity and safely sends it when the remote has no copy.
-                self.inner.db.tx_durable(|c| {
+                    // Record the attempt as possibly dispatched in one durable commit before the
+                    // call. If we crash in the gap before sending, recovery first settles this
+                    // identity and safely sends it when the remote has no copy.
+                    self.inner.db.tx_durable(|c| {
                     c.execute(
                         "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
@@ -2094,47 +2105,49 @@ impl<S: RemoteStorage> Volume<S> {
                     )?;
                     Ok(())
                 })?;
-                // Only a deleted or replaced node cancels this future once started: the journal
-                // row (dispatched) stays, so a part the remote committed anyway is settled as
-                // obsolete by the reconciliation pass.
-                let put = self.put_part_once(
-                    upload_namespace(&self.inner.catalog, &node)?,
-                    upload_id,
-                    remote_len,
-                    reader,
-                    was_dispatched,
-                );
-                let put = tokio::select! {
-                    biased;
-                    () = node_cancel.cancelled() => {
-                        drop(permit);
-                        return self.superseded(id);
+                    // Only a deleted or replaced node cancels this future once started: the journal
+                    // row (dispatched) stays, so a part the remote committed anyway is settled as
+                    // obsolete by the reconciliation pass.
+                    let put = self.put_part_once(
+                        upload_namespace(&self.inner.catalog, &node)?,
+                        upload_id,
+                        remote_len,
+                        reader,
+                        was_dispatched,
+                    );
+                    let put = tokio::select! {
+                        biased;
+                        () = node_cancel.cancelled() => {
+                            drop(permit);
+                            return self.superseded(id);
+                        }
+                        put = put => put,
+                    };
+                    match put {
+                        Ok(r) => r,
+                        Err(e) if !e.transient && !was_pending => {
+                            self.inner.db.tx_durable(|c| {
+                                c.execute(
+                                    "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                                    [upload_id.as_bytes().as_slice()],
+                                )?;
+                                Ok(())
+                            })?;
+                            return Err(e.into());
+                        }
+                        Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                        Err(e) => return Err(e.into()),
                     }
-                    put = put => put,
                 };
-                match put {
-                    Ok(r) => r,
-                    Err(e) if !e.transient && !was_pending => {
-                        self.inner.db.tx_durable(|c| {
-                            c.execute(
-                                "DELETE FROM upload_attempts WHERE upload_id = ?1",
-                                [upload_id.as_bytes().as_slice()],
-                            )?;
-                            Ok(())
-                        })?;
-                        return Err(e.into());
-                    }
-                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
-                    Err(e) => return Err(e.into()),
+                let h = hashes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if h.read != remote_len {
+                    return Err(CoreError::Integrity("the part stream ended early".into()));
                 }
+                (remote, h)
             };
-            let h = hashes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            if h.read != remote_len {
-                return Err(CoreError::Integrity("the part stream ended early".into()));
-            }
             // A write that reached these bytes while the put was in flight made the copy stale:
             // it is recorded as garbage, never staged, so no later upload can take it (F14).
             let state = lock(&guard);
