@@ -115,6 +115,56 @@ async fn enrolling_keeps_a_completed_direct_import_without_a_job_or_cache_entry(
 }
 
 #[tokio::test]
+async fn failed_enrollment_owner_write_rolls_back_join_for_safe_retry() {
+    let a = Fx::new(PART, 1 << 20);
+    a.vol.sync_enroll("A").unwrap();
+    let (dir, b) = joining(&a);
+    let source = dir.path().join("local.bin");
+    let data = pattern(1_500);
+    std::fs::write(&source, &data).unwrap();
+    b.import_file(&source, "/local.bin", &Default::default())
+        .await
+        .unwrap();
+    assert_eq!(local_counts(&dir.path().join("vol"), "local.bin"), (0, 0));
+
+    let db = rusqlite::Connection::open(dir.path().join("vol/catalog.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stop_enrollment BEFORE INSERT ON meta_text
+         WHEN NEW.key = 'sync_device'
+         BEGIN SELECT RAISE(ABORT, 'simulated stop during enrollment'); END;",
+    )
+    .unwrap();
+    assert!(b.sync_enroll("B").is_err());
+    let has_floor: bool = db
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM meta WHERE key = 'sync_join_node_floor')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(
+        has_floor,
+        "failed enrollment must retain its snapshot boundary"
+    );
+    let joined_devices: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM sync_devices WHERE device = 'A'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        joined_devices, 0,
+        "join writes must roll back with enrollment"
+    );
+
+    db.execute_batch("DROP TRIGGER stop_enrollment").unwrap();
+    b.sync_enroll("B").unwrap();
+
+    assert_eq!(contents(&b, "/local.bin", data.len()).await, data);
+}
+
+#[tokio::test]
 async fn enrolling_keeps_an_empty_file_without_a_job_or_cache_entry() {
     let a = Fx::new(PART, 1 << 20);
     a.vol.sync_enroll("A").unwrap();
