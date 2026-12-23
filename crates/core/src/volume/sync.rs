@@ -1,6 +1,8 @@
 //! Changes to tell the other PCs that share this drive (docs/rust/SYNC.md).
 
 use super::*;
+use crate::catalog::ROOT_ID;
+use crate::path::{name_key, validate_component};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncPart {
@@ -78,7 +80,8 @@ struct Sent {
     revision: i64,
 }
 
-fn rows(c: &Connection) -> Result<Vec<Row>> {
+/// Every live node below the root, or only the one with `uid`.
+fn rows(c: &Connection, uid: Option<&str>) -> Result<Vec<Row>> {
     // shortcut: compares every node on each pass; keep a dirty list if large drives make it slow
     let mut st = c.prepare(
         "SELECT n.id, n.parent, n.uid, p.uid, n.name, n.kind, n.mtime, n.ctime, n.version, n.readonly,
@@ -86,9 +89,9 @@ fn rows(c: &Connection) -> Result<Vec<Row>> {
                         WHERE j.node = n.id AND j.state <> 'remote_confirmed'),
                 s.parent, s.name, s.version, s.mtime, s.readonly, s.revision
          FROM nodes n JOIN nodes p ON p.id = n.parent LEFT JOIN sync_nodes s ON s.uid = n.uid
-         WHERE n.deleted = 0",
+         WHERE n.deleted = 0 AND (?1 IS NULL OR (n.uid = ?1 AND n.uid <> ''))",
     )?;
-    let rows = st.query_map([], |r| {
+    let rows = st.query_map([uid], |r| {
         let sent = match r.get::<_, Option<String>>(11)? {
             Some(parent) => Some(Sent {
                 parent,
@@ -228,14 +231,277 @@ fn deletions(c: &Connection) -> Result<(Vec<SyncRecord>, Vec<SyncRecord>)> {
     Ok((files, dirs))
 }
 
+fn position(c: &Connection) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT value FROM meta WHERE key = 'sync_position'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()?
+    .unwrap_or(0))
+}
+
+fn node_of_uid(c: &Connection, uid: &str) -> Result<Option<NodeId>> {
+    Ok(c.query_row(
+        "SELECT id FROM nodes WHERE uid = ?1 AND uid <> '' AND deleted = 0",
+        [uid],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()?
+    .map(|id| id as u64))
+}
+
+/// The node with `uid`, if it is exactly what both PCs agreed on at revision `base`.
+fn unchanged(c: &Connection, uid: &str, base: i64) -> Result<Option<Row>> {
+    let Some(row) = rows(c, Some(uid))?.pop() else {
+        return Ok(None);
+    };
+    let agreed = row.sent.as_ref().is_some_and(|s| s.revision == base);
+    let dirty: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM cache_entries WHERE node = ?1 AND dirty = 1)",
+        [row.id as i64],
+        |r| r.get(0),
+    )?;
+    Ok((agreed && !row.busy && !dirty && change(c, &row)?.is_none()).then_some(row))
+}
+
+/// The folder `parent` if `name` in it is free for node `id` (0: a new one).
+fn free_place(c: &Connection, parent: &str, name: &str, id: NodeId) -> Result<Option<NodeId>> {
+    validate_component(name)?;
+    // the root has a uid like any other node
+    let Some(folder) = node_of_uid(c, parent)? else {
+        return Ok(None);
+    };
+    let free: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM nodes WHERE id = ?1 AND kind = 0)
+            AND NOT EXISTS (SELECT 1 FROM nodes
+                            WHERE parent = ?1 AND name_key = ?2 AND deleted = 0 AND id <> ?3)",
+        (folder as i64, name_key(name), id as i64),
+        |r| r.get(0),
+    )?;
+    Ok(free.then_some(folder))
+}
+
+/// Is `folder` the node `id` or somewhere below it?
+fn inside(c: &Connection, mut folder: NodeId, id: NodeId) -> Result<bool> {
+    while folder != ROOT_ID {
+        if folder == id {
+            return Ok(true);
+        }
+        folder = c.query_row(
+            "SELECT parent FROM nodes WHERE id = ?1",
+            [folder as i64],
+            |r| r.get::<_, i64>(0),
+        )? as u64;
+    }
+    Ok(false)
+}
+
+/// Point node `id` at another PC's parts, as its content version `version`.
+fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncContent) -> Result<()> {
+    c.execute(
+        "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
+        (id as i64, next_retention_timestamp_tx(c)?),
+    )?;
+    for part in &content.parts {
+        c.execute(
+            "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size,
+                               block_hashes, overhead, seal_node, seal_version, content_hash)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'live', ?8, ?9, ?10, ?11, ?12, ?13)",
+            rusqlite::params![
+                id as i64,
+                version as i64,
+                part.idx,
+                part.offset as i64,
+                part.len as i64,
+                part.hash,
+                part.remote,
+                part.block_size as i64,
+                part.block_hashes,
+                part.overhead as i64,
+                part.seal_node as i64,
+                part.seal_version as i64,
+                part.content_hash,
+            ],
+        )?;
+    }
+    c.execute(
+        "UPDATE nodes SET version = ?2, size = ?3 WHERE id = ?1",
+        (id as i64, version as i64, content.size as i64),
+    )?;
+    Ok(())
+}
+
+/// Every check comes before the first write. Returns the node whose cached bytes went stale.
+fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied, Option<NodeId>)> {
+    const CONFLICT: (Applied, Option<NodeId>) = (Applied::Conflict, None);
+    let uid = record.uid.as_str();
+    let published: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sync_nodes WHERE uid = ?1)",
+        [uid],
+        |r| r.get(0),
+    )?;
+    let mut stale = None;
+    match &record.change {
+        SyncChange::Put {
+            parent,
+            name,
+            dir,
+            mtime_ms,
+            ctime_ms,
+            readonly,
+            content,
+        } => {
+            let (id, version) = if record.base == 0 {
+                let Some(folder) = free_place(c, parent, name, 0)? else {
+                    return Ok(CONFLICT);
+                };
+                if published || node_of_uid(c, uid)?.is_some() {
+                    return Ok(CONFLICT);
+                }
+                c.execute(
+                    "INSERT INTO nodes(parent, name, name_key, kind, mtime, ctime, atime, readonly, uid)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5, ?7, ?8)",
+                    (
+                        folder as i64,
+                        name,
+                        name_key(name),
+                        i64::from(!*dir),
+                        mtime_ms,
+                        ctime_ms,
+                        readonly,
+                        uid,
+                    ),
+                )?;
+                (c.last_insert_rowid() as u64, 1)
+            } else {
+                let Some(row) = unchanged(c, uid, record.base)? else {
+                    return Ok(CONFLICT);
+                };
+                stale = content.is_some().then_some(row.id);
+                (row.id, row.version + 1)
+            };
+            let version = match content {
+                Some(content) => {
+                    adopt(c, id, version, content)?;
+                    Cache::forget_tx(c, id)?;
+                    Some(version as i64)
+                }
+                None => None,
+            };
+            c.execute(
+                "UPDATE nodes SET mtime = ?2, readonly = ?3 WHERE id = ?1",
+                (id as i64, mtime_ms, readonly),
+            )?;
+            c.execute(
+                "INSERT INTO sync_nodes(uid, parent, name, dir, version, mtime, readonly, revision)
+                 VALUES (?1, ?2, ?3, ?4, COALESCE(?5, 0), ?6, ?7, ?8)
+                 ON CONFLICT(uid) DO UPDATE SET version = COALESCE(?5, version),
+                     mtime = ?6, readonly = ?7, revision = ?8",
+                (
+                    uid, parent, name, dir, version, mtime_ms, readonly, revision,
+                ),
+            )?;
+        }
+        SyncChange::Move { parent, name } => {
+            let Some(row) = unchanged(c, uid, record.base)? else {
+                return Ok(CONFLICT);
+            };
+            let Some(folder) = free_place(c, parent, name, row.id)? else {
+                return Ok(CONFLICT);
+            };
+            if inside(c, folder, row.id)? {
+                return Ok(CONFLICT);
+            }
+            c.execute(
+                "UPDATE nodes SET parent = ?2, name = ?3, name_key = ?4 WHERE id = ?1",
+                (row.id as i64, folder as i64, name, name_key(name)),
+            )?;
+            c.execute(
+                "UPDATE sync_nodes SET parent = ?2, name = ?3, revision = ?4 WHERE uid = ?1",
+                (uid, parent, name, revision),
+            )?;
+        }
+        SyncChange::Delete => {
+            // gone on both PCs already: nothing to compare
+            if node_of_uid(c, uid)?.is_some() {
+                let Some(row) = unchanged(c, uid, record.base)? else {
+                    return Ok(CONFLICT);
+                };
+                let children: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent = ?1 AND deleted = 0)",
+                    [row.id as i64],
+                    |r| r.get(0),
+                )?;
+                if children {
+                    return Ok(CONFLICT);
+                }
+                c.execute(
+                    "UPDATE nodes SET deleted = 1, deleted_at = ?2 WHERE id = ?1",
+                    (row.id as i64, now_ms()),
+                )?;
+                c.execute("DELETE FROM upload_jobs WHERE node = ?1", [row.id as i64])?;
+                Cache::forget_tx(c, row.id)?;
+                stale = Some(row.id);
+            }
+            c.execute("DELETE FROM sync_nodes WHERE uid = ?1", [uid])?;
+        }
+    }
+    Ok((Applied::Done, stale))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    Done,
+    /// It collides with something changed here; nothing was touched.
+    Conflict,
+}
+
 impl<S: RemoteStorage> Volume<S> {
+    /// Apply a record another PC published as message `revision`. Records are applied in that
+    /// order; one already applied is ignored.
+    pub fn sync_apply(&self, record: &SyncRecord, revision: i64) -> Result<Applied> {
+        let id = self.inner.db.with(|c| node_of_uid(c, &record.uid))?;
+        let guard = id.map(|id| self.guard(id));
+        // writers take this lock, so the node cannot change between the check and the update
+        let mut state = guard.as_ref().map(|g| lock(g));
+        let (applied, stale) = self.inner.db.tx_durable(|c| {
+            if revision <= position(c)? {
+                return Ok((Applied::Done, None));
+            }
+            let outcome = apply(c, record, revision)?;
+            if outcome.0 == Applied::Done {
+                c.execute(
+                    "INSERT INTO meta(key, value) VALUES ('sync_position', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = ?1",
+                    [revision],
+                )?;
+            }
+            Ok(outcome)
+        })?;
+        // the content this PC cached is no longer the file's
+        if let Some(id) = stale {
+            if let Some(state) = state.as_mut() {
+                state.bump_all();
+            }
+            self.inner.cache.discard_file(id)?;
+            self.cancel_node(id);
+        }
+        Ok(applied)
+    }
+
+    /// The last record applied from another PC (0: none).
+    pub fn sync_position(&self) -> Result<i64> {
+        self.inner.db.with(position)
+    }
+
     /// What changed here since it was last published, in an order another PC can apply: deleted
     /// files (their names are free again), then folders before what is inside them, then deleted
     /// folders (now empty). A file still uploading is held back until the remote confirms it.
     /// Publish and call again until it returns nothing.
     pub fn sync_pending(&self) -> Result<Vec<SyncRecord>> {
         self.inner.db.with(|c| {
-            let rows = rows(c)?;
+            let rows = rows(c, None)?;
             let parents: HashMap<NodeId, NodeId> =
                 rows.iter().map(|r| (r.id, r.parent_id)).collect();
             let depth = |mut id| {
