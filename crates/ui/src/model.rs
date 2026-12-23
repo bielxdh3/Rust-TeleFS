@@ -32,6 +32,8 @@ pub const LOG_LINES: u32 = 200;
 /// Safety-net refresh of drives and transfers (events normally keep them current).
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
 const UPLOAD_PROGRESS_EVERY: Duration = Duration::from_secs(1);
+/// The agent syncs mapped folders on its own and sends no event, so their page asks again.
+const FOLDER_ROUTES_EVERY: Duration = Duration::from_secs(5);
 const COPY_CONFIRMATION_DURATION: Duration = Duration::from_secs(2);
 /// Delay preference writes until the interface-size slider has settled.
 const ZOOM_SAVE_DELAY: Duration = Duration::from_millis(300);
@@ -174,6 +176,7 @@ pub enum Busy {
     FolderChannels(DriveId),
     SnapshotInterval(DriveId),
     ChatImport(i64),
+    ChatRemoval(i64),
     ChatDocuments(i64),
     FolderRoute(DriveId),
     Restore(DriveId),
@@ -197,6 +200,7 @@ impl Busy {
                 | Self::Snapshot(_)
                 | Self::SnapshotInterval(_)
                 | Self::ChatImport(_)
+                | Self::ChatRemoval(_)
                 | Self::FolderRoute(_)
                 | Self::Restore(_)
                 | Self::UpdateCheck
@@ -390,6 +394,7 @@ pub enum Action {
     ClearSelectedChats,
     ImportSelectedChats,
     ImportChat(i64),
+    RemoveImportedChat(i64),
     LoadChatDocuments(i64),
     SetSnapshotInterval {
         drive: DriveId,
@@ -498,6 +503,7 @@ enum Pending {
     ImportedChats,
     FolderChannels(DriveId),
     ImportChat(i64),
+    RemoveImportedChat(i64),
     ChatDocuments(i64),
     SetSnapshotInterval(DriveId, u64),
     SetFolderChannel(DriveId),
@@ -528,6 +534,7 @@ impl Pending {
                 | Self::Resolve(_, _, _)
                 | Self::Snapshot(_)
                 | Self::ImportChat(_)
+                | Self::RemoveImportedChat(_)
                 | Self::SetSnapshotInterval(_, _)
                 | Self::SetFolderChannel(_)
                 | Self::Restore(_)
@@ -587,6 +594,7 @@ pub struct Model {
     next_toast: u64,
     last_refresh: Instant,
     last_upload_refresh: Instant,
+    last_routes_refresh: Instant,
     zoom_save_at: Option<Instant>,
     log_copy_until: Option<Instant>,
     agent_start_tried: bool,
@@ -666,6 +674,7 @@ impl Model {
             next_toast: 1,
             last_refresh: now,
             last_upload_refresh: now,
+            last_routes_refresh: now,
             zoom_save_at: None,
             log_copy_until: None,
             agent_start_tried: false,
@@ -865,6 +874,34 @@ impl Model {
             self.last_upload_refresh = now;
             self.load_upload_progress();
         }
+        if self.window_visible
+            && self.page == Page::Backup
+            && self.connection == Connection::Online
+            && now.saturating_duration_since(self.last_routes_refresh) >= FOLDER_ROUTES_EVERY
+        {
+            self.last_routes_refresh = now;
+            self.poll_folder_routes();
+        }
+    }
+
+    fn poll_folder_routes(&mut self) {
+        if !self.logged_in() {
+            return;
+        }
+        let mapped: Vec<_> = self
+            .folder_channels
+            .iter()
+            .filter(|(_, routes)| !routes.is_empty())
+            .map(|(drive, _)| drive.clone())
+            .collect();
+        for id in mapped {
+            if self.busy.insert(Busy::FolderChannels(id.clone())) {
+                self.request(
+                    RequestBody::ListFolderChannels { drive: id.clone() },
+                    Pending::FolderChannels(id),
+                );
+            }
+        }
     }
 
     /// Why the agent last failed to start, if it said.
@@ -965,6 +1002,7 @@ impl Model {
                     self.load_upload_progress();
                 }
                 if p == Page::Backup {
+                    self.last_routes_refresh = self.now;
                     self.load_sync_data(false);
                 }
             }
@@ -1534,6 +1572,16 @@ impl Model {
                     self.request(
                         RequestBody::ImportChat { chat_id },
                         Pending::ImportChat(chat_id),
+                    );
+                }
+            }
+            Action::RemoveImportedChat(chat_id) => {
+                if self.imported_chats.iter().any(|chat| chat.id == chat_id)
+                    && self.busy.insert(Busy::ChatRemoval(chat_id))
+                {
+                    self.request(
+                        RequestBody::RemoveImportedChat { chat_id },
+                        Pending::RemoveImportedChat(chat_id),
                     );
                 }
             }
@@ -2469,6 +2517,20 @@ impl Model {
                         }
                     }
                     Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                    Ok(_) => {}
+                }
+            }
+            (Pending::RemoveImportedChat(id), r) => {
+                self.busy.remove(&Busy::ChatRemoval(id));
+                match r {
+                    Ok(ResponseBody::Ack) => {
+                        self.imported_chats.retain(|chat| chat.id != id);
+                        self.chat_documents.remove(&id);
+                        self.chat_documents_truncated.remove(&id);
+                        self.chat_documents_error.remove(&id);
+                        self.selected_import_chats.remove(&id);
+                    }
+                    Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
                     Ok(_) => {}
                 }
             }

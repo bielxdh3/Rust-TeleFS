@@ -108,6 +108,51 @@ async fn folder_routes_store_and_read_parts_in_only_configured_channels() {
 }
 
 #[tokio::test]
+async fn an_imported_group_document_is_read_by_dialog_and_message_id() {
+    let (transport, storage) = setup();
+    let dialog = transport.seed_group("Shared files");
+    storage.configure_dialog_views(&[dialog.id]);
+    let bytes = b"download the existing Telegram file".to_vec();
+    let (message_id, size) = transport.seed_document(dialog.id, "notes.txt", bytes.clone());
+    let remote = RemoteRef(format!("tg-dialog1:{}:{message_id}", dialog.id));
+
+    assert_eq!(storage.get_range(&remote, 0, size).await.unwrap(), bytes);
+    assert_eq!(transport.calls("save_file_part"), 0);
+    assert_eq!(transport.calls("send_document"), 0);
+}
+
+#[tokio::test]
+async fn deleting_a_local_routed_part_keeps_the_selected_channel_copy() {
+    use crate::transport::ChannelRoute;
+    use std::collections::BTreeMap;
+
+    let (transport, storage) = setup();
+    let archive = transport
+        .seed_channel("Archive", "user-owned channel")
+        .channel;
+    let route = ChannelRoute {
+        dialog_id: archive.id,
+        channel: archive,
+        node_id: None,
+    };
+    storage.configure_routes(&BTreeMap::from([("Archive".into(), route)]), &[archive]);
+    let bytes = b"preserve the channel backup";
+    let remote = storage
+        .put_part_to(Some("Archive".into()), bytes.len() as u64, &bytes[..])
+        .await
+        .unwrap();
+    let (_, message) = decode_ref(&remote).unwrap();
+
+    storage.delete(&remote).await.unwrap();
+
+    assert_eq!(
+        transport.document_bytes(archive.id, message),
+        Some(bytes.to_vec())
+    );
+    assert_eq!(transport.calls("delete_messages"), 0);
+}
+
+#[tokio::test]
 async fn limits_and_bad_streams_are_permanent_errors() {
     let (t, s) = setup();
     assert_eq!(s.max_part_size(), 2_097_152_000);

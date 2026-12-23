@@ -726,7 +726,7 @@ fn a_chunk_that_fell_back_to_the_main_connection_is_handled_as_the_main_connecti
 }
 
 #[test]
-fn slow_lanes_are_hedged_against_the_fast_peer_median_only() {
+fn hedge_deadline_is_four_peer_medians_with_a_five_second_floor() {
     let progress: Vec<_> = (0..8).map(|_| Progress::default()).collect();
     for (lane, sample) in progress.iter().enumerate() {
         sample.answered(if lane == 1 {
@@ -739,13 +739,53 @@ fn slow_lanes_are_hedged_against_the_fast_peer_median_only() {
         slow_lane_hedge_delay(&progress, 1),
         Some(Duration::from_secs(5))
     );
-    assert_eq!(slow_lane_hedge_delay(&progress, 0), None);
+    assert_eq!(
+        slow_lane_hedge_delay(&progress, 0),
+        Some(Duration::from_secs(5)),
+        "the current request can become the tail even after a fast prior answer"
+    );
 
     let uniformly_slow: Vec<_> = (0..8).map(|_| Progress::default()).collect();
     for lane in &uniformly_slow {
         lane.answered(Duration::from_secs(9));
     }
-    assert_eq!(slow_lane_hedge_delay(&uniformly_slow, 1), None);
+    assert_eq!(
+        slow_lane_hedge_delay(&uniformly_slow, 1),
+        Some(Duration::from_secs(36))
+    );
+    assert_eq!(
+        slow_lane_hedge_delay(&progress_for_lanes(), 1),
+        None,
+        "without peer samples there is no deadline to compare with"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_slow_tail_chunk_is_hedged_after_the_peer_median_deadline() {
+    let progress: Vec<_> = (0..8).map(|_| Progress::default()).collect();
+    for lane in &progress {
+        lane.answered(Duration::from_secs(10));
+    }
+
+    let delay = slow_lane_hedge_delay(&progress, 0)
+        .expect("the peer RTT should provide a deadline before this request answers");
+    assert_eq!(delay, Duration::from_secs(40));
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(45),
+        first_success_with_optional_hedge(
+            async {
+                tokio::time::sleep(Duration::from_secs(53)).await;
+                Ok::<u32, &'static str>(1)
+            },
+            delay,
+            |_| false,
+            || Some(async { Ok::<u32, &'static str>(2) }),
+        ),
+    )
+    .await;
+
+    assert_eq!(result, Ok(Ok((2, Vec::new()))));
 }
 
 #[tokio::test(start_paused = true)]

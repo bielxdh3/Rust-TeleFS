@@ -137,10 +137,10 @@ pub fn chunk_stall(progress: &Progress, len: usize) -> Duration {
         .max(CHUNK_STALL_FLOOR)
 }
 
-/// Hedge a chunk only when its selected connection's observed RTT is far above its peers.
-/// The floor avoids extra copies on low-latency links; a uniform slow link has no outlier.
+/// Start a bounded duplicate after a request exceeds four times the median known peer RTT.
+/// Using the peer deadline catches a tail request before its lane's own RTT estimate updates.
 pub(crate) fn slow_lane_hedge_delay(progress: &[Progress], lane: usize) -> Option<Duration> {
-    let lane_rtt = progress.get(lane)?.round_trip_time()?;
+    progress.get(lane)?;
     let mut peers: Vec<_> = progress
         .iter()
         .enumerate()
@@ -152,7 +152,7 @@ pub(crate) fn slow_lane_hedge_delay(progress: &[Progress], lane: usize) -> Optio
     }
     peers.sort_unstable();
     let far_above_median = peers[peers.len() / 2].saturating_mul(4);
-    (lane_rtt > far_above_median).then_some(far_above_median.max(CHUNK_STALL_FLOOR))
+    Some(far_above_median.max(CHUNK_STALL_FLOOR))
 }
 
 /// Start one bounded duplicate after `delay`; keep whichever copy succeeds first.

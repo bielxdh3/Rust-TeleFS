@@ -14,7 +14,7 @@ use crate::mounter::{MountHandle, Mounter};
 use crate::schedule::{Clock, latest_occurrence_day};
 use crate::snapshots::{self, Ledger};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -24,8 +24,9 @@ use telefs_core::crypto::{
     KdfParams, KeyStore, MasterKey, MemoryKeyStore, change_password, create_key, unlock_key,
 };
 use telefs_core::error::{CoreError, ErrorKind};
+use telefs_core::path::{MAX_COMPONENT_UTF16, validate_component};
 use telefs_core::volume::{
-    ImportOptions, UploadFileProgress as CoreUploadFileProgress,
+    ImportOptions, RemoteViewFile, UploadFileProgress as CoreUploadFileProgress,
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
 };
 use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data};
@@ -36,8 +37,8 @@ use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::error::{TgError, classify};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
-use telefs_telegram::storage::{StorageConfig, TelegramStorage};
-use telefs_telegram::transport::{ChannelRef, ChannelRoute, DialogKind, Transport};
+use telefs_telegram::storage::{StorageConfig, TelegramStorage, encode_dialog_ref};
+use telefs_telegram::transport::{ChannelRef, ChannelRoute, ChatDocument, DialogKind, Transport};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -101,6 +102,206 @@ fn save_imported_chats(path: &Path, chats: &[ImportedChatInfo]) -> Result<(), St
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+/// How long renaming a mapped channel may take: the folder sync waits for it.
+const CHANNEL_RENAME_DEADLINE: Duration = Duration::from_secs(30);
+
+fn document_category(name: &str, mime_type: Option<&str>) -> &'static str {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let extension = leaf
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = mime_type.unwrap_or_default().to_ascii_lowercase();
+    let has_extension = |extensions: &[&str]| extensions.contains(&extension.as_str());
+
+    if has_extension(&[
+        "exe", "msi", "dll", "sys", "bat", "cmd", "ps1", "sh", "appx", "msix", "apk", "deb", "rpm",
+        "dmg", "pkg",
+    ]) || matches!(
+        mime.as_str(),
+        "application/x-msdownload" | "application/vnd.microsoft.portable-executable"
+    ) {
+        "Programs"
+    } else if has_extension(&[
+        "zip", "rar", "7z", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "iso",
+    ]) || matches!(
+        mime.as_str(),
+        "application/zip" | "application/x-7z-compressed" | "application/x-rar-compressed"
+    ) {
+        "Archives"
+    } else if mime.starts_with("image/")
+        || has_extension(&[
+            "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "heic", "heif", "avif",
+        ])
+    {
+        "Photos"
+    } else if mime.starts_with("video/")
+        || has_extension(&[
+            "mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv", "mpeg", "mpg", "3gp",
+        ])
+    {
+        "Videos"
+    } else if mime.starts_with("audio/")
+        || has_extension(&[
+            "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma", "alac",
+        ])
+    {
+        "Music"
+    } else if matches!(
+        extension.as_str(),
+        "pdf"
+            | "txt"
+            | "md"
+            | "rtf"
+            | "csv"
+            | "tsv"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "epub"
+    ) || mime.starts_with("text/")
+        || mime.starts_with("application/vnd.openxmlformats-officedocument.")
+        || matches!(mime.as_str(), "application/pdf" | "application/msword")
+    {
+        "Documents"
+    } else {
+        "Other"
+    }
+}
+
+/// Longest name taken from Telegram, leaving room for the " (id)" or " (id-n)" added after it.
+const MAX_REMOTE_NAME_UTF16: usize = MAX_COMPONENT_UTF16 - 40;
+
+fn safe_remote_file_name(name: &str, id: i64) -> String {
+    let leaf = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let mut safe = leaf
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect::<String>();
+    let mut units = 0;
+    safe = safe
+        .trim()
+        .chars()
+        .take_while(|ch| {
+            units += ch.len_utf16();
+            units <= MAX_REMOTE_NAME_UTF16
+        })
+        .collect::<String>()
+        .trim_end_matches([' ', '.'])
+        .to_owned();
+    if safe.is_empty() {
+        return format!("file-{id}");
+    }
+    // the catalog decides what a name may be; a device name only needs a prefix
+    if validate_component(&safe).is_err() {
+        safe.insert(0, '_');
+    }
+    if validate_component(&safe).is_err() {
+        return format!("file-{id}");
+    }
+    safe
+}
+
+fn imported_chat_root(chat: &ImportedChatInfo) -> String {
+    format!(
+        "/Canais/{} ({})",
+        safe_remote_file_name(&chat.title, chat.id),
+        chat.id
+    )
+}
+
+fn remote_tree_entries(
+    dialog: i64,
+    documents: &[ChatDocument],
+) -> (Vec<String>, Vec<RemoteViewFile>) {
+    let mut names = Vec::new();
+    let mut counts = BTreeMap::<(String, String), usize>::new();
+    for document in documents.iter().filter(|document| !document.telefs_owned) {
+        let category = document_category(&document.name, document.mime_type.as_deref()).to_owned();
+        let name = safe_remote_file_name(&document.name, i64::from(document.message_id));
+        *counts
+            .entry((category.clone(), telefs_core::path::name_key(&name)))
+            .or_default() += 1;
+        names.push((category, name, document));
+    }
+    let mut directories = BTreeSet::new();
+    let mut used = HashSet::new();
+    let mut files = Vec::with_capacity(names.len());
+    for (category, base_name, document) in names {
+        let count = counts
+            .get(&(category.clone(), telefs_core::path::name_key(&base_name)))
+            .copied()
+            .unwrap_or_default();
+        let message_id = i64::from(document.message_id);
+        let mut name = if count > 1 {
+            remote_name_with_suffix(&base_name, &message_id.to_string())
+        } else {
+            base_name.clone()
+        };
+        let mut collision = 2u32;
+        while !used.insert((category.clone(), telefs_core::path::name_key(&name))) {
+            name = remote_name_with_suffix(&base_name, &format!("{message_id}-{collision}"));
+            collision += 1;
+        }
+        directories.insert(category.clone());
+        files.push(RemoteViewFile {
+            path: format!("{category}/{name}"),
+            size: document.size,
+            remote: encode_dialog_ref(dialog, document.message_id),
+        });
+    }
+    (directories.into_iter().collect(), files)
+}
+
+fn remote_name_with_suffix(name: &str, suffix: &str) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => {
+            format!("{stem} ({suffix}).{extension}")
+        }
+        _ => format!("{name} ({suffix})"),
+    }
+}
+
+async fn fetch_remote_tree<T: Transport>(
+    transport: &T,
+    dialog: i64,
+) -> Result<(Vec<String>, Vec<RemoteViewFile>), String> {
+    let listing = transport
+        .list_documents(dialog, usize::MAX)
+        .await
+        .map_err(|error| error.to_string())?;
+    if listing.truncated {
+        return Err(
+            "Telegram did not finish listing this chat; the previous folder was kept".into(),
+        );
+    }
+    Ok(remote_tree_entries(dialog, &listing.documents))
+}
+
+fn apply_remote_tree<T: Transport>(
+    volume: &Vol<T>,
+    root: &str,
+    directories: &[String],
+    files: &[RemoteViewFile],
+) -> Result<(), String> {
+    volume
+        .replace_readonly_remote_tree(root, directories, files)
+        .map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -283,6 +484,7 @@ struct Drive<T: Transport> {
     /// One catalog snapshot publication at a time (periodic and on request), so the ledger and the
     /// snapshot floor are updated in the order the head moved.
     snap: Arc<tokio::sync::Mutex<()>>,
+    remote_views: Arc<RemoteViewSync>,
     schedule: watch::Sender<Schedule>,
 }
 
@@ -339,6 +541,53 @@ fn daily_run_file(drive_dir: &Path) -> PathBuf {
     drive_dir.join("daily-sync-day")
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FolderViewStatus {
+    remote_file_count: u64,
+    sync_state: FolderSyncState,
+}
+
+struct RemoteViewSync {
+    /// Serializes local reconciliation and removal for one mounted drive.
+    lock: Arc<AsyncMutex<()>>,
+    statuses: Arc<Mutex<BTreeMap<String, FolderViewStatus>>>,
+}
+
+impl Default for RemoteViewSync {
+    fn default() -> Self {
+        Self {
+            lock: Arc::new(AsyncMutex::new(())),
+            statuses: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+}
+
+fn folder_view_status_key(node_id: Option<u64>, folder: &str) -> String {
+    node_id.map_or_else(
+        || format!("name:{}", telefs_core::path::name_key(folder)),
+        |node_id| format!("node:{node_id}"),
+    )
+}
+
+fn set_folder_view_status(
+    statuses: &Mutex<BTreeMap<String, FolderViewStatus>>,
+    key: String,
+    sync_state: FolderSyncState,
+    remote_file_count: Option<u64>,
+) {
+    let mut statuses = lock(statuses);
+    let count = remote_file_count
+        .or_else(|| statuses.get(&key).map(|status| status.remote_file_count))
+        .unwrap_or_default();
+    statuses.insert(
+        key,
+        FolderViewStatus {
+            remote_file_count: count,
+            sync_state,
+        },
+    );
+}
+
 impl<T: Transport> Drive<T> {
     fn new(rec: DriveRecord, restore_error: Option<String>) -> Self {
         let (schedule, _) = watch::channel(Schedule::of(&rec));
@@ -354,6 +603,7 @@ impl<T: Transport> Drive<T> {
             run: tokio::sync::Mutex::new(Running::empty()),
             restore_error: Mutex::new(restore_error),
             snap: Arc::new(tokio::sync::Mutex::new(())),
+            remote_views: Arc::new(RemoteViewSync::default()),
             schedule,
         }
     }
@@ -949,7 +1199,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     /// The saved login could not be checked yet (offline); see [`Agent::start`].
     session_pending: std::sync::atomic::AtomicBool,
     drives: Mutex<BTreeMap<String, Arc<Drive<T>>>>,
-    imported_chats: Mutex<BTreeMap<i64, ImportedChatInfo>>,
+    imported_chats: Arc<Mutex<BTreeMap<i64, ImportedChatInfo>>>,
+    remote_view_changes: watch::Sender<u64>,
     /// Held from reading the registry to renaming the file into place, so a slower writer can
     /// never replace a newer drives.json with an older view (all writers share one temp file).
     persist: Mutex<()>,
@@ -1328,6 +1579,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             map.insert(id, Arc::new(Drive::new(rec, restore_error)));
         }
         let imported_chats = load_imported_chats(&paths.imported_chats_file())?;
+        let (remote_view_changes, _) = watch::channel(0u64);
         let agent = Arc::new(Self {
             transport,
             auth,
@@ -1338,7 +1590,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             ram_budget,
             events,
             drives: Mutex::new(map),
-            imported_chats: Mutex::new(imported_chats),
+            imported_chats: Arc::new(Mutex::new(imported_chats)),
+            remote_view_changes,
             persist: Mutex::new(()),
             reserved_channels: Mutex::new(BTreeSet::new()),
             started: Instant::now(),
@@ -1677,6 +1930,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 snap.volume.clone(),
                 snap,
                 cancel,
+                d.remote_views.clone(),
                 d.schedule.subscribe(),
             );
         }
@@ -1813,6 +2067,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn import_chat(&self, chat_id: i64) -> Result<ResponseBody, ErrorBody> {
         self.require_login()?;
         if let Some(chat) = lock(&self.imported_chats).get(&chat_id).cloned() {
+            self.notify_remote_views_changed();
             return Ok(ResponseBody::ImportedChat(chat));
         }
         let chat = self
@@ -1832,18 +2087,87 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 telefs_telegram::transport::DialogKind::Channel => ChatKind::Channel,
             },
         };
-        let _persist = lock(&self.persist);
-        let mut chats = lock(&self.imported_chats);
-        if let Some(existing) = chats.get(&chat_id) {
-            return Ok(ResponseBody::ImportedChat(existing.clone()));
+        {
+            let _persist = lock(&self.persist);
+            let mut chats = lock(&self.imported_chats);
+            if let Some(existing) = chats.get(&chat_id) {
+                return Ok(ResponseBody::ImportedChat(existing.clone()));
+            }
+            chats.insert(chat_id, imported.clone());
+            let all: Vec<_> = chats.values().cloned().collect();
+            if let Err(e) = save_imported_chats(&self.paths.imported_chats_file(), &all) {
+                chats.remove(&chat_id);
+                return Err(err(ErrorCode::Internal, e));
+            }
         }
-        chats.insert(chat_id, imported.clone());
-        let all: Vec<_> = chats.values().cloned().collect();
-        if let Err(e) = save_imported_chats(&self.paths.imported_chats_file(), &all) {
-            chats.remove(&chat_id);
-            return Err(err(ErrorCode::Internal, e));
-        }
+        self.notify_remote_views_changed();
+        self.configure_imported_dialogs().await;
         Ok(ResponseBody::ImportedChat(imported))
+    }
+
+    fn notify_remote_views_changed(&self) {
+        self.remote_view_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    async fn configure_imported_dialogs(&self) {
+        let imported: Vec<_> = lock(&self.imported_chats).keys().copied().collect();
+        let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
+        for drive in drives {
+            let mut dialogs = imported.clone();
+            dialogs.extend(
+                lock(&drive.rec)
+                    .folder_channels
+                    .values()
+                    .map(|route| route.dialog_id),
+            );
+            if let Some(storage) = drive.run.lock().await.storage.clone() {
+                storage.configure_dialog_views(&dialogs);
+            }
+        }
+    }
+
+    async fn remove_imported_chat(&self, chat_id: i64) -> Result<ResponseBody, ErrorBody> {
+        let not_imported = || err(ErrorCode::NotFound, "this chat is not imported");
+        let root = lock(&self.imported_chats)
+            .get(&chat_id)
+            .map(imported_chat_root)
+            .ok_or_else(not_imported)?;
+        let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
+        // Saved before the chat leaves the registry: stopped in between, the chat is still
+        // listed and can be removed again, and no folder is left without its cleanup.
+        for drive in &drives {
+            let mut record = lock(&drive.rec);
+            if !record.pending_remote_view_removals.contains(&root) {
+                record.pending_remote_view_removals.push(root.clone());
+            }
+        }
+        self.save()?;
+        {
+            let _persist = lock(&self.persist);
+            let mut chats = lock(&self.imported_chats);
+            let chat = chats.remove(&chat_id).ok_or_else(not_imported)?;
+            let all: Vec<_> = chats.values().cloned().collect();
+            if let Err(error) = save_imported_chats(&self.paths.imported_chats_file(), &all) {
+                chats.insert(chat_id, chat);
+                return Err(err(ErrorCode::Internal, error));
+            }
+        }
+        self.notify_remote_views_changed();
+        for drive in drives {
+            if let Some(volume) = drive.run.lock().await.volume.clone() {
+                let _sync_guard = drive.remote_views.lock.lock().await;
+                volume
+                    .remove_readonly_remote_tree(&root)
+                    .map_err(core_err)?;
+                lock(&drive.rec)
+                    .pending_remote_view_removals
+                    .retain(|pending| pending != &root);
+                self.save()?;
+            }
+        }
+        self.configure_imported_dialogs().await;
+        Ok(ResponseBody::Ack)
     }
 
     fn list_imported_chats(&self) -> ResponseBody {
@@ -2016,13 +2340,24 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let mappings = rec
             .folder_channels
             .iter()
-            .map(|(folder, route)| FolderChannelInfo {
-                folder: route
-                    .node_id
-                    .and_then(|node_id| path_by_id.get(&node_id).cloned())
-                    .unwrap_or_else(|| format!("/{folder}")),
-                chat_id: route.dialog_id,
-                channel_id: route.channel.id,
+            .map(|(folder, route)| {
+                let status = lock(&drive.remote_views.statuses)
+                    .get(&folder_view_status_key(route.node_id, folder))
+                    .copied()
+                    .unwrap_or(FolderViewStatus {
+                        remote_file_count: 0,
+                        sync_state: FolderSyncState::Syncing,
+                    });
+                FolderChannelInfo {
+                    folder: route
+                        .node_id
+                        .and_then(|node_id| path_by_id.get(&node_id).cloned())
+                        .unwrap_or_else(|| format!("/{folder}")),
+                    chat_id: route.dialog_id,
+                    channel_id: route.channel.id,
+                    remote_file_count: status.remote_file_count,
+                    sync_state: status.sync_state,
+                }
             })
             .collect();
         Ok(ResponseBody::FolderChannels {
@@ -2098,13 +2433,36 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             None
         };
 
+        // Older routing data has no node_id: the folder name identifies those routes.
+        let key = telefs_core::path::name_key(name);
+        let of_folder = |existing: &str, route: &ChannelRoute| {
+            telefs_core::path::name_key(existing) == key || route.node_id == Some(node.id)
+        };
+        // Saved with the route change: stopped before the folder is removed, the next mount
+        // still removes it. It names the folder by node, which a rename does not change.
+        let view = format!("{FOLDER_VIEW}{}", node.id);
+        let mut cleanup = None;
         let previous = {
             let mut rec = lock(&drive.rec);
-            let previous = (rec.folder_channels.clone(), rec.known_channels.clone());
-            let key = telefs_core::path::name_key(name);
-            rec.folder_channels.retain(|existing, route| {
-                telefs_core::path::name_key(existing) != key && route.node_id != Some(node.id)
+            let previous = (
+                rec.folder_channels.clone(),
+                rec.known_channels.clone(),
+                rec.pending_remote_view_removals.clone(),
+            );
+            let route_changed = rec.folder_channels.iter().any(|(existing, old)| {
+                of_folder(existing, old)
+                    && selected.is_none_or(|new| {
+                        old.dialog_id != new.dialog_id || old.channel != new.channel
+                    })
             });
+            if route_changed {
+                if !rec.pending_remote_view_removals.contains(&view) {
+                    rec.pending_remote_view_removals.push(view.clone());
+                }
+                cleanup = Some(view);
+            }
+            rec.folder_channels
+                .retain(|existing, route| !of_folder(existing, route));
             if let Some(route) = selected {
                 rec.folder_channels.insert(name.to_owned(), route);
                 if !rec.known_channels.contains(&route.channel) {
@@ -2117,7 +2475,29 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let mut rec = lock(&drive.rec);
             rec.folder_channels = previous.0;
             rec.known_channels = previous.1;
+            rec.pending_remote_view_removals = previous.2;
             return Err(e);
+        }
+        let old_routes: Vec<_> = previous
+            .0
+            .iter()
+            .filter(|(existing, route)| of_folder(existing, route))
+            .collect();
+        {
+            let mut statuses = lock(&drive.remote_views.statuses);
+            for (existing, old) in &old_routes {
+                statuses.remove(&folder_view_status_key(old.node_id, existing));
+            }
+            let key = folder_view_status_key(Some(node.id), name);
+            if selected.is_some() {
+                statuses.insert(
+                    key,
+                    FolderViewStatus {
+                        remote_file_count: 0,
+                        sync_state: FolderSyncState::Syncing,
+                    },
+                );
+            }
         }
         {
             let rec = lock(&drive.rec);
@@ -2130,6 +2510,18 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let routing = lock(&drive.routing).clone();
             storage.configure_routes(&routing.folder_channels, &routing.known_channels);
         }
+        self.configure_imported_dialogs().await;
+        if let Some(view) = cleanup
+            && let Some(volume) = drive.run.lock().await.volume.clone()
+        {
+            let _sync_guard = drive.remote_views.lock.lock().await;
+            remove_pending_view(&volume, &view).map_err(core_err)?;
+            lock(&drive.rec)
+                .pending_remote_view_removals
+                .retain(|pending| pending != &view);
+            self.save()?;
+        }
+        self.notify_remote_views_changed();
         self.list_folder_channels(id).await
     }
 
@@ -2290,6 +2682,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage_cancel.clone(),
         );
         storage.configure_routes(&rec.folder_channels, &rec.known_channels);
+        let mut imported_dialogs: Vec<_> = lock(&self.imported_chats).keys().copied().collect();
+        imported_dialogs.extend(rec.folder_channels.values().map(|route| route.dialog_id));
+        storage.configure_dialog_views(&imported_dialogs);
         if !root.join("catalog.db").exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
@@ -2366,6 +2761,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         .await
         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
         .map_err(core_err)?;
+        if !rec.pending_remote_view_removals.is_empty() {
+            // a chat still listed had its removal stopped half way: its folder stays
+            let listed: HashSet<_> = lock(&self.imported_chats)
+                .values()
+                .map(imported_chat_root)
+                .collect();
+            let (kept, due): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut rec.pending_remote_view_removals)
+                    .into_iter()
+                    .partition(|view| listed.contains(view));
+            for view in &due {
+                remove_pending_view(&volume, view).map_err(core_err)?;
+            }
+            rec.pending_remote_view_removals = kept;
+            *lock(&d.rec) = rec.clone();
+            self.save()?;
+        }
         // before anything can process deletions: parts retained snapshots reference must stay
         volume
             .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
@@ -2406,6 +2818,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 volume.clone(),
                 snap,
                 cancel.clone(),
+                d.remote_views.clone(),
                 d.schedule.subscribe(),
             )
         };
@@ -2434,6 +2847,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume: Vol<T>,
         snap: SnapCtx<T>,
         cancel: CancellationToken,
+        remote_views: Arc<RemoteViewSync>,
         mut schedule: watch::Receiver<Schedule>,
     ) -> Vec<JoinHandle<()>> {
         // Sub-second timings exist only for tests; they replace the per-drive interval, which
@@ -2585,7 +2999,209 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             })
         };
-        vec![work, snapshot_task, remote_watch]
+        let imported_views = {
+            let (transport, chats, mut changes, sync_lock, routing, statuses) = (
+                self.transport.clone(),
+                self.imported_chats.clone(),
+                self.remote_view_changes.subscribe(),
+                remote_views.lock.clone(),
+                snap.routing.clone(),
+                remote_views.statuses.clone(),
+            );
+            let (vol, c, events, id_s) =
+                (volume, cancel.clone(), self.events.clone(), id.to_owned());
+            tokio::spawn(async move {
+                let mut synced_titles = HashMap::<(u64, i64), String>::new();
+                loop {
+                    let mut fetched = HashMap::<
+                        i64,
+                        Result<Arc<(Vec<String>, Vec<RemoteViewFile>)>, String>,
+                    >::new();
+                    let imported: Vec<_> = lock(&chats).values().cloned().collect();
+                    for chat in imported {
+                        let tree = match fetched.get(&chat.id) {
+                            Some(tree) => tree.clone(),
+                            None => {
+                                let tree = tokio::select! {
+                                    biased;
+                                    () = c.cancelled() => return,
+                                    tree = fetch_remote_tree(transport.as_ref(), chat.id) => tree.map(Arc::new),
+                                };
+                                fetched.insert(chat.id, tree.clone());
+                                tree
+                            }
+                        };
+                        match tree {
+                            Ok(tree) => {
+                                let _sync_guard = tokio::select! {
+                                    biased;
+                                    () = c.cancelled() => return,
+                                    guard = sync_lock.lock() => guard,
+                                };
+                                if lock(&chats).contains_key(&chat.id)
+                                    && let Err(error) = apply_remote_tree(
+                                        &vol,
+                                        &imported_chat_root(&chat),
+                                        &tree.0,
+                                        &tree.1,
+                                    )
+                                {
+                                    tracing::warn!("imported chat {} on {id_s}: {error}", chat.id);
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!("imported chat {} on {id_s}: {error}", chat.id);
+                                let _ = events.send(Event::Notice {
+                                    drive: Some(id_s.clone()),
+                                    message: format!(
+                                        "Could not refresh imported chat {}",
+                                        chat.title
+                                    ),
+                                });
+                            }
+                        }
+                    }
+
+                    let routes = lock(&routing).folder_channels.clone();
+                    for (folder, route) in routes {
+                        let status_key = folder_view_status_key(route.node_id, &folder);
+                        set_folder_view_status(
+                            &statuses,
+                            status_key.clone(),
+                            FolderSyncState::Syncing,
+                            None,
+                        );
+                        let tree = match fetched.get(&route.dialog_id) {
+                            Some(tree) => tree.clone(),
+                            None => {
+                                let tree = tokio::select! {
+                                    biased;
+                                    () = c.cancelled() => return,
+                                    tree = fetch_remote_tree(transport.as_ref(), route.dialog_id) => tree.map(Arc::new),
+                                };
+                                fetched.insert(route.dialog_id, tree.clone());
+                                tree
+                            }
+                        };
+                        let tree = match tree {
+                            Ok(tree) => tree,
+                            Err(error) => {
+                                set_folder_view_status(
+                                    &statuses,
+                                    status_key,
+                                    FolderSyncState::Error,
+                                    None,
+                                );
+                                tracing::warn!("folder channel {folder} on {id_s}: {error}");
+                                continue;
+                            }
+                        };
+                        let _sync_guard = tokio::select! {
+                            biased;
+                            () = c.cancelled() => return,
+                            guard = sync_lock.lock() => guard,
+                        };
+                        let current_route = lock(&routing).folder_channels.iter().any(
+                            |(current_folder, current)| {
+                                current.channel == route.channel
+                                    && current.dialog_id == route.dialog_id
+                                    && match route.node_id {
+                                        Some(node_id) => current.node_id == Some(node_id),
+                                        None => {
+                                            current.node_id.is_none()
+                                                && telefs_core::path::name_key(current_folder)
+                                                    == telefs_core::path::name_key(&folder)
+                                        }
+                                    }
+                            },
+                        );
+                        if !current_route {
+                            continue;
+                        }
+                        // Only routing without a node_id is identified by name: a deleted
+                        // folder's route must not move to a new folder that reuses it.
+                        let folder_path = match route.node_id {
+                            Some(node_id) => path_for_node(&vol, node_id),
+                            None => {
+                                let path = format!("/{folder}");
+                                vol.stat(&path)
+                                    .is_ok_and(|node| {
+                                        node.kind == telefs_core::catalog::NodeKind::Dir
+                                    })
+                                    .then_some(path)
+                            }
+                        };
+                        let Some(folder_path) = folder_path else {
+                            set_folder_view_status(
+                                &statuses,
+                                status_key,
+                                FolderSyncState::Error,
+                                None,
+                            );
+                            continue;
+                        };
+                        let root = format!("{folder_path}/Telegram");
+                        if let Err(error) = apply_remote_tree(&vol, &root, &tree.0, &tree.1) {
+                            set_folder_view_status(
+                                &statuses,
+                                status_key,
+                                FolderSyncState::Error,
+                                None,
+                            );
+                            tracing::warn!("folder channel {folder} on {id_s}: {error}");
+                            continue;
+                        }
+                        set_folder_view_status(
+                            &statuses,
+                            status_key,
+                            FolderSyncState::Synced,
+                            Some(tree.1.len() as u64),
+                        );
+                        let current_name =
+                            folder_path.rsplit('/').next().unwrap_or(&folder).to_owned();
+                        if let Some(node_id) = route.node_id {
+                            let key = (node_id, route.dialog_id);
+                            if synced_titles.get(&key) != Some(&current_name) {
+                                drop(_sync_guard);
+                                let renamed = tokio::select! {
+                                    biased;
+                                    () = c.cancelled() => return,
+                                    result = tokio::time::timeout(
+                                        CHANNEL_RENAME_DEADLINE,
+                                        transport.set_title(route.channel, &current_name),
+                                    ) => result
+                                        .map_err(|_| "no answer in time".to_owned())
+                                        .and_then(|done| done.map_err(|error| error.to_string())),
+                                };
+                                match renamed {
+                                    Ok(()) => {
+                                        synced_titles.insert(key, current_name);
+                                    }
+                                    Err(error) => {
+                                        set_folder_view_status(
+                                            &statuses,
+                                            folder_view_status_key(route.node_id, &folder),
+                                            FolderSyncState::Error,
+                                            None,
+                                        );
+                                        tracing::warn!(
+                                            "renaming mapped Telegram channel for {folder}: {error}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    tokio::select! {
+                        biased;
+                        () = c.cancelled() => return,
+                        changed = changes.changed() => if changed.is_err() { return; },
+                        () = tokio::time::sleep(remote_check_every) => {}
+                    }
+                }
+            })
+        };
+        vec![work, snapshot_task, remote_watch, imported_views]
     }
 
     /// Stop background work, unmount, try a short upload pass, then save any remaining RAM writes
@@ -2927,6 +3543,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             encrypted_data: false,
             folder_channels: BTreeMap::new(),
             known_channels: Vec::new(),
+            pending_remote_view_removals: Vec::new(),
         };
         if fresh_channel {
             // a channel made just now holds no snapshot: nothing needs to be kept for one
@@ -3768,6 +4385,23 @@ fn raw_channel_id(id: i64) -> Result<i64, ErrorBody> {
     })
 }
 
+/// A pending removal is the path of an imported view, or this prefix and the node of a mapped
+/// folder whose `Telegram` view goes. Paths start with `/`, so the two never meet.
+const FOLDER_VIEW: &str = "node:";
+
+fn remove_pending_view<S: telefs_core::storage::RemoteStorage>(
+    volume: &Volume<S>,
+    view: &str,
+) -> telefs_core::error::Result<()> {
+    match view
+        .strip_prefix(FOLDER_VIEW)
+        .and_then(|id| id.parse().ok())
+    {
+        Some(folder) => volume.remove_readonly_remote_child(folder, "Telegram"),
+        None => volume.remove_readonly_remote_tree(view),
+    }
+}
+
 fn path_for_node<S: telefs_core::storage::RemoteStorage>(
     vol: &Volume<S>,
     id: telefs_core::catalog::NodeId,
@@ -4232,6 +4866,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             RestoreCatalog { drive } => self.restore_catalog(&drive).await,
             ListAvailableChats => self.list_available_chats().await,
             ImportChat { chat_id } => self.import_chat(chat_id).await,
+            RemoveImportedChat { chat_id } => self.remove_imported_chat(chat_id).await,
             ListImportedChats => Ok(self.list_imported_chats()),
             ListImportedChatDocuments { chat_id } => {
                 self.list_imported_chat_documents(chat_id).await

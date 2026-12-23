@@ -589,6 +589,13 @@ impl FakeAgent {
                 s.imported_chats.insert(chat_id, imported.clone());
                 Ok(ResponseBody::ImportedChat(imported))
             }
+            RemoveImportedChat { chat_id } => {
+                if s.imported_chats.remove(&chat_id).is_some() {
+                    Ok(ResponseBody::Ack)
+                } else {
+                    Err(err(ErrorCode::NotFound, "this chat is not imported"))
+                }
+            }
             ListImportedChats => {
                 if !logged_in {
                     return Err(err(ErrorCode::Unauthenticated, "log in to Telegram first"));
@@ -642,6 +649,8 @@ impl FakeAgent {
                         folder,
                         chat_id,
                         channel_id: chat_id,
+                        remote_file_count: 0,
+                        sync_state: FolderSyncState::Synced,
                     });
                 } else if let Some(mappings) = s.folder_channels.get_mut(&drive) {
                     mappings.retain(|mapping| !mapping.folder.eq_ignore_ascii_case(&folder));

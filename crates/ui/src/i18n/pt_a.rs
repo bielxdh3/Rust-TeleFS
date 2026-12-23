@@ -440,6 +440,7 @@ pub static PT_A: &[(&str, &str)] = &[
     ),
     ("Loading files…", "Carregando arquivos…"),
     ("List remote files", "Listar arquivos remotos"),
+    ("Removing…", "Removendo…"),
     (
         "Telegram is limiting requests right now. Try again in a few minutes.",
         "O Telegram está limitando os pedidos agora. Tente de novo em alguns minutos.",
@@ -506,6 +507,13 @@ pub static PT_A: &[(&str, &str)] = &[
         "Os arquivos de /Fotos podem ir para outro canal do Telegram; as outras pastas ficam no canal principal.",
     ),
     ("Add folder destination", "Adicionar destino de pasta"),
+    (
+        "Folder {} · Channel {} · {} files · {}",
+        "Pasta {} · Canal {} · {} arquivos · {}",
+    ),
+    ("Syncing", "Sincronizando"),
+    ("Synced", "Sincronizado"),
+    ("Error", "Erro"),
     (
         "New files use the drive's primary Telegram channel.",
         "Arquivos novos usam o canal principal do drive no Telegram.",

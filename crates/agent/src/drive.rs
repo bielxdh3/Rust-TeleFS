@@ -39,6 +39,9 @@ pub struct DriveRecord {
     pub folder_channels: std::collections::BTreeMap<String, ChannelRoute>,
     #[serde(default)]
     pub known_channels: Vec<ChannelRef>,
+    /// Imported view roots to remove before this drive is next mounted.
+    #[serde(default)]
+    pub pending_remote_view_removals: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]

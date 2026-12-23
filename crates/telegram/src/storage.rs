@@ -63,6 +63,10 @@ impl Drop for DownloadTaskProbe {
 /// Every caption we write starts with this tag; deletion refuses messages without it.
 pub const CAPTION_TAG: &str = "telefs:1";
 
+pub fn is_telefs_caption(text: &str) -> bool {
+    text.split_whitespace().next() == Some(CAPTION_TAG)
+}
+
 /// How many times the marker search is asked after RANDOM_ID_DUPLICATE before giving up.
 pub const MARKER_LOOKUPS: u32 = 4;
 
@@ -139,7 +143,7 @@ struct Inner<T> {
     premium: AtomicBool,
     /// See [`TelegramStorage::set_held`].
     held: AtomicBool,
-    docs: Mutex<HashMap<(ChannelRef, i32), DocRef>>,
+    docs: Mutex<HashMap<(MessageSource, i32), DocRef>>,
     routes: Mutex<Routing>,
     cancel: CancellationToken,
     /// Answers of the chunk uploads, to tell a slow uplink from a stuck one.
@@ -153,6 +157,7 @@ struct Inner<T> {
 struct Routing {
     folders: HashMap<String, ChannelRef>,
     allowed: HashSet<ChannelRef>,
+    allowed_dialogs: HashSet<i64>,
 }
 
 pub struct TelegramStorage<T> {
@@ -203,6 +208,24 @@ pub fn decode_ref(r: &RemoteRef) -> Option<(ChannelRef, i32)> {
     };
     let message = it.next()?.parse().ok()?;
     it.next().is_none().then_some((channel, message))
+}
+
+/// `tg-dialog1:<account-local dialog id>:<message id>` identifies a selected existing message.
+pub fn encode_dialog_ref(dialog: i64, message: i32) -> RemoteRef {
+    RemoteRef(format!("tg-dialog1:{dialog}:{message}"))
+}
+
+pub fn decode_dialog_ref(r: &RemoteRef) -> Option<(i64, i32)> {
+    let mut it = r.0.strip_prefix("tg-dialog1:")?.split(':');
+    let dialog = it.next()?.parse().ok()?;
+    let message = it.next()?.parse().ok()?;
+    it.next().is_none().then_some((dialog, message))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum MessageSource {
+    Channel(ChannelRef),
+    Dialog(i64),
 }
 
 #[derive(Default)]
@@ -466,31 +489,49 @@ impl<T: Transport> Inner<T> {
         }
     }
 
+    #[cfg(test)]
     fn cached(&self, channel: ChannelRef, id: i32) -> Option<DocRef> {
+        self.cached_from(MessageSource::Channel(channel), id)
+    }
+
+    fn cached_from(&self, source: MessageSource, id: i32) -> Option<DocRef> {
         self.docs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&(channel, id))
+            .get(&(source, id))
             .cloned()
     }
 
     fn remember(&self, channel: ChannelRef, id: i32, doc: DocRef) {
+        self.remember_from(MessageSource::Channel(channel), id, doc);
+    }
+
+    fn remember_from(&self, source: MessageSource, id: i32, doc: DocRef) {
         let mut docs = self.docs.lock().unwrap_or_else(PoisonError::into_inner);
         if docs.len() > 50_000 {
             docs.clear();
         }
-        docs.insert((channel, id), doc);
+        docs.insert((source, id), doc);
     }
 
     /// Re-read the message to get its document and a fresh file reference.
-    async fn refresh(&self, channel: ChannelRef, id: i32) -> Result<DocRef, StorageError> {
-        let msg = self
-            .call("get_message", || self.t.get_message(channel, id))
-            .await?;
+    async fn refresh_from(&self, source: MessageSource, id: i32) -> Result<DocRef, StorageError> {
+        let msg = match source {
+            MessageSource::Channel(channel) => {
+                self.call("get_message", || self.t.get_message(channel, id))
+                    .await?
+            }
+            MessageSource::Dialog(dialog) => {
+                self.call("get_dialog_message", || {
+                    self.t.get_dialog_message(dialog, id)
+                })
+                .await?
+            }
+        };
         let doc = msg
             .and_then(|m| m.doc)
             .ok_or_else(|| permanent(format!("message {id} is gone or has no document")))?;
-        self.remember(channel, id, doc.clone());
+        self.remember_from(source, id, doc.clone());
         Ok(doc)
     }
 
@@ -507,23 +548,23 @@ impl<T: Transport> Inner<T> {
         Ok(())
     }
 
-    async fn doc(&self, channel: ChannelRef, id: i32) -> Result<DocRef, StorageError> {
-        match self.cached(channel, id) {
+    async fn doc_from(&self, source: MessageSource, id: i32) -> Result<DocRef, StorageError> {
+        match self.cached_from(source, id) {
             Some(d) => Ok(d),
-            None => self.refresh(channel, id).await,
+            None => self.refresh_from(source, id).await,
         }
     }
 }
 
 async fn fetch_cell<T: Transport>(
     inner: Arc<Inner<T>>,
-    channel: ChannelRef,
+    source: MessageSource,
     id: i32,
     offset: u64,
     limit: u64,
 ) -> Result<Vec<u8>, StorageError> {
     let (mut st, mut refreshed, mut migrations, mut reauths) = (Retry::default(), false, 0, 0);
-    let mut doc = inner.doc(channel, id).await?;
+    let mut doc = inner.doc_from(source, id).await?;
     let mut dc = None;
     // a getFile the server never answers is cut at this time and sent again, like the metadata calls
     let timeout = crate::lanes::scaled_for_chunk(inner.cfg.call_timeout, limit as usize);
@@ -550,11 +591,11 @@ async fn fetch_cell<T: Transport>(
                     migrations += 1;
                     dc = Some(d);
                     doc.dc = d;
-                    inner.remember(channel, id, doc.clone());
+                    inner.remember_from(source, id, doc.clone());
                 }
                 Action::RefreshFileReference if !refreshed => {
                     refreshed = true;
-                    doc = inner.refresh(channel, id).await?;
+                    doc = inner.refresh_from(source, id).await?;
                     // the refetched document names its data center; an explicit one from before is stale
                     dc = None;
                 }
@@ -661,6 +702,7 @@ impl<T: Transport> TelegramStorage<T> {
                 routes: Mutex::new(Routing {
                     folders: HashMap::new(),
                     allowed: HashSet::from([channel]),
+                    allowed_dialogs: HashSet::new(),
                 }),
                 cancel,
                 chunk_progress: crate::lanes::Progress::default(),
@@ -700,6 +742,16 @@ impl<T: Transport> TelegramStorage<T> {
         routes.allowed = allowed;
     }
 
+    /// Replace the account-local dialog IDs that may back read-only imported files.
+    pub fn configure_dialog_views(&self, dialogs: &[i64]) {
+        let mut routes = self
+            .inner
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        routes.allowed_dialogs = dialogs.iter().copied().collect();
+    }
+
     fn route_for(&self, folder: Option<&str>) -> ChannelRef {
         let routes = self
             .inner
@@ -731,6 +783,15 @@ impl<T: Transport> TelegramStorage<T> {
             .unwrap_or_else(PoisonError::into_inner)
             .allowed
             .contains(&channel)
+    }
+
+    fn allows_dialog(&self, dialog: i64) -> bool {
+        self.inner
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allowed_dialogs
+            .contains(&dialog)
     }
 
     /// Ask Telegram whether the account is premium (8000 parts instead of 4000).
@@ -934,19 +995,24 @@ impl<T: Transport> TelegramStorage<T> {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
-        self.read_range_from(self.inner.channel, message, offset, len)
-            .await
+        self.read_range_from(
+            MessageSource::Channel(self.inner.channel),
+            message,
+            offset,
+            len,
+        )
+        .await
     }
 
     async fn read_range_from(
         &self,
-        channel: ChannelRef,
+        source: MessageSource,
         message: i32,
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
         let inner = &self.inner;
-        let doc = inner.doc(channel, message).await?;
+        let doc = inner.doc_from(source, message).await?;
         if offset.checked_add(len).is_none_or(|end| end > doc.size) {
             return Err(permanent("range out of bounds"));
         }
@@ -959,7 +1025,7 @@ impl<T: Transport> TelegramStorage<T> {
             tasks.spawn(async move {
                 #[cfg(test)]
                 let _task = DownloadTaskProbe::begin();
-                let cell = fetch_cell(inner, channel, message, f.offset, f.limit).await?;
+                let cell = fetch_cell(inner, source, message, f.offset, f.limit).await?;
                 if cell.len() < f.skip + f.take {
                     return Err(permanent("Telegram returned a short block"));
                 }
@@ -1056,7 +1122,7 @@ impl<T: Transport> TelegramStorage<T> {
             .docs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&(channel, message));
+            .remove(&(MessageSource::Channel(channel), message));
         Ok(())
     }
 }
@@ -1220,13 +1286,31 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
         self.check_held()?;
-        let (channel, message) = self.own_message(r)?;
-        self.read_range_from(channel, message, offset, len).await
+        if let Some((channel, message)) = decode_ref(r) {
+            if !self.allows(channel) {
+                return Err(permanent("the reference points to an unconfigured channel"));
+            }
+            return self
+                .read_range_from(MessageSource::Channel(channel), message, offset, len)
+                .await;
+        }
+        if let Some((dialog, message)) = decode_dialog_ref(r) {
+            if !self.allows_dialog(dialog) {
+                return Err(permanent("the reference points to an unconfigured dialog"));
+            }
+            return self
+                .read_range_from(MessageSource::Dialog(dialog), message, offset, len)
+                .await;
+        }
+        Err(permanent("malformed remote reference"))
     }
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
         self.check_held()?;
         let (channel, message) = self.own_message(r)?;
+        if channel != self.inner.channel {
+            return Ok(());
+        }
         self.delete_message_from(channel, message).await
     }
 }
