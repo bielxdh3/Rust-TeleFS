@@ -5595,11 +5595,9 @@ async fn an_upload_that_fails_after_the_drive_left_is_retried_by_the_next_unmoun
     .await;
 
     // the drive is already gone: nothing but another stop attempt can move this file
-    // A slow disk can make one attempt too short for the upload, so retry like the user would.
-    eventually("a later unmount to retry the failed upload", || async {
-        unmount().await.is_ok()
-    })
-    .await;
+    unmount()
+        .await
+        .expect("the next unmount retries the failed upload");
     assert!(remote_contains(&fx, &data));
     fx.agent.shutdown().await;
 }
