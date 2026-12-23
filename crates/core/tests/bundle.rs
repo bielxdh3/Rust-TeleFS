@@ -947,3 +947,29 @@ async fn pausing_a_member_stops_its_bundle_and_keeps_it_unpublished() {
     assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
     assert_reads(&mut fx, &THREE).await;
 }
+
+/// Bundles made before schema 26 have no recorded size: the upgrade works it out, so they can
+/// still be rewritten when they die.
+#[tokio::test]
+async fn bundles_made_before_their_size_was_recorded_are_still_compacted() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    // back to a version 25 catalog
+    let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    db.execute_batch(
+        "DROP TABLE bundle_documents; DELETE FROM schema_migrations WHERE version IN (26, 28);",
+    )
+    .unwrap();
+    drop(db);
+    fx.reopen();
+    fx.vol.set_bundle_limit(MIB);
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f", "/g"]).await;
+
+    assert_eq!(
+        fx.storage.calls(Op::Put),
+        2,
+        "the survivor was not rewritten"
+    );
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}

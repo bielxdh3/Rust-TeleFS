@@ -65,8 +65,8 @@ its document, so compaction treats rows of files deleted longer than the purge g
 The old rows stay on the old document as obsolete ones, so the existing snapshot floor keeps it for
 as long as a retained snapshot refers to it. The send is journaled as an upload attempt, so
 reconciliation collects a document whose answer was lost. Schema 26 records each shared document's
-size (`bundle_documents`), since it cannot be derived once dead rows are gone. Documents bundled
-before that are never rewritten.
+size (`bundle_documents`), since it cannot be derived once dead rows are gone. Schema 28 fills it
+in for documents bundled before that, from the parts they still have.
 
 ## Encryption
 
