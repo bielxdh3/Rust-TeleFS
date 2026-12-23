@@ -359,6 +359,15 @@ pub(super) fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncCont
 fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied, Option<NodeId>)> {
     const CONFLICT: (Applied, Option<NodeId>) = (Applied::Conflict, None);
     let uid = record.uid.as_str();
+    // a catalog made from a snapshot already holds what was published before it
+    let held: bool = c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sync_history WHERE revision = ?1)",
+        [revision],
+        |r| r.get(0),
+    )?;
+    if held {
+        return Ok((Applied::Done, None));
+    }
     if record.change == SyncChange::Ack {
         sync_gate::acked(c, uid, record.base)?;
         return Ok((Applied::Done, None));

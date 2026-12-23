@@ -98,6 +98,7 @@ conflict copies not yet dismissed).
   record before an earlier one, which would then be skipped for good.
 - Two items that swapped names are published as two moves; applying them has to allow the
   intermediate clash.
+- A record under a PC's own name is not applied by it, so every PC needs a name of its own.
 - A lost answer to a send can post a record twice. Records carry a random id; repeats are ignored.
 
 ## Steps
@@ -113,5 +114,7 @@ Each step ships on its own with tests, and does nothing for drives without sync.
    Done against the fake transport; reading history has not run against Telegram.
 5. Acks and the deletion gate. Done: a PC records when it last had nothing to publish, and only
    parts unused since before the last such moment every other PC has acked are deleted.
-6. Agent loop, joining a drive, device removal.
+6. Agent loop, joining a drive, device removal. Done so far: one cycle (read, apply, post, ack),
+   preparing a volume made from a snapshot, and device removal. Left: the agent running it, and
+   treating a snapshot head from another PC as news instead of a conflict.
 7. Drive card status and conflict review.

@@ -93,6 +93,33 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    /// This volume was just made from `source`'s catalog snapshot.
+    ///
+    /// The catalog holds `source`'s private state. This PC keeps only what was published or is
+    /// part of a published item, forgets the rest (`source` publishes it itself), and deletes
+    /// nothing until `source` acks.
+    pub fn sync_join(&self, source: &str) -> Result<()> {
+        self.inner.db.tx_durable(|c| {
+            c.execute_batch(
+                "DELETE FROM parts WHERE state <> 'live';
+                 DELETE FROM parts WHERE node IN (SELECT id FROM nodes
+                     WHERE id <> 1 AND uid NOT IN (SELECT uid FROM sync_nodes));
+                 UPDATE nodes SET deleted = 1, uid = lower(hex(randomblob(16)))
+                     WHERE id <> 1 AND uid NOT IN (SELECT uid FROM sync_nodes);
+                 DELETE FROM sync_nodes
+                     WHERE uid NOT IN (SELECT uid FROM nodes WHERE deleted = 0);
+                 UPDATE sync_nodes SET (parent, name, version, mtime, readonly) =
+                     (SELECT p.uid, n.name, n.version, n.mtime, n.readonly
+                      FROM nodes n JOIN nodes p ON p.id = n.parent
+                      WHERE n.uid = sync_nodes.uid AND n.uid <> '');
+                 DELETE FROM sync_devices;
+                 DELETE FROM sync_checkpoints;
+                 DELETE FROM meta WHERE key = 'sync_acked';",
+            )?;
+            acked(c, source, 0)
+        })
+    }
+
     /// Stop waiting for a PC that left the drive.
     pub fn sync_forget_device(&self, device: &str) -> Result<()> {
         self.inner.db.tx_durable(|c| {
