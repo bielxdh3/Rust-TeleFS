@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use telefs_core::crypto::create_key;
 use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
-use telefs_core::volume::{UploadOutcome, Volume};
+use telefs_core::volume::{UploadFileState, UploadOutcome, Volume};
 use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
@@ -721,4 +721,36 @@ async fn a_full_shared_ram_budget_still_bundles() {
         puts > 0 && puts <= 40,
         "{puts} documents for 600 small files"
     );
+}
+
+/// The window shows the files of a bundle as being sent, not as waiting.
+#[tokio::test]
+async fn files_in_a_bundle_show_as_being_sent_until_it_is_confirmed() {
+    let fx = bundling(&THREE).await;
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 1).await;
+
+    let sending = fx.vol.upload_progress(0).unwrap().0;
+    assert_eq!(sending.len(), 3);
+    for file in &sending {
+        assert_eq!(
+            (file.state, file.in_flight_parts, file.confirmed_parts),
+            (UploadFileState::Sending, 1, 0),
+            "{}",
+            file.path
+        );
+    }
+
+    fx.storage.open_gate(Op::Put);
+    uploading.await.unwrap().unwrap();
+    for file in fx.vol.upload_progress(0).unwrap().0 {
+        assert_eq!(
+            (file.in_flight_parts, file.confirmed_parts, file.bytes_sent),
+            (0, 1, file.size),
+            "{}",
+            file.path
+        );
+    }
 }
