@@ -247,13 +247,13 @@ impl<S: RemoteStorage> Volume<S> {
         let mut q = self.inner.queue.stats()?;
         if self.inner.cfg.memory_staging && q.queued > 0 {
             let mut reports = Vec::new();
-            while let Some(report) = self.process_next_cancellable(&self.inner.quiesce).await? {
+            while let Some(batch) = self.process_batch(&self.inner.quiesce).await? {
                 // Return the writer as soon as its retry can fit. Unrelated uploads are
                 // still queued for the uploader.
                 if self.reservation_fits(id, refusal)? {
                     return Ok(());
                 }
-                reports.push(report);
+                reports.extend(batch);
             }
             let mut transient_failure = false;
             for report in reports
@@ -818,6 +818,7 @@ impl<S: RemoteStorage> Volume<S> {
             None
         };
         let is_copy = reused.is_some();
+        let ref_offset = reused.as_ref().map_or(0, |source| source.ref_offset);
         let (remote, h, seal) = if let Some(source) = reused {
             (source.remote, source.hashes, source.seal)
         } else {
@@ -911,8 +912,8 @@ impl<S: RemoteStorage> Volume<S> {
             let state = if stale { "obsolete" } else { "staged" };
             let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version, ref_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 (
                     id as i64,
                     target as i64,
@@ -929,6 +930,7 @@ impl<S: RemoteStorage> Volume<S> {
                     h.content.as_slice(),
                     seal.0,
                     seal.1,
+                    ref_offset,
                 ),
             )?;
             c.execute(

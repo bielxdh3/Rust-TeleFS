@@ -1,6 +1,6 @@
 # Design note: bundling small files into one upload
 
-Status: proposal for issue #35. Not implemented.
+Status: being implemented for issue #35.
 
 ## Why
 
@@ -11,8 +11,11 @@ Packed into 32 MiB documents it is about 160, so the send rate and FloodWait sto
 
 - A file whose whole content is at most 1 MiB. Larger files keep their own parts.
 - A bundle is one remote document: the stored bytes of each member, one after the other.
-- A bundle is sent when it reaches the part size, or when no new small file has arrived for 2 s, or
-  on unmount.
+- A bundle takes the small files that are due when the uploader reaches the first of them, up to the
+  part size or 1000 files. Files queued while a bundle is being sent form the next one. There is no
+  waiting period (the proposal had 2 s): it can be added if bundles turn out too small.
+- Members share one remote destination, which the adapter decides from the first-level folder's
+  channel route. A lone small file goes the ordinary way.
 
 ## Catalog
 
@@ -21,14 +24,21 @@ the remote document. Each member keeps its own `parts` row (`idx` 0, its own has
 share one `remote_ref`.
 
 `upload_attempts` is keyed by upload identity, one row per part. A bundle needs one identity for
-many parts, so it gets two new tables written before the send:
+many parts, so it has its own journal, written durably before the send:
 
-- `bundles(upload_id PRIMARY KEY, len, dispatched)`
-- `bundle_members(upload_id, node, version, publication_id, ref_offset, len)`
+- `bundle_members(upload_id, node, version, publication_id, ref_offset, len, hash, block_size,
+  block_hashes, overhead)`, one row per member. The hashes must be known before the send, or a
+  bundle found after a crash could not be adopted.
 
-After a crash the identity is looked up on the remote, exactly as for a part today. If it is there,
-the members that are still current get their rows; if not, the bundle is dropped and the files stay
-queued. Dirty data is kept until the row is committed, as now.
+After a crash, or a send without an answer, the identity is looked up on the remote before anything
+is sent again. A member whose file still reads as journaled is published; one that changed gets an
+obsolete row, so the document is collected when nothing else needs it. If the remote does not hold
+the document the rows are dropped and the files are sent again. Dirty data is kept until the part
+row is committed, as before.
+
+The journal is local bookkeeping and is removed from exported snapshots. `parts(remote_ref)` has an
+index, since deletion looks parts up by it and a bundle shares one reference among many rows. One
+bundle is sent or settled at a time, which bounds its memory to one part.
 
 ## Reads
 
@@ -60,10 +70,10 @@ The document name and size reveal how much was bundled, not the file names or bo
 ## Migration
 
 - Old rows have `ref_offset` 0 and read as before. Nothing is rewritten.
-- It needs a schema version, so an older app refuses the catalog instead of reading a member from the
-  start of its bundle. Versions 17 (network), 18 (pause) and 19 (copy) are taken: use 20 or later.
-- `rust/v1.1` numbers migrations by position. It needs the explicit version list from `rust/v1.2`
-  before it can hold a version with gaps.
+- It is schema version 25, so an older app refuses the catalog instead of reading a member from the
+  start of its bundle. Versions 17 to 20 are taken and 21 to 24 belong to the sync branch.
+- Migrations carry explicit versions, as in `rust/v1.2`, and a build applies the ones it has not
+  applied, so the gap is filled when the branches meet.
 - Snapshots must carry `ref_offset`, including their fingerprint when it is not zero.
 
 ## Interactions to settle before implementing
@@ -78,3 +88,22 @@ The document name and size reveal how much was bundled, not the file names or bo
 2. Bundling uploader with crash recovery.
 3. Encryption and snapshot tests.
 4. Compaction.
+
+## With other features
+
+- A copy of a bundled file references the same member (`ref_offset` travels with the part), and a
+  file identical to a published part is never put in a bundle.
+- A paused file is left out of bundles.
+- One worker gathers a bundle at a time; the others upload larger files meanwhile.
+- Sync records must carry `ref_offset` before the sync branch and bundling are combined.
+
+## Not done yet
+
+- Off in the app. Four existing agent tests expect small files to be published one by one (upload
+  concurrency, pause, retry after unmount), so turning it on needs a decision about them.
+- Compaction (step 4). A mostly dead bundle keeps its whole document.
+- A waiting period before a small bundle is sent.
+- The bundle buffer (at most one part) is not counted in the RAM write budget.
+- Upload progress shows bundle members as queued until the document is confirmed.
+- Speed on a real account has not been measured.
+

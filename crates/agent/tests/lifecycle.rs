@@ -7194,3 +7194,33 @@ async fn removing_an_import_survives_a_failure_between_its_two_writes() {
     assert!(volume.stat(&root).is_err());
     fx.agent.shutdown().await;
 }
+
+/// A mounted drive packs the small files that pile up while an upload is under way.
+#[tokio::test]
+async fn a_mounted_drive_uploads_waiting_small_files_together() {
+    let fx = fixture(fast(), true).await;
+    fx.agent.set_bundle_limit(1 << 20);
+    let drive = add(&fx.agent, "small files", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    fx.transport.close_gate("send_document");
+
+    write_file(&volume, "/first.txt", b"first").await;
+    eventually("the first file to reach Telegram", || async {
+        fx.transport.in_flight("send_document") >= 1
+    })
+    .await;
+    for i in 0..40 {
+        write_file(&volume, &format!("/small-{i}.txt"), b"tiny").await;
+    }
+    fx.transport.open_gate("send_document");
+    settled(&fx.agent, &drive.id).await;
+
+    let sends = fx.transport.calls("send_document");
+    assert!(sends <= 4, "{sends} documents were sent for 41 small files");
+    volume.clear_read_cache().unwrap();
+    let h = volume.open_file("/small-39.txt").unwrap();
+    assert_eq!(volume.read(h, 0, 4).await.unwrap(), b"tiny");
+    volume.close(h).unwrap();
+    fx.agent.shutdown().await;
+}

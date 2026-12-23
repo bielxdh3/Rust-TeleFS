@@ -1267,6 +1267,10 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         self.put_part_with_id_to(None, id, len, data).await
     }
 
+    fn same_destination(&self, a: Option<&str>, b: Option<&str>) -> bool {
+        self.route_for(a) == self.route_for(b)
+    }
+
     async fn put_part_with_id_to<R: AsyncRead + Send + Unpin>(
         &self,
         namespace: Option<String>,

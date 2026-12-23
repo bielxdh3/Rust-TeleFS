@@ -115,6 +115,12 @@ pub trait RemoteStorage: Send + Sync + 'static {
         self.put_part(len, data)
     }
 
+    /// Whether uploads into these two namespaces land in the same place, so that files of both
+    /// may share one document.
+    fn same_destination(&self, a: Option<&str>, b: Option<&str>) -> bool {
+        a == b
+    }
+
     /// Idempotent upload into the namespace chosen for a folder: [`put_part_with_id`] plus the
     /// routing of [`put_part_to`]. Backends with one namespace ignore `namespace`.
     ///
@@ -437,6 +443,10 @@ impl MemoryStorage {
 }
 
 impl RemoteStorage for MemoryStorage {
+    fn same_destination(&self, _a: Option<&str>, _b: Option<&str>) -> bool {
+        true // one namespace
+    }
+
     fn max_part_size(&self) -> u64 {
         self.inner().max_part_size.unwrap_or(u64::MAX)
     }
