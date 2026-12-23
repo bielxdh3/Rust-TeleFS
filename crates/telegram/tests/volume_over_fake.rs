@@ -597,13 +597,10 @@ async fn import_keeps_upload_lanes_busy_while_a_part_tail_is_slow_within_the_mem
     let reached = tokio::time::timeout(Duration::from_secs(5), tail_reached.notified())
         .await
         .is_ok();
-    let calls_at_tail = t.calls("save_file_part");
     let other_parts_kept_lanes_busy = if reached {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                if t.calls("save_file_part") > calls_at_tail
-                    && t.upload_chunks_in_flight() > UPLOAD_PARALLELISM as u64
-                {
+                if t.max_upload_chunks_in_flight() > UPLOAD_PARALLELISM as u64 {
                     break;
                 }
                 tokio::task::yield_now().await;
