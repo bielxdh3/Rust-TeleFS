@@ -87,6 +87,33 @@ async fn remote_view_files_stream_without_upload_and_refuse_mutation() {
 }
 
 #[tokio::test]
+async fn a_remote_view_refuses_new_timestamps() {
+    let fx = Fx::new(1024, 1 << 20);
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive",
+            &[],
+            &[RemoteViewFile {
+                path: "notes.txt".into(),
+                size: 4,
+                remote: RemoteRef("tg-dialog1:1:1".into()),
+            }],
+        )
+        .unwrap();
+    for handle in [
+        fx.vol.open_file("/Archive/notes.txt").unwrap(),
+        fx.vol.open_dir("/Archive").unwrap(),
+    ] {
+        let before = fx.vol.fstat(handle).unwrap();
+        assert_eq!(
+            kind(fx.vol.set_times(handle, Some(1), Some(2), Some(3))),
+            ErrorKind::InvalidMove
+        );
+        assert_eq!(fx.vol.fstat(handle).unwrap(), before);
+    }
+}
+
+#[tokio::test]
 async fn a_refresh_to_another_document_never_feeds_it_to_an_open_handle() {
     let fx = Fx::new(1024, 1 << 20);
     let mut remotes = Vec::new();

@@ -762,9 +762,11 @@ impl<S: RemoteStorage> Volume<S> {
         modified: Option<i64>,
         accessed: Option<i64>,
     ) -> Result<()> {
+        let id = self.node_of(h)?;
+        self.ensure_not_remote_view(&self.inner.catalog.get(id)?)?;
         self.inner
             .catalog
-            .set_times(self.node_of(h)?, created, modified, accessed)
+            .set_times(id, created, modified, accessed)
     }
 
     /// Store the read-only attribute (enforcement is up to the caller).
