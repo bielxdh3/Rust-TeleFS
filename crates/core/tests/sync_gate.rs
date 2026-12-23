@@ -21,6 +21,7 @@ async fn send(from: &Vol, to: &Vol, name: &str, revision: &mut i64) {
     let mut post = |record: SyncRecord| {
         *revision += 1;
         from.sync_sent(&record, *revision).unwrap();
+        from.sync_read_own(&record, *revision).unwrap();
         to.sync_merge(&record, *revision, name, "other").unwrap();
     };
     loop {
@@ -129,4 +130,33 @@ async fn acks_do_not_answer_each_other_and_wait_for_idle_uploads() {
         pcs.revision > settled + 1,
         "B published its file and then its ack"
     );
+}
+
+#[tokio::test]
+async fn ack_stops_at_the_read_cursor_when_another_pc_publishes_mid_pass() {
+    let a = Fx::new(PART, 1 << 20);
+    let dir = tempfile::tempdir().unwrap();
+    let b = Volume::open(&dir.path().join("vol"), a.storage.clone(), a.cfg.clone()).unwrap();
+
+    write(&a.vol, "/f", &pattern(100)).await;
+    a.upload_all().await;
+    let initial = a.vol.sync_pending().unwrap().pop().unwrap();
+    a.vol.sync_sent(&initial, 1).unwrap();
+    b.sync_merge(&initial, 1, "A", "B").unwrap();
+    a.vol.sync_read_own(&initial, 1).unwrap();
+    assert_eq!(a.vol.sync_position().unwrap(), 1);
+
+    // A has finished reading its batch. B publishes before A publishes its local edit.
+    write(&b, "/f", &pattern(200)).await;
+    b.run_uploads(2).await.unwrap();
+    let b_edit = b.sync_pending().unwrap().pop().unwrap();
+    b.sync_sent(&b_edit, 2).unwrap();
+
+    write(&a.vol, "/f", &pattern(300)).await;
+    a.upload_all().await;
+    let a_edit = a.vol.sync_pending().unwrap().pop().unwrap();
+    a.vol.sync_sent(&a_edit, 3).unwrap();
+
+    let ack = a.vol.sync_ack("A").unwrap().unwrap();
+    assert_eq!(ack.base, 1, "A has not read B's revision 2");
 }

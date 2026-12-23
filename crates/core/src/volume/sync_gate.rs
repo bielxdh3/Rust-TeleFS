@@ -82,7 +82,7 @@ impl<S: RemoteStorage> Volume<S> {
                 [],
                 |r| r.get(0),
             )?;
-            let seen = meta(c, "sync_seen")?;
+            let seen = meta(c, "sync_seen")?.min(meta(c, "sync_position")?);
             Ok(
                 (!busy && seen > meta(c, "sync_acked")?).then(|| SyncRecord {
                     uid: device.to_owned(),
