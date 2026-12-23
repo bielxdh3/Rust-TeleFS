@@ -275,3 +275,29 @@ async fn a_moved_file_survives_a_delete_in_either_order() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_conflict_copy_of_a_near_limit_unicode_name_stays_openable() {
+    let mut pcs = Pcs::new();
+    let name = format!("{}.txt", "😀".repeat(125));
+    assert_eq!(name.encode_utf16().count(), 254);
+    let path = format!("/{name}");
+    write(&pcs.a.vol, &path, "shared").await;
+    pcs.settle().await;
+
+    write(&pcs.a.vol, &path, "from A").await;
+    pcs.publish(0).await;
+    write(&pcs.b, &path, "from B").await;
+    pcs.receive(1);
+
+    let conflict = pcs
+        .b
+        .list("/")
+        .unwrap()
+        .into_iter()
+        .find(|node| node.name.contains("(conflict from B)"))
+        .expect("the local edit is kept as a conflict copy");
+    assert!(conflict.name.encode_utf16().count() <= 255);
+    let h = pcs.b.open_file(&format!("/{}", conflict.name)).unwrap();
+    assert_eq!(pcs.b.read(h, 0, 6).await.unwrap(), b"from B");
+}
