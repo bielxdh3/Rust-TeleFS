@@ -71,6 +71,7 @@ fn a_valid_form_becomes_the_request() {
             read_cache: true,
             cache_dir: None,
             auto_mount: true,
+            size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
         }
     );
     let mut f = valid();
@@ -208,4 +209,41 @@ fn a_pasted_telegram_message_leaves_only_its_code() {
         "52814"
     );
     assert_eq!(clean_code("Código de login: 70413"), "70413");
+}
+
+#[test]
+fn a_drive_size_is_a_number_and_a_unit_from_1_gb_to_8_pb() {
+    let size = |value, unit| DriveSize { value, unit }.bytes();
+    assert_eq!(size(1, SizeUnit::Gb), Ok(1 << 30));
+    assert_eq!(size(100, SizeUnit::Tb), Ok(100 << 40));
+    assert_eq!(size(8, SizeUnit::Pb), Ok(8 << 50));
+    for (value, unit) in [
+        (0, SizeUnit::Gb),
+        (9, SizeUnit::Pb),
+        (8193, SizeUnit::Tb),
+        (u64::MAX, SizeUnit::Pb),
+    ] {
+        assert!(size(value, unit).is_err(), "{value} {unit:?}");
+    }
+    for (bytes, value, unit) in [
+        (100 << 40, 100, SizeUnit::Tb),
+        (2 << 50, 2, SizeUnit::Pb),
+        (1536 << 30, 1536, SizeUnit::Gb),
+    ] {
+        assert_eq!(DriveSize::from_bytes(bytes), DriveSize { value, unit });
+    }
+}
+
+#[test]
+fn a_new_drive_offers_100_tb_and_sends_the_typed_size() {
+    let mut f = AddDriveForm::new(&['T']);
+    f.name = "v".into();
+    assert_eq!(f.to_request().unwrap().options.size_bytes, 100 << 40);
+    f.size = DriveSize {
+        value: 2,
+        unit: SizeUnit::Pb,
+    };
+    assert_eq!(f.to_request().unwrap().options.size_bytes, 2 << 50);
+    f.size.value = 9;
+    assert!(f.to_request().is_err());
 }

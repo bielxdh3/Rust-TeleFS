@@ -3,7 +3,9 @@
 //! after a round trip.
 
 use std::path::{Path, PathBuf};
-use telefs_ipc::protocol::{AddDrive, DriveOptions};
+use telefs_ipc::protocol::{
+    AddDrive, DEFAULT_DRIVE_SIZE_BYTES, DriveOptions, MAX_DRIVE_SIZE_BYTES, MIN_DRIVE_SIZE_BYTES,
+};
 
 pub const GB: u64 = 1_000_000_000;
 /// Default staging cache of a new drive.
@@ -21,6 +23,64 @@ pub const MAX_CODE: usize = 8;
 /// Room in the code field for a whole pasted Telegram message; only the code is kept.
 pub const MAX_CODE_PASTE: usize = 512;
 
+/// Unit of the size Windows shows; binary, so Explorer displays the number typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeUnit {
+    Gb,
+    Tb,
+    Pb,
+}
+
+impl SizeUnit {
+    pub const ALL: [Self; 3] = [Self::Gb, Self::Tb, Self::Pb];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gb => "GB",
+            Self::Tb => "TB",
+            Self::Pb => "PB",
+        }
+    }
+
+    fn bytes(self) -> u64 {
+        1 << match self {
+            Self::Gb => 30,
+            Self::Tb => 40,
+            Self::Pb => 50,
+        }
+    }
+}
+
+/// The drive size as typed: a number and a unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriveSize {
+    pub value: u64,
+    pub unit: SizeUnit,
+}
+
+impl DriveSize {
+    /// The largest unit that keeps the number whole.
+    pub fn from_bytes(bytes: u64) -> Self {
+        let unit = [SizeUnit::Pb, SizeUnit::Tb]
+            .into_iter()
+            .find(|u| bytes >= u.bytes() && bytes.is_multiple_of(u.bytes()))
+            .unwrap_or(SizeUnit::Gb);
+        Self {
+            value: bytes / unit.bytes(),
+            unit,
+        }
+    }
+
+    pub fn bytes(&self) -> Result<u64, String> {
+        self.value
+            .checked_mul(self.unit.bytes())
+            .filter(|b| (MIN_DRIVE_SIZE_BYTES..=MAX_DRIVE_SIZE_BYTES).contains(b))
+            .ok_or_else(|| {
+                crate::i18n::tr("The drive size must be between 1 GB and 8 PB.").into_owned()
+            })
+    }
+}
+
 /// Where a new drive appears.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MountTarget {
@@ -37,6 +97,7 @@ pub struct AddDriveForm {
     pub target: MountTarget,
     pub(crate) mount_folder_to_create: Option<PathBuf>,
     pub cache_gb: u32,
+    pub size: DriveSize,
     pub auto_mount: bool,
     /// Adopt an existing TeleFS channel instead of creating a new one (advanced).
     pub use_existing_channel: bool,
@@ -62,6 +123,7 @@ impl AddDriveForm {
             mount_folder_to_create: None,
             cache_gb: DEFAULT_CACHE_GB,
             auto_mount: true,
+            size: DriveSize::from_bytes(DEFAULT_DRIVE_SIZE_BYTES),
             use_existing_channel: false,
             channel_id: String::new(),
             error: None,
@@ -117,6 +179,7 @@ impl AddDriveForm {
                 CACHE_GB_RANGE.end()
             ));
         }
+        let size_bytes = self.size.bytes()?;
         let channel = if self.use_existing_channel {
             Some(
                 self.channel_id
@@ -137,6 +200,7 @@ impl AddDriveForm {
                 read_cache: true,
                 cache_dir: None,
                 auto_mount: self.auto_mount,
+                size_bytes,
             },
         })
     }

@@ -2465,6 +2465,11 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.queue.job(self.resolve(path)?.id)
     }
 
+    /// Total size of the files stored on the drive; cheap enough for every free-space query.
+    pub fn used_bytes(&self) -> Result<u64> {
+        self.inner.catalog.used_bytes()
+    }
+
     pub fn stats(&self) -> Result<VolumeStats> {
         let queue = self.inner.queue.stats()?;
         let cache = self.inner.cache.stats()?;

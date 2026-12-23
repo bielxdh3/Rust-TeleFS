@@ -945,7 +945,23 @@ pub static PT_B: &[(&str, &str)] = &[
         "Choose the maximum local cache size for this drive.",
         "Escolha o tamanho máximo do cache local deste drive.",
     ),
-    ("Save cache settings", "Salvar configurações do cache"),
+    ("Save settings", "Salvar configurações"),
+    (
+        "The cache settings apply the next time the drive is mounted.",
+        "As configurações do cache serão aplicadas quando o drive for montado novamente.",
+    ),
+    (
+        "Drive size shown by Windows",
+        "Tamanho do drive exibido pelo Windows",
+    ),
+    (
+        "This is only what Windows shows: your storage has no total limit.",
+        "Isso é só o que o Windows exibe: o armazenamento não tem limite total.",
+    ),
+    (
+        "The drive size must be between 1 GB and 8 PB.",
+        "O tamanho do drive deve ficar entre 1 GB e 8 PB.",
+    ),
     (
         "Each drive keeps its cache in a separate subfolder here.",
         "Cada drive guarda o próprio cache em uma subpasta separada deste local.",
@@ -959,8 +975,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "Desmonte o drive antes de alterar as configurações do cache de leitura.",
     ),
     (
-        "The cache settings apply the next time the drive is mounted.",
-        "As configurações do cache serão aplicadas quando o drive for montado novamente.",
+        "The drive settings apply the next time the drive is mounted.",
+        "As configurações do drive serão aplicadas quando ele for montado novamente.",
     ),
     (
         "Use a full path for the cache folder.",

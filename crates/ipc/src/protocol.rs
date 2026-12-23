@@ -14,6 +14,11 @@ pub const MAX_SECRET: usize = 256;
 pub const MAX_LIST: usize = 512;
 /// Most log lines a client may ask for.
 pub const MAX_LOG_LINES: u32 = 1000;
+/// Size a drive shows in Windows, in binary units (what Explorer displays). It is only what the
+/// system reports: the storage itself has no total limit.
+pub const MIN_DRIVE_SIZE_BYTES: u64 = 1 << 30;
+pub const MAX_DRIVE_SIZE_BYTES: u64 = 8 << 50;
+pub const DEFAULT_DRIVE_SIZE_BYTES: u64 = 100 << 40;
 pub const MIN_CACHE_LIMIT_BYTES: u64 = 1_000_000_000;
 pub const MAX_CACHE_LIMIT_BYTES: u64 = 500_000_000_000;
 pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
@@ -109,6 +114,18 @@ fn default_read_cache() -> bool {
     true
 }
 
+fn default_drive_size_bytes() -> u64 {
+    DEFAULT_DRIVE_SIZE_BYTES
+}
+
+fn check_drive_size(bytes: u64) -> Result<(), String> {
+    if (MIN_DRIVE_SIZE_BYTES..=MAX_DRIVE_SIZE_BYTES).contains(&bytes) {
+        Ok(())
+    } else {
+        Err("The drive size must be between 1 GB and 8 PB.".into())
+    }
+}
+
 fn default_upload_part_size_mb() -> u16 {
     DEFAULT_UPLOAD_PART_SIZE_MB
 }
@@ -129,6 +146,9 @@ pub struct DriveOptions {
     pub cache_dir: Option<String>,
     /// Mount automatically when the agent starts.
     pub auto_mount: bool,
+    /// Size shown by Windows; see [`DEFAULT_DRIVE_SIZE_BYTES`].
+    #[serde(default = "default_drive_size_bytes")]
+    pub size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,6 +271,9 @@ pub enum RequestBody {
         cache_limit: u64,
         read_cache: bool,
         cache_dir: Option<String>,
+        /// `None` keeps the drive's size.
+        #[serde(default)]
+        size_bytes: Option<u64>,
     },
     SetWriteMode {
         mode: WriteMode,
@@ -361,6 +384,7 @@ impl RequestBody {
                 {
                     return Err("Cache limit must be between 1 and 500 GB.".into());
                 }
+                check_drive_size(a.options.size_bytes)?;
                 if let Some(path) = &a.options.cache_dir {
                     s("cache folder", path, MAX_STRING)?;
                     if path.trim().is_empty() {
@@ -434,9 +458,13 @@ impl RequestBody {
                 drive,
                 cache_limit,
                 cache_dir,
+                size_bytes,
                 ..
             } => {
                 d(drive)?;
+                if let Some(bytes) = size_bytes {
+                    check_drive_size(*bytes)?;
+                }
                 if !(MIN_CACHE_LIMIT_BYTES..=MAX_CACHE_LIMIT_BYTES).contains(cache_limit) {
                     return Err("Cache limit must be between 1 and 500 GB.".into());
                 }
@@ -998,6 +1026,7 @@ mod tests {
                     read_cache: true,
                     cache_dir: None,
                     auto_mount: false,
+                    size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
                 },
             })
         };
@@ -1230,6 +1259,7 @@ mod wire_tests {
                 read_cache: true,
                 cache_dir: None,
                 auto_mount: true,
+                size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
             },
             encrypted: true,
             snapshot_interval_secs: 900,
@@ -1250,6 +1280,43 @@ mod wire_tests {
         let json = serde_json::to_string(&body).unwrap();
         assert_eq!(json, r#"{"type":"cache_cleared","freed_bytes":42}"#);
         assert_eq!(serde_json::from_str::<ResponseBody>(&json).unwrap(), body);
+    }
+
+    #[test]
+    fn a_drive_saved_without_a_size_shows_100_tb() {
+        let old: DriveOptions = serde_json::from_str(
+            r#"{"mount_point":"T:","label":"TeleFS","cache_limit":10000000000,"auto_mount":true}"#,
+        )
+        .unwrap();
+        assert_eq!(old.size_bytes, 100 << 40);
+    }
+
+    #[test]
+    fn a_drive_size_outside_1_gb_to_8_pb_is_refused() {
+        let request = |size_bytes| RequestBody::SetStorageOptions {
+            drive: "d1".into(),
+            cache_limit: MIN_CACHE_LIMIT_BYTES,
+            read_cache: true,
+            cache_dir: None,
+            size_bytes,
+        };
+        for ok in [None, Some(1 << 30), Some(8 << 50)] {
+            assert!(request(ok).validate().is_ok(), "{ok:?}");
+        }
+        for bad in [0, (1 << 30) - 1, (8 << 50) + 1] {
+            assert!(request(Some(bad)).validate().is_err(), "{bad}");
+            let mut options: DriveOptions = serde_json::from_str(
+                r#"{"mount_point":"T:","label":"L","cache_limit":10000000000,"auto_mount":true}"#,
+            )
+            .unwrap();
+            options.size_bytes = bad;
+            let add = RequestBody::AddDrive(AddDrive {
+                name: "v".into(),
+                channel: None,
+                options,
+            });
+            assert!(add.validate().is_err(), "{bad}");
+        }
     }
 
     #[test]

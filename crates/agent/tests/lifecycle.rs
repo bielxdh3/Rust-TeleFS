@@ -192,6 +192,7 @@ fn opts(mp: &str) -> DriveOptions {
         read_cache: true,
         cache_dir: None,
         auto_mount: false,
+        size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
     }
 }
 
@@ -4172,6 +4173,25 @@ async fn read_cache_settings_are_saved_for_each_drive() {
 }
 
 #[tokio::test]
+async fn a_new_drive_size_is_saved_even_while_mounted() {
+    let fx = fixture(fast(), true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let set = |size_bytes| RequestBody::SetStorageOptions {
+        drive: d.id.clone(),
+        cache_limit: d.options.cache_limit,
+        read_cache: d.options.read_cache,
+        cache_dir: None,
+        size_bytes,
+    };
+    fx.agent.handle(set(Some(2 << 50))).await.unwrap();
+    fx.agent.handle(set(None)).await.unwrap();
+    let saved = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap();
+    assert_eq!(saved[0].options.size_bytes, 2 << 50);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_mounted_drive_rejects_read_cache_changes() {
     let fx = fixture(fast(), true).await;
     let d = add(&fx.agent, "v", "X:").await;
@@ -4184,6 +4204,7 @@ async fn a_mounted_drive_rejects_read_cache_changes() {
             cache_limit: d.options.cache_limit,
             read_cache: false,
             cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
+            size_bytes: None,
         })
         .await
         .unwrap_err();
@@ -4220,6 +4241,7 @@ async fn a_cache_folder_cannot_change_while_dirty_data_is_local() {
             cache_limit: d.options.cache_limit,
             read_cache: d.options.read_cache,
             cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
+            size_bytes: None,
         })
         .await
         .unwrap_err();

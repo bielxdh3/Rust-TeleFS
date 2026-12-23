@@ -73,6 +73,7 @@ fn the_disk_queue_may_use_the_whole_cache_and_leaves_ten_percent_of_the_disk_fre
         read_cache: true,
         cache_dir: Some(root.join("cache").to_string_lossy().into_owned()),
         auto_mount: false,
+        size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
     };
     let cfg = volume_config(&options, &root, "d1");
     assert_eq!(cfg.disk_free_reserve_percent, 10);

@@ -3522,6 +3522,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 cache_limit,
                 read_cache,
                 cache_dir,
+                size_bytes,
             } => {
                 validate_cache_limit(cache_limit)?;
                 validate_cache_location(cache_dir.as_deref())?;
@@ -3557,6 +3558,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     rec.options.cache_limit = cache_limit;
                     rec.options.read_cache = read_cache;
                     rec.options.cache_dir = cache_dir;
+                    if let Some(size) = size_bytes {
+                        rec.options.size_bytes = size; // applies at the next mount
+                    }
                 }
                 if let Err(error) = self.save() {
                     lock(&d.rec).options = old_options;

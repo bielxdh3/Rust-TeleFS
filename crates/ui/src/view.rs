@@ -2409,11 +2409,13 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     Dialog::DriveSettings {
                         drive,
                         cache_gb,
+                        size,
                         read_cache,
                         cache_dir,
                         error,
-                        ..
                     } => {
+                        drive_size_field(ui, size);
+                        ui.add_space(theme::space::M);
                         widgets::muted(ui, "Choose the maximum local cache size for this drive.");
                         ui.add_space(theme::space::M);
                         ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text(tr("Local cache size")).suffix(" GB"));
@@ -2453,7 +2455,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             widgets::small_muted(ui, "Frees the files kept for reading. Files still waiting to upload are kept.");
                         }
                         if let Some(error) = error { error_message(ui, error); }
-                        dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save cache settings", busy, false);
+                        dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save settings", busy, false);
                     }
                     Dialog::Unlock { password, error, .. } => {
                         widgets::muted(ui, "Enter the password for this drive's encryption key.");
@@ -2591,6 +2593,28 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
 /// What the local cache is and what it costs, shown wherever its size is chosen.
 const CACHE_EXPLAINED: &str = "The cache keeps the files you have already opened on this disk, so opening them again does not download them. It only grows as you open files, up to this size. It writes to the disk: to spare an SSD, choose a folder on a hard drive or turn the read cache off in the drive's cache settings.";
 
+/// The size Windows shows for a drive: a typed number and its unit.
+fn drive_size_field(ui: &mut egui::Ui, size: &mut forms::DriveSize) {
+    ui.horizontal(|ui| {
+        let label = ui.label(tr("Drive size shown by Windows"));
+        ui.add(egui::DragValue::new(&mut size.value).range(1..=8 << 20))
+            .labelled_by(label.id);
+        let unit = egui::ComboBox::from_id_salt("drive_size_unit")
+            .width(64.0)
+            .selected_text(size.unit.label())
+            .show_ui(ui, |ui| {
+                for unit in forms::SizeUnit::ALL {
+                    ui.selectable_value(&mut size.unit, unit, unit.label());
+                }
+            });
+        unit.response.labelled_by(label.id);
+    });
+    widgets::small_muted(
+        ui,
+        "This is only what Windows shows: your storage has no total limit.",
+    );
+}
+
 fn add_drive_dialog(
     ui: &mut egui::Ui,
     form: &mut forms::AddDriveForm,
@@ -2704,6 +2728,8 @@ fn add_drive_dialog(
         .labelled_by(label.id);
     });
     widgets::small_muted(ui, CACHE_EXPLAINED);
+    ui.add_space(theme::space::S);
+    drive_size_field(ui, &mut form.size);
     ui.checkbox(
         &mut form.auto_mount,
         tr("Mount automatically when the agent starts"),
@@ -3581,6 +3607,7 @@ mod tests {
                 read_cache: true,
                 cache_dir: None,
                 auto_mount: false,
+                size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -3679,6 +3706,7 @@ mod tests {
                 read_cache: true,
                 cache_dir: None,
                 auto_mount: false,
+                size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -4064,6 +4092,7 @@ mod tests {
                 read_cache: true,
                 cache_dir: None,
                 auto_mount: true,
+                size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,

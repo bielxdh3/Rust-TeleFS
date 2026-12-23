@@ -61,6 +61,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
             read_cache: true,
             cache_dir: None,
             auto_mount: true,
+            size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
         },
         encrypted,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -424,11 +425,15 @@ impl FakeAgent {
                 cache_limit,
                 read_cache,
                 cache_dir,
+                size_bytes,
             } => {
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].options.cache_limit = cache_limit;
                 s.drives[i].options.read_cache = read_cache;
                 s.drives[i].options.cache_dir = cache_dir;
+                if let Some(size) = size_bytes {
+                    s.drives[i].options.size_bytes = size;
+                }
                 Ok(ResponseBody::Ack)
             }
             SetWriteMode { .. } => Ok(ResponseBody::Ack),

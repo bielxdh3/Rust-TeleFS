@@ -42,6 +42,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
             read_cache: true,
             cache_dir: None,
             auto_mount: true,
+            size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -783,6 +784,7 @@ fn drive_settings_change_the_cache_limit() {
             cache_limit: 25 * GB,
             read_cache: false,
             cache_dir: Some(r"D:\TeleFS\cache".into()),
+            size_bytes: Some(100 << 40),
         }]
     );
     r.reply(
@@ -814,6 +816,37 @@ fn drive_settings_change_the_cache_limit() {
         cache_used: 0,
         dirty_bytes: 0,
     };
+}
+
+#[test]
+fn drive_settings_change_the_size_windows_shows() {
+    use crate::forms::{DriveSize, SizeUnit};
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings { size, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    assert_eq!(*size, DriveSize::from_bytes(100 << 40));
+    *size = DriveSize {
+        value: 3,
+        unit: SizeUnit::Pb,
+    };
+    r.act(Action::SubmitDriveSettings);
+    r.reply(
+        |b| {
+            matches!(b, RequestBody::SetStorageOptions { size_bytes: Some(s), .. } if *s == 3 << 50)
+        },
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().drives[0].options.size_bytes, 3 << 50);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings { size, .. }) = &mut r.c.model.dialog else {
+        panic!()
+    };
+    size.value = 9;
+    r.mark();
+    r.act(Action::SubmitDriveSettings);
+    assert!(r.sent().is_empty(), "out of range is refused locally");
 }
 
 #[test]
