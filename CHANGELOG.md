@@ -9,6 +9,9 @@
 - Check for updates from the app; the downloaded installer is verified before it is offered.
 - Keep a drive in step between your PCs: off by default, switched on per drive.
 - Group small files into one upload (experimental, off by default).
+- Cancelling a copy returns sooner: large files start uploading before the write buffer fills.
+- The upload speed chart has a text description for screen readers.
+- Signing out no longer hangs when Telegram does not answer.
 
 ## 1.1.0
 
