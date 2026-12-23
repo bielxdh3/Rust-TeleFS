@@ -10,12 +10,30 @@ use telefs_core::volume::{Volume, VolumeConfig};
 
 const SAMPLE: usize = 1000;
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-async fn main() {
-    let files: usize = std::env::args()
-        .nth(1)
+/// The file count asked for on the command line.
+fn file_count(arg: Option<String>) -> Result<usize, String> {
+    let files = arg
         .and_then(|a| a.parse().ok())
         .unwrap_or(9000 + 3 * SAMPLE);
+    // each of the three phases deletes its own sample
+    if files < 3 * SAMPLE {
+        return Err(format!(
+            "at least {} files are needed, got {files}",
+            3 * SAMPLE
+        ));
+    }
+    Ok(files)
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+async fn main() {
+    let files = match file_count(std::env::args().nth(1)) {
+        Ok(files) => files,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    };
     let dir = tempfile::tempdir().expect("temporary volume directory");
     let config = VolumeConfig {
         cache_limit: 10 << 30,
@@ -85,5 +103,18 @@ async fn main() {
     stop.store(true, Ordering::Relaxed);
     for task in background {
         task.await.expect("background task");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_count_too_small_for_the_three_samples_is_refused() {
+        let message = file_count(Some("2999".into())).unwrap_err();
+        assert!(message.contains("3000"), "{message}");
+        assert_eq!(file_count(Some("3000".into())), Ok(3000));
+        assert_eq!(file_count(None), Ok(12000));
     }
 }
