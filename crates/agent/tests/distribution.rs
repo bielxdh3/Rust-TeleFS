@@ -201,6 +201,41 @@ fn a_preparation_that_outlives_its_budget_writes_no_installer() {
 }
 
 #[test]
+fn a_new_installer_replaces_the_ones_left_in_temp() {
+    let installer = b"verified test installer";
+    let name = "TeleFS-Setup-x64-1.0.2-unsigned.exe";
+    let checksum = format!("{} *{name}\n", sha256_hex(installer));
+    let http = release_http("1.0.2", Some(&checksum), Some(installer));
+    let temp = tempfile::tempdir().unwrap();
+    let updates = temp.path().join("TeleFS-updates");
+    std::fs::create_dir(&updates).unwrap();
+    // left by earlier preparations, here and straight in TEMP by earlier releases
+    let stale = [
+        updates.join("TeleFS-Setup-x64-1.0.1-unsigned-41-1.exe"),
+        temp.path().join("TeleFS-Setup-x64-1.0.0-unsigned-7-2.exe"),
+    ];
+    // not ours to delete
+    let kept = [
+        temp.path().join("TeleFS-Setup-x64-1.0.0-unsigned.exe"),
+        temp.path().join("notes-unsigned-1-1.exe"),
+    ];
+    for path in stale.iter().chain(&kept) {
+        std::fs::write(path, b"old").unwrap();
+    }
+
+    let path = prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path(), far_off()).unwrap();
+
+    assert_eq!(path.parent(), Some(updates.as_path()));
+    assert_eq!(std::fs::read(&path).unwrap(), installer);
+    for old in &stale {
+        assert!(!old.exists(), "{}", old.display());
+    }
+    for other in &kept {
+        assert!(other.exists(), "{}", other.display());
+    }
+}
+
+#[test]
 fn installer_section_flag_references_follow_their_declarations() {
     let installer = include_str!("../../../distribution/installer.nsi");
     let section_declarations: Vec<_> = installer
