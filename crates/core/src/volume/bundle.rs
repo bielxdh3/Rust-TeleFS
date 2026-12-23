@@ -818,9 +818,15 @@ impl<S: RemoteStorage> Volume<S> {
         let Ok(_alone) = self.inner.bundling.try_lock() else {
             return Ok(());
         };
-        // other PCs refer to a synced drive's documents, and a move sends them no record
+        // Other PCs refer to synced documents; enrollment protects the gap before the first
+        // sync record is published, and compaction would send them no move record.
         let synced: bool = self.inner.db.with(|c| {
-            Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM sync_nodes)", [], |r| r.get(0))?)
+            Ok(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM sync_nodes)
+                    OR EXISTS (SELECT 1 FROM meta_text WHERE key = 'sync_device')",
+                [],
+                |r| r.get(0),
+            )?)
         })?;
         if synced {
             return Ok(());

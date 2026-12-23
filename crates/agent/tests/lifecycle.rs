@@ -6755,6 +6755,105 @@ async fn in_flight(t: &FakeTransport, op: &'static str) {
     eventually(op, || async { t.in_flight(op) == 1 }).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logout_cancels_a_stalled_code_submission() {
+    let fx = fixture(fast(), false).await;
+    ok(
+        &fx.agent,
+        RequestBody::AuthRequestCode {
+            phone: Secret::new("+15550000000"),
+        },
+    )
+    .await;
+    fx.transport.close_gate("sign_in");
+    let agent = fx.agent.clone();
+    let submission = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::AuthSubmitCode {
+                code: Secret::new("12345"),
+            })
+            .await
+    });
+    in_flight(&fx.transport, "sign_in").await;
+
+    let agent = fx.agent.clone();
+    let mut logout = tokio::spawn(async move { agent.handle(RequestBody::AuthLogout).await });
+    let logout_before_release = tokio::time::timeout(Duration::from_secs(1), &mut logout).await;
+    let logout_was_prompt = logout_before_release.is_ok();
+
+    fx.transport.open_gate("sign_in");
+    let submission_result = tokio::time::timeout(Duration::from_secs(5), submission)
+        .await
+        .expect("the code submission did not leave the fake Telegram call")
+        .unwrap();
+    let logout_result = match logout_before_release {
+        Ok(joined) => joined.unwrap(),
+        Err(_) => tokio::time::timeout(Duration::from_secs(5), &mut logout)
+            .await
+            .expect("logout did not finish after the fake Telegram call was released")
+            .unwrap(),
+    };
+    fx.agent.shutdown().await;
+
+    assert!(
+        logout_was_prompt,
+        "logout waited for the stalled sign-in RPC"
+    );
+    assert!(
+        submission_result.is_err(),
+        "logout did not cancel code submission"
+    );
+    assert!(logout_result.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_cancels_a_stalled_code_submission_before_draining_requests() {
+    let fx = fixture(fast(), false).await;
+    ok(
+        &fx.agent,
+        RequestBody::AuthRequestCode {
+            phone: Secret::new("+15550000000"),
+        },
+    )
+    .await;
+    fx.transport.close_gate("sign_in");
+    let agent = fx.agent.clone();
+    let submission = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::AuthSubmitCode {
+                code: Secret::new("12345"),
+            })
+            .await
+    });
+    in_flight(&fx.transport, "sign_in").await;
+
+    let agent = fx.agent.clone();
+    let mut shutdown = tokio::spawn(async move { agent.shutdown().await });
+    let shutdown_before_release = tokio::time::timeout(Duration::from_secs(1), &mut shutdown).await;
+    let shutdown_was_prompt = shutdown_before_release.is_ok();
+
+    fx.transport.open_gate("sign_in");
+    let submission_result = tokio::time::timeout(Duration::from_secs(5), submission)
+        .await
+        .expect("the code submission did not leave the fake Telegram call")
+        .unwrap();
+    if shutdown_before_release.is_err() {
+        tokio::time::timeout(Duration::from_secs(5), &mut shutdown)
+            .await
+            .expect("shutdown did not drain after the fake Telegram call was released")
+            .unwrap();
+    }
+
+    assert!(
+        shutdown_was_prompt,
+        "shutdown waited for the stalled sign-in RPC"
+    );
+    assert!(
+        submission_result.is_err(),
+        "shutdown did not cancel code submission"
+    );
+}
+
 /// Signs out while the session check is unanswered; the old session's answer arrives after the
 /// drives were stopped and before Telegram confirmed the sign-out.
 async fn sign_out_across_the_session_check(fx: &Fx) {
