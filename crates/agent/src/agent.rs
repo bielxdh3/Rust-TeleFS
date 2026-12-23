@@ -2703,17 +2703,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         if !current_route {
                             continue;
                         }
-                        let folder_path = route
-                            .node_id
-                            .and_then(|node_id| path_for_node(&vol, node_id))
-                            .or_else(|| {
+                        // Only routing without a node_id is identified by name: a deleted
+                        // folder's route must not move to a new folder that reuses it.
+                        let folder_path = match route.node_id {
+                            Some(node_id) => path_for_node(&vol, node_id),
+                            None => {
                                 let path = format!("/{folder}");
                                 vol.stat(&path)
                                     .is_ok_and(|node| {
                                         node.kind == telefs_core::catalog::NodeKind::Dir
                                     })
                                     .then_some(path)
-                            });
+                            }
+                        };
                         let Some(folder_path) = folder_path else {
                             set_folder_view_status(
                                 &statuses,

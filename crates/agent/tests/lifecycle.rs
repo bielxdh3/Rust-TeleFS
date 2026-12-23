@@ -2165,6 +2165,50 @@ async fn an_unlink_stopped_before_its_cleanup_is_finished_by_the_next_mount() {
     fx.agent.shutdown().await;
 }
 
+/// A route with a `node_id` belongs to that folder, not to whatever reuses its name.
+#[tokio::test]
+async fn a_recreated_folder_does_not_receive_the_deleted_folders_channel() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "shared", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let channel = fx.transport.seed_channel("Archive", "mapped channel");
+    fx.transport.seed_document_with_mime(
+        channel.channel.id,
+        "guide.pdf",
+        "application/pdf",
+        b"channel bytes".to_vec(),
+    );
+    ok(
+        &fx.agent,
+        RequestBody::SetFolderChannel {
+            drive: drive.id.clone(),
+            folder: "/Archive".into(),
+            chat_id: Some(channel.channel.id),
+        },
+    )
+    .await;
+    let path = "/Archive/Telegram/Documents/guide.pdf";
+    eventually("the channel document in the mapped folder", || async {
+        volume.stat(path).is_ok()
+    })
+    .await;
+
+    volume.delete("/Archive").unwrap();
+    volume.mkdir("/Archive").unwrap();
+    // two more listings: at least one whole pass ran against the new folder
+    let listed = fx.transport.calls("list_documents");
+    eventually("two more sync passes", || async {
+        fx.transport.calls("list_documents") >= listed + 2
+    })
+    .await;
+    assert!(volume.stat("/Archive/Telegram").is_err());
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_restart() {
     let fx = fixture(fast(), true).await;
