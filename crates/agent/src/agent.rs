@@ -2100,9 +2100,29 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let of_folder = |existing: &str, route: &ChannelRoute| {
             telefs_core::path::name_key(existing) == key || route.node_id == Some(node.id)
         };
+        // Saved with the route change: stopped before the folder is removed, the next mount
+        // still removes it.
+        let view = path_for_node(&volume, node.id).map(|path| format!("{path}/Telegram"));
+        let mut cleanup = None;
         let previous = {
             let mut rec = lock(&drive.rec);
-            let previous = (rec.folder_channels.clone(), rec.known_channels.clone());
+            let previous = (
+                rec.folder_channels.clone(),
+                rec.known_channels.clone(),
+                rec.pending_remote_view_removals.clone(),
+            );
+            let route_changed = rec.folder_channels.iter().any(|(existing, old)| {
+                of_folder(existing, old)
+                    && selected.is_none_or(|new| {
+                        old.dialog_id != new.dialog_id || old.channel != new.channel
+                    })
+            });
+            if route_changed && let Some(view) = view {
+                if !rec.pending_remote_view_removals.contains(&view) {
+                    rec.pending_remote_view_removals.push(view.clone());
+                }
+                cleanup = Some(view);
+            }
             rec.folder_channels
                 .retain(|existing, route| !of_folder(existing, route));
             if let Some(route) = selected {
@@ -2117,6 +2137,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let mut rec = lock(&drive.rec);
             rec.folder_channels = previous.0;
             rec.known_channels = previous.1;
+            rec.pending_remote_view_removals = previous.2;
             return Err(e);
         }
         let old_routes: Vec<_> = previous
@@ -2124,9 +2145,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .iter()
             .filter(|(existing, route)| of_folder(existing, route))
             .collect();
-        let route_changed = old_routes.iter().any(|(_, old)| {
-            selected.is_none_or(|new| old.dialog_id != new.dialog_id || old.channel != new.channel)
-        });
         {
             let mut statuses = lock(&drive.remote_views.statuses);
             for (existing, old) in &old_routes {
@@ -2155,14 +2173,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage.configure_routes(&routing.folder_channels, &routing.known_channels);
         }
         self.configure_imported_dialogs().await;
-        if route_changed
+        if let Some(view) = cleanup
             && let Some(volume) = drive.run.lock().await.volume.clone()
-            && let Some(folder_path) = path_for_node(&volume, node.id)
         {
             let _sync_guard = drive.remote_views.lock.lock().await;
             volume
-                .remove_readonly_remote_tree(&format!("{folder_path}/Telegram"))
+                .remove_readonly_remote_tree(&view)
                 .map_err(core_err)?;
+            lock(&drive.rec)
+                .pending_remote_view_removals
+                .retain(|pending| pending != &view);
+            self.save()?;
         }
         self.notify_remote_views_changed();
         self.list_folder_channels(id).await

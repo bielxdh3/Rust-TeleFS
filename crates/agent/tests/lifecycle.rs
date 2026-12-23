@@ -2089,6 +2089,82 @@ async fn unlinking_a_legacy_folder_route_removes_its_telegram_folder() {
     restarted.shutdown().await;
 }
 
+/// The route change is saved first: stopped before the folder is removed, the next mount
+/// must still remove it.
+#[tokio::test]
+async fn an_unlink_stopped_before_its_cleanup_is_finished_by_the_next_mount() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "shared", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let channel = fx.transport.seed_channel("Archive", "mapped channel");
+    fx.transport.seed_document_with_mime(
+        channel.channel.id,
+        "guide.pdf",
+        "application/pdf",
+        b"channel bytes".to_vec(),
+    );
+    let link = |chat_id| RequestBody::SetFolderChannel {
+        drive: drive.id.clone(),
+        folder: "/Archive".into(),
+        chat_id,
+    };
+    ok(&fx.agent, link(Some(channel.channel.id))).await;
+    let path = "/Archive/Telegram/Documents/guide.pdf";
+    eventually("the channel document in the mapped folder", || async {
+        volume.stat(path).is_ok()
+    })
+    .await;
+
+    // the catalog refuses the removal, as if the agent stopped right after saving the route
+    let catalog = fx.paths.drive_dir(&drive.id).join("vol").join("catalog.db");
+    let catalog = rusqlite::Connection::open(catalog).unwrap();
+    catalog
+        .execute_batch(
+            "CREATE TRIGGER stop_removal BEFORE DELETE ON remote_view_files
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END",
+        )
+        .unwrap();
+    assert!(fx.agent.handle(link(None)).await.is_err());
+    assert!(volume.stat(path).is_ok());
+    let records = load_drives(&fx.paths.drives_file()).unwrap();
+    assert!(records[0].folder_channels.is_empty());
+    assert_eq!(
+        records[0].pending_remote_view_removals,
+        ["/Archive/Telegram"]
+    );
+    catalog.execute_batch("DROP TRIGGER stop_removal").unwrap();
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[1].1.clone();
+    assert!(volume.stat("/Archive/Telegram").is_err());
+    assert!(volume.stat("/Archive").is_ok());
+    let records = load_drives(&fx.paths.drives_file()).unwrap();
+    assert!(records[0].pending_remote_view_removals.is_empty());
+
+    // a removal that completes leaves no intent behind
+    ok(&fx.agent, link(Some(channel.channel.id))).await;
+    eventually("the folder linked again", || async {
+        volume.stat(path).is_ok()
+    })
+    .await;
+    ok(&fx.agent, link(None)).await;
+    assert!(volume.stat("/Archive/Telegram").is_err());
+    let records = load_drives(&fx.paths.drives_file()).unwrap();
+    assert!(records[0].pending_remote_view_removals.is_empty());
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_restart() {
     let fx = fixture(fast(), true).await;
