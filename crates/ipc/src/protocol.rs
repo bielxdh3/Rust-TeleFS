@@ -936,6 +936,8 @@ pub enum UploadFileState {
     Queued,
     Sending,
     Paused,
+    /// Paused, while a large part already on the wire is still being sent.
+    Pausing,
     Confirmed,
     Failed,
     Cancelled,

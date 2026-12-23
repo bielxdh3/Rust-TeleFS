@@ -30,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 /// Largest supported file (1 PiB); keeps offsets, sizes and part counts far from overflow.
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
+/// The most a pause may make be sent again: a larger part on the wire is finished instead.
+const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
 /// RAM staging is capped at 1024 MiB even when an internal caller supplies a larger limit.
 pub const MAX_MEMORY_STAGING_BYTES: u64 = 4096 << 20;
 pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
@@ -361,6 +363,10 @@ struct Inner<S> {
     /// Cancelled when the node is deleted or replaced, so an upload of its parts that is in
     /// flight stops at once instead of finishing a part nobody wants.
     node_cancels: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
+    /// Cancelled when the node's upload is paused: parts small enough to resend stop at once.
+    node_pauses: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
+    /// Parts over [`PAUSE_CANCEL_LIMIT`] on the wire, per node: a pause lets them finish.
+    finishing_parts: Mutex<HashMap<NodeId, usize>>,
     /// Remote reads and deletes.
     remote: Semaphore,
     /// Number of concurrent remote part calls, kept separate so small parts can fill lanes.
@@ -425,6 +431,23 @@ impl Drop for ActiveUploadPart<'_> {
 
 /// Keeps a publication live while one of its puts is in flight. Dropping it, also when the
 /// future that holds it is cancelled, releases the publication again.
+struct FinishingPart<'a> {
+    parts: &'a Mutex<HashMap<NodeId, usize>>,
+    id: NodeId,
+}
+
+impl Drop for FinishingPart<'_> {
+    fn drop(&mut self) {
+        let mut parts = lock(self.parts);
+        if let Some(count) = parts.get_mut(&self.id) {
+            *count -= 1;
+            if *count == 0 {
+                parts.remove(&self.id);
+            }
+        }
+    }
+}
+
 struct LiveHold {
     live: Live,
     id: UploadId,
@@ -702,6 +725,8 @@ impl<S: RemoteStorage> Volume<S> {
                 spill_windows: Mutex::default(),
                 spill_tasks: Mutex::default(),
                 node_cancels: Mutex::default(),
+                node_pauses: Mutex::default(),
+                finishing_parts: Mutex::default(),
                 reconcile_cursor: AtomicI64::new(0),
                 reconcile_sweep_end: AtomicI64::new(0),
                 quiesce: CancellationToken::new(),
@@ -951,6 +976,32 @@ impl<S: RemoteStorage> Volume<S> {
         if let Some(token) = lock(&self.inner.node_cancels).remove(&id) {
             token.cancel();
         }
+    }
+
+    fn pause_node(&self, id: NodeId) {
+        if let Some(token) = lock(&self.inner.node_pauses).remove(&id) {
+            token.cancel();
+        }
+    }
+
+    /// Call right before sending a part of `len` bytes, then check that the upload is not paused.
+    /// The token stops the send on a pause; a large part gets one nobody cancels and is counted
+    /// while the guard lives.
+    fn pause_gate(
+        &self,
+        id: NodeId,
+        len: u64,
+    ) -> (Arc<CancellationToken>, Option<FinishingPart<'_>>) {
+        if len <= PAUSE_CANCEL_LIMIT {
+            let token = lock(&self.inner.node_pauses).entry(id).or_default().clone();
+            return (token, None);
+        }
+        *lock(&self.inner.finishing_parts).entry(id).or_default() += 1;
+        let guard = FinishingPart {
+            parts: &self.inner.finishing_parts,
+            id,
+        };
+        (Arc::default(), Some(guard))
     }
 
     // ----- handles -----
@@ -2015,6 +2066,11 @@ impl<S: RemoteStorage> Volume<S> {
                     self.inner.queue.requeue(id)?;
                     return Ok(UploadOutcome::Cancelled);
                 }
+                let (paused_now, _finishing) = self.pause_gate(id, attempt.len);
+                if self.inner.queue.is_paused(id)? {
+                    drop(permit);
+                    return self.superseded(id);
+                }
                 // Routed like the file's other puts, and resolved first: the remote may hold this
                 // dispatched part already (F05, M1).
                 let put = self.put_part_once(
@@ -2027,6 +2083,10 @@ impl<S: RemoteStorage> Volume<S> {
                 tokio::select! {
                     biased;
                     () = node_cancel.cancelled() => {
+                        drop(permit);
+                        return self.superseded(id);
+                    }
+                    () = paused_now.cancelled() => {
                         drop(permit);
                         return self.superseded(id);
                     }
@@ -2228,6 +2288,12 @@ impl<S: RemoteStorage> Volume<S> {
                     self.inner.queue.requeue(id)?;
                     return Ok(UploadOutcome::Cancelled);
                 }
+                // held until the part is recorded, so the file shows "pausing" until then
+                let (paused_now, _finishing) = self.pause_gate(id, len);
+                if self.inner.queue.is_paused(id)? {
+                    drop(permit);
+                    return self.superseded(id);
+                }
                 // Record the attempt as possibly dispatched in one durable commit before the
                 // call. If we crash in the gap before sending, recovery first settles this
                 // identity and safely sends it when the remote has no copy.
@@ -2266,6 +2332,10 @@ impl<S: RemoteStorage> Volume<S> {
                 let put = tokio::select! {
                     biased;
                     () = node_cancel.cancelled() => {
+                        drop(permit);
+                        return self.superseded(id);
+                    }
+                    () = paused_now.cancelled() => {
                         drop(permit);
                         return self.superseded(id);
                     }

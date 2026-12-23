@@ -10,6 +10,8 @@ pub enum UploadFileState {
     Queued,
     Sending,
     Paused,
+    /// Paused, while a large part already on the wire is still being sent.
+    Pausing,
     Confirmed,
     Failed,
 }
@@ -140,6 +142,9 @@ impl<S: RemoteStorage> Volume<S> {
                 let state = match raw_state.as_str() {
                     "staged" | "queued" | "unverified" => UploadFileState::Queued,
                     "uploading" => UploadFileState::Sending,
+                    "paused" if super::lock(&self.inner.finishing_parts).contains_key(&node) => {
+                        UploadFileState::Pausing
+                    }
                     "paused" => UploadFileState::Paused,
                     "remote_confirmed" => UploadFileState::Confirmed,
                     _ => UploadFileState::Failed,
@@ -247,7 +252,7 @@ impl<S: RemoteStorage> Volume<S> {
         }
         let changed = self.inner.queue.set_paused(node, expected, paused)?;
         if changed && paused {
-            self.cancel_node(node);
+            self.pause_node(node);
         }
         Ok(changed)
     }
@@ -265,7 +270,7 @@ impl<S: RemoteStorage> Volume<S> {
             let guard = self.guard(node);
             let _state = lock(&guard);
             if self.inner.queue.is_paused(node)? {
-                self.cancel_node(node);
+                self.pause_node(node);
             }
         }
         Ok(count)

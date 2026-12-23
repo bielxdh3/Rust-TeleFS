@@ -286,6 +286,13 @@ impl<S: RemoteStorage> Volume<S> {
             }
             q = self.inner.queue.stats()?;
         }
+        // A paused file sends nothing more: its writer waits for the resume.
+        if self.inner.queue.is_paused(id)? {
+            tokio::select! {
+                () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                () = tokio::time::sleep(Duration::from_millis(100)) => return Ok(()),
+            }
+        }
         // 5. uploads under way (here or elsewhere) will free space, and so will the RAM that
         // another volume holds under the shared budget once its uploads confirm
         let may_release_ram = self.inner.cache.ram_held_elsewhere(refusal.need);
@@ -396,7 +403,7 @@ impl<S: RemoteStorage> Volume<S> {
         busy: &HashSet<u64>,
         max: usize,
     ) -> Result<Option<PartPlan>> {
-        if max == 0 {
+        if max == 0 || self.inner.queue.is_paused(id)? {
             return Ok(None);
         }
         let (overhead, bs, ps) = self.part_geometry();
@@ -781,6 +788,8 @@ impl<S: RemoteStorage> Volume<S> {
         if node_cancel.is_cancelled() {
             return Ok(Spilled::Superseded);
         }
+        // held until the part is recorded, so the file shows "pausing" until it is confirmed
+        let _finishing;
         // an earlier try under this identity may already have been accepted by the remote
         let earlier_try: bool = self.inner.db.with(|c| {
             Ok(c.query_row(
@@ -822,6 +831,11 @@ impl<S: RemoteStorage> Volume<S> {
         let (remote, h, seal) = if let Some(source) = reused {
             (source.remote, source.hashes, source.seal)
         } else {
+            let (paused_now, finishing) = self.pause_gate(id, len);
+            _finishing = finishing;
+            if self.inner.queue.is_paused(id)? {
+                return Ok(Spilled::Superseded);
+            }
             self.inner.db.tx_durable(|c| {
             c.execute(
                 "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
@@ -854,6 +868,7 @@ impl<S: RemoteStorage> Volume<S> {
             let put = tokio::select! {
                 biased;
                 () = node_cancel.cancelled() => return Ok(Spilled::Superseded),
+                () = paused_now.cancelled() => return Ok(Spilled::Superseded),
                 put = put => put,
             };
             let remote = match put {
