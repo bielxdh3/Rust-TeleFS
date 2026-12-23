@@ -12,6 +12,10 @@ pub const PORTABLE_DATA_DIR: &str = "TeleFS-data";
 pub const PORTABLE_MARKER: &str = "portable";
 
 /// The rule with its inputs given, so it can be tested. `exists` says whether a path exists.
+/// A file in the data folder whose presence turns on the experimental grouping of small files
+/// into one upload: the window writes it, the agent looks for it at every mount.
+pub const GROUP_SMALL_FILES_FILE: &str = "group-small-files";
+
 pub fn resolve_from(
     env_data_dir: Option<PathBuf>,
     exe_dir: Option<PathBuf>,

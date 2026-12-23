@@ -160,6 +160,30 @@ impl PrefsFile {
         &self.path
     }
 
+    /// Whether the experimental grouping of small files is on (off unless chosen).
+    pub fn group_small_files(&self) -> bool {
+        self.group_small_files_file().is_file()
+    }
+
+    pub fn set_group_small_files(&self, on: bool) -> std::io::Result<()> {
+        let file = self.group_small_files_file();
+        if on {
+            if let Some(folder) = file.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            return std::fs::write(file, []);
+        }
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn group_small_files_file(&self) -> PathBuf {
+        self.path
+            .with_file_name(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
+    }
+
     /// Store installer choices under the same keys as the UI while preserving other preferences.
     pub fn set_distribution_preferences(
         &self,
@@ -480,5 +504,20 @@ mod tests {
             "an existing settings file is never overridden"
         );
         assert!(later.start_with_windows);
+    }
+
+    #[test]
+    fn grouping_small_files_is_off_until_chosen_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
+        assert!(!file.group_small_files());
+        file.set_group_small_files(false).unwrap();
+
+        file.set_group_small_files(true).unwrap();
+        file.save(&UiPrefs::default()).unwrap();
+
+        assert!(PrefsFile::new(file.path()).group_small_files());
+        file.set_group_small_files(false).unwrap();
+        assert!(!file.group_small_files());
     }
 }

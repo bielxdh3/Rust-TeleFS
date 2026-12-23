@@ -522,6 +522,12 @@ impl PlatformRuntime {
         prefs
     }
 
+    pub fn group_small_files(&self) -> bool {
+        self.prefs_file
+            .as_ref()
+            .is_some_and(PrefsFile::group_small_files)
+    }
+
     pub fn environment(&self) -> Environment {
         detect_environment()
     }
@@ -590,6 +596,15 @@ impl PlatformRuntime {
             Effect::EnableAutostartByDefault => self
                 .autostart_by_default()
                 .map(|env| env.map(PlatformOutput::Environment)),
+            Effect::SaveGroupSmallFiles(on) => self
+                .prefs_file
+                .as_ref()
+                .ok_or_else(|| {
+                    crate::i18n::tr("The per-user settings directory is unavailable").into_owned()
+                })?
+                .set_group_small_files(on)
+                .map(|()| None)
+                .map_err(|e| e.to_string()),
             Effect::SaveSettings(prefs) => {
                 #[cfg(windows)]
                 if let Some(lang) = prefs.lang {

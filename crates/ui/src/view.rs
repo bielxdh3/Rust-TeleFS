@@ -2577,6 +2577,20 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
         if part_size_mb != model.prefs.upload_part_size_mb {
             actions.push(Action::SetUploadPartSizeMb(part_size_mb));
         }
+        ui.add_space(theme::space::M);
+        let mut group = model.group_small_files;
+        if widgets::toggle(
+            ui,
+            &mut group,
+            "Group small files into one upload",
+            Some(
+                "Experimental. Folders with many small files upload faster. Applies after the next drive mount.",
+            ),
+        )
+        .changed()
+        {
+            actions.push(Action::SetGroupSmallFiles(group));
+        }
     });
     ui.add_space(theme::space::M);
 
@@ -3509,7 +3523,9 @@ fn effect_name(effect: &crate::model::Effect) -> &'static str {
         crate::model::Effect::SetAutostart(_) => "change Windows sign-in startup",
         crate::model::Effect::DisableAutostart => "turn off starting with Windows",
         crate::model::Effect::EnableAutostartByDefault => "change Windows sign-in startup",
-        crate::model::Effect::SaveSettings(_) => "save window settings",
+        crate::model::Effect::SaveSettings(_) | crate::model::Effect::SaveGroupSmallFiles(_) => {
+            "save window settings"
+        }
         crate::model::Effect::StartAgent => "start the background agent",
         crate::model::Effect::Reconnect => "reconnect to the agent",
         crate::model::Effect::CheckEnvironment => "check Windows components",
@@ -5829,6 +5845,60 @@ mod tests {
             1
         );
         assert_eq!(harness.state().model.prefs.upload_part_size_mb, 32);
+    }
+
+    #[test]
+    fn grouping_small_files_is_an_opt_in_setting_in_english_and_portuguese() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        let english = "Group small files into one upload";
+        assert_eq!(
+            harness
+                .query_all_by_role_and_label(egui::accesskit::Role::Switch, english)
+                .count(),
+            1
+        );
+        assert_eq!(
+            harness
+                .query_all_by_label("Experimental. Folders with many small files upload faster. Applies after the next drive mount.")
+                .count(),
+            1
+        );
+        assert!(!harness.state().model.group_small_files, "off by default");
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Switch, english)
+            .focus();
+        harness.run();
+        harness.key_press(egui::Key::Space);
+        harness.run_steps(4);
+        assert!(harness.state().model.group_small_files);
+        assert!(
+            harness
+                .state()
+                .actions
+                .contains(&Action::SetGroupSmallFiles(true))
+        );
+
+        harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+        harness.run_steps(4);
+        assert_eq!(
+            harness
+                .query_all_by_role_and_label(
+                    egui::accesskit::Role::Switch,
+                    "Agrupar arquivos pequenos em um só envio"
+                )
+                .count(),
+            1
+        );
+        assert_eq!(
+            harness
+                .query_all_by_label("Experimental. Pastas com muitos arquivos pequenos sobem mais rápido. Vale a partir da próxima montagem do drive.")
+                .count(),
+            1
+        );
     }
 
     #[test]

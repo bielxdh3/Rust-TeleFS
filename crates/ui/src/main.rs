@@ -186,6 +186,7 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_secs() as i64);
             let mut model = Model::new(prefs, environment, now, unix_now);
+            model.group_small_files = platform.group_small_files();
             model.set_window_visible(!background);
             Ok(Box::new(DesktopApp::new(
                 model,
