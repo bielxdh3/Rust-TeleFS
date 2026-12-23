@@ -242,6 +242,17 @@ struct Drive<T: Transport> {
     schedule: watch::Sender<Schedule>,
 }
 
+/// Records `day` as served, unless the schedule changed since the caller read it: the new one
+/// wrote its own marker. The borrow keeps the schedule from changing until the write is done.
+fn mark_served(schedule: &watch::Receiver<Schedule>, marker: &Path, day: i64, drive: &str) {
+    let current = schedule.borrow();
+    if !current.has_changed()
+        && let Err(e) = std::fs::write(marker, day.to_string())
+    {
+        tracing::warn!("daily sync of {drive}: {e}");
+    }
+}
+
 /// When a mounted drive publishes its catalog.
 #[derive(Clone, Copy)]
 struct Schedule {
@@ -1647,22 +1658,24 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             return Err(e);
         }
         // A new daily time counts from now: nothing before it was missed. Written after the
-        // records, so a failed save cannot mark a run of the old time as done.
-        if let Some(at) = daily_at {
-            let dir = self.paths.drive_dir(id);
-            let now = self.timings.clock.now();
-            let served = latest_occurrence_day(now.0, now.1, at).to_string();
-            let marker = daily_run_file(&dir);
-            if let Err(e) =
-                std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&marker, served))
-            {
-                // without a marker the schedule counts from now, which is what it would say
-                tracing::warn!("daily sync of {id}: {e}");
-                let _ = std::fs::remove_file(&marker);
+        // records, so a failed save cannot mark a run of the old time as done, and under the
+        // schedule's write lock, so a run of the old time cannot overwrite it.
+        d.schedule.send_modify(|schedule| {
+            if let Some(at) = daily_at {
+                let dir = self.paths.drive_dir(id);
+                let now = self.timings.clock.now();
+                let served = latest_occurrence_day(now.0, now.1, at).to_string();
+                let marker = daily_run_file(&dir);
+                if let Err(e) =
+                    std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&marker, served))
+                {
+                    // without a marker the schedule counts from now, which is what it would say
+                    tracing::warn!("daily sync of {id}: {e}");
+                    let _ = std::fs::remove_file(&marker);
+                }
             }
-        }
-        let schedule = Schedule::of(&lock(&d.rec));
-        d.schedule.send_replace(schedule);
+            *schedule = Schedule::of(&lock(&d.rec));
+        });
         let info = self.info(&d).await;
         self.emit(Event::Drive(info.clone()));
         Ok(ResponseBody::Drive(info))
@@ -2208,9 +2221,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             .and_then(|text| text.trim().parse::<i64>().ok());
                         let Some(last) = last else {
                             // no history to have missed: count from now
-                            if let Err(e) = std::fs::write(&last_run_file, day.to_string()) {
-                                tracing::warn!("daily sync of {id_s}: {e}");
-                            }
+                            mark_served(&schedule, &last_run_file, day, &id_s);
                             continue;
                         };
                         if now.0 < retry_after || last >= day {
@@ -2241,11 +2252,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             false
                         }
                     };
-                    if done
-                        && current.daily_at.is_some()
-                        && let Err(e) = std::fs::write(&last_run_file, day.to_string())
-                    {
-                        tracing::warn!("daily sync of {id_s}: {e}");
+                    if done && current.daily_at.is_some() {
+                        mark_served(&schedule, &last_run_file, day, &id_s);
                     }
                 }
             })

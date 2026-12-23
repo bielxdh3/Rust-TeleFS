@@ -5638,3 +5638,51 @@ async fn a_daily_time_that_cannot_be_saved_leaves_the_pending_run_due() {
     .await;
     fx.agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daily_run_of_the_old_time_does_not_overwrite_the_new_times_marker() {
+    const DAY: i64 = 24 * 3600;
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(99 * DAY + 12 * 3600));
+    let clock = now.clone();
+    let mut t = fast();
+    t.clock = telefs_agent::schedule::Clock::new(move || (clock.load(Ordering::SeqCst), 0));
+    t.schedule_poll = Duration::from_millis(20);
+    let fx = fixture(t, true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let daily = |minute| RequestBody::SetSnapshotInterval {
+        drive: d.id.clone(),
+        interval_secs: 900,
+        daily_at: Some(minute),
+    };
+    ok(&fx.agent, daily(18 * 60)).await;
+    write_file(&volume, "/a.txt", b"a").await;
+    settled(&fx.agent, &d.id).await;
+
+    // yesterday's 18:00 run starts late and is still publishing when the time is changed
+    let before = fx.transport.calls("send_document");
+    fx.transport.close_gate("send_document");
+    now.store(100 * DAY + 10 * 3600, Ordering::SeqCst);
+    eventually("the late 18:00 run", || async {
+        fx.transport.calls("send_document") > before
+    })
+    .await;
+    ok(&fx.agent, daily(9 * 60)).await;
+    fx.transport.open_gate("send_document");
+
+    // long enough for the released publish to finish and for a run it unlocks to start
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        fx.transport.calls("send_document"),
+        before + 1,
+        "today's 09:00 passed before it was chosen: it must not run"
+    );
+    let marker = fx.paths.drive_dir(&d.id).join("daily-sync-day");
+    assert_eq!(
+        std::fs::read_to_string(marker).unwrap(),
+        "100",
+        "today's 09:00 passed before it was chosen, so it stays served"
+    );
+    fx.agent.shutdown().await;
+}
