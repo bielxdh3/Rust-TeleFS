@@ -430,6 +430,16 @@ pub enum RequestBody {
         #[serde(default)]
         daily_at: Option<u16>,
     },
+    /// Keep this drive in step with the other PCs that mount it (they all need this on).
+    SetDriveSync {
+        drive: DriveId,
+        enabled: bool,
+    },
+    /// Stop waiting for a PC that will not come back to a synced drive.
+    ForgetSyncDevice {
+        drive: DriveId,
+        device: String,
+    },
     /// Bind a first-level folder to an existing selected Telegram channel; `null` removes the binding.
     SetFolderChannel {
         drive: DriveId,
@@ -550,6 +560,11 @@ impl RequestBody {
                 } else {
                     Ok(())
                 }
+            }
+            SetDriveSync { drive, .. } => d(drive),
+            ForgetSyncDevice { drive, device } => {
+                d(drive)?;
+                s("device", device, 128)
             }
             SetSnapshotInterval {
                 drive,
@@ -1088,11 +1103,26 @@ pub enum Event {
     Auth(AuthInfo),
     Drive(DriveInfo),
     Transfers(DriveTransfers),
+    Sync(SyncStatus),
     /// A drive had a problem worth showing (message carries no secrets).
     Notice {
         drive: Option<DriveId>,
         message: String,
     },
+}
+
+/// Where a mounted drive stands in being kept in step with other PCs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    pub drive: DriveId,
+    pub on: bool,
+    /// Changes made here that the other PCs have not been told about.
+    pub pending: u32,
+    /// Files and folders kept beside an original that another PC changed too.
+    pub conflicts: u32,
+    /// The other PCs deletions wait for.
+    #[serde(default)]
+    pub devices: Vec<String>,
 }
 
 /// What the server writes: a response to a request, or an unsolicited event.

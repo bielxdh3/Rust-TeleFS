@@ -19,6 +19,12 @@ impl UploadId {
         Ok(Self(id))
     }
 
+    /// The identity of something that is what it says: the same bytes are the same publication.
+    pub fn of_content(bytes: &[u8]) -> Self {
+        let hash = blake3::derive_key("telefs content identity v1", bytes);
+        Self(hash[..16].try_into().expect("fixed digest length"))
+    }
+
     pub fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }

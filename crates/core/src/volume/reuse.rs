@@ -6,15 +6,16 @@
 use super::*;
 use crate::stream::PartHashes;
 
-/// `(seal_node, seal_version)` of a part sealed under its own row.
-pub(super) const OWN_SEAL: (i64, i64) = (-1, -1);
+/// `(seal_node, seal_version, ref_offset)`: how a part was sealed and where it starts in its
+/// document.
+pub(super) type Place = (i64, i64, i64);
+/// That of a part uploaded on its own for this row.
+pub(super) const OWN_PLACE: Place = (-1, -1, 0);
 
 pub(super) struct SourcePart {
     pub remote: RemoteRef,
     pub hashes: PartHashes,
-    pub seal: (i64, i64),
-    /// Not 0 when the original is a member of a bundle.
-    pub ref_offset: i64,
+    pub place: Place,
 }
 
 /// The published part may have been dropped between the match and the record of the reference.
@@ -128,8 +129,7 @@ impl<S: RemoteStorage> Volume<S> {
                             content,
                             read: len + len.div_ceil(block_size) * overhead,
                         },
-                        seal: (r.get(3)?, r.get(4)?),
-                        ref_offset: r.get(5)?,
+                        place: (r.get(3)?, r.get(4)?, r.get(5)?),
                     })
                 },
             )

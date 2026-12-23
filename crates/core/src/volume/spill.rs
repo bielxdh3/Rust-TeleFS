@@ -818,9 +818,8 @@ impl<S: RemoteStorage> Volume<S> {
             None
         };
         let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
-        let ref_offset = reused.as_ref().map_or(0, |source| source.ref_offset);
-        let (remote, h, seal) = if let Some(source) = reused {
-            (source.remote, source.hashes, source.seal)
+        let (remote, h, place) = if let Some(source) = reused {
+            (source.remote, source.hashes, source.place)
         } else {
             self.inner.db.tx_durable(|c| {
             c.execute(
@@ -886,7 +885,7 @@ impl<S: RemoteStorage> Volume<S> {
             if h.read != remote_len {
                 return Err(CoreError::Integrity("the part stream ended early".into()));
             }
-            (remote, h, super::reuse::OWN_SEAL)
+            (remote, h, super::reuse::OWN_PLACE)
         };
         self.hook("spill.sent");
         // Record the part and, only if nothing changed it meanwhile, forget its blocks'
@@ -928,9 +927,9 @@ impl<S: RemoteStorage> Volume<S> {
                     overhead as i64,
                     at,
                     h.content.as_slice(),
-                    seal.0,
-                    seal.1,
-                    ref_offset,
+                    place.0,
+                    place.1,
+                    place.2,
                 ),
             )?;
             c.execute(

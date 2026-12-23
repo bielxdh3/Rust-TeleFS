@@ -33,13 +33,15 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (18, include_str!("schema_v18.sql")),
     (19, include_str!("schema_v19.sql")),
     (20, include_str!("schema_v20.sql")),
+    (22, include_str!("schema_v22.sql")),
+    (23, include_str!("schema_v23.sql")),
     (24, include_str!("schema_v24.sql")),
-    // 21 to 23 belong to the sync branch
     (25, include_str!("schema_v25.sql")),
     (26, include_str!("schema_v26.sql")),
+    (27, include_str!("schema_v27.sql")),
 ];
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 26;
+pub const CURRENT_SCHEMA_VERSION: u32 = 27;
 
 #[derive(Clone)]
 pub struct Db {

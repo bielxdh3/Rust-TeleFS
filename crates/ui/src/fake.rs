@@ -557,6 +557,7 @@ impl FakeAgent {
                 }
                 Ok(ResponseBody::Ack)
             }
+            SetDriveSync { .. } | ForgetSyncDevice { .. } => Ok(ResponseBody::Ack),
             SetSnapshotInterval {
                 drive,
                 interval_secs,

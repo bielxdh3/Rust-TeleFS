@@ -66,6 +66,11 @@ impl Drop for DownloadTaskProbe {
 /// Every caption we write starts with this tag; deletion refuses messages without it.
 pub const CAPTION_TAG: &str = "telefs:1";
 
+/// The word in a tagged document's caption that identifies its publication.
+pub(crate) fn upload_marker(id: &UploadId) -> String {
+    format!("tfspub{}", hex(id.as_bytes()))
+}
+
 pub fn is_telefs_caption(text: &str) -> bool {
     text.split_whitespace().next() == Some(CAPTION_TAG)
 }
@@ -875,7 +880,7 @@ impl<T: Transport> TelegramStorage<T> {
             .await
     }
 
-    async fn put_tagged_with_id<R: AsyncRead + Send + Unpin>(
+    pub(crate) async fn put_tagged_with_id<R: AsyncRead + Send + Unpin>(
         &self,
         channel: ChannelRef,
         kind: &str,
@@ -984,7 +989,7 @@ impl<T: Transport> TelegramStorage<T> {
         }
 
         let b3 = *hasher.finalize().as_bytes();
-        let marker = format!("tfspub{}", hex(upload_id.as_bytes()));
+        let marker = upload_marker(&upload_id);
         let caption = format!(
             "{CAPTION_TAG} kind={kind} id={} b3={} {marker}",
             hex(&file_id.to_le_bytes()),

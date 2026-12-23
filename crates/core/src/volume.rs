@@ -195,6 +195,28 @@ pub struct VolumeStats {
     pub storage: StorageDiagnostics,
 }
 
+/// Holds a drain's claim on a job until the attempt returns. Dropped with the drain (a caller's
+/// timeout, or another worker's error ending it), even before the task first ran, it releases it.
+struct Claim<S: RemoteStorage> {
+    vol: Volume<S>,
+    node: NodeId,
+    settled: bool,
+}
+
+impl<S: RemoteStorage> Drop for Claim<S> {
+    fn drop(&mut self) {
+        // a settled job may already be claimed again, by someone else
+        if !self.settled
+            && let Err(e) = self.vol.inner.queue.release_claim(self.node)
+        {
+            tracing::warn!(
+                "could not release the upload claim of node {}: {e}",
+                self.node
+            );
+        }
+    }
+}
+
 mod bundle;
 mod dirty;
 mod import;
@@ -202,7 +224,11 @@ mod preview;
 mod reuse;
 pub(crate) use preview::PREVIEW_DIR;
 mod spill;
+mod sync;
+mod sync_gate;
+mod sync_merge;
 mod upload_progress;
+pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
 
 use crate::stream::PartHashes;
 use dirty::{Backoff, Fetched, Step};
@@ -1722,13 +1748,25 @@ impl<S: RemoteStorage> Volume<S> {
                 large += usize::from(is_large);
                 let is_bundle = self.bundles(node)?;
                 bundling |= is_bundle;
-                let (vol, token) = (self.clone(), token.clone());
+                let claim = Claim {
+                    vol: self.clone(),
+                    node,
+                    settled: false,
+                };
+                let token = token.clone();
                 set.spawn(async move {
+                    // the whole guard: capturing only its fields would copy `settled`
+                    let mut claim = claim;
                     let reports = if is_bundle {
-                        vol.upload_bundle(node, &token).await
+                        claim.vol.upload_bundle(node, &token).await
                     } else {
-                        vol.upload_claimed(node, &token).await.map(|r| vec![r])
+                        claim
+                            .vol
+                            .upload_claimed(node, &token)
+                            .await
+                            .map(|r| vec![r])
                     };
+                    claim.settled = reports.is_ok();
                     (is_large, is_bundle, reports)
                 });
             }
@@ -2199,9 +2237,8 @@ impl<S: RemoteStorage> Volume<S> {
                 None
             };
             let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
-            let ref_offset = reused.as_ref().map_or(0, |source| source.ref_offset);
-            let (remote, h, seal) = if let Some(source) = reused {
-                (source.remote, source.hashes, source.seal)
+            let (remote, h, place) = if let Some(source) = reused {
+                (source.remote, source.hashes, source.place)
             } else {
                 let (reader, hashes) = match reader() {
                     Ok(r) => r,
@@ -2293,7 +2330,7 @@ impl<S: RemoteStorage> Volume<S> {
                 if h.read != remote_len {
                     return Err(CoreError::Integrity("the part stream ended early".into()));
                 }
-                (remote, h, reuse::OWN_SEAL)
+                (remote, h, reuse::OWN_PLACE)
             };
             // A write that reached these bytes while the put was in flight made the copy stale:
             // it is recorded as garbage, never staged, so no later upload can take it (F14).
@@ -2326,9 +2363,9 @@ impl<S: RemoteStorage> Volume<S> {
                         overhead as i64,
                         at,
                         h.content.as_slice(),
-                        seal.0,
-                        seal.1,
-                        ref_offset,
+                        place.0,
+                        place.1,
+                        place.2,
                     ),
                 )?;
                 c.execute(
@@ -2596,7 +2633,7 @@ impl<S: RemoteStorage> Volume<S> {
         let todo: Vec<RemoteRef> = self.inner.db.with(|c| {
             let mut st = c.prepare(
                 "SELECT remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10
-                   AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)
+                   AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)
                  GROUP BY remote_ref ORDER BY MIN(id) LIMIT ?1",
             )?;
             let rows = st.query_map([limit as i64], |r| Ok(RemoteRef(r.get(0)?)))?;
@@ -2614,7 +2651,7 @@ impl<S: RemoteStorage> Volume<S> {
                     let snapshot_protected = c.query_row(
                         "SELECT EXISTS (
                              SELECT 1 FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'
-                               AND obsolete_at >= COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)
+                               AND obsolete_at >= COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)
                          )",
                         [&remote.0],
                         |r| r.get::<_, bool>(0),
@@ -2656,13 +2693,13 @@ impl<S: RemoteStorage> Volume<S> {
                 match &result {
                     Ok(()) => c.execute(
                         "DELETE FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'
-                           AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)",
+                           AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)",
                         [&remote.0],
                     )?,
                     Err(_) => c.execute(
                         "UPDATE parts SET attempts = attempts + 1 WHERE remote_ref = ?1
                            AND state = 'obsolete' AND attempts < 10
-                           AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)",
+                           AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)",
                         [&remote.0],
                     )?,
                 };

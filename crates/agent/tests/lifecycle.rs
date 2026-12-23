@@ -7376,3 +7376,156 @@ async fn a_mount_is_refused_while_a_timed_out_stop_is_still_ending_the_tasks() {
     mount(&fx.agent, &d.id).await;
     fx.agent.shutdown().await;
 }
+
+/// Two PCs on one channel: what either writes shows up on the other while both are mounted, and
+/// neither one's catalog snapshot is taken for a conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_synced_drive_shows_each_pc_what_the_other_writes() {
+    async fn reads(volume: &Vol, path: &str) -> Option<Vec<u8>> {
+        let h = volume.open_file(path).ok()?;
+        let data = volume.read(h, 0, 100).await.ok();
+        volume.close(h).unwrap();
+        data
+    }
+    async fn sync_on(agent: &Ag, drive: &str) {
+        ok(
+            agent,
+            RequestBody::SetDriveSync {
+                drive: drive.into(),
+                enabled: true,
+            },
+        )
+        .await;
+    }
+    async fn snapshot(agent: &Ag, drive: &str) {
+        let answer = ok(
+            agent,
+            RequestBody::SnapshotNow {
+                drive: drive.into(),
+            },
+        )
+        .await;
+        assert!(matches!(answer, ResponseBody::Snapshot(_)), "{answer:?}");
+    }
+
+    let first = fixture(fast(), true).await;
+    let original = add(&first.agent, "shared", "X:").await;
+    mount(&first.agent, &original.id).await;
+    sync_on(&first.agent, &original.id).await;
+    let a = first.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&a, "/a.txt", b"from a").await;
+    eventually("A to publish its file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a.txt").unwrap().version > 0
+    })
+    .await;
+    snapshot(&first.agent, &original.id).await;
+    let channel =
+        telefs_agent::drive::load_drives(&first.paths.drives_file()).unwrap()[0].channel_id;
+
+    let other_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(other_pc.path().join("agent"));
+    let (second, mounter) = build(&paths, &first.transport, fast());
+    second.start().await;
+    let adopted = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &adopted.id).await;
+    sync_on(&second, &adopted.id).await;
+    let b = mounter.mounted.lock().unwrap()[0].1.clone();
+
+    write_file(&b, "/b.txt", b"from b").await;
+    eventually("B's file on A", || async {
+        reads(&a, "/b.txt").await.as_deref() == Some(b"from b".as_slice())
+    })
+    .await;
+    write_file(&a, "/later.txt", b"a again").await;
+    eventually("A's new file on B", || async {
+        reads(&b, "/later.txt").await.as_deref() == Some(b"a again".as_slice())
+    })
+    .await;
+
+    // each published a snapshot the other did not: that is news, not a conflict
+    snapshot(&second, &adopted.id).await;
+    snapshot(&first.agent, &original.id).await;
+
+    assert_eq!(a.list("/").unwrap().len(), 3);
+    assert_eq!(b.list("/").unwrap().len(), 3);
+
+    // the first PC waits for the second before deleting, until it is told not to
+    let mut events = first.agent.subscribe();
+    let status = next_sync(&mut events, |s| !s.devices.is_empty()).await;
+    ok(
+        &first.agent,
+        RequestBody::ForgetSyncDevice {
+            drive: original.id.clone(),
+            device: status.devices[0].clone(),
+        },
+    )
+    .await;
+    second.shutdown().await;
+    let mut events = first.agent.subscribe();
+    next_sync(&mut events, |s| s.devices.is_empty()).await;
+    first.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_synced_drive_reports_where_it_stands() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let mut events = fx.agent.subscribe();
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"a").await;
+
+    let told = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Sync(status)) = events.recv().await
+                && status.on
+                && status.pending == 0
+                && volume.stat("/a.txt").unwrap().version > 0
+            {
+                return status;
+            }
+        }
+    })
+    .await
+    .expect("the drive says it is up to date");
+
+    assert_eq!((told.drive, told.conflicts), (drive.id, 0));
+    fx.agent.shutdown().await;
+}
+
+async fn next_sync(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    wanted: impl Fn(&SyncStatus) -> bool,
+) -> SyncStatus {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Sync(status)) = events.recv().await
+                && wanted(&status)
+            {
+                return status;
+            }
+        }
+    })
+    .await
+    .expect("the drive reports the awaited sync state")
+}
