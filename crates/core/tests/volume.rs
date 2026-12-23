@@ -942,6 +942,129 @@ async fn cancelled_upload_is_requeued_and_resumes_without_duplicates() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pausing_an_in_flight_upload_keeps_local_bytes_and_resumes_after_reopen() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let data = pattern(6000);
+    let handle = fx.put_file("/paused.bin", &data).await;
+    let file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused.bin")
+        .unwrap();
+    fx.storage.set_latency(Duration::from_millis(100));
+    let volume = fx.vol.clone();
+    let upload = tokio::spawn(async move { volume.process_next().await });
+
+    wait_until(|| fx.storage.max_in_flight(Op::Put) > 0).await;
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused.bin", file.node, file.publication_id, true)
+            .unwrap()
+    );
+    let report = upload.await.unwrap().unwrap().unwrap();
+    assert_eq!(report.outcome, UploadOutcome::Superseded);
+    assert_eq!(fx.vol.active_upload_parts(), 0);
+    assert_eq!(fx.vol.read(handle, 0, data.len()).await.unwrap(), data);
+
+    fx.reopen();
+    let resumed_file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused.bin")
+        .unwrap();
+    assert_eq!(
+        resumed_file.state,
+        telefs_core::volume::UploadFileState::Paused
+    );
+    let reopened = fx.vol.open_file("/paused.bin").unwrap();
+    assert_eq!(fx.vol.read(reopened, 0, data.len()).await.unwrap(), data);
+    let puts_while_paused = fx.storage.calls(Op::Put);
+    assert!(fx.vol.run_uploads(2).await.unwrap().is_empty());
+    assert_eq!(fx.storage.calls(Op::Put), puts_while_paused);
+
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused.bin", file.node, file.publication_id, false)
+            .unwrap()
+    );
+    fx.upload_all().await;
+}
+
+#[tokio::test]
+async fn pausing_a_ram_staged_upload_survives_a_graceful_restart() {
+    let mut cfg = config(1000, 1 << 20);
+    cfg.memory_staging = true;
+    let mut fx = Fx::with_config(cfg);
+    let data = pattern(6000);
+    let handle = fx.put_file("/paused-ram.bin", &data).await;
+    let file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused-ram.bin")
+        .unwrap();
+
+    assert!(fx.vol.memory_staging_stats().0 > 0);
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused-ram.bin", file.node, file.publication_id, true)
+            .unwrap()
+    );
+    assert_eq!(fx.vol.read(handle, 0, data.len()).await.unwrap(), data);
+
+    fx.vol.persist_pending_writes_to_disk().unwrap();
+    fx.reopen();
+    let resumed_file = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == "/paused-ram.bin")
+        .unwrap();
+    assert_eq!(
+        resumed_file.state,
+        telefs_core::volume::UploadFileState::Paused
+    );
+    let reopened = fx.vol.open_file("/paused-ram.bin").unwrap();
+    assert_eq!(fx.vol.read(reopened, 0, data.len()).await.unwrap(), data);
+    assert!(fx.vol.run_uploads(2).await.unwrap().is_empty());
+
+    assert!(
+        fx.vol
+            .set_upload_paused("/paused-ram.bin", file.node, file.publication_id, false)
+            .unwrap()
+    );
+    fx.upload_all().await;
+}
+
+#[tokio::test]
+async fn pause_all_keeps_each_upload_out_of_the_claim_queue() {
+    let fx = Fx::new(1000, 1 << 20);
+    fx.put_file("/one.bin", &pattern(2000)).await;
+    fx.put_file("/two.bin", &pattern(3000)).await;
+
+    assert_eq!(fx.vol.pause_all_uploads().unwrap(), 2);
+    assert!(fx.vol.run_uploads(2).await.unwrap().is_empty());
+    assert!(
+        fx.vol
+            .upload_progress(0)
+            .unwrap()
+            .0
+            .iter()
+            .all(|file| file.state == telefs_core::volume::UploadFileState::Paused)
+    );
+}
+
 /// Regression (review 4901340564): cancellation while waiting for the upload slot must requeue
 /// the claimed job without waiting for the upload currently using that slot. (Uploads have
 /// their own slots, apart from reads: the holder is another file's upload.)
@@ -976,6 +1099,11 @@ async fn cancelled_upload_waiting_for_remote_slot_is_requeued_promptly() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        fx.storage.max_in_flight(Op::Put),
+        1,
+        "the byte budget must not admit another part past the count limit"
+    );
 
     token.cancel();
     // The worker must return while the other upload still holds the slot; the bound is only a
@@ -1094,7 +1222,8 @@ async fn live_files_are_never_purged() {
 async fn parts_shared_with_a_live_file_are_not_deleted_remotely() {
     let fx = Fx::new(1024, 1 << 20);
     fx.put_file("/a", &pattern(100)).await;
-    fx.put_file("/b", &pattern(100)).await;
+    // different bytes, so that /b first has a part of its own
+    fx.put_file("/b", &[7; 100]).await;
     fx.upload_all().await;
     let (a, b) = (fx.vol.stat("/a").unwrap().id, fx.vol.stat("/b").unwrap().id);
     // make b reference a's remote part, as a future copy-on-write copy would
@@ -2637,7 +2766,8 @@ async fn the_uploader_syncs_each_file_once_off_the_write_path() {
     let fx = Fx::new(1 << 20, 1 << 24);
     for i in 0..4 {
         let h = fx.vol.create(&format!("/f{i}")).unwrap();
-        fx.vol.write(h, 0, &pattern(1000)).await.unwrap();
+        // different bytes per file: identical ones would be one upload and three references
+        fx.vol.write(h, 0, &[i; 1000]).await.unwrap();
         fx.vol.close(h).unwrap();
     }
     let before = fx.vol.sync_counters();

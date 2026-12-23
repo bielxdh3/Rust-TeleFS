@@ -660,8 +660,10 @@ impl<S: RemoteStorage> Volume<S> {
                 (id as i64, target as i64, b.idx),
             )?;
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, seal_version)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged', ?8, ?9, ?10, ?11)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, seal_version, seal_node, content_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged', ?8, ?9, ?10, ?11, ?12,
+                         (SELECT content_hash FROM parts
+                          WHERE remote_ref = ?7 AND content_hash IS NOT NULL LIMIT 1))",
                 (
                     id as i64,
                     target as i64,
@@ -674,6 +676,7 @@ impl<S: RemoteStorage> Volume<S> {
                     &b.block_hashes,
                     b.overhead as i64,
                     b.seal as i64,
+                    b.node as i64,
                 ),
             )?;
             Ok(())

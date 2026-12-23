@@ -778,6 +778,9 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner
             .write_buffer_stats
             .add_permit_wait(permit_started.elapsed());
+        if node_cancel.is_cancelled() {
+            return Ok(Spilled::Superseded);
+        }
         // an earlier try under this identity may already have been accepted by the remote
         let earlier_try: bool = self.inner.db.with(|c| {
             Ok(c.query_row(
@@ -786,17 +789,37 @@ impl<S: RemoteStorage> Volume<S> {
                 |r| r.get(0),
             )?)
         })?;
-        let copy_source =
-            || self.part_reader(id, &node, &ent, &rv, &guard, epoch, (offset, len, bs), None);
-        let forwarded = match earlier_try {
-            true => None,
-            false => {
-                self.forwarded_part(&node, upload_id, (offset, len, bs), copy_source)
-                    .await?
+        // A copy of a file already on the drive: point at its part instead of sending it.
+        let reused = if !earlier_try && self.has_reuse_candidate(idx, offset, len, bs, overhead)? {
+            let (source, _) = self.part_reader(
+                id,
+                &node,
+                &ent,
+                &rv,
+                &guard,
+                epoch,
+                (offset, len, bs),
+                self.inner.cipher.as_ref().map(|cipher| CryptCtx {
+                    cipher: cipher.clone(),
+                    node: id,
+                    version: target,
+                    part: idx,
+                    upload_id,
+                }),
+            )?;
+            match source.drain() {
+                Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
+                Err(_) if lock(&guard).changed(epoch, offset, end) => {
+                    return Ok(Spilled::Superseded);
+                }
+                Err(e) => return Err(e.into()),
             }
+        } else {
+            None
         };
-        let (remote, h) = if let Some(forwarded) = forwarded {
-            forwarded
+        let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
+        let (remote, h, seal) = if let Some(source) = reused {
+            (source.remote, source.hashes, source.seal)
         } else {
             self.inner.db.tx_durable(|c| {
             c.execute(
@@ -862,13 +885,13 @@ impl<S: RemoteStorage> Volume<S> {
             if h.read != remote_len {
                 return Err(CoreError::Integrity("the part stream ended early".into()));
             }
-            (remote, h)
+            (remote, h, super::reuse::OWN_SEAL)
         };
         self.hook("spill.sent");
         // Record the part and, only if nothing changed it meanwhile, forget its blocks'
         // residency in one durable transaction; the bytes go afterwards.
         let st = lock(&guard);
-        let stale = st.changed(epoch, offset, end)
+        let mut stale = st.changed(epoch, offset, end)
             || !self.inner.cache.entry(id)?.is_some_and(|e| e.dirty)
             || self.inner.catalog.get(id).map(|n| n.version).ok() != Some(node.version);
         let size = self.inner.catalog.get(id).map_or(0, |n| n.size);
@@ -879,6 +902,7 @@ impl<S: RemoteStorage> Volume<S> {
             .map_or(self.inner.cfg.block_size, |e| e.res_block.max(1));
         let blocks: Vec<u64> = (offset / r..=(end - 1) / r).collect();
         self.inner.db.tx_durable(|c| {
+            stale = stale || (is_copy && !super::reuse::still_live(c, &remote)?);
             c.execute(
                 "UPDATE parts SET state = 'obsolete', obsolete_at = ?4
                  WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
@@ -887,8 +911,8 @@ impl<S: RemoteStorage> Volume<S> {
             let state = if stale { "obsolete" } else { "staged" };
             let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 (
                     id as i64,
                     target as i64,
@@ -902,6 +926,9 @@ impl<S: RemoteStorage> Volume<S> {
                     h.block_bytes(),
                     overhead as i64,
                     at,
+                    h.content.as_slice(),
+                    seal.0,
+                    seal.1,
                 ),
             )?;
             c.execute(

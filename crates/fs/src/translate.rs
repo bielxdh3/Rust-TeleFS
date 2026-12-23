@@ -85,8 +85,22 @@ pub fn is_dir(n: &Node) -> bool {
     n.kind == NodeKind::Dir
 }
 
+/// `(total, free)` bytes Windows is told for a drive of `capacity` holding `used` bytes of files.
+pub fn volume_space(capacity: u64, used: u64) -> (u64, u64) {
+    (capacity, capacity.saturating_sub(used))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn free_space_is_the_drive_size_minus_the_stored_files() {
+        assert_eq!(
+            super::volume_space(100 << 40, 3 << 40),
+            (100 << 40, 97 << 40)
+        );
+        assert_eq!(super::volume_space(1 << 30, 5 << 30), (1 << 30, 0));
+    }
+
     use super::*;
 
     #[test]

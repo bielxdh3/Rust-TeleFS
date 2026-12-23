@@ -363,17 +363,52 @@ impl Catalog {
         Self { db }
     }
 
+    /// Total size of the live files (confirmed or still pending upload), from a counter the
+    /// database keeps; it never walks the nodes.
+    pub fn used_bytes(&self) -> Result<u64> {
+        self.db.with(|c| {
+            let bytes: i64 =
+                c.query_row("SELECT bytes FROM usage WHERE id = 1", [], |r| r.get(0))?;
+            Ok(bytes as u64)
+        })
+    }
+
     pub fn get(&self, id: NodeId) -> Result<Node> {
-        self.db.with(|c| get(c, id))
+        self.db.read(|c| get(c, id))
+    }
+
+    /// Identity of a node that is the same on every PC sharing the drive (node ids are not).
+    pub fn uid(&self, id: NodeId) -> Result<String> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT uid FROM nodes WHERE id = ?1 AND deleted = 0",
+                [id as i64],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(CoreError::NotFound)
+        })
+    }
+
+    pub fn by_uid(&self, uid: &str) -> Result<Node> {
+        self.db.with(|c| {
+            c.query_row(
+                &format!("SELECT {COLS} FROM nodes WHERE uid = ?1 AND deleted = 0"),
+                [uid],
+                row_node,
+            )
+            .optional()?
+            .ok_or(CoreError::NotFound)
+        })
     }
 
     pub fn lookup(&self, parent: NodeId, name: &str) -> Result<Node> {
         self.db
-            .with(|c| find(c, parent, name)?.ok_or(CoreError::NotFound))
+            .read(|c| find(c, parent, name)?.ok_or(CoreError::NotFound))
     }
 
     pub fn resolve(&self, path: &VPath) -> Result<Node> {
-        self.db.with(|c| resolve(c, path))
+        self.db.read(|c| resolve(c, path))
     }
 
     /// Parent directory node and leaf name of a non-root path.
@@ -383,7 +418,7 @@ impl Catalog {
         };
         let parent = self
             .db
-            .with(|c| resolve(c, &parent).and_then(|p| dir(c, p.id)))?;
+            .read(|c| resolve(c, &parent).and_then(|p| dir(c, p.id)))?;
         Ok((parent, name.to_owned()))
     }
 
@@ -396,7 +431,7 @@ impl Catalog {
     }
 
     pub fn list(&self, dir_id: NodeId) -> Result<Vec<Node>> {
-        self.db.with(|c| {
+        self.db.read(|c| {
             dir(c, dir_id)?;
             let mut st = c.prepare(&format!(
                 "SELECT {COLS} FROM nodes WHERE parent = ?1 AND deleted = 0 ORDER BY name_key"

@@ -10,6 +10,9 @@
 use crate::error::{Action, TgError, classify};
 use crate::ranges::{self, BIG_FILE, PART_SIZE, plan_fetches};
 use crate::transport::{ChannelRef, ChannelRoute, DocRef, DocumentUpload, Message, Transport};
+use futures_util::StreamExt;
+use futures_util::future::BoxFuture;
+use futures_util::stream::FuturesUnordered;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -141,6 +144,8 @@ struct Inner<T> {
     channel: ChannelRef,
     cfg: StorageConfig,
     premium: AtomicBool,
+    /// See [`TelegramStorage::set_held`].
+    held: AtomicBool,
     docs: Mutex<HashMap<(MessageSource, i32), DocRef>>,
     routes: Mutex<Routing>,
     cancel: CancellationToken,
@@ -267,7 +272,10 @@ impl<T: Transport> Inner<T> {
                 let wait = Duration::from_secs(u64::from(secs));
                 st.floods += 1;
                 if wait > self.cfg.flood_cap || st.floods > self.cfg.max_floods {
-                    return Err(transient(format!("flood wait of {secs} s: {e}")));
+                    return Err(StorageError::transient_after(
+                        format!("flood wait of {secs} s: {e}"),
+                        wait.saturating_add(Duration::from_secs(1)),
+                    ));
                 }
                 // The wait is Telegram's, not work the operation can do faster. Giving up before it
                 // ends only spends the caller's attempts on refusals, so a wait that does not fit
@@ -554,18 +562,23 @@ impl<T: Transport> Inner<T> {
     }
 }
 
-async fn fetch_cell<T: Transport>(
+async fn fetch_cell_into<T: Transport>(
     inner: Arc<Inner<T>>,
     source: MessageSource,
     id: i32,
-    offset: u64,
-    limit: u64,
-) -> Result<Vec<u8>, StorageError> {
+    fetch: ranges::Fetch,
+    output: &mut [u8],
+) -> Result<(), StorageError> {
+    if output.len() != fetch.take {
+        return Err(permanent("download output slice has the wrong length"));
+    }
+    #[cfg(test)]
+    let _task = DownloadTaskProbe::begin();
     let (mut st, mut refreshed, mut migrations, mut reauths) = (Retry::default(), false, 0, 0);
     let mut doc = inner.doc_from(source, id).await?;
     let mut dc = None;
     // a getFile the server never answers is cut at this time and sent again, like the metadata calls
-    let timeout = crate::lanes::scaled_for_chunk(inner.cfg.call_timeout, limit as usize);
+    let timeout = crate::lanes::scaled_for_chunk(inner.cfg.call_timeout, fetch.limit as usize);
     loop {
         inner.check_deadline("get_file", &st)?;
         let limit_now = timeout.min(inner.cfg.operation_deadline - st.active);
@@ -573,7 +586,17 @@ async fn fetch_cell<T: Transport>(
         let response = tokio::select! {
             biased;
             () = inner.cancel.cancelled() => return Err(transient("cancelled")),
-            response = tokio::time::timeout(limit_now, inner.t.get_file(&doc, dc, offset, limit as u32)) => {
+            response = tokio::time::timeout(
+                limit_now,
+                inner.t.get_file_into(
+                    &doc,
+                    dc,
+                    fetch.offset,
+                    fetch.limit as u32,
+                    fetch.skip,
+                    output,
+                ),
+            ) => {
                 response.unwrap_or_else(|_| {
                     tracing::warn!("get_file got no answer within {limit_now:?}; sending it again");
                     inner.t.main_call_stalled();
@@ -583,7 +606,8 @@ async fn fetch_cell<T: Transport>(
         };
         st.active += started.elapsed();
         match response {
-            Ok(bytes) => return Ok(bytes),
+            Ok(copied) if copied == output.len() => return Ok(()),
+            Ok(_) => return Err(permanent("Telegram returned a short block")),
             Err(e) => match classify(&e) {
                 Action::FileMigrate(d) if migrations < 3 => {
                     migrations += 1;
@@ -609,6 +633,19 @@ async fn fetch_cell<T: Transport>(
             },
         }
     }
+}
+
+fn spawn_fetch<'a, T: Transport>(
+    tasks: &mut FuturesUnordered<BoxFuture<'a, Result<(), StorageError>>>,
+    inner: Arc<Inner<T>>,
+    source: MessageSource,
+    message: i32,
+    fetch: ranges::Fetch,
+    output: &'a mut [u8],
+) {
+    tasks.push(Box::pin(fetch_cell_into(
+        inner, source, message, fetch, output,
+    )));
 }
 
 async fn upload_part<T: Transport>(
@@ -695,6 +732,7 @@ impl<T: Transport> TelegramStorage<T> {
                 channel,
                 cfg,
                 premium: AtomicBool::new(false),
+                held: AtomicBool::new(false),
                 docs: Mutex::default(),
                 routes: Mutex::new(Routing {
                     folders: HashMap::new(),
@@ -793,6 +831,19 @@ impl<T: Transport> TelegramStorage<T> {
 
     /// Ask Telegram whether the account is premium (8000 parts instead of 4000).
     /// The answer only raises the part limit, so a probe with no answer gives up after one call
+    /// While held, every operation a mounted volume asks for fails as transient without a
+    /// Telegram request: for a drive mounted before its saved login is confirmed.
+    pub fn set_held(&self, held: bool) {
+        self.inner.held.store(held, Ordering::SeqCst);
+    }
+
+    fn check_held(&self) -> Result<(), StorageError> {
+        if self.inner.held.load(Ordering::SeqCst) {
+            return Err(transient("waiting for the saved login to be confirmed"));
+        }
+        Ok(())
+    }
+
     /// timeout and the default limit stays: the mount does not wait for it.
     pub async fn detect_premium(&self) -> Result<bool, TgError> {
         let limit = self.inner.cfg.call_timeout;
@@ -1002,36 +1053,35 @@ impl<T: Transport> TelegramStorage<T> {
         }
         let plan = plan_fetches(offset, len, doc.size);
         let parallelism = inner.cfg.download_parallelism.max(1);
-        let mut tasks = JoinSet::new();
-        let spawn_fetch = |tasks: &mut JoinSet<Result<(usize, Vec<u8>), StorageError>>,
-                           i: usize| {
-            let (inner, f) = (inner.clone(), plan[i]);
-            tasks.spawn(async move {
-                #[cfg(test)]
-                let _task = DownloadTaskProbe::begin();
-                let cell = fetch_cell(inner, source, message, f.offset, f.limit).await?;
-                if cell.len() < f.skip + f.take {
-                    return Err(permanent("Telegram returned a short block"));
-                }
-                Ok::<_, StorageError>((i, cell))
-            });
-        };
-        let mut next = 0;
-        while next < plan.len() && tasks.len() < parallelism {
-            spawn_fetch(&mut tasks, next);
-            next += 1;
-        }
         let mut output = vec![0; usize::try_from(len).map_err(|_| permanent("range too large"))?];
-        while let Some(done) = tasks.join_next().await {
-            let (i, cell) = done.map_err(|e| transient(e.to_string()))??;
-            let f = plan[i];
-            let start = (f.offset + f.skip as u64 - offset) as usize;
-            output[start..start + f.take].copy_from_slice(&cell[f.skip..f.skip + f.take]);
-            if next < plan.len() {
-                spawn_fetch(&mut tasks, next);
-                next += 1;
+        let mut output_slices = Vec::with_capacity(plan.len());
+        let mut remaining = output.as_mut_slice();
+        for fetch in &plan {
+            let (slice, tail) = remaining.split_at_mut(fetch.take);
+            output_slices.push(slice);
+            remaining = tail;
+        }
+        if !remaining.is_empty() {
+            return Err(permanent("download cells do not cover the requested range"));
+        }
+
+        let mut tasks = FuturesUnordered::<BoxFuture<'_, Result<(), StorageError>>>::new();
+        let mut fetches = plan.into_iter();
+        let mut slices = output_slices.into_iter();
+        for _ in 0..parallelism {
+            let (Some(fetch), Some(slice)) = (fetches.next(), slices.next()) else {
+                break;
+            };
+            spawn_fetch(&mut tasks, inner.clone(), source, message, fetch, slice);
+        }
+        while let Some(done) = tasks.next().await {
+            done?;
+            if let (Some(fetch), Some(slice)) = (fetches.next(), slices.next()) {
+                spawn_fetch(&mut tasks, inner.clone(), source, message, fetch, slice);
             }
         }
+        drop(tasks);
+        drop(slices);
         Ok(output)
     }
 
@@ -1181,6 +1231,10 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         self.inner.cfg.upload_parallelism.max(1)
     }
 
+    fn upload_chunk_size(&self) -> u64 {
+        PART_SIZE
+    }
+
     fn max_upload_chunk_window(&self) -> usize {
         crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT
     }
@@ -1220,6 +1274,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         len: u64,
         data: R,
     ) -> Result<RemoteRef, StorageError> {
+        self.check_held()?;
         let channel = self.route_for(namespace.as_deref());
         let (msg, _) = self
             .put_tagged_with_id(channel, "part", len, data, id)
@@ -1256,6 +1311,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     }
 
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        self.check_held()?;
         match self.search_part(id).await? {
             PartSearch::Found(remote) => Ok(Some(remote)),
             PartSearch::Absent(marker) => Err(transient(format!(
@@ -1266,6 +1322,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     }
 
     async fn settle_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
+        self.check_held()?;
         // A search can lag behind a publication, so an absence is searched for again over the same
         // growing waits as a duplicate publication (find_published) before it counts as absence.
         for lookup in 0..MARKER_LOOKUPS {
@@ -1290,6 +1347,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, StorageError> {
+        self.check_held()?;
         if let Some((channel, message)) = decode_ref(r) {
             if !self.allows(channel) {
                 return Err(permanent("the reference points to an unconfigured channel"));
@@ -1310,6 +1368,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
     }
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        self.check_held()?;
         let (channel, message) = self.own_message(r)?;
         if channel != self.inner.channel {
             return Ok(());

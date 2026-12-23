@@ -38,6 +38,29 @@ fn mkdir_create_lookup_list_stat() {
 }
 
 #[test]
+fn every_node_gets_its_own_uid_that_survives_a_rename() {
+    let (_d, cat, _) = setup();
+    let dir = cat.mkdir(ROOT_ID, "d").unwrap();
+    let f = cat.create(ROOT_ID, "f").unwrap();
+    let uid = cat.uid(f.id).unwrap();
+    assert_eq!(uid.len(), 32);
+    assert_ne!(uid, cat.uid(dir.id).unwrap());
+    // ids and creation times can match across PCs, so a new uid must not depend on them
+    let (_d2, other, _) = setup();
+    other.mkdir(ROOT_ID, "d").unwrap();
+    let twin = other.create(ROOT_ID, "f").unwrap();
+    assert_eq!(twin.id, f.id);
+    assert_ne!(other.uid(twin.id).unwrap(), uid);
+
+    cat.rename(f.id, dir.id, "g", false).unwrap();
+
+    assert_eq!(cat.uid(f.id).unwrap(), uid);
+    assert_eq!(cat.by_uid(&uid).unwrap().id, f.id);
+    cat.delete(f.id).unwrap();
+    assert_eq!(kind(cat.by_uid(&uid)), ErrorKind::NotFound);
+}
+
+#[test]
 fn names_collide_by_case_but_display_keeps_case() {
     let (_d, cat, _) = setup();
     cat.create(ROOT_ID, "Report.TXT").unwrap();
@@ -236,4 +259,29 @@ fn rename_reports_the_node_it_actually_replaced() {
     let c = cat.create(ROOT_ID, "c").unwrap();
     let (_, replaced) = cat.rename_replacing(c.id, ROOT_ID, "d", false).unwrap();
     assert_eq!(replaced, None);
+}
+
+#[test]
+fn used_bytes_follows_every_change_of_the_stored_files() {
+    let (_d, cat, db) = setup();
+    assert_eq!(cat.used_bytes().unwrap(), 0);
+    let docs = cat.mkdir(ROOT_ID, "Docs").unwrap();
+    let a = cat.create(docs.id, "a").unwrap();
+    let b = cat.create(docs.id, "b").unwrap();
+    cat.set_size(a.id, 700).unwrap();
+    cat.set_size(b.id, 5 << 40).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 700 + (5 << 40));
+    cat.set_size(a.id, 100).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 100 + (5 << 40));
+    cat.rename(a.id, docs.id, "b", true).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 100, "the replaced file is gone");
+    cat.delete(a.id).unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 0);
+    // The counter is read, not recomputed from the nodes.
+    db.with(|c| {
+        c.execute("UPDATE usage SET bytes = 42", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(cat.used_bytes().unwrap(), 42);
 }
