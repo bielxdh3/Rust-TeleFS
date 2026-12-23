@@ -5399,3 +5399,53 @@ async fn a_daily_sync_runs_at_its_time_and_catches_up_after_a_missed_one() {
     eventually("the missed run", || async { published() > ran }).await;
     fx.agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daily_sync_runs_once_when_the_local_hour_repeats() {
+    use std::sync::atomic::AtomicI64;
+    const DAY: i64 = 24 * 3600;
+    // local 01:00, one hour ahead of UTC
+    let time = Arc::new((AtomicI64::new(100 * DAY), AtomicI64::new(3600)));
+    let clock = time.clone();
+    let mut t = fast();
+    t.clock = telefs_agent::schedule::Clock::new(move || {
+        (
+            clock.0.load(Ordering::SeqCst),
+            clock.1.load(Ordering::SeqCst),
+        )
+    });
+    t.schedule_poll = Duration::from_millis(20);
+    let fx = fixture(t, true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"a").await;
+    settled(&fx.agent, &d.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SetSnapshotInterval {
+            drive: d.id.clone(),
+            interval_secs: 900,
+            daily_at: Some(90),
+        },
+    )
+    .await;
+    let published = || fx.transport.calls("send_document");
+    let quiet = || tokio::time::sleep(Duration::from_millis(300));
+    let before = published();
+
+    time.0.store(100 * DAY + 1801, Ordering::SeqCst); // first 01:30
+    eventually("the first 01:30", || async { published() > before }).await;
+    quiet().await;
+    let ran = published();
+
+    // the clock goes back an hour and shows 01:30 again
+    time.1.store(0, Ordering::SeqCst);
+    time.0.store(100 * DAY + 5401, Ordering::SeqCst);
+    quiet().await;
+    assert_eq!(published(), ran, "the repeated 01:30 is the same day's run");
+
+    time.0.store(101 * DAY + 5401, Ordering::SeqCst);
+    eventually("the next day's run", || async { published() > ran }).await;
+    fx.agent.shutdown().await;
+}

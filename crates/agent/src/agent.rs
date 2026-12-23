@@ -10,7 +10,7 @@ use crate::drive::{
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
-use crate::schedule::{Clock, latest_occurrence};
+use crate::schedule::{Clock, latest_occurrence_day};
 use crate::snapshots::{self, Ledger};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -258,9 +258,9 @@ impl Schedule {
 /// A failed daily run is tried again after this long.
 const DAILY_RETRY_SECS: i64 = 15 * 60;
 
-/// Holds the Unix time of the last daily run of a drive.
+/// Holds the local day whose daily run of a drive was last served.
 fn daily_run_file(drive_dir: &Path) -> PathBuf {
-    drive_dir.join("daily-sync")
+    drive_dir.join("daily-sync-day")
 }
 
 impl<T: Transport> Drive<T> {
@@ -1631,11 +1631,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             ));
         }
         // A new daily time counts from now: nothing before it was missed.
-        if daily_at.is_some() {
+        if let Some(at) = daily_at {
             let dir = self.paths.drive_dir(id);
-            let now = self.timings.clock.now().0.to_string();
+            let now = self.timings.clock.now();
+            let served = latest_occurrence_day(now.0, now.1, at).to_string();
             std::fs::create_dir_all(&dir)
-                .and_then(|()| std::fs::write(daily_run_file(&dir), now))
+                .and_then(|()| std::fs::write(daily_run_file(&dir), served))
                 .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         }
         let previous = {
@@ -2189,18 +2190,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         () = tokio::time::sleep(wait) => {}
                     }
                     let now = clock.now();
+                    let mut day = 0;
                     if let Some(at) = current.daily_at {
+                        day = latest_occurrence_day(now.0, now.1, at);
                         let last = std::fs::read_to_string(&last_run_file)
                             .ok()
                             .and_then(|text| text.trim().parse::<i64>().ok());
                         let Some(last) = last else {
                             // no history to have missed: count from now
-                            if let Err(e) = std::fs::write(&last_run_file, now.0.to_string()) {
+                            if let Err(e) = std::fs::write(&last_run_file, day.to_string()) {
                                 tracing::warn!("daily sync of {id_s}: {e}");
                             }
                             continue;
                         };
-                        if now.0 < retry_after || last >= latest_occurrence(now.0, now.1, at) {
+                        if now.0 < retry_after || last >= day {
                             continue;
                         }
                         retry_after = now.0 + DAILY_RETRY_SECS;
@@ -2230,7 +2233,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     };
                     if done
                         && current.daily_at.is_some()
-                        && let Err(e) = std::fs::write(&last_run_file, now.0.to_string())
+                        && let Err(e) = std::fs::write(&last_run_file, day.to_string())
                     {
                         tracing::warn!("daily sync of {id_s}: {e}");
                     }

@@ -15,6 +15,12 @@ pub fn latest_occurrence(now: i64, offset: i64, minute_of_day: u16) -> i64 {
     latest - offset
 }
 
+/// The local calendar day (days since 1970) of that occurrence. A run is recorded by day, so the
+/// hour repeated when daylight saving ends does not run it again.
+pub fn latest_occurrence_day(now: i64, offset: i64, minute_of_day: u16) -> i64 {
+    (latest_occurrence(now, offset, minute_of_day) + offset).div_euclid(DAY)
+}
+
 /// `(Unix seconds, local offset in seconds)`; tests substitute their own.
 #[derive(Clone)]
 pub struct Clock(Arc<dyn Fn() -> (i64, i64) + Send + Sync>);
