@@ -460,6 +460,8 @@ struct Running<T: Transport> {
     /// Given to the storage; fired only after the final flush (cancelling it earlier would refuse the flush).
     storage_cancel: Option<CancellationToken>,
     tasks: Vec<JoinHandle<()>>,
+    /// Uploads the RAM-only edits of a drive whose unmount was refused, until nothing is left.
+    drain: Option<(CancellationToken, JoinHandle<()>)>,
     /// Set while the drive was mounted from local data before Telegram confirmed the login:
     /// its background work has not started, and this is what starts it.
     provisional: Option<SnapCtx<T>>,
@@ -1502,6 +1504,23 @@ fn validate_cache_location(path: Option<&str>) -> Result<(), ErrorBody> {
     Ok(())
 }
 
+/// Upload passes until no RAM-only edit is left or `token` is cancelled. Paused and failed
+/// files stay as they are (a later resume or retry is picked up by the next pass).
+async fn keep_uploading<T: Transport>(volume: Vol<T>, token: CancellationToken) {
+    while !token.is_cancelled() {
+        if let Err(e) = volume.run_uploads_cancellable(UPLOAD_JOBS, &token).await {
+            tracing::warn!("uploads after a refused unmount: {e}");
+        }
+        if matches!(volume.ram_only_uploads(), Ok((0, _))) {
+            return;
+        }
+        tokio::select! {
+            () = token.cancelled() => return,
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
 /// A preload pass runs once per this many ticks (one minute in production).
 const PREVIEW_EVERY_TICKS: u32 = 12;
 
@@ -1606,6 +1625,7 @@ impl<T: Transport> Running<T> {
             cancel: None,
             storage_cancel: None,
             tasks: Vec::new(),
+            drain: None,
             provisional: None,
             remote: None,
             last_error: None,
@@ -3452,6 +3472,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 tracing::warn!("a background task did not stop in time; still in progress");
                 run.tasks.push(t);
                 run.tasks.extend(tasks);
+                // Those tasks were told to end, and the drive stays up with edits that only an
+                // upload can save.
+                if run.ram_buffer
+                    && run.provisional.is_none()
+                    && run
+                        .drain
+                        .as_ref()
+                        .is_none_or(|(_, task)| task.is_finished())
+                    && let Some(vol) = run.volume.clone()
+                {
+                    let token = CancellationToken::new();
+                    let task = tokio::spawn(keep_uploading(vol, token.clone()));
+                    run.drain = Some((token, task));
+                }
                 return Stop::InProgress;
             }
         }
@@ -3482,7 +3516,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             }
         }
-        if let Some(vol) = run.volume.as_ref() {
+        if let Some(vol) = run.volume.clone() {
             let upload_budget = deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(500));
@@ -3500,26 +3534,43 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 if let Err(e) = vol.retry_failed() {
                     tracing::warn!("could not retry the failed uploads: {e}");
                 }
+                // The uploader of an earlier refused stop is still at work: wait on that one.
+                let (token, drain) = match run.drain.take() {
+                    Some(running) if !running.1.is_finished() => running,
+                    _ => {
+                        let token = CancellationToken::new();
+                        let task = tokio::spawn(keep_uploading(vol.clone(), token.clone()));
+                        (token, task)
+                    }
+                };
+                // Done waiting once nothing is left that an upload alone can move.
+                let settled = async {
+                    while !drain.is_finished()
+                        && !matches!(vol.ram_only_uploads(), Ok((all, stuck)) if all == stuck)
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                };
                 let budget = deadline.saturating_duration_since(Instant::now());
-                let token = CancellationToken::new();
-                let drain_vol = vol.clone();
-                let drain_token = token.clone();
-                let mut drain = tokio::spawn(async move {
-                    let _ = drain_vol
-                        .run_uploads_cancellable(UPLOAD_JOBS, &drain_token)
-                        .await;
-                });
-                let mut kept = None;
-                if tokio::time::timeout(budget, &mut drain).await.is_err() {
-                    token.cancel();
-                    kept = Some(drain);
-                }
+                let _ = tokio::time::timeout(budget, settled).await;
                 // Unknown is treated as unsaved: the stop must never drop edits it cannot see.
                 // Uploads already saved on disk wait there for the next start.
                 let unsaved = !matches!(vol.ram_only_uploads(), Ok((0, _)))
                     || vol.persist_pending_writes_to_disk().is_err();
-                if let Some(drain) = kept {
-                    run.tasks.push(drain);
+                // A refused stop leaves the uploader running: the user was told to keep TeleFS
+                // open until the edits are uploaded. Not before the login is confirmed, when
+                // the storage sends nothing and every try would only use up an attempt.
+                if unsaved && run.provisional.is_none() {
+                    run.drain = Some((token, drain));
+                } else {
+                    // Let the pass end, so a stopped drive does not keep its catalog open.
+                    let mut drain = drain;
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if tokio::time::timeout(left, &mut drain).await.is_err() {
+                        token.cancel();
+                        // kept and awaited by the next stop: dropping it mid-job leaves it claimed
+                        run.tasks.push(drain);
+                    }
                 }
                 if unsaved {
                     let message = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.".to_owned();
