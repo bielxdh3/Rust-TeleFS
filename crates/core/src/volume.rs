@@ -2274,9 +2274,11 @@ impl<S: RemoteStorage> Volume<S> {
         self.reconcile_pending_attempts(limit.max(1)).await?;
         // a bundle nobody will send again still has to be found, to collect its document
         if let Ok(_alone) = self.inner.bundling.try_lock() {
-            match self.settle_bundles().await {
-                Err(CoreError::Storage(e)) if e.transient => {}
-                other => other?,
+            match tokio::time::timeout(ATTEMPT_BUDGET, self.settle_bundles()).await {
+                // no answer in time: a later pass asks again
+                Err(_) => {}
+                Ok(Err(CoreError::Storage(e))) if e.transient => {}
+                Ok(other) => other?,
             }
         }
         let todo: Vec<RemoteRef> = self.inner.db.with(|c| {

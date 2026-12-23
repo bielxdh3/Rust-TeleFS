@@ -5,10 +5,12 @@ mod common;
 use common::*;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use telefs_core::crypto::create_key;
 use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
 use telefs_core::volume::{UploadOutcome, Volume};
 use tokio::io::AsyncRead;
+use tokio_util::sync::CancellationToken;
 
 const MIB: u64 = 1 << 20;
 
@@ -450,4 +452,161 @@ async fn a_bundle_send_that_never_answers_is_given_up() {
         fx.vol.stats().unwrap().queue.pending_bytes + fx.vol.stats().unwrap().queue.failed_bytes
             > 0
     );
+}
+
+async fn put_three<S: RemoteStorage>(vol: &Volume<S>) {
+    for (path, byte, len) in THREE {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, &vec![byte; len]).await.unwrap();
+        vol.close(h).unwrap();
+    }
+}
+
+/// A worker cancelled while another bundle is on its way gives up at once and gives its job back.
+#[tokio::test]
+async fn a_cancelled_bundle_worker_returns_and_leaves_no_job_claimed() {
+    let fx = bundling(&THREE).await;
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let first = tokio::spawn(async move { vol.run_uploads(1).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 1).await;
+    fx.put_file("/late", &[4; 100]).await;
+
+    let cancel = CancellationToken::new();
+    let (vol, token) = (fx.vol.clone(), cancel.clone());
+    let second = tokio::spawn(async move { vol.run_uploads_cancellable(1, &token).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("the cancelled worker waited for the other bundle")
+        .unwrap()
+        .unwrap();
+
+    fx.storage.open_gate(Op::Put);
+    first.await.unwrap().unwrap();
+    fx.vol.run_uploads(1).await.unwrap();
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+}
+
+/// Refuses the first send and never answers a lookup.
+#[derive(Default)]
+struct SilentLookup {
+    inner: MemoryStorage,
+    asked: AtomicBool,
+}
+
+impl RemoteStorage for SilentLookup {
+    fn same_destination(&self, _a: Option<&str>, _b: Option<&str>) -> bool {
+        true
+    }
+
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, telefs_core::error::StorageError> {
+        self.inner.put_part(len, data).await
+    }
+
+    async fn resolve_part_upload(
+        &self,
+        _id: UploadId,
+    ) -> Result<Option<RemoteRef>, telefs_core::error::StorageError> {
+        self.asked.store(true, Ordering::SeqCst);
+        std::future::pending().await
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, telefs_core::error::StorageError> {
+        self.inner.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, r: &RemoteRef) -> Result<(), telefs_core::error::StorageError> {
+        self.inner.delete(r).await
+    }
+}
+
+/// A volume with a journaled bundle whose lookup will never answer.
+async fn with_a_silent_lookup(dir: &std::path::Path) -> (Volume<SilentLookup>, Arc<SilentLookup>) {
+    let storage = Arc::new(SilentLookup::default());
+    let vol = Volume::open(dir, storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    storage.inner.fail_next(Op::Put, 1, Fault::Transient);
+    put_three(&vol).await;
+    (vol, storage)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bundle_lookup_that_never_answers_is_given_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vol, _) = with_a_silent_lookup(dir.path()).await;
+    let budget = telefs_core::queue::ATTEMPT_BUDGET;
+
+    tokio::time::timeout(budget * 40, vol.run_uploads(1))
+        .await
+        .expect("the lookup was never given up")
+        .unwrap();
+
+    assert!(vol.stats().unwrap().queue.failed > 0);
+}
+
+#[tokio::test]
+async fn cancelling_stops_waiting_for_a_bundle_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vol, storage) = with_a_silent_lookup(dir.path()).await;
+    let cancel = CancellationToken::new();
+    let (worker, token) = (vol.clone(), cancel.clone());
+    let run = tokio::spawn(async move { worker.run_uploads_cancellable(1, &token).await });
+    wait_until(|| storage.asked.load(Ordering::SeqCst)).await;
+    cancel.cancel();
+
+    tokio::time::timeout(Duration::from_secs(5), run)
+        .await
+        .expect("the cancelled worker waited for the lookup")
+        .unwrap()
+        .unwrap();
+    // nothing stayed claimed: the queue still holds all three
+    assert_eq!(vol.stats().unwrap().queue.queued, 3);
+}
+
+/// Each sealed member is longer than its plaintext: the document must still fit the remote.
+#[tokio::test]
+async fn an_encrypted_bundle_stays_within_the_largest_part() {
+    const MAX: u64 = 64 << 10;
+    let keys = telefs_core::crypto::MemoryKeyStore::new();
+    let kdf = telefs_core::crypto::KdfParams {
+        memory_kib: 8,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let key = create_key(&keys, "password1", kdf).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(MemoryStorage::new());
+    storage.set_max_part_size(MAX);
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.block_size = 4096;
+    let vol = Volume::open_encrypted(dir.path(), storage, cfg, &key).unwrap();
+    vol.set_bundle_limit(MIB);
+    for i in 0..200 {
+        let h = vol.create(&format!("/f{i}")).unwrap();
+        vol.write(h, 0, &[7; 1000]).await.unwrap();
+        vol.close(h).unwrap();
+    }
+
+    vol.run_uploads(1).await.unwrap();
+
+    let db = rusqlite::Connection::open(dir.path().join("catalog.db")).unwrap();
+    let largest: i64 = db
+        .query_row(
+            "SELECT MAX(ref_offset + len + overhead) FROM parts",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(largest as u64 <= MAX, "a document of {largest} bytes");
 }

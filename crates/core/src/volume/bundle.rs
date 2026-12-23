@@ -31,6 +31,45 @@ struct Member {
     _uploading: tokio::sync::OwnedMutexGuard<()>,
 }
 
+/// The jobs a bundle worker has claimed and not ended. They are given back when it stops early,
+/// is cancelled or its future is dropped.
+struct Claims<'a> {
+    queue: &'a Queue,
+    open: Vec<NodeId>,
+}
+
+impl Claims<'_> {
+    fn end(&mut self, id: NodeId) {
+        self.open.retain(|open| *open != id);
+    }
+}
+
+impl Drop for Claims<'_> {
+    fn drop(&mut self) {
+        for &id in &self.open {
+            // settling may have ended the job already
+            if matches!(self.queue.job(id), Ok(Some(j)) if j.state == JobState::Uploading)
+                && let Err(e) = self.queue.requeue(id)
+            {
+                tracing::warn!("could not give back the upload job of node {id}: {e}");
+            }
+        }
+    }
+}
+
+/// What a worker found to do once it holds the bundle lock.
+enum Gathered<'a> {
+    Nothing,
+    /// One file, for the ordinary path.
+    Alone(NodeId),
+    Send {
+        namespace: Option<String>,
+        members: Vec<Member>,
+        data: Vec<u8>,
+        _lock: tokio::sync::MutexGuard<'a, ()>,
+    },
+}
+
 enum Prepared {
     /// Read into the bundle.
     Member(Member),
@@ -80,9 +119,70 @@ impl<S: RemoteStorage> Volume<S> {
         first: NodeId,
         token: &CancellationToken,
     ) -> Result<Vec<UploadReport>> {
-        let alone = self.inner.bundling.lock().await;
+        let mut claims = Claims {
+            queue: &self.inner.queue,
+            open: vec![first],
+        };
+        let mut reports = Vec::new();
+        // waiting for the lock, the remote's answer and the reads: all can be given up
+        let gathered = tokio::select! {
+            biased;
+            () = token.cancelled() => None,
+            gathered = tokio::time::timeout(
+                ATTEMPT_BUDGET,
+                self.gather_bundle(first, &mut claims, &mut reports),
+            ) => Some(gathered),
+        };
+        let gathered = match gathered {
+            None => {
+                reports.extend(claims.open.iter().map(|&node| UploadReport {
+                    node,
+                    outcome: UploadOutcome::Cancelled,
+                }));
+                return Ok(reports);
+            }
+            Some(Err(_)) => {
+                for id in std::mem::take(&mut claims.open) {
+                    let late = StorageError::transient("bundle upload exceeded its time budget");
+                    reports.push(self.finish_attempt(id, Err(late.into()))?);
+                }
+                return Ok(reports);
+            }
+            Some(Ok(gathered)) => gathered?,
+        };
+        match gathered {
+            Gathered::Nothing => {}
+            Gathered::Alone(id) => {
+                claims.end(id);
+                reports.push(self.upload_claimed(id, token).await?);
+            }
+            Gathered::Send {
+                namespace,
+                members,
+                data,
+                _lock,
+            } => {
+                self.send_bundle(namespace, members, data, token, &mut reports)
+                    .await?;
+                claims.open.clear();
+            }
+        }
+        let _ = self.inner.cache.flush_counters();
+        Ok(reports)
+    }
+
+    /// Settle what was journaled, then claim and read the files that go with `first`.
+    async fn gather_bundle(
+        &self,
+        first: NodeId,
+        claims: &mut Claims<'_>,
+        reports: &mut Vec<UploadReport>,
+    ) -> Result<Gathered<'_>> {
+        let lock = self.inner.bundling.lock().await;
         if let Err(e) = self.settle_bundles().await {
-            return Ok(vec![self.finish_attempt(first, Err(e))?]);
+            claims.end(first);
+            reports.push(self.finish_attempt(first, Err(e))?);
+            return Ok(Gathered::Nothing);
         }
         // settling may have adopted this very file
         if self
@@ -91,20 +191,24 @@ impl<S: RemoteStorage> Volume<S> {
             .job(first)?
             .is_some_and(|j| j.state != JobState::Uploading)
         {
-            return Ok(vec![UploadReport {
+            claims.end(first);
+            reports.push(UploadReport {
                 node: first,
                 outcome: UploadOutcome::Confirmed,
-            }]);
+            });
+            return Ok(Gathered::Nothing);
         }
-        let room = self.part_geometry().2;
+        let (overhead, block_size, room) = self.part_geometry();
+        // what the remote receives is longer than the files when they are sealed
+        let stored = |len: u64| len + len.div_ceil(block_size) * overhead;
+        let largest = self.inner.storage.max_part_size();
         let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
         let namespace = upload_namespace(&self.inner.catalog, &self.inner.catalog.get(first)?)?;
-        let mut reports = Vec::new();
         let mut members: Vec<Member> = Vec::new();
         let (mut data, mut plain) = (Vec::new(), 0);
         let others = self.inner.queue.due_small(limit, CANDIDATES)?;
         for id in std::iter::once(first).chain(others.into_iter().filter(|id| *id != first)) {
-            if members.len() == MAX_MEMBERS || token.is_cancelled() {
+            if members.len() == MAX_MEMBERS {
                 break;
             }
             if id != first {
@@ -114,6 +218,7 @@ impl<S: RemoteStorage> Volume<S> {
                     Err(e) => return Err(e),
                 };
                 if plain + node.size > room
+                    || data.len() as u64 + stored(node.size) > largest
                     || !self.inner.storage.same_destination(
                         namespace.as_deref(),
                         upload_namespace(&self.inner.catalog, &node)?.as_deref(),
@@ -122,35 +227,39 @@ impl<S: RemoteStorage> Volume<S> {
                 {
                     continue;
                 }
+                claims.open.push(id);
             }
             match self.prepare_member(id, &mut data).await {
                 Ok(Prepared::Member(member)) => {
                     plain += member.len;
                     members.push(member);
                 }
-                Ok(Prepared::Done(outcome)) => reports.push(UploadReport { node: id, outcome }),
-                Ok(Prepared::Alone) if id == first => {
-                    drop(alone);
-                    return Ok(vec![self.upload_claimed(id, token).await?]);
+                Ok(Prepared::Done(outcome)) => {
+                    claims.end(id);
+                    reports.push(UploadReport { node: id, outcome });
                 }
-                Ok(Prepared::Alone) => self.inner.queue.requeue(id)?,
-                Err(e) => reports.push(self.finish_attempt(id, Err(e))?),
+                Ok(Prepared::Alone) if id == first => return Ok(Gathered::Alone(id)),
+                Ok(Prepared::Alone) => {
+                    claims.end(id);
+                    self.inner.queue.requeue(id)?;
+                }
+                Err(e) => {
+                    claims.end(id);
+                    reports.push(self.finish_attempt(id, Err(e))?);
+                }
             }
         }
-        // a lone file goes the ordinary way
-        if let [member] = members.as_slice() {
-            let id = member.node;
-            drop(members);
-            drop(alone);
-            reports.push(self.upload_claimed(id, token).await?);
-            return Ok(reports);
-        }
-        if !members.is_empty() {
-            self.send_bundle(namespace, members, data, token, &mut reports)
-                .await?;
-        }
-        let _ = self.inner.cache.flush_counters();
-        Ok(reports)
+        Ok(match members.as_slice() {
+            [] => Gathered::Nothing,
+            // a lone file goes the ordinary way
+            [member] => Gathered::Alone(member.node),
+            _ => Gathered::Send {
+                namespace,
+                members,
+                data,
+                _lock: lock,
+            },
+        })
     }
 
     /// Append the stored bytes of a claimed small file to `data`.
