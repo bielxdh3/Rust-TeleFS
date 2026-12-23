@@ -13,6 +13,8 @@ pub(super) struct SourcePart {
     pub remote: RemoteRef,
     pub hashes: PartHashes,
     pub seal: (i64, i64),
+    /// Not 0 when the original is a member of a bundle.
+    pub ref_offset: i64,
 }
 
 /// The published part may have been dropped between the match and the record of the reference.
@@ -41,7 +43,7 @@ impl<S: RemoteStorage> Volume<S> {
         match self
             .inner
             .storage
-            .forward_part(namespace, &source.remote, upload_id)
+            .forward_part(namespace, &source.remote, source.hashes.read, upload_id)
             .await
         {
             Ok(None) => Ok((Some(source), true)),
@@ -102,7 +104,8 @@ impl<S: RemoteStorage> Volume<S> {
                 &format!(
                     "SELECT remote_ref, hash, block_hashes,
                             CASE WHEN seal_node < 0 THEN node ELSE seal_node END,
-                            CASE WHEN seal_version < 0 THEN version ELSE seal_version END
+                            CASE WHEN seal_version < 0 THEN version ELSE seal_version END,
+                            ref_offset
                      FROM parts WHERE {SAME_PLACE}
                        AND COALESCE(content_hash, CASE WHEN overhead = 0 THEN hash END) = ?6
                      LIMIT 1"
@@ -126,6 +129,7 @@ impl<S: RemoteStorage> Volume<S> {
                             read: len + len.div_ceil(block_size) * overhead,
                         },
                         seal: (r.get(3)?, r.get(4)?),
+                        ref_offset: r.get(5)?,
                     })
                 },
             )

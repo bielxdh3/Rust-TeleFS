@@ -1216,6 +1216,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     shutting_down: CancellationToken,
     request_gate: Arc<RequestGate>,
     /// Ensures an older QR task has stopped before another auth flow changes the state.
+    /// See [`Agent::set_bundle_limit`].
+    bundle_limit: std::sync::atomic::AtomicU64,
     auth_transition: AsyncMutex<()>,
     /// Auth requests waiting for `auth_transition`: an unanswered session check gives way to them.
     auth_waiting: watch::Sender<usize>,
@@ -1605,6 +1607,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             shutting_down: CancellationToken::new(),
             session_pending: std::sync::atomic::AtomicBool::new(true),
             request_gate: Arc::new(RequestGate::new()),
+            bundle_limit: std::sync::atomic::AtomicU64::new(0),
             auth_transition: AsyncMutex::new(()),
             auth_waiting: watch::Sender::new(0),
             ending: AtomicUsize::new(0),
@@ -1752,6 +1755,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 );
             }
         });
+    }
+
+    /// Upload files of up to `limit` bytes together, many in one document, on drives mounted
+    /// from now on. Off (0) unless set: see `docs/small-file-bundling.md`.
+    pub fn set_bundle_limit(&self, limit: u64) {
+        self.bundle_limit
+            .store(limit, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fired when a `Shutdown` request arrives; the process should then call [`Agent::shutdown`].
@@ -2660,7 +2670,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if run.removed {
             return Err(err(ErrorCode::NotFound, "no such drive"));
         }
-        if run.unmounting.is_some() {
+        // A stop that timed out may also leave the drive mounted with its tasks already told to
+        // end (the token is taken): that drive would upload nothing.
+        if run.unmounting.is_some() || (run.mount.is_some() && run.cancel.is_none()) {
             return Err(err(
                 ErrorCode::Conflict,
                 "the previous unmount is still in progress; unmount again to wait for it",
@@ -2818,6 +2830,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume
             .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
             .map_err(core_err)?;
+        volume.set_bundle_limit(self.bundle_limit.load(std::sync::atomic::Ordering::SeqCst));
         // An edit held in RAM could be stranded there by a rejected login.
         volume.set_write_blocked(local_startup_mount && ram_buffer);
         // nothing is asked of Telegram for a drive until its login is confirmed

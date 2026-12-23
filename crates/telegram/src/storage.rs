@@ -1267,6 +1267,10 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         self.put_part_with_id_to(None, id, len, data).await
     }
 
+    fn same_destination(&self, a: Option<&str>, b: Option<&str>) -> bool {
+        self.route_for(a) == self.route_for(b)
+    }
+
     async fn put_part_with_id_to<R: AsyncRead + Send + Unpin>(
         &self,
         namespace: Option<String>,
@@ -1286,6 +1290,7 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         &self,
         namespace: Option<String>,
         source: &RemoteRef,
+        len: u64,
         id: UploadId,
     ) -> Result<Option<RemoteRef>, StorageError> {
         let Some((from, message)) = decode_ref(source) else {
@@ -1294,6 +1299,15 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         let to = self.route_for(namespace.as_deref());
         if to == from || !self.allows(from) {
             return Ok(None);
+        }
+        let held = self
+            .inner
+            .doc_from(MessageSource::Channel(from), message)
+            .await?;
+        if held.size != len {
+            return Err(permanent(format!(
+                "message {message} holds more than this part"
+            )));
         }
         // not the random id of an upload: the same part may still be uploaded after a failure
         let mut random = [0; 8];

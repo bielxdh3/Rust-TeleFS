@@ -1084,3 +1084,50 @@ async fn a_copy_into_a_routed_folder_is_forwarded_to_its_channel() {
     assert_eq!(vol.read(h, 0, data.len()).await.unwrap(), data);
     assert!(t.calls("get_file") > gets, "read back from the channel");
 }
+
+/// A bundle holds several files in one document: forwarding it would hand the folder's channel
+/// the other files too.
+#[tokio::test]
+async fn a_copy_of_a_bundled_file_is_not_forwarded_with_its_neighbours() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    let primary = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let shared = t.seed_channel("Shared", "mapped").channel;
+    let storage = Arc::new(TelegramStorage::new(
+        t.clone(),
+        primary,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    ));
+    let vol = Volume::open(&dir.path().join("vol"), storage.clone(), cfg()).unwrap();
+    vol.set_bundle_limit(1 << 20);
+    vol.mkdir("/Shared").unwrap();
+    storage.configure_routes(
+        &std::collections::BTreeMap::from([(
+            "Shared".to_owned(),
+            telefs_telegram::transport::ChannelRoute {
+                dialog_id: shared.id,
+                channel: shared,
+                node_id: Some(vol.stat("/Shared").unwrap().id),
+            },
+        )]),
+        &[shared],
+    );
+    let put = async |path: &str, data: &[u8]| {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, data).await.unwrap();
+        vol.close(h).unwrap();
+    };
+    let (mine, private) = (pattern(3000), vec![0xAB; 5000]);
+    put("/mine.bin", &mine).await;
+    put("/private.bin", &private).await;
+    vol.run_uploads(1).await.unwrap();
+    assert_eq!(t.message_ids(primary.id).len(), 1, "one bundle for both");
+
+    put("/Shared/copy.bin", &mine).await;
+    vol.run_uploads(1).await.unwrap();
+
+    let sent = t.message_ids(shared.id);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(t.document_bytes(shared.id, sent[0]), Some(mine));
+}

@@ -126,6 +126,14 @@ const CLAIM_NEXT: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at
                    AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
                    ORDER BY j.next_attempt_at, j.node LIMIT 1)
      RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)";
+/// [`CLAIM_NEXT`] for a worker that leaves files of `?3` bytes or less to another one.
+const CLAIM_ABOVE: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
+     WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
+                   AND j.paused = 0 AND j.next_attempt_at <= ?1
+                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
+                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) > ?3
+                   ORDER BY j.next_attempt_at, j.node LIMIT 1)
+     RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)";
 
 impl Queue {
     pub fn new(db: Db, cfg: QueueConfig) -> Self {
@@ -374,13 +382,56 @@ impl Queue {
     /// Like [`Queue::claim_next`], passing over files larger than `max_size` bytes. Also returns
     /// the size of the claimed file.
     pub(crate) fn claim_next_up_to(&self, max_size: u64) -> Result<Option<(NodeId, u64)>> {
+        self.claim_next_between(None, max_size)
+    }
+
+    /// [`Queue::claim_next_up_to`], also passing over files of `above` bytes or less.
+    pub(crate) fn claim_next_between(
+        &self,
+        above: Option<u64>,
+        max_size: u64,
+    ) -> Result<Option<(NodeId, u64)>> {
+        let above = above.map(|a| i64::try_from(a).unwrap_or(i64::MAX));
         let now = now_ms();
         let max_size = i64::try_from(max_size).unwrap_or(i64::MAX);
         self.db.tx(|c| {
-            Ok(c.query_row(CLAIM_NEXT, [now, max_size], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
-            })
+            let claimed =
+                |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64));
+            Ok(match above {
+                Some(above) => c.query_row(CLAIM_ABOVE, [now, max_size, above], claimed),
+                None => c.query_row(CLAIM_NEXT, [now, max_size], claimed),
+            }
             .optional()?)
+        })
+    }
+
+    /// Due jobs of files of 1 to `max_size` bytes, in claim order.
+    pub(crate) fn due_small(&self, max_size: u64, limit: usize) -> Result<Vec<NodeId>> {
+        let max_size = i64::try_from(max_size).unwrap_or(i64::MAX);
+        self.db.with(|c| {
+            let mut st = c.prepare(
+                "SELECT j.node FROM upload_jobs j JOIN nodes n ON n.id = j.node
+                 WHERE j.state = 'queued' AND j.blocked = 0 AND j.paused = 0
+                   AND j.next_attempt_at <= ?1 AND n.deleted = 0 AND n.size BETWEEN 1 AND ?2
+                 ORDER BY j.next_attempt_at, j.node LIMIT ?3",
+            )?;
+            let rows = st.query_map((now_ms(), max_size, limit as i64), |r| r.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|n| n as u64)
+                .collect())
+        })
+    }
+
+    /// Take one particular queued job; `false` when it is no longer free to take.
+    pub(crate) fn claim(&self, node: NodeId) -> Result<bool> {
+        self.db.tx(|c| {
+            Ok(c.execute(
+                "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
+                 WHERE node = ?2 AND state = 'queued' AND blocked = 0 AND paused = 0",
+                (now_ms(), node as i64),
+            )? > 0)
         })
     }
 

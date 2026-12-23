@@ -7311,3 +7311,68 @@ async fn a_private_channel_created_later_shows_up_as_a_folder() {
     assert!(fx.transport.about_of(phone.channel.id).is_some());
     fx.agent.shutdown().await;
 }
+
+/// A mounted drive packs the small files that pile up while an upload is under way.
+#[tokio::test]
+async fn a_mounted_drive_uploads_waiting_small_files_together() {
+    let fx = fixture(fast(), true).await;
+    fx.agent.set_bundle_limit(1 << 20);
+    let drive = add(&fx.agent, "small files", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    fx.transport.close_gate("send_document");
+
+    write_file(&volume, "/first.txt", b"first").await;
+    eventually("the first file to reach Telegram", || async {
+        fx.transport.in_flight("send_document") >= 1
+    })
+    .await;
+    for i in 0..40 {
+        write_file(&volume, &format!("/small-{i}.txt"), b"tiny").await;
+    }
+    fx.transport.open_gate("send_document");
+    settled(&fx.agent, &drive.id).await;
+
+    let sends = fx.transport.calls("send_document");
+    assert!(sends <= 4, "{sends} documents were sent for 41 small files");
+    volume.clear_read_cache().unwrap();
+    let h = volume.open_file("/small-39.txt").unwrap();
+    assert_eq!(volume.read(h, 0, 4).await.unwrap(), b"tiny");
+    volume.close(h).unwrap();
+    fx.agent.shutdown().await;
+}
+
+/// Regression: a stop that timed out waiting for a background task has already told the drive's
+/// tasks to end, so a Mount must not answer "mounted" for it: nothing would upload its files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mount_is_refused_while_a_timed_out_stop_is_still_ending_the_tasks() {
+    let mut t = short_stop();
+    t.remote_check_every = Duration::from_millis(20);
+    let fx = fixture(t, true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    fx.transport.close_gate("pinned_messages");
+    // the remote check is now waiting for an answer that does not come
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let unmount = || RequestBody::Unmount {
+        drive: d.id.clone(),
+    };
+    let stopped = fx.agent.handle(unmount()).await.unwrap_err();
+    assert!(stopped.message.contains("in progress"), "{stopped:?}");
+
+    let mounted = fx
+        .agent
+        .handle(RequestBody::Mount {
+            drive: d.id.clone(),
+        })
+        .await;
+    assert_eq!(
+        mounted.map_err(|e| e.code).unwrap_err(),
+        ErrorCode::Conflict
+    );
+
+    fx.transport.open_gate("pinned_messages");
+    ok(&fx.agent, unmount()).await;
+    mount(&fx.agent, &d.id).await;
+    fx.agent.shutdown().await;
+}
