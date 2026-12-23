@@ -333,7 +333,7 @@ impl<S: RemoteStorage> Volume<S> {
         let table = read!(pe + 24 + optional_len, sections * 40);
         // File offset of a virtual address.
         let raw = |rva: u32| {
-            table.chunks_exact(40).find_map(|s| {
+            table.as_chunks::<40>().0.iter().find_map(|s| {
                 let (vsize, vaddr) = (le32(s, 8)?, le32(s, 12)?);
                 let (rsize, rptr) = (le32(s, 16)?, le32(s, 20)?);
                 let delta = rva.checked_sub(vaddr)?;
@@ -353,7 +353,7 @@ impl<S: RemoteStorage> Volume<S> {
             let dir = read!(root + u64::from(at), 16);
             let count = (need!(le16(&dir, 12)) + need!(le16(&dir, 14))).min(128);
             let entries = read!(root + u64::from(at) + 16, count * 8);
-            for entry in entries.chunks_exact(8) {
+            for entry in entries.as_chunks::<8>().0 {
                 let (name, target) = (need!(le32(entry, 0)), need!(le32(entry, 4)));
                 // only RT_ICON and RT_GROUP_ICON
                 if level == 0 && name != 3 && name != 14 {
