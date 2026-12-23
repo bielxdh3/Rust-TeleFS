@@ -338,6 +338,9 @@ const LISTING_TOO_SLOW: &str = "listing the files took too long";
 /// every one of them was a file in the chat. Each gets its own filtered walk, merged by message.
 const LISTING_FILTERS: usize = 6;
 
+/// How long a sign-out waits for Telegram before wiping the local session regardless.
+const LOG_OUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn listing_filter(index: usize) -> tl::enums::MessagesFilter {
     use tl::enums::MessagesFilter as F;
     match index {
@@ -1285,7 +1288,11 @@ impl Transport for GrammersTransport {
         self.session.retire();
         // the upload senders' key dies with the sign-out: they must not linger on it
         self.stop_upload_lanes();
-        let r = self.client().sign_out().await.map_err(map_err).map(|_| ());
+        // bounded: shutdown waits for the sign-out, and a server may never answer
+        let r = match tokio::time::timeout(LOG_OUT_DEADLINE, self.client().sign_out()).await {
+            Ok(answer) => answer.map_err(map_err).map(|_| ()),
+            Err(_) => Err(TgError::Io("no answer to the sign-out in time".into())),
+        };
         // after the request, which still needs the home DC and its key. The local session goes even
         // when the server could not be told (offline): a session that kept the key could be stored
         // again at shutdown.
@@ -2539,6 +2546,30 @@ mod tests {
         assert!(
             t.uploaders.lock().unwrap().is_none(),
             "the upload senders outlived the sign-out"
+        );
+        t.disconnect();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sign_out_the_server_never_answers_gives_up_and_wipes_the_session() {
+        let session = Arc::new(MemSession::default());
+        with_home_key(&session, 1);
+        let (addr, _connections) = black_hole();
+        {
+            let mut d = session.data();
+            let home = d.home_dc;
+            let option = d.dc_options.get_mut(&home).expect("home DC address");
+            option.ipv4 = addr;
+            option.ipv6 = "[::1]:9".parse().unwrap();
+        }
+        let t = GrammersTransport::start(1, session.clone(), Arc::new(MemorySecretStore::new()));
+        let r = tokio::time::timeout(std::time::Duration::from_secs(600), t.log_out())
+            .await
+            .expect("a sign-out nobody answers must give up");
+        assert!(r.is_err(), "the server never answered");
+        assert!(
+            upload_session(&session).is_none(),
+            "the session kept its key"
         );
         t.disconnect();
     }
