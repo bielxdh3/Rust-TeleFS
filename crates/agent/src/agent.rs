@@ -1335,6 +1335,9 @@ struct ImportJob {
 /// Queued files one drive uploads at once (the volume's `max_remote_concurrency`).
 const UPLOAD_JOBS: usize = 8;
 
+/// With grouping on, files up to this size share a document.
+const BUNDLE_MAX_FILE: u64 = 1 << 20;
+
 /// With bundling on, how long a small group of files waits for more of them.
 const BUNDLE_WAIT: Duration = Duration::from_secs(2);
 
@@ -2961,7 +2964,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume
             .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
             .map_err(core_err)?;
-        let bundle_limit = self.bundle_limit.load(std::sync::atomic::Ordering::SeqCst);
+        let mut bundle_limit = self.bundle_limit.load(std::sync::atomic::Ordering::SeqCst);
+        if self
+            .paths
+            .root()
+            .join(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
+            .is_file()
+        {
+            bundle_limit = bundle_limit.max(BUNDLE_MAX_FILE);
+        }
         volume.set_bundle_limit(bundle_limit);
         if bundle_limit > 0 {
             volume.set_bundle_wait(BUNDLE_WAIT);
@@ -3523,6 +3534,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .min(Duration::from_millis(500));
             // parts a writer left on the network finish or stop before the RAM writes are saved
             vol.stop_part_uploads(upload_budget).await;
+            // a stopping drive sends what it has: nothing more will be copied into it
+            vol.set_bundle_wait(Duration::ZERO);
             // A drive whose login was never confirmed may hold nothing but queued data that is
             // already on disk: it stops like a disk-backed one, without sending anything.
             let on_disk_only = run.provisional.is_some() && vol.memory_staging_stats().0 == 0;

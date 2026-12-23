@@ -908,3 +908,85 @@ async fn a_compacted_document_nobody_heard_about_is_collected() {
     let h = vol.open_file("/h").unwrap();
     assert_eq!(vol.read(h, 0, 1000).await.unwrap(), vec![8; 1000]);
 }
+
+/// Pausing a file whose bundle is already on the way stops that send; the file is not published.
+#[tokio::test]
+async fn pausing_a_member_stops_its_bundle_and_keeps_it_unpublished() {
+    let mut fx = bundling(&THREE).await;
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 1).await;
+    let b = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|f| f.path == "/b")
+        .unwrap();
+
+    assert!(
+        fx.vol
+            .set_upload_paused("/b", b.node, b.publication_id, true)
+            .unwrap()
+    );
+    // the others are sent again without it
+    wait_until(|| fx.storage.calls(Op::Put) == 2).await;
+    fx.storage.open_gate(Op::Put);
+    uploading.await.unwrap().unwrap();
+    fx.vol.run_uploads(1).await.unwrap();
+
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 500);
+    assert!(
+        fx.vol
+            .set_upload_paused("/b", b.node, b.publication_id, false)
+            .unwrap()
+    );
+    fx.vol.run_uploads(1).await.unwrap();
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_reads(&mut fx, &THREE).await;
+}
+
+/// Bundles made before schema 26 have no recorded size: the upgrade works it out, so they can
+/// still be rewritten when they die.
+#[tokio::test]
+async fn bundles_made_before_their_size_was_recorded_are_still_compacted() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    // back to a version 25 catalog
+    let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    db.execute_batch(
+        "DROP TABLE bundle_documents; DELETE FROM schema_migrations WHERE version IN (26, 28);",
+    )
+    .unwrap();
+    drop(db);
+    fx.reopen();
+    fx.vol.set_bundle_limit(MIB);
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f", "/g"]).await;
+
+    assert_eq!(
+        fx.storage.calls(Op::Put),
+        2,
+        "the survivor was not rewritten"
+    );
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
+/// Other PCs hold references into a synced drive's documents, and moving a file to a new one
+/// sends them no record: such a drive is never compacted.
+#[tokio::test]
+async fn a_synced_drive_keeps_its_shared_documents_where_other_pcs_expect_them() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    for (revision, record) in (1..).zip(fx.vol.sync_pending().unwrap()) {
+        fx.vol.sync_sent(&record, revision).unwrap();
+    }
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f", "/g"]).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 1, "the survivor was moved");
+    assert_eq!(fx.storage.calls(Op::Delete), 0);
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}

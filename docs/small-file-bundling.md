@@ -65,8 +65,11 @@ its document, so compaction treats rows of files deleted longer than the purge g
 The old rows stay on the old document as obsolete ones, so the existing snapshot floor keeps it for
 as long as a retained snapshot refers to it. The send is journaled as an upload attempt, so
 reconciliation collects a document whose answer was lost. Schema 26 records each shared document's
-size (`bundle_documents`), since it cannot be derived once dead rows are gone. Documents bundled
-before that are never rewritten.
+size (`bundle_documents`), since it cannot be derived once dead rows are gone. Schema 28 fills it
+in for documents bundled before that, from the parts they still have.
+
+A drive that has synced with other PCs is never compacted: they refer to its documents, and
+moving a file to a new one sends them no record.
 
 ## Encryption
 
@@ -100,7 +103,9 @@ The document name and size reveal how much was bundled, not the file names or bo
 
 - A copy of a bundled file references the same member (`ref_offset` travels with the part), and a
   file identical to a published part is never put in a bundle.
-- A paused file is left out of bundles.
+- A paused file is left out of bundles, and pausing one that is on its way stops that send: the
+  others are grouped again without it.
+- A drive being unmounted sends what it has without waiting for more files.
 - One worker gathers a bundle at a time; the others upload larger files meanwhile.
 - The bundle buffer is charged to the RAM write budget. Writers leave a share of it free for that
   (one part, at most an eighth of the buffer), which also caps a bundle's size.
@@ -108,8 +113,8 @@ The document name and size reveal how much was bundled, not the file names or bo
 
 ## Not done yet
 
-- Off in the app. Four existing agent tests expect small files to be published one by one (upload
-  concurrency, pause, retry after unmount), so turning it on needs a decision about them.
-- Upload progress shows bundle members as queued until the document is confirmed.
+- On by default: the app has an experimental setting, 'Group small files into one upload', off
+  unless chosen and read at each mount. Making it the default needs a decision about two agent
+  tests that expect eight small files to be published at once.
 - Speed on a real account has not been measured.
 

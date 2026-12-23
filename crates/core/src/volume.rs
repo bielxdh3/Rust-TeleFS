@@ -403,6 +403,8 @@ struct Inner<S> {
     bundle_limit: AtomicU64,
     /// See [`Volume::set_bundle_wait`].
     bundle_wait_ms: AtomicU64,
+    /// Woken when a file is paused: a bundle on its way holding it is stopped.
+    paused: tokio::sync::Notify,
     /// One bundle is sent or settled at a time, which bounds its memory to one part.
     bundling: tokio::sync::Mutex<()>,
     /// Shared documents whose bytes did not match on download: left alone until restart.
@@ -734,6 +736,7 @@ impl<S: RemoteStorage> Volume<S> {
                 upload_bytes: UploadBytes::new(max_upload_bytes),
                 bundle_limit: AtomicU64::new(0),
                 bundle_wait_ms: AtomicU64::new(0),
+                paused: tokio::sync::Notify::new(),
                 bundling: tokio::sync::Mutex::default(),
                 damaged_documents: Mutex::default(),
                 max_upload_parts,

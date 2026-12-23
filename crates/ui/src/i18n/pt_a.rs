@@ -308,6 +308,14 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Advanced", "Avançado"),
     ("Upload part size", "Tamanho das partes de upload"),
     (
+        "Group small files into one upload",
+        "Agrupar arquivos pequenos em um só envio",
+    ),
+    (
+        "Experimental. Folders with many small files upload faster. Applies after the next drive mount.",
+        "Experimental. Pastas com muitos arquivos pequenos sobem mais rápido. Vale a partir da próxima montagem do drive.",
+    ),
+    (
         "Applies to new uploads after the next drive mount. Existing files keep their stored part size.",
         "Aplica-se a novos uploads após a próxima montagem do drive. Os arquivos existentes mantêm o tamanho de parte armazenado.",
     ),

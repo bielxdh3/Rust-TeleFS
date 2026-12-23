@@ -446,6 +446,7 @@ pub enum Action {
     SetWriteMode(WriteMode),
     SetWriteBufferMb(u16),
     SetUploadPartSizeMb(u16),
+    SetGroupSmallFiles(bool),
     CheckForUpdates,
     PrepareUpdate(String),
     AskLogout,
@@ -479,6 +480,7 @@ pub enum Effect {
     /// Switch start-with-Windows on by default, unless an opt-out is stored.
     EnableAutostartByDefault,
     SaveSettings(UiPrefs),
+    SaveGroupSmallFiles(bool),
     StartAgent,
     /// Try to reach the agent now instead of waiting for the next retry.
     Reconnect,
@@ -569,6 +571,8 @@ impl Pending {
 
 #[derive(Debug)]
 pub struct Model {
+    /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
+    pub group_small_files: bool,
     pub now: Instant,
     /// Wall clock in unix seconds (QR codes expire in wall time).
     pub unix_now: i64,
@@ -659,6 +663,7 @@ fn localized_notice(message: &str) -> String {
 impl Model {
     pub fn new(prefs: UiPrefs, env: Environment, now: Instant, unix_now: i64) -> Self {
         Self {
+            group_small_files: false,
             now,
             unix_now,
             connection: Connection::Connecting,
@@ -1841,6 +1846,10 @@ impl Model {
             Action::SetCloseToTray(b) => {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
+            }
+            Action::SetGroupSmallFiles(b) => {
+                self.group_small_files = b;
+                self.effects.push(Effect::SaveGroupSmallFiles(b));
             }
             Action::SetStartAgent(b) => {
                 self.prefs.start_agent = b;

@@ -7600,3 +7600,55 @@ async fn refused_unmount_then_uploads(tick: Duration, refusal: &str) {
     .await;
     fx.agent.shutdown().await;
 }
+
+/// The setting the window saves turns grouping on for drives mounted afterwards.
+#[tokio::test]
+async fn the_saved_setting_groups_small_files_from_the_next_mount() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "small files", "X:").await;
+    // saved while the agent runs: the next mount reads it
+    std::fs::create_dir_all(fx.paths.root()).unwrap();
+    std::fs::write(fx.paths.root().join("group-small-files"), []).unwrap();
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    for i in 0..20 {
+        write_file(
+            &volume,
+            &format!("/small-{i}.txt"),
+            format!("file {i}").as_bytes(),
+        )
+        .await;
+    }
+    settled(&fx.agent, &drive.id).await;
+
+    let sends = fx.transport.calls("send_document");
+    assert!(sends <= 3, "{sends} documents were sent for 20 small files");
+    fx.agent.shutdown().await;
+}
+
+/// A group still waiting for more files does not keep an unmount waiting with it.
+#[tokio::test]
+async fn an_unmount_does_not_wait_for_a_group_to_fill() {
+    let fx = fixture_with_write_settings(
+        short_stop(),
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Grouped unmount", "X:").await;
+    std::fs::write(fx.paths.root().join("group-small-files"), []).unwrap();
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let data = vec![0x58; 64 << 10];
+    write_file(&volume, "/only.bin", &data).await;
+
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+
+    assert!(remote_contains(&fx, &data));
+    fx.agent.shutdown().await;
+}

@@ -252,6 +252,7 @@ impl<S: RemoteStorage> Volume<S> {
         }
         let changed = self.inner.queue.set_paused(node, expected, paused)?;
         if changed && paused {
+            self.inner.paused.notify_waiters();
             self.pause_node(node);
         }
         Ok(changed)
@@ -270,6 +271,7 @@ impl<S: RemoteStorage> Volume<S> {
             let guard = self.guard(node);
             let _state = lock(&guard);
             if self.inner.queue.is_paused(node)? {
+                self.inner.paused.notify_waiters();
                 self.pause_node(node);
             }
         }
