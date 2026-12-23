@@ -387,6 +387,10 @@ pub enum Action {
         drive: DriveId,
         enabled: bool,
     },
+    ForgetSyncDevice {
+        drive: DriveId,
+        device: String,
+    },
     SetSnapshotInterval {
         drive: DriveId,
         interval_secs: u64,
@@ -492,6 +496,7 @@ enum Pending {
     ImportChat(i64),
     ChatDocuments(i64),
     SetDriveSync(DriveId, bool),
+    ForgetSyncDevice(DriveId),
     SetSnapshotInterval(DriveId, u64),
     SetFolderChannel(DriveId),
     Restore(DriveId),
@@ -1538,6 +1543,19 @@ impl Model {
                     );
                 }
             }
+            Action::ForgetSyncDevice { drive, device } => {
+                if self.drive(&drive).is_some() {
+                    self.card_errors.remove(&drive);
+                    // the agent's next status drops the name; a failure shows on the card
+                    self.request(
+                        RequestBody::ForgetSyncDevice {
+                            drive: drive.clone(),
+                            device,
+                        },
+                        Pending::ForgetSyncDevice(drive),
+                    );
+                }
+            }
             Action::SetSnapshotInterval {
                 drive,
                 interval_secs,
@@ -2375,6 +2393,11 @@ impl Model {
                                 .to_owned(),
                         );
                     }
+                }
+            }
+            (Pending::ForgetSyncDevice(id), r) => {
+                if let Err(e) = r {
+                    self.card_errors.insert(id, e.message().to_owned());
                 }
             }
             (Pending::SetDriveSync(id, enabled), r) => match r {

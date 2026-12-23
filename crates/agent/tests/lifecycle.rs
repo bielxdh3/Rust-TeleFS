@@ -5722,7 +5722,21 @@ async fn a_synced_drive_shows_each_pc_what_the_other_writes() {
 
     assert_eq!(a.list("/").unwrap().len(), 3);
     assert_eq!(b.list("/").unwrap().len(), 3);
+
+    // the first PC waits for the second before deleting, until it is told not to
+    let mut events = first.agent.subscribe();
+    let status = next_sync(&mut events, |s| !s.devices.is_empty()).await;
+    ok(
+        &first.agent,
+        RequestBody::ForgetSyncDevice {
+            drive: original.id.clone(),
+            device: status.devices[0].clone(),
+        },
+    )
+    .await;
     second.shutdown().await;
+    let mut events = first.agent.subscribe();
+    next_sync(&mut events, |s| s.devices.is_empty()).await;
     first.agent.shutdown().await;
 }
 
@@ -5759,4 +5773,21 @@ async fn a_synced_drive_reports_where_it_stands() {
 
     assert_eq!((told.drive, told.conflicts), (drive.id, 0));
     fx.agent.shutdown().await;
+}
+
+async fn next_sync(
+    events: &mut tokio::sync::broadcast::Receiver<Event>,
+    wanted: impl Fn(&SyncStatus) -> bool,
+) -> SyncStatus {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Sync(status)) = events.recv().await
+                && wanted(&status)
+            {
+                return status;
+            }
+        }
+    })
+    .await
+    .expect("the drive reports the awaited sync state")
 }

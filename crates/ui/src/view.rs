@@ -1956,6 +1956,33 @@ fn chat_kind_label(kind: ChatKind) -> &'static str {
 /// 03:00, the time a new daily sync starts with.
 const DEFAULT_DAILY_AT: u16 = 3 * 60;
 
+/// Removing a synced PC takes two clicks: it may not be able to open its files afterwards.
+fn forget_device(ui: &mut egui::Ui, drive: &str, device: &str, actions: &mut Vec<Action>) {
+    let asked_id = ui.scope_id().with(("forget-device", drive, device));
+    if !ui.data(|data| data.get_temp::<bool>(asked_id).unwrap_or(false)) {
+        if ui.button(tf!("Remove {}", device)).clicked() {
+            ui.data_mut(|data| data.insert_temp(asked_id, true));
+        }
+        return;
+    }
+    widgets::small_muted(
+        ui,
+        "Only for a PC that will not come back: files it has not caught up with may stop opening there.",
+    );
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(tr("Remove it for good")).clicked() {
+            actions.push(Action::ForgetSyncDevice {
+                drive: drive.to_owned(),
+                device: device.to_owned(),
+            });
+            ui.data_mut(|data| data.remove_temp::<bool>(asked_id));
+        }
+        if ui.button(tr("Keep it")).clicked() {
+            ui.data_mut(|data| data.remove_temp::<bool>(asked_id));
+        }
+    });
+}
+
 /// Keeping a mounted drive in step with other PCs: the switch, then where it stands in words.
 fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, actions: &mut Vec<Action>) {
     let mut on = status.on;
@@ -1983,6 +2010,9 @@ fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, actions: &mut Vec<Action
             tf!("Conflicting copies to review: {}", status.conflicts),
         );
         widgets::small_muted(ui, "Their names say which PC they came from.");
+    }
+    for device in &status.devices {
+        forget_device(ui, &status.drive, device, actions);
     }
 }
 
@@ -3835,6 +3865,7 @@ mod tests {
                 on: false,
                 pending: 0,
                 conflicts: 0,
+                devices: Vec::new(),
             },
         );
         let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
@@ -3855,6 +3886,38 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("Changes still to send: 3");
         harness.get_by_label("Conflicting copies to review: 2");
+    }
+
+    #[test]
+    fn removing_a_synced_pc_asks_first() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.sync.insert(
+            "a".into(),
+            SyncStatus {
+                drive: "a".into(),
+                on: true,
+                pending: 0,
+                conflicts: 0,
+                devices: vec!["Laptop 1a2b".into()],
+            },
+        );
+        let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        let removed = |actions: &[Action]| {
+            actions.iter().any(|action| {
+                matches!(action, Action::ForgetSyncDevice { device, .. } if device == "Laptop 1a2b")
+            })
+        };
+        harness.get_by_label("Remove Laptop 1a2b").click();
+        harness.run_steps(4);
+        assert!(!removed(&harness.state().actions), "one click only asks");
+
+        harness.get_by_label("Remove it for good").click();
+        harness.run_steps(4);
+
+        assert!(removed(&harness.state().actions));
     }
 
     #[test]

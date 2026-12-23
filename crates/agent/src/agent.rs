@@ -334,6 +334,7 @@ impl<T: Transport> SnapCtx<T> {
         };
         Ok(SyncStatus {
             drive: drive.to_owned(),
+            devices: self.volume.sync_devices().map_err(|e| e.to_string())?,
             on,
             pending,
             conflicts: count(self.volume.sync_conflicts().map_err(|e| e.to_string())?),
@@ -3946,6 +3947,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             ListImportedChats => Ok(self.list_imported_chats()),
             ListImportedChatDocuments { chat_id } => {
                 self.list_imported_chat_documents(chat_id).await
+            }
+            ForgetSyncDevice { drive, device } => {
+                let (_, volume) = self.volume_of(&drive).await?;
+                volume.sync_forget_device(&device).map_err(core_err)?;
+                Ok(ResponseBody::Ack)
             }
             SetDriveSync { drive, enabled } => self.set_drive_sync(&drive, enabled).await,
             SetSnapshotInterval {

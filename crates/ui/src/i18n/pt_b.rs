@@ -1025,4 +1025,11 @@ pub static PT_B: &[(&str, &str)] = &[
         "Their names say which PC they came from.",
         "O nome de cada uma diz de qual PC veio.",
     ),
+    ("Remove {}", "Remover {}"),
+    ("Remove it for good", "Remover de vez"),
+    ("Keep it", "Manter"),
+    (
+        "Only for a PC that will not come back: files it has not caught up with may stop opening there.",
+        "Só para um PC que não vai voltar: arquivos que ele ainda não recebeu podem parar de abrir lá.",
+    ),
 ];

@@ -367,6 +367,11 @@ pub enum RequestBody {
         drive: DriveId,
         enabled: bool,
     },
+    /// Stop waiting for a PC that will not come back to a synced drive.
+    ForgetSyncDevice {
+        drive: DriveId,
+        device: String,
+    },
     /// Bind a first-level folder to an existing selected Telegram channel; `null` removes the binding.
     SetFolderChannel {
         drive: DriveId,
@@ -472,6 +477,10 @@ impl RequestBody {
                 }
             }
             SetDriveSync { drive, .. } => d(drive),
+            ForgetSyncDevice { drive, device } => {
+                d(drive)?;
+                s("device", device, 128)
+            }
             SetSnapshotInterval {
                 drive,
                 interval_secs,
@@ -978,6 +987,9 @@ pub struct SyncStatus {
     pub pending: u32,
     /// Files and folders kept beside an original that another PC changed too.
     pub conflicts: u32,
+    /// The other PCs deletions wait for.
+    #[serde(default)]
+    pub devices: Vec<String>,
 }
 
 /// What the server writes: a response to a request, or an unsolicited event.

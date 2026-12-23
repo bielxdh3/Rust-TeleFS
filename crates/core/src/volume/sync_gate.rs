@@ -159,6 +159,15 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    /// The other PCs deletions wait for.
+    pub fn sync_devices(&self) -> Result<Vec<String>> {
+        self.inner.db.with(|c| {
+            let mut st = c.prepare("SELECT device FROM sync_devices ORDER BY device")?;
+            let names = st.query_map([], |r| r.get(0))?;
+            Ok(names.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// Stop waiting for a PC that left the drive.
     pub fn sync_forget_device(&self, device: &str) -> Result<()> {
         self.inner.db.tx_durable(|c| {
