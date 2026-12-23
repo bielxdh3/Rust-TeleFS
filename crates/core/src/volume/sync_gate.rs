@@ -138,6 +138,11 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Call before syncing as `device`: a catalog that was another PC's joins it first.
     pub fn sync_enroll(&self, device: &str) -> Result<()> {
+        // Compaction moves remote refs without publishing sync records, so enrollment shares
+        // its lock and retries if an an in-flight bundle operation still owns the bundle.
+        let Ok(_alone) = self.inner.bundling.try_lock() else {
+            return Err(CoreError::Cancelled);
+        };
         const OWNER: &str = "sync_device";
         let owner: Option<String> = self.inner.db.with(|c| {
             Ok(

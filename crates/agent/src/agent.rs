@@ -1305,6 +1305,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     /// See [`Agent::set_bundle_limit`].
     bundle_limit: std::sync::atomic::AtomicU64,
     auth_transition: AsyncMutex<()>,
+    /// Cancels active and queued authentication requests when logout or shutdown takes over.
+    auth_cancellation: Mutex<CancellationToken>,
     /// Auth requests waiting for `auth_transition`: an unanswered session check gives way to them.
     auth_waiting: watch::Sender<usize>,
     /// Sign-outs and shutdown preparations under way: no drive is mounted or restored meanwhile.
@@ -1343,6 +1345,14 @@ const BUNDLE_WAIT: Duration = Duration::from_secs(2);
 
 /// Finished imports kept for `ImportStatus`.
 const KEPT_IMPORTS: usize = 32;
+
+struct AuthCancellationReset<'a>(&'a Mutex<CancellationToken>);
+
+impl Drop for AuthCancellationReset<'_> {
+    fn drop(&mut self) {
+        *lock(self.0) = CancellationToken::new();
+    }
+}
 
 struct QrRun {
     cancel: CancellationToken,
@@ -1720,6 +1730,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             request_gate: Arc::new(RequestGate::new()),
             bundle_limit: std::sync::atomic::AtomicU64::new(0),
             auth_transition: AsyncMutex::new(()),
+            auth_cancellation: Mutex::new(CancellationToken::new()),
             auth_waiting: watch::Sender::new(0),
             ending: AtomicUsize::new(0),
             signed_out: std::sync::atomic::AtomicBool::new(false),
@@ -1954,6 +1965,39 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         self.auth_waiting.send_modify(|n| *n += 1);
         let _waiting = Waiting(&self.auth_waiting);
         self.auth_transition.lock().await
+    }
+
+    fn auth_cancellation(&self) -> CancellationToken {
+        lock(&self.auth_cancellation).clone()
+    }
+
+    fn cancel_auth_transitions(&self) {
+        self.auth_cancellation().cancel();
+    }
+
+    fn reset_auth_cancellation(&self) {
+        *lock(&self.auth_cancellation) = CancellationToken::new();
+    }
+
+    async fn with_auth_transition<R>(
+        &self,
+        action: impl std::future::Future<Output = Result<R, ErrorBody>>,
+    ) -> Result<R, ErrorBody> {
+        const CANCELLED: &str = "authentication request cancelled by logout or shutdown";
+        let cancel = self.auth_cancellation();
+        let _auth_transition = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(err(ErrorCode::Conflict, CANCELLED)),
+            guard = self.lock_auth_transition() => guard,
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(err(ErrorCode::Conflict, CANCELLED)),
+            result = async {
+                self.stop_qr().await;
+                action.await
+            } => result,
+        }
     }
 
     /// Check the session again after 2 s, 4 s, 8 s ... up to 60 s apart, until it answers (or
@@ -3689,6 +3733,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let budget = self.timings.shutdown_timeout;
         let mut told = BTreeSet::new();
         loop {
+            self.cancel_auth_transitions();
             self.request_gate.close();
             self.request_gate.drain().await;
             self.stop_qr().await;
@@ -3716,6 +3761,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 break;
             }
             // Unsaved edits keep the agent alive, and the user must be able to act on them.
+            self.reset_auth_cancellation();
             self.request_gate.reopen();
             for (id, message) in blocked {
                 if told.insert(id.clone()) {
@@ -4809,56 +4855,62 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             AuthStatus => Ok(ResponseBody::Auth(self.auth_info())),
             AuthStartQr => {
-                let _auth_transition = self.lock_auth_transition().await;
-                self.stop_qr().await;
-                let token = CancellationToken::new();
-                let auth = self.auth.clone();
-                let ev = self.events.clone();
-                let task_token = token.clone();
-                let task = tokio::spawn(async move {
-                    if let Err(e) = auth.run_qr(&task_token).await
-                        && let Some(message) = qr_failure_notice(&e)
-                    {
-                        let _ = ev.send(Event::Notice {
-                            drive: None,
-                            message,
-                        });
-                    }
-                });
-                *lock(&self.qr) = Some(QrRun {
-                    cancel: token,
-                    task,
-                });
-                Ok(ResponseBody::Auth(self.auth_info()))
+                self.with_auth_transition(async {
+                    let token = CancellationToken::new();
+                    let auth = self.auth.clone();
+                    let ev = self.events.clone();
+                    let task_token = token.clone();
+                    let task = tokio::spawn(async move {
+                        if let Err(e) = auth.run_qr(&task_token).await
+                            && let Some(message) = qr_failure_notice(&e)
+                        {
+                            let _ = ev.send(Event::Notice {
+                                drive: None,
+                                message,
+                            });
+                        }
+                    });
+                    *lock(&self.qr) = Some(QrRun {
+                        cancel: token,
+                        task,
+                    });
+                    Ok(ResponseBody::Auth(self.auth_info()))
+                })
+                .await
             }
             AuthRequestCode { phone } => {
-                let _auth_transition = self.lock_auth_transition().await;
-                self.stop_qr().await;
-                self.auth
-                    .request_code(phone.expose())
-                    .await
-                    .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-                Ok(ResponseBody::Auth(self.auth_info()))
+                self.with_auth_transition(async {
+                    self.auth
+                        .request_code(phone.expose())
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(ResponseBody::Auth(self.auth_info()))
+                })
+                .await
             }
             AuthSubmitCode { code } => {
-                let _auth_transition = self.lock_auth_transition().await;
-                self.stop_qr().await;
-                self.auth
-                    .submit_code(code.expose())
-                    .await
-                    .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-                Ok(ResponseBody::Auth(self.auth_info()))
+                self.with_auth_transition(async {
+                    self.auth
+                        .submit_code(code.expose())
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(ResponseBody::Auth(self.auth_info()))
+                })
+                .await
             }
             AuthSubmitPassword { password } => {
-                let _auth_transition = self.lock_auth_transition().await;
-                self.stop_qr().await;
-                self.auth
-                    .submit_password(password.expose())
-                    .await
-                    .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
-                Ok(ResponseBody::Auth(self.auth_info()))
+                self.with_auth_transition(async {
+                    self.auth
+                        .submit_password(password.expose())
+                        .await
+                        .map_err(|e| err(ErrorCode::BadRequest, e.to_string()))?;
+                    Ok(ResponseBody::Auth(self.auth_info()))
+                })
+                .await
             }
             AuthLogout => {
+                self.cancel_auth_transitions();
+                let _auth_reset = AuthCancellationReset(&self.auth_cancellation);
                 let _auth_transition = self.lock_auth_transition().await;
                 self.stop_qr().await;
                 let _ending = self.ending();

@@ -974,6 +974,45 @@ async fn bundles_made_before_their_size_was_recorded_are_still_compacted() {
     assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
 }
 
+#[tokio::test]
+async fn sync_enrollment_cannot_begin_during_bundle_compaction() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    for (path, ..) in &EIGHT[..7] {
+        fx.vol.delete(path).unwrap();
+    }
+    fx.vol.purge_tombstones().unwrap();
+
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let compacting = tokio::spawn(async move { vol.process_deletions(10).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 2).await;
+    let enrolled_during_compaction = fx.vol.sync_enroll("PC");
+
+    fx.storage.open_gate(Op::Put);
+    compacting.await.unwrap().unwrap();
+    assert!(
+        enrolled_during_compaction.is_err(),
+        "sync enrolled while compaction could still move shared references"
+    );
+    fx.vol.sync_enroll("PC").unwrap();
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
+/// Enrollment protects shared documents before the first sync record is published.
+#[tokio::test]
+async fn an_enrolled_drive_keeps_its_bundle_before_its_first_sync_record() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    fx.vol.sync_enroll("PC").unwrap();
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f", "/g"]).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 1, "the survivor was moved");
+    assert_eq!(fx.storage.calls(Op::Delete), 0);
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
 /// Other PCs hold references into a synced drive's documents, and moving a file to a new one
 /// sends them no record: such a drive is never compacted.
 #[tokio::test]
