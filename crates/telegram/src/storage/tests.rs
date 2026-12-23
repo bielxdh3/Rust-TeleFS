@@ -1293,6 +1293,26 @@ async fn a_45_second_flood_wait_on_publish_is_waited_out_without_a_stall() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_flood_wait_over_one_hour_is_returned_for_the_upload_queue() {
+    let (t, s, _) = setup_with(StorageConfig::default());
+    t.fail_next(
+        "send_document",
+        1,
+        TgError::rpc(420, "FLOOD_WAIT", Some(3601)),
+    );
+
+    let error = s.put_part(100, &data(100)[..]).await.unwrap_err();
+
+    assert!(error.transient, "{error:?}");
+    assert_eq!(
+        error.retry_after,
+        Some(Duration::from_secs(3602)),
+        "queue retry time must include Telegram's full wait"
+    );
+    assert_eq!(t.calls("send_document"), 1, "do not retry before the wait");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_uplink_with_64_chunks_in_flight_makes_progress_without_stalls() {
     // 2 Mbit/s shared by eight connections, eight parts of eight chunks each: the last chunk
     // waits ~130 s behind the others, but an answer arrives every couple of seconds.

@@ -244,7 +244,10 @@ impl<T: Transport> Inner<T> {
                 let wait = Duration::from_secs(u64::from(secs));
                 st.floods += 1;
                 if wait > self.cfg.flood_cap || st.floods > self.cfg.max_floods {
-                    return Err(transient(format!("flood wait of {secs} s: {e}")));
+                    return Err(StorageError::transient_after(
+                        format!("flood wait of {secs} s: {e}"),
+                        wait.saturating_add(Duration::from_secs(1)),
+                    ));
                 }
                 // The wait is Telegram's, not work the operation can do faster. Giving up before it
                 // ends only spends the caller's attempts on refusals, so a wait that does not fit

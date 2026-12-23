@@ -82,7 +82,8 @@ pub const ATTEMPT_BUDGET: Duration = Duration::from_secs(3600);
 
 #[derive(Debug, Clone, Copy)]
 pub struct QueueConfig {
-    /// First retry delay; doubles per attempt, capped at one hour.
+    /// First retry delay; doubles per failed attempt and is capped at one hour. A remote server's
+    /// explicit retry delay can be longer and is never capped here.
     pub retry_base: Duration,
     pub max_attempts: u32,
 }
@@ -401,10 +402,19 @@ impl Queue {
             let Some(attempts) = current else {
                 return Ok(JobState::Failed); // the node was deleted meanwhile and its job dropped
             };
-            let attempts = attempts + 1;
-            let (state, next) = if err.transient && attempts < i64::from(self.cfg.max_attempts) {
-                let delay = self.cfg.retry_base.as_millis() as i64 * (1i64 << (attempts - 1).min(20));
-                (JobState::Queued, now_ms() + delay.min(3_600_000))
+            let server_wait = err.transient.then_some(err.retry_after).flatten();
+            let attempts = attempts + i64::from(server_wait.is_none());
+            let (state, next) = if err.transient
+                && (server_wait.is_some() || attempts < i64::from(self.cfg.max_attempts))
+            {
+                let backoff = self.cfg.retry_base.as_millis() as i64
+                    * (1i64 << attempts.saturating_sub(1).clamp(0, 20));
+                let backoff = backoff.min(3_600_000);
+                let server_delay = server_wait
+                    .map(|wait| wait.as_millis().min(i64::MAX as u128) as i64)
+                    .unwrap_or_default();
+                let delay = backoff.max(server_delay);
+                (JobState::Queued, now_ms().saturating_add(delay))
             } else {
                 (JobState::Failed, 0)
             };
