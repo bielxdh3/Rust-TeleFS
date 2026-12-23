@@ -571,13 +571,18 @@ impl<S: RemoteStorage> Volume<S> {
             state.in_flight.clone()
         };
         let allowed = self.part_starts(busy.len());
+        if self.plan_parts(id, keep, &busy, allowed)?.is_none() {
+            return Ok(());
+        }
+        self.hook("spill.planned");
+        let mut state = lock(&window.state);
+        // Another writer may have finished the plan while this one waited. Re-plan under the
+        // lock that records in-flight parts so completed parts cannot be dispatched again (F02).
+        let busy = state.in_flight.clone();
+        let allowed = self.part_starts(busy.len());
         let Some(plan) = self.plan_parts(id, keep, &busy, allowed)? else {
             return Ok(());
         };
-        self.hook("spill.planned");
-        let mut state = lock(&window.state);
-        // Another writer may have planned this window meanwhile: the room and the parts left
-        // are decided here, under the lock that records what is in flight (F02).
         let mut room = self.part_starts(state.in_flight.len());
         for idx in plan.parts {
             if room == 0 {

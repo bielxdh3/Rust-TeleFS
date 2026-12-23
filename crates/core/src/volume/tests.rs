@@ -543,16 +543,34 @@ async fn writers_planning_one_window_start_each_part_once() {
     v.write(h, 0, &pattern(8 * 2048)).await.unwrap();
     let id = v.stat("/f").unwrap().id;
 
-    // The first planner parks at the hook until a second one plans the same window too.
+    // Hold the first plan's parts so the second planner can keep its pre-upload plan stale.
+    fx.storage.hold_each(Op::Put);
     let planners = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
     let seen = planners.clone();
+    let release_second = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let wait_for_release = release_second.clone();
     v.set_hook(move |point| {
         if point == "spill.planned" {
             let (count, cv) = &*seen;
             let mut n = count.lock().unwrap();
             *n += 1;
+            let planner = *n;
             cv.notify_all();
-            let _ = cv.wait_timeout_while(n, Duration::from_secs(5), |n| *n < 2);
+            drop(n);
+            if planner == 1 {
+                let n = count.lock().unwrap();
+                let _ = cv.wait_timeout_while(n, Duration::from_secs(5), |n| *n < 2);
+            } else {
+                let (released, cv) = &*wait_for_release;
+                let released = released.lock().unwrap();
+                let (released, timeout) = cv
+                    .wait_timeout_while(released, Duration::from_secs(5), |released| !*released)
+                    .unwrap();
+                assert!(
+                    *released && !timeout.timed_out(),
+                    "second planner was not released"
+                );
+            }
         }
     });
     let first = tokio::spawn({
@@ -566,7 +584,22 @@ async fn writers_planning_one_window_start_each_part_once() {
         let v = v.clone();
         async move { v.spill_some(id, &[]).await }
     });
+    while *planners.0.lock().unwrap() < 2 {
+        tokio::task::yield_now().await;
+    }
+    while fx.storage.calls(crate::storage::Op::Put) < v.inner.max_upload_parts as u64 {
+        tokio::task::yield_now().await;
+    }
+    fx.storage
+        .let_through(crate::storage::Op::Put, v.inner.max_upload_parts);
     first.await.unwrap().unwrap();
+    v.stop_part_uploads(Duration::from_secs(10)).await;
+    {
+        let (released, cv) = &*release_second;
+        *released.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    fx.storage.let_through(crate::storage::Op::Put, 100);
     second.await.unwrap().unwrap();
     v.stop_part_uploads(Duration::from_secs(10)).await;
 
