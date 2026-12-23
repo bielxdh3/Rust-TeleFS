@@ -380,6 +380,48 @@ fn folder_sync_status_is_polled_while_its_page_is_open() {
     );
 }
 
+#[test]
+fn folder_mirroring_is_read_with_the_page_and_changed_on_request() {
+    let get = RequestBody::GetFolderMirroring { drive: "d1".into() };
+    let set = RequestBody::SetFolderMirroring {
+        drive: "d1".into(),
+        enabled: true,
+    };
+    let answer = |enabled| {
+        Ok(ResponseBody::FolderMirroring {
+            drive: "d1".into(),
+            enabled,
+        })
+    };
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::Navigate(Page::Backup));
+    r.reply(
+        |body| matches!(body, RequestBody::ListFolderChannels { .. }),
+        Ok(ResponseBody::FolderChannels {
+            drive: "d1".into(),
+            mappings: vec![],
+        }),
+    );
+    r.reply(|body| *body == get, answer(false));
+    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&false));
+
+    r.take_sent();
+    r.act(Action::SetFolderMirroring {
+        drive: "d1".into(),
+        enabled: true,
+    });
+    assert_eq!(r.take_sent(), vec![set.clone()]);
+    // not turned on until the agent says so, and not asked twice
+    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&false));
+    r.act(Action::SetFolderMirroring {
+        drive: "d1".into(),
+        enabled: true,
+    });
+    assert!(r.sent().is_empty());
+    r.reply(|body| *body == set, answer(true));
+    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&true));
+}
+
 // --- login ------------------------------------------------------------------------------------
 
 #[test]

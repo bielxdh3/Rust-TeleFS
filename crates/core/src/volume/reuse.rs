@@ -1,7 +1,7 @@
 //! Copies inside the drive. Explorer copies by reading and writing, so a copy reaches the
 //! uploader as ordinary new data: a part identical to a published one is referenced, not sent.
 //! Deletion already counts references by `remote_ref`, and a later write to either file uploads
-//! its own new part.
+//! its own new part. A copy into a folder with its own channel gets the part forwarded there.
 
 use super::*;
 use crate::stream::PartHashes;
@@ -24,6 +24,40 @@ pub(super) fn still_live(c: &Connection, remote: &RemoteRef) -> Result<bool> {
         [&remote.0],
         |r| r.get(0),
     )?)
+}
+
+impl<S: RemoteStorage> Volume<S> {
+    /// Where an identical part ends up for `node`: referenced where it is when that is already
+    /// the folder's channel, else forwarded there. `None` means upload it, also when a forward
+    /// fails. The flag says whether the part still points at the original's remote message.
+    pub(super) async fn placed_part(
+        &self,
+        node: &Node,
+        upload_id: UploadId,
+        source: Option<SourcePart>,
+    ) -> Result<(Option<SourcePart>, bool)> {
+        let Some(mut source) = source else {
+            return Ok((None, false));
+        };
+        let namespace = upload_namespace(&self.inner.catalog, node)?;
+        match self
+            .inner
+            .storage
+            .forward_part(namespace, &source.remote, source.hashes.read, upload_id)
+            .await
+        {
+            Ok(None) => Ok((Some(source), true)),
+            // its own message: the original may go. The seal travels with the bytes.
+            Ok(Some(remote)) => {
+                source.remote = remote;
+                Ok((Some(source), false))
+            }
+            Err(error) => {
+                tracing::warn!("could not forward a part, uploading it: {error}");
+                Ok((None, false))
+            }
+        }
+    }
 }
 
 // Index, offset, block size and overhead must match too: the index is part of what an encrypted

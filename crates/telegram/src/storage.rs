@@ -1286,6 +1286,44 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         Ok(encode_ref(channel, msg.id))
     }
 
+    async fn forward_part(
+        &self,
+        namespace: Option<String>,
+        source: &RemoteRef,
+        len: u64,
+        id: UploadId,
+    ) -> Result<Option<RemoteRef>, StorageError> {
+        let Some((from, message)) = decode_ref(source) else {
+            return Ok(None);
+        };
+        let to = self.route_for(namespace.as_deref());
+        if to == from || !self.allows(from) {
+            return Ok(None);
+        }
+        let held = self
+            .inner
+            .doc_from(MessageSource::Channel(from), message)
+            .await?;
+        if held.size != len {
+            return Err(permanent(format!(
+                "message {message} holds more than this part"
+            )));
+        }
+        // not the random id of an upload: the same part may still be uploaded after a failure
+        let mut random = [0; 8];
+        random.copy_from_slice(&id.as_bytes()[8..]);
+        let forwarded = tokio::time::timeout(
+            self.inner.cfg.call_timeout,
+            self.inner
+                .t
+                .forward_document(from, message, to, i64::from_le_bytes(random)),
+        )
+        .await
+        .map_err(|_| transient("forwarding a part took too long".to_owned()))?
+        .map_err(|error| transient(error.to_string()))?;
+        Ok(forwarded.map(|message| encode_ref(to, message)))
+    }
+
     async fn resolve_part_upload(&self, id: UploadId) -> Result<Option<RemoteRef>, StorageError> {
         self.check_held()?;
         match self.search_part(id).await? {

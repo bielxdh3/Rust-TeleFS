@@ -993,6 +993,25 @@ impl Transport for FakeTransport {
         Ok(info)
     }
 
+    async fn private_channels(&self) -> TgResult<Vec<DialogInfo>> {
+        self.enter("private_channels").await?;
+        let g = self.g();
+        Ok(g.channels
+            .iter()
+            .map(|c| DialogInfo {
+                id: c.channel.id,
+                title: c.title.clone(),
+                kind: DialogKind::Channel,
+                channel: Some(c.channel),
+            })
+            .collect())
+    }
+
+    async fn channel_about(&self, channel: ChannelRef) -> TgResult<String> {
+        self.enter("channel_about").await?;
+        Ok(self.about_of(channel.id).unwrap_or_default())
+    }
+
     async fn owned_channels(&self) -> TgResult<Vec<ChannelInfo>> {
         self.enter("owned_channels").await?;
         Ok(self.g().channels.clone())
@@ -1215,6 +1234,29 @@ impl Transport for FakeTransport {
             }
         }
     }
+    async fn forward_document(
+        &self,
+        from: ChannelRef,
+        message: i32,
+        to: ChannelRef,
+        _random_id: i64,
+    ) -> TgResult<Option<i32>> {
+        self.enter("forward_document").await?;
+        let mut g = self.g();
+        let stored = g
+            .messages
+            .get(&(from.id, message))
+            .map(|m| Stored {
+                text: m.text.clone(),
+                doc: m.doc.clone(),
+            })
+            .ok_or_else(|| rpc(400, "MESSAGE_ID_INVALID"))?;
+        let id = g.next_msg;
+        g.next_msg += 1;
+        g.messages.insert((to.id, id), stored);
+        Ok(Some(id))
+    }
+
     async fn send_document(&self, up: DocumentUpload<'_>) -> TgResult<Message> {
         self.enter("send_document").await?;
         let (message, response_delay) = {

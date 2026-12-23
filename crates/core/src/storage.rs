@@ -136,6 +136,20 @@ pub trait RemoteStorage: Send + Sync + 'static {
         self.put_part_with_id(id, len, data)
     }
 
+    /// Copy the published part `source` into the namespace chosen for a folder without sending
+    /// its bytes. `len` is the part's stored length: a document holding more than that (a bundle)
+    /// is refused, so no other file's bytes travel with it. `None` when the backend has nothing to copy: it is already there, or there
+    /// is only one namespace.
+    fn forward_part(
+        &self,
+        _namespace: Option<String>,
+        _source: &RemoteRef,
+        _len: u64,
+        _id: UploadId,
+    ) -> impl Future<Output = Result<Option<RemoteRef>, StorageError>> + Send {
+        async { Ok(None) }
+    }
+
     /// Resolve a prior upload identity without retransmitting its bytes. `None` means the
     /// backend can confirm that no part was published for this ID; errors mean it cannot yet
     /// determine the result or does not support lookup.
