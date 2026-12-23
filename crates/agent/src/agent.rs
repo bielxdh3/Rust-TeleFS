@@ -2095,13 +2095,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             None
         };
 
+        // Older routing data has no node_id: the folder name identifies those routes.
+        let key = telefs_core::path::name_key(name);
+        let of_folder = |existing: &str, route: &ChannelRoute| {
+            telefs_core::path::name_key(existing) == key || route.node_id == Some(node.id)
+        };
         let previous = {
             let mut rec = lock(&drive.rec);
             let previous = (rec.folder_channels.clone(), rec.known_channels.clone());
-            let key = telefs_core::path::name_key(name);
-            rec.folder_channels.retain(|existing, route| {
-                telefs_core::path::name_key(existing) != key && route.node_id != Some(node.id)
-            });
+            rec.folder_channels
+                .retain(|existing, route| !of_folder(existing, route));
             if let Some(route) = selected {
                 rec.folder_channels.insert(name.to_owned(), route);
                 if !rec.known_channels.contains(&route.channel) {
@@ -2116,16 +2119,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             rec.known_channels = previous.1;
             return Err(e);
         }
-        let old_route = previous
+        let old_routes: Vec<_> = previous
             .0
-            .values()
-            .find(|route| route.node_id == Some(node.id))
-            .copied();
-        let route_changed = old_route.is_some_and(|old| {
+            .iter()
+            .filter(|(existing, route)| of_folder(existing, route))
+            .collect();
+        let route_changed = old_routes.iter().any(|(_, old)| {
             selected.is_none_or(|new| old.dialog_id != new.dialog_id || old.channel != new.channel)
         });
         {
             let mut statuses = lock(&drive.remote_views.statuses);
+            for (existing, old) in &old_routes {
+                statuses.remove(&folder_view_status_key(old.node_id, existing));
+            }
             let key = folder_view_status_key(Some(node.id), name);
             if selected.is_some() {
                 statuses.insert(
@@ -2135,8 +2141,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         sync_state: FolderSyncState::Syncing,
                     },
                 );
-            } else {
-                statuses.remove(&key);
             }
         }
         {

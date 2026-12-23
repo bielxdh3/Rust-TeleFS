@@ -1154,3 +1154,26 @@ async fn the_catalog_identity_ignores_access_times_and_follows_real_changes() {
     v.delete("/b").unwrap();
     check("deleting");
 }
+
+#[tokio::test]
+async fn a_cancelled_oversized_request_holds_neither_a_slot_nor_bytes() {
+    let slots = Semaphore::new(2);
+    let bytes = UploadBytes::new(10);
+    let cancel = CancellationToken::new();
+    let held = upload_permits(&slots, &bytes, 1, &cancel).await.unwrap();
+    let waiting = upload_permits(&slots, &bytes, 100, &cancel);
+    let stop = async {
+        tokio::task::yield_now().await;
+        cancel.cancel();
+    };
+    let (waited, ()) = tokio::join!(waiting, stop);
+    assert!(waited.unwrap().is_none());
+    assert_eq!(slots.available_permits(), 1);
+    drop(held);
+
+    let alone = upload_permits(&slots, &bytes, u64::MAX, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(alone.is_some());
+    assert_eq!(bytes.permits.available_permits(), 0);
+}

@@ -2040,6 +2040,55 @@ async fn mapped_folders_follow_channel_files_renames_and_deletions() {
     fx.agent.shutdown().await;
 }
 
+/// Routing saved by older releases names the folder but has no `node_id`.
+#[tokio::test]
+async fn unlinking_a_legacy_folder_route_removes_its_telegram_folder() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings.clone(), true).await;
+    let drive = add(&fx.agent, "shared", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let channel = fx.transport.seed_channel("Archive", "mapped channel");
+    fx.transport.seed_document_with_mime(
+        channel.channel.id,
+        "guide.pdf",
+        "application/pdf",
+        b"channel bytes".to_vec(),
+    );
+    let link = |chat_id| RequestBody::SetFolderChannel {
+        drive: drive.id.clone(),
+        folder: "/Archive".into(),
+        chat_id,
+    };
+    ok(&fx.agent, link(Some(channel.channel.id))).await;
+    let path = "/Archive/Telegram/Documents/guide.pdf";
+    eventually("the channel document in the mapped folder", || async {
+        volume.stat(path).is_ok()
+    })
+    .await;
+    drop(volume);
+    fx.mounter.mounted.lock().unwrap().clear();
+    fx.agent.shutdown().await;
+
+    let mut records = load_drives(&fx.paths.drives_file()).unwrap();
+    for route in records[0].folder_channels.values_mut() {
+        route.node_id = None;
+    }
+    save_drives(&fx.paths.drives_file(), &records).unwrap();
+
+    let (restarted, mounter) = build(&fx.paths, &fx.transport, timings);
+    restarted.start().await;
+    mount(&restarted, &drive.id).await;
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    assert!(volume.stat(path).is_ok());
+    ok(&restarted, link(None)).await;
+    assert!(volume.stat("/Archive/Telegram").is_err());
+    assert!(volume.stat("/Archive").is_ok());
+    restarted.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_restart() {
     let fx = fixture(fast(), true).await;
