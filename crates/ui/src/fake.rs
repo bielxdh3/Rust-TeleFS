@@ -525,6 +525,7 @@ impl FakeAgent {
                 }
                 Ok(ResponseBody::Ack)
             }
+            SetDriveSync { .. } => Ok(ResponseBody::Ack),
             SetSnapshotInterval {
                 drive,
                 interval_secs,

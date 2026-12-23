@@ -35,6 +35,7 @@ use telefs_telegram::error::{TgError, classify};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
+use telefs_telegram::sync_log::SyncLog;
 use telefs_telegram::transport::{ChannelRef, ChannelRoute, DialogKind, Transport};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -267,6 +268,19 @@ fn daily_run_file(drive_dir: &Path) -> PathBuf {
     drive_dir.join("daily-sync-day")
 }
 
+/// Holds whether a drive is kept in step with other PCs, and this PC's name in that.
+fn sync_file(drive_dir: &Path) -> PathBuf {
+    drive_dir.join("sync")
+}
+
+/// `(on, this PC's name)`. The name survives switching sync off: under a new one the catalog would
+/// look like another PC's.
+fn sync_setting(file: &Path) -> Option<(bool, String)> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let (on, device) = text.split_once('\n')?;
+    Some((on == "on", device.to_owned()))
+}
+
 impl<T: Transport> Drive<T> {
     fn new(rec: DriveRecord, restore_error: Option<String>) -> Self {
         let (schedule, _) = watch::channel(Schedule::of(&rec));
@@ -298,6 +312,29 @@ struct SnapCtx<T: Transport> {
     conflicts: PathBuf,
     lock: Arc<tokio::sync::Mutex<()>>,
     routing: Arc<Mutex<RemoteRouting>>,
+    sync_file: PathBuf,
+}
+
+impl<T: Transport> SnapCtx<T> {
+    /// This PC's name, while the drive is being synced.
+    fn sync_device(&self) -> Option<String> {
+        sync_setting(&self.sync_file).and_then(|(on, device)| on.then_some(device))
+    }
+
+    /// Apply what the other PCs posted and post what changed here.
+    async fn sync(&self) -> Result<(), String> {
+        let Some(device) = self.sync_device() else {
+            return Ok(());
+        };
+        self.volume
+            .sync_enroll(&device)
+            .map_err(|e| e.to_string())?;
+        SyncLog::new(self.storage.clone(), self.key.clone())
+            .sync_once(&self.volume, &device)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 impl<T: Transport> Clone for SnapCtx<T> {
@@ -314,6 +351,7 @@ impl<T: Transport> Clone for SnapCtx<T> {
             conflicts: self.conflicts.clone(),
             lock: self.lock.clone(),
             routing: self.routing.clone(),
+            sync_file: self.sync_file.clone(),
         }
     }
 }
@@ -650,6 +688,32 @@ impl<T: Transport> SnapCtx<T> {
             clear_pending_publish(&self.pending_publish_file)?;
         }
         if remote_id == cursor.head_message_id {
+            return Ok(None);
+        }
+        // on a synced drive another PC's snapshot is news: its changes arrive through the log
+        if self.sync_device().is_some()
+            && let Some((head_id, head)) = latest.as_ref()
+        {
+            let previous = head.prev.as_ref().map(|(_, s)| (s.msg, s.taken_ms));
+            let ledger = Ledger {
+                retained: previous
+                    .into_iter()
+                    .chain([(head.snapshot.msg, head.snapshot.taken_ms)])
+                    .collect(),
+                pending: None,
+                published_fingerprint: None,
+            };
+            ledger.save(&self.ledger)?;
+            self.volume
+                .set_snapshot_floor(ledger.floor())
+                .map_err(|e| e.to_string())?;
+            save_snapshot_cursor(
+                &self.cursor_file,
+                &SnapshotCursor {
+                    head_message_id: Some(*head_id),
+                    ..SnapshotCursor::default()
+                },
+            )?;
             return Ok(None);
         }
 
@@ -1668,6 +1732,28 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Ok(ResponseBody::Drive(info))
     }
 
+    async fn set_drive_sync(&self, id: &str, enabled: bool) -> Result<ResponseBody, ErrorBody> {
+        let d = self.need_drive(id)?;
+        let dir = self.paths.drive_dir(id);
+        let file = sync_file(&dir);
+        let device = sync_setting(&file).map_or_else(
+            || {
+                let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".to_owned());
+                let unique = new_drive_id();
+                let tail = unique.get(unique.len().saturating_sub(4)..).unwrap_or("");
+                format!("{pc} {tail}")
+            },
+            |(_, device)| device,
+        );
+        let text = format!("{}\n{device}", if enabled { "on" } else { "off" });
+        let tmp = file.with_extension("tmp");
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&tmp, text))
+            .and_then(|()| std::fs::rename(&tmp, &file))
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        Ok(ResponseBody::Drive(self.info(&d).await))
+    }
+
     fn register_drive(&self, d: Arc<Drive<T>>, owns_reservation: bool) -> Result<(), ErrorBody> {
         let rec = lock(&d.rec).clone();
         let _persist = lock(&self.persist);
@@ -1725,6 +1811,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             conflicts: self.paths.drive_dir(&id).join("conflicts"),
             lock: d.snap.clone(),
             routing: d.routing.clone(),
+            sync_file: sync_file(&self.paths.drive_dir(&id)),
         })
     }
 
@@ -2092,6 +2179,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             conflicts: self.paths.drive_dir(&rec.id).join("conflicts"),
             lock: d.snap.clone(),
             routing: d.routing.clone(),
+            sync_file: sync_file(&self.paths.drive_dir(&rec.id)),
         };
         let tasks = self.spawn_background(
             &rec.id,
@@ -2136,6 +2224,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         );
         let (events, id_s) = (self.events.clone(), id.to_owned());
         let (vol, c) = (volume.clone(), cancel.clone());
+        let synced = snap.clone();
         let work = tokio::spawn(async move {
             let mut last: Option<TransferInfo> = None;
             let mut last_purge = Instant::now();
@@ -2149,6 +2238,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 if let Err(e) = vol.run_uploads_cancellable(2, &c).await {
                     tracing::warn!("uploads on {id_s}: {e}");
+                }
+                // before deleting, so that what the other PCs acked is known; a record posted
+                // again after a cancelled pass is the same message
+                let result = tokio::select! {
+                    () = c.cancelled() => return,
+                    result = synced.sync() => result,
+                };
+                if let Err(e) = result {
+                    tracing::warn!("sync of {id_s}: {e}");
                 }
                 if let Err(e) = vol.process_deletions(16).await {
                     tracing::warn!("deletions on {id_s}: {e}");
@@ -3824,6 +3922,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             ListImportedChatDocuments { chat_id } => {
                 self.list_imported_chat_documents(chat_id).await
             }
+            SetDriveSync { drive, enabled } => self.set_drive_sync(&drive, enabled).await,
             SetSnapshotInterval {
                 drive,
                 interval_secs,

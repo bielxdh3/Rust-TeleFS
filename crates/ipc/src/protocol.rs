@@ -362,6 +362,11 @@ pub enum RequestBody {
         #[serde(default)]
         daily_at: Option<u16>,
     },
+    /// Keep this drive in step with the other PCs that mount it (they all need this on).
+    SetDriveSync {
+        drive: DriveId,
+        enabled: bool,
+    },
     /// Bind a first-level folder to an existing selected Telegram channel; `null` removes the binding.
     SetFolderChannel {
         drive: DriveId,
@@ -466,6 +471,7 @@ impl RequestBody {
                     Ok(())
                 }
             }
+            SetDriveSync { drive, .. } => d(drive),
             SetSnapshotInterval {
                 drive,
                 interval_secs,

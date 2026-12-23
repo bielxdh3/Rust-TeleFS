@@ -114,7 +114,8 @@ Each step ships on its own with tests, and does nothing for drives without sync.
    Done against the fake transport; reading history has not run against Telegram.
 5. Acks and the deletion gate. Done: a PC records when it last had nothing to publish, and only
    parts unused since before the last such moment every other PC has acked are deleted.
-6. Agent loop, joining a drive, device removal. Done so far: one cycle (read, apply, post, ack),
-   preparing a volume made from a snapshot, and device removal. Left: the agent running it, and
-   treating a snapshot head from another PC as news instead of a conflict.
+6. Agent loop, joining a drive, device removal. The agent syncs a drive switched on with
+   `SetDriveSync` and takes another PC's snapshot head as news. Turn it on first on the PC that has
+   the files, then on the other: a catalog restored from before that joins as a new drive, and files
+   both have show up twice. Left: a request to remove a device.
 7. Drive card status and conflict review.

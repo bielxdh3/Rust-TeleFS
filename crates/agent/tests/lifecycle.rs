@@ -5638,3 +5638,90 @@ async fn a_daily_time_that_cannot_be_saved_leaves_the_pending_run_due() {
     .await;
     fx.agent.shutdown().await;
 }
+
+/// Two PCs on one channel: what either writes shows up on the other while both are mounted, and
+/// neither one's catalog snapshot is taken for a conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_synced_drive_shows_each_pc_what_the_other_writes() {
+    async fn reads(volume: &Vol, path: &str) -> Option<Vec<u8>> {
+        let h = volume.open_file(path).ok()?;
+        let data = volume.read(h, 0, 100).await.ok();
+        volume.close(h).unwrap();
+        data
+    }
+    async fn sync_on(agent: &Ag, drive: &str) {
+        ok(
+            agent,
+            RequestBody::SetDriveSync {
+                drive: drive.into(),
+                enabled: true,
+            },
+        )
+        .await;
+    }
+    async fn snapshot(agent: &Ag, drive: &str) {
+        let answer = ok(
+            agent,
+            RequestBody::SnapshotNow {
+                drive: drive.into(),
+            },
+        )
+        .await;
+        assert!(matches!(answer, ResponseBody::Snapshot(_)), "{answer:?}");
+    }
+
+    let first = fixture(fast(), true).await;
+    let original = add(&first.agent, "shared", "X:").await;
+    mount(&first.agent, &original.id).await;
+    sync_on(&first.agent, &original.id).await;
+    let a = first.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&a, "/a.txt", b"from a").await;
+    eventually("A to publish its file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a.txt").unwrap().version > 0
+    })
+    .await;
+    snapshot(&first.agent, &original.id).await;
+    let channel =
+        telefs_agent::drive::load_drives(&first.paths.drives_file()).unwrap()[0].channel_id;
+
+    let other_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(other_pc.path().join("agent"));
+    let (second, mounter) = build(&paths, &first.transport, fast());
+    second.start().await;
+    let adopted = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &adopted.id).await;
+    sync_on(&second, &adopted.id).await;
+    let b = mounter.mounted.lock().unwrap()[0].1.clone();
+
+    write_file(&b, "/b.txt", b"from b").await;
+    eventually("B's file on A", || async {
+        reads(&a, "/b.txt").await.as_deref() == Some(b"from b".as_slice())
+    })
+    .await;
+    write_file(&a, "/later.txt", b"a again").await;
+    eventually("A's new file on B", || async {
+        reads(&b, "/later.txt").await.as_deref() == Some(b"a again".as_slice())
+    })
+    .await;
+
+    // each published a snapshot the other did not: that is news, not a conflict
+    snapshot(&second, &adopted.id).await;
+    snapshot(&first.agent, &original.id).await;
+
+    assert_eq!(a.list("/").unwrap().len(), 3);
+    assert_eq!(b.list("/").unwrap().len(), 3);
+    second.shutdown().await;
+    first.agent.shutdown().await;
+}
