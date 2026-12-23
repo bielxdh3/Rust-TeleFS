@@ -618,6 +618,19 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.db.with(position)
     }
 
+    /// The newest log record this PC has read or published.
+    pub fn sync_seen_position(&self) -> Result<i64> {
+        self.inner.db.with(|c| {
+            Ok(
+                c.query_row("SELECT value FROM meta WHERE key = 'sync_seen'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .unwrap_or(0),
+            )
+        })
+    }
+
     /// What changed here since it was last published, in an order another PC can apply: deleted
     /// files (their names are free again), then folders before what is inside them, then deleted
     /// folders (now empty). A file still uploading is held back until the remote confirms it.

@@ -4322,6 +4322,7 @@ async fn mounting_legacy_encrypted_snapshot_keeps_local_trusted_folder_routes() 
             b3: blake3::hash(&encrypted).to_hex().to_string(),
             taken_ms: 0,
         },
+        sync_position: None,
         encrypted: true,
         prev: None,
         routing: forged_routes,
@@ -7615,6 +7616,99 @@ async fn a_synced_drive_shows_each_pc_what_the_other_writes() {
     let mut events = first.agent.subscribe();
     next_sync(&mut events, |s| s.devices.is_empty()).await;
     first.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_on_client_conflicts_with_a_sync_off_snapshot_publish() {
+    let base = fixture(fast(), true).await;
+    let original = add(&base.agent, "shared", "X:").await;
+    mount(&base.agent, &original.id).await;
+    let original_volume = base.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&original_volume, "/base.txt", b"common base").await;
+    settled(&base.agent, &original.id).await;
+    ok(
+        &base.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&base.paths.drives_file()).unwrap()[0].channel_id;
+
+    let local = tempfile::tempdir().unwrap();
+    let paths = Paths::new(local.path().join("agent"));
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(20);
+    let (synced, mounter) = build(&paths, &base.transport, timings);
+    synced.start().await;
+    let drive = match ok(
+        &synced,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared-sync-on".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(drive) => drive,
+        other => panic!("{other:?}"),
+    };
+    mount(&synced, &drive.id).await;
+    ok(
+        &synced,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    let local_volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&local_volume, "/local-edit.txt", b"local edit to preserve").await;
+    settled(&synced, &drive.id).await;
+    eventually("the local edit to enter the sync log", || async {
+        local_volume.sync_pending().unwrap().is_empty() && local_volume.sync_position().unwrap() > 0
+    })
+    .await;
+
+    // This mounted client has sync off, so its new catalog content never enters the sync log.
+    write_file(&original_volume, "/remote-edit.txt", b"not in the sync log").await;
+    settled(&base.agent, &original.id).await;
+    ok(
+        &base.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let storage = telefs_telegram::storage::TelegramStorage::new(
+        base.transport.clone(),
+        telefs_telegram::transport::ChannelRef {
+            id: channel,
+            access_hash: channel * 7,
+        },
+        telefs_telegram::storage::StorageConfig::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let remote = telefs_telegram::snapshot::SnapshotStore::new(storage, None);
+    let remote_head = remote.latest().await.unwrap().unwrap().0;
+
+    let result = synced
+        .handle(RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(result.code, ErrorCode::Conflict);
+    assert_eq!(
+        remote.latest().await.unwrap().unwrap().0,
+        remote_head,
+        "the sync-on client must not replace a head whose changes are absent from its log"
+    );
+
+    synced.shutdown().await;
+    base.agent.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

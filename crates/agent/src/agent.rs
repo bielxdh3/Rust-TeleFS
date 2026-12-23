@@ -684,6 +684,33 @@ impl<T: Transport> SnapCtx<T> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
+
+    fn sync_position_for_snapshot(&self) -> Result<Option<(String, i64)>, String> {
+        let Some(device) = self.sync_device() else {
+            return Ok(None);
+        };
+        // This frontier includes our own records already published but not yet read back.
+        let position = self
+            .volume
+            .sync_seen_position()
+            .map_err(|e| e.to_string())?;
+        if !self
+            .volume
+            .sync_pending()
+            .map_err(|e| e.to_string())?
+            .is_empty()
+        {
+            return Ok(None);
+        }
+        let stats = self.volume.stats().map_err(|e| e.to_string())?;
+        if stats.queue.pending_bytes != 0
+            || stats.queue.failed_bytes != 0
+            || stats.queue.unverified != 0
+        {
+            return Ok(None);
+        }
+        Ok(Some((device, position)))
+    }
 }
 
 impl<T: Transport> Clone for SnapCtx<T> {
@@ -1039,31 +1066,41 @@ impl<T: Transport> SnapCtx<T> {
         if remote_id == cursor.head_message_id {
             return Ok(None);
         }
-        // on a synced drive another PC's snapshot is news: its changes arrive through the log
-        if self.sync_device().is_some()
-            && let Some((head_id, head)) = latest.as_ref()
+        if let Some((head_id, head)) = latest.as_ref()
+            && let Some(position) = head.sync_position
+            && position >= 0
+            && let Some(device) = self.sync_device()
         {
-            let previous = head.prev.as_ref().map(|(_, s)| (s.msg, s.taken_ms));
-            let ledger = Ledger {
-                retained: previous
-                    .into_iter()
-                    .chain([(head.snapshot.msg, head.snapshot.taken_ms)])
-                    .collect(),
-                pending: None,
-                published_fingerprint: None,
-            };
-            ledger.save(&self.ledger)?;
-            self.volume
-                .set_snapshot_floor(ledger.floor())
-                .map_err(|e| e.to_string())?;
-            save_snapshot_cursor(
-                &self.cursor_file,
-                &SnapshotCursor {
-                    head_message_id: Some(*head_id),
-                    ..SnapshotCursor::default()
-                },
-            )?;
-            return Ok(None);
+            let log = SyncLog::new(self.storage.clone(), self.key.clone());
+            if self.volume.sync_enroll(&device).is_ok()
+                && log.sync_once(&self.volume, &device).await.is_ok()
+                && self
+                    .volume
+                    .sync_position()
+                    .is_ok_and(|current| current >= position)
+            {
+                let previous = head.prev.as_ref().map(|(_, s)| (s.msg, s.taken_ms));
+                let ledger = Ledger {
+                    retained: previous
+                        .into_iter()
+                        .chain([(head.snapshot.msg, head.snapshot.taken_ms)])
+                        .collect(),
+                    pending: None,
+                    published_fingerprint: None,
+                };
+                ledger.save(&self.ledger)?;
+                self.volume
+                    .set_snapshot_floor(ledger.floor())
+                    .map_err(|e| e.to_string())?;
+                save_snapshot_cursor(
+                    &self.cursor_file,
+                    &SnapshotCursor {
+                        head_message_id: Some(*head_id),
+                        ..SnapshotCursor::default()
+                    },
+                )?;
+                return Ok(None);
+            }
         }
 
         // Finish what can be confirmed before taking the conflict copy. Unverified or failed
@@ -1148,11 +1185,22 @@ impl<T: Transport> SnapCtx<T> {
         self.volume
             .set_snapshot_floor(ledger.floor())
             .map_err(|e| e.to_string())?;
+        let sync_position_before = self.sync_position_for_snapshot()?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
         let (export_ms, bytes, _, saved) =
             tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
                 .await
                 .map_err(|e| e.to_string())??;
+        let sync_position_after = self.sync_position_for_snapshot()?;
+        let sync_position = match (sync_position_before, sync_position_after) {
+            (Some((device, position)), Some((after_device, after_position)))
+                if device == after_device && position == after_position =>
+            {
+                Some(position)
+            }
+            _ => None,
+        };
+        let store = store.with_sync_position(sync_position);
         let routing = lock(&self.routing).clone();
         let expected_head = latest.as_ref().map(|(id, _)| *id);
         save_pending_publish(
