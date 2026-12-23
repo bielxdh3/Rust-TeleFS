@@ -501,6 +501,39 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// For an interactive writer, after it wrote `len` bytes at `offset`: in RAM mode, once the
+    /// buffer is a quarter full, send complete parts as they appear. A writer that only started
+    /// them on reaching a full buffer would wait for a whole part from a standing start, and so
+    /// would a cancelled copy. Never waits: an upload already holding the file sends them.
+    pub async fn start_ready_parts(&self, h: Handle, offset: u64, len: u64) -> Result<()> {
+        let part = self.part_geometry().2.max(1);
+        // only a write that completed a part has anything new to send
+        if !self.inner.cfg.memory_staging
+            || offset / part == (offset + len) / part
+            || self.inner.cache.memory_staging_stats().0 < self.inner.cache.staging_limit() / 4
+        {
+            return Ok(());
+        }
+        let id = self.node_of(h)?;
+        // The end of the file stays local until it is closed: it is what gets read back right
+        // after the copy, and it is queued then anyway.
+        let size = self.file(id)?.size;
+        let Some(keep) = self
+            .inner
+            .cache
+            .entry(id)?
+            .map(|e| [(size - 1) / e.res_block])
+        else {
+            return Ok(());
+        };
+        let window = self.spill_window(id);
+        tokio::select! {
+            biased;
+            started = self.top_up_window(id, &keep, &window) => started,
+            () = std::future::ready(()) => Ok(()),
+        }
+    }
+
     /// Start ready parts until the backend's shared chunk window has no more part slots.
     async fn top_up_window(
         &self,

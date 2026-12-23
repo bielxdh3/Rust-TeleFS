@@ -1623,7 +1623,11 @@ fn speed_card(
 }
 
 fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    // The chart is only paint: this is what a screen reader gets instead.
+    let summary = chart_summary(history, now_ms);
+    response.widget_info(|| WidgetInfo::labeled(Role::Image, true, summary.as_str()));
     let plot = rect.shrink2(vec2(0.0, 6.0));
     let painter = ui.painter();
     painter.line_segment(
@@ -1664,6 +1668,21 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, 
             painter.line_segment([Pos2::new(x, y), Pos2::new(end, y)], stroke);
             x = end + gap;
         }
+    }
+}
+
+/// The speed chart in words: the current rate and the five-minute average and peak.
+fn chart_summary(history: &SpeedHistory, now_ms: i64) -> String {
+    match speed_window_stats(&history.bucket_averages(now_ms)) {
+        Some((average, peak)) => trf(
+            "Upload speed chart, last 5 minutes: now {}, average {}, peak {}.",
+            &[
+                format_speed(history.smoothed_bytes_per_sec(now_ms).unwrap_or(0)),
+                format_speed(average as u64),
+                format_speed(peak as u64),
+            ],
+        ),
+        None => tr("Upload speed chart, last 5 minutes: no uploads.").into_owned(),
     }
 }
 

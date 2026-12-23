@@ -2455,3 +2455,33 @@ fn pausing_a_large_part_shows_pausing_until_it_is_confirmed() {
     assert_eq!(harness.query_all_by_label("Resume upload").count(), 0);
     assert!(harness.query_all_by_label("Pausing...").count() >= 1);
 }
+
+#[test]
+fn the_speed_chart_tells_a_screen_reader_what_it_shows() {
+    for (lang, expected, idle) in [
+        (
+            Lang::EnUs,
+            "Upload speed chart, last 5 minutes: now 30.0 MB/s, average 20.0 MB/s, peak 30.0 MB/s.",
+            "Upload speed chart, last 5 minutes: no uploads.",
+        ),
+        (
+            Lang::PtBr,
+            "Gráfico de velocidade de envio, últimos 5 minutos: agora 30,0 MB/s, média 20,0 MB/s, pico 30,0 MB/s.",
+            "Gráfico de velocidade de envio, últimos 5 minutos: nenhum envio.",
+        ),
+    ] {
+        set_lang(lang);
+        let mut state = sample_state();
+        state.history = SpeedHistory::default();
+        state.history.push(sample(60_000, 10_000_000), 60_000);
+        state.history.push(sample(120_000, 30_000_000), 120_000);
+        let harness = harness_with(1_280.0, state);
+        harness.get_by_role_and_label(egui::accesskit::Role::Image, expected);
+
+        let mut state = sample_state();
+        state.history = SpeedHistory::default();
+        let harness = harness_with(1_280.0, state);
+        harness.get_by_role_and_label(egui::accesskit::Role::Image, idle);
+    }
+    set_lang(Lang::EnUs);
+}
