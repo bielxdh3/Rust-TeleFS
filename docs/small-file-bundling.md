@@ -70,8 +70,8 @@ The document name and size reveal how much was bundled, not the file names or bo
 ## Migration
 
 - Old rows have `ref_offset` 0 and read as before. Nothing is rewritten.
-- It is schema version 21, so an older app refuses the catalog instead of reading a member from the
-  start of its bundle. Versions 17 (network), 18 (pause), 19 (copy) and 20 (node identity) are taken.
+- It is schema version 25, so an older app refuses the catalog instead of reading a member from the
+  start of its bundle. Versions 17 to 20 are taken and 21 to 24 belong to the sync branch.
 - Migrations carry explicit versions, as in `rust/v1.2`, and a build applies the ones it has not
   applied, so the gap is filled when the branches meet.
 - Snapshots must carry `ref_offset`, including their fingerprint when it is not zero.
@@ -89,8 +89,18 @@ The document name and size reveal how much was bundled, not the file names or bo
 3. Encryption and snapshot tests.
 4. Compaction.
 
+## With other features
+
+- A copy of a bundled file references the same member (`ref_offset` travels with the part), and a
+  file identical to a published part is never put in a bundle.
+- A paused file is left out of bundles.
+- One worker gathers a bundle at a time; the others upload larger files meanwhile.
+- Sync records must carry `ref_offset` before the sync branch and bundling are combined.
+
 ## Not done yet
 
+- Off in the app. Four existing agent tests expect small files to be published one by one (upload
+  concurrency, pause, retry after unmount), so turning it on needs a decision about them.
 - Compaction (step 4). A mostly dead bundle keeps its whole document.
 - A waiting period before a small bundle is sent.
 - The bundle buffer (at most one part) is not counted in the RAM write budget.

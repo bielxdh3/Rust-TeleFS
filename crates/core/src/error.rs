@@ -49,6 +49,7 @@ pub enum ErrorKind {
     IsADirectory,
     NotADirectory,
     NoSpace,
+    ReadOnly,
     Integrity,
     StorageTransient,
     StoragePermanent,
@@ -81,6 +82,8 @@ pub enum CoreError {
     NotADirectory,
     #[error("cache is full of unconfirmed data")]
     NoSpace,
+    #[error("the drive is read-only until the login is confirmed")]
+    ReadOnly,
     #[error("integrity check failed: {0}")]
     Integrity(String),
     #[error(transparent)]
@@ -119,6 +122,7 @@ impl CoreError {
             Self::IsADirectory => ErrorKind::IsADirectory,
             Self::NotADirectory => ErrorKind::NotADirectory,
             Self::NoSpace => ErrorKind::NoSpace,
+            Self::ReadOnly => ErrorKind::ReadOnly,
             Self::Integrity(_) => ErrorKind::Integrity,
             Self::Storage(e) if e.transient => ErrorKind::StorageTransient,
             Self::Storage(_) => ErrorKind::StoragePermanent,

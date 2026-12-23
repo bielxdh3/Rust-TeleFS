@@ -765,15 +765,22 @@ impl<S: RemoteStorage> Volume<S> {
         let reader = reader.watch_range(offset, end);
         let remote_len = len + len.div_ceil(bs) * overhead;
         let permit_started = Instant::now();
-        let _permit = self
-            .inner
-            .uploads
-            .acquire()
-            .await
-            .map_err(|_| CoreError::Cancelled)?;
+        let Some(_permit) = upload_permits(
+            &self.inner.upload_slots,
+            &self.inner.upload_bytes,
+            remote_len,
+            &node_cancel,
+        )
+        .await?
+        else {
+            return Ok(Spilled::Superseded);
+        };
         self.inner
             .write_buffer_stats
             .add_permit_wait(permit_started.elapsed());
+        if node_cancel.is_cancelled() {
+            return Ok(Spilled::Superseded);
+        }
         // an earlier try under this identity may already have been accepted by the remote
         let earlier_try: bool = self.inner.db.with(|c| {
             Ok(c.query_row(
@@ -782,7 +789,40 @@ impl<S: RemoteStorage> Volume<S> {
                 |r| r.get(0),
             )?)
         })?;
-        self.inner.db.tx_durable(|c| {
+        // A copy of a file already on the drive: point at its part instead of sending it.
+        let reused = if !earlier_try && self.has_reuse_candidate(idx, offset, len, bs, overhead)? {
+            let (source, _) = self.part_reader(
+                id,
+                &node,
+                &ent,
+                &rv,
+                &guard,
+                epoch,
+                (offset, len, bs),
+                self.inner.cipher.as_ref().map(|cipher| CryptCtx {
+                    cipher: cipher.clone(),
+                    node: id,
+                    version: target,
+                    part: idx,
+                    upload_id,
+                }),
+            )?;
+            match source.drain() {
+                Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
+                Err(_) if lock(&guard).changed(epoch, offset, end) => {
+                    return Ok(Spilled::Superseded);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
+        let is_copy = reused.is_some();
+        let ref_offset = reused.as_ref().map_or(0, |source| source.ref_offset);
+        let (remote, h, seal) = if let Some(source) = reused {
+            (source.remote, source.hashes, source.seal)
+        } else {
+            self.inner.db.tx_durable(|c| {
             c.execute(
                 "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
@@ -801,56 +841,58 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        // A deleted or replaced file stops its in-flight part at once; the journal row stays so
-        // a part the remote committed anyway is settled by the reconciliation pass.
-        tracing::info!("starting write-buffer part upload");
-        let put = self.put_part_once(
-            upload_namespace(&self.inner.catalog, &node)?,
-            upload_id,
-            remote_len,
-            reader,
-            earlier_try,
-        );
-        let put = tokio::select! {
-            biased;
-            () = node_cancel.cancelled() => return Ok(Spilled::Superseded),
-            put = put => put,
-        };
-        let remote = match put {
-            Ok(r) => r,
-            Err(e) => {
-                let changed = lock(&guard).changed(epoch, offset, end);
-                if changed {
-                    // Only a put that never took the whole stream (and no earlier try) is
-                    // known not to have been accepted. A lost answer is not a rejection: the
-                    // row stays so the reconciliation pass finds and collects the object.
-                    let sent = hashes.lock().unwrap_or_else(PoisonError::into_inner).read;
-                    if !earlier_try && sent < remote_len {
-                        self.inner.db.tx(|c| {
-                            c.execute(
-                                "DELETE FROM upload_attempts WHERE upload_id = ?1",
-                                [upload_id.as_bytes().as_slice()],
-                            )?;
-                            Ok(())
-                        })?;
+            // A deleted or replaced file stops its in-flight part at once; the journal row stays so
+            // a part the remote committed anyway is settled by the reconciliation pass.
+            tracing::info!("starting write-buffer part upload");
+            let put = self.put_part_once(
+                upload_namespace(&self.inner.catalog, &node)?,
+                upload_id,
+                remote_len,
+                reader,
+                earlier_try,
+            );
+            let put = tokio::select! {
+                biased;
+                () = node_cancel.cancelled() => return Ok(Spilled::Superseded),
+                put = put => put,
+            };
+            let remote = match put {
+                Ok(r) => r,
+                Err(e) => {
+                    let changed = lock(&guard).changed(epoch, offset, end);
+                    if changed {
+                        // Only a put that never took the whole stream (and no earlier try) is
+                        // known not to have been accepted. A lost answer is not a rejection: the
+                        // row stays so the reconciliation pass finds and collects the object.
+                        let sent = hashes.lock().unwrap_or_else(PoisonError::into_inner).read;
+                        if !earlier_try && sent < remote_len {
+                            self.inner.db.tx(|c| {
+                                c.execute(
+                                    "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                                    [upload_id.as_bytes().as_slice()],
+                                )?;
+                                Ok(())
+                            })?;
+                        }
+                        return Ok(Spilled::Superseded);
                     }
-                    return Ok(Spilled::Superseded);
+                    return Err(e.into());
                 }
-                return Err(e.into());
+            };
+            let h = hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if h.read != remote_len {
+                return Err(CoreError::Integrity("the part stream ended early".into()));
             }
+            (remote, h, super::reuse::OWN_SEAL)
         };
-        let h = hashes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if h.read != remote_len {
-            return Err(CoreError::Integrity("the part stream ended early".into()));
-        }
         self.hook("spill.sent");
         // Record the part and, only if nothing changed it meanwhile, forget its blocks'
         // residency in one durable transaction; the bytes go afterwards.
         let st = lock(&guard);
-        let stale = st.changed(epoch, offset, end)
+        let mut stale = st.changed(epoch, offset, end)
             || !self.inner.cache.entry(id)?.is_some_and(|e| e.dirty)
             || self.inner.catalog.get(id).map(|n| n.version).ok() != Some(node.version);
         let size = self.inner.catalog.get(id).map_or(0, |n| n.size);
@@ -861,6 +903,7 @@ impl<S: RemoteStorage> Volume<S> {
             .map_or(self.inner.cfg.block_size, |e| e.res_block.max(1));
         let blocks: Vec<u64> = (offset / r..=(end - 1) / r).collect();
         self.inner.db.tx_durable(|c| {
+            stale = stale || (is_copy && !super::reuse::still_live(c, &remote)?);
             c.execute(
                 "UPDATE parts SET state = 'obsolete', obsolete_at = ?4
                  WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
@@ -869,8 +912,8 @@ impl<S: RemoteStorage> Volume<S> {
             let state = if stale { "obsolete" } else { "staged" };
             let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version, ref_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 (
                     id as i64,
                     target as i64,
@@ -884,6 +927,10 @@ impl<S: RemoteStorage> Volume<S> {
                     h.block_bytes(),
                     overhead as i64,
                     at,
+                    h.content.as_slice(),
+                    seal.0,
+                    seal.1,
+                    ref_offset,
                 ),
             )?;
             c.execute(

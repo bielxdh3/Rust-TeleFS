@@ -292,6 +292,7 @@ impl<S: RemoteStorage> Volume<S> {
         let guard = self.guard(id);
         let mut st = lock(&guard);
         let node = self.file(id)?;
+        self.ensure_not_remote_view(&node)?;
         if st.importing {
             // the import's staged parts are not this write's to compose with (F15)
             return Err(CoreError::AlreadyExists);
@@ -659,8 +660,10 @@ impl<S: RemoteStorage> Volume<S> {
                 (id as i64, target as i64, b.idx),
             )?;
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, seal_version, ref_offset)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged', ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, seal_version, seal_node, ref_offset, content_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'staged', ?8, ?9, ?10, ?11, ?12, ?13,
+                         (SELECT content_hash FROM parts
+                          WHERE remote_ref = ?7 AND ref_offset = ?13 AND content_hash IS NOT NULL LIMIT 1))",
                 (
                     id as i64,
                     target as i64,
@@ -673,6 +676,7 @@ impl<S: RemoteStorage> Volume<S> {
                     &b.block_hashes,
                     b.overhead as i64,
                     b.seal as i64,
+                    b.node as i64,
                     b.ref_offset as i64,
                 ),
             )?;
@@ -736,6 +740,7 @@ impl<S: RemoteStorage> Volume<S> {
         let guard = self.guard(id);
         let mut st = lock(&guard);
         let node = self.file(id)?;
+        self.ensure_not_remote_view(&node)?;
         if st.importing && !by_import {
             return Err(CoreError::AlreadyExists); // as for a write: see `write_step` (F15)
         }

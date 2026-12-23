@@ -106,7 +106,10 @@ async fn folders_that_upload_to_different_places_get_different_bundles() {
     vol.mkdir("/y").unwrap();
     for path in ["/x/1", "/y/1", "/x/2", "/y/2"] {
         let h = vol.create(path).unwrap();
-        vol.write(h, 0, &[1; 10]).await.unwrap();
+        // distinct contents: identical files would be referenced instead of sent
+        vol.write(h, 0, format!("{path:>10}").as_bytes())
+            .await
+            .unwrap();
         vol.close(h).unwrap();
     }
     vol.run_uploads(1).await.unwrap();
@@ -609,4 +612,56 @@ async fn an_encrypted_bundle_stays_within_the_largest_part() {
         )
         .unwrap();
     assert!(largest as u64 <= MAX, "a document of {largest} bytes");
+}
+
+/// A copy of a bundled file points at the same member, not at the start of the document.
+#[tokio::test]
+async fn copies_of_bundled_files_reference_their_member_and_send_nothing() {
+    let mut fx = bundling(&THREE).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    let copies = [("/b2", 2, 500), ("/c2", 3, 700)];
+    fill(&fx, &copies).await;
+
+    fx.vol.run_uploads(1).await.unwrap();
+
+    assert_eq!(fx.storage.calls(Op::Put), 1, "a copy was sent again");
+    assert_reads(&mut fx, &copies).await;
+}
+
+#[tokio::test]
+async fn a_paused_file_stays_out_of_the_bundle_until_resumed() {
+    let mut fx = bundling(&THREE).await;
+    let paused = fx
+        .vol
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|f| f.path == "/b")
+        .unwrap();
+    let pause = |on| {
+        fx.vol
+            .set_upload_paused("/b", paused.node, paused.publication_id, on)
+            .unwrap()
+    };
+    assert!(pause(true));
+
+    fx.vol.run_uploads(1).await.unwrap();
+
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 500);
+    assert!(pause(false));
+    fx.vol.run_uploads(1).await.unwrap();
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+    assert_reads(&mut fx, &THREE).await;
+}
+
+/// The eight workers of a drive gather one bundle at a time instead of claiming a file each.
+#[tokio::test]
+async fn eight_workers_gather_small_files_into_one_bundle() {
+    let fx = bundling(&[]).await;
+    for i in 0..40 {
+        fx.put_file(&format!("/s{i}"), &[1; 100]).await;
+    }
+    fx.vol.run_uploads(8).await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Put), 1);
 }

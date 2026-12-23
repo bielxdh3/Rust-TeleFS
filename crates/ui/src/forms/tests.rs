@@ -67,8 +67,10 @@ fn a_valid_form_becomes_the_request() {
         DriveOptions {
             mount_point: "T:".into(),
             label: "TeleFS".into(),
-            cache_limit: 10 * GB,
+            cache_limit: GB,
             read_cache: true,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
             cache_dir: None,
             auto_mount: true,
         }

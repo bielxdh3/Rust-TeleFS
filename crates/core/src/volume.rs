@@ -21,10 +21,10 @@ use crate::stream::{CryptCtx, NodeState, PartReader, WriteBufferStats};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -35,6 +35,7 @@ pub const MAX_MEMORY_STAGING_BYTES: u64 = 4096 << 20;
 pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
 
 pub use crate::cache::FreeSpace;
+pub use crate::catalog::RemoteViewFile;
 
 #[derive(Debug, Clone)]
 pub struct VolumeConfig {
@@ -84,6 +85,8 @@ pub struct VolumeConfig {
     /// Share (percent) of the cache disk that dirty data on disk must leave free; `0` = no
     /// reserve. Needs `free_space`.
     pub disk_free_reserve_percent: u8,
+    /// Drop clean cached files not opened for this long (`None` keeps them until size needs them).
+    pub cache_retention: Option<Duration>,
     /// How to read the free and total bytes of the cache folder's disk.
     pub free_space: Option<FreeSpace>,
     /// RAM shared with the other volumes of the agent. A volume with RAM staging keeps its
@@ -109,6 +112,7 @@ impl Default for VolumeConfig {
             direct_mode: false,
             boot_id: None,
             disk_free_reserve_percent: 0,
+            cache_retention: None,
             free_space: None,
             ram_budget: None,
         }
@@ -191,6 +195,7 @@ pub struct VolumeStats {
 mod bundle;
 mod dirty;
 mod import;
+mod reuse;
 mod spill;
 mod upload_progress;
 
@@ -208,6 +213,7 @@ struct PartRec {
     block_size: u64,
     /// Concatenated blake3 hashes of the stored blocks, 32 bytes per block.
     block_hashes: Vec<u8>,
+    /// Node the blocks were sealed under (differs from the row's node for a copied part).
     node: NodeId,
     /// Bytes encryption adds to each stored block (0 = plaintext). `block_size` is plaintext.
     overhead: u64,
@@ -291,7 +297,8 @@ fn parts_in(
     to: u64,
 ) -> Result<Vec<PartRec>> {
     let mut st = c.prepare(
-        "SELECT idx, offset, len, hash, remote_ref, block_size, block_hashes, version, overhead, node,
+        "SELECT idx, offset, len, hash, remote_ref, block_size, block_hashes, version, overhead,
+                CASE WHEN seal_node < 0 THEN node ELSE seal_node END,
                 CASE WHEN seal_version < 0 THEN version ELSE seal_version END, ref_offset FROM parts
          WHERE node = ?1 AND version = ?2 AND state = ?3 AND offset < ?5 AND offset + len > ?4 ORDER BY idx",
     )?;
@@ -351,15 +358,18 @@ struct Inner<S> {
     node_cancels: Mutex<HashMap<NodeId, Arc<CancellationToken>>>,
     /// Remote reads and deletes.
     remote: Semaphore,
-    /// Part uploads, apart from `remote`: parts take a long time each, and when they held the
-    /// same slots a read of any other file waited for whole parts to finish.
-    uploads: Semaphore,
+    /// Number of concurrent remote part calls, kept separate so small parts can fill lanes.
+    upload_slots: Semaphore,
+    /// Bytes of remote part uploads in flight, apart from `remote`.
+    upload_bytes: UploadBytes,
     /// Largest file that is packed with others into one document; 0 = never.
     bundle_limit: AtomicU64,
     /// One bundle is sent or settled at a time, which bounds its memory to one part.
     bundling: tokio::sync::Mutex<()>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
+    /// See [`Volume::set_write_blocked`].
+    write_blocked: AtomicBool,
     /// Part streams currently inside the remote backend call.
     active_upload_parts: AtomicU64,
     /// The last few downloaded runs of verified plain bytes, so small sequential reads of a file
@@ -467,6 +477,54 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Bytes of the parts on the network at once.
+pub(super) struct UploadBytes {
+    permits: Semaphore,
+    capacity: u32,
+}
+
+impl UploadBytes {
+    fn new(capacity: usize) -> Self {
+        let capacity = u32::try_from(capacity).unwrap_or(u32::MAX).max(1);
+        Self {
+            permits: Semaphore::new(capacity as usize),
+            capacity,
+        }
+    }
+
+    /// A part larger than the whole budget takes all of it and so goes alone: a dispatched part
+    /// keeps its journaled size, whatever part size the volume was reopened with.
+    fn weight(&self, remote_len: u64) -> u32 {
+        remote_len.clamp(1, u64::from(self.capacity)) as u32
+    }
+}
+
+/// Queued files large enough to fill a part's chunk window that upload at the same time.
+const LARGE_UPLOAD_JOBS: usize = 2;
+/// How often a running upload pass looks for newly queued files while it has free slots.
+const QUEUE_POLL: Duration = Duration::from_millis(100);
+
+async fn upload_permits<'a>(
+    slots: &'a Semaphore,
+    bytes: &'a UploadBytes,
+    remote_len: u64,
+    cancel: &CancellationToken,
+) -> Result<Option<(SemaphorePermit<'a>, SemaphorePermit<'a>)>> {
+    let slot = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(None),
+        permit = slots.acquire() => permit.map_err(|_| CoreError::Cancelled)?,
+    };
+    let byte_permit = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(None),
+        permit = bytes.permits.acquire_many(bytes.weight(remote_len)) => {
+            permit.map_err(|_| CoreError::Cancelled)?
+        }
+    };
+    Ok(Some((slot, byte_permit)))
+}
+
 impl<S: RemoteStorage> Volume<S> {
     /// Open (or create) a volume in `root`, recovering interrupted uploads.
     pub fn open(root: &Path, storage: Arc<S>, cfg: VolumeConfig) -> Result<Self> {
@@ -566,12 +624,36 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        let max_upload_parts = cfg.max_remote_concurrency.max(1).min(
+        let max_remote_concurrency = cfg.max_remote_concurrency.max(1);
+        let max_upload_parts = max_remote_concurrency.min(
             storage
                 .max_upload_chunk_window()
                 .max(1)
                 .div_ceil(storage.upload_chunks_per_part().max(1)),
         );
+        let (overhead, storage_block_size) = if cipher.is_some() {
+            (
+                BLOCK_OVERHEAD,
+                cfg.block_size.saturating_sub(BLOCK_OVERHEAD).max(1),
+            )
+        } else {
+            (0, cfg.block_size)
+        };
+        let max_remote_part = storage.max_part_size();
+        let fit = match max_remote_part / (storage_block_size + overhead) {
+            0 => max_remote_part.saturating_sub(overhead).max(1),
+            blocks if overhead > 0 => blocks * storage_block_size,
+            _ => max_remote_part,
+        };
+        let max_plain_part = cfg.part_size.min(fit).max(1);
+        let max_upload_part_bytes = max_plain_part.saturating_add(
+            max_plain_part
+                .div_ceil(storage_block_size)
+                .saturating_mul(overhead),
+        );
+        let max_upload_bytes = max_upload_part_bytes
+            .saturating_mul(max_upload_parts as u64)
+            .clamp(1, u64::from(u32::MAX)) as usize;
         Ok(Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::new(db.clone()),
@@ -580,11 +662,13 @@ impl<S: RemoteStorage> Volume<S> {
                 write_buffer_stats,
                 queue,
                 storage,
-                remote: Semaphore::new(cfg.max_remote_concurrency.max(1)),
-                uploads: Semaphore::new(max_upload_parts),
+                remote: Semaphore::new(max_remote_concurrency),
+                upload_slots: Semaphore::new(max_remote_concurrency),
+                upload_bytes: UploadBytes::new(max_upload_bytes),
                 bundle_limit: AtomicU64::new(0),
                 bundling: tokio::sync::Mutex::default(),
                 max_upload_parts,
+                write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
                 recent_runs: Mutex::default(),
                 cfg,
@@ -628,9 +712,52 @@ impl<S: RemoteStorage> Volume<S> {
 
     // ----- namespace -----
 
+    /// Refuse (or accept again) every change to files and folders. Reads and uploads of what is
+    /// already queued are not affected.
+    pub fn set_write_blocked(&self, blocked: bool) {
+        self.inner.write_blocked.store(blocked, Ordering::SeqCst);
+    }
+
+    pub(crate) fn require_writable(&self) -> Result<()> {
+        if self.inner.write_blocked.load(Ordering::SeqCst) {
+            return Err(CoreError::ReadOnly);
+        }
+        Ok(())
+    }
+
     pub fn mkdir(&self, path: &str) -> Result<Node> {
+        self.require_writable()?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
+        if self.inner.catalog.in_remote_view(&parent)? {
+            return Err(CoreError::InvalidMove(
+                "cannot create a child in a read-only directory",
+            ));
+        }
         self.inner.catalog.mkdir(parent.id, &name)
+    }
+
+    /// Reconcile a read-only tree whose files already exist in remote storage. This only updates
+    /// catalog metadata; file contents are fetched through `RemoteStorage::get_range` when read.
+    pub fn replace_readonly_remote_tree(
+        &self,
+        root: &str,
+        directories: &[String],
+        files: &[RemoteViewFile],
+    ) -> Result<()> {
+        self.inner
+            .catalog
+            .replace_readonly_remote_tree(root, directories, files)
+    }
+
+    /// Remove a read-only remote tree from the catalog without deleting any remote documents.
+    pub fn remove_readonly_remote_tree(&self, root: &str) -> Result<()> {
+        self.inner.catalog.remove_readonly_remote_tree(root)
+    }
+
+    pub fn remove_readonly_remote_child(&self, parent: NodeId, name: &str) -> Result<()> {
+        self.inner
+            .catalog
+            .remove_readonly_remote_child(parent, name)
     }
 
     pub fn list(&self, path: &str) -> Result<Vec<Node>> {
@@ -680,14 +807,29 @@ impl<S: RemoteStorage> Volume<S> {
         modified: Option<i64>,
         accessed: Option<i64>,
     ) -> Result<()> {
+        self.require_writable()?;
+        let id = self.node_of(h)?;
+        self.ensure_not_remote_view(&self.inner.catalog.get(id)?)?;
         self.inner
             .catalog
-            .set_times(self.node_of(h)?, created, modified, accessed)
+            .set_times(id, created, modified, accessed)
     }
 
     /// Store the read-only attribute (enforcement is up to the caller).
     pub fn set_readonly(&self, h: Handle, readonly: bool) -> Result<()> {
-        self.inner.catalog.set_readonly(self.node_of(h)?, readonly)
+        self.require_writable()?;
+        let id = self.node_of(h)?;
+        if !readonly
+            && self
+                .inner
+                .catalog
+                .in_remote_view(&self.inner.catalog.get(id)?)?
+        {
+            return Err(CoreError::InvalidMove(
+                "a remote view cannot be made writable",
+            ));
+        }
+        self.inner.catalog.set_readonly(id, readonly)
     }
 
     pub fn fstat(&self, h: Handle) -> Result<Node> {
@@ -697,8 +839,16 @@ impl<S: RemoteStorage> Volume<S> {
     /// Move/rename. A RAM-staged source is persisted before it replaces an existing file, so a
     /// local persistence failure leaves the old destination untouched.
     pub fn rename(&self, from: &str, to: &str, replace: bool) -> Result<Node> {
+        self.require_writable()?;
         let node = self.resolve(from)?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
+        if self.inner.catalog.in_remote_view(&node)?
+            || self.inner.catalog.in_remote_view(&parent)?
+        {
+            return Err(CoreError::InvalidMove(
+                "a read-only remote view cannot be changed",
+            ));
+        }
         let replacing_file = if replace && node.kind == NodeKind::File {
             match self.inner.catalog.lookup(parent.id, &name) {
                 Ok(target) => {
@@ -741,7 +891,13 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Delete a file or an empty directory (logical tombstone).
     pub fn delete(&self, path: &str) -> Result<()> {
+        self.require_writable()?;
         let node = self.resolve(path)?;
+        if self.inner.catalog.in_remote_view(&node)? {
+            return Err(CoreError::InvalidMove(
+                "a read-only remote view cannot be changed",
+            ));
+        }
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
         self.inner.catalog.delete(node.id)?;
@@ -780,7 +936,13 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Create a new empty file and open it.
     pub fn create(&self, path: &str) -> Result<Handle> {
+        self.require_writable()?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
+        if self.inner.catalog.in_remote_view(&parent)? {
+            return Err(CoreError::InvalidMove(
+                "cannot create a child in a read-only directory",
+            ));
+        }
         let node = self.inner.catalog.create(parent.id, &name)?;
         Ok(self.new_handle(node.id))
     }
@@ -947,7 +1109,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     async fn read_at(&self, h: Handle, offset: u64, len: usize) -> Result<Vec<u8>> {
         let id = self.node_of(h)?;
-        let node = {
+        let (node, len, remote_view) = {
             let guard = self.guard(id);
             let _st = lock(&guard);
             let node = self.file(id)?;
@@ -955,13 +1117,38 @@ impl<S: RemoteStorage> Volume<S> {
                 return Ok(Vec::new());
             }
             let len = len.min((node.size - offset).min(usize::MAX as u64) as usize);
-            if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+            // Only read-only nodes can be remote views: writable files skip the lookup.
+            let remote_view = match node.readonly {
+                true => self.inner.catalog.remote_view_file(id)?,
+                false => None,
+            };
+            if remote_view.is_none() && self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
                 drop(_st);
                 return self.read_dirty(id, offset, len).await;
             }
-            (node, len)
+            (node, len, remote_view)
         };
-        self.read_published(id, &node.0, offset, node.1).await
+        if let Some(remote) = remote_view {
+            let _permit = self
+                .inner
+                .remote
+                .acquire()
+                .await
+                .map_err(|_| CoreError::Cancelled)?;
+            let data = self
+                .inner
+                .storage
+                .get_range(&remote, offset, len as u64)
+                .await?;
+            if data.len() != len {
+                return Err(CoreError::Integrity(format!(
+                    "short read from remote view file {}",
+                    node.name
+                )));
+            }
+            return Ok(data);
+        }
+        self.read_published(id, &node, offset, len).await
     }
 
     /// Like [`Volume::read`]; cancelling `token` abandons the download with `Cancelled`.
@@ -980,6 +1167,7 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
+        self.require_writable()?;
         self.ensure_not_quiesced()?;
         let id = self.node_of(h)?;
         offset
@@ -987,7 +1175,7 @@ impl<S: RemoteStorage> Volume<S> {
             .filter(|end| *end <= MAX_FILE_SIZE)
             .ok_or(CoreError::TooLarge)?;
         if data.is_empty() {
-            self.file(id)?;
+            self.ensure_not_remote_view(&self.file(id)?)?;
             return Ok(()); // nothing to change: no download, no dirty data
         }
         let _writer = if self.inner.cfg.memory_staging {
@@ -1072,6 +1260,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Set the file length (extending with zeros or discarding the tail).
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
+        self.require_writable()?;
         let id = self.node_of(h)?;
         self.truncate_node(id, len, false).await
     }
@@ -1128,6 +1317,15 @@ impl<S: RemoteStorage> Volume<S> {
             .get(&h.0)
             .copied()
             .ok_or(CoreError::BadHandle)
+    }
+
+    fn ensure_not_remote_view(&self, node: &Node) -> Result<()> {
+        if self.inner.catalog.in_remote_view(node)? {
+            return Err(CoreError::InvalidMove(
+                "a read-only remote view cannot be changed",
+            ));
+        }
+        Ok(())
     }
 
     fn file(&self, id: NodeId) -> Result<Node> {
@@ -1406,7 +1604,7 @@ impl<S: RemoteStorage> Volume<S> {
         self.upload_claimed(node, token).await.map(Some)
     }
 
-    /// Run the attempt of a job this caller has claimed.
+    /// Run the attempt of a job this caller has claimed, and record how it ended.
     async fn upload_claimed(
         &self,
         node: NodeId,
@@ -1461,22 +1659,67 @@ impl<S: RemoteStorage> Volume<S> {
         workers: usize,
         token: &CancellationToken,
     ) -> Result<Vec<UploadReport>> {
+        // A file this large fills the chunk window of a whole part: only a few go at once. A
+        // smaller one takes as many chunk slots as it has chunks, so many go side by side.
+        let per_part = self.inner.storage.upload_chunks_per_part();
+        let window_filling = if per_part > 1 {
+            self.inner
+                .storage
+                .upload_chunk_size()
+                .saturating_mul(per_part as u64 - 1)
+        } else {
+            u64::MAX
+        };
         let mut set = JoinSet::new();
-        for _ in 0..workers.max(1) {
-            let (vol, token) = (self.clone(), token.clone());
-            set.spawn(async move {
-                let mut done = Vec::new();
-                while let Some(reports) = vol.process_batch(&token).await? {
-                    done.extend(reports);
-                }
-                Ok::<_, CoreError>(done)
-            });
-        }
+        let mut large = 0;
+        // Only one worker gathers small files: more would each claim one and wait for the lock.
+        let mut bundling = false;
         let mut all = Vec::new();
-        while let Some(res) = set.join_next().await {
-            all.extend(res.map_err(|_| CoreError::Cancelled)??);
+        loop {
+            while set.len() < workers.max(1) && !token.is_cancelled() {
+                let max_size = if large < LARGE_UPLOAD_JOBS {
+                    u64::MAX
+                } else {
+                    window_filling
+                };
+                let above = if bundling {
+                    Some(self.inner.bundle_limit.load(Ordering::SeqCst))
+                } else {
+                    None
+                };
+                let Some((node, size)) = self.inner.queue.claim_next_between(above, max_size)?
+                else {
+                    break;
+                };
+                let is_large = size > window_filling;
+                large += usize::from(is_large);
+                let is_bundle = self.bundles(node)?;
+                bundling |= is_bundle;
+                let (vol, token) = (self.clone(), token.clone());
+                set.spawn(async move {
+                    let reports = if is_bundle {
+                        vol.upload_bundle(node, &token).await
+                    } else {
+                        vol.upload_claimed(node, &token).await.map(|r| vec![r])
+                    };
+                    (is_large, is_bundle, reports)
+                });
+            }
+            if set.is_empty() {
+                return Ok(all);
+            }
+            // Also wake without a finished job: files queued meanwhile take the free slots.
+            tokio::select! {
+                Some(done) = set.join_next() => {
+                    let (was_large, was_bundle, reports) =
+                        done.map_err(|_| CoreError::Cancelled)?;
+                    large -= usize::from(was_large);
+                    bundling &= !was_bundle;
+                    all.extend(reports?);
+                }
+                () = tokio::time::sleep(QUEUE_POLL) => {}
+            }
         }
-        Ok(all)
     }
 
     /// Send one part under its identity, or adopt the copy the remote already holds. A put that
@@ -1532,6 +1775,9 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(UploadOutcome::Cancelled);
         }
         let node_cancel = self.node_cancel(id);
+        if self.inner.queue.is_paused(id)? {
+            return self.superseded(id);
+        }
         let guard = self.guard(id);
         let snapshot = {
             let st = lock(&guard);
@@ -1720,14 +1966,18 @@ impl<S: RemoteStorage> Volume<S> {
                 attempt.len + attempt.len.div_ceil(attempt.block_size) * attempt.overhead;
             let remote = {
                 let permit_started = Instant::now();
-                let permit = tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
+                let permit = match upload_permits(
+                    &self.inner.upload_slots,
+                    &self.inner.upload_bytes,
+                    remote_len,
+                    token,
+                )
+                .await?
+                {
+                    Some(permit) => permit,
+                    None => {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
-                    }
-                    permit = self.inner.uploads.acquire() => {
-                        permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
                 self.inner
@@ -1822,6 +2072,9 @@ impl<S: RemoteStorage> Volume<S> {
                 self.inner.queue.requeue(id)?;
                 return Ok(UploadOutcome::Cancelled);
             }
+            if node_cancel.is_cancelled() {
+                return self.superseded(id);
+            }
             let (offset, len) = (idx * ps, ps.min(size - idx * ps));
             let idx = idx as u32;
             let same_geometry = |p: &PartRec| {
@@ -1898,24 +2151,49 @@ impl<S: RemoteStorage> Volume<S> {
                     Err(e) => return Err(e.into()),
                 }
             }
-            let (reader, hashes) = match reader() {
-                Ok(r) => r,
-                // the file was deleted or changed meanwhile: its cache entry is gone
-                Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
-                Err(e) => return Err(e),
-            };
-            let remote_len = len + len.div_ceil(bs) * overhead;
             let was_pending = retry_attempts.contains_key(&idx);
             let was_dispatched = retry_attempts.get(&idx).is_some_and(|a| a.dispatched);
-            let remote = {
-                let permit = tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
+            let remote_len = len + len.div_ceil(bs) * overhead;
+            // A copy of a file already on the drive: point at its part instead of sending it.
+            let resident = !was_pending
+                && self
+                    .inner
+                    .cache
+                    .resident_in(id, offset / r, (offset + len - 1) / r)?
+                    .len() as u64
+                    == (offset + len - 1) / r - offset / r + 1;
+            let reused = if resident && self.has_reuse_candidate(idx, offset, len, bs, overhead)? {
+                match reader().and_then(|(r, _)| Ok(r.drain()?)) {
+                    Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
+                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            let is_copy = reused.is_some();
+            let ref_offset = reused.as_ref().map_or(0, |source| source.ref_offset);
+            let (remote, h, seal) = if let Some(source) = reused {
+                (source.remote, source.hashes, source.seal)
+            } else {
+                let (reader, hashes) = match reader() {
+                    Ok(r) => r,
+                    // the file was deleted or changed meanwhile: its cache entry is gone
+                    Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
+                    Err(e) => return Err(e),
+                };
+                let permit = match upload_permits(
+                    &self.inner.upload_slots,
+                    &self.inner.upload_bytes,
+                    remote_len,
+                    token,
+                )
+                .await?
+                {
+                    Some(permit) => permit,
+                    None => {
                         self.inner.queue.requeue(id)?;
                         return Ok(UploadOutcome::Cancelled);
-                    }
-                    permit = self.inner.uploads.acquire() => {
-                        permit.map_err(|_| CoreError::Cancelled)?
                     }
                 };
                 if token.is_cancelled() {
@@ -1966,7 +2244,7 @@ impl<S: RemoteStorage> Volume<S> {
                     }
                     put = put => put,
                 };
-                match put {
+                let remote = match put {
                     Ok(r) => r,
                     Err(e) if !e.transient && !was_pending => {
                         self.inner.db.tx_durable(|c| {
@@ -1980,21 +2258,24 @@ impl<S: RemoteStorage> Volume<S> {
                     }
                     Err(_) if lock(&guard).epoch != epoch0 => return self.superseded(id),
                     Err(e) => return Err(e.into()),
+                };
+                let h = hashes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                if h.read != remote_len {
+                    return Err(CoreError::Integrity("the part stream ended early".into()));
                 }
+                (remote, h, reuse::OWN_SEAL)
             };
-            let h = hashes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone();
-            if h.read != remote_len {
-                return Err(CoreError::Integrity("the part stream ended early".into()));
-            }
             // A write that reached these bytes while the put was in flight made the copy stale:
             // it is recorded as garbage, never staged, so no later upload can take it (F14).
             let state = lock(&guard);
-            let stale = state.changed(epoch0, offset, offset + len);
+            let mut stale = state.changed(epoch0, offset, offset + len);
             self.hook("upload.checked");
             self.inner.db.tx(|c| {
+                // the original of a copied part may have gone since it was matched
+                stale = stale || (is_copy && !reuse::still_live(c, &remote)?);
                 c.execute(
                     "UPDATE parts SET state = 'obsolete' WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
                     (id as i64, target as i64, idx),
@@ -2002,8 +2283,8 @@ impl<S: RemoteStorage> Volume<S> {
                 let state = if stale { "obsolete" } else { "staged" };
                 let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
                 c.execute(
-                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version, ref_offset)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                     (
                         id as i64,
                         target as i64,
@@ -2017,6 +2298,10 @@ impl<S: RemoteStorage> Volume<S> {
                         h.block_bytes(),
                         overhead as i64,
                         at,
+                        h.content.as_slice(),
+                        seal.0,
+                        seal.1,
+                        ref_offset,
                     ),
                 )?;
                 c.execute(
@@ -2401,6 +2686,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// Decide about recovered unverified data: `keep` queues it for upload; otherwise it is
     /// discarded and the file goes back to its published content (empty if never published).
     pub fn resolve_unverified(&self, path: &str, keep: bool) -> Result<()> {
+        self.require_writable()?;
         let node = self.resolve(path)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
@@ -2532,6 +2818,20 @@ impl<S: RemoteStorage> Volume<S> {
     /// dropped files are downloaded again on the next read.
     pub fn clear_read_cache(&self) -> Result<u64> {
         self.inner.cache.clear_clean()
+    }
+
+    /// Drop cached files not opened within `cache_retention`; returns the bytes freed.
+    pub fn expire_read_cache(&self) -> Result<u64> {
+        self.expire_read_cache_at(now_ms())
+    }
+
+    /// [`Volume::expire_read_cache`] with the caller's clock (ms since the Unix epoch).
+    pub fn expire_read_cache_at(&self, now_ms: i64) -> Result<u64> {
+        let Some(retention) = self.inner.cfg.cache_retention else {
+            return Ok(0);
+        };
+        let age = i64::try_from(retention.as_millis()).unwrap_or(i64::MAX);
+        self.inner.cache.expire_clean(now_ms.saturating_sub(age))
     }
 
     /// Persist the local-write counters now (they are also saved when the volume is dropped

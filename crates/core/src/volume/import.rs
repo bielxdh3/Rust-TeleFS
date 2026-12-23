@@ -121,6 +121,7 @@ impl<S: RemoteStorage> Volume<S> {
         dest: &str,
         opts: &ImportOptions,
     ) -> Result<ImportReport> {
+        self.require_writable()?;
         let file = File::open(src)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -164,6 +165,7 @@ impl<S: RemoteStorage> Volume<S> {
         dest: &str,
         opts: &ImportOptions,
     ) -> Result<ImportReport> {
+        self.require_writable()?;
         let mut total = ImportReport::default();
         match self.mkdir(dest) {
             Ok(_) | Err(CoreError::AlreadyExists) => {}
@@ -447,10 +449,15 @@ impl<S: RemoteStorage> Volume<S> {
                 crypt(upload_id),
             );
             // Every wait below yields to cancellation: the slot, transfer and backoff.
-            let permit = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(CoreError::Cancelled),
-                permit = self.inner.uploads.acquire() => permit.map_err(|_| CoreError::Cancelled)?,
+            let Some(permit) = upload_permits(
+                &self.inner.upload_slots,
+                &self.inner.upload_bytes,
+                remote_len,
+                &cancel,
+            )
+            .await?
+            else {
+                return Err(CoreError::Cancelled);
             };
             // Journal only once a slot is held: nothing has left the machine before this.
             self.journal_attempt(
@@ -598,8 +605,8 @@ impl<S: RemoteStorage> Volume<S> {
                 0
             };
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 (
                     id as i64,
                     target as i64,
@@ -613,6 +620,7 @@ impl<S: RemoteStorage> Volume<S> {
                     h.block_bytes(),
                     overhead as i64,
                     at,
+                    h.content.as_slice(),
                 ),
             )?;
             c.execute(

@@ -36,6 +36,7 @@ struct Inner {
     parts: HashMap<i64, BTreeMap<u32, Vec<u8>>>,
     messages: BTreeMap<(i64, i32), Stored>,
     document_names: HashMap<(i64, i32), String>,
+    document_mime_types: HashMap<(i64, i32), String>,
     published_by_random_id: HashMap<(i64, i64), i32>,
     next_msg: i32,
     pinned: HashMap<i64, Vec<i32>>,
@@ -584,6 +585,20 @@ impl FakeTransport {
         (message, size)
     }
 
+    pub fn seed_document_with_mime(
+        &self,
+        chat: i64,
+        name: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+    ) -> (i32, u64) {
+        let result = self.seed_document(chat, name, bytes);
+        self.g()
+            .document_mime_types
+            .insert((chat, result.0), mime_type.to_owned());
+        result
+    }
+
     /// A document with a chosen caption, as another publisher or an edited copy would leave it.
     pub fn seed_captioned_document(&self, chat: i64, caption: &str, bytes: Vec<u8>) -> i32 {
         let mut g = self.g();
@@ -999,6 +1014,8 @@ impl Transport for FakeTransport {
                         .cloned()
                         .unwrap_or_default(),
                     size: bytes.len() as u64,
+                    mime_type: g.document_mime_types.get(&(dialog, *id)).cloned(),
+                    telefs_owned: crate::storage::is_telefs_caption(&m.text),
                 })
             })
             .take(limit)
@@ -1028,6 +1045,21 @@ impl Transport for FakeTransport {
             .find(|c| c.channel == channel)
             .ok_or_else(|| rpc(400, "CHANNEL_INVALID"))?;
         c.about = about.into();
+        Ok(())
+    }
+
+    async fn set_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
+        self.enter("set_title").await?;
+        let mut g = self.g();
+        let c = g
+            .channels
+            .iter_mut()
+            .find(|c| c.channel == channel)
+            .ok_or_else(|| rpc(400, "CHANNEL_INVALID"))?;
+        c.title = title.to_owned();
+        if let Some(dialog) = g.dialogs.iter_mut().find(|dialog| dialog.id == channel.id) {
+            dialog.title = title.to_owned();
+        }
         Ok(())
     }
 
@@ -1279,6 +1311,12 @@ impl Transport for FakeTransport {
         let mut g = self.g();
         // a refetch hands out the *current* file reference
         Ok(Self::doc_for(&mut g, channel.id, id))
+    }
+
+    async fn get_dialog_message(&self, dialog: i64, id: i32) -> TgResult<Option<Message>> {
+        self.enter("get_dialog_message").await?;
+        let mut g = self.g();
+        Ok(Self::doc_for(&mut g, dialog, id))
     }
 
     async fn find_document_by_marker(

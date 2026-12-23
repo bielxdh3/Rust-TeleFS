@@ -25,6 +25,8 @@ struct Member {
     overhead: u64,
     hash: [u8; 32],
     block_hashes: Vec<u8>,
+    /// Hash of the plaintext, by which a later copy finds this part.
+    content_hash: [u8; 32],
     /// Change counter of the file when its bytes were read.
     epoch: u64,
     /// No other upload of the file runs beside this one.
@@ -102,7 +104,7 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(Some(vec![self.upload_claimed(node, token).await?]))
     }
 
-    fn bundles(&self, id: NodeId) -> Result<bool> {
+    pub(super) fn bundles(&self, id: NodeId) -> Result<bool> {
         let limit = self.inner.bundle_limit.load(Ordering::SeqCst);
         if limit == 0 {
             return Ok(false);
@@ -114,7 +116,7 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
-    async fn upload_bundle(
+    pub(super) async fn upload_bundle(
         &self,
         first: NodeId,
         token: &CancellationToken,
@@ -264,7 +266,7 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Append the stored bytes of a claimed small file to `data`.
     async fn prepare_member(&self, id: NodeId, data: &mut Vec<u8>) -> Result<Prepared> {
-        if self.writer_parts_in_flight(id) {
+        if self.writer_parts_in_flight(id) || self.inner.queue.is_paused(id)? {
             return Ok(Prepared::Alone);
         }
         let Ok(uploading) = self.upload_lock(id).try_lock_owned() else {
@@ -318,6 +320,14 @@ impl<S: RemoteStorage> Volume<S> {
                 return Err(e);
             }
         };
+        // identical to a published part: the ordinary path references that instead of sending
+        if self
+            .identical_part(0, 0, node.size, block_size, overhead, hashes.content)?
+            .is_some()
+        {
+            data.truncate(at);
+            return Ok(Prepared::Alone);
+        }
         Ok(Prepared::Member(Member {
             node: id,
             target: node.version + 1,
@@ -328,6 +338,7 @@ impl<S: RemoteStorage> Volume<S> {
             overhead,
             hash: hashes.whole,
             block_hashes: hashes.block_bytes(),
+            content_hash: hashes.content,
             epoch,
             _uploading: uploading,
         }))
@@ -379,13 +390,13 @@ impl<S: RemoteStorage> Volume<S> {
         token: &CancellationToken,
         reports: &mut Vec<UploadReport>,
     ) -> Result<()> {
-        let permit = tokio::select! {
-            biased;
-            () = token.cancelled() => None,
-            permit = self.inner.uploads.acquire() => {
-                Some(permit.map_err(|_| CoreError::Cancelled)?)
-            }
-        };
+        let permit = upload_permits(
+            &self.inner.upload_slots,
+            &self.inner.upload_bytes,
+            data.len() as u64,
+            token,
+        )
+        .await?;
         let Some(_permit) = permit else {
             for m in &members {
                 self.inner.queue.requeue(m.node)?;
@@ -400,8 +411,9 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.db.tx_durable(|c| {
             let mut st = c.prepare(
                 "INSERT INTO bundle_members(upload_id, node, version, publication_id, ref_offset,
-                                            len, hash, block_size, block_hashes, overhead)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                                            len, hash, block_size, block_hashes, overhead,
+                                            content_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
             for m in &members {
                 st.execute((
@@ -415,6 +427,7 @@ impl<S: RemoteStorage> Volume<S> {
                     m.block_size as i64,
                     &m.block_hashes,
                     m.overhead as i64,
+                    m.content_hash.as_slice(),
                 ))?;
             }
             Ok(())
@@ -493,8 +506,8 @@ impl<S: RemoteStorage> Volume<S> {
             };
             c.execute(
                 "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state,
-                                   block_size, block_hashes, overhead, obsolete_at, ref_offset)
-                 VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                                   block_size, block_hashes, overhead, obsolete_at, ref_offset, content_hash)
+                 VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 (
                     m.node as i64,
                     m.target as i64,
@@ -507,6 +520,7 @@ impl<S: RemoteStorage> Volume<S> {
                     m.overhead as i64,
                     at,
                     m.ref_offset as i64,
+                    m.content_hash.as_slice(),
                 ),
             )?;
             c.execute(
@@ -576,11 +590,22 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     async fn adopt_bundle(&self, upload_id: UploadId, remote: &RemoteRef) -> Result<()> {
-        type Row = (u64, u64, Vec<u8>, u64, u64, Vec<u8>, u64, Vec<u8>, u64);
+        type Row = (
+            u64,
+            u64,
+            Vec<u8>,
+            u64,
+            u64,
+            Vec<u8>,
+            u64,
+            Vec<u8>,
+            u64,
+            Vec<u8>,
+        );
         let rows: Vec<Row> = self.inner.db.with(|c| {
             let mut st = c.prepare(
                 "SELECT node, version, publication_id, ref_offset, len, hash, block_size,
-                        block_hashes, overhead
+                        block_hashes, overhead, content_hash
                  FROM bundle_members WHERE upload_id = ?1",
             )?;
             let rows = st.query_map([upload_id.as_bytes().as_slice()], |r| {
@@ -594,6 +619,7 @@ impl<S: RemoteStorage> Volume<S> {
                     r.get::<_, i64>(6)? as u64,
                     r.get(7)?,
                     r.get::<_, i64>(8)? as u64,
+                    r.get(9)?,
                 ))
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -609,6 +635,7 @@ impl<S: RemoteStorage> Volume<S> {
             block_size,
             block_hashes,
             overhead,
+            content,
         ) in rows
         {
             // an upload of this file is running: its row waits for the next pass
@@ -626,6 +653,7 @@ impl<S: RemoteStorage> Volume<S> {
                 overhead,
                 hash: hash.try_into().map_err(|_| bad())?,
                 block_hashes,
+                content_hash: content.try_into().map_err(|_| bad())?,
                 epoch: lock(&self.guard(node)).epoch,
                 _uploading: uploading,
             };

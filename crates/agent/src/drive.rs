@@ -28,6 +28,9 @@ pub struct DriveRecord {
     pub encrypted: bool,
     #[serde(default = "default_snapshot_interval_secs")]
     pub snapshot_interval_secs: u64,
+    /// Minutes after local midnight; overrides the interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_daily_at: Option<u16>,
     /// Set once the drive was mounted with its key: from then on remote parts and snapshots may
     /// be encrypted, and only that key can read them, so encryption can no longer be turned off.
     #[serde(default)]
@@ -36,6 +39,9 @@ pub struct DriveRecord {
     pub folder_channels: std::collections::BTreeMap<String, ChannelRoute>,
     #[serde(default)]
     pub known_channels: Vec<ChannelRef>,
+    /// Imported view roots to remove before this drive is next mounted.
+    #[serde(default)]
+    pub pending_remote_view_removals: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -138,9 +144,15 @@ pub fn volume_config(
     drive_id: &str,
 ) -> telefs_core::volume::VolumeConfig {
     let cache_dir = cache_dir_for_drive(options, root, drive_id);
+    let cache_limit = if options.cache_unlimited {
+        u64::MAX
+    } else {
+        options.cache_limit
+    };
     telefs_core::volume::VolumeConfig {
-        cache_limit: options.cache_limit,
-        staging_limit: Some(staging_limit(options.cache_limit)),
+        cache_limit,
+        staging_limit: Some(staging_limit(cache_limit)),
+        cache_retention: Some(options.cache_retention.duration()),
         read_cache: options.read_cache,
         cache_dir: Some(cache_dir.clone()),
         disk_free_reserve_percent: DISK_FREE_RESERVE_PERCENT,

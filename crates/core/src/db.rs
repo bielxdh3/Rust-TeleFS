@@ -5,13 +5,13 @@
 
 use crate::error::{CoreError, Result};
 use rusqlite::{Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Ordered migrations with their schema versions. Versions are explicit because other branches
-/// hold 17 to 20: a gap here is filled by whichever build brings them.
+/// Ordered migrations with explicit versions so parallel feature branches can leave a gap.
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("schema_v1.sql")),
     (2, include_str!("schema_v2.sql")),
@@ -29,10 +29,15 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (14, include_str!("schema_v14.sql")),
     (15, include_str!("schema_v15.sql")),
     (16, include_str!("schema_v16.sql")),
-    (21, include_str!("schema_v21.sql")),
+    (17, include_str!("schema_v17.sql")),
+    (18, include_str!("schema_v18.sql")),
+    (19, include_str!("schema_v19.sql")),
+    (20, include_str!("schema_v20.sql")),
+    // 21 to 24 belong to the sync branch
+    (25, include_str!("schema_v25.sql")),
 ];
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 21;
+pub const CURRENT_SCHEMA_VERSION: u32 = 25;
 
 #[derive(Clone)]
 pub struct Db {
@@ -319,7 +324,7 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
     {
         let mut statement = connection.prepare(
             "SELECT id, node, version, idx, offset, len, hash, remote_ref,
-                    block_size, block_hashes, overhead, seal_version, ref_offset
+                    block_size, block_hashes, overhead, seal_version, seal_node, ref_offset
              FROM parts WHERE state = 'live' ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -343,8 +348,13 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
                 hasher.update(b"S");
                 hash_i64(&mut hasher, seal);
             }
+            let seal_node: i64 = row.get(12)?;
+            if seal_node >= 0 {
+                hasher.update(b"N");
+                hash_i64(&mut hasher, seal_node);
+            }
             // only bundled parts have one, so other catalogs keep their identity
-            let ref_offset: i64 = row.get(12)?;
+            let ref_offset: i64 = row.get(13)?;
             if ref_offset != 0 {
                 hasher.update(b"R");
                 hash_i64(&mut hasher, ref_offset);
@@ -395,6 +405,14 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
+    migrate_with(conn, MIGRATIONS, CURRENT_SCHEMA_VERSION)
+}
+
+fn migrate_with(
+    conn: &mut Connection,
+    migrations: &[(u32, &str)],
+    current_schema_version: u32,
+) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations(
             version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
@@ -404,14 +422,17 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if current > CURRENT_SCHEMA_VERSION {
+    if current > current_schema_version {
         return Err(CoreError::UnsupportedSchema(current));
     }
-    let applied: std::collections::HashSet<u32> = conn
-        .prepare("SELECT version FROM schema_migrations")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    for &(version, sql) in MIGRATIONS {
+    let mut applied = HashSet::new();
+    {
+        let mut statement = conn.prepare("SELECT version FROM schema_migrations")?;
+        for version in statement.query_map([], |r| r.get::<_, u32>(0))? {
+            applied.insert(version?);
+        }
+    }
+    for &(version, sql) in migrations {
         if applied.contains(&version) {
             continue;
         }
@@ -508,6 +529,83 @@ mod tests {
     }
 
     #[test]
+    fn upload_pause_schema_uses_version_eighteen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("pause-v18.db")).unwrap();
+        db.with(|c| {
+            let (version, paused_column): (u32, i64) = c.query_row(
+                "SELECT (SELECT version FROM schema_migrations WHERE version = 18),
+                        (SELECT COUNT(*) FROM pragma_table_info('upload_jobs') WHERE name = 'paused')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(version, 18, "upload pause uses migration version 18");
+            assert_eq!(paused_column, 1, "version 18 adds the pause flag");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn two_copies_of_a_shared_catalog_derive_the_same_node_uids() {
+        let upgraded_uids = || -> Vec<String> {
+            let mut conn = Connection::open_in_memory().unwrap();
+            let old: Vec<_> = MIGRATIONS.iter().copied().filter(|m| m.0 <= 19).collect();
+            migrate_with(&mut conn, &old, 19).unwrap();
+            conn.execute_batch(
+                "INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime)
+                 VALUES (2, 1, 'f', 'F', 1, 0, 5000), (3, 1, 'g', 'G', 1, 0, 5000);",
+            )
+            .unwrap();
+            migrate(&mut conn).unwrap();
+            conn.prepare("SELECT uid FROM nodes ORDER BY id")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        let first = upgraded_uids();
+
+        assert_eq!(first, upgraded_uids());
+        assert_eq!(
+            first.iter().collect::<HashSet<_>>().len(),
+            3,
+            "root and both files stay distinct"
+        );
+    }
+
+    #[test]
+    fn a_missing_older_migration_is_applied_after_a_newer_one() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+             INSERT INTO schema_migrations VALUES (18, 0);
+             CREATE TABLE v18_marker(id INTEGER);",
+        )
+        .unwrap();
+        let migrations = [
+            (17, "CREATE TABLE v17_marker(id INTEGER)"),
+            (18, "CREATE TABLE v18_marker(id INTEGER)"),
+        ];
+
+        migrate_with(&mut conn, &migrations, 18).unwrap();
+
+        let (v17_applied, rows): (i64, i64) = conn
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'v17_marker'),
+                    (SELECT COUNT(*) FROM schema_migrations)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(v17_applied, 1);
+        assert_eq!(rows, 2);
+    }
+
+    #[test]
     fn an_old_database_is_upgraded_through_every_remaining_migration() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("old.db");
@@ -579,11 +677,11 @@ mod tests {
                 "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
             )
             .unwrap();
-            for (index, (_, migration)) in MIGRATIONS.iter().take(10).enumerate() {
+            for &(version, migration) in MIGRATIONS.iter().take(10) {
                 c.execute_batch(migration).unwrap();
                 c.execute(
                     "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 0)",
-                    [index as u32 + 1],
+                    [version],
                 )
                 .unwrap();
             }
@@ -636,6 +734,41 @@ mod tests {
             (2, 0, 0, 0)
         );
         assert!(db.export_to(&out).is_err(), "never overwrites");
+    }
+
+    #[test]
+    fn a_1_0_1_database_is_upgraded_to_the_current_schema_and_keeps_its_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.0.1.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            // 1.0.1 shipped schema 16
+            migrate_with(&mut c, &MIGRATIONS[..16], 16).unwrap();
+            c.execute_batch(
+                "INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime)
+                     VALUES (2, 1, 'f', 'F', 1, 0, 0);
+                 INSERT INTO cache_entries(node, dirty, bytes, version, last_access)
+                     VALUES (2, 1, 7, 0, 0);
+                 INSERT INTO upload_jobs(node, state, updated_at) VALUES (2, 'queued', 0);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.with(|c| {
+            let applied: Vec<u32> = c
+                .prepare("SELECT version FROM schema_migrations ORDER BY version")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(applied, MIGRATIONS.iter().map(|m| m.0).collect::<Vec<_>>());
+            let job: (String, bool, bool) = c.query_row(
+                "SELECT state, paused, blocked FROM upload_jobs WHERE node = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(job, ("queued".into(), false, false));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

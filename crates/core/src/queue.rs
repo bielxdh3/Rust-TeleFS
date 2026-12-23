@@ -121,9 +121,18 @@ fn set_state(c: &Connection, node: NodeId, state: JobState) -> Result<()> {
 /// Runs once per uploaded file, so it must find the next due job without reading the queue.
 const CLAIM_NEXT: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
      WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
-                   AND j.next_attempt_at <= ?1
+                   AND j.paused = 0 AND j.next_attempt_at <= ?1
+                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
                    ORDER BY j.next_attempt_at, j.node LIMIT 1)
-     RETURNING node";
+     RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)";
+/// [`CLAIM_NEXT`] for a worker that leaves files of `?3` bytes or less to another one.
+const CLAIM_ABOVE: &str = "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
+     WHERE node = (SELECT j.node FROM upload_jobs j WHERE j.state = 'queued' AND j.blocked = 0
+                   AND j.paused = 0 AND j.next_attempt_at <= ?1
+                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) <= ?2
+                   AND COALESCE((SELECT n.size FROM nodes n WHERE n.id = j.node), 0) > ?3
+                   ORDER BY j.next_attempt_at, j.node LIMIT 1)
+     RETURNING node, COALESCE((SELECT n.size FROM nodes n WHERE n.id = upload_jobs.node), 0)";
 
 impl Queue {
     pub fn new(db: Db, cfg: QueueConfig) -> Self {
@@ -140,7 +149,7 @@ impl Queue {
              VALUES (?1, 'staged', ?2, ?3, ?2)
              ON CONFLICT(node) DO UPDATE SET state = 'staged', attempts = 0, next_attempt_at = 0,
                  last_error = NULL, updated_at = ?2, upload_id = ?3, first_byte_at = ?2,
-                 copy_finished_at = NULL, remote_confirmed_at = NULL
+                 copy_finished_at = NULL, remote_confirmed_at = NULL, paused = 0
              WHERE state IN ('remote_confirmed', 'failed')",
             (node as i64, at, upload_id.as_bytes().as_slice()),
         )?;
@@ -178,6 +187,82 @@ impl Queue {
                 .as_deref()
                 .and_then(UploadId::from_bytes)
                 .ok_or_else(|| CoreError::Integrity("upload job has no valid identity".into()))
+        })
+    }
+
+    /// Persist a pause or resume only for the selected publication. Failed paused jobs can be
+    /// resumed as a fresh attempt; all other job state stays intact.
+    pub(crate) fn set_paused(
+        &self,
+        node: NodeId,
+        upload_id: UploadId,
+        paused: bool,
+    ) -> Result<bool> {
+        self.db.tx_durable(|c| {
+            let changed = if paused {
+                c.execute(
+                    "UPDATE upload_jobs SET paused = 1, updated_at = ?1
+                     WHERE node = ?2 AND upload_id = ?3 AND state IN ('staged', 'queued', 'uploading')",
+                    (now_ms(), node as i64, upload_id.as_bytes().as_slice()),
+                )?
+            } else {
+                c.execute(
+                    "UPDATE upload_jobs SET paused = 0,
+                         state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
+                         attempts = CASE WHEN state = 'failed' THEN 0 ELSE attempts END,
+                         next_attempt_at = CASE WHEN state = 'failed' THEN 0 ELSE next_attempt_at END,
+                         last_error = CASE WHEN state = 'failed' THEN NULL ELSE last_error END,
+                         updated_at = ?1
+                     WHERE node = ?2 AND upload_id = ?3 AND paused = 1
+                       AND state IN ('staged', 'queued', 'uploading', 'failed')",
+                    (now_ms(), node as i64, upload_id.as_bytes().as_slice()),
+                )?
+            };
+            Ok(changed > 0)
+        })
+    }
+
+    /// Persistently pause every active upload and return the nodes whose state changed.
+    pub(crate) fn pause_all(&self) -> Result<Vec<NodeId>> {
+        self.db.tx_durable(|c| {
+            let mut statement = c.prepare(
+                "UPDATE upload_jobs SET paused = 1, updated_at = ?1
+                 WHERE paused = 0 AND state IN ('staged', 'queued', 'uploading')
+                 RETURNING node",
+            )?;
+            let rows = statement.query_map([now_ms()], |row| row.get::<_, i64>(0))?;
+            Ok(rows
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|node| node as NodeId)
+                .collect())
+        })
+    }
+
+    /// Unpublished files whose bytes exist only in RAM, and how many of those wait for the user
+    /// (paused, failed or unverified: no upload pass will ever pick them up).
+    pub(crate) fn ram_only(&self) -> Result<(u64, u64)> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(j.paused = 1 OR j.state IN ('failed', 'unverified')), 0)
+                 FROM upload_jobs j JOIN cache_entries e ON e.node = j.node
+                 WHERE e.dirty = 1 AND e.volatile = 1 AND j.state <> 'remote_confirmed'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )?)
+        })
+    }
+
+    pub(crate) fn is_paused(&self, node: NodeId) -> Result<bool> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT paused FROM upload_jobs WHERE node = ?1",
+                [node as i64],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
         })
     }
 
@@ -290,11 +375,32 @@ impl Queue {
 
     /// Atomically take the next due queued job (queued -> uploading).
     pub fn claim_next(&self) -> Result<Option<NodeId>> {
+        Ok(self.claim_next_up_to(u64::MAX)?.map(|(node, _)| node))
+    }
+
+    /// Like [`Queue::claim_next`], passing over files larger than `max_size` bytes. Also returns
+    /// the size of the claimed file.
+    pub(crate) fn claim_next_up_to(&self, max_size: u64) -> Result<Option<(NodeId, u64)>> {
+        self.claim_next_between(None, max_size)
+    }
+
+    /// [`Queue::claim_next_up_to`], also passing over files of `above` bytes or less.
+    pub(crate) fn claim_next_between(
+        &self,
+        above: Option<u64>,
+        max_size: u64,
+    ) -> Result<Option<(NodeId, u64)>> {
+        let above = above.map(|a| i64::try_from(a).unwrap_or(i64::MAX));
         let now = now_ms();
+        let max_size = i64::try_from(max_size).unwrap_or(i64::MAX);
         self.db.tx(|c| {
-            Ok(c.query_row(CLAIM_NEXT, [now], |r| r.get::<_, i64>(0))
-                .optional()?
-                .map(|n| n as u64))
+            let claimed =
+                |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64));
+            Ok(match above {
+                Some(above) => c.query_row(CLAIM_ABOVE, [now, max_size, above], claimed),
+                None => c.query_row(CLAIM_NEXT, [now, max_size], claimed),
+            }
+            .optional()?)
         })
     }
 
@@ -304,8 +410,8 @@ impl Queue {
         self.db.with(|c| {
             let mut st = c.prepare(
                 "SELECT j.node FROM upload_jobs j JOIN nodes n ON n.id = j.node
-                 WHERE j.state = 'queued' AND j.blocked = 0 AND j.next_attempt_at <= ?1
-                   AND n.deleted = 0 AND n.size BETWEEN 1 AND ?2
+                 WHERE j.state = 'queued' AND j.blocked = 0 AND j.paused = 0
+                   AND j.next_attempt_at <= ?1 AND n.deleted = 0 AND n.size BETWEEN 1 AND ?2
                  ORDER BY j.next_attempt_at, j.node LIMIT ?3",
             )?;
             let rows = st.query_map((now_ms(), max_size, limit as i64), |r| r.get::<_, i64>(0))?;
@@ -322,7 +428,7 @@ impl Queue {
         self.db.tx(|c| {
             Ok(c.execute(
                 "UPDATE upload_jobs SET state = 'uploading', updated_at = ?1
-                 WHERE node = ?2 AND state = 'queued' AND blocked = 0",
+                 WHERE node = ?2 AND state = 'queued' AND blocked = 0 AND paused = 0",
                 (now_ms(), node as i64),
             )? > 0)
         })
@@ -464,7 +570,7 @@ impl Queue {
             // file is still open for writing (`staged`). Count it as uploading, not as waiting.
             let mut in_flight = c.prepare(
                 "SELECT j.state, COUNT(*) FROM upload_jobs j
-                 WHERE j.state IN ('staged', 'queued') AND EXISTS (
+                 WHERE j.state IN ('staged', 'queued') AND j.paused = 0 AND EXISTS (
                      SELECT 1 FROM upload_attempts a
                      JOIN nodes n ON n.id = j.node
                      WHERE a.node = j.node AND a.version = n.version + 1

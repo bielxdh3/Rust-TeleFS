@@ -1501,6 +1501,8 @@ impl Transport for GrammersTransport {
                             message_id: message.id(),
                             name,
                             size: document.size().unwrap_or_default() as u64,
+                            mime_type: document.mime_type().map(str::to_owned),
+                            telefs_owned: crate::storage::is_telefs_caption(message.text()),
                         });
                     }
                 }
@@ -1525,6 +1527,17 @@ impl Transport for GrammersTransport {
             .invoke(&tl::functions::messages::EditChatAbout {
                 peer: input_peer(channel),
                 about: about.to_owned(),
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
+    async fn set_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
+        self.client()
+            .invoke(&tl::functions::channels::EditTitle {
+                channel: input_channel(channel),
+                title: title.to_owned(),
             })
             .await
             .map_err(map_err)?;
@@ -1781,6 +1794,35 @@ impl Transport for GrammersTransport {
         Ok(messages_of(r).into_iter().find_map(message_from))
     }
 
+    async fn get_dialog_message(&self, dialog: i64, id: i32) -> TgResult<Option<Message>> {
+        let peer_id = PeerId::from_bot_api_dialog_id(dialog)
+            .ok_or_else(|| other("invalid selected dialog"))?;
+        let client = self.client();
+        let mut dialogs = client.iter_dialogs();
+        let peer = loop {
+            let Some(entry) = dialogs.next().await.map_err(map_err)? else {
+                return Err(no_access());
+            };
+            if entry.peer_id() == peer_id {
+                break entry
+                    .peer()
+                    .to_ref()
+                    .await
+                    .map_err(|e| other(&e.to_string()))?
+                    .ok_or_else(no_access)?;
+            }
+        };
+        let messages = client
+            .get_messages_by_id(peer, &[id])
+            .await
+            .map_err(map_err)?;
+        Ok(messages
+            .into_iter()
+            .next()
+            .flatten()
+            .and_then(|message| message_from(message.raw)))
+    }
+
     async fn find_document_by_marker(
         &self,
         channel: ChannelRef,
@@ -2006,6 +2048,8 @@ mod tests {
                         message_id: message_id as i32,
                         name: format!("doc-{message_id}"),
                         size: 1,
+                        mime_type: None,
+                        telefs_owned: false,
                     })
                     .collect()
             } else {
@@ -2013,6 +2057,8 @@ mod tests {
                     message_id: 0,
                     name: "doc-2001".into(),
                     size: 1,
+                    mime_type: None,
+                    telefs_owned: false,
                 }]
             };
             let count = page.len();
@@ -2031,6 +2077,8 @@ mod tests {
             message_id: id,
             name: format!("doc-{id}"),
             size: 1,
+            mime_type: None,
+            telefs_owned: false,
         }
     }
 

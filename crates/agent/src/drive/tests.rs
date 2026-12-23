@@ -12,14 +12,18 @@ fn rec(id: &str) -> DriveRecord {
             label: "L".into(),
             cache_limit: 10,
             read_cache: true,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
             cache_dir: None,
             auto_mount: true,
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+        snapshot_daily_at: None,
         encrypted_data: false,
         folder_channels: Default::default(),
         known_channels: Vec::new(),
+        pending_remote_view_removals: Vec::new(),
     }
 }
 
@@ -157,6 +161,8 @@ fn custom_read_cache_uses_a_drive_specific_folder_and_can_be_disabled() {
         label: "TeleFS".into(),
         cache_limit: 20,
         read_cache: false,
+        cache_unlimited: false,
+        cache_retention: Default::default(),
         cache_dir: Some(r"E:\TeleFS-cache".into()),
         auto_mount: true,
     };

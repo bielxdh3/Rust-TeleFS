@@ -477,6 +477,76 @@ async fn a_single_drive_part_is_limited_by_one_chunk_per_connection_rtt() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_thousand_tiny_files_keep_seven_upload_connections_busy() {
+    const CHUNK: usize = 512 * 1024;
+    const LARGE_PART: usize = 64 * CHUNK;
+    const FILES: usize = 1000;
+    const CONNECTIONS: usize = 8;
+    const MIN_BUSY_CONNECTIONS: usize = 7;
+
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    let ch = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    t.set_upload_connections(CONNECTIONS);
+    t.set_connection_cap(CONNECTIONS, CHUNK as u64);
+    t.set_latency(Duration::from_millis(500));
+    let storage = Arc::new(TelegramStorage::new(
+        t.clone(),
+        ch,
+        StorageConfig {
+            upload_parallelism: 64,
+            ..StorageConfig::default()
+        },
+        CancellationToken::new(),
+    ));
+    let volume = Volume::open(
+        &dir.path().join("vol"),
+        storage,
+        VolumeConfig {
+            part_size: LARGE_PART as u64,
+            max_remote_concurrency: CONNECTIONS,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+
+    for index in 0..FILES {
+        let path = format!("/tiny-{index:04}.bin");
+        let handle = volume.create(&path).unwrap();
+        volume.write(handle, 0, b"tiny").await.unwrap();
+        volume.close(handle).unwrap();
+    }
+    assert_eq!(volume.stats().unwrap().queue.queued, FILES as u64);
+
+    let cancel = CancellationToken::new();
+    // the agent's entry point, so that a scheduler that serializes the files fails here
+    let drain = {
+        let (volume, cancel) = (volume.clone(), cancel.clone());
+        tokio::spawn(async move { volume.run_uploads_cancellable(CONNECTIONS, &cancel).await })
+    };
+
+    let mut peak_busy_connections = 0;
+    let reached_min_connections = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            peak_busy_connections = peak_busy_connections.max(t.upload_stats().busy_connections);
+            if peak_busy_connections >= MIN_BUSY_CONNECTIONS {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok();
+    cancel.cancel();
+    drain.await.unwrap().unwrap();
+
+    assert!(
+        reached_min_connections,
+        "1000 tiny parts should keep at least {MIN_BUSY_CONNECTIONS} of {CONNECTIONS} connections busy; peak was {peak_busy_connections}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_keeps_upload_lanes_busy_while_a_part_tail_is_slow_within_the_memory_window() {
     const CHUNK: usize = 512 * 1024;
     const PART_SIZE: usize = 8 * CHUNK;

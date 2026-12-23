@@ -38,6 +38,29 @@ fn mkdir_create_lookup_list_stat() {
 }
 
 #[test]
+fn every_node_gets_its_own_uid_that_survives_a_rename() {
+    let (_d, cat, _) = setup();
+    let dir = cat.mkdir(ROOT_ID, "d").unwrap();
+    let f = cat.create(ROOT_ID, "f").unwrap();
+    let uid = cat.uid(f.id).unwrap();
+    assert_eq!(uid.len(), 32);
+    assert_ne!(uid, cat.uid(dir.id).unwrap());
+    // ids and creation times can match across PCs, so a new uid must not depend on them
+    let (_d2, other, _) = setup();
+    other.mkdir(ROOT_ID, "d").unwrap();
+    let twin = other.create(ROOT_ID, "f").unwrap();
+    assert_eq!(twin.id, f.id);
+    assert_ne!(other.uid(twin.id).unwrap(), uid);
+
+    cat.rename(f.id, dir.id, "g", false).unwrap();
+
+    assert_eq!(cat.uid(f.id).unwrap(), uid);
+    assert_eq!(cat.by_uid(&uid).unwrap().id, f.id);
+    cat.delete(f.id).unwrap();
+    assert_eq!(kind(cat.by_uid(&uid)), ErrorKind::NotFound);
+}
+
+#[test]
 fn names_collide_by_case_but_display_keeps_case() {
     let (_d, cat, _) = setup();
     cat.create(ROOT_ID, "Report.TXT").unwrap();

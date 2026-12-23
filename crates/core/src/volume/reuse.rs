@@ -1,0 +1,105 @@
+//! Copies inside the drive. Explorer copies by reading and writing, so a copy reaches the
+//! uploader as ordinary new data: a part identical to a published one is referenced, not sent.
+//! Deletion already counts references by `remote_ref`, and a later write to either file uploads
+//! its own new part.
+
+use super::*;
+use crate::stream::PartHashes;
+
+/// `(seal_node, seal_version)` of a part sealed under its own row.
+pub(super) const OWN_SEAL: (i64, i64) = (-1, -1);
+
+pub(super) struct SourcePart {
+    pub remote: RemoteRef,
+    pub hashes: PartHashes,
+    pub seal: (i64, i64),
+    /// Not 0 when the original is a member of a bundle.
+    pub ref_offset: i64,
+}
+
+/// The published part may have been dropped between the match and the record of the reference.
+pub(super) fn still_live(c: &Connection, remote: &RemoteRef) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1 AND state = 'live')",
+        [&remote.0],
+        |r| r.get(0),
+    )?)
+}
+
+// Index, offset, block size and overhead must match too: the index is part of what an encrypted
+// block authenticates, and reads rely on the rest.
+const SAME_PLACE: &str = "state = 'live' AND len = ?1 AND idx = ?2 AND offset = ?3
+    AND block_size = ?4 AND overhead = ?5";
+
+impl<S: RemoteStorage> Volume<S> {
+    /// Cheap check before the part is read to hash it.
+    pub(super) fn has_reuse_candidate(
+        &self,
+        idx: u32,
+        offset: u64,
+        len: u64,
+        block_size: u64,
+        overhead: u64,
+    ) -> Result<bool> {
+        self.inner.db.with(|c| {
+            Ok(c.query_row(
+                &format!("SELECT EXISTS (SELECT 1 FROM parts WHERE {SAME_PLACE})"),
+                (
+                    len as i64,
+                    idx,
+                    offset as i64,
+                    block_size as i64,
+                    overhead as i64,
+                ),
+                |r| r.get(0),
+            )?)
+        })
+    }
+
+    pub(super) fn identical_part(
+        &self,
+        idx: u32,
+        offset: u64,
+        len: u64,
+        block_size: u64,
+        overhead: u64,
+        content: [u8; 32],
+    ) -> Result<Option<SourcePart>> {
+        self.inner.db.with(|c| {
+            Ok(c.query_row(
+                &format!(
+                    "SELECT remote_ref, hash, block_hashes,
+                            CASE WHEN seal_node < 0 THEN node ELSE seal_node END,
+                            CASE WHEN seal_version < 0 THEN version ELSE seal_version END,
+                            ref_offset
+                     FROM parts WHERE {SAME_PLACE}
+                       AND COALESCE(content_hash, CASE WHEN overhead = 0 THEN hash END) = ?6
+                     LIMIT 1"
+                ),
+                (
+                    len as i64,
+                    idx,
+                    offset as i64,
+                    block_size as i64,
+                    overhead as i64,
+                    content.as_slice(),
+                ),
+                |r| {
+                    let block_hashes: Vec<u8> = r.get(2)?;
+                    Ok(SourcePart {
+                        remote: RemoteRef(r.get(0)?),
+                        hashes: PartHashes {
+                            blocks: block_hashes.as_chunks::<32>().0.to_vec(),
+                            whole: r.get(1)?,
+                            content,
+                            read: len + len.div_ceil(block_size) * overhead,
+                        },
+                        seal: (r.get(3)?, r.get(4)?),
+                        ref_offset: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+        })
+    }
+}

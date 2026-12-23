@@ -775,6 +775,27 @@ impl Cache {
         })
     }
 
+    /// Drop clean entries last opened before `cutoff_ms` and return the bytes freed. Dirty data
+    /// is never touched.
+    pub fn expire_clean(&self, cutoff_ms: i64) -> Result<u64> {
+        self.db.with(|c| {
+            let victims = c
+                .prepare(
+                    "SELECT node, bytes FROM cache_entries WHERE dirty = 0 AND last_access < ?1",
+                )?
+                .query_map([cutoff_ms], |r| {
+                    Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let mut freed = 0;
+            for (node, bytes) in victims {
+                self.drop_entry(c, node)?;
+                freed += bytes;
+            }
+            Ok(freed)
+        })
+    }
+
     fn touch(c: &Connection, node: NodeId) -> Result<()> {
         c.execute(
             "UPDATE cache_entries SET last_access = ?1 WHERE node = ?2",
@@ -826,8 +847,13 @@ impl Cache {
                 return Err(CoreError::NoSpace);
             }
         }
-        if dirty
-            && self.memory_staging.is_none()
+        // Dirty data on disk must leave the reserve free. With no size limit the reserve also
+        // bounds clean data, and clean files make way for either before anyone has to wait.
+        let unlimited = self.limit == u64::MAX;
+        let on_disk = !dirty || self.memory_staging.is_none();
+        let mut short_of_reserve = 0;
+        if on_disk
+            && (dirty || unlimited)
             && let Some((percent, space)) = &self.disk_reserve
             && let Some((free, total_disk)) = space.get()
         {
@@ -840,15 +866,28 @@ impl Cache {
                 .unwrap_or(0);
             let growth = bytes.saturating_sub(current.max(0) as u64);
             let reserve = total_disk / 100 * u64::from(*percent);
-            let blocked = free < reserve.saturating_add(growth);
-            self.reserve_blocked.store(blocked, Ordering::Relaxed);
-            if blocked {
-                return Err(CoreError::NoSpace);
+            short_of_reserve = reserve.saturating_add(growth).saturating_sub(free);
+            if dirty {
+                let reclaimable: i64 = if unlimited {
+                    c.query_row(
+                        "SELECT COALESCE(SUM(bytes), 0) FROM cache_entries
+                         WHERE dirty = 0 AND node <> ?1",
+                        [node as i64],
+                        |r| r.get(0),
+                    )?
+                } else {
+                    0
+                };
+                let blocked = short_of_reserve > reclaimable as u64;
+                self.reserve_blocked.store(blocked, Ordering::Relaxed);
+                if blocked {
+                    return Err(CoreError::NoSpace);
+                }
             }
         }
-        let total = others as u64 + bytes;
-        if total > self.limit {
-            let mut need = total - self.limit;
+        let over_limit = (others as u64 + bytes).saturating_sub(self.limit);
+        let mut need = over_limit.max(short_of_reserve);
+        if need > 0 {
             let mut victims = Vec::new();
             let mut st = c.prepare(
                 "SELECT node, bytes FROM cache_entries WHERE dirty = 0 AND node <> ?1 ORDER BY last_access, node",

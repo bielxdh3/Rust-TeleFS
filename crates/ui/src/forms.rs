@@ -7,7 +7,7 @@ use telefs_ipc::protocol::{AddDrive, DriveOptions};
 
 pub const GB: u64 = 1_000_000_000;
 /// Default staging cache of a new drive.
-pub const DEFAULT_CACHE_GB: u32 = 10;
+pub const DEFAULT_CACHE_GB: u32 = 1;
 /// Allowed staging cache range, in GB.
 pub const CACHE_GB_RANGE: std::ops::RangeInclusive<u32> = 1..=500;
 /// Shortest password accepted for a new encryption key.
@@ -37,6 +37,8 @@ pub struct AddDriveForm {
     pub target: MountTarget,
     pub(crate) mount_folder_to_create: Option<PathBuf>,
     pub cache_gb: u32,
+    pub cache_unlimited: bool,
+    pub cache_retention: telefs_ipc::protocol::CacheRetention,
     pub auto_mount: bool,
     /// Adopt an existing TeleFS channel instead of creating a new one (advanced).
     pub use_existing_channel: bool,
@@ -61,6 +63,8 @@ impl AddDriveForm {
             ),
             mount_folder_to_create: None,
             cache_gb: DEFAULT_CACHE_GB,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
             auto_mount: true,
             use_existing_channel: false,
             channel_id: String::new(),
@@ -135,6 +139,8 @@ impl AddDriveForm {
                 label: label.to_owned(),
                 cache_limit: u64::from(self.cache_gb) * GB,
                 read_cache: true,
+                cache_unlimited: self.cache_unlimited,
+                cache_retention: self.cache_retention,
                 cache_dir: None,
                 auto_mount: self.auto_mount,
             },

@@ -91,6 +91,45 @@ fn staged_job_is_not_claimable_until_promoted() {
 }
 
 #[test]
+fn upload_jobs_default_to_not_paused() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 10);
+
+    let paused =
+        f.db.with(|c| {
+            Ok(
+                c.query_row("SELECT paused FROM upload_jobs WHERE node = ?1", [n], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .unwrap();
+
+    assert_eq!(
+        paused, 0,
+        "new uploads are eligible until explicitly paused"
+    );
+}
+
+#[test]
+fn paused_jobs_are_not_claimed_after_recovery() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 10);
+    f.db.with(|c| {
+        c.execute("UPDATE upload_jobs SET paused = 1 WHERE node = ?1", [n])?;
+        Ok(())
+    })
+    .unwrap();
+    f.q.recover(false).unwrap();
+
+    assert_eq!(
+        f.q.claim_next().unwrap(),
+        None,
+        "recovery must keep a paused upload out of the queue"
+    );
+}
+
+#[test]
 fn staging_twice_keeps_one_job_and_does_not_disturb_active_ones() {
     let f = fx(Duration::ZERO, 3);
     let n = f.queued("a", 5);
@@ -317,7 +356,7 @@ fn claiming_the_next_upload_does_not_read_the_whole_queue() {
     let plan: Vec<String> = db
         .with(|c| {
             let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {CLAIM_NEXT}"))?;
-            let rows = st.query_map([0i64], |r| r.get::<_, String>(3))?;
+            let rows = st.query_map([0, i64::MAX], |r| r.get::<_, String>(3))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
         .unwrap();
@@ -349,7 +388,7 @@ fn claiming_past_many_blocked_jobs_does_not_walk_them() {
     let claim = || {
         f.db.with(|c| {
             let mut st = c.prepare(CLAIM_NEXT)?;
-            let node: i64 = st.query_row([now_ms()], |r| r.get(0))?;
+            let node: i64 = st.query_row([now_ms(), i64::MAX], |r| r.get(0))?;
             Ok((
                 node as u64,
                 st.get_status(rusqlite::StatementStatus::VmStep),

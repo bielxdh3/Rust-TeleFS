@@ -3,7 +3,7 @@
 //! Rendering translates the model into egui controls and returns user actions. Agent work stays
 //! behind `Controller` and `Backend`; this module never talks to Telegram, WinFsp, or the pipe.
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trf};
 use crate::model::{
     Action, Busy, Connection, Controller, Dialog, LoginMethod, LoginStep, Model, Page, Screen,
     ToastKind, TrayEntry, WinFsp,
@@ -16,9 +16,8 @@ use crate::{
 use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, vec2};
 use qrcodegen::{QrCode, QrCodeEcc};
 use std::hash::{Hash, Hasher};
-use telefs_ipc::protocol::{
-    ChatKind, DriveInfo, DriveState, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
-};
+use telefs_ipc::protocol::{CacheRetention, MAX_RETENTION_AMOUNT, RetentionUnit};
+use telefs_ipc::protocol::{ChatKind, DriveInfo, DriveState, FolderSyncState};
 
 /// Ephemeral presentation data. The QR URL is never retained: only a non-reversible hash and its
 /// rendered texture remain while the token is current. Clearing the login step drops the texture.
@@ -76,6 +75,10 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
     cache.update_qr(&ctx, model.qr().map(|(url, _)| url));
     let mut actions = Vec::new();
 
+    if let Some(current_step) = setup_progress_step(model) {
+        setup_progress(ui, current_step);
+    }
+
     // Language is chosen on the welcome screen and in Settings; there is no global picker bar.
     match model.screen() {
         Screen::Welcome => render_welcome(ui, model, &mut actions),
@@ -89,6 +92,116 @@ pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Ve
     render_dialog(&ctx, model, &mut actions);
     render_toasts(&ctx, model, &mut actions);
     actions
+}
+
+const SETUP_STEPS: [&str; 4] = [
+    "Language",
+    "Start with Windows",
+    "Sign in to Telegram",
+    "Create your first drive",
+];
+
+fn setup_progress_step(model: &Model) -> Option<usize> {
+    if model.prefs.first_drive_created || (model.prefs.setup_done && !model.drives.is_empty()) {
+        return None;
+    }
+    Some(match model.screen() {
+        Screen::Welcome if model.prefs.lang.is_none() => 0,
+        Screen::Welcome => 1,
+        Screen::Connecting | Screen::Offline | Screen::Loading | Screen::Login(_) => 2,
+        Screen::Main => 3,
+    })
+}
+
+fn setup_progress(ui: &mut egui::Ui, current_step: usize) {
+    let visuals = ui.visuals().clone();
+    // Explicit columns: a wrapped row cannot move a whole step down, so the last one was
+    // squeezed into a sliver on narrow windows (200% scaling).
+    let per_row = if ui.available_width() < 720.0 { 2 } else { 4 };
+    ui.columns(per_row, |columns| {
+        for (index, step) in SETUP_STEPS.iter().enumerate() {
+            let ui = &mut columns[index % per_row];
+            let status = if index < current_step {
+                "Completed"
+            } else if index == current_step {
+                "Current"
+            } else {
+                "Next"
+            };
+            let title = tr(step).into_owned();
+            let number = (index + 1).to_string();
+            let accessible = trf(
+                "Step {} of 4: {} · {}",
+                &[number.clone(), title.clone(), tr(status).into_owned()],
+            );
+            let item = ui.horizontal(|ui| {
+                let (marker, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                let painter = ui.painter();
+                match status {
+                    "Completed" => {
+                        painter.circle_filled(
+                            marker.center(),
+                            12.0,
+                            visuals.widgets.inactive.bg_fill,
+                        );
+                        painter.text(
+                            marker.center(),
+                            Align2::CENTER_CENTER,
+                            widgets::icon::DONE,
+                            widgets::icon_font(13.0),
+                            visuals.widgets.inactive.fg_stroke.color,
+                        );
+                    }
+                    "Current" => {
+                        painter.circle_filled(marker.center(), 12.0, visuals.selection.bg_fill);
+                        painter.text(
+                            marker.center(),
+                            Align2::CENTER_CENTER,
+                            &number,
+                            FontId::proportional(12.0),
+                            visuals.selection.stroke.color,
+                        );
+                    }
+                    _ => {
+                        painter.circle_stroke(
+                            marker.center(),
+                            11.0,
+                            visuals.widgets.noninteractive.bg_stroke,
+                        );
+                        painter.text(
+                            marker.center(),
+                            Align2::CENTER_CENTER,
+                            &number,
+                            FontId::proportional(12.0),
+                            visuals.weak_text_color(),
+                        );
+                    }
+                }
+                ui.add_space(theme::space::XS);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}/4", index + 1))
+                            .size(12.0)
+                            .color(visuals.weak_text_color()),
+                    );
+                    let color = if status == "Current" {
+                        visuals.text_color()
+                    } else {
+                        visuals.weak_text_color()
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(&title).size(14.0).color(color))
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                });
+            });
+            item.response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Label, true, &accessible)
+            });
+            ui.add_space(theme::space::M);
+        }
+    });
+    ui.add_space(theme::space::M);
 }
 
 /// A language picker: one button per language, each named in its own language.
@@ -308,8 +421,11 @@ fn render_loading(ui: &mut egui::Ui) {
         ui.add_space((ui.available_height() * 0.32).max(32.0));
         ui.add(egui::Spinner::new());
         ui.add_space(theme::space::M);
-        widgets::title(ui, "Checking account and drives", 20.0);
-        widgets::muted(ui, "The agent is sending the latest status.");
+        widgets::title(ui, "Starting the agent and connecting to Telegram...", 20.0);
+        widgets::muted(
+            ui,
+            "Drives with local data can mount while the agent connects to Telegram.",
+        );
     });
 }
 
@@ -680,6 +796,7 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                                                     model.unix_now.saturating_mul(1_000),
                                                     totals.failed,
                                                     totals.failed_bytes,
+                                                    model.prefs.write_mode,
                                                 ));
                                                 ui.add_space(theme::space::XL);
                                                 transfer_cards(ui, model, actions);
@@ -1013,6 +1130,63 @@ fn drives_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 }
 
+/// Size mode, size slider and retention, shared by the add-drive and drive settings dialogs.
+fn cache_limits(
+    ui: &mut egui::Ui,
+    gb: &mut u32,
+    unlimited: &mut bool,
+    retention: &mut CacheRetention,
+) {
+    ui.radio_value(unlimited, false, tr("Use a size limit"));
+    ui.add_enabled_ui(!*unlimited, |ui| {
+        ui.horizontal(|ui| {
+            let label = ui.label(tr("Local cache size"));
+            ui.add(
+                egui::Slider::new(
+                    gb,
+                    *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
+                )
+                .suffix(" GB"),
+            )
+            .labelled_by(label.id);
+        });
+    });
+    ui.radio_value(unlimited, true, tr("Don't use a size limit"));
+    if *unlimited {
+        widgets::small_muted(
+            ui,
+            "Without a size limit the cache still leaves 10% of the disk free.",
+        );
+    }
+    ui.add_space(theme::space::S);
+    ui.horizontal(|ui| {
+        let label = ui.label(tr("Delete what hasn't been opened in"));
+        ui.add(egui::DragValue::new(&mut retention.amount).range(1..=MAX_RETENTION_AMOUNT))
+            .labelled_by(label.id);
+        egui::ComboBox::from_id_salt("cache_retention_unit")
+            .selected_text(tr(unit_name(retention.unit)))
+            .show_ui(ui, |ui| {
+                for unit in [
+                    RetentionUnit::Days,
+                    RetentionUnit::Weeks,
+                    RetentionUnit::Months,
+                ] {
+                    ui.selectable_value(&mut retention.unit, unit, tr(unit_name(unit)));
+                }
+            })
+            .response
+            .labelled_by(label.id);
+    });
+}
+
+fn unit_name(unit: RetentionUnit) -> &'static str {
+    match unit {
+        RetentionUnit::Days => "days",
+        RetentionUnit::Weeks => "weeks",
+        RetentionUnit::Months => "months",
+    }
+}
+
 fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut Vec<Action>) {
     let id = drive.id.clone();
     let busy = model.is_busy(&Busy::Drive(id.clone()));
@@ -1073,7 +1247,11 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 widgets::small_muted(ui, "LOCAL STAGING CACHE");
                 widgets::meter(
                     ui,
-                    format::ratio(transfer.cache_used, cache_limit),
+                    if drive.options.cache_unlimited {
+                        0.0
+                    } else {
+                        format::ratio(transfer.cache_used, cache_limit)
+                    },
                     widgets::Tone::Accent,
                     240.0,
                     "Local cache usage",
@@ -1082,11 +1260,15 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
             ui.vertical(|ui| {
                 widgets::muted(
                     ui,
-                    tf!(
-                        "{} of {} used",
-                        format::bytes(transfer.cache_used),
-                        format::bytes(cache_limit)
-                    ),
+                    if drive.options.cache_unlimited {
+                        tf!("{} used, no size limit", format::bytes(transfer.cache_used))
+                    } else {
+                        tf!(
+                            "{} of {} used",
+                            format::bytes(transfer.cache_used),
+                            format::bytes(cache_limit)
+                        )
+                    },
                 );
                 if transfer.cache_dirty_bytes > 0 {
                     widgets::small_muted(
@@ -1415,14 +1597,14 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     page_heading(
         ui,
         "Sync & backup",
-        "Keep a restorable catalog, import selected conversations, and route folders to channels.",
+        "Back up your file list, import chosen conversations, and send folders to other channels.",
     );
     widgets::banner(
         ui,
         widgets::Tone::Accent,
         widgets::icon::INFO,
-        "Automatic catalog history",
-        "Catalog snapshots include the folder routing map so another PC can reopen the same remote data. File transfers continue independently of the snapshot schedule.",
+        "What the backup protects",
+        "Backups save file and folder names plus their destinations, so another PC can restore the same drive. File contents are sent separately.",
         |_| {},
     );
     ui.add_space(theme::space::L);
@@ -1433,7 +1615,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             ui,
             widgets::Kind::Secondary,
             Some(widgets::icon::SYNC),
-            "Refresh chats and routes",
+            "Refresh chats and folder destinations",
             !model.is_busy(&Busy::AvailableChats) && !model.is_busy(&Busy::ImportedChats),
         )
         .clicked()
@@ -1604,6 +1786,22 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 {
                     actions.push(Action::LoadChatDocuments(id));
                 }
+                let removing = model.is_busy(&Busy::ChatRemoval(id));
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Secondary,
+                    None,
+                    if removing {
+                        "Removing…"
+                    } else {
+                        "Remove from this PC"
+                    },
+                    !removing,
+                )
+                .clicked()
+                {
+                    actions.push(Action::RemoveImportedChat(id));
+                }
             });
             if let Some(documents) = model.chat_documents.get(&id) {
                 ui.add_space(theme::space::S);
@@ -1644,17 +1842,19 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     }
 
     ui.add_space(theme::space::M);
-    widgets::title(ui, "Drive snapshots and folder routes", 19.0);
+    widgets::title(ui, "File list backups and folder destinations", 19.0);
     ui.add_space(theme::space::S);
 
     if model.drives.is_empty() {
         widgets::card(ui, |ui| {
-            widgets::muted(ui, "Add a drive to configure snapshots and folder routes.")
+            widgets::muted(
+                ui,
+                "Add a drive to set up file list backups and folder destinations.",
+            )
         });
     }
     for drive in &model.drives {
         let id = drive.id.clone();
-        let snapshot = model.snapshots.get(&id);
         let snapshot_busy = model.is_busy(&Busy::Snapshot(id.clone()));
         let restore_busy = model.is_busy(&Busy::Restore(id.clone()));
         let interval_busy = model.is_busy(&Busy::SnapshotInterval(id.clone()));
@@ -1664,85 +1864,76 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 widgets::badge(ui, drive_state_label(drive.state), drive_tone(drive.state));
             });
             ui.add_space(theme::space::S);
+            widgets::title(ui, "Automatic file list backup", 15.0);
+            widgets::muted(
+                ui,
+                "Backups save file and folder names so you can restore this drive on another PC.",
+            );
+            ui.add_space(theme::space::S);
             ui.horizontal_wrapped(|ui| {
-                // The slider edits a local value; the request is sent once when the gesture
-                // ends (drag released, focus left, or the Apply button), so the control is not
-                // disabled between steps.
-                let pending_id = ui
-                    .scope_id()
-                    .with(("snapshot-interval-pending", id.as_str()));
-                let pending: Option<u64> = ui.data(|data| data.get_temp(pending_id));
-                let mut interval = pending.unwrap_or(drive.snapshot_interval_secs);
-                let mut commit = false;
+                let mut interval = drive.snapshot_interval_secs;
                 ui.add_enabled_ui(!interval_busy, |ui| {
-                    let response = ui.add(
-                        egui::Slider::new(
-                            &mut interval,
-                            MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS,
-                        )
-                        .step_by(1.0)
-                        .text(tr("Snapshot interval")),
-                    );
-                    if response.changed() {
-                        ui.data_mut(|data| data.insert_temp(pending_id, interval));
+                    let mut daily = drive.snapshot_daily_at.is_some();
+                    let chosen = ui
+                        .radio_value(&mut daily, false, tr("Every so often"))
+                        .changed()
+                        | ui.radio_value(&mut daily, true, tr("Once a day at a set time"))
+                            .changed();
+                    if chosen {
+                        actions.push(Action::SetSnapshotInterval {
+                            drive: id.clone(),
+                            interval_secs: drive.snapshot_interval_secs,
+                            daily_at: daily.then_some(DEFAULT_DAILY_AT),
+                        });
                     }
-                    let enter = response.has_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    let gesture_ended = (response.drag_stopped() || response.lost_focus() || enter)
-                        && !response.dragged();
-                    widgets::small_muted(ui, snapshot_interval_label(interval));
-                    let differs = interval != drive.snapshot_interval_secs;
-                    if differs
-                        && widgets::button(
-                            ui,
-                            widgets::Kind::Secondary,
-                            None,
-                            "Apply interval",
-                            true,
-                        )
-                        .clicked()
-                    {
-                        commit = true;
+                    if let Some(at) = drive.snapshot_daily_at {
+                        daily_time(ui, id.as_str(), at, |minute| {
+                            actions.push(Action::SetSnapshotInterval {
+                                drive: id.clone(),
+                                interval_secs: drive.snapshot_interval_secs,
+                                daily_at: Some(minute),
+                            });
+                        });
+                        return;
                     }
-                    if differs && gesture_ended {
-                        commit = true;
-                    }
+                    egui::ComboBox::new(
+                        ("snapshot-interval", id.as_str()),
+                        tr("Automatic backup frequency"),
+                    )
+                    .selected_text(snapshot_interval_label(interval))
+                    .show_ui(ui, |ui| {
+                        for (seconds, label) in SNAPSHOT_INTERVALS {
+                            ui.selectable_value(&mut interval, seconds, tr(label));
+                        }
+                    });
                 });
-                if commit {
-                    ui.data_mut(|data| data.remove_temp::<u64>(pending_id));
+                if interval != drive.snapshot_interval_secs {
                     actions.push(Action::SetSnapshotInterval {
                         drive: id.clone(),
                         interval_secs: interval,
+                        daily_at: None,
                     });
-                } else if interval == drive.snapshot_interval_secs && pending.is_some() {
-                    ui.data_mut(|data| data.remove_temp::<u64>(pending_id));
                 }
             });
-            widgets::small_muted(ui, "Allowed cadence: 5 minutes to 24 hours.");
+            widgets::small_muted(
+                ui,
+                if drive.snapshot_daily_at.is_some() {
+                    "If the PC is off at that time, it syncs at the next start."
+                } else {
+                    "Choose a backup interval from 5 minutes to 24 hours."
+                },
+            );
             ui.add_space(theme::space::M);
-            if let Some(snapshot) = snapshot {
-                widgets::muted(
-                    ui,
-                    tf!(
-                        "Latest snapshot: {} · remote catalog",
-                        format::bytes(snapshot.size)
-                    ),
-                );
-            } else {
-                widgets::muted(
-                    ui,
-                    "No snapshot has been published in this window session yet.",
-                );
-            }
+            widgets::muted(ui, snapshot_backup_status(drive.last_snapshot_at_ms));
             ui.add_space(theme::space::M);
 
             ui.horizontal_wrapped(|ui| {
-                widgets::title(ui, "Folder upload routes", 15.0);
+                widgets::title(ui, "Folder destinations", 15.0);
                 if widgets::button(
                     ui,
                     widgets::Kind::Secondary,
                     Some(widgets::icon::ADD),
-                    "Add route",
+                    "Add folder destination",
                     !model.is_busy(&Busy::FolderChannels(id.clone()))
                         && !model.is_busy(&Busy::FolderRoute(id.clone()))
                         && !model.is_busy(&Busy::AvailableChats),
@@ -1755,6 +1946,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     });
                 }
             });
+            widgets::small_muted(
+                ui,
+                "Files in /Photos can go to another Telegram channel; other folders stay on the main channel.",
+            );
             match model.folder_channels.get(&id) {
                 Some(routes) if routes.is_empty() => {
                     widgets::small_muted(ui, "New files use the drive's primary Telegram channel.");
@@ -1768,7 +1963,16 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                 .find(|chat| chat.id == route.chat_id)
                                 .map(|chat| chat.title.clone())
                                 .unwrap_or_else(|| tf!("Channel {}", route.channel_id));
-                            widgets::muted(ui, format!("{} → {}", route.folder, channel_name));
+                            widgets::muted(
+                                ui,
+                                tf!(
+                                    "Folder {} · Channel {} · {} files · {}",
+                                    route.folder,
+                                    channel_name,
+                                    route.remote_file_count,
+                                    tr(folder_sync_state_label(route.sync_state))
+                                ),
+                            );
                             if widgets::button(
                                 ui,
                                 widgets::Kind::Ghost,
@@ -1788,10 +1992,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     }
                 }
                 None if model.is_busy(&Busy::FolderChannels(id.clone())) => {
-                    widgets::small_muted(ui, "Loading saved folder routes…");
+                    widgets::small_muted(ui, "Loading saved folder destinations…");
                 }
                 None => {
-                    widgets::small_muted(ui, "Folder routes have not been loaded yet.");
+                    widgets::small_muted(ui, "Folder destinations have not been loaded yet.");
                 }
             }
             if let Some(error) = model.card_errors.get(&id) {
@@ -1804,9 +2008,9 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     widgets::Kind::Primary,
                     Some(widgets::icon::SYNC),
                     if snapshot_busy {
-                        "Creating snapshot…"
+                        "Backing up…"
                     } else {
-                        "Create snapshot now"
+                        "Back up now"
                     },
                     drive.state == DriveState::Mounted && !snapshot_busy,
                 )
@@ -1819,23 +2023,33 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     widgets::Kind::Secondary,
                     Some(widgets::icon::HISTORY),
                     if restore_busy {
-                        "Restoring…"
+                        "Restoring backup…"
                     } else {
-                        "Restore latest snapshot"
+                        "Restore last backup"
                     },
-                    drive.state == DriveState::Stopped && !restore_busy,
+                    matches!(drive.state, DriveState::Stopped | DriveState::Mounted)
+                        && !restore_busy,
                 )
                 .clicked()
                 {
                     actions.push(Action::AskRestore(id.clone()));
                 }
             });
-            if drive.state == DriveState::Mounted {
-                widgets::small_muted(ui, "Unmount this drive before restoring its catalog.");
-            } else if drive.state != DriveState::Stopped {
-                widgets::small_muted(ui, "Unlock this drive before restoring its catalog.");
-            } else if drive.state != DriveState::Mounted && !snapshot_busy {
-                widgets::small_muted(ui, "Mount the drive before creating a snapshot.");
+            let hint = match drive.state {
+                DriveState::Locked => {
+                    Some(tf!("Unlock {} before restoring its backup.", drive.name))
+                }
+                DriveState::Error => Some(tf!(
+                    "Fix the issue with {} before restoring its backup.",
+                    drive.name
+                )),
+                DriveState::Stopped if !snapshot_busy => {
+                    Some(tr("Mount the drive before making a backup.").into_owned())
+                }
+                DriveState::Stopped | DriveState::Mounted => None,
+            };
+            if let Some(hint) = hint {
+                widgets::small_muted(ui, &hint);
             }
         });
         ui.add_space(theme::space::M);
@@ -1850,14 +2064,98 @@ fn chat_kind_label(kind: ChatKind) -> &'static str {
     }
 }
 
-fn snapshot_interval_label(seconds: u64) -> String {
-    match seconds {
-        300 => "Every 5 minutes".into(),
-        900 => "Every 15 minutes".into(),
-        3_600 => "Every hour".into(),
-        86_400 => "Every 24 hours".into(),
-        _ => tf!("Every {}", format::duration_secs(seconds)),
+/// 03:00, the time a new daily sync starts with.
+const DEFAULT_DAILY_AT: u16 = 3 * 60;
+
+/// Hour and minute fields; the change is sent with its button, not on every step.
+fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(u16)) {
+    let pending_id = ui.scope_id().with(("daily-sync-pending", drive));
+    let mut minute_of_day: u16 = ui.data(|data| data.get_temp(pending_id)).unwrap_or(saved);
+    ui.horizontal(|ui| {
+        let (mut hour, mut minute) = (minute_of_day / 60, minute_of_day % 60);
+        let label = ui.label(tr("Hour"));
+        ui.add(egui::DragValue::new(&mut hour).range(0..=23))
+            .labelled_by(label.id);
+        let label = ui.label(tr("Minute"));
+        ui.add(egui::DragValue::new(&mut minute).range(0..=59))
+            .labelled_by(label.id);
+        minute_of_day = hour * 60 + minute;
+        if minute_of_day != saved
+            && widgets::button(ui, widgets::Kind::Secondary, None, "Apply time", true).clicked()
+        {
+            apply(minute_of_day);
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(pending_id, minute_of_day));
+}
+
+const SNAPSHOT_INTERVALS: [(u64, &str); 11] = [
+    (300, "Every 5 minutes"),
+    (600, "Every 10 minutes"),
+    (900, "Every 15 minutes"),
+    (1_800, "Every 30 minutes"),
+    (2_700, "Every 45 minutes"),
+    (3_600, "Every hour"),
+    (7_200, "Every 2 hours"),
+    (14_400, "Every 4 hours"),
+    (28_800, "Every 8 hours"),
+    (43_200, "Every 12 hours"),
+    (86_400, "Every 24 hours"),
+];
+
+fn folder_sync_state_label(state: FolderSyncState) -> &'static str {
+    match state {
+        FolderSyncState::Syncing => "Syncing",
+        FolderSyncState::Synced => "Synced",
+        FolderSyncState::Error => "Error",
     }
+}
+
+fn snapshot_interval_label(seconds: u64) -> String {
+    if let Some((_, label)) = SNAPSHOT_INTERVALS
+        .iter()
+        .find(|(value, _)| *value == seconds)
+    {
+        return tr(label).into_owned();
+    }
+    tf!("Every {}", format::duration_secs(seconds))
+}
+
+fn snapshot_backup_status(last_snapshot_at_ms: Option<i64>) -> String {
+    let Some(last_snapshot_at_ms) = last_snapshot_at_ms.filter(|value| *value > 0) else {
+        return tr("The last backup time is not available yet.").into_owned();
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().min(i64::MAX as u128) as i64
+        });
+    let age_secs = now_ms.saturating_sub(last_snapshot_at_ms).max(0) as u64 / 1_000;
+    let age = if age_secs < 60 {
+        tr("Just now").into_owned()
+    } else if age_secs < 3_600 {
+        let minutes = age_secs / 60;
+        if minutes == 1 {
+            tf!("{} minute ago", minutes)
+        } else {
+            tf!("{} minutes ago", minutes)
+        }
+    } else if age_secs < 86_400 {
+        let hours = age_secs / 3_600;
+        if hours == 1 {
+            tf!("{} hour ago", hours)
+        } else {
+            tf!("{} hours ago", hours)
+        }
+    } else {
+        let days = age_secs / 86_400;
+        if days == 1 {
+            tf!("{} day ago", days)
+        } else {
+            tf!("{} days ago", days)
+        }
+    };
+    tf!("Last backup: {} · saved to Telegram", age)
 }
 
 fn drive_state_label(state: DriveState) -> &'static str {
@@ -1879,11 +2177,77 @@ fn drive_tone(state: DriveState) -> widgets::Tone {
 }
 
 fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
-    page_heading(
+    let checking = model.is_busy(&Busy::UpdateCheck);
+    let preparing = model.is_busy(&Busy::PrepareUpdate);
+    ui.horizontal_wrapped(|ui| {
+        widgets::title(ui, "Settings", 28.0);
+        if widgets::button(
+            ui,
+            widgets::Kind::Secondary,
+            Some(widgets::icon::REFRESH),
+            if checking {
+                "Checking for updates…"
+            } else {
+                "Check for updates"
+            },
+            !checking && !preparing,
+        )
+        .clicked()
+        {
+            actions.push(Action::CheckForUpdates);
+        }
+    });
+    ui.add_space(theme::space::XS);
+    widgets::muted(
         ui,
-        "Settings",
         "Choose how TeleFS starts and how the window looks and behaves.",
     );
+    ui.add_space(theme::space::L);
+
+    if let Some(error) = &model.update_error {
+        widgets::card(ui, |ui| error_message(ui, error));
+        ui.add_space(theme::space::M);
+    }
+    if let Some(info) = &model.update_info {
+        widgets::card(ui, |ui| {
+            widgets::small_muted(ui, tf!("Current version: {}", info.current_version));
+            if let Some(update) = &info.available {
+                widgets::muted(ui, tf!("Version {} is available.", update.version));
+                if !update.release_notes.trim().is_empty() {
+                    ui.add_space(theme::space::XS);
+                    widgets::small_muted(ui, "Release notes");
+                    egui::ScrollArea::vertical()
+                        .max_height(130.0)
+                        .id_salt("update-release-notes")
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(&update.release_notes)
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        });
+                }
+                ui.add_space(theme::space::S);
+                if widgets::button(
+                    ui,
+                    widgets::Kind::Primary,
+                    Some(widgets::icon::SYNC),
+                    if preparing {
+                        "Downloading and verifying the installer…"
+                    } else {
+                        "Download and install"
+                    },
+                    !checking && !preparing,
+                )
+                .clicked()
+                {
+                    actions.push(Action::PrepareUpdate(update.version.clone()));
+                }
+            } else {
+                widgets::muted(ui, "You're using the latest version.");
+            }
+        });
+        ui.add_space(theme::space::M);
+    }
 
     widgets::card(ui, |ui| {
         widgets::title(ui, "Appearance", 18.0);
@@ -2215,6 +2579,10 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     });
 }
 
+/// Window height the log leaves to the top bar and its own card heading.
+const LOG_CHROME: f32 = 260.0;
+const LOG_MIN_HEIGHT: f32 = 360.0;
+
 fn theme_label(theme: ThemeChoice) -> &'static str {
     match theme {
         ThemeChoice::System => "System",
@@ -2262,7 +2630,7 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 ui,
                 widgets::Kind::Ghost,
                 Some(widgets::icon::REFRESH),
-                "Refresh system checks",
+                "Check again",
                 true,
             )
             .clicked()
@@ -2327,14 +2695,31 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             "The agent returns at most 200 recent lines. Secrets are redacted by the agent before they reach this window.",
         );
         ui.add_space(theme::space::S);
-        egui::ScrollArea::vertical().max_height(340.0).stick_to_bottom(true).show(ui, |ui| {
-            if model.logs.is_empty() {
-                widgets::muted(ui, "No log lines loaded. Select Refresh to request diagnostics from the agent.");
-            } else {
-                for line in &model.logs {
-                    ui.label(RichText::new(short_error(line)).font(FontId::monospace(12.5)));
-                }
-            }
+        let log = ui.scope(|ui| {
+            // Sized from the window, not from what is left of the page: the page itself
+            // scrolls, so the space left under the cards above can be a couple of lines.
+            let height = (ui.ctx().content_rect().height() - LOG_CHROME).max(LOG_MIN_HEIGHT);
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if model.logs.is_empty() {
+                        widgets::muted(ui, "No log lines loaded. Select Refresh to request diagnostics from the agent.");
+                    } else {
+                        for line in &model.logs {
+                            let line: String = line.chars().filter(|c| !c.is_control()).collect();
+                            ui.add(
+                                egui::Label::new(RichText::new(line).font(FontId::monospace(12.5)))
+                                    .wrap(),
+                            );
+                        }
+                    }
+                });
+        });
+        log.response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::accesskit::Role::Group, true, tr("Agent log lines"))
         });
     });
 }
@@ -2411,12 +2796,14 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         cache_gb,
                         read_cache,
                         cache_dir,
+                        unlimited,
+                        retention,
                         error,
                         ..
                     } => {
                         widgets::muted(ui, "Choose the maximum local cache size for this drive.");
                         ui.add_space(theme::space::M);
-                        ui.add(egui::Slider::new(cache_gb, *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end()).text(tr("Local cache size")).suffix(" GB"));
+                        cache_limits(ui, cache_gb, unlimited, retention);
                         widgets::small_muted(ui, CACHE_EXPLAINED);
                         widgets::small_muted(ui, "Dirty data waiting for remote confirmation is never evicted silently.");
                         ui.add_space(theme::space::S);
@@ -2488,9 +2875,9 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         dialog_buttons(ui, actions, Action::SubmitChangePassword, "Change password", busy, false);
                     }
                     Dialog::Restore { drive, name } => {
-                        widgets::muted(ui, tf!("Restore the newest remote catalog snapshot into {}?", name));
+                        widgets::muted(ui, tf!("Restore the latest backup of {}?", name));
                         ui.add_space(theme::space::S);
-                        widgets::small_muted(ui, "The drive must be stopped. This replaces the local catalog state; unconfirmed local files are preserved for recovery.");
+                        widgets::small_muted(ui, "This replaces the saved file list on this PC. Files waiting to upload are kept for recovery.");
                         let uncertain = model.restore_uncertain.contains(drive.as_str());
                         if uncertain {
                             ui.add_space(theme::space::M);
@@ -2501,9 +2888,26 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             ui,
                             actions,
                             Action::ConfirmRestore,
-                            if uncertain { "Retry restore" } else { "Restore catalog" },
+                            if uncertain { "Retry restore" } else { "Restore backup" },
                             busy,
                             true,
+                        );
+                    }
+                    Dialog::UnmountBeforeRestore { name, error, .. } => {
+                        widgets::muted(ui, tf!("To restore the latest backup, {} must be unmounted first.", name));
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "TeleFS will unmount the drive, then show the restore confirmation.");
+                        if let Some(error) = error {
+                            ui.add_space(theme::space::M);
+                            error_message(ui, error);
+                        }
+                        dialog_buttons(
+                            ui,
+                            actions,
+                            Action::ConfirmUnmountForRestore,
+                            "Unmount drive",
+                            busy,
+                            false,
                         );
                     }
                     Dialog::FolderMapping {
@@ -2514,12 +2918,12 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                     } => {
                         widgets::muted(
                             ui,
-                            "Route files inside one top-level folder to a Telegram channel you can access.",
+                            "Choose a folder whose files should go to another Telegram channel, for example /Archive.",
                         );
                         ui.add_space(theme::space::M);
                         widgets::field(
                             ui,
-                            "Top-level folder path",
+                            "Folder to send to another channel",
                             folder,
                             "/Archive",
                             false,
@@ -2545,7 +2949,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             });
                         widgets::small_muted(
                             ui,
-                            "Only broadcast channels are accepted. Choosing the primary channel removes this extra route.",
+                            "Only broadcast channels are available. Choose the drive's main channel to send this folder there.",
                         );
                         if let Some(error) = error {
                             error_message(ui, error);
@@ -2559,7 +2963,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 folder,
                                 chat_id: *chat_id,
                             },
-                            "Save route",
+                            "Save destination",
                             busy,
                             false,
                         );
@@ -2692,17 +3096,12 @@ fn add_drive_dialog(
         }
     }
     ui.add_space(theme::space::S);
-    ui.horizontal(|ui| {
-        let label = ui.label(tr("Local cache size"));
-        ui.add(
-            egui::Slider::new(
-                &mut form.cache_gb,
-                *forms::CACHE_GB_RANGE.start()..=*forms::CACHE_GB_RANGE.end(),
-            )
-            .suffix(" GB"),
-        )
-        .labelled_by(label.id);
-    });
+    cache_limits(
+        ui,
+        &mut form.cache_gb,
+        &mut form.cache_unlimited,
+        &mut form.cache_retention,
+    );
     widgets::small_muted(ui, CACHE_EXPLAINED);
     ui.checkbox(
         &mut form.auto_mount,
@@ -2760,8 +3159,9 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::EnableEncryption { .. } => "Enable encryption",
         Dialog::DisableEncryption { .. } => "Turn encryption off?",
         Dialog::ChangePassword { .. } => "Change encryption password",
-        Dialog::Restore { .. } => "Restore catalog?",
-        Dialog::FolderMapping { .. } => "Route a folder to a channel",
+        Dialog::Restore { .. } => "Restore from a backup?",
+        Dialog::UnmountBeforeRestore { .. } => "Unmount before restore?",
+        Dialog::FolderMapping { .. } => "Choose a channel for a folder",
         Dialog::Logout => "Sign out?",
         Dialog::StopAgent { .. } => "Stop the agent?",
         Dialog::CloseHint => "Keep running in the notification area",
@@ -2778,6 +3178,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         | Dialog::EnableEncryption { drive, .. }
         | Dialog::DisableEncryption { drive }
         | Dialog::ChangePassword { drive, .. } => Busy::Drive(drive.clone()),
+        Dialog::UnmountBeforeRestore { drive, .. } => Busy::Drive(drive.clone()),
         Dialog::Restore { drive, .. } => Busy::Restore(drive.clone()),
         Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,
@@ -3033,8 +3434,9 @@ mod tests {
     use crate::i18n::Lang;
     use egui_kittest::{Harness, kittest::NodeT as _, kittest::Queryable as _};
     use telefs_ipc::protocol::{
-        AuthInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS,
-        DriveOptions, FolderChannelInfo, ImportedChatInfo, Secret, TransferInfo,
+        AuthInfo, AvailableUpdate, ChatDocumentInfo, ChatInfo, ChatKind,
+        DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, FolderChannelInfo, FolderSyncState,
+        ImportedChatInfo, Secret, TransferInfo, UpdateInfo,
     };
 
     struct TestUi {
@@ -3072,6 +3474,29 @@ mod tests {
     }
 
     #[test]
+    fn startup_loading_screen_explains_local_mounting_in_both_languages() {
+        for (lang, title, body) in [
+            (
+                Lang::EnUs,
+                "Starting the agent and connecting to Telegram...",
+                "Drives with local data can mount while the agent connects to Telegram.",
+            ),
+            (
+                Lang::PtBr,
+                "Iniciando o agente e conectando ao Telegram...",
+                "Drives com dados locais podem ser montados enquanto o agente se conecta ao Telegram.",
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.auth = Some(AuthInfo::Checking);
+            state.model.prefs.lang = Some(lang);
+            let harness = harness_for(state, vec2(860.0, 620.0));
+            harness.get_by_label(title);
+            harness.get_by_label(body);
+        }
+    }
+
+    #[test]
     fn successful_log_copy_shows_the_portuguese_confirmation_next_to_its_button() {
         let mut state = logged_in_ui();
         state.model.page = Page::About;
@@ -3083,6 +3508,42 @@ mod tests {
         let copy = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Copiar o log");
         let copied = harness.get_by_label("Copiado");
         assert!(copied.rect().center().distance(copy.rect().center()) < 220.0);
+    }
+
+    #[test]
+    fn updates_are_checked_only_after_a_manual_settings_click() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_000.0));
+        assert!(harness.state().actions.is_empty());
+        assert!(
+            !harness.state().model.is_busy(&Busy::UpdateCheck),
+            "opening Settings must not start an update check"
+        );
+
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Check for updates")
+            .click();
+        harness.run_steps(2);
+        assert!(harness.state().actions.contains(&Action::CheckForUpdates));
+        assert!(harness.state().model.is_busy(&Busy::UpdateCheck));
+
+        harness.state_mut().model.update_info = Some(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: "Small fixes".into(),
+            }),
+        });
+        harness.run_steps(2);
+        harness.get_by_label("Version 1.0.2 is available.");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Download and install");
+        harness.state_mut().model.busy.remove(&Busy::UpdateCheck);
+        harness.state_mut().model.prefs.lang = Some(Lang::PtBr);
+        harness.run_steps(2);
+        harness.get_by_label("A versão 1.0.2 está disponível.");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Baixar e instalar");
     }
 
     fn qr_login_ui() -> TestUi {
@@ -3531,7 +3992,16 @@ mod tests {
                     name: "Archive".into(),
                 },
                 egui::accesskit::Role::Button,
-                "Restore catalog",
+                "Restore backup",
+            ),
+            (
+                Dialog::UnmountBeforeRestore {
+                    drive: "drive-1".into(),
+                    name: "Archive".into(),
+                    error: None,
+                },
+                egui::accesskit::Role::Button,
+                "Unmount drive",
             ),
             (
                 Dialog::FolderMapping {
@@ -3541,7 +4011,7 @@ mod tests {
                     error: None,
                 },
                 egui::accesskit::Role::TextInput,
-                "Top-level folder path",
+                "Folder to send to another channel",
             ),
             (Dialog::Logout, egui::accesskit::Role::Button, "Sign out"),
             (
@@ -3579,11 +4049,15 @@ mod tests {
                 label: "TeleFS".into(),
                 cache_limit: 1_000_000_000,
                 read_cache: true,
+                cache_unlimited: false,
+                cache_retention: Default::default(),
                 cache_dir: None,
                 auto_mount: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            snapshot_daily_at: None,
+            last_snapshot_at_ms: None,
             mounted_at: None,
             last_error: None,
         });
@@ -3619,6 +4093,8 @@ mod tests {
                 folder: "/Archive".into(),
                 chat_id: -1001,
                 channel_id: 42,
+                remote_file_count: 3,
+                sync_state: FolderSyncState::Synced,
             }],
         );
 
@@ -3640,13 +4116,21 @@ mod tests {
         harness.run();
 
         harness.get_by_role_and_label(egui::accesskit::Role::TextInput, "Filter conversations");
-        harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::ComboBox,
+            "Automatic backup frequency",
+        );
         harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Project group (Group)");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "List remote files");
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Remove from this PC");
         harness.get_by_role_and_label(egui::accesskit::Role::Button, "Import selected chats");
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::Label,
+            "Folder /Archive · Channel Archive channel · 3 files · Synced",
+        );
 
         harness
-            .get_by_role_and_label(egui::accesskit::Role::Button, "Add route")
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Add folder destination")
             .click();
         harness.run();
         assert!(
@@ -3665,7 +4149,147 @@ mod tests {
     }
 
     #[test]
-    fn the_snapshot_interval_is_sent_once_when_the_gesture_ends() {
+    fn a_daily_sync_time_can_be_chosen_instead_of_the_interval() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness.get_by_label("Once a day at a set time").click();
+        harness.run_steps(4);
+        assert!(harness.state().actions.iter().any(|action| matches!(
+            action,
+            Action::SetSnapshotInterval {
+                daily_at: Some(180),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn snapshot_card_uses_plain_words_and_friendly_backup_choices() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state
+            .model
+            .drives
+            .push(sample_drive("d1", DriveState::Stopped));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_000.0));
+
+        assert_eq!(
+            harness
+                .query_all_by_label("Automatic file list backup")
+                .count(),
+            1
+        );
+        assert_eq!(
+            harness
+                .query_all_by_label("The last backup time is not available yet.")
+                .count(),
+            1
+        );
+        harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::ComboBox,
+                "Automatic backup frequency",
+            )
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.query_all_by_label("Every 15 minutes").count(), 1);
+        assert_eq!(harness.query_all_by_label("900").count(), 0);
+        assert_eq!(
+            harness
+                .query_all_by_label(
+                    "Files in /Photos can go to another Telegram channel; other folders stay on the main channel."
+                )
+                .count(),
+            1
+        );
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        harness.state_mut().model.prefs.lang = Some(Lang::PtBr);
+        harness.run_steps(4);
+        assert_eq!(
+            harness
+                .query_all_by_label("Backup automático da lista de arquivos")
+                .count(),
+            1
+        );
+        harness
+            .get_by_role_and_label(
+                egui::accesskit::Role::ComboBox,
+                "Frequência do backup automático",
+            )
+            .click();
+        harness.run_steps(2);
+        assert_eq!(harness.query_all_by_label("A cada 15 minutos").count(), 1);
+        assert_eq!(
+            harness
+                .query_all_by_label(
+                    "Os arquivos de /Fotos podem ir para outro canal do Telegram; as outras pastas ficam no canal principal."
+                )
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn snapshot_card_shows_the_latest_backup_time_and_status() {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        let mut drive = sample_drive("d1", DriveState::Stopped);
+        drive.last_snapshot_at_ms = Some(now_ms);
+        state.model.drives.push(drive);
+        let harness = harness_for(state, vec2(1_080.0, 1_000.0));
+
+        assert_eq!(
+            harness
+                .query_all_by_label("Last backup: Just now · saved to Telegram")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn restore_from_a_mounted_drive_offers_the_unmount_step() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state
+            .model
+            .drives
+            .push(sample_drive("d1", DriveState::Mounted));
+        let mut harness = harness_for(state, vec2(1_080.0, 1_000.0));
+        assert!(
+            !harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "Restore last backup")
+                .accesskit_node()
+                .is_disabled(),
+            "restore should open the unmount-first guidance while mounted"
+        );
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Restore last backup")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_role_and_label(egui::accesskit::Role::Button, "Unmount drive");
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Unmount drive")
+            .click();
+        harness.run_steps(2);
+        assert!(
+            harness
+                .state()
+                .actions
+                .iter()
+                .any(|action| { matches!(action, Action::ConfirmUnmountForRestore) })
+        );
+    }
+
+    #[test]
+    fn the_snapshot_interval_choice_sends_one_friendly_value() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
         state.model.drives.push(DriveInfo {
@@ -3677,11 +4301,15 @@ mod tests {
                 label: "TeleFS".into(),
                 cache_limit: 1_000_000_000,
                 read_cache: true,
+                cache_unlimited: false,
+                cache_retention: Default::default(),
                 cache_dir: None,
                 auto_mount: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            snapshot_daily_at: None,
+            last_snapshot_at_ms: None,
             mounted_at: None,
             last_error: None,
         });
@@ -3703,42 +4331,14 @@ mod tests {
         harness.run();
 
         harness
-            .get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval")
-            .focus();
-        harness.run();
-        for _ in 0..5 {
-            harness.key_press(egui::Key::ArrowRight);
-            harness.run();
-        }
-        let interval_actions = |harness: &Harness<'_, TestUi>| {
-            harness
-                .state()
-                .actions
-                .iter()
-                .filter(|action| matches!(action, Action::SetSnapshotInterval { .. }))
-                .count()
-        };
-        assert_eq!(
-            interval_actions(&harness),
-            0,
-            "nothing is sent while the value is still being changed"
-        );
-        assert!(
-            !harness
-                .state()
-                .model
-                .is_busy(&Busy::SnapshotInterval("d1".into())),
-            "the control stays usable during the gesture"
-        );
-        assert!(
-            !harness
-                .get_by_role_and_label(egui::accesskit::Role::Slider, "Snapshot interval")
-                .accesskit_node()
-                .is_disabled()
-        );
-
-        harness.key_press(egui::Key::Enter);
-        harness.run();
+            .get_by_role_and_label(
+                egui::accesskit::Role::ComboBox,
+                "Automatic backup frequency",
+            )
+            .click();
+        harness.run_steps(2);
+        harness.get_by_label("Every 30 minutes").click();
+        harness.run_steps(2);
         let sent: Vec<_> = harness
             .state()
             .actions
@@ -3750,8 +4350,14 @@ mod tests {
             .collect();
         assert_eq!(
             sent,
-            vec![DEFAULT_SNAPSHOT_INTERVAL_SECS + 5],
-            "exactly one request with the final value"
+            vec![1_800],
+            "exactly one request with the selected value"
+        );
+        assert!(
+            harness
+                .state()
+                .model
+                .is_busy(&Busy::SnapshotInterval("d1".into()))
         );
     }
 
@@ -3855,7 +4461,7 @@ mod tests {
     #[test]
     fn every_page_keeps_its_own_scroll_position() {
         const SETTINGS: &str = "Choose how TeleFS starts and how the window looks and behaves.";
-        const BACKUP: &str = "Keep a restorable catalog, import selected conversations, and route folders to channels.";
+        const BACKUP: &str = "Back up your file list, import chosen conversations, and send folders to other channels.";
         fn top(h: &Harness<'static, TestUi>, label: &str) -> f32 {
             h.get_by_label(label).rect().top()
         }
@@ -4062,11 +4668,15 @@ mod tests {
                 label: "TeleFS".into(),
                 cache_limit: 10_000_000_000,
                 read_cache: true,
+                cache_unlimited: false,
+                cache_retention: Default::default(),
                 cache_dir: None,
                 auto_mount: true,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            snapshot_daily_at: None,
+            last_snapshot_at_ms: None,
             mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
             last_error: None,
         }
@@ -4446,6 +5056,160 @@ mod tests {
     }
 
     #[test]
+    fn the_agent_log_fills_the_window_and_wraps_long_lines() {
+        let long = format!("{}END", "word ".repeat(80));
+        for width in [860.0, 1_280.0] {
+            let mut heights = Vec::new();
+            for window in [700.0, 1_300.0] {
+                let mut state = logged_in_ui();
+                state.model.page = Page::About;
+                state.model.logs = vec![long.clone(); 40];
+                let harness = harness_for(state, vec2(width, window));
+                let panel = harness.get_by_label("Agent log lines").rect();
+                heights.push(panel.height());
+                let line = harness.query_all_by_label(&long).next();
+                let line = line.expect("the whole line is shown").rect();
+                assert!(line.right() <= width, "line cut at {width}: {line:?}");
+            }
+            assert!(heights[0] >= 360.0, "tiny log at {width}: {heights:?}");
+            assert!(heights[1] >= heights[0] + 400.0, "fixed log: {heights:?}");
+        }
+    }
+
+    #[test]
+    fn the_setup_step_bar_fits_at_200_percent_scaling() {
+        for (lang, steps) in [
+            (
+                Lang::EnUs,
+                [
+                    "Step 1 of 4: Language · Completed",
+                    "Step 2 of 4: Start with Windows · Current",
+                    "Step 3 of 4: Sign in to Telegram · Next",
+                    "Step 4 of 4: Create your first drive · Next",
+                ],
+            ),
+            (
+                Lang::PtBr,
+                [
+                    "Etapa 1 de 4: Idioma · Concluída",
+                    "Etapa 2 de 4: Iniciar com o Windows · Em andamento",
+                    "Etapa 3 de 4: Entre no Telegram · Próxima",
+                    "Etapa 4 de 4: Crie seu primeiro drive · Próxima",
+                ],
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.prefs = crate::settings::UiPrefs::first_run();
+            state.model.prefs.lang = Some(lang);
+            let harness = harness_for(state, vec2(540.0, 700.0));
+            for label in steps {
+                let step = harness.get_by_label(label).rect();
+                assert!(step.right() <= 540.0, "{label} cut: {step:?}");
+                assert!(step.height() <= 80.0, "{label} squeezed: {step:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_disabled_restore_says_what_to_do_first() {
+        for (drive_state, hint) in [
+            (
+                DriveState::Locked,
+                "Unlock d1 name before restoring its backup.",
+            ),
+            (
+                DriveState::Error,
+                "Fix the issue with d1 name before restoring its backup.",
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            let mut drive = sample_drive("d1", drive_state);
+            drive.name = "d1 name".into();
+            state.model.drives.push(drive);
+            let harness = harness_for(state, vec2(1_080.0, 1_000.0));
+            assert_eq!(harness.query_all_by_label(hint).count(), 1, "{hint}");
+        }
+    }
+
+    #[test]
+    fn first_run_progress_tracks_language_sign_in_and_first_drive() {
+        let mut state = logged_in_ui();
+        state.model.prefs = crate::settings::UiPrefs::first_run();
+        state.model.env.system_lang = crate::i18n::Lang::EnUs;
+        let mut harness = harness_for(state, vec2(1_080.0, 800.0));
+
+        for label in [
+            "Step 1 of 4: Language · Current",
+            "Step 2 of 4: Start with Windows · Next",
+            "Step 3 of 4: Sign in to Telegram · Next",
+            "Step 4 of 4: Create your first drive · Next",
+        ] {
+            assert_eq!(harness.query_all_by_label(label).count(), 1, "{label}");
+        }
+
+        harness.get_by_label("Português (Brasil)").click();
+        harness.run_steps(4);
+        for label in [
+            "Etapa 1 de 4: Idioma · Concluída",
+            "Etapa 2 de 4: Iniciar com o Windows · Em andamento",
+            "Etapa 3 de 4: Entre no Telegram · Próxima",
+            "Etapa 4 de 4: Crie seu primeiro drive · Próxima",
+        ] {
+            assert_eq!(harness.query_all_by_label(label).count(), 1, "{label}");
+        }
+
+        harness.state_mut().model.prefs.setup_done = true;
+        harness.state_mut().model.auth = Some(AuthInfo::LoggedOut);
+        harness.run_steps(4);
+        assert_eq!(
+            harness
+                .query_all_by_label("Etapa 3 de 4: Entre no Telegram · Em andamento")
+                .count(),
+            1
+        );
+        harness.state_mut().model.auth = Some(AuthInfo::LoggedIn);
+        harness.run_steps(4);
+        assert_eq!(
+            harness
+                .query_all_by_label("Etapa 4 de 4: Crie seu primeiro drive · Em andamento")
+                .count(),
+            1
+        );
+        harness.state_mut().model.drives = vec![sample_drive("first", DriveState::Stopped)];
+        harness.run_steps(4);
+        assert_eq!(
+            harness
+                .query_all_by_label("Etapa 4 de 4: Crie seu primeiro drive · Em andamento")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn first_run_progress_fits_with_normal_and_two_hundred_percent_zoom() {
+        for zoom in [1.0, 2.0] {
+            let mut state = logged_in_ui();
+            state.model.prefs = crate::settings::UiPrefs::first_run();
+            state.model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+            state.model.prefs.zoom = zoom;
+            let harness = harness_for(state, vec2(860.0, 900.0));
+            for label in [
+                "Etapa 1 de 4: Idioma · Concluída",
+                "Etapa 2 de 4: Iniciar com o Windows · Em andamento",
+                "Etapa 3 de 4: Entre no Telegram · Próxima",
+                "Etapa 4 de 4: Crie seu primeiro drive · Próxima",
+            ] {
+                let rect = harness.get_by_label(label).rect();
+                assert!(
+                    rect.left() >= 0.0 && rect.right() <= 860.0,
+                    "zoom {zoom}: {label} is clipped at {rect:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_first_run_screen_offers_language_and_a_normal_size_opt_out_button() {
         let mut state = logged_in_ui();
         state.model.prefs = crate::settings::UiPrefs::first_run();
@@ -4490,6 +5254,33 @@ mod tests {
             harness.run_steps(4);
             assert!(!harness.state().model.prefs.start_with_windows, "{label}");
         }
+    }
+
+    #[test]
+    fn winfsp_check_action_is_not_labeled_like_an_app_update() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(Lang::EnUs);
+        let mut harness = Harness::builder()
+            .with_size(vec2(1_080.0, 2_000.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    about_page(ui, &state.model, &mut Vec::new());
+                },
+                state,
+            );
+        harness.run_steps(10);
+
+        assert_eq!(
+            (
+                harness.query_all_by_label("Check again").count(),
+                harness.query_all_by_label("Refresh system checks").count(),
+            ),
+            (1, 0)
+        );
     }
 
     #[test]
@@ -4751,6 +5542,33 @@ mod tests {
         harness.get_by_label("Enable read cache");
         harness.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size");
         harness.get_by_label("Cache folder");
+    }
+
+    #[test]
+    fn the_cache_can_drop_its_size_limit_and_expire_by_age() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Settings;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+        let mut harness = harness_for(state, vec2(1_080.0, 1_100.0));
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, "Configure cache")
+            .click();
+        harness.run_steps(4);
+        harness.get_by_role_and_label(
+            egui::accesskit::Role::SpinButton,
+            "Delete what hasn't been opened in",
+        );
+        harness.get_by_label("Use a size limit");
+        let slider = |h: &egui_kittest::Harness<'_, _>| {
+            h.get_by_role_and_label(egui::accesskit::Role::Slider, "Local cache size")
+                .accesskit_node()
+                .is_disabled()
+        };
+        assert!(!slider(&harness));
+        harness.get_by_label("Don't use a size limit").click();
+        harness.run_steps(4);
+        assert!(slider(&harness), "the slider is greyed out without a limit");
     }
 
     #[test]
