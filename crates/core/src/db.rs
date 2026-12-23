@@ -113,10 +113,19 @@ impl Db {
             reader.busy_timeout(std::time::Duration::from_secs(10))?;
             Ok(Arc::new(Mutex::new(reader)))
         };
+        // An in-memory or temporary database exists only in its own connection: another one
+        // would open an empty database, so reads share it.
+        let private = conn.path().is_none_or(str::is_empty);
+        let conn = Arc::new(Mutex::new(conn));
+        let (read, report) = if private {
+            (conn.clone(), conn.clone())
+        } else {
+            (reader()?, reader()?)
+        };
         Ok(Self {
-            read: reader()?,
-            report: reader()?,
-            conn: Arc::new(Mutex::new(conn)),
+            conn,
+            read,
+            report,
             durable_commits: Arc::default(),
         })
     }
@@ -414,6 +423,19 @@ mod tests {
         }));
         let queue = crate::queue::Queue::new(db.clone(), Default::default());
         assert!(answers_during_a_write(&db, || queue.stats().unwrap()));
+    }
+
+    #[test]
+    fn a_private_database_is_read_back_after_a_write() {
+        for path in [":memory:", "", "file::memory:"] {
+            let db = Db::open(Path::new(path)).unwrap();
+            let catalog = crate::catalog::Catalog::new(db.clone());
+            catalog.create(crate::catalog::ROOT_ID, "a").unwrap();
+            let listed = catalog.list(crate::catalog::ROOT_ID).unwrap();
+            assert_eq!(listed.len(), 1, "{path:?}");
+            let queue = crate::queue::Queue::new(db, Default::default());
+            queue.stats().unwrap();
+        }
     }
 
     #[test]
