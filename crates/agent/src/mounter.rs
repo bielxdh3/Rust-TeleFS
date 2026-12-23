@@ -53,6 +53,15 @@ mod win {
     use super::*;
     use telefs_fs::{Mount, MountOptions};
 
+    fn mount_options(options: &DriveOptions) -> MountOptions {
+        MountOptions {
+            mount_point: options.mount_point.clone(),
+            label: options.label.clone(),
+            capacity: options.size_bytes,
+            ..Default::default()
+        }
+    }
+
     /// Production mounter: WinFsp through `telefs-fs`.
     pub struct WinFspMounter;
 
@@ -74,14 +83,22 @@ mod win {
             volume: Volume<S>,
             options: &DriveOptions,
         ) -> Result<Box<dyn MountHandle>, String> {
-            let opts = MountOptions {
-                mount_point: options.mount_point.clone(),
-                label: options.label.clone(),
-                ..Default::default()
-            };
+            let opts = mount_options(options);
             prepare_directory_mount_point(&options.mount_point)?;
             let m = Mount::start(volume, None, opts).map_err(|e| e.to_string())?;
             Ok(Box::new(Handle(m)))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn windows_is_told_the_size_saved_with_the_drive() {
+            let options: super::DriveOptions = serde_json::from_str(
+                r#"{"mount_point":"T:","label":"L","cache_limit":10000000000,"auto_mount":true,"size_bytes":5497558138880}"#,
+            )
+            .unwrap();
+            assert_eq!(super::mount_options(&options).capacity, 5 << 40);
         }
     }
 }

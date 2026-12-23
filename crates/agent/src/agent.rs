@@ -1409,6 +1409,9 @@ fn validate_cache_location(path: Option<&str>) -> Result<(), ErrorBody> {
     Ok(())
 }
 
+/// A preload pass runs once per this many ticks (one minute in production).
+const PREVIEW_EVERY_TICKS: u32 = 12;
+
 fn validate_cache_limit(limit: u64) -> Result<(), ErrorBody> {
     if !(MIN_CACHE_LIMIT_BYTES..=MAX_CACHE_LIMIT_BYTES).contains(&limit) {
         return Err(err(
@@ -3008,8 +3011,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 snap.routing.clone(),
                 remote_views.statuses.clone(),
             );
-            let (vol, c, events, id_s) =
-                (volume, cancel.clone(), self.events.clone(), id.to_owned());
+            let (vol, c, events, id_s) = (
+                volume.clone(),
+                cancel.clone(),
+                self.events.clone(),
+                id.to_owned(),
+            );
             tokio::spawn(async move {
                 let mut synced_titles = HashMap::<(u64, i64), String>::new();
                 loop {
@@ -3201,7 +3208,26 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             })
         };
-        vec![work, snapshot_task, remote_watch, imported_views]
+        // Thumbnails and icons, in a task of their own so they never delay uploads.
+        let previews = {
+            let (vol, id_s, cancel) = (volume, id.to_owned(), cancel);
+            let every = tick.saturating_mul(PREVIEW_EVERY_TICKS);
+            tokio::spawn(async move {
+                let mut wait = tick;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        () = tokio::time::sleep(wait) => {}
+                    }
+                    wait = every;
+                    if let Err(error) = vol.preload_previews(&cancel).await {
+                        tracing::warn!("thumbnail preload on {id_s}: {error}");
+                    }
+                }
+            })
+        };
+        vec![work, snapshot_task, remote_watch, imported_views, previews]
     }
 
     /// Stop background work, unmount, try a short upload pass, then save any remaining RAM writes
@@ -4749,6 +4775,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 cache_dir,
                 cache_unlimited,
                 cache_retention,
+                size_bytes,
+                preview_limit,
             } => {
                 validate_cache_limit(cache_limit)?;
                 validate_cache_location(cache_dir.as_deref())?;
@@ -4786,6 +4814,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                     rec.options.cache_dir = cache_dir;
                     rec.options.cache_unlimited = cache_unlimited;
                     rec.options.cache_retention = cache_retention;
+                    if let Some(size) = size_bytes {
+                        rec.options.size_bytes = size; // applies at the next mount
+                    }
+                    if let Some(limit) = preview_limit {
+                        rec.options.preview_limit = limit; // applies at the next mount
+                    }
                 }
                 if let Err(error) = self.save() {
                     lock(&d.rec).options = old_options;

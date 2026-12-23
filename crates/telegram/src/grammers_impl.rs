@@ -1566,7 +1566,6 @@ impl Transport for GrammersTransport {
     ) -> TgResult<()> {
         // A throttled or failing upload sender is parked, concurrency is cut, and this chunk is
         // retried on the next free connection. The main connection's errors reach the caller.
-        let mut started = crate::lanes::now();
         let ok = loop {
             // A flood wait pauses every connection: until it is over nothing is sent, and the
             // caller gets the wait that remains.
@@ -1582,6 +1581,8 @@ impl Transport for GrammersTransport {
                 .await;
             let _probe = probe;
             let (lane, client) = self.upload_client(planned);
+            // after the wait for a connection: queue time is not transfer time
+            let started = crate::lanes::now();
             let chunk = UploadChunk {
                 file_id,
                 part,
@@ -1658,7 +1659,6 @@ impl Transport for GrammersTransport {
                     if let Some(error) = upload_error_to_return(rebuild_error, terminal, flood) {
                         return Err(error);
                     }
-                    started = crate::lanes::now();
                 }
             }
         };

@@ -33,9 +33,10 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (18, include_str!("schema_v18.sql")),
     (19, include_str!("schema_v19.sql")),
     (20, include_str!("schema_v20.sql")),
+    (24, include_str!("schema_v24.sql")),
 ];
 
-pub const CURRENT_SCHEMA_VERSION: u32 = 20;
+pub const CURRENT_SCHEMA_VERSION: u32 = 24;
 
 #[derive(Clone)]
 pub struct Db {
@@ -500,6 +501,32 @@ mod tests {
             let queue = crate::queue::Queue::new(db, Default::default());
             queue.stats().unwrap();
         }
+    }
+
+    #[test]
+    fn upgrading_counts_the_files_already_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)",
+            )
+            .unwrap();
+            for &(version, sql) in MIGRATIONS.iter().take(16) {
+                c.execute_batch(sql).unwrap();
+                c.execute("INSERT INTO schema_migrations VALUES (?1, 0)", [version])
+                    .unwrap();
+            }
+            c.execute_batch(
+                "INSERT INTO nodes(parent, name, name_key, kind, size, mtime, ctime, deleted)
+                 VALUES (1, 'a', 'A', 1, 10, 0, 0, 0), (1, 'b', 'B', 1, 32, 0, 0, 0),
+                        (1, 'gone', 'GONE', 1, 999, 0, 0, 1)",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(crate::catalog::Catalog::new(db).used_bytes().unwrap(), 42);
     }
 
     #[test]
