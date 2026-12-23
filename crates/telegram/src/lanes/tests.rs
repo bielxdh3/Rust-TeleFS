@@ -559,6 +559,7 @@ fn the_pool_does_not_grow_for_a_minute_after_a_reset_burst() {
 }
 
 #[test]
+#[cfg(feature = "grammers")]
 fn uploads_connections_do_not_retry_inside_the_library_so_resets_reach_the_controller() {
     use grammers_mtsender::{InvocationError, RetryContext};
     let params = crate::grammers_impl::upload_connection_params();
