@@ -877,6 +877,9 @@ struct ImportJob {
     cancel: CancellationToken,
 }
 
+/// Files up to this size are uploaded together, many in one document.
+const BUNDLE_MAX_FILE: u64 = 1 << 20;
+
 /// Finished imports kept for `ImportStatus`.
 const KEPT_IMPORTS: usize = 32;
 
@@ -2006,6 +2009,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume
             .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
             .map_err(core_err)?;
+        volume.set_bundle_limit(BUNDLE_MAX_FILE);
         let mounter = self.mounter.clone();
         let (vol2, opts) = (volume.clone(), rec.options.clone());
         let mount = tokio::task::spawn_blocking(move || mounter.mount(vol2, &opts))
