@@ -2,18 +2,19 @@
 
 ## 1.2.0
 
-- Pause and resume one upload or all of them; a paused upload stays paused after a restart and keeps the parts already confirmed.
+- Pause and resume one upload or all of them; a paused upload stays paused after a restart, keeps the parts already confirmed and lets a large part that is already being sent finish.
 - Back up the file list once a day at a set time.
 - Limit the read cache by age as well as size, or set no size limit.
 - Files copied inside a drive reuse the parts already on Telegram instead of uploading them again.
 - Check for updates from the app; the downloaded installer is verified before it is offered.
 - Keep a drive in step between your PCs: off by default, switched on per drive.
+- Group small files into one upload (experimental, off by default).
 
 ## 1.1.0
 
 - Imported Telegram chats and mapped folder channels appear as read-only folders that stay up to date.
 - Choose the size a drive reports to Windows; used space now reflects the files stored.
-- Thumbnails and program icons are cached in the background, with a size limit per drive.
+- Thumbnails and program icons can be cached in the background, with a size limit per drive; off until you turn it on.
 - Clearer backup screen: friendly frequency choices, the time of the last backup and the folder destinations.
 - Listings and lookups no longer wait behind a large upload queue.
 - Uploads wait as long as Telegram asks after a FloodWait, and downloads copy less data in memory.
