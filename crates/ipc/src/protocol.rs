@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const PROTOCOL_VERSION: u16 = 2;
+/// How long the agent may spend preparing an update: release details, checksums and the
+/// installer download. A client waits a little longer, so the agent's answer reaches it.
+pub const UPDATE_PREPARE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4 * 60);
 
 /// Longest accepted string field (paths, names, messages).
 pub const MAX_STRING: usize = 4096;

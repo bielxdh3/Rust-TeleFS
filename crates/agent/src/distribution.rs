@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ureq::tls::{RootCerts, TlsConfig};
 
 pub const PRODUCT_NAME: &str = "TeleFS";
@@ -284,20 +284,32 @@ pub fn prepare_installer_with(
     current_version: &str,
     requested_version: &str,
     temp_dir: &Path,
+    deadline: Instant,
 ) -> Result<PathBuf, String> {
     let current = StableVersion::parse(current_version)?;
     let requested = StableVersion::parse(requested_version)?;
+    let in_time = || {
+        if Instant::now() < deadline {
+            Ok(())
+        } else {
+            Err("Preparing the update took too long. Try again.".to_owned())
+        }
+    };
     let release = latest_release(http)?;
     if requested <= current || requested != release.version {
         return Err("The available release changed. Check for updates again.".into());
     }
+    in_time()?;
     let checksums = http.get(&release.checksums_url, MAX_CHECKSUMS)?;
     let expected = checksum_for(&checksums, &release.installer_name)?;
+    in_time()?;
     let installer = http.get(&release.installer_url, MAX_INSTALLER)?;
     let actual = sha256_hex(&installer);
     if actual != expected {
         return Err("The installer checksum did not match SHA256SUMS.txt.".into());
     }
+    // nobody is waiting for a late installer: do not leave it behind
+    in_time()?;
     save_verified_installer(temp_dir, &release.version_text, &installer)
 }
 
@@ -363,11 +375,12 @@ pub fn check_for_updates() -> Result<UpdateCheck, String> {
     check_for_updates_with(&GithubReleaseHttp::default(), CURRENT_VERSION)
 }
 
-pub fn prepare_update(version: &str) -> Result<PathBuf, String> {
+pub fn prepare_update(version: &str, deadline: Instant) -> Result<PathBuf, String> {
     prepare_installer_with(
         &GithubReleaseHttp::default(),
         CURRENT_VERSION,
         version,
         &std::env::temp_dir(),
+        deadline,
     )
 }

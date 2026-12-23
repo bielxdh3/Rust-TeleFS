@@ -21,6 +21,8 @@ pub struct FakeAgent {
     pub mount_delay: Duration,
     /// How long listing an imported chat's files takes (it walks the whole history).
     pub listing_delay: Duration,
+    /// How long preparing an update takes (it downloads the installer).
+    pub update_delay: Duration,
 }
 
 struct State {
@@ -77,6 +79,7 @@ impl FakeAgent {
             events: broadcast::channel(64).0,
             mount_delay: Duration::ZERO,
             listing_delay: Duration::ZERO,
+            update_delay: Duration::ZERO,
         }
     }
 
@@ -658,6 +661,9 @@ impl Handler for FakeAgent {
             && !self.listing_delay.is_zero()
         {
             tokio::time::sleep(self.listing_delay).await;
+        }
+        if matches!(body, RequestBody::PrepareUpdate { .. }) && !self.update_delay.is_zero() {
+            tokio::time::sleep(self.update_delay).await;
         }
         self.handle_now(body)
     }

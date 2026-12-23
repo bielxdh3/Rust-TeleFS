@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::time::Duration;
+use std::time::Instant;
 #[cfg(windows)]
 use std::{hash::Hash, hash::Hasher};
 use telefs_agent::distribution::{
@@ -156,7 +157,7 @@ fn installer_is_written_only_after_matching_the_release_checksum() {
     let http = release_http("1.0.2", Some(&checksum), Some(installer));
     let temp = tempfile::tempdir().unwrap();
 
-    let path = prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path()).unwrap();
+    let path = prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path(), far_off()).unwrap();
 
     assert!(
         path.file_name()
@@ -177,7 +178,25 @@ fn a_mismatched_installer_checksum_leaves_no_executable_file() {
     let http = release_http("1.0.2", Some(&checksum), Some(returned));
     let temp = tempfile::tempdir().unwrap();
 
-    assert!(prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path()).is_err());
+    assert!(prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path(), far_off()).is_err());
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+fn far_off() -> Instant {
+    Instant::now() + Duration::from_secs(3600)
+}
+
+#[test]
+fn a_preparation_that_outlives_its_budget_writes_no_installer() {
+    let installer = b"verified test installer";
+    let name = "TeleFS-Setup-x64-1.0.2-unsigned.exe";
+    let checksum = format!("{} *{name}\n", sha256_hex(installer));
+    let http = release_http("1.0.2", Some(&checksum), Some(installer));
+    let temp = tempfile::tempdir().unwrap();
+
+    let result = prepare_installer_with(&http, "1.0.1", "1.0.2", temp.path(), Instant::now());
+
+    assert!(result.is_err(), "{result:?}");
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }
 

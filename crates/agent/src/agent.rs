@@ -3314,11 +3314,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             }
             PrepareUpdate { version } => {
                 let prepared_version = version.clone();
-                let path =
-                    tokio::task::spawn_blocking(move || distribution::prepare_update(&version))
-                        .await
-                        .map_err(|error| err(ErrorCode::Internal, error.to_string()))?
-                        .map_err(|message| err(ErrorCode::Internal, message))?;
+                let deadline = std::time::Instant::now() + UPDATE_PREPARE_BUDGET;
+                let task = tokio::task::spawn_blocking(move || {
+                    distribution::prepare_update(&version, deadline)
+                });
+                // a blocking task cannot be cancelled: it checks the deadline before writing
+                let path = tokio::time::timeout(UPDATE_PREPARE_BUDGET, task)
+                    .await
+                    .map_err(|_| {
+                        err(
+                            ErrorCode::Internal,
+                            "Preparing the update took too long. Try again.".to_owned(),
+                        )
+                    })?
+                    .map_err(|error| err(ErrorCode::Internal, error.to_string()))?
+                    .map_err(|message| err(ErrorCode::Internal, message))?;
                 Ok(ResponseBody::UpdatePrepared {
                     version: prepared_version,
                     installer_path: path.to_string_lossy().into_owned(),

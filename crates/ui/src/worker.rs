@@ -16,7 +16,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use telefs_ipc::conn::{Client, ClientError};
-use telefs_ipc::protocol::{RequestBody, ResponseBody};
+use telefs_ipc::protocol::{RequestBody, ResponseBody, UPDATE_PREPARE_BUDGET};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -37,6 +37,7 @@ const LISTING_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 fn request_timeout(body: &RequestBody) -> Duration {
     match body {
         RequestBody::ListImportedChatDocuments { .. } => LISTING_TIMEOUT,
+        RequestBody::PrepareUpdate { .. } => UPDATE_PREPARE_BUDGET + Duration::from_secs(30),
         _ => REQUEST_TIMEOUT,
     }
 }
@@ -573,6 +574,30 @@ mod tests {
             ),
             "{:?}",
             reply_of(&got, 32)
+        );
+    }
+
+    #[test]
+    fn preparing_an_update_may_take_longer_than_an_ordinary_request() {
+        let mut agent = FakeAgent::demo();
+        agent.update_delay = REQUEST_TIMEOUT + Duration::from_secs(1);
+        let mut b = spawn(Duplex::new(agent, 0));
+        wait_for(&mut b, |messages| messages.contains(&Incoming::Connected));
+        b.send(
+            33,
+            RequestBody::PrepareUpdate {
+                version: "9.9.9".into(),
+            },
+        );
+
+        let got = wait_for(&mut b, |messages| reply_of(messages, 33).is_some());
+        assert!(
+            matches!(
+                reply_of(&got, 33),
+                Some(Ok(ResponseBody::UpdatePrepared { .. }))
+            ),
+            "{:?}",
+            reply_of(&got, 33)
         );
     }
 
