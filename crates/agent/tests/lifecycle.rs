@@ -7107,3 +7107,38 @@ async fn removing_an_import_survives_a_failure_between_its_two_writes() {
     assert!(volume.stat(&root).is_err());
     fx.agent.shutdown().await;
 }
+
+/// Regression: a stop that timed out waiting for a background task has already told the drive's
+/// tasks to end, so a Mount must not answer "mounted" for it: nothing would upload its files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mount_is_refused_while_a_timed_out_stop_is_still_ending_the_tasks() {
+    let mut t = short_stop();
+    t.remote_check_every = Duration::from_millis(20);
+    let fx = fixture(t, true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    fx.transport.close_gate("pinned_messages");
+    // the remote check is now waiting for an answer that does not come
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let unmount = || RequestBody::Unmount {
+        drive: d.id.clone(),
+    };
+    let stopped = fx.agent.handle(unmount()).await.unwrap_err();
+    assert!(stopped.message.contains("in progress"), "{stopped:?}");
+
+    let mounted = fx
+        .agent
+        .handle(RequestBody::Mount {
+            drive: d.id.clone(),
+        })
+        .await;
+    assert_eq!(
+        mounted.map_err(|e| e.code).unwrap_err(),
+        ErrorCode::Conflict
+    );
+
+    fx.transport.open_gate("pinned_messages");
+    ok(&fx.agent, unmount()).await;
+    mount(&fx.agent, &d.id).await;
+    fx.agent.shutdown().await;
+}
