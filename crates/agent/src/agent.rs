@@ -1634,15 +1634,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "the sync time must be within one day",
             ));
         }
-        // A new daily time counts from now: nothing before it was missed.
-        if let Some(at) = daily_at {
-            let dir = self.paths.drive_dir(id);
-            let now = self.timings.clock.now();
-            let served = latest_occurrence_day(now.0, now.1, at).to_string();
-            std::fs::create_dir_all(&dir)
-                .and_then(|()| std::fs::write(daily_run_file(&dir), served))
-                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        }
         let previous = {
             let mut rec = lock(&d.rec);
             let previous = (rec.snapshot_interval_secs, rec.snapshot_daily_at);
@@ -1654,6 +1645,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             let mut rec = lock(&d.rec);
             (rec.snapshot_interval_secs, rec.snapshot_daily_at) = previous;
             return Err(e);
+        }
+        // A new daily time counts from now: nothing before it was missed. Written after the
+        // records, so a failed save cannot mark a run of the old time as done.
+        if let Some(at) = daily_at {
+            let dir = self.paths.drive_dir(id);
+            let now = self.timings.clock.now();
+            let served = latest_occurrence_day(now.0, now.1, at).to_string();
+            let marker = daily_run_file(&dir);
+            if let Err(e) =
+                std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&marker, served))
+            {
+                // without a marker the schedule counts from now, which is what it would say
+                tracing::warn!("daily sync of {id}: {e}");
+                let _ = std::fs::remove_file(&marker);
+            }
         }
         let schedule = Schedule::of(&lock(&d.rec));
         d.schedule.send_replace(schedule);

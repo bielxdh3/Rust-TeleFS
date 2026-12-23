@@ -5603,3 +5603,40 @@ async fn an_upload_that_fails_after_the_drive_left_is_retried_by_the_next_unmoun
     assert!(remote_contains(&fx, &data));
     fx.agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daily_time_that_cannot_be_saved_leaves_the_pending_run_due() {
+    const DAY: i64 = 24 * 3600;
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(100 * DAY + 2 * 3600));
+    let clock = now.clone();
+    let mut t = fast();
+    t.clock = telefs_agent::schedule::Clock::new(move || (clock.load(Ordering::SeqCst), 0));
+    t.schedule_poll = Duration::from_millis(20);
+    let fx = fixture(t, true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    let daily = |minute| RequestBody::SetSnapshotInterval {
+        drive: d.id.clone(),
+        interval_secs: 900,
+        daily_at: Some(minute),
+    };
+    ok(&fx.agent, daily(3 * 60)).await;
+
+    // 03:00 passes while the drive is not mounted: its run is pending
+    now.store(100 * DAY + 3 * 3600 + 1, Ordering::SeqCst);
+    // a directory where the drive records are written first makes the save fail
+    let block = fx.paths.drives_file().with_extension("json.tmp");
+    std::fs::create_dir(&block).unwrap();
+    assert!(fx.agent.handle(daily(2 * 60 + 30)).await.is_err());
+    std::fs::remove_dir(&block).unwrap();
+
+    let before = fx.transport.calls("send_document");
+    mount(&fx.agent, &d.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"a").await;
+    eventually("the pending 03:00 run", || async {
+        // the file upload is one document, the catalog snapshot another
+        fx.transport.calls("send_document") > before + 1
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
