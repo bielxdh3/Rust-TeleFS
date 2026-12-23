@@ -100,13 +100,14 @@ impl<S: RemoteStorage> Volume<S> {
     /// nothing until `source` acks.
     pub fn sync_join(&self, source: &str) -> Result<()> {
         self.inner.db.tx_durable(|c| {
-            // Files `source` had not published. A snapshot carries no uploads or cache, so a
-            // file with either was made here and stays.
+            // The snapshot's node floor distinguishes changes made here from the source's
+            // unpublished files. New local files can have no upload job or cache entry.
             const THEIRS: &str = "SELECT id FROM nodes WHERE kind = 1
                  AND uid NOT IN (SELECT uid FROM sync_nodes)
                  AND id NOT IN (SELECT node FROM upload_jobs)
                  AND id NOT IN (SELECT node FROM cache_entries)
-                 AND id NOT IN (SELECT node FROM remote_view_files)";
+                 AND id NOT IN (SELECT node FROM remote_view_files)
+                 AND id <= COALESCE((SELECT value FROM meta WHERE key = 'sync_join_node_floor'), id)";
             c.execute(
                 &format!("DELETE FROM parts WHERE node IN ({THEIRS})"),
                 [],
@@ -120,7 +121,8 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             c.execute_batch(
                 "DELETE FROM parts WHERE state <> 'live' AND node NOT IN
-                     (SELECT node FROM upload_jobs);
+                     (SELECT node FROM upload_jobs)
+                     AND node <= COALESCE((SELECT value FROM meta WHERE key = 'sync_join_node_floor'), node);
                  DELETE FROM sync_nodes
                      WHERE uid NOT IN (SELECT uid FROM nodes WHERE deleted = 0);
                  UPDATE sync_nodes SET (parent, name, version, mtime, readonly) =
@@ -130,7 +132,7 @@ impl<S: RemoteStorage> Volume<S> {
                      WHERE uid NOT IN (SELECT n.uid FROM nodes n JOIN upload_jobs j ON j.node = n.id);
                  DELETE FROM sync_devices;
                  DELETE FROM sync_checkpoints;
-                 DELETE FROM meta WHERE key = 'sync_acked';",
+                 DELETE FROM meta WHERE key IN ('sync_acked', 'sync_join_node_floor');",
             )?;
             acked(c, source, 0)
         })

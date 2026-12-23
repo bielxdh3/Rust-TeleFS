@@ -23,6 +23,9 @@
 - Unmounting stops a grouped upload in progress; it is reconciled on the next run.
 - Drive sync no longer confirms changes it has not read yet.
 - Truncating a file while it is being written no longer risks a crash.
+- Very long conflict names no longer stall sync, changing the write buffer size cannot crash a write, and the thumbnail index no longer grows with old versions.
+- A file imported or created on a new PC before its first sync is kept.
+- Concurrent thumbnail loading stays within the cache limit.
 
 ## 1.1.0
 
