@@ -1,6 +1,6 @@
 # Design note: bundling small files into one upload
 
-Status: proposal for issue #35. Not implemented.
+Status: being implemented for issue #35.
 
 ## Why
 
@@ -11,6 +11,8 @@ Packed into 32 MiB documents it is about 160, so the send rate and FloodWait sto
 
 - A file whose whole content is at most 1 MiB. Larger files keep their own parts.
 - A bundle is one remote document: the stored bytes of each member, one after the other.
+- All members of a bundle share one upload namespace (the first-level folder), because that is what
+  picks the remote channel. Files of different first-level folders go in different bundles.
 - A bundle is sent when it reaches the part size, or when no new small file has arrived for 2 s, or
   on unmount.
 
@@ -24,7 +26,13 @@ share one `remote_ref`.
 many parts, so it gets two new tables written before the send:
 
 - `bundles(upload_id PRIMARY KEY, len, dispatched)`
-- `bundle_members(upload_id, node, version, publication_id, ref_offset, len)`
+- `bundle_members(upload_id, node, version, publication_id, ref_offset, len, hash, block_size,
+  block_hashes, overhead)`: the hashes must be known before the send, or a bundle found after a
+  crash could not be adopted.
+
+Both are local bookkeeping and are removed from exported snapshots. `parts(remote_ref)` gets an
+index, since deletion looks parts up by it and a bundle shares one reference among many rows.
+One bundle is sent (or settled) at a time, which bounds its memory to one part.
 
 After a crash the identity is looked up on the remote, exactly as for a part today. If it is there,
 the members that are still current get their rows; if not, the bundle is dropped and the files stay
@@ -60,10 +68,10 @@ The document name and size reveal how much was bundled, not the file names or bo
 ## Migration
 
 - Old rows have `ref_offset` 0 and read as before. Nothing is rewritten.
-- It needs a schema version, so an older app refuses the catalog instead of reading a member from the
-  start of its bundle. Versions 17 (network), 18 (pause) and 19 (copy) are taken: use 20 or later.
-- `rust/v1.1` numbers migrations by position. It needs the explicit version list from `rust/v1.2`
-  before it can hold a version with gaps.
+- It is schema version 21, so an older app refuses the catalog instead of reading a member from the
+  start of its bundle. Versions 17 (network), 18 (pause), 19 (copy) and 20 (node identity) are taken.
+- Migrations carry explicit versions, as in `rust/v1.2`, and a build applies the ones it has not
+  applied, so the gap is filled when the branches meet.
 - Snapshots must carry `ref_offset`, including their fingerprint when it is not zero.
 
 ## Interactions to settle before implementing

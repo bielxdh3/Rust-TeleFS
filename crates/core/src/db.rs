@@ -10,27 +10,29 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Ordered migrations; index + 1 is the schema version.
-const MIGRATIONS: &[&str] = &[
-    include_str!("schema_v1.sql"),
-    include_str!("schema_v2.sql"),
-    include_str!("schema_v3.sql"),
-    include_str!("schema_v4.sql"),
-    include_str!("schema_v5.sql"),
-    include_str!("schema_v6.sql"),
-    include_str!("schema_v7.sql"),
-    include_str!("schema_v8.sql"),
-    include_str!("schema_v9.sql"),
-    include_str!("schema_v10.sql"),
-    include_str!("schema_v11.sql"),
-    include_str!("schema_v12.sql"),
-    include_str!("schema_v13.sql"),
-    include_str!("schema_v14.sql"),
-    include_str!("schema_v15.sql"),
-    include_str!("schema_v16.sql"),
+/// Ordered migrations with their schema versions. Versions are explicit because other branches
+/// hold 17 to 20: a gap here is filled by whichever build brings them.
+const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("schema_v1.sql")),
+    (2, include_str!("schema_v2.sql")),
+    (3, include_str!("schema_v3.sql")),
+    (4, include_str!("schema_v4.sql")),
+    (5, include_str!("schema_v5.sql")),
+    (6, include_str!("schema_v6.sql")),
+    (7, include_str!("schema_v7.sql")),
+    (8, include_str!("schema_v8.sql")),
+    (9, include_str!("schema_v9.sql")),
+    (10, include_str!("schema_v10.sql")),
+    (11, include_str!("schema_v11.sql")),
+    (12, include_str!("schema_v12.sql")),
+    (13, include_str!("schema_v13.sql")),
+    (14, include_str!("schema_v14.sql")),
+    (15, include_str!("schema_v15.sql")),
+    (16, include_str!("schema_v16.sql")),
+    (21, include_str!("schema_v21.sql")),
 ];
 
-pub const CURRENT_SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+pub const CURRENT_SCHEMA_VERSION: u32 = 21;
 
 #[derive(Clone)]
 pub struct Db {
@@ -317,7 +319,7 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
     {
         let mut statement = connection.prepare(
             "SELECT id, node, version, idx, offset, len, hash, remote_ref,
-                    block_size, block_hashes, overhead, seal_version
+                    block_size, block_hashes, overhead, seal_version, ref_offset
              FROM parts WHERE state = 'live' ORDER BY id",
         )?;
         let mut rows = statement.query([])?;
@@ -340,6 +342,12 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
             if seal >= 0 {
                 hasher.update(b"S");
                 hash_i64(&mut hasher, seal);
+            }
+            // only bundled parts have one, so other catalogs keep their identity
+            let ref_offset: i64 = row.get(12)?;
+            if ref_offset != 0 {
+                hasher.update(b"R");
+                hash_i64(&mut hasher, ref_offset);
             }
         }
     }
@@ -396,15 +404,22 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         [],
         |r| r.get(0),
     )?;
-    if current as usize > MIGRATIONS.len() {
+    if current > CURRENT_SCHEMA_VERSION {
         return Err(CoreError::UnsupportedSchema(current));
     }
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
+    let applied: std::collections::HashSet<u32> = conn
+        .prepare("SELECT version FROM schema_migrations")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for &(version, sql) in MIGRATIONS {
+        if applied.contains(&version) {
+            continue;
+        }
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
         tx.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
-            (i as u32 + 1, now_ms()),
+            (version, now_ms()),
         )?;
         tx.commit()?;
     }
@@ -482,7 +497,7 @@ mod tests {
             let v: u32 = c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })?;
-            assert_eq!(v as usize, MIGRATIONS.len());
+            assert_eq!(v, CURRENT_SCHEMA_VERSION);
             let mode: String = c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
             assert_eq!(mode, "wal");
             let fk: bool = c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
@@ -498,7 +513,7 @@ mod tests {
         let path = dir.path().join("old.db");
         {
             let c = Connection::open(&path).unwrap();
-            c.execute_batch(MIGRATIONS[0]).unwrap();
+            c.execute_batch(MIGRATIONS[0].1).unwrap();
             c.execute_batch(
                 "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
                  INSERT INTO schema_migrations VALUES (1, 0);
@@ -515,7 +530,7 @@ mod tests {
             let v: u32 = c.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })?;
-            assert_eq!(v as usize, MIGRATIONS.len());
+            assert_eq!(v, CURRENT_SCHEMA_VERSION);
             let (bs, overhead, hashes): (i64, i64, Vec<u8>) = c.query_row(
                 "SELECT block_size, overhead, block_hashes FROM parts",
                 [],
@@ -564,7 +579,7 @@ mod tests {
                 "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
             )
             .unwrap();
-            for (index, migration) in MIGRATIONS.iter().take(10).enumerate() {
+            for (index, (_, migration)) in MIGRATIONS.iter().take(10).enumerate() {
                 c.execute_batch(migration).unwrap();
                 c.execute(
                     "INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 0)",
