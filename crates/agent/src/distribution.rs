@@ -310,7 +310,7 @@ pub fn prepare_installer_with(
     }
     // nobody is waiting for a late installer: do not leave it behind
     in_time()?;
-    save_verified_installer(temp_dir, &release.version_text, &installer)
+    save_verified_installer(temp_dir, &release.version_text, &installer, in_time)
 }
 
 fn checksum_for(file: &[u8], expected_name: &str) -> Result<String, String> {
@@ -347,6 +347,7 @@ fn save_verified_installer(
     temp_dir: &Path,
     version: &str,
     installer: &[u8],
+    in_time: impl Fn() -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     std::fs::create_dir_all(temp_dir).map_err(|error| {
         format!("Could not prepare a temporary folder for the installer: {error}")
@@ -366,6 +367,12 @@ fn save_verified_installer(
             let _ = std::fs::remove_file(&path);
             return Err(format!("Could not save the verified installer: {error}"));
         }
+        // the write and sync may have outlived the client: do not leave the file behind
+        drop(file);
+        if let Err(late) = in_time() {
+            let _ = std::fs::remove_file(&path);
+            return Err(late);
+        }
         return Ok(path);
     }
     Err("Could not allocate a unique installer file".into())
@@ -383,4 +390,23 @@ pub fn prepare_update(version: &str, deadline: Instant) -> Result<PathBuf, Strin
         &std::env::temp_dir(),
         deadline,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_that_crosses_the_deadline_leaves_no_installer() {
+        let temp = tempfile::tempdir().unwrap();
+        let written = || std::fs::read_dir(temp.path()).unwrap().count();
+        // the deadline passes while the bytes are being written and synced
+        let expired = || {
+            assert_eq!(written(), 1, "checked after the write");
+            Err("too late".to_owned())
+        };
+        let result = save_verified_installer(temp.path(), "1.0.2", b"installer", expired);
+        assert_eq!(result, Err("too late".to_owned()));
+        assert_eq!(written(), 0);
+    }
 }
