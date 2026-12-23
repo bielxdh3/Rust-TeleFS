@@ -1245,6 +1245,9 @@ struct ImportJob {
 /// Queued files one drive uploads at once (the volume's `max_remote_concurrency`).
 const UPLOAD_JOBS: usize = 8;
 
+/// With bundling on, how long a small group of files waits for more of them.
+const BUNDLE_WAIT: Duration = Duration::from_secs(2);
+
 /// Finished imports kept for `ImportStatus`.
 const KEPT_IMPORTS: usize = 32;
 
@@ -2809,7 +2812,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         volume
             .set_snapshot_floor(Ledger::load(&self.ledger_path(&rec.id)).floor())
             .map_err(core_err)?;
-        volume.set_bundle_limit(self.bundle_limit.load(std::sync::atomic::Ordering::SeqCst));
+        let bundle_limit = self.bundle_limit.load(std::sync::atomic::Ordering::SeqCst);
+        volume.set_bundle_limit(bundle_limit);
+        if bundle_limit > 0 {
+            volume.set_bundle_wait(BUNDLE_WAIT);
+        }
         // An edit held in RAM could be stranded there by a rejected login.
         volume.set_write_blocked(local_startup_mount && ram_buffer);
         // nothing is asked of Telegram for a drive until its login is confirmed

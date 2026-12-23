@@ -12,8 +12,9 @@ Packed into 32 MiB documents it is about 160, so the send rate and FloodWait sto
 - A file whose whole content is at most 1 MiB. Larger files keep their own parts.
 - A bundle is one remote document: the stored bytes of each member, one after the other.
 - A bundle takes the small files that are due when the uploader reaches the first of them, up to the
-  part size or 1000 files. Files queued while a bundle is being sent form the next one. There is no
-  waiting period (the proposal had 2 s): it can be added if bundles turn out too small.
+  part size or 1000 files. Files queued while a bundle is being sent form the next one. With a wait
+  set (the app uses 2 s), a group still growing is held until no new small file is due for that
+  long, at most five times.
 - Members share one remote destination, which the adapter decides from the first-level folder's
   channel route. A lone small file goes the ordinary way.
 
@@ -104,7 +105,6 @@ The document name and size reveal how much was bundled, not the file names or bo
 - Off in the app. Four existing agent tests expect small files to be published one by one (upload
   concurrency, pause, retry after unmount), so turning it on needs a decision about them.
 - Compaction (step 4). A mostly dead bundle keeps its whole document.
-- A waiting period before a small bundle is sent.
 - Upload progress shows bundle members as queued until the document is confirmed.
 - Speed on a real account has not been measured.
 

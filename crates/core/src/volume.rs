@@ -369,6 +369,8 @@ struct Inner<S> {
     upload_bytes: UploadBytes,
     /// Largest file that is packed with others into one document; 0 = never.
     bundle_limit: AtomicU64,
+    /// See [`Volume::set_bundle_wait`].
+    bundle_wait_ms: AtomicU64,
     /// One bundle is sent or settled at a time, which bounds its memory to one part.
     bundling: tokio::sync::Mutex<()>,
     /// Maximum part writers this backend's chunk window can feed at once.
@@ -680,6 +682,7 @@ impl<S: RemoteStorage> Volume<S> {
                 upload_slots: Semaphore::new(max_remote_concurrency),
                 upload_bytes: UploadBytes::new(max_upload_bytes),
                 bundle_limit: AtomicU64::new(0),
+                bundle_wait_ms: AtomicU64::new(0),
                 bundling: tokio::sync::Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),

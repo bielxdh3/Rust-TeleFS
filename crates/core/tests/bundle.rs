@@ -754,3 +754,38 @@ async fn files_in_a_bundle_show_as_being_sent_until_it_is_confirmed() {
         );
     }
 }
+
+/// Files still being copied in join the group instead of starting one each.
+#[tokio::test(start_paused = true)]
+async fn a_small_group_waits_briefly_for_more_files() {
+    let fx = bundling(&[("/a", 1, 100), ("/b", 2, 100)]).await;
+    fx.vol.set_bundle_wait(Duration::from_millis(200));
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await });
+    for (i, path) in ["/c", "/d", "/e"].into_iter().enumerate() {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        fx.put_file(path, &[3 + i as u8; 100]).await;
+    }
+    uploading.await.unwrap().unwrap();
+
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+}
+
+/// A steady stream of new files does not hold a group back for ever.
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_more_files_is_bounded() {
+    let fx = bundling(&[("/a", 1, 100), ("/b", 2, 100)]).await;
+    fx.vol.set_bundle_wait(Duration::from_millis(200));
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await });
+    for i in 0..40u8 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        fx.put_file(&format!("/s{i}"), &[i; 100]).await;
+    }
+    assert!(
+        fx.storage.calls(Op::Put) > 0,
+        "nothing was sent in 6 seconds"
+    );
+    uploading.await.unwrap().unwrap();
+}

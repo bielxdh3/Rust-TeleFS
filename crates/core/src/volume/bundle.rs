@@ -12,6 +12,8 @@ use tokio::io::AsyncReadExt;
 
 /// Most files in one bundle: bounds the time its members wait and its catalog work.
 const MAX_MEMBERS: usize = 1000;
+/// Most times a small group waits for more files, however steadily they keep coming.
+const MAX_WAITS: u32 = 5;
 /// Due small jobs looked at for one bundle; those of other folders are left for theirs.
 const CANDIDATES: usize = 4 * MAX_MEMBERS;
 
@@ -95,6 +97,39 @@ impl<S: RemoteStorage> Volume<S> {
                 self.part_geometry().2
             });
         }
+    }
+
+    /// How long a small group waits for more small files before it is sent (none by default).
+    pub fn set_bundle_wait(&self, wait: Duration) {
+        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        self.inner.bundle_wait_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Let a small group grow while files keep arriving: they are usually part of one copy.
+    async fn await_more_files(&self, limit: u64) -> Result<()> {
+        let wait = Duration::from_millis(self.inner.bundle_wait_ms.load(Ordering::SeqCst));
+        if wait.is_zero() {
+            return Ok(());
+        }
+        let due = || {
+            self.inner
+                .queue
+                .due_small(limit, CANDIDATES)
+                .map(|d| d.len())
+        };
+        let mut seen = due()?;
+        for _ in 0..MAX_WAITS {
+            if seen >= MAX_MEMBERS {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            let now = due()?;
+            if now <= seen {
+                break;
+            }
+            seen = now;
+        }
+        Ok(())
     }
 
     /// Upload the next due job, together with other small ones when bundling is on.
@@ -224,6 +259,7 @@ impl<S: RemoteStorage> Volume<S> {
         let mut charged = Vec::new();
         let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
         let namespace = upload_namespace(&self.inner.catalog, &self.inner.catalog.get(first)?)?;
+        self.await_more_files(limit).await?;
         let mut members: Vec<Member> = Vec::new();
         let (mut data, mut plain) = (Vec::new(), 0);
         let others = self.inner.queue.due_small(limit, CANDIDATES)?;
