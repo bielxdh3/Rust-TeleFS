@@ -42,6 +42,7 @@ fn request_timeout(body: &RequestBody) -> Duration {
         | RequestBody::ImportChat { .. }
         | RequestBody::SetFolderChannel { .. }
         | RequestBody::AddDrive(_)
+        | RequestBody::Mount { .. }
         | RequestBody::SnapshotNow { .. }
         | RequestBody::RestoreCatalog { .. } => LISTING_TIMEOUT,
         RequestBody::CheckForUpdates => UPDATE_CHECK_BUDGET + Duration::from_secs(30),
@@ -548,12 +549,12 @@ mod tests {
     #[test]
     fn a_request_times_out_if_the_agent_accepts_but_never_answers() {
         let mut agent = FakeAgent::demo();
-        agent.mount_delay = Duration::from_secs(30);
+        agent.unmount_delay = Duration::from_secs(30);
         let mut b = spawn(Duplex::new(agent, 0));
         wait_for(&mut b, |messages| messages.contains(&Incoming::Connected));
         b.send(
             31,
-            RequestBody::Mount {
+            RequestBody::Unmount {
                 drive: "archive".into(),
             },
         );
@@ -563,6 +564,28 @@ mod tests {
             reply_of(&got, 31),
             Some(Err(ReplyError::Transport(message))) if message.contains("timed out")
         ));
+    }
+
+    #[test]
+    fn mounting_may_take_longer_than_an_ordinary_request() {
+        // a first mount downloads the catalog snapshot
+        let mut agent = FakeAgent::demo();
+        agent.mount_delay = REQUEST_TIMEOUT + Duration::from_secs(1);
+        let mut b = spawn(Duplex::new(agent, 0));
+        wait_for(&mut b, |messages| messages.contains(&Incoming::Connected));
+        b.send(
+            36,
+            RequestBody::Mount {
+                drive: "archive".into(),
+            },
+        );
+
+        let got = wait_for(&mut b, |messages| reply_of(messages, 36).is_some());
+        assert!(
+            !matches!(reply_of(&got, 36), Some(Err(ReplyError::Transport(_)))),
+            "{:?}",
+            reply_of(&got, 36)
+        );
     }
 
     #[test]
