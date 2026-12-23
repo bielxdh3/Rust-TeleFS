@@ -68,6 +68,9 @@ reconciliation collects a document whose answer was lost. Schema 26 records each
 size (`bundle_documents`), since it cannot be derived once dead rows are gone. Schema 28 fills it
 in for documents bundled before that, from the parts they still have.
 
+A drive that has synced with other PCs is never compacted: they refer to its documents, and
+moving a file to a new one sends them no record.
+
 ## Encryption
 
 Members are sealed one by one with the authenticated data used today (node, version, part, block),

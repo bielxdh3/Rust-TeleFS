@@ -973,3 +973,20 @@ async fn bundles_made_before_their_size_was_recorded_are_still_compacted() {
     );
     assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
 }
+
+/// Other PCs hold references into a synced drive's documents, and moving a file to a new one
+/// sends them no record: such a drive is never compacted.
+#[tokio::test]
+async fn a_synced_drive_keeps_its_shared_documents_where_other_pcs_expect_them() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    for (revision, record) in (1..).zip(fx.vol.sync_pending().unwrap()) {
+        fx.vol.sync_sent(&record, revision).unwrap();
+    }
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f", "/g"]).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 1, "the survivor was moved");
+    assert_eq!(fx.storage.calls(Op::Delete), 0);
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}

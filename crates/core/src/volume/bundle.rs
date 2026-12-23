@@ -818,6 +818,13 @@ impl<S: RemoteStorage> Volume<S> {
         let Ok(_alone) = self.inner.bundling.try_lock() else {
             return Ok(());
         };
+        // other PCs refer to a synced drive's documents, and a move sends them no record
+        let synced: bool = self.inner.db.with(|c| {
+            Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM sync_nodes)", [], |r| r.get(0))?)
+        })?;
+        if synced {
+            return Ok(());
+        }
         let waiting = self.inner.queue.stats()?;
         if waiting.queued + waiting.uploading > 0 {
             return Ok(());
