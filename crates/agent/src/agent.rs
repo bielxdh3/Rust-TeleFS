@@ -2651,7 +2651,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if run.removed {
             return Err(err(ErrorCode::NotFound, "no such drive"));
         }
-        if run.unmounting.is_some() {
+        // A stop that timed out may also leave the drive mounted with its tasks already told to
+        // end (the token is taken): that drive would upload nothing.
+        if run.unmounting.is_some() || (run.mount.is_some() && run.cancel.is_none()) {
             return Err(err(
                 ErrorCode::Conflict,
                 "the previous unmount is still in progress; unmount again to wait for it",
