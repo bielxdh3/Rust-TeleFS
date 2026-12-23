@@ -729,6 +729,41 @@ mod tests {
     }
 
     #[test]
+    fn a_1_0_1_database_is_upgraded_to_the_current_schema_and_keeps_its_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("1.0.1.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            // 1.0.1 shipped schema 16
+            migrate_with(&mut c, &MIGRATIONS[..16], 16).unwrap();
+            c.execute_batch(
+                "INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime)
+                     VALUES (2, 1, 'f', 'F', 1, 0, 0);
+                 INSERT INTO cache_entries(node, dirty, bytes, version, last_access)
+                     VALUES (2, 1, 7, 0, 0);
+                 INSERT INTO upload_jobs(node, state, updated_at) VALUES (2, 'queued', 0);",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        db.with(|c| {
+            let applied: Vec<u32> = c
+                .prepare("SELECT version FROM schema_migrations ORDER BY version")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            assert_eq!(applied, MIGRATIONS.iter().map(|m| m.0).collect::<Vec<_>>());
+            let job: (String, bool, bool) = c.query_row(
+                "SELECT state, paused, blocked FROM upload_jobs WHERE node = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            assert_eq!(job, ("queued".into(), false, false));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn reopening_does_not_reapply_migrations() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("c.db");
