@@ -1581,6 +1581,7 @@ fn upload_file_info(file: CoreUploadFileProgress) -> UploadFileProgress {
             CoreUploadFileState::Queued => UploadFileState::Queued,
             CoreUploadFileState::Sending => UploadFileState::Sending,
             CoreUploadFileState::Paused => UploadFileState::Paused,
+            CoreUploadFileState::Pausing => UploadFileState::Pausing,
             CoreUploadFileState::Confirmed => UploadFileState::Confirmed,
             CoreUploadFileState::Failed => UploadFileState::Failed,
         },

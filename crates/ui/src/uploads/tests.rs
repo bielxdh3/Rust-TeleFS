@@ -2436,3 +2436,22 @@ fn a_wide_ring_card_centres_the_ring_and_its_text_side_to_side() {
         "the ring and text sit {left} px from the left edge but {right} px from the right"
     );
 }
+
+#[test]
+fn pausing_a_large_part_shows_pausing_until_it_is_confirmed() {
+    let mut large = file(UploadFileState::Sending);
+    large.part_size_bytes = 64 << 20;
+    let mut state = UploadsState::default();
+    state.update(vec![drive("d1", vec![large])], 120_000);
+
+    state.mark_paused_if_current("d1", 7, [1; 16], true);
+    let pausing = state.files.get(&(String::from("d1"), 7)).unwrap().clone();
+    assert_eq!(pausing.state, UploadFileState::Pausing);
+    assert_eq!(status_line(&pausing, 120_000), "Pausing...");
+    assert_eq!(current_batch(state.files.values(), 120_000).active, 1);
+
+    let harness = harness_with(1_280.0, state);
+    assert_eq!(harness.query_all_by_label("Pause upload").count(), 0);
+    assert_eq!(harness.query_all_by_label("Resume upload").count(), 0);
+    assert!(harness.query_all_by_label("Pausing...").count() >= 1);
+}

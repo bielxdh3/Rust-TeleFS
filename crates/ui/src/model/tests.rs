@@ -892,7 +892,7 @@ fn drive_settings_change_the_cache_limit() {
             cache_retention: weeks,
             cache_dir: Some(r"D:\TeleFS\cache".into()),
             size_bytes: Some(100 << 40),
-            preview_limit: Some(1_000_000_000),
+            preview_limit: Some(0),
         }]
     );
     r.reply(
@@ -966,7 +966,7 @@ fn drive_settings_turn_the_thumbnail_cache_off() {
     let Some(Dialog::DriveSettings { preview_gb, .. }) = &mut r.c.model.dialog else {
         panic!()
     };
-    assert_eq!(*preview_gb, 1);
+    assert_eq!(*preview_gb, 0);
     *preview_gb = 0;
     r.act(Action::SubmitDriveSettings);
     r.reply(

@@ -279,7 +279,10 @@ impl UploadsState {
                 }
                 if matches!(
                     file.state,
-                    UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused
+                    UploadFileState::Queued
+                        | UploadFileState::Sending
+                        | UploadFileState::Pausing
+                        | UploadFileState::Paused
                 ) {
                     self.session.insert(key.clone());
                 }
@@ -303,7 +306,10 @@ impl UploadsState {
         self.files.retain(|key, file| {
             let active = matches!(
                 file.state,
-                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused
+                UploadFileState::Queued
+                    | UploadFileState::Sending
+                    | UploadFileState::Pausing
+                    | UploadFileState::Paused
             );
             let finished_recently = file
                 .finished_at_ms
@@ -316,7 +322,10 @@ impl UploadsState {
             files.get(key).is_some_and(|file| {
                 matches!(
                     file.state,
-                    UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused
+                    UploadFileState::Queued
+                        | UploadFileState::Sending
+                        | UploadFileState::Pausing
+                        | UploadFileState::Paused
                 )
             })
         });
@@ -380,7 +389,13 @@ impl UploadsState {
         if let Some(file) = self.files.get_mut(&(drive.to_owned(), node))
             && file.publication_id == publication_id
         {
-            file.state = if paused {
+            file.state = if paused
+                && file.part_size_bytes > PAUSE_CANCEL_LIMIT
+                && file.in_flight_parts > 0
+            {
+                // the agent finishes a part this large before it stops
+                UploadFileState::Pausing
+            } else if paused {
                 file.in_flight_parts = 0;
                 UploadFileState::Paused
             } else {
@@ -391,9 +406,12 @@ impl UploadsState {
     }
 }
 
+/// The agent cancels a part up to this size on pause and finishes a larger one.
+const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
+
 fn state_order(state: UploadFileState) -> u8 {
     match state {
-        UploadFileState::Sending => 0,
+        UploadFileState::Sending | UploadFileState::Pausing => 0,
         UploadFileState::Queued => 1,
         UploadFileState::Paused => 2,
         UploadFileState::Failed => 3,
@@ -406,6 +424,7 @@ pub fn state_label(state: UploadFileState) -> String {
     tr(match state {
         UploadFileState::Queued => "Queued",
         UploadFileState::Sending => "Sending",
+        UploadFileState::Pausing => "Pausing...",
         UploadFileState::Paused => "Paused",
         UploadFileState::Confirmed => "Confirmed",
         UploadFileState::Failed => "Failed",
@@ -418,6 +437,7 @@ pub fn state_icon(state: UploadFileState) -> &'static str {
     match state {
         UploadFileState::Queued => widgets::icon::HISTORY,
         UploadFileState::Sending => widgets::icon::UPLOAD,
+        UploadFileState::Pausing => widgets::icon::STOP,
         UploadFileState::Paused => widgets::icon::STOP,
         UploadFileState::Confirmed => widgets::icon::DONE,
         UploadFileState::Failed => widgets::icon::WARNING,
@@ -541,6 +561,7 @@ fn status_line(file: &UploadFileProgress, now_ms: i64) -> String {
         UploadFileState::Queued => {
             state_timer(file, now_ms).unwrap_or_else(|| tr("Queued").into_owned())
         }
+        UploadFileState::Pausing => tr("Pausing...").into_owned(),
         UploadFileState::Paused => tr("Paused").into_owned(),
         UploadFileState::Confirmed => finished_line(file, now_ms),
         UploadFileState::Failed => tr("Failed").into_owned(),
@@ -556,7 +577,7 @@ fn state_timer(file: &UploadFileProgress, now_ms: i64) -> Option<String> {
         UploadFileState::Queued => file
             .started_at_ms
             .map(|started| trf("Queued for {}", &[since(started)])),
-        UploadFileState::Sending => file
+        UploadFileState::Sending | UploadFileState::Pausing => file
             .started_at_ms
             .map(|started| trf("Sending for {}", &[since(started)])),
         UploadFileState::Paused => None,
@@ -769,7 +790,7 @@ fn page(
             .is_none_or(|selected| selected == drive)
             && matches!(
                 effective_state(file),
-                UploadFileState::Queued | UploadFileState::Sending
+                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
             )
     });
     ui.horizontal_wrapped(|ui| {
@@ -808,9 +829,12 @@ fn page(
         .map(|(key, file)| (key.clone(), file.clone()))
         .collect();
     if write_mode == WriteMode::SaveSsd
-        && visible_files
-            .iter()
-            .any(|(_, file)| effective_state(file) == UploadFileState::Paused)
+        && visible_files.iter().any(|(_, file)| {
+            matches!(
+                effective_state(file),
+                UploadFileState::Pausing | UploadFileState::Paused
+            )
+        })
     {
         widgets::banner(
             ui,
@@ -855,7 +879,7 @@ fn page(
             file.retries > 0
                 && matches!(
                     file.state,
-                    UploadFileState::Queued | UploadFileState::Sending
+                    UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
                 )
         })
         .count();
@@ -942,7 +966,7 @@ fn page(
         .and_then(|file| {
             if !matches!(
                 effective_state(file),
-                UploadFileState::Queued | UploadFileState::Sending
+                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
             ) {
                 state.selected_eta.reset();
                 return None;
@@ -1029,7 +1053,7 @@ fn upload_part_counts<'a>(files: impl IntoIterator<Item = &'a UploadFileProgress
         .fold((0_u64, 0_u64), |(queued, in_flight), file| {
             let queued = if matches!(
                 file.state,
-                UploadFileState::Queued | UploadFileState::Sending
+                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
             ) {
                 queued
                     .saturating_add(u64::from(file.total_parts.saturating_sub(
@@ -1161,7 +1185,10 @@ pub fn current_batch<'a>(
     let mut batch = Batch::default();
     for file in files {
         match effective_state(file) {
-            UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused => {
+            UploadFileState::Queued
+            | UploadFileState::Sending
+            | UploadFileState::Pausing
+            | UploadFileState::Paused => {
                 batch.active += 1;
                 batch.total_bytes = batch.total_bytes.saturating_add(file.size);
                 batch.sent_bytes = batch
@@ -1816,7 +1843,7 @@ fn file_row(
     let background = ui.painter().add(Shape::Noop);
     let state = effective_state(file);
     let icon_color = match state {
-        UploadFileState::Sending => tones.accent,
+        UploadFileState::Sending | UploadFileState::Pausing => tones.accent,
         UploadFileState::Confirmed => tones.success,
         UploadFileState::Failed => tones.danger,
         UploadFileState::Queued | UploadFileState::Paused | UploadFileState::Cancelled => {
@@ -1939,10 +1966,14 @@ fn detail_header(
     let state = effective_state(file);
     let can_control = matches!(
         state,
-        UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Paused
+        UploadFileState::Queued
+            | UploadFileState::Sending
+            | UploadFileState::Pausing
+            | UploadFileState::Paused
     );
     let is_paused = state == UploadFileState::Paused;
-    let action_label = match (is_paused, detail.pausing) {
+    let pausing = detail.pausing || state == UploadFileState::Pausing;
+    let action_label = match (is_paused, pausing) {
         (true, true) => "Resuming...",
         (false, true) => "Pausing...",
         (true, false) => "Resume upload",
@@ -1992,14 +2023,8 @@ fn detail_header(
                         publication_id: file.publication_id,
                     });
                 }
-                if upload_action_button(
-                    ui,
-                    Kind::Secondary,
-                    action_icon,
-                    action_label,
-                    !detail.pausing,
-                )
-                .clicked()
+                if upload_action_button(ui, Kind::Secondary, action_icon, action_label, !pausing)
+                    .clicked()
                     && let Some((drive, node)) = detail.key.clone()
                 {
                     actions.push(Action::SetUploadPaused {
