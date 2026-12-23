@@ -2315,6 +2315,50 @@ async fn a_folder_renamed_before_the_cleanup_still_loses_its_telegram_folder() {
     fx.agent.shutdown().await;
 }
 
+/// An error must mean the chat is still imported, so the same removal can be asked again.
+#[tokio::test]
+async fn a_failed_folder_cleanup_leaves_the_import_to_be_removed_again() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "imports", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let dialog = fx.transport.seed_group("Reference group");
+    fx.transport
+        .seed_document(dialog.id, "reference.txt", b"remote".to_vec());
+    let root = format!("/Canais/Reference group ({})", dialog.id);
+    ok(&fx.agent, RequestBody::ImportChat { chat_id: dialog.id }).await;
+    eventually("the imported file", || async {
+        volume
+            .stat(&format!("{root}/Documents/reference.txt"))
+            .is_ok()
+    })
+    .await;
+
+    let catalog = fx.paths.drive_dir(&drive.id).join("vol").join("catalog.db");
+    let catalog = rusqlite::Connection::open(catalog).unwrap();
+    catalog
+        .execute_batch(
+            "CREATE TRIGGER stop_removal BEFORE DELETE ON remote_view_files
+             BEGIN SELECT RAISE(ABORT, 'stopped'); END",
+        )
+        .unwrap();
+    let remove = RequestBody::RemoveImportedChat { chat_id: dialog.id };
+    assert!(fx.agent.handle(remove.clone()).await.is_err());
+    let ResponseBody::ImportedChats { drives: chats } =
+        ok(&fx.agent, RequestBody::ListImportedChats).await
+    else {
+        panic!("not a chat list")
+    };
+    assert!(chats.iter().any(|chat| chat.id == dialog.id), "{chats:?}");
+
+    catalog.execute_batch("DROP TRIGGER stop_removal").unwrap();
+    ok(&fx.agent, remove).await;
+    assert!(volume.stat(&root).is_err());
+    let records = load_drives(&fx.paths.drives_file()).unwrap();
+    assert!(records[0].pending_remote_view_removals.is_empty());
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn snapshot_interval_setting_updates_the_live_scheduler_and_survives_restart() {
     let fx = fixture(fast(), true).await;
