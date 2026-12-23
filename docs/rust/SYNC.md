@@ -36,8 +36,11 @@ inputs to the block authentication, so another PC stores them as they are.
 A **revision** is the id of the record that last changed the file. `base` is the revision the
 change was made on top of; it is how a concurrent change is recognised.
 
-Local changes go to a durable outbox in the same database transaction as the change itself, so a
-crash cannot separate them. A file enters the outbox when its upload is confirmed.
+What is left to publish is not logged as it happens. Each PC keeps, per uid, what it last published,
+and the pending changes are the difference between that and the catalog. A crash cannot separate a
+change from its record, repeated edits collapse into one, and a file is published only once its
+upload is confirmed. A file that was both moved and rewritten publishes the move first and the
+content on the next pass, so each record is based on the one before it.
 
 ## Applying records
 
@@ -66,7 +69,7 @@ Today a part is deleted once no local file and no retained snapshot refers to it
 is not enough: the other PC may still read it, or may have copied it inside the drive.
 
 In sync mode a part obsoleted at local time *t* is deleted only when **every registered device has
-acked a record published after *t***. A PC sends its ack only after its outbox is empty, so any
+acked a record published after *t***. A PC sends its ack only after it has nothing left to publish, so any
 reference it made is already in the log before the ack. This reuses the existing snapshot floor:
 the floor becomes the older of the two limits.
 
@@ -83,7 +86,7 @@ older than a retained snapshot and acked by every device can be deleted.
 
 ## Status on the drive card
 
-*Up to date*, *Syncing* (outbox not empty or records waiting) or *Conflicts to review* (count of
+*Up to date*, *Syncing* (changes to publish or records waiting) or *Conflicts to review* (count of
 conflict copies not yet dismissed).
 
 ## Known risks
@@ -92,6 +95,8 @@ conflict copies not yet dismissed).
   that every PC has to be updated first, and a foreign head without a log position is still
   treated as a conflict.
 - Reading the log needs a channel history call that `Transport` does not have yet.
+- Two items that swapped names are published as two moves; applying them has to allow the
+  intermediate clash.
 - A lost answer to a send can post a record twice. Records carry a random id; repeats are ignored.
 
 ## Steps
@@ -100,9 +105,9 @@ Each step ships on its own with tests, and does nothing for drives without sync.
 
 1. A uid for every node. Existing nodes derive it from `(id, ctime)`, so two PCs that already
    share a catalog through a snapshot agree on it.
-2. Outbox and record encoding.
+2. Pending changes and their records.
 3. Apply and merge rules, tested with two volumes over one in-memory channel.
-4. Channel log in the Telegram adapter: send, read after a position.
+4. Channel log in the Telegram adapter: encode and seal records, send, read after a position.
 5. Acks and the deletion gate.
 6. Agent loop, joining a drive, device removal.
 7. Drive card status and conflict review.

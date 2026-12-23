@@ -1,0 +1,106 @@
+//! What a PC has to tell the other PCs sharing its drive (docs/rust/SYNC.md).
+
+mod common;
+
+use common::*;
+use telefs_core::volume::{SyncChange, SyncRecord};
+
+const PART: u64 = 1024;
+
+/// "put /d/f" style summary, with the names behind the uids.
+fn names(records: &[SyncRecord]) -> Vec<String> {
+    records
+        .iter()
+        .map(|record| match &record.change {
+            SyncChange::Put { name, content, .. } => {
+                format!(
+                    "put {name}{}",
+                    if content.is_some() { " +data" } else { "" }
+                )
+            }
+            SyncChange::Move { name, .. } => format!("move {name}"),
+            SyncChange::Delete => "delete".into(),
+        })
+        .collect()
+}
+
+/// Publish everything pending, numbering the records like the channel would.
+fn send_all(fx: &Fx, next: &mut i64) {
+    for record in fx.vol.sync_pending().unwrap() {
+        *next += 1;
+        fx.vol.sync_sent(&record, *next).unwrap();
+    }
+}
+
+async fn file(fx: &Fx, path: &str, data: &[u8]) {
+    let h = fx.put_file(path, data).await;
+    fx.vol.close(h).unwrap();
+}
+
+#[tokio::test]
+async fn a_new_file_is_announced_only_after_its_upload_is_confirmed() {
+    let fx = Fx::new(PART, 1 << 20);
+    let dir = fx.vol.mkdir("/d").unwrap();
+    file(&fx, "/d/f.bin", &pattern(PART as usize + 5)).await;
+    assert_eq!(names(&fx.vol.sync_pending().unwrap()), ["put d"]);
+
+    fx.upload_all().await;
+
+    let records = fx.vol.sync_pending().unwrap();
+    assert_eq!(names(&records), ["put d", "put f.bin +data"]);
+    let SyncChange::Put {
+        parent,
+        content: Some(content),
+        ..
+    } = &records[1].change
+    else {
+        panic!("{records:?}");
+    };
+    assert_eq!(*parent, records[0].uid);
+    assert_eq!(records[0].uid.len(), 32);
+    assert_eq!(content.size, PART + 5);
+    assert_eq!(content.parts.len(), 2);
+    assert!(content.parts.iter().all(|p| !p.remote.is_empty()));
+    assert_ne!(dir.id.to_string(), records[0].uid);
+}
+
+#[tokio::test]
+async fn only_what_changed_since_the_last_record_is_sent() {
+    let mut fx = Fx::new(PART, 1 << 20);
+    let mut log = 0;
+    fx.vol.mkdir("/d").unwrap();
+    file(&fx, "/f.bin", b"one").await;
+    fx.upload_all().await;
+    send_all(&fx, &mut log);
+    fx.reopen();
+    assert!(fx.vol.sync_pending().unwrap().is_empty(), "nothing changed");
+
+    fx.vol.rename("/f.bin", "/d/g.bin", false).unwrap();
+    let moved = fx.vol.sync_pending().unwrap();
+    assert_eq!(names(&moved), ["move g.bin"]);
+    assert_eq!(moved[0].base, 2, "made on top of the file's put record");
+    send_all(&fx, &mut log);
+
+    let h = fx.vol.open_file("/d/g.bin").unwrap();
+    fx.vol.write(h, 0, b"two").await.unwrap();
+    fx.vol.close(h).unwrap();
+    assert!(
+        fx.vol.sync_pending().unwrap().is_empty(),
+        "not uploaded yet"
+    );
+    fx.upload_all().await;
+    let rewritten = fx.vol.sync_pending().unwrap();
+    assert_eq!(names(&rewritten), ["put g.bin +data"]);
+    assert_eq!(rewritten[0].base, 3);
+    send_all(&fx, &mut log);
+
+    fx.vol.delete("/d/g.bin").unwrap();
+    fx.vol.delete("/d").unwrap();
+    file(&fx, "/never-sent.bin", b"x").await;
+    fx.vol.delete("/never-sent.bin").unwrap();
+    let removed = fx.vol.sync_pending().unwrap();
+    assert_eq!(names(&removed), ["delete", "delete"]);
+    assert_eq!((removed[0].base, removed[1].base), (4, 1), "file first");
+    send_all(&fx, &mut log);
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+}

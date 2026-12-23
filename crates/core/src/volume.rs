@@ -195,7 +195,9 @@ mod dirty;
 mod import;
 mod reuse;
 mod spill;
+mod sync;
 mod upload_progress;
+pub use sync::{SyncChange, SyncContent, SyncPart, SyncRecord};
 
 use crate::stream::PartHashes;
 use dirty::{Backoff, Fetched, Step};
