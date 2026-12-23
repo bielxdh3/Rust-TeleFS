@@ -3110,7 +3110,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         );
         let (events, id_s) = (self.events.clone(), id.to_owned());
         let (vol, c) = (volume.clone(), cancel.clone());
-        let synced = snap.clone();
         let work = tokio::spawn(async move {
             let mut last: Option<TransferInfo> = None;
             let mut last_purge = Instant::now();
@@ -3124,24 +3123,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 if let Err(e) = vol.run_uploads_cancellable(UPLOAD_JOBS, &c).await {
                     tracing::warn!("uploads on {id_s}: {e}");
-                }
-                // before deleting, so that what the other PCs acked is known; a record posted
-                // again after a cancelled pass is the same message
-                let result = tokio::select! {
-                    () = c.cancelled() => return,
-                    result = synced.sync() => result,
-                };
-                if let Err(e) = result {
-                    tracing::warn!("sync of {id_s}: {e}");
-                }
-                match synced.sync_status(&id_s) {
-                    Ok(status) => {
-                        let _ = events.send(Event::Sync(status));
-                    }
-                    Err(e) => tracing::warn!("sync status of {id_s}: {e}"),
-                }
-                if let Err(e) = vol.process_deletions(16).await {
-                    tracing::warn!("deletions on {id_s}: {e}");
                 }
                 if last_purge.elapsed() >= purge_every {
                     last_purge = Instant::now();
@@ -3161,6 +3142,42 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             stats: t,
                         }));
                     }
+                }
+            }
+        });
+        // Keep remote-part collection after sync, but let uploads cycle independently.
+        let (synced, sync_volume, sync_cancel, sync_events, sync_id) = (
+            snap.clone(),
+            volume.clone(),
+            cancel.clone(),
+            self.events.clone(),
+            id.to_owned(),
+        );
+        let sync_work = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = sync_cancel.cancelled() => return,
+                    () = tokio::time::sleep(tick) => {}
+                }
+                let result = tokio::select! {
+                    () = sync_cancel.cancelled() => return,
+                    result = synced.sync() => result,
+                };
+                let sync_succeeded = match result {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!("sync of {sync_id}: {e}");
+                        false
+                    }
+                };
+                match synced.sync_status(&sync_id) {
+                    Ok(status) => {
+                        let _ = sync_events.send(Event::Sync(status));
+                    }
+                    Err(e) => tracing::warn!("sync status of {sync_id}: {e}"),
+                }
+                if sync_succeeded && let Err(e) = sync_volume.process_deletions(16).await {
+                    tracing::warn!("deletions on {sync_id}: {e}");
                 }
             }
         });
@@ -3493,7 +3510,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             })
         };
-        vec![work, snapshot_task, remote_watch, imported_views, previews]
+        vec![
+            work,
+            sync_work,
+            snapshot_task,
+            remote_watch,
+            imported_views,
+            previews,
+        ]
     }
 
     /// Stop background work, unmount, try a short upload pass, then save any remaining RAM writes

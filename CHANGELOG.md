@@ -9,6 +9,7 @@
 - Check for updates from the app; the downloaded installer is verified before it is offered.
 - Keep a drive in step between your PCs: off by default, switched on per drive.
 - Live sync recovers a published record after a crash; long chat listings resume where they stopped.
+- Uploads continue while drive sync reads remote history.
 - Group small files into one upload (experimental, off by default).
 - Cancelling a copy returns sooner: large files start uploading before the write buffer fills.
 - The upload speed chart has a text description for screen readers.

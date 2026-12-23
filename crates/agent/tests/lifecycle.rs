@@ -7652,6 +7652,44 @@ async fn a_synced_drive_reports_where_it_stands() {
     fx.agent.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_sync_history_does_not_block_upload_drain_or_part_collection() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "sync upload", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/file.txt", b"before sync").await;
+    settled(&fx.agent, &drive.id).await;
+    let deletes_before = fx.transport.calls("delete_messages");
+
+    fx.transport.close_gate("history_after");
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    in_flight(&fx.transport, "history_after").await;
+
+    overwrite(&volume, "/file.txt", b"after sync").await;
+    settled(&fx.agent, &drive.id).await;
+    assert_eq!(fx.transport.in_flight("history_after"), 1);
+    assert_eq!(
+        fx.transport.calls("delete_messages"),
+        deletes_before,
+        "remote parts were collected before the sync ACK",
+    );
+
+    fx.transport.open_gate("history_after");
+    eventually(
+        "obsolete remote parts to be collected after sync ACK",
+        || async { fx.transport.calls("delete_messages") > deletes_before },
+    )
+    .await;
+    fx.agent.shutdown().await;
+}
 async fn next_sync(
     events: &mut tokio::sync::broadcast::Receiver<Event>,
     wanted: impl Fn(&SyncStatus) -> bool,
