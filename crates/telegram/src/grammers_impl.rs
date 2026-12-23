@@ -398,6 +398,7 @@ where
     }
 }
 
+#[cfg(test)]
 /// One filtered walk through the history, newest first.
 struct Walk {
     documents: Vec<ChatDocument>,
@@ -405,6 +406,7 @@ struct Walk {
     cut: Option<TgError>,
 }
 
+#[cfg(test)]
 async fn collect_document_pages<F, Fut>(
     limit: usize,
     page_size: usize,
@@ -488,6 +490,7 @@ struct ListingProgress {
     merged: std::collections::BTreeMap<i32, ChatDocument>,
 }
 
+#[cfg(test)]
 /// Walks every filter, then merges the results by message (newest first, once each). `limit`
 /// caps each walk and the merged list.
 async fn collect_listing<F, Fut>(
