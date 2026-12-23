@@ -16,6 +16,10 @@ pub(super) struct Mirrored {
     /// Folders named after a channel: that name is not pushed back as the channel's title.
     #[serde(default)]
     titles: BTreeMap<u64, String>,
+    /// Channels a folder is being made for, by the name it gets: recorded before the folder
+    /// exists, so it never gets a channel of its own.
+    #[serde(default)]
+    adopting: BTreeMap<i64, String>,
 }
 
 pub(super) fn keeps_title(file: &Path, folder: u64, name: &str) -> bool {
@@ -80,6 +84,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 folders: top_folders(&volume)?.iter().map(|node| node.id).collect(),
                 channels: channels.iter().map(|chat| chat.id).collect(),
                 titles: BTreeMap::new(),
+                adopting: BTreeMap::new(),
             };
             self.save_mirrored(id, &state)?;
         }
@@ -136,8 +141,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let failed =
             |error: telefs_telegram::error::TgError| err(ErrorCode::Internal, error.to_string());
 
-        // Folder → channel. What is handled is recorded before it is acted on: stopped half
-        // way, nothing is created twice.
+        // Folder → channel. Recorded only once the route is saved: stopped half way, the next
+        // pass finishes the job with the channel it finds by its marker.
         for folder in top_folders(&volume)? {
             if state.folders.contains(&folder.id) {
                 continue;
@@ -151,16 +156,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 self.save_mirrored(&id, &state)?;
                 continue;
             }
-            let channel = self
-                .transport
-                .create_channel(&folder.name, "")
-                .await
-                .map_err(failed)?
-                .channel;
+            let half_made = state
+                .adopting
+                .iter()
+                .any(|(chat, name)| folder_names(name, *chat).contains(&folder.name));
+            if half_made {
+                continue; // the channel side finishes it
+            }
+            let about = format!("telefs-folder:{id}:{}", folder.id);
+            let channel = match self.marked_channel(&state, &about).await.map_err(failed)? {
+                Some(channel) => channel,
+                None => {
+                    self.transport
+                        .create_channel(&folder.name, &about)
+                        .await
+                        .map_err(failed)?
+                        .channel
+                }
+            };
             let dialog_id = self.transport.dialog_id(channel);
-            state.folders.insert(folder.id);
-            state.channels.insert(dialog_id);
-            self.save_mirrored(&id, &state)?;
             let route = ChannelRoute {
                 dialog_id,
                 channel,
@@ -168,6 +182,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             };
             self.apply_folder_route(drive, &folder, &folder.name, Some(route))
                 .await?;
+            state.folders.insert(folder.id);
+            state.channels.insert(dialog_id);
+            self.save_mirrored(&id, &state)?;
         }
         if !discover {
             return Ok(());
@@ -188,24 +205,46 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .map_err(failed)?;
             // another PC's drive storage is not a folder
             if VolumeMarker::parse(&about).is_none() {
+                let wanted = safe_remote_file_name(&chat.title, chat.id);
+                state.adopting.insert(chat.id, wanted);
+                self.save_mirrored(&id, &state)?;
                 let folder = folder_for(&volume, &drive.rec, &chat)?;
                 state.folders.insert(folder.id);
                 state.titles.insert(folder.id, folder.name.clone());
-                state.channels.insert(chat.id);
                 self.save_mirrored(&id, &state)?;
                 let route = ChannelRoute {
                     dialog_id: chat.id,
                     channel,
                     node_id: Some(folder.id),
                 };
+                // until this is saved the channel stays unhandled, and is tried again
                 self.apply_folder_route(drive, &folder, &folder.name, Some(route))
                     .await?;
-            } else {
-                state.channels.insert(chat.id);
-                self.save_mirrored(&id, &state)?;
+                state.adopting.remove(&chat.id);
             }
+            state.channels.insert(chat.id);
+            self.save_mirrored(&id, &state)?;
         }
         Ok(())
+    }
+
+    /// A channel made for a folder whose route was never saved, told by its description.
+    async fn marked_channel(
+        &self,
+        state: &Mirrored,
+        about: &str,
+    ) -> Result<Option<ChannelRef>, telefs_telegram::error::TgError> {
+        for chat in self.transport.private_channels().await? {
+            let Some(channel) = chat.channel else {
+                continue;
+            };
+            if !state.channels.contains(&chat.id)
+                && self.transport.channel_about(channel).await? == about
+            {
+                return Ok(Some(channel));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether any drive already stores in or maps this channel.
@@ -227,7 +266,6 @@ fn folder_for<S: telefs_core::storage::RemoteStorage>(
     rec: &Mutex<DriveRecord>,
     chat: &telefs_telegram::transport::DialogInfo,
 ) -> Result<telefs_core::catalog::Node, ErrorBody> {
-    let name = safe_remote_file_name(&chat.title, chat.id);
     let free = |node: &telefs_core::catalog::Node| {
         node.kind == telefs_core::catalog::NodeKind::Dir
             && !node.readonly
@@ -236,7 +274,7 @@ fn folder_for<S: telefs_core::storage::RemoteStorage>(
                 .values()
                 .any(|route| route.node_id == Some(node.id))
     };
-    for name in [name.clone(), format!("{name} ({})", chat.id)] {
+    for name in folder_names(&safe_remote_file_name(&chat.title, chat.id), chat.id) {
         let path = format!("/{name}");
         match volume.stat(&path) {
             Ok(node) if free(&node) => return Ok(node),
@@ -251,6 +289,11 @@ fn folder_for<S: telefs_core::storage::RemoteStorage>(
         ErrorCode::Conflict,
         "no free folder name for the channel",
     ))
+}
+
+/// The names a channel's folder can take: its own, else told apart by ID.
+fn folder_names(name: &str, chat: i64) -> [String; 2] {
+    [name.to_owned(), format!("{name} ({chat})")]
 }
 
 /// The person's own top-level folders: imported views are read-only.

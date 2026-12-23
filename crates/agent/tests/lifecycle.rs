@@ -7376,3 +7376,130 @@ async fn a_mount_is_refused_while_a_timed_out_stop_is_still_ending_the_tasks() {
     mount(&fx.agent, &d.id).await;
     fx.agent.shutdown().await;
 }
+
+/// A mounted drive with folder mirroring on, checking channels often.
+async fn mirrored_drive() -> (Fx, String, Vol) {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    mirroring(&fx, &drive.id, true).await;
+    (fx, drive.id, volume)
+}
+
+/// A directory where the temporary file goes makes every rewrite of `file` fail.
+fn block_writes(file: PathBuf) -> PathBuf {
+    let blocker = file.with_extension("json.tmp");
+    std::fs::create_dir(&blocker).unwrap();
+    blocker
+}
+
+async fn mirrored_once(fx: &Fx, drive: &str, folder: &str, channels: u64) {
+    eventually("the folder's channel route", || async {
+        mirrored_folders(fx, drive)
+            .await
+            .iter()
+            .any(|f| f == folder)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.transport.calls("create_channel"), channels);
+    assert_eq!(mirrored_folders(fx, drive).await, [folder]);
+}
+
+fn mirror_state(fx: &Fx, drive: &str) -> PathBuf {
+    fx.paths.drive_dir(drive).join("folder-mirroring.json")
+}
+
+#[tokio::test]
+async fn a_channel_whose_record_failed_is_not_created_again() {
+    let (fx, drive, volume) = mirrored_drive().await;
+    let channels = fx.transport.calls("create_channel");
+    let (created, release) = fx.transport.pause_next_create_channel();
+    volume.mkdir("/Fotos").unwrap();
+    created.notified().await;
+    let blocker = block_writes(mirror_state(&fx, &drive));
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::remove_dir(blocker).unwrap();
+    mirrored_once(&fx, &drive, "/Fotos", channels + 1).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_new_folders_route_that_could_not_be_saved_is_tried_again() {
+    let (fx, drive, volume) = mirrored_drive().await;
+    let channels = fx.transport.calls("create_channel");
+    let blocker = block_writes(fx.paths.drives_file());
+    volume.mkdir("/Fotos").unwrap();
+    eventually("the folder's channel", || async {
+        fx.transport.calls("create_channel") > channels
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::remove_dir(blocker).unwrap();
+    mirrored_once(&fx, &drive, "/Fotos", channels + 1).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_new_channels_route_that_could_not_be_saved_is_tried_again() {
+    let (fx, drive, volume) = mirrored_drive().await;
+    let channels = fx.transport.calls("create_channel");
+    let blocker = block_writes(fx.paths.drives_file());
+    fx.transport.seed_channel("Phone", "");
+    eventually("the channel's folder", || async {
+        volume.stat("/Phone").is_ok()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::remove_dir(blocker).unwrap();
+    mirrored_once(&fx, &drive, "/Phone", channels).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_folder_made_for_a_channel_gets_no_second_channel_when_its_record_failed() {
+    let (fx, drive, _volume) = mirrored_drive().await;
+    let channels = fx.transport.calls("create_channel");
+    fx.transport.close_gate("channel_about");
+    fx.transport.seed_channel("Phone", "");
+    eventually("the channel being looked at", || async {
+        fx.transport.in_flight("channel_about") == 1
+    })
+    .await;
+    // nothing about the folder made for it can be recorded
+    let blocker = block_writes(mirror_state(&fx, &drive));
+    fx.transport.open_gate("channel_about");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::remove_dir(blocker).unwrap();
+    mirrored_once(&fx, &drive, "/Phone", channels).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_folder_left_half_made_for_a_channel_gets_no_channel_of_its_own() {
+    // channels are looked for once, at the start, so only the folder side runs afterwards
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    mirroring(&fx, &drive.id, true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let channels = fx.transport.calls("create_channel");
+    let phone = fx.transport.seed_channel("Phone", "").channel.id;
+
+    // as a crash leaves it: the folder exists, only the intent to make it was recorded
+    let file = mirror_state(&fx, &drive.id);
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    state["adopting"] = serde_json::json!({ phone.to_string(): "Phone" });
+    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+    volume.mkdir("/Phone").unwrap();
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(fx.transport.calls("create_channel"), channels);
+    fx.agent.shutdown().await;
+}
