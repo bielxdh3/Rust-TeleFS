@@ -5880,3 +5880,85 @@ async fn a_slow_manual_snapshot_delays_sign_out_only_by_the_stop_budget() {
     ok(&fx.agent, RequestBody::AuthLogout).await;
     fx.agent.shutdown().await;
 }
+
+/// Everything a mounted drive can ask of Telegram.
+fn drive_calls(t: &FakeTransport) -> Vec<(&'static str, u64)> {
+    [
+        "is_premium",
+        "get_message",
+        "get_file",
+        "save_file_part",
+        "send_document",
+        "delete_messages",
+        "pinned_messages",
+        "find_document_by_marker",
+    ]
+    .into_iter()
+    .map(|op| (op, t.calls(op)))
+    .collect()
+}
+
+#[tokio::test]
+async fn a_provisional_mount_asks_telegram_nothing_until_the_session_is_confirmed() {
+    let mut fx = fixture(fast(), true).await;
+    let mut options = opts("X:");
+    options.auto_mount = true;
+    let ResponseBody::Drive(drive) = ok(
+        &fx.agent,
+        RequestBody::AddDrive(AddDrive {
+            name: "Drive".into(),
+            channel: None,
+            options,
+        }),
+    )
+    .await
+    else {
+        panic!()
+    };
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/remote.txt", b"only on Telegram").await;
+    settled(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::ClearCache {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    fx.agent.shutdown().await;
+    drop(volume);
+
+    fx.transport.never_answer_next_call("is_authorized");
+    fx.transport
+        .fail_next("is_authorized", 5, TgError::Io("no network".into()));
+    (fx.agent, fx.mounter) = build(&fx.paths, &fx.transport, fast());
+    let before = drive_calls(&fx.transport);
+    tokio::time::pause();
+    let agent = fx.agent.clone();
+    let startup = tokio::spawn(async move { agent.start().await });
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    startup.await.unwrap();
+    tokio::time::resume();
+
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let h = volume.open_file("/remote.txt").unwrap();
+    let read = volume.read(h, 0, 16).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        ok(&fx.agent, RequestBody::AuthStatus).await,
+        ResponseBody::Auth(AuthInfo::Checking)
+    );
+    assert_eq!(drive_calls(&fx.transport), before);
+    assert!(read.is_err(), "remote content cannot be read yet");
+
+    let premium = fx.transport.calls("is_premium");
+    eventually("the premium probe after the login is confirmed", || async {
+        fx.transport.calls("is_premium") > premium
+    })
+    .await;
+    assert_eq!(volume.read(h, 0, 16).await.unwrap(), b"only on Telegram");
+    volume.close(h).unwrap();
+    fx.agent.shutdown().await;
+}

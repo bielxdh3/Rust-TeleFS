@@ -202,6 +202,12 @@ impl Drop for RequestPermit {
     }
 }
 
+fn probe_premium<T: Transport>(storage: TelegramStorage<T>) {
+    tokio::spawn(async move {
+        let _ = storage.detect_premium().await;
+    });
+}
+
 const REMOTE_CANCELLED: &str = "the wait for Telegram was cancelled";
 
 /// Counts one sign-out or shutdown preparation while it lives.
@@ -1594,6 +1600,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 continue;
             };
             snap.volume.set_write_blocked(false);
+            snap.storage.set_held(false);
+            probe_premium(snap.storage.clone());
             let id = lock(&d.rec).id.clone();
             run.tasks = self.spawn_background(
                 &id,
@@ -1622,7 +1630,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             };
             if let Stop::Blocked(message) = stop {
                 // a later, logged-in unmount must be free to upload what is left
-                d.run.lock().await.provisional = None;
+                let mut run = d.run.lock().await;
+                run.provisional = None;
+                if let Some(storage) = &run.storage {
+                    storage.set_held(false);
+                }
+                drop(run);
                 let id = lock(&d.rec).id.clone();
                 self.emit(Event::Notice {
                     drive: Some(id),
@@ -2258,13 +2271,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .map_err(core_err)?;
         // An edit held in RAM could be stranded there by a rejected login.
         volume.set_write_blocked(local_startup_mount && ram_buffer);
+        // nothing is asked of Telegram for a drive until its login is confirmed
+        storage.set_held(local_startup_mount);
+        let premium_probe = (!local_startup_mount).then(|| storage.clone());
         let mounter = self.mounter.clone();
         let (vol2, opts) = (volume.clone(), rec.options.clone());
         let mount = tokio::task::spawn_blocking(move || mounter.mount(vol2, &opts))
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
             .map_err(|e| err(ErrorCode::Internal, format!("mount failed: {e}")))?;
-        let premium_probe = storage.clone();
         let snap = SnapCtx {
             volume: volume.clone(),
             storage: storage.clone(),
@@ -2303,9 +2318,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         run.last_error = None;
         drop(run);
         // Premium only raises the upload-size limit, so probe after exposing the mounted drive.
-        tokio::spawn(async move {
-            let _ = premium_probe.detect_premium().await;
-        });
+        if let Some(storage) = premium_probe {
+            probe_premium(storage);
+        }
         tracing::info!("drive {} mounted", rec.id);
         self.emit_drive(d).await;
         Ok(())
