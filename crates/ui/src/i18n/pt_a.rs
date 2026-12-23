@@ -257,6 +257,14 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Overall progress", "Progresso geral"),
     ("Upload speed", "Velocidade de envio"),
     ("Speed", "Velocidade"),
+    (
+        "Upload speed chart, last 5 minutes: now {}, average {}, peak {}.",
+        "Gráfico de velocidade de envio, últimos 5 minutos: agora {}, média {}, pico {}.",
+    ),
+    (
+        "Upload speed chart, last 5 minutes: no uploads.",
+        "Gráfico de velocidade de envio, últimos 5 minutos: nenhum envio.",
+    ),
     ("All in progress", "Tudo que está indo"),
     ("{} of {}", "{} de {}"),
     ("{} of {} parts", "{} de {} partes"),
