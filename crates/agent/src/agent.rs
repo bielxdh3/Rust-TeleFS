@@ -2137,8 +2137,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .map(imported_chat_root)
             .ok_or_else(not_imported)?;
         let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
-        // Saved before the chat leaves the registry: stopped in between, the chat is still
-        // listed and can be removed again, and no folder is left without its cleanup.
+        // Intent first, then the folders, and the registry last: whatever fails, the chat is
+        // still listed and can be removed again, and no folder is left without its cleanup.
         for drive in &drives {
             let mut record = lock(&drive.rec);
             if !record.pending_remote_view_removals.contains(&root) {
@@ -2146,6 +2146,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         }
         self.save()?;
+        // No sync pass may put a folder back before the chat has left the registry. The run
+        // lock comes first, as everywhere, and keeps a mount out meanwhile.
+        let mut held = Vec::new();
+        for drive in &drives {
+            let run = drive.run.lock().await;
+            held.push((run, drive.remote_views.lock.lock().await));
+        }
+        let mut removed = Vec::new();
+        for (drive, (run, _)) in drives.iter().zip(&held) {
+            if let Some(volume) = &run.volume {
+                volume
+                    .remove_readonly_remote_tree(&root)
+                    .map_err(core_err)?;
+                removed.push(drive);
+            }
+        }
         {
             let _persist = lock(&self.persist);
             let mut chats = lock(&self.imported_chats);
@@ -2156,19 +2172,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 return Err(err(ErrorCode::Internal, error));
             }
         }
-        self.notify_remote_views_changed();
-        for drive in drives {
-            if let Some(volume) = drive.run.lock().await.volume.clone() {
-                let _sync_guard = drive.remote_views.lock.lock().await;
-                volume
-                    .remove_readonly_remote_tree(&root)
-                    .map_err(core_err)?;
-                lock(&drive.rec)
-                    .pending_remote_view_removals
-                    .retain(|pending| pending != &root);
-                self.save()?;
-            }
+        for drive in removed {
+            lock(&drive.rec)
+                .pending_remote_view_removals
+                .retain(|pending| pending != &root);
         }
+        drop(held);
+        // The removal is recorded now: an intent that stays behind is only redone at mount.
+        if let Err(error) = self.save() {
+            tracing::warn!("imported chat {chat_id} removed, cleanup not cleared: {error:?}");
+        }
+        self.notify_remote_views_changed();
         self.configure_imported_dialogs().await;
         Ok(ResponseBody::Ack)
     }
