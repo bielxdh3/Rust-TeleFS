@@ -518,6 +518,9 @@ impl<S: RemoteStorage> Volume<S> {
         // The end of the file stays local until it is closed: it is what gets read back right
         // after the copy, and it is queued then anyway.
         let size = self.file(id)?.size;
+        if size == 0 {
+            return Ok(());
+        }
         let Some(keep) = self
             .inner
             .cache
