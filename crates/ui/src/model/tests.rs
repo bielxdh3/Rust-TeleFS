@@ -331,6 +331,47 @@ fn periodic_refresh_is_slow_and_never_stacks() {
     assert!(r.sent().is_empty());
 }
 
+#[test]
+fn folder_sync_status_is_polled_while_its_page_is_open() {
+    let mapping = |count, sync_state| FolderChannelInfo {
+        folder: "/Archive".into(),
+        chat_id: -1001,
+        channel_id: 42,
+        remote_file_count: count,
+        sync_state,
+    };
+    let list = RequestBody::ListFolderChannels { drive: "d1".into() };
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.c.model
+        .folder_channels
+        .insert("d1".into(), vec![mapping(0, FolderSyncState::Syncing)]);
+    r.advance(6.0);
+    assert!(!r.sent().contains(&list), "not while the page is closed");
+
+    r.act(Action::Navigate(Page::Backup));
+    r.take_sent();
+    r.advance(6.0);
+    assert_eq!(r.take_sent(), vec![list.clone()]);
+    // the previous poll never came back: do not pile up another one
+    r.advance(6.0);
+    assert!(r.sent().is_empty());
+
+    r.reply(
+        |body| *body == list,
+        Ok(ResponseBody::FolderChannels {
+            drive: "d1".into(),
+            mappings: vec![mapping(3, FolderSyncState::Synced)],
+        }),
+    );
+    assert_eq!(r.m().folder_channels["d1"][0].remote_file_count, 3);
+    r.advance(6.0);
+    assert_eq!(
+        r.take_sent(),
+        vec![list],
+        "counts keep changing after a sync"
+    );
+}
+
 // --- login ------------------------------------------------------------------------------------
 
 #[test]
