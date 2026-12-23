@@ -1950,6 +1950,26 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 ui,
                 "Files in /Photos can go to another Telegram channel; other folders stay on the main channel.",
             );
+            if let Some(&enabled) = model.folder_mirroring.get(&id) {
+                let mut mirror = enabled;
+                let idle = !model.is_busy(&Busy::Mirroring(id.clone()));
+                ui.add_enabled_ui(idle, |ui| {
+                    if widgets::toggle(
+                        ui,
+                        &mut mirror,
+                        "Mirror folders and private channels",
+                        Some("A new top-level folder creates a private channel in your Telegram, and a private channel you create later appears as a folder. What already exists is not changed."),
+                    )
+                    .changed()
+                    {
+                        actions.push(Action::SetFolderMirroring {
+                            drive: id.clone(),
+                            enabled: mirror,
+                        });
+                    }
+                });
+                ui.add_space(theme::space::S);
+            }
             match model.folder_channels.get(&id) {
                 Some(routes) if routes.is_empty() => {
                     widgets::small_muted(ui, "New files use the drive's primary Telegram channel.");

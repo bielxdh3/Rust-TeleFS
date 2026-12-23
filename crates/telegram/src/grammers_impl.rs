@@ -1345,6 +1345,53 @@ impl Transport for GrammersTransport {
             .ok_or_else(|| other("createChannel returned no channel"))
     }
 
+    async fn private_channels(&self) -> TgResult<Vec<DialogInfo>> {
+        let client = self.client();
+        let mut dialogs = client.iter_dialogs();
+        let mut out = Vec::new();
+        while let Some(d) = dialogs.next().await.map_err(map_err)? {
+            if let grammers_client::peer::Peer::Channel(ch) = d.peer()
+                && ch.raw.creator
+                && ch.raw.broadcast
+                && ch.raw.username.is_none()
+                && let Some(access_hash) = ch.raw.access_hash
+                && let Some(id) = d.peer_id().bot_api_dialog_id()
+            {
+                out.push(DialogInfo {
+                    id,
+                    title: d.peer().name().unwrap_or_default().to_owned(),
+                    kind: DialogKind::Channel,
+                    channel: Some(ChannelRef {
+                        id: ch.raw.id,
+                        access_hash,
+                    }),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn channel_about(&self, channel: ChannelRef) -> TgResult<String> {
+        let full = self
+            .client()
+            .invoke(&tl::functions::channels::GetFullChannel {
+                channel: input_channel(channel),
+            })
+            .await
+            .map_err(map_err)?;
+        let tl::enums::messages::ChatFull::Full(full) = full;
+        Ok(match full.full_chat {
+            tl::enums::ChatFull::ChannelFull(f) => f.about,
+            _ => String::new(),
+        })
+    }
+
+    fn dialog_id(&self, channel: ChannelRef) -> i64 {
+        PeerId::channel(channel.id)
+            .and_then(|id| id.bot_api_dialog_id())
+            .unwrap_or(channel.id)
+    }
+
     async fn owned_channels(&self) -> TgResult<Vec<ChannelInfo>> {
         // Only the dialog list's channel entries are read, and only those we created.
         let mut candidate_dialogs = Vec::new();
@@ -1531,6 +1578,52 @@ impl Transport for GrammersTransport {
             .await
             .map_err(map_err)?;
         Ok(())
+    }
+
+    async fn forward_document(
+        &self,
+        from: ChannelRef,
+        message: i32,
+        to: ChannelRef,
+        random_id: i64,
+    ) -> TgResult<Option<i32>> {
+        let updates = self
+            .client()
+            .invoke(&tl::functions::messages::ForwardMessages {
+                silent: true,
+                background: false,
+                with_my_score: false,
+                drop_author: true,
+                drop_media_captions: false,
+                noforwards: false,
+                allow_paid_floodskip: false,
+                from_ephemeral: false,
+                from_peer: input_peer(from),
+                id: vec![message],
+                random_id: vec![random_id],
+                to_peer: input_peer(to),
+                top_msg_id: None,
+                reply_to: None,
+                schedule_date: None,
+                schedule_repeat_period: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                video_timestamp: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+            })
+            .await
+            .map_err(map_err)?;
+        let updates = match updates {
+            tl::enums::Updates::Updates(u) => u.updates,
+            tl::enums::Updates::Combined(u) => u.updates,
+            _ => vec![],
+        };
+        Ok(updates.into_iter().find_map(|update| match update {
+            tl::enums::Update::MessageId(sent) if sent.random_id == random_id => Some(sent.id),
+            _ => None,
+        }))
     }
 
     async fn set_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {

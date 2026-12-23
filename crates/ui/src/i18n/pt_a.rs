@@ -508,6 +508,14 @@ pub static PT_A: &[(&str, &str)] = &[
     ),
     ("Add folder destination", "Adicionar destino de pasta"),
     (
+        "Mirror folders and private channels",
+        "Espelhar pastas e canais privados",
+    ),
+    (
+        "A new top-level folder creates a private channel in your Telegram, and a private channel you create later appears as a folder. What already exists is not changed.",
+        "Uma nova pasta na raiz cria um canal privado no seu Telegram, e um canal privado criado depois aparece como pasta. O que já existe não é alterado.",
+    ),
+    (
         "Folder {} · Channel {} · {} files · {}",
         "Pasta {} · Canal {} · {} arquivos · {}",
     ),

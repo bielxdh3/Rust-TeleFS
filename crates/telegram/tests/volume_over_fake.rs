@@ -1025,3 +1025,109 @@ async fn a_hung_chunk_upload_does_not_stop_a_large_ram_staged_write() {
         "{reports:?}"
     );
 }
+
+#[tokio::test]
+async fn a_copy_into_a_routed_folder_is_forwarded_to_its_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    let primary = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let shared = t.seed_channel("Shared", "mapped").channel;
+    let storage = Arc::new(TelegramStorage::new(
+        t.clone(),
+        primary,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    ));
+    // without a read cache every later read has to come from the channel
+    let config = VolumeConfig {
+        read_cache: false,
+        ..cfg()
+    };
+    let vol = Volume::open(&dir.path().join("vol"), storage.clone(), config).unwrap();
+    vol.mkdir("/Shared").unwrap();
+    storage.configure_routes(
+        &std::collections::BTreeMap::from([(
+            "Shared".to_owned(),
+            telefs_telegram::transport::ChannelRoute {
+                dialog_id: shared.id,
+                channel: shared,
+                node_id: Some(vol.stat("/Shared").unwrap().id),
+            },
+        )]),
+        &[shared],
+    );
+    let data = pattern(4_200_000);
+    let write = async |path: &str| {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, &data).await.unwrap();
+        vol.close(h).unwrap();
+        let reports = vol.run_uploads(2).await.unwrap();
+        assert!(
+            reports
+                .iter()
+                .all(|r| r.outcome == UploadOutcome::Confirmed),
+            "{reports:?}"
+        );
+    };
+    write("/original.bin").await;
+    let sent = t.calls("send_document");
+    let parts = t.message_ids(primary.id).len();
+
+    write("/Shared/copy.bin").await;
+
+    assert_eq!(t.calls("send_document"), sent, "no bytes are sent again");
+    assert_eq!(t.message_ids(shared.id).len(), parts);
+    // the copy stands on its own: the original can go
+    vol.delete("/original.bin").unwrap();
+    let gets = t.calls("get_file");
+    let h = vol.open_file("/Shared/copy.bin").unwrap();
+    assert_eq!(vol.read(h, 0, data.len()).await.unwrap(), data);
+    assert!(t.calls("get_file") > gets, "read back from the channel");
+}
+
+/// A bundle holds several files in one document: forwarding it would hand the folder's channel
+/// the other files too.
+#[tokio::test]
+async fn a_copy_of_a_bundled_file_is_not_forwarded_with_its_neighbours() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = Arc::new(FakeTransport::new());
+    let primary = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let shared = t.seed_channel("Shared", "mapped").channel;
+    let storage = Arc::new(TelegramStorage::new(
+        t.clone(),
+        primary,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    ));
+    let vol = Volume::open(&dir.path().join("vol"), storage.clone(), cfg()).unwrap();
+    vol.set_bundle_limit(1 << 20);
+    vol.mkdir("/Shared").unwrap();
+    storage.configure_routes(
+        &std::collections::BTreeMap::from([(
+            "Shared".to_owned(),
+            telefs_telegram::transport::ChannelRoute {
+                dialog_id: shared.id,
+                channel: shared,
+                node_id: Some(vol.stat("/Shared").unwrap().id),
+            },
+        )]),
+        &[shared],
+    );
+    let put = async |path: &str, data: &[u8]| {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, data).await.unwrap();
+        vol.close(h).unwrap();
+    };
+    let (mine, private) = (pattern(3000), vec![0xAB; 5000]);
+    put("/mine.bin", &mine).await;
+    put("/private.bin", &private).await;
+    vol.run_uploads(1).await.unwrap();
+    assert_eq!(t.message_ids(primary.id).len(), 1, "one bundle for both");
+
+    put("/Shared/copy.bin", &mine).await;
+    vol.run_uploads(1).await.unwrap();
+
+    let sent = t.message_ids(shared.id);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(t.document_bytes(shared.id, sent[0]), Some(mine));
+}

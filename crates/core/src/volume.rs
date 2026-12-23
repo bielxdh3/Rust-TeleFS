@@ -2198,7 +2198,7 @@ impl<S: RemoteStorage> Volume<S> {
             } else {
                 None
             };
-            let is_copy = reused.is_some();
+            let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
             let ref_offset = reused.as_ref().map_or(0, |source| source.ref_offset);
             let (remote, h, seal) = if let Some(source) = reused {
                 (source.remote, source.hashes, source.seal)
