@@ -12,8 +12,9 @@ Packed into 32 MiB documents it is about 160, so the send rate and FloodWait sto
 - A file whose whole content is at most 1 MiB. Larger files keep their own parts.
 - A bundle is one remote document: the stored bytes of each member, one after the other.
 - A bundle takes the small files that are due when the uploader reaches the first of them, up to the
-  part size or 1000 files. Files queued while a bundle is being sent form the next one. There is no
-  waiting period (the proposal had 2 s): it can be added if bundles turn out too small.
+  part size or 1000 files. Files queued while a bundle is being sent form the next one. With a wait
+  set (the app uses 2 s), a group still growing is held until no new small file is due for that
+  long, at most five times.
 - Members share one remote destination, which the adapter decides from the first-level folder's
   channel route. A lone small file goes the ordinary way.
 
@@ -56,10 +57,16 @@ checked per member, so nothing else changes. The adapter already serves ranges.
 
 ## Compaction
 
-A bundle with one live file keeps the whole document. When less than a quarter of a bundle is live
-and no retained snapshot needs it, the idle uploader downloads the survivors, sends them in a new
-bundle and points their rows at it. This can ship after the first version: without it only remote
-space is wasted.
+A bundle with one live file keeps the whole document. When nothing is waiting to upload, one bundle
+of which less than a quarter is live is rewritten: the survivors are downloaded, verified, sent as a
+new document and their rows repointed. A deleted file's row stays `live` while another file shares
+its document, so compaction treats rows of files deleted longer than the purge grace as dead.
+
+The old rows stay on the old document as obsolete ones, so the existing snapshot floor keeps it for
+as long as a retained snapshot refers to it. The send is journaled as an upload attempt, so
+reconciliation collects a document whose answer was lost. Schema 26 records each shared document's
+size (`bundle_documents`), since it cannot be derived once dead rows are gone. Documents bundled
+before that are never rewritten.
 
 ## Encryption
 
@@ -95,15 +102,14 @@ The document name and size reveal how much was bundled, not the file names or bo
   file identical to a published part is never put in a bundle.
 - A paused file is left out of bundles.
 - One worker gathers a bundle at a time; the others upload larger files meanwhile.
+- The bundle buffer is charged to the RAM write budget. Writers leave a share of it free for that
+  (one part, at most an eighth of the buffer), which also caps a bundle's size.
 - Sync records must carry `ref_offset` before the sync branch and bundling are combined.
 
 ## Not done yet
 
 - Off in the app. Four existing agent tests expect small files to be published one by one (upload
   concurrency, pause, retry after unmount), so turning it on needs a decision about them.
-- Compaction (step 4). A mostly dead bundle keeps its whole document.
-- A waiting period before a small bundle is sent.
-- The bundle buffer (at most one part) is not counted in the RAM write budget.
 - Upload progress shows bundle members as queued until the document is confirmed.
 - Speed on a real account has not been measured.
 

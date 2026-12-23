@@ -19,7 +19,7 @@ use crate::queue::{ATTEMPT_BUDGET, JobInfo, Queue, QueueConfig, QueueStats};
 use crate::storage::{RemoteRef, RemoteStorage, UploadId};
 use crate::stream::{CryptCtx, NodeState, PartReader, WriteBufferStats};
 use rusqlite::{Connection, OptionalExtension, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -369,8 +369,12 @@ struct Inner<S> {
     upload_bytes: UploadBytes,
     /// Largest file that is packed with others into one document; 0 = never.
     bundle_limit: AtomicU64,
+    /// See [`Volume::set_bundle_wait`].
+    bundle_wait_ms: AtomicU64,
     /// One bundle is sent or settled at a time, which bounds its memory to one part.
     bundling: tokio::sync::Mutex<()>,
+    /// Shared documents whose bytes did not match on download: left alone until restart.
+    damaged_documents: Mutex<HashSet<String>>,
     /// Maximum part writers this backend's chunk window can feed at once.
     max_upload_parts: usize,
     /// See [`Volume::set_write_blocked`].
@@ -680,7 +684,9 @@ impl<S: RemoteStorage> Volume<S> {
                 upload_slots: Semaphore::new(max_remote_concurrency),
                 upload_bytes: UploadBytes::new(max_upload_bytes),
                 bundle_limit: AtomicU64::new(0),
+                bundle_wait_ms: AtomicU64::new(0),
                 bundling: tokio::sync::Mutex::default(),
+                damaged_documents: Mutex::default(),
                 max_upload_parts,
                 write_blocked: AtomicBool::new(false),
                 active_upload_parts: AtomicU64::new(0),
@@ -2663,7 +2669,17 @@ impl<S: RemoteStorage> Volume<S> {
                 Ok(())
             })?;
             deleted += usize::from(result.is_ok());
+            if result.is_ok() {
+                self.inner.db.tx(|c| {
+                    c.execute(
+                        "DELETE FROM bundle_documents WHERE remote_ref = ?1",
+                        [&remote.0],
+                    )?;
+                    Ok(())
+                })?;
+            }
         }
+        self.compact_when_idle().await?;
         Ok(deleted)
     }
 

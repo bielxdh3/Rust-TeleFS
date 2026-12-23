@@ -6,11 +6,19 @@
 //! until the part row is committed.
 
 use super::*;
+use crate::cache::RamBudgetReservation;
 use crate::queue::JobState;
 use tokio::io::AsyncReadExt;
 
 /// Most files in one bundle: bounds the time its members wait and its catalog work.
 const MAX_MEMBERS: usize = 1000;
+/// A part row whose file is still there. A deleted file's row stays `live` for as long as
+/// another file shares its document, so that state alone does not say what is in use. `:cut` is
+/// the time before which a deletion is past its grace.
+const ALIVE: &str = "p.state = 'live' AND NOT EXISTS (
+    SELECT 1 FROM nodes n WHERE n.id = p.node AND n.deleted = 1 AND n.deleted_at <= :cut)";
+/// Most times a small group waits for more files, however steadily they keep coming.
+const MAX_WAITS: u32 = 5;
 /// Due small jobs looked at for one bundle; those of other folders are left for theirs.
 const CANDIDATES: usize = 4 * MAX_MEMBERS;
 
@@ -68,6 +76,8 @@ enum Gathered<'a> {
         namespace: Option<String>,
         members: Vec<Member>,
         data: Vec<u8>,
+        /// The RAM budget charge for `data`.
+        _charged: Vec<RamBudgetReservation>,
         _lock: tokio::sync::MutexGuard<'a, ()>,
     },
 }
@@ -85,6 +95,46 @@ impl<S: RemoteStorage> Volume<S> {
     /// Pack files of up to `limit` bytes into shared documents (0 turns it off).
     pub fn set_bundle_limit(&self, limit: u64) {
         self.inner.bundle_limit.store(limit, Ordering::SeqCst);
+        if let Some(budget) = &self.inner.cfg.ram_budget {
+            budget.set_bundle_max(if limit == 0 {
+                0
+            } else {
+                self.part_geometry().2
+            });
+        }
+    }
+
+    /// How long a small group waits for more small files before it is sent (none by default).
+    pub fn set_bundle_wait(&self, wait: Duration) {
+        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        self.inner.bundle_wait_ms.store(ms, Ordering::SeqCst);
+    }
+
+    /// Let a small group grow while files keep arriving: they are usually part of one copy.
+    async fn await_more_files(&self, limit: u64) -> Result<()> {
+        let wait = Duration::from_millis(self.inner.bundle_wait_ms.load(Ordering::SeqCst));
+        if wait.is_zero() {
+            return Ok(());
+        }
+        let due = || {
+            self.inner
+                .queue
+                .due_small(limit, CANDIDATES)
+                .map(|d| d.len())
+        };
+        let mut seen = due()?;
+        for _ in 0..MAX_WAITS {
+            if seen >= MAX_MEMBERS {
+                break;
+            }
+            tokio::time::sleep(wait).await;
+            let now = due()?;
+            if now <= seen {
+                break;
+            }
+            seen = now;
+        }
+        Ok(())
     }
 
     /// Upload the next due job, together with other small ones when bundling is on.
@@ -162,6 +212,7 @@ impl<S: RemoteStorage> Volume<S> {
                 namespace,
                 members,
                 data,
+                _charged,
                 _lock,
             } => {
                 self.send_bundle(namespace, members, data, token, &mut reports)
@@ -203,9 +254,17 @@ impl<S: RemoteStorage> Volume<S> {
         let (overhead, block_size, room) = self.part_geometry();
         // what the remote receives is longer than the files when they are sealed
         let stored = |len: u64| len + len.div_ceil(block_size) * overhead;
-        let largest = self.inner.storage.max_part_size();
+        // the buffer is charged to the RAM budget, which writers leave a share of free for it
+        let budget = self.inner.cfg.ram_budget.as_ref();
+        let largest = self
+            .inner
+            .storage
+            .max_part_size()
+            .min(budget.map_or(u64::MAX, |b| b.bundle_share()));
+        let mut charged = Vec::new();
         let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
         let namespace = upload_namespace(&self.inner.catalog, &self.inner.catalog.get(first)?)?;
+        self.await_more_files(limit).await?;
         let mut members: Vec<Member> = Vec::new();
         let (mut data, mut plain) = (Vec::new(), 0);
         let others = self.inner.queue.due_small(limit, CANDIDATES)?;
@@ -230,6 +289,19 @@ impl<S: RemoteStorage> Volume<S> {
                     continue;
                 }
                 claims.open.push(id);
+            }
+            if let Some(budget) = budget {
+                let size = stored(self.inner.catalog.get(id).map_or(0, |n| n.size));
+                match budget.try_reserve_owned(size) {
+                    Some(charge) if size <= largest => charged.push(charge),
+                    // no room to copy it: the ordinary path streams it
+                    _ if id == first => return Ok(Gathered::Alone(id)),
+                    _ => {
+                        claims.end(id);
+                        self.inner.queue.requeue(id)?;
+                        break;
+                    }
+                }
             }
             match self.prepare_member(id, &mut data).await {
                 Ok(Prepared::Member(member)) => {
@@ -259,6 +331,7 @@ impl<S: RemoteStorage> Volume<S> {
                 namespace,
                 members,
                 data,
+                _charged: charged,
                 _lock: lock,
             },
         })
@@ -452,6 +525,7 @@ impl<S: RemoteStorage> Volume<S> {
         match put {
             Ok(remote) => {
                 let mut committed = Vec::new();
+                self.record_document(&remote, data.len() as u64)?;
                 for m in &members {
                     let outcome = self.commit_member(upload_id, m, &remote, Some(m.epoch))?;
                     let outcome = match outcome {
@@ -624,6 +698,13 @@ impl<S: RemoteStorage> Volume<S> {
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })?;
+        // the document held at least every member that was journaled
+        let len = rows
+            .iter()
+            .map(|r| r.3 + r.4 + r.4.div_ceil(r.6.max(1)) * r.8)
+            .max()
+            .unwrap_or(0);
+        self.record_document(remote, len)?;
         let mut published = Vec::new();
         for (
             node,
@@ -686,5 +767,228 @@ impl<S: RemoteStorage> Volume<S> {
             .read_member(m.node, &node, m.epoch, m.publication_id, &mut data)
             .await
             .is_ok_and(|(hashes, ..)| hashes.whole == m.hash))
+    }
+
+    fn record_document(&self, remote: &RemoteRef, len: u64) -> Result<()> {
+        self.inner.db.tx(|c| {
+            c.execute(
+                "INSERT OR IGNORE INTO bundle_documents(remote_ref, len) VALUES (?1, ?2)",
+                (&remote.0, len as i64),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// With nothing to upload, rewrite one bundle of which less than a quarter is still live.
+    pub(super) async fn compact_when_idle(&self) -> Result<()> {
+        if self.inner.bundle_limit.load(Ordering::SeqCst) == 0 {
+            return Ok(());
+        }
+        let Ok(_alone) = self.inner.bundling.try_lock() else {
+            return Ok(());
+        };
+        let waiting = self.inner.queue.stats()?;
+        if waiting.queued + waiting.uploading > 0 {
+            return Ok(());
+        }
+        let Some(old) = self.mostly_dead_document()? else {
+            return Ok(());
+        };
+        match tokio::time::timeout(ATTEMPT_BUDGET, self.compact(&old)).await {
+            // cut or unreachable: the next idle pass tries again
+            Err(_) => Ok(()),
+            Ok(Err(CoreError::Storage(e))) if e.transient => Ok(()),
+            Ok(Err(e @ CoreError::Integrity(_))) => {
+                tracing::warn!("a shared document was not rewritten: {e}");
+                lock(&self.inner.damaged_documents).insert(old.0);
+                Ok(())
+            }
+            Ok(other) => other,
+        }
+    }
+
+    /// Files deleted before this are past their grace (see [`Volume::purge_tombstones`]).
+    fn deleted_before(&self) -> i64 {
+        let grace = self.inner.cfg.purge_grace.as_millis();
+        now_ms() - grace.min(i64::MAX as u128 / 2) as i64
+    }
+
+    fn mostly_dead_document(&self) -> Result<Option<RemoteRef>> {
+        let found: Vec<String> = self.inner.db.with(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT d.remote_ref FROM bundle_documents d
+                 WHERE NOT EXISTS (SELECT 1 FROM parts p
+                                   WHERE p.remote_ref = d.remote_ref AND p.state = 'staged')
+                   AND (SELECT COALESCE(SUM(stored), 0) FROM (
+                            SELECT DISTINCT ref_offset,
+                                   len + (len + block_size - 1) / block_size * overhead AS stored
+                            FROM parts p
+                            WHERE p.remote_ref = d.remote_ref AND {ALIVE})
+                       ) BETWEEN 1 AND (d.len - 1) / 4"
+            ))?;
+            let rows = st.query_map(
+                rusqlite::named_params! { ":cut": self.deleted_before() },
+                |r| r.get(0),
+            )?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })?;
+        let damaged = lock(&self.inner.damaged_documents);
+        Ok(found
+            .into_iter()
+            .find(|r| !damaged.contains(r))
+            .map(RemoteRef))
+    }
+
+    /// Send the live members of `old` as a new document and point their rows at it. The bytes
+    /// are copied as stored, so this needs no key. The old rows stay as obsolete ones, which
+    /// keeps the old document for as long as a retained snapshot refers to it.
+    async fn compact(&self, old: &RemoteRef) -> Result<()> {
+        type Live = (u64, u64, u32, u64, u64, u64, Vec<u8>);
+        let members: Vec<Live> = self.inner.db.with(|c| {
+            let mut st = c.prepare(&format!(
+                "SELECT node, version, idx, ref_offset,
+                        len + (len + block_size - 1) / block_size * overhead, block_size, hash
+                 FROM parts p WHERE remote_ref = :old AND {ALIVE}
+                 GROUP BY ref_offset ORDER BY ref_offset"
+            ))?;
+            let args = rusqlite::named_params! { ":old": old.0, ":cut": self.deleted_before() };
+            let rows = st.query_map(args, |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get(2)?,
+                    r.get::<_, i64>(3)? as u64,
+                    r.get::<_, i64>(4)? as u64,
+                    r.get::<_, i64>(5)? as u64,
+                    r.get(6)?,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })?;
+        let Some(&(node, version, idx, .., block_size, _)) = members.first() else {
+            return Ok(());
+        };
+        let total: u64 = members.iter().map(|m| m.4).sum();
+        let _charge = match &self.inner.cfg.ram_budget {
+            Some(budget) => match budget.try_reserve_owned(total) {
+                Some(charge) => Some(charge),
+                None => return Ok(()),
+            },
+            None => None,
+        };
+        let mut data = Vec::new();
+        let mut moves = Vec::new();
+        for (.., from, len, _, hash) in &members {
+            let _permit = self
+                .inner
+                .remote
+                .acquire()
+                .await
+                .map_err(|_| CoreError::Cancelled)?;
+            let bytes = self.inner.storage.get_range(old, *from, *len).await?;
+            if blake3::hash(&bytes).as_bytes().as_slice() != hash.as_slice() {
+                return Err(CoreError::Integrity(format!(
+                    "a member of {old:?} failed verification"
+                )));
+            }
+            moves.push((*from, data.len() as u64));
+            data.extend_from_slice(&bytes);
+        }
+        let namespace = match self.inner.catalog.get(node) {
+            Ok(n) => upload_namespace(&self.inner.catalog, &n)?,
+            Err(CoreError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let upload_id = UploadId::new_random()?;
+        let len = data.len() as u64;
+        // journaled like a part send: reconciliation collects a document nobody heard about
+        let _live = LiveHold::new(&self.inner.live, upload_id);
+        self.inner.db.tx_durable(|c| {
+            c.execute(
+                "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset,
+                                             len, block_size, overhead, dispatched)
+                 VALUES (?1, ?1, ?2, ?3, ?4, 0, ?5, ?6, 0, 1)",
+                (
+                    upload_id.as_bytes().as_slice(),
+                    node as i64,
+                    version as i64,
+                    idx,
+                    len as i64,
+                    block_size as i64,
+                ),
+            )?;
+            Ok(())
+        })?;
+        let Some(_permits) = upload_permits(
+            &self.inner.upload_slots,
+            &self.inner.upload_bytes,
+            len,
+            &self.inner.quiesce,
+        )
+        .await?
+        else {
+            return Ok(());
+        };
+        let new = self
+            .inner
+            .storage
+            .put_part_with_id_to(namespace, upload_id, len, data.as_slice())
+            .await?;
+        self.inner.db.tx_durable(|c| {
+            let at = next_retention_timestamp_tx(c)?;
+            let mut moved = 0;
+            let cut = self.deleted_before();
+            let keep_old = format!(
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state,
+                                   block_size, block_hashes, overhead, obsolete_at,
+                                   seal_version, seal_node, content_hash, ref_offset)
+                 SELECT node, version, idx, offset, len, hash, remote_ref, 'obsolete',
+                        block_size, block_hashes, overhead, :at,
+                        seal_version, seal_node, content_hash, ref_offset
+                 FROM parts p WHERE remote_ref = :old AND ref_offset = :from AND {ALIVE}"
+            );
+            let repoint = format!(
+                "UPDATE parts AS p SET remote_ref = :new, ref_offset = :to
+                 WHERE remote_ref = :old AND ref_offset = :from AND {ALIVE}"
+            );
+            for &(from, to) in &moves {
+                let (from, to) = (from as i64, to as i64);
+                c.execute(
+                    &keep_old,
+                    rusqlite::named_params! { ":old": old.0, ":from": from, ":at": at, ":cut": cut },
+                )?;
+                moved += c.execute(
+                    &repoint,
+                    rusqlite::named_params! {
+                        ":old": old.0, ":from": from, ":new": new.0, ":to": to, ":cut": cut
+                    },
+                )?;
+            }
+            // the rows of deleted files no longer hold the old document
+            if moved > 0 {
+                c.execute(
+                    "UPDATE parts SET state = 'obsolete', obsolete_at = ?2
+                     WHERE remote_ref = ?1 AND state = 'live'",
+                    (&old.0, at),
+                )?;
+            }
+            // nothing left to point at it: the journal row stays and the document is collected
+            if moved > 0 {
+                c.execute(
+                    "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                    [upload_id.as_bytes().as_slice()],
+                )?;
+                c.execute(
+                    "INSERT OR IGNORE INTO bundle_documents(remote_ref, len) VALUES (?1, ?2)",
+                    (&new.0, len as i64),
+                )?;
+                c.execute(
+                    "DELETE FROM bundle_documents WHERE remote_ref = ?1
+                       AND NOT EXISTS (SELECT 1 FROM parts WHERE remote_ref = ?1 AND state = 'live')",
+                    [&old.0],
+                )?;
+            }
+            Ok(())
+        })
     }
 }

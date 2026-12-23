@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use telefs_core::crypto::create_key;
 use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
-use telefs_core::volume::{UploadOutcome, Volume};
+use telefs_core::volume::{UploadFileState, UploadOutcome, Volume};
 use tokio::io::AsyncRead;
 use tokio_util::sync::CancellationToken;
 
@@ -664,4 +664,247 @@ async fn eight_workers_gather_small_files_into_one_bundle() {
     }
     fx.vol.run_uploads(8).await.unwrap();
     assert_eq!(fx.storage.calls(Op::Put), 1);
+}
+
+/// The bundle buffer is part of the RAM write buffer: writers leave a share of it free, and a
+/// bundle is never larger than that share.
+#[tokio::test]
+async fn a_bundle_buffer_comes_out_of_the_ram_budget() {
+    let budget = telefs_core::cache::RamBudget::new(8 * MIB);
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.memory_staging = true;
+    cfg.staging_limit = Some(8 * MIB);
+    cfg.ram_budget = Some(budget.clone());
+    let mut fx = Fx::with_config(cfg);
+    fx.vol.set_bundle_limit(MIB);
+    assert_eq!(budget.staging_limit(), 7 * MIB, "writers leave an eighth");
+    let files: Vec<String> = (0..40).map(|i| format!("/f{i}")).collect();
+    for (i, path) in files.iter().enumerate() {
+        fx.put_file(path, &[i as u8; 64 << 10]).await;
+    }
+
+    fx.vol.run_uploads(1).await.unwrap();
+
+    let db = rusqlite::Connection::open(fx.root().join("catalog.db")).unwrap();
+    let largest: i64 = db
+        .query_row("SELECT MAX(ref_offset + len) FROM parts", [], |r| r.get(0))
+        .unwrap();
+    assert!(largest as u64 <= MIB, "a bundle of {largest} bytes");
+    assert!(fx.storage.calls(Op::Put) < 10);
+    assert_eq!(budget.used(), 0, "every charge is returned");
+    for (i, path) in files.iter().enumerate() {
+        assert_reads(&mut fx, &[(path.as_str(), i as u8, 64 << 10)]).await;
+    }
+
+    fx.vol.set_bundle_limit(0);
+    assert_eq!(budget.staging_limit(), 8 * MIB);
+}
+
+/// A full buffer of small files still goes out in bundles.
+#[tokio::test]
+async fn a_full_shared_ram_budget_still_bundles() {
+    let budget = telefs_core::cache::RamBudget::new(MIB);
+    let mut cfg = config(32 * MIB, 1 << 30);
+    cfg.memory_staging = true;
+    cfg.staging_limit = Some(MIB);
+    cfg.block_size = 4096;
+    cfg.ram_budget = Some(budget);
+    let fx = Fx::with_config(cfg);
+    fx.vol.set_bundle_limit(MIB);
+    for i in 0..600 {
+        let mut content = [7; 4096];
+        content[..2].copy_from_slice(&(i as u16).to_le_bytes());
+        fx.put_file(&format!("/f{i}"), &content).await;
+    }
+    let puts = fx.storage.calls(Op::Put);
+    assert!(
+        puts > 0 && puts <= 40,
+        "{puts} documents for 600 small files"
+    );
+}
+
+/// The window shows the files of a bundle as being sent, not as waiting.
+#[tokio::test]
+async fn files_in_a_bundle_show_as_being_sent_until_it_is_confirmed() {
+    let fx = bundling(&THREE).await;
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 1).await;
+
+    let sending = fx.vol.upload_progress(0).unwrap().0;
+    assert_eq!(sending.len(), 3);
+    for file in &sending {
+        assert_eq!(
+            (file.state, file.in_flight_parts, file.confirmed_parts),
+            (UploadFileState::Sending, 1, 0),
+            "{}",
+            file.path
+        );
+    }
+
+    fx.storage.open_gate(Op::Put);
+    uploading.await.unwrap().unwrap();
+    for file in fx.vol.upload_progress(0).unwrap().0 {
+        assert_eq!(
+            (file.in_flight_parts, file.confirmed_parts, file.bytes_sent),
+            (0, 1, file.size),
+            "{}",
+            file.path
+        );
+    }
+}
+
+/// Files still being copied in join the group instead of starting one each.
+#[tokio::test(start_paused = true)]
+async fn a_small_group_waits_briefly_for_more_files() {
+    let fx = bundling(&[("/a", 1, 100), ("/b", 2, 100)]).await;
+    fx.vol.set_bundle_wait(Duration::from_millis(200));
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await });
+    for (i, path) in ["/c", "/d", "/e"].into_iter().enumerate() {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        fx.put_file(path, &[3 + i as u8; 100]).await;
+    }
+    uploading.await.unwrap().unwrap();
+
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    assert_eq!(fx.vol.stats().unwrap().queue.pending_bytes, 0);
+}
+
+/// A steady stream of new files does not hold a group back for ever.
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_more_files_is_bounded() {
+    let fx = bundling(&[("/a", 1, 100), ("/b", 2, 100)]).await;
+    fx.vol.set_bundle_wait(Duration::from_millis(200));
+    let vol = fx.vol.clone();
+    let uploading = tokio::spawn(async move { vol.run_uploads(1).await });
+    for i in 0..40u8 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        fx.put_file(&format!("/s{i}"), &[i; 100]).await;
+    }
+    assert!(
+        fx.storage.calls(Op::Put) > 0,
+        "nothing was sent in 6 seconds"
+    );
+    uploading.await.unwrap().unwrap();
+}
+
+const EIGHT: [(&str, u8, usize); 8] = [
+    ("/a", 1, 1000),
+    ("/b", 2, 1000),
+    ("/c", 3, 1000),
+    ("/d", 4, 1000),
+    ("/e", 5, 1000),
+    ("/f", 6, 1000),
+    ("/g", 7, 1000),
+    ("/h", 8, 1000),
+];
+
+/// Delete `paths` and let the uploader collect what that frees.
+async fn delete_and_collect(fx: &Fx, paths: &[&str]) {
+    for path in paths {
+        fx.vol.delete(path).unwrap();
+    }
+    fx.vol.purge_tombstones().unwrap();
+    for _ in 0..3 {
+        fx.vol.process_deletions(10).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_mostly_dead_bundle_is_rewritten_with_its_survivors() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f", "/g"]).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 2, "the survivor was sent again");
+    assert_eq!(fx.storage.calls(Op::Delete), 1, "the old document is gone");
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
+#[tokio::test]
+async fn a_bundle_with_a_quarter_still_live_is_left_alone() {
+    let fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f"]).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    assert_eq!(fx.storage.calls(Op::Delete), 0);
+}
+
+/// A retained snapshot still points into the old document.
+#[tokio::test]
+async fn compaction_keeps_the_old_document_while_a_snapshot_needs_it() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    let dest = fx.dir.path().join("kept.db");
+    let taken = fx.vol.export_catalog(&dest).unwrap();
+    fx.vol.set_snapshot_floor(Some(taken)).unwrap();
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f", "/g"]).await;
+
+    assert_eq!(fx.storage.calls(Op::Delete), 0);
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
+#[tokio::test]
+async fn a_failed_or_damaged_compaction_changes_nothing_and_leaves_no_orphan() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    for path in ["/a", "/b", "/c", "/d", "/e", "/f", "/g"] {
+        fx.vol.delete(path).unwrap();
+    }
+    fx.vol.purge_tombstones().unwrap();
+
+    // a download that does not match its hash is not sent again
+    fx.storage.corrupt_next_gets(1);
+    fx.vol.process_deletions(10).await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    // that document is left alone until the next start
+    fx.reopen();
+    fx.vol.set_bundle_limit(MIB);
+
+    fx.storage.fail_next(Op::Put, 1, Fault::Transient);
+    fx.vol.process_deletions(10).await.unwrap();
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+
+    for _ in 0..3 {
+        fx.vol.process_deletions(10).await.unwrap();
+    }
+    assert_eq!(fx.storage.calls(Op::Delete), 1);
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
+/// The remote took the compacted document and the answer was lost.
+#[tokio::test]
+async fn a_compacted_document_nobody_heard_about_is_collected() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(LosesOneAnswer::default());
+    storage.lost.store(true, Ordering::SeqCst);
+    let vol = Volume::open(dir.path(), storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    for (path, byte, len) in EIGHT {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, &vec![byte; len]).await.unwrap();
+        vol.close(h).unwrap();
+    }
+    vol.run_uploads(1).await.unwrap();
+    for (path, ..) in &EIGHT[..7] {
+        vol.delete(path).unwrap();
+    }
+    vol.purge_tombstones().unwrap();
+
+    storage.lost.store(false, Ordering::SeqCst);
+    for _ in 0..4 {
+        vol.process_deletions(10).await.unwrap();
+    }
+
+    // two of the three documents are gone: the original and the one whose answer was lost
+    assert_eq!(storage.inner.calls(Op::Put), 3);
+    assert_eq!(storage.inner.calls(Op::Delete), 2);
+    let h = vol.open_file("/h").unwrap();
+    assert_eq!(vol.read(h, 0, 1000).await.unwrap(), vec![8; 1000]);
 }

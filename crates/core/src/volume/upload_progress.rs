@@ -83,12 +83,18 @@ impl<S: RemoteStorage> Volume<S> {
                                   WHERE a.node = j.node
                                     AND j.paused = 0
                                     AND a.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
-                                    AND a.publication_id = j.upload_id AND a.dispatched = 1), 0),
+                                    AND a.publication_id = j.upload_id AND a.dispatched = 1), 0)
+                          + (SELECT COUNT(*) FROM bundle_members b
+                             WHERE b.node = j.node AND j.state = 'uploading' AND j.paused = 0
+                               AND b.version = j.version + 1 AND b.publication_id = j.upload_id),
                         COALESCE((SELECT SUM(a.len) FROM upload_attempts a
                                   WHERE a.node = j.node
                                     AND j.paused = 0
                                     AND a.version = CASE WHEN j.state = 'remote_confirmed' THEN j.version ELSE j.version + 1 END
-                                    AND a.publication_id = j.upload_id AND a.dispatched = 1), 0),
+                                    AND a.publication_id = j.upload_id AND a.dispatched = 1), 0)
+                          + COALESCE((SELECT SUM(b.len) FROM bundle_members b
+                             WHERE b.node = j.node AND j.state = 'uploading' AND j.paused = 0
+                               AND b.version = j.version + 1 AND b.publication_id = j.upload_id), 0),
                         j.upload_id
                  FROM jobs j JOIN paths ON paths.node = j.node AND paths.parent = 1
                  ORDER BY CASE WHEN j.state = 'remote_confirmed' THEN 1 ELSE 0 END, j.updated_at DESC, j.node",
