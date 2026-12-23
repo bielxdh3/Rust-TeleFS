@@ -57,10 +57,16 @@ checked per member, so nothing else changes. The adapter already serves ranges.
 
 ## Compaction
 
-A bundle with one live file keeps the whole document. When less than a quarter of a bundle is live
-and no retained snapshot needs it, the idle uploader downloads the survivors, sends them in a new
-bundle and points their rows at it. This can ship after the first version: without it only remote
-space is wasted.
+A bundle with one live file keeps the whole document. When nothing is waiting to upload, one bundle
+of which less than a quarter is live is rewritten: the survivors are downloaded, verified, sent as a
+new document and their rows repointed. A deleted file's row stays `live` while another file shares
+its document, so compaction treats rows of files deleted longer than the purge grace as dead.
+
+The old rows stay on the old document as obsolete ones, so the existing snapshot floor keeps it for
+as long as a retained snapshot refers to it. The send is journaled as an upload attempt, so
+reconciliation collects a document whose answer was lost. Schema 26 records each shared document's
+size (`bundle_documents`), since it cannot be derived once dead rows are gone. Documents bundled
+before that are never rewritten.
 
 ## Encryption
 
@@ -104,7 +110,6 @@ The document name and size reveal how much was bundled, not the file names or bo
 
 - Off in the app. Four existing agent tests expect small files to be published one by one (upload
   concurrency, pause, retry after unmount), so turning it on needs a decision about them.
-- Compaction (step 4). A mostly dead bundle keeps its whole document.
 - Upload progress shows bundle members as queued until the document is confirmed.
 - Speed on a real account has not been measured.
 

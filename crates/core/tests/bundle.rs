@@ -789,3 +789,122 @@ async fn the_wait_for_more_files_is_bounded() {
     );
     uploading.await.unwrap().unwrap();
 }
+
+const EIGHT: [(&str, u8, usize); 8] = [
+    ("/a", 1, 1000),
+    ("/b", 2, 1000),
+    ("/c", 3, 1000),
+    ("/d", 4, 1000),
+    ("/e", 5, 1000),
+    ("/f", 6, 1000),
+    ("/g", 7, 1000),
+    ("/h", 8, 1000),
+];
+
+/// Delete `paths` and let the uploader collect what that frees.
+async fn delete_and_collect(fx: &Fx, paths: &[&str]) {
+    for path in paths {
+        fx.vol.delete(path).unwrap();
+    }
+    fx.vol.purge_tombstones().unwrap();
+    for _ in 0..3 {
+        fx.vol.process_deletions(10).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_mostly_dead_bundle_is_rewritten_with_its_survivors() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f", "/g"]).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 2, "the survivor was sent again");
+    assert_eq!(fx.storage.calls(Op::Delete), 1, "the old document is gone");
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
+#[tokio::test]
+async fn a_bundle_with_a_quarter_still_live_is_left_alone() {
+    let fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f"]).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    assert_eq!(fx.storage.calls(Op::Delete), 0);
+}
+
+/// A retained snapshot still points into the old document.
+#[tokio::test]
+async fn compaction_keeps_the_old_document_while_a_snapshot_needs_it() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    let dest = fx.dir.path().join("kept.db");
+    let taken = fx.vol.export_catalog(&dest).unwrap();
+    fx.vol.set_snapshot_floor(Some(taken)).unwrap();
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f", "/g"]).await;
+
+    assert_eq!(fx.storage.calls(Op::Delete), 0);
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
+#[tokio::test]
+async fn a_failed_or_damaged_compaction_changes_nothing_and_leaves_no_orphan() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    for path in ["/a", "/b", "/c", "/d", "/e", "/f", "/g"] {
+        fx.vol.delete(path).unwrap();
+    }
+    fx.vol.purge_tombstones().unwrap();
+
+    // a download that does not match its hash is not sent again
+    fx.storage.corrupt_next_gets(1);
+    fx.vol.process_deletions(10).await.unwrap();
+    assert_eq!(fx.storage.calls(Op::Put), 1);
+    // that document is left alone until the next start
+    fx.reopen();
+    fx.vol.set_bundle_limit(MIB);
+
+    fx.storage.fail_next(Op::Put, 1, Fault::Transient);
+    fx.vol.process_deletions(10).await.unwrap();
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+
+    for _ in 0..3 {
+        fx.vol.process_deletions(10).await.unwrap();
+    }
+    assert_eq!(fx.storage.calls(Op::Delete), 1);
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
+/// The remote took the compacted document and the answer was lost.
+#[tokio::test]
+async fn a_compacted_document_nobody_heard_about_is_collected() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(LosesOneAnswer::default());
+    storage.lost.store(true, Ordering::SeqCst);
+    let vol = Volume::open(dir.path(), storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    for (path, byte, len) in EIGHT {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, &vec![byte; len]).await.unwrap();
+        vol.close(h).unwrap();
+    }
+    vol.run_uploads(1).await.unwrap();
+    for (path, ..) in &EIGHT[..7] {
+        vol.delete(path).unwrap();
+    }
+    vol.purge_tombstones().unwrap();
+
+    storage.lost.store(false, Ordering::SeqCst);
+    for _ in 0..4 {
+        vol.process_deletions(10).await.unwrap();
+    }
+
+    // two of the three documents are gone: the original and the one whose answer was lost
+    assert_eq!(storage.inner.calls(Op::Put), 3);
+    assert_eq!(storage.inner.calls(Op::Delete), 2);
+    let h = vol.open_file("/h").unwrap();
+    assert_eq!(vol.read(h, 0, 1000).await.unwrap(), vec![8; 1000]);
+}
