@@ -47,6 +47,8 @@ pub enum SyncChange {
         name: String,
     },
     Delete,
+    /// From the PC `uid`: it has applied every change up to message `base`.
+    Ack,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -357,6 +359,10 @@ pub(super) fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncCont
 fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied, Option<NodeId>)> {
     const CONFLICT: (Applied, Option<NodeId>) = (Applied::Conflict, None);
     let uid = record.uid.as_str();
+    if record.change == SyncChange::Ack {
+        sync_gate::acked(c, uid, record.base)?;
+        return Ok((Applied::Done, None));
+    }
     let published: bool = c.query_row(
         "SELECT EXISTS (SELECT 1 FROM sync_nodes WHERE uid = ?1)",
         [uid],
@@ -474,7 +480,9 @@ fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied,
             }
             c.execute("DELETE FROM sync_nodes WHERE uid = ?1", [uid])?;
         }
+        SyncChange::Ack => {}
     }
+    sync_gate::seen(c, revision)?;
     Ok((Applied::Done, stale))
 }
 
@@ -533,6 +541,7 @@ impl<S: RemoteStorage> Volume<S> {
         let mut state = guard.as_ref().map(|g| lock(g));
         let stale = self.inner.db.tx_durable(|c| {
             let stale = sync_merge::merge(c, record, revision, from, me)?;
+            sync_gate::seen(c, revision)?;
             advance(c, revision)?;
             Ok(stale)
         })?;
@@ -574,6 +583,9 @@ impl<S: RemoteStorage> Volume<S> {
                 records.extend(change(c, row)?);
             }
             records.extend(dirs);
+            if records.is_empty() {
+                sync_gate::checkpoint(c)?;
+            }
             Ok(records)
         })
     }
@@ -624,8 +636,9 @@ impl<S: RemoteStorage> Volume<S> {
                 SyncChange::Delete => {
                     c.execute("DELETE FROM sync_nodes WHERE uid = ?1", [&record.uid])?;
                 }
+                SyncChange::Ack => return sync_gate::ack_sent(c, record.base),
             }
-            Ok(())
+            sync_gate::seen(c, revision)
         })
     }
 }

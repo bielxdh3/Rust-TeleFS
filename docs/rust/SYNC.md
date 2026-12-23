@@ -111,6 +111,7 @@ Each step ships on its own with tests, and does nothing for drives without sync.
    moved into each other at the same time, which each PC keeps as it had them.
 4. Channel log in the Telegram adapter: encode and seal records, send, read after a position.
    Done against the fake transport; reading history has not run against Telegram.
-5. Acks and the deletion gate.
+5. Acks and the deletion gate. Done: a PC records when it last had nothing to publish, and only
+   parts unused since before the last such moment every other PC has acked are deleted.
 6. Agent loop, joining a drive, device removal.
 7. Drive card status and conflict review.

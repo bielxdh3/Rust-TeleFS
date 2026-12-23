@@ -20,6 +20,7 @@ fn names(records: &[SyncRecord]) -> Vec<String> {
             }
             SyncChange::Move { name, .. } => format!("move {name}"),
             SyncChange::Delete => "delete".into(),
+            SyncChange::Ack => "ack".into(),
         })
         .collect()
 }

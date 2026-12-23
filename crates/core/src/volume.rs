@@ -214,6 +214,7 @@ mod import;
 mod reuse;
 mod spill;
 mod sync;
+mod sync_gate;
 mod sync_merge;
 mod upload_progress;
 pub use sync::{Applied, SyncChange, SyncContent, SyncPart, SyncRecord};
@@ -2328,7 +2329,7 @@ impl<S: RemoteStorage> Volume<S> {
         let todo: Vec<RemoteRef> = self.inner.db.with(|c| {
             let mut st = c.prepare(
                 "SELECT remote_ref FROM parts WHERE state = 'obsolete' AND attempts < 10
-                   AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)
+                   AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)
                  GROUP BY remote_ref ORDER BY MIN(id) LIMIT ?1",
             )?;
             let rows = st.query_map([limit as i64], |r| Ok(RemoteRef(r.get(0)?)))?;
@@ -2346,7 +2347,7 @@ impl<S: RemoteStorage> Volume<S> {
                     let snapshot_protected = c.query_row(
                         "SELECT EXISTS (
                              SELECT 1 FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'
-                               AND obsolete_at >= COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)
+                               AND obsolete_at >= COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)
                          )",
                         [&remote.0],
                         |r| r.get::<_, bool>(0),
@@ -2388,13 +2389,13 @@ impl<S: RemoteStorage> Volume<S> {
                 match &result {
                     Ok(()) => c.execute(
                         "DELETE FROM parts WHERE remote_ref = ?1 AND state = 'obsolete'
-                           AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)",
+                           AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)",
                         [&remote.0],
                     )?,
                     Err(_) => c.execute(
                         "UPDATE parts SET attempts = attempts + 1 WHERE remote_ref = ?1
                            AND state = 'obsolete' AND attempts < 10
-                           AND obsolete_at < COALESCE((SELECT value FROM meta WHERE key = 'snapshot_floor_ms'), 9223372036854775807)",
+                           AND obsolete_at < COALESCE((SELECT MIN(value) FROM meta WHERE key IN ('snapshot_floor_ms', 'sync_floor_ms')), 9223372036854775807)",
                         [&remote.0],
                     )?,
                 };

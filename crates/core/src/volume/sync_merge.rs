@@ -522,6 +522,8 @@ pub(super) fn merge(
             Cache::forget_tx(c, node.id)?;
             return Ok(Some(node.id));
         }
+        // never collides: `sync_apply` takes it
+        SyncChange::Ack => {}
     }
     Ok(None)
 }
