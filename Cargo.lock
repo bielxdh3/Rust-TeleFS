@@ -4204,6 +4204,7 @@ name = "telefs-telegram"
 version = "1.0.2"
 dependencies = [
  "blake3",
+ "futures-util",
  "getrandom 0.3.4",
  "grammers-client",
  "grammers-mtsender",
