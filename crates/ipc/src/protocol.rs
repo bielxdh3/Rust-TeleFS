@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub const PROTOCOL_VERSION: u16 = 2;
+/// How long the agent may spend asking for the latest release; a client waits a little longer.
+pub const UPDATE_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+/// How long the agent may spend preparing an update: release details, checksums and the
+/// installer download. A client waits a little longer, so the agent's answer reaches it.
+pub const UPDATE_PREPARE_BUDGET: std::time::Duration = std::time::Duration::from_secs(4 * 60);
 
 /// Longest accepted string field (paths, names, messages).
 pub const MAX_STRING: usize = 4096;
@@ -240,6 +245,12 @@ pub struct FolderChannelInfo {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RequestBody {
     Status,
+    /// Manually query the latest stable GitHub release for TeleFS.
+    CheckForUpdates,
+    /// Download and checksum the installer for a release already shown to the person.
+    PrepareUpdate {
+        version: String,
+    },
     ListDrives,
     AddDrive(AddDrive),
     RemoveDrive {
@@ -647,7 +658,16 @@ impl RequestBody {
                 }
             }
             ImportStatus { .. } | CancelImport { .. } => Ok(()),
+            PrepareUpdate { version } => {
+                s("version", version, 32)?;
+                if version.is_empty() {
+                    Err("A release version is required.".into())
+                } else {
+                    Ok(())
+                }
+            }
             Status
+            | CheckForUpdates
             | ListDrives
             | AuthStatus
             | AuthStartQr
@@ -734,6 +754,9 @@ pub struct DriveInfo {
     pub snapshot_interval_secs: u64,
     #[serde(default)]
     pub snapshot_daily_at: Option<u16>,
+    /// Unix milliseconds of the most recently published catalog snapshot, if known locally.
+    #[serde(default)]
+    pub last_snapshot_at_ms: Option<i64>,
     /// Mount point actually in use while mounted (`*:` resolves to a letter).
     pub mounted_at: Option<String>,
     pub last_error: Option<String>,
@@ -895,6 +918,23 @@ pub struct CacheInfo {
 pub struct SnapshotInfo {
     pub message_id: i32,
     pub size: u64,
+    /// Unix milliseconds when the catalog included in this snapshot was exported.
+    #[serde(default)]
+    pub published_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AvailableUpdate {
+    pub version: String,
+    pub release_notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub available: Option<AvailableUpdate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -926,6 +966,11 @@ pub enum ResponseBody {
     },
     Import(ImportInfo),
     Snapshot(SnapshotInfo),
+    UpdateCheck(UpdateInfo),
+    UpdatePrepared {
+        version: String,
+        installer_path: String,
+    },
     AvailableChats {
         chats: Vec<ChatInfo>,
     },
@@ -1347,6 +1392,7 @@ mod wire_tests {
             encrypted: true,
             snapshot_interval_secs: 900,
             snapshot_daily_at: None,
+            last_snapshot_at_ms: Some(1_700_000_000_000),
             mounted_at: Some("X:".into()),
             last_error: None,
         }
@@ -1364,6 +1410,28 @@ mod wire_tests {
         let json = serde_json::to_string(&body).unwrap();
         assert_eq!(json, r#"{"type":"cache_cleared","freed_bytes":42}"#);
         assert_eq!(serde_json::from_str::<ResponseBody>(&json).unwrap(), body);
+    }
+
+    #[test]
+    fn update_requests_round_trip_and_reject_an_oversized_version() {
+        let check = RequestBody::CheckForUpdates;
+        assert!(check.validate().is_ok());
+        let json = serde_json::to_string(&check).unwrap();
+        assert_eq!(serde_json::from_str::<RequestBody>(&json).unwrap(), check);
+
+        let prepare = RequestBody::PrepareUpdate {
+            version: "1.0.2".into(),
+        };
+        assert!(prepare.validate().is_ok());
+        let json = serde_json::to_string(&prepare).unwrap();
+        assert_eq!(serde_json::from_str::<RequestBody>(&json).unwrap(), prepare);
+        assert!(
+            RequestBody::PrepareUpdate {
+                version: "x".repeat(33),
+            }
+            .validate()
+            .is_err()
+        );
     }
 
     #[test]
@@ -1442,7 +1510,19 @@ mod wire_tests {
             ResponseBody::Snapshot(SnapshotInfo {
                 message_id: 4,
                 size: 5,
+                published_at_ms: 6,
             }),
+            ResponseBody::UpdateCheck(UpdateInfo {
+                current_version: "1.0.1".into(),
+                available: Some(AvailableUpdate {
+                    version: "1.0.2".into(),
+                    release_notes: "notes".into(),
+                }),
+            }),
+            ResponseBody::UpdatePrepared {
+                version: "1.0.2".into(),
+                installer_path: r"D:\Temp\TeleFS-Setup.exe".into(),
+            },
             ResponseBody::AvailableChats {
                 chats: vec![ChatInfo {
                     id: -7,

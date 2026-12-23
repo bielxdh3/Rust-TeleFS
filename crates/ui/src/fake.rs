@@ -21,6 +21,8 @@ pub struct FakeAgent {
     pub mount_delay: Duration,
     /// How long listing an imported chat's files takes (it walks the whole history).
     pub listing_delay: Duration,
+    /// How long checking for or preparing an update takes (both ask GitHub).
+    pub update_delay: Duration,
 }
 
 struct State {
@@ -67,6 +69,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
         encrypted,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
         snapshot_daily_at: None,
+        last_snapshot_at_ms: None,
         mounted_at: (state == DriveState::Mounted).then(|| mount_point.into()),
         last_error: None,
     }
@@ -79,6 +82,7 @@ impl FakeAgent {
             events: broadcast::channel(64).0,
             mount_delay: Duration::ZERO,
             listing_delay: Duration::ZERO,
+            update_delay: Duration::ZERO,
         }
     }
 
@@ -210,6 +214,17 @@ impl FakeAgent {
         let mut s = self.lock();
         let logged_in = s.auth == AuthInfo::LoggedIn;
         match body {
+            CheckForUpdates => Ok(ResponseBody::UpdateCheck(UpdateInfo {
+                current_version: env!("CARGO_PKG_VERSION").into(),
+                available: None,
+            })),
+            PrepareUpdate { version } => Ok(ResponseBody::UpdatePrepared {
+                version,
+                installer_path: std::env::temp_dir()
+                    .join("TeleFS-fake-verified-installer.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            }),
             Status => Ok(ResponseBody::Status(StatusInfo {
                 protocol: PROTOCOL_VERSION,
                 agent_version: "0.1.0 (fake)".into(),
@@ -265,6 +280,7 @@ impl FakeAgent {
                     encrypted: false,
                     snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
                     snapshot_daily_at: None,
+                    last_snapshot_at_ms: None,
                     mounted_at: None,
                     last_error: None,
                 };
@@ -513,6 +529,7 @@ impl FakeAgent {
                 Ok(ResponseBody::Snapshot(SnapshotInfo {
                     message_id: s.next_message,
                     size: 182_272,
+                    published_at_ms: unix_now().saturating_mul(1_000),
                 }))
             }
             RestoreCatalog { drive } => {
@@ -660,10 +677,19 @@ impl Handler for FakeAgent {
         if matches!(body, RequestBody::Mount { .. }) && !self.mount_delay.is_zero() {
             tokio::time::sleep(self.mount_delay).await;
         }
-        if matches!(body, RequestBody::ListImportedChatDocuments { .. })
-            && !self.listing_delay.is_zero()
+        if matches!(
+            body,
+            RequestBody::ListAvailableChats | RequestBody::ListImportedChatDocuments { .. }
+        ) && !self.listing_delay.is_zero()
         {
             tokio::time::sleep(self.listing_delay).await;
+        }
+        if matches!(
+            body,
+            RequestBody::CheckForUpdates | RequestBody::PrepareUpdate { .. }
+        ) && !self.update_delay.is_zero()
+        {
+            tokio::time::sleep(self.update_delay).await;
         }
         self.handle_now(body)
     }

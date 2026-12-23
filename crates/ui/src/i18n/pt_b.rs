@@ -1,7 +1,12 @@
 //! pt-BR translations, part 2 (settings, diagnostics, dialogs, forms, toasts, tray, first run).
 
 pub static PT_B: &[(&str, &str)] = &[
+    (
+        "A release version is required.",
+        "A versão da publicação é obrigatória.",
+    ),
     ("Settings", "Configurações"),
+    ("Agent log lines", "Linhas do log do agente"),
     (
         "Choose how TeleFS starts and how the window looks and behaves.",
         "Escolha como o TeleFS inicia e como a janela se parece e se comporta.",
@@ -12,6 +17,45 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Light", "Claro"),
     ("Dark", "Escuro"),
     ("Interface size", "Tamanho da interface"),
+    ("Software updates", "Atualizações do TeleFS"),
+    (
+        "Check for updates manually. TeleFS does not check in the background.",
+        "Verifique atualizações quando quiser. O TeleFS não procura em segundo plano.",
+    ),
+    ("Check for updates", "Verificar atualizações"),
+    ("Checking for updates…", "Verificando atualizações…"),
+    ("Current version: {}", "Versão atual: {}"),
+    (
+        "You're using the latest version.",
+        "Você está usando a versão mais recente.",
+    ),
+    ("Version {} is available.", "A versão {} está disponível."),
+    ("Release notes", "Notas da versão"),
+    ("Download and install", "Baixar e instalar"),
+    (
+        "Downloading and verifying the installer…",
+        "Baixando e verificando o instalador…",
+    ),
+    (
+        "Could not check for updates. Check your connection and try again.",
+        "Não foi possível verificar atualizações. Confira a conexão e tente de novo.",
+    ),
+    (
+        "Could not verify or download this installer. Check your connection and try again.",
+        "Não foi possível baixar ou verificar o instalador. Confira a conexão e tente de novo.",
+    ),
+    (
+        "The agent returned an update response that this window cannot use.",
+        "O agente enviou uma resposta de atualização que esta janela não reconhece.",
+    ),
+    (
+        "The prepared installer did not match the checked release.",
+        "O instalador preparado não corresponde à versão verificada.",
+    ),
+    (
+        "The agent returned an installer response that this window cannot use.",
+        "O agente enviou uma resposta de instalador que esta janela não reconhece.",
+    ),
     (
         "Windows display scaling is applied automatically; this slider adjusts the interface on top of it.",
         "A escala de tela do Windows é aplicada sozinha; este controle ajusta a interface por cima dela.",
@@ -112,7 +156,6 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Installed", "Instalado"),
     ("Missing", "Ausente"),
     ("Not checked", "Não verificado"),
-    ("Refresh system checks", "Atualizar as verificações"),
     (
         "Open WinFsp download page",
         "Abrir a página de download do WinFsp",
@@ -235,31 +278,54 @@ pub static PT_B: &[(&str, &str)] = &[
     ("New password", "Nova senha"),
     ("Confirm new password", "Confirmar a nova senha"),
     (
-        "Restore the newest remote catalog snapshot into {}?",
-        "Restaurar em {} o instantâneo de catálogo remoto mais recente?",
+        "Restore the latest backup of {}?",
+        "Restaurar o backup mais recente de {}?",
     ),
     (
-        "The drive must be stopped. This replaces the local catalog state; unconfirmed local files are preserved for recovery.",
-        "O drive precisa estar parado. Isto substitui o estado local do catálogo; arquivos locais não confirmados ficam guardados para recuperação.",
+        "This replaces the saved file list on this PC. Files waiting to upload are kept for recovery.",
+        "Isto substitui a lista de arquivos salva neste PC. Os arquivos que ainda vão ser enviados ficam guardados para recuperação.",
     ),
     ("Retry restore", "Tentar restaurar de novo"),
-    ("Restore catalog", "Restaurar o catálogo"),
+    ("Restore backup", "Restaurar o backup"),
+    ("Restore from a backup?", "Restaurar de um backup?"),
     (
-        "Route files inside one top-level folder to a Telegram channel you can access.",
-        "Direcione os arquivos de uma pasta de primeiro nível para um canal do Telegram que você acessa.",
+        "To restore the latest backup, {} must be unmounted first.",
+        "Para restaurar o backup mais recente, {} precisa ser desmontado primeiro.",
     ),
     (
-        "Top-level folder path",
-        "Caminho da pasta de primeiro nível",
+        "TeleFS will unmount the drive, then show the restore confirmation.",
+        "O TeleFS vai desmontar o drive e depois mostrar a confirmação da restauração.",
+    ),
+    ("Unmount before restore?", "Desmontar antes de restaurar?"),
+    ("Unmount drive", "Desmontar drive"),
+    (
+        "Drive unmounted. Review the restore details to continue.",
+        "Drive desmontado. Confira os detalhes da restauração para continuar.",
+    ),
+    (
+        "Unlock {} before restoring its backup.",
+        "Desbloqueie {} antes de restaurar o backup.",
+    ),
+    (
+        "Fix the issue with {} before restoring its backup.",
+        "Resolva o problema de {} antes de restaurar o backup.",
+    ),
+    (
+        "Choose a folder whose files should go to another Telegram channel, for example /Archive.",
+        "Escolha uma pasta cujos arquivos devem ir para outro canal do Telegram, por exemplo /Fotos.",
+    ),
+    (
+        "Folder to send to another channel",
+        "Pasta para enviar a outro canal",
     ),
     ("Unavailable channel {}", "Canal indisponível {}"),
     ("Drive primary channel", "Canal principal do drive"),
     ("Upload channel", "Canal de envio"),
     (
-        "Only broadcast channels are accepted. Choosing the primary channel removes this extra route.",
-        "Só canais de transmissão são aceitos. Escolher o canal principal remove esta rota extra.",
+        "Only broadcast channels are available. Choose the drive's main channel to send this folder there.",
+        "Só canais de transmissão estão disponíveis. Escolha o canal principal do drive para enviar esta pasta para lá.",
     ),
-    ("Save route", "Salvar a rota"),
+    ("Save destination", "Salvar destino"),
     (
         "Sign out of Telegram on this agent? You will need to authenticate again before mounting drives.",
         "Sair do Telegram neste agente? Você precisará entrar de novo antes de montar drives.",
@@ -359,8 +425,8 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Restore catalog?", "Restaurar o catálogo?"),
     (
-        "Route a folder to a channel",
-        "Direcionar uma pasta para um canal",
+        "Choose a channel for a folder",
+        "Escolher um canal para uma pasta",
     ),
     ("Sign out?", "Sair da conta?"),
     ("Stop the agent?", "Parar o agente?"),
@@ -393,6 +459,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Não quero iniciar com o Windows",
     ),
     ("Start with Windows", "Iniciar com o Windows"),
+    ("Sign in to Telegram", "Entre no Telegram"),
+    ("Step {} of 4: {} · {}", "Etapa {} de 4: {} · {}"),
+    ("Completed", "Concluída"),
+    ("Next", "Próxima"),
     (
         "TeleFS will start with Windows.",
         "O TeleFS vai iniciar com o Windows.",
@@ -504,8 +574,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "O intervalo dos instantâneos precisa ficar entre 5 minutos e 24 horas.",
     ),
     (
-        "Log into Telegram before changing folder routes.",
-        "Entre no Telegram antes de mudar as rotas de pastas.",
+        "Log into Telegram before changing folder destinations.",
+        "Entre no Telegram antes de mudar os destinos de pastas.",
     ),
     ("Could not {}: {}", "Não foi possível {}: {}"),
     (
@@ -530,12 +600,12 @@ pub static PT_B: &[(&str, &str)] = &[
         "Agenda dos instantâneos definida para {}.",
     ),
     (
-        "Catalog of {} saved to Telegram ({}).",
-        "Catálogo de {} salvo no Telegram ({}).",
+        "Automatic backup frequency set to {}.",
+        "Frequência do backup automático definida para {}.",
     ),
     (
-        "{} was restored from its latest snapshot.",
-        "{} foi restaurado a partir do último instantâneo.",
+        "{} was restored from its latest backup.",
+        "{} foi restaurado a partir do último backup.",
     ),
     (
         "The result of restoring {} is unknown. Check the drive before trying again.",
@@ -708,7 +778,7 @@ pub static PT_B: &[(&str, &str)] = &[
         "Could not query the scheduled task {}",
         "Não foi possível consultar a tarefa agendada {}",
     ),
-    ("Snapshot failed: {}", "Falha ao criar o instantâneo: {}"),
+    ("Backup failed: {}", "Falha no backup: {}"),
     ("QR sign-in failed: {}", "Falha no login por QR: {}"),
     (
         "Remote snapshot head {} changed; the local catalog was kept as a conflict copy at {}",

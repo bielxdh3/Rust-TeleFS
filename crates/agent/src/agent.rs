@@ -4,6 +4,7 @@
 //! lock serialize stateful operations for one drive or one login flow.
 
 use crate::config::Paths;
+use crate::distribution;
 use crate::drive::{
     DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes, load_drives,
     load_write_settings, local_data_dirs, new_drive_id, save_drives, volume_config,
@@ -2138,6 +2139,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn info(&self, d: &Drive<T>) -> DriveInfo {
         let rec = lock(&d.rec).clone();
+        let last_snapshot_at_ms = Ledger::load(&self.ledger_path(&rec.id))
+            .retained
+            .last()
+            .map(|(_, export_ms)| *export_ms);
         let run = d.run.lock().await;
         let restore_error = lock(&d.restore_error).clone();
         let state = if run.active() {
@@ -2157,6 +2162,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             encrypted: rec.encrypted,
             snapshot_interval_secs: rec.snapshot_interval_secs,
             snapshot_daily_at: rec.snapshot_daily_at,
+            last_snapshot_at_ms,
             mounted_at: run.mount_point(),
             last_error: run.last_error.clone().or(restore_error),
         }
@@ -3458,9 +3464,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 return Err(err(ErrorCode::Conflict, conflict.message()));
             }
         };
+        let published_at_ms = Ledger::load(&self.ledger_path(id))
+            .retained
+            .last()
+            .map_or(0, |(_, export_ms)| *export_ms);
         Ok(ResponseBody::Snapshot(SnapshotInfo {
             message_id: head.snapshot.msg,
             size: head.snapshot.len,
+            published_at_ms,
         }))
     }
 
@@ -3778,6 +3789,61 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
             .ok_or_else(|| err(ErrorCode::Conflict, "agent is shutting down"))?;
         use RequestBody::*;
         match body {
+            CheckForUpdates => {
+                let deadline = std::time::Instant::now() + UPDATE_CHECK_BUDGET;
+                let task =
+                    tokio::task::spawn_blocking(move || distribution::check_for_updates(deadline));
+                let update = tokio::time::timeout(UPDATE_CHECK_BUDGET, task)
+                    .await
+                    .map_err(|_| {
+                        err(
+                            ErrorCode::Internal,
+                            "Checking for updates took too long. Try again.".to_owned(),
+                        )
+                    })?
+                    .map_err(|error| err(ErrorCode::Internal, error.to_string()))?
+                    .map_err(|message| err(ErrorCode::Internal, message))?;
+                let info = match update {
+                    distribution::UpdateCheck::UpToDate { current_version } => UpdateInfo {
+                        current_version,
+                        available: None,
+                    },
+                    distribution::UpdateCheck::Available {
+                        current_version,
+                        latest_version,
+                        release_notes,
+                    } => UpdateInfo {
+                        current_version,
+                        available: Some(AvailableUpdate {
+                            version: latest_version,
+                            release_notes,
+                        }),
+                    },
+                };
+                Ok(ResponseBody::UpdateCheck(info))
+            }
+            PrepareUpdate { version } => {
+                let prepared_version = version.clone();
+                let deadline = std::time::Instant::now() + UPDATE_PREPARE_BUDGET;
+                let task = tokio::task::spawn_blocking(move || {
+                    distribution::prepare_update(&version, deadline)
+                });
+                // a blocking task cannot be cancelled: it checks the deadline before writing
+                let path = tokio::time::timeout(UPDATE_PREPARE_BUDGET, task)
+                    .await
+                    .map_err(|_| {
+                        err(
+                            ErrorCode::Internal,
+                            "Preparing the update took too long. Try again.".to_owned(),
+                        )
+                    })?
+                    .map_err(|error| err(ErrorCode::Internal, error.to_string()))?
+                    .map_err(|message| err(ErrorCode::Internal, message))?;
+                Ok(ResponseBody::UpdatePrepared {
+                    version: prepared_version,
+                    installer_path: path.to_string_lossy().into_owned(),
+                })
+            }
             Status => {
                 let all: Vec<_> = lock(&self.drives).values().cloned().collect();
                 let mut mounted = 0;

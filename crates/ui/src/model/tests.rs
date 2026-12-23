@@ -2,8 +2,9 @@ use super::*;
 use crate::backend::FakeBackend;
 use crate::forms::{GB, MountTarget};
 use telefs_ipc::protocol::{
-    CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind, DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions,
-    DriveTransfers, ErrorBody, FolderChannelInfo, ImportedChatInfo, WriteMode,
+    AvailableUpdate, CacheInfo, ChatDocumentInfo, ChatInfo, ChatKind,
+    DEFAULT_SNAPSHOT_INTERVAL_SECS, DriveOptions, DriveTransfers, ErrorBody, FolderChannelInfo,
+    ImportedChatInfo, UpdateInfo, WriteMode,
 };
 use telefs_ipc::protocol::{CacheRetention, RetentionUnit};
 
@@ -49,6 +50,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
         snapshot_daily_at: None,
+        last_snapshot_at_ms: None,
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
     }
@@ -1082,10 +1084,7 @@ fn notices_are_shown_and_stick_to_their_drive() {
 fn agent_notice_templates_are_localized_before_they_reach_toasts() {
     crate::i18n::set_lang(crate::i18n::Lang::PtBr);
     let notices = [
-        (
-            "snapshot failed: disk full",
-            "Falha ao criar o instantâneo: disk full",
-        ),
+        ("snapshot failed: disk full", "Falha no backup: disk full"),
         ("QR login: timed out", "Falha no login por QR: timed out"),
         (
             "remote snapshot head 7 changed; the local catalog was kept as a conflict copy at D:\\TeleFS\\drive",
@@ -1158,13 +1157,38 @@ fn snapshot_now_and_restore_with_confirmation() {
         Ok(ResponseBody::Snapshot(SnapshotInfo {
             message_id: 77,
             size: 2048,
+            published_at_ms: 1_700_000_000_000,
         })),
     );
     assert_eq!(r.m().snapshots["d1"].message_id, 77);
+    assert_eq!(
+        r.m().drive("d1").unwrap().last_snapshot_at_ms,
+        Some(1_700_000_000_000)
+    );
     assert!(!r.m().is_busy(&Busy::Snapshot("d1".into())));
-    // restoring replaces the local catalog: only on a stopped drive, only after a confirmation
+    // A mounted drive is unmounted first, then the separate restore confirmation is shown.
+    r.mark();
     r.act(Action::AskRestore("d1".into()));
-    assert_eq!(r.m().dialog, None);
+    assert!(matches!(
+        r.m().dialog,
+        Some(Dialog::UnmountBeforeRestore { ref drive, .. }) if drive == "d1"
+    ));
+    r.act(Action::ConfirmUnmountForRestore);
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::Unmount { drive: "d1".into() }]
+    );
+    let mut stopped_d1 = drive("d1", DriveState::Stopped);
+    stopped_d1.last_snapshot_at_ms = Some(1_700_000_000_000);
+    r.reply(
+        |b| matches!(b, RequestBody::Unmount { drive } if drive == "d1"),
+        Ok(ResponseBody::Drive(stopped_d1)),
+    );
+    assert!(matches!(
+        r.m().dialog,
+        Some(Dialog::Restore { ref drive, .. }) if drive == "d1"
+    ));
+    r.act(Action::CloseDialog);
     r.act(Action::AskRestore("d2".into()));
     assert!(matches!(r.m().dialog, Some(Dialog::Restore { .. })));
     r.mark();
@@ -1179,6 +1203,97 @@ fn snapshot_now_and_restore_with_confirmation() {
     );
     assert_eq!(r.m().dialog, None);
     assert_eq!(r.toast_texts().last().unwrap().0, ToastKind::Success);
+    assert!(
+        r.toast_texts()
+            .last()
+            .unwrap()
+            .1
+            .contains("was restored from its latest backup")
+    );
+}
+
+#[test]
+fn update_checks_are_manual_and_only_a_prepared_release_opens() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::Navigate(Page::Settings));
+    assert!(
+        r.take_sent().is_empty(),
+        "opening Settings must not check online"
+    );
+
+    r.act(Action::CheckForUpdates);
+    assert_eq!(r.take_sent(), vec![RequestBody::CheckForUpdates]);
+    r.reply(
+        |body| *body == RequestBody::CheckForUpdates,
+        Ok(ResponseBody::UpdateCheck(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: "Small fixes".into(),
+            }),
+        })),
+    );
+    assert_eq!(
+        r.m().update_info,
+        Some(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: "Small fixes".into(),
+            }),
+        })
+    );
+
+    r.act(Action::PrepareUpdate("1.0.2".into()));
+    assert_eq!(
+        r.take_sent(),
+        vec![RequestBody::PrepareUpdate {
+            version: "1.0.2".into(),
+        }]
+    );
+    r.reply(
+        |body| matches!(body, RequestBody::PrepareUpdate { .. }),
+        Ok(ResponseBody::UpdatePrepared {
+            version: "1.0.2".into(),
+            installer_path: r"D:\Temp\verified-setup.exe".into(),
+        }),
+    );
+    assert_eq!(
+        r.effects(),
+        vec![Effect::OpenPath(r"D:\Temp\verified-setup.exe".into())]
+    );
+}
+
+#[test]
+fn a_prepared_installer_for_a_different_release_is_not_opened() {
+    let mut r = Rig::logged_in(vec![]);
+    r.act(Action::CheckForUpdates);
+    r.take_sent();
+    r.reply(
+        |body| *body == RequestBody::CheckForUpdates,
+        Ok(ResponseBody::UpdateCheck(UpdateInfo {
+            current_version: "1.0.1".into(),
+            available: Some(AvailableUpdate {
+                version: "1.0.2".into(),
+                release_notes: String::new(),
+            }),
+        })),
+    );
+    r.act(Action::PrepareUpdate("1.0.2".into()));
+    r.take_sent();
+    r.reply(
+        |body| matches!(body, RequestBody::PrepareUpdate { .. }),
+        Ok(ResponseBody::UpdatePrepared {
+            version: "1.0.3".into(),
+            installer_path: r"D:\Temp\wrong-version.exe".into(),
+        }),
+    );
+
+    assert!(r.effects().is_empty());
+    assert_eq!(
+        r.m().update_error.as_deref(),
+        Some("The prepared installer did not match the checked release.")
+    );
 }
 
 #[test]
