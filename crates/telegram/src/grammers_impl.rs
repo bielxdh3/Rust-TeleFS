@@ -1820,6 +1820,44 @@ impl Transport for GrammersTransport {
             .collect())
     }
 
+    async fn history_after(&self, channel: ChannelRef, after: i32) -> TgResult<Vec<Message>> {
+        let mut found = Vec::new();
+        // pages go newest to oldest; 0 starts at the newest
+        let mut offset_id = 0;
+        loop {
+            let r = self
+                .client()
+                .invoke(&tl::functions::messages::GetHistory {
+                    peer: input_peer(channel),
+                    offset_id,
+                    offset_date: 0,
+                    add_offset: 0,
+                    limit: 100,
+                    max_id: 0,
+                    min_id: after,
+                    hash: 0,
+                })
+                .await
+                .map_err(map_err)?;
+            let page = messages_of(r);
+            let oldest = page
+                .iter()
+                .map(|message| match message {
+                    tl::enums::Message::Empty(m) => m.id,
+                    tl::enums::Message::Message(m) => m.id,
+                    tl::enums::Message::Service(m) => m.id,
+                })
+                .min();
+            found.extend(page.into_iter().filter_map(message_from));
+            match oldest {
+                Some(id) if id > after + 1 && (offset_id == 0 || id < offset_id) => offset_id = id,
+                _ => break,
+            }
+        }
+        found.sort_by_key(|message| message.id);
+        Ok(found)
+    }
+
     async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {
         self.client()
             .invoke(&tl::functions::channels::DeleteMessages {

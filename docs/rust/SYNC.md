@@ -94,7 +94,8 @@ conflict copies not yet dismissed).
 - A version without sync does not read the log and publishes its own head. Enabling sync must say
   that every PC has to be updated first, and a foreign head without a log position is still
   treated as a conflict.
-- Reading the log needs a channel history call that `Transport` does not have yet.
+- The log is read from the channel history, never from message search: search can show a later
+  record before an earlier one, which would then be skipped for good.
 - Two items that swapped names are published as two moves; applying them has to allow the
   intermediate clash.
 - A lost answer to a send can post a record twice. Records carry a random id; repeats are ignored.
@@ -109,6 +110,7 @@ Each step ships on its own with tests, and does nothing for drives without sync.
 3. Apply and merge rules, tested with two PCs over one in-memory channel. Done, except two folders
    moved into each other at the same time, which each PC keeps as it had them.
 4. Channel log in the Telegram adapter: encode and seal records, send, read after a position.
+   Done against the fake transport; reading history has not run against Telegram.
 5. Acks and the deletion gate.
 6. Agent loop, joining a drive, device removal.
 7. Drive card status and conflict review.

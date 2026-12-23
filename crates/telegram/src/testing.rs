@@ -1313,6 +1313,22 @@ impl Transport for FakeTransport {
             .collect())
     }
 
+    async fn history_after(&self, channel: ChannelRef, after: i32) -> TgResult<Vec<Message>> {
+        self.enter("history_after").await?;
+        let mut g = self.g();
+        let mut ids: Vec<i32> = g
+            .messages
+            .keys()
+            .filter(|(chat, id)| *chat == channel.id && *id > after)
+            .map(|(_, id)| *id)
+            .collect();
+        ids.sort_unstable();
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| Self::doc_for(&mut g, channel.id, id))
+            .collect())
+    }
+
     async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {
         self.enter("delete_messages").await?;
         let mut g = self.g();

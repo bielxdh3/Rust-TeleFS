@@ -303,6 +303,13 @@ pub trait Transport: Send + Sync + 'static {
         channel: ChannelRef,
         marker: &str,
     ) -> impl Future<Output = TgResult<Vec<Message>>> + Send;
+    /// Every message of the channel after message `after`, oldest first. It reads the history,
+    /// not the search index, which can show a later message before an earlier one.
+    fn history_after(
+        &self,
+        channel: ChannelRef,
+        after: i32,
+    ) -> impl Future<Output = TgResult<Vec<Message>>> + Send;
     fn delete_messages(
         &self,
         channel: ChannelRef,

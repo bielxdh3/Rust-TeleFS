@@ -5,7 +5,7 @@ use super::*;
 use crate::catalog::ROOT_ID;
 use crate::path::{name_key, validate_component};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SyncPart {
     pub idx: u32,
     pub offset: u64,
@@ -22,7 +22,7 @@ pub struct SyncPart {
     pub ref_offset: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SyncContent {
     /// Local version this content was published as; the receiver ignores it.
     pub version: u64,
@@ -30,7 +30,7 @@ pub struct SyncContent {
     pub parts: Vec<SyncPart>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SyncChange {
     /// A new item, or new content or attributes of a known one (`parent`/`name` then unused).
     Put {
@@ -49,7 +49,7 @@ pub enum SyncChange {
     Delete,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SyncRecord {
     pub uid: String,
     /// Revision of the last record this change was made on top of (0: a new item).
