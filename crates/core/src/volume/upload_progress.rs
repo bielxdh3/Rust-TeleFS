@@ -245,6 +245,11 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(changed)
     }
 
+    /// `(files only in RAM, of which wait for the user)`: what stopping now would lose.
+    pub fn ram_only_uploads(&self) -> Result<(u64, u64)> {
+        self.inner.queue.ram_only()
+    }
+
     /// Pause active upload jobs for every mounted file in this volume.
     pub fn pause_all_uploads(&self) -> Result<u64> {
         let nodes = self.inner.queue.pause_all()?;

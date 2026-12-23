@@ -223,6 +223,21 @@ impl Queue {
         })
     }
 
+    /// Unpublished files whose bytes exist only in RAM, and how many of those wait for the user
+    /// (paused, failed or unverified: no upload pass will ever pick them up).
+    pub(crate) fn ram_only(&self) -> Result<(u64, u64)> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(j.paused = 1 OR j.state IN ('failed', 'unverified')), 0)
+                 FROM upload_jobs j JOIN cache_entries e ON e.node = j.node
+                 WHERE e.dirty = 1 AND e.volatile = 1 AND j.state <> 'remote_confirmed'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )?)
+        })
+    }
+
     pub(crate) fn is_paused(&self, node: NodeId) -> Result<bool> {
         self.db.with(|c| {
             Ok(c.query_row(

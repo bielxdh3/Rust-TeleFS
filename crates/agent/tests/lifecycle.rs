@@ -5400,6 +5400,122 @@ async fn a_daily_sync_runs_at_its_time_and_catches_up_after_a_missed_one() {
     fx.agent.shutdown().await;
 }
 
+async fn set_pause(a: &Ag, drive: &str, volume: &Vol, path: &str, paused: bool) {
+    let file = volume
+        .upload_progress(0)
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|file| file.path == path)
+        .unwrap();
+    ok(
+        a,
+        RequestBody::SetUploadPaused {
+            drive: drive.into(),
+            path: file.path,
+            node: file.node,
+            publication_id: file.publication_id,
+            paused,
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_with_a_paused_ram_upload_stays_reachable_until_it_is_resumed() {
+    let fx = fixture_with_write_settings(
+        short_stop(),
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Paused RAM shutdown", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let data = vec![0x4b; 64 << 10];
+    write_file(&volume, "/paused.bin", &data).await;
+    set_pause(&fx.agent, &drive.id, &volume, "/paused.bin", true).await;
+
+    // A refused unmount leaves the drive mounted and its uploader running.
+    let refused = fx
+        .agent
+        .handle(RequestBody::Unmount {
+            drive: drive.id.clone(),
+        })
+        .await;
+    assert!(
+        matches!(&refused, Err(error) if error.message.contains("paused")),
+        "{refused:?}"
+    );
+    assert!(
+        volume.create("/still-mounted.bin").is_ok(),
+        "the drive must stay usable while a paused upload holds it"
+    );
+
+    let agent = fx.agent.clone();
+    let mut stopping = tokio::spawn(async move { agent.shutdown().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), &mut stopping)
+            .await
+            .is_err(),
+        "the agent must not exit while its RAM edits are unsaved"
+    );
+    release_uploads(&fx.transport);
+    // The window can still reach the agent, so the user can resume.
+    let mut admitted = false;
+    for _ in 0..100 {
+        if fx
+            .agent
+            .handle(RequestBody::UploadProgress {
+                drive: Some(drive.id.clone()),
+            })
+            .await
+            .is_ok()
+        {
+            admitted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(admitted, "shutdown closed the agent to the user");
+    set_pause(&fx.agent, &drive.id, &volume, "/paused.bin", false).await;
+
+    tokio::time::timeout(Duration::from_secs(20), stopping)
+        .await
+        .expect("the shutdown ends once the upload is resumed")
+        .unwrap();
+    assert!(remote_contains(&fx, &data));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_upload_saved_on_disk_does_not_hold_a_ram_buffer_shutdown() {
+    let fx = fixture_with_write_settings(
+        short_stop(),
+        r#"{"write_mode":"safer_power_loss","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Paused on disk", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/on-disk.bin", &vec![0x2f; 64 << 10]).await;
+    set_pause(&fx.agent, &drive.id, &volume, "/on-disk.bin", true).await;
+    fx.agent.shutdown().await;
+
+    std::fs::write(
+        fx.paths.ui_settings_file(),
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .unwrap();
+    let (restarted, _mounter) = build(&fx.paths, &fx.transport, short_stop());
+    restarted.start().await;
+    mount(&restarted, &drive.id).await;
+
+    tokio::time::timeout(Duration::from_secs(20), restarted.shutdown())
+        .await
+        .expect("data already on disk must not keep the agent alive");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_daily_sync_runs_once_when_the_local_hour_repeats() {
     use std::sync::atomic::AtomicI64;
@@ -5447,5 +5563,41 @@ async fn a_daily_sync_runs_once_when_the_local_hour_repeats() {
 
     time.0.store(101 * DAY + 5401, Ordering::SeqCst);
     eventually("the next day's run", || async { published() > ran }).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_that_fails_after_the_drive_left_is_retried_by_the_next_unmount() {
+    let fx = fixture_with_write_settings(
+        short_stop(),
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Failed after unmount", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let data = vec![0x58; 64 << 10];
+    write_file(&volume, "/failed.bin", &data).await;
+    let unmount = || {
+        fx.agent.handle(RequestBody::Unmount {
+            drive: drive.id.clone(),
+        })
+    };
+    assert!(unmount().await.is_err(), "the upload is still held");
+
+    fx.transport
+        .fail_next("send_document", 1, TgError::rpc(400, "MEDIA_INVALID", None));
+    release_uploads(&fx.transport);
+    eventually("the upload to fail for good", || async {
+        volume.stats().unwrap().queue.failed == 1
+    })
+    .await;
+
+    // the drive is already gone: nothing but another stop attempt can move this file
+    unmount()
+        .await
+        .expect("the next unmount retries the failed upload");
+    assert!(remote_contains(&fx, &data));
     fx.agent.shutdown().await;
 }

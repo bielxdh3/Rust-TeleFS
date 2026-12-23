@@ -178,6 +178,10 @@ impl RequestGate {
         lock(&self.state).closed = true;
     }
 
+    fn reopen(&self) {
+        lock(&self.state).closed = false;
+    }
+
     async fn drain(&self) {
         let mut changed = self.changed.subscribe();
         loop {
@@ -2276,6 +2280,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn stop_drive(d: &Arc<Drive<T>>, budget: Duration) -> Stop {
         let deadline = Instant::now() + budget;
         let mut run = d.run.lock().await;
+        // Checked before anything is torn down: the user needs the mounted drive and its uploader
+        // to resume, cancel or copy out what only they can move on.
+        if run.ram_buffer
+            && run.mount.is_some()
+            && let Some(vol) = run.volume.as_ref()
+            && !matches!(vol.ram_only_uploads(), Ok((_, 0)))
+        {
+            let message = "Paused or failed uploads exist only in memory. Resume or cancel the paused ones and copy failed files elsewhere, then retry unmount.".to_owned();
+            run.last_error = Some(message.clone());
+            return Stop::Blocked(message);
+        }
         if let Some(c) = run.cancel.take() {
             c.cancel();
         }
@@ -2327,6 +2342,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 // stop waits for the uploads within its budget and otherwise is refused. A drain still
                 // running at the deadline is cancelled, which requeues its jobs; it is kept and awaited
                 // by the next stop instead of being dropped mid-job (that would leave a job claimed).
+                // With the drive gone the user cannot reach a failed upload, so each stop retries it.
+                if let Err(e) = vol.retry_failed() {
+                    tracing::warn!("could not retry the failed uploads: {e}");
+                }
                 let budget = deadline.saturating_duration_since(Instant::now());
                 let token = CancellationToken::new();
                 let drain_vol = vol.clone();
@@ -2340,10 +2359,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     kept = Some(drain);
                 }
                 // Unknown is treated as unsaved: the stop must never drop edits it cannot see.
-                let unsaved = match vol.stats() {
-                    Ok(stats) => stats.queue.pending_bytes > 0 || stats.queue.failed_bytes > 0,
-                    Err(_) => true,
-                };
+                // Uploads already saved on disk wait there for the next start.
+                let unsaved = !matches!(vol.ram_only_uploads(), Ok((0, _)))
+                    || vol.persist_pending_writes_to_disk().is_err();
                 if let Some(drain) = kept {
                     run.tasks.push(drain);
                 }
@@ -2441,29 +2459,49 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     /// `shutdown_timeout` bounds each wait attempt; unlike manual unmount, process shutdown has no
     /// later caller to resume an in-progress stop, so it keeps waiting before returning.
     pub async fn shutdown(&self) {
-        self.request_gate.close();
         self.shutting_down.cancel();
-        self.request_gate.drain().await;
-        self.stop_qr().await;
-        let all: Vec<_> = lock(&self.drives).values().cloned().collect();
         let budget = self.timings.shutdown_timeout;
-        // Drives are independent: stop them in parallel, each within the full budget.
-        let mut set = tokio::task::JoinSet::new();
-        for d in all {
-            set.spawn(async move {
-                loop {
-                    match Self::stop_drive(&d, budget).await {
-                        Stop::Done { .. } => break,
-                        Stop::InProgress => tokio::time::sleep(Duration::from_millis(10)).await,
-                        Stop::Blocked(message) => {
-                            tracing::error!("{message}; keeping the agent alive and retrying");
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut told = BTreeSet::new();
+        loop {
+            self.request_gate.close();
+            self.request_gate.drain().await;
+            self.stop_qr().await;
+            let all: Vec<_> = lock(&self.drives).values().cloned().collect();
+            // Drives are independent: stop them in parallel, each within the full budget.
+            let mut set = tokio::task::JoinSet::new();
+            for d in all {
+                set.spawn(async move {
+                    loop {
+                        match Self::stop_drive(&d, budget).await {
+                            Stop::Done { .. } => break None,
+                            Stop::InProgress => tokio::time::sleep(Duration::from_millis(10)).await,
+                            Stop::Blocked(message) => {
+                                break Some((lock(&d.rec).id.clone(), message));
+                            }
                         }
                     }
+                });
+            }
+            let mut blocked = Vec::new();
+            while let Some(stopped) = set.join_next().await {
+                blocked.extend(stopped.ok().flatten());
+            }
+            if blocked.is_empty() {
+                break;
+            }
+            // Unsaved edits keep the agent alive, and the user must be able to act on them.
+            self.request_gate.reopen();
+            for (id, message) in blocked {
+                if told.insert(id.clone()) {
+                    tracing::error!("{message}; keeping the agent alive and retrying");
+                    self.emit(Event::Notice {
+                        drive: Some(id),
+                        message,
+                    });
                 }
-            });
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        while set.join_next().await.is_some() {}
         tracing::info!("agent stopped");
     }
 

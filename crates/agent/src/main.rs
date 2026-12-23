@@ -265,8 +265,9 @@ mod app {
                 () = stop.cancelled() => {}
                 _ = tokio::signal::ctrl_c() => {}
             }
-            serving.abort();
+            // The window stays able to connect while unsaved edits hold the shutdown.
             agent.shutdown().await;
+            serving.abort();
             // A session revoked by a sign-out in this run must stay wiped: writing it back here
             // would bring it to life again when the server could not be told about the sign-out.
             if !agent.may_save_session() {
