@@ -117,3 +117,81 @@ async fn an_encrypted_drive_refuses_a_record_it_cannot_trust() {
 
     assert!(reader.log.read_after(0).await.is_err());
 }
+
+async fn write(pc: &Pc, path: &str, data: &[u8]) {
+    let h = match pc.vol.open_file(path) {
+        Ok(h) => h,
+        Err(_) => pc.vol.create(path).unwrap(),
+    };
+    pc.vol.truncate(h, 0).await.unwrap();
+    pc.vol.write(h, 0, data).await.unwrap();
+    pc.vol.close(h).unwrap();
+}
+
+async fn read(pc: &Pc, path: &str) -> Vec<u8> {
+    let h = pc.vol.open_file(path).unwrap();
+    let size = pc.vol.fstat(h).unwrap().size as usize;
+    let data = pc.vol.read(h, 0, size).await.unwrap();
+    pc.vol.close(h).unwrap();
+    data
+}
+
+/// Upload what is pending, then run one sync cycle. Returns how many records moved.
+async fn cycle(pc: &Pc, name: &str) -> usize {
+    pc.vol.run_uploads(2).await.unwrap();
+    pc.log.sync_once(&pc.vol, name).await.unwrap()
+}
+
+async fn settle(a: &Pc, b: &Pc) {
+    for _ in 0..6 {
+        if cycle(a, "A").await + cycle(b, "B").await == 0 {
+            return;
+        }
+    }
+    panic!("the PCs never go quiet");
+}
+
+#[tokio::test]
+async fn two_pcs_converge_by_cycling_and_then_go_quiet() {
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let key = key();
+    let (a, b) = (pc(&t, channel, Some(&key)), pc(&t, channel, Some(&key)));
+    write(&a, "/f", b"shared").await;
+    settle(&a, &b).await;
+    assert_eq!(read(&b, "/f").await, b"shared");
+
+    write(&a, "/f", b"from a").await;
+    write(&b, "/f", b"from b").await;
+    settle(&a, &b).await;
+
+    for pc in [&a, &b] {
+        assert_eq!(read(pc, "/f").await, b"from a");
+        assert_eq!(read(pc, "/f (conflict from B)").await, b"from b");
+    }
+    let downloads = t.calls("get_file");
+    assert_eq!(cycle(&a, "A").await + cycle(&b, "B").await, 0);
+    assert_eq!(t.calls("get_file"), downloads, "nothing is read twice");
+}
+
+#[tokio::test]
+async fn a_replaced_part_leaves_the_channel_only_after_the_other_pc_has_acked() {
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let (a, b) = (pc(&t, channel, None), pc(&t, channel, None));
+    write(&a, "/f", b"first").await;
+    settle(&a, &b).await;
+    write(&a, "/f", b"second").await;
+    cycle(&a, "A").await;
+    a.vol.purge_tombstones().unwrap();
+    assert_eq!(
+        a.vol.process_deletions(100).await.unwrap(),
+        0,
+        "B still reads it"
+    );
+
+    settle(&a, &b).await;
+
+    assert_eq!(a.vol.process_deletions(100).await.unwrap(), 1);
+    assert_eq!(read(&b, "/f").await, b"second");
+}

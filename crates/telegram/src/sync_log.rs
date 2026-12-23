@@ -6,8 +6,9 @@ use crate::storage::{CAPTION_TAG, SnapshotReadError, TelegramStorage, upload_mar
 use crate::transport::Transport;
 use serde::{Deserialize, Serialize};
 use telefs_core::crypto::MasterKey;
+use telefs_core::error::CoreError;
 use telefs_core::storage::UploadId;
-use telefs_core::volume::SyncRecord;
+use telefs_core::volume::{SyncRecord, Volume};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -23,6 +24,14 @@ const KIND: &str = "sync";
 struct Document {
     from: String,
     record: SyncRecord,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum SyncError {
+    #[error(transparent)]
+    Log(#[from] SnapshotError),
+    #[error(transparent)]
+    Drive(#[from] CoreError),
 }
 
 pub struct SyncLog<T> {
@@ -55,6 +64,45 @@ impl<T: Transport> SyncLog<T> {
             .put_tagged_with_id(channel, KIND, document.len() as u64, &document[..], id)
             .await?;
         Ok(i64::from(message.id))
+    }
+
+    /// One pass of keeping `volume` in step: apply what the others posted, post what changed
+    /// here, then say how far this PC has read. Returns how many records moved (0: in step).
+    ///
+    /// `device` identifies this PC and must differ from every other PC's: records under its own
+    /// name are not applied.
+    pub async fn sync_once(
+        &self,
+        volume: &Volume<TelegramStorage<T>>,
+        device: &str,
+    ) -> Result<usize, SyncError> {
+        let mut moved = 0;
+        for entry in self.read_after(volume.sync_position()?).await? {
+            if entry.from == device {
+                volume.sync_skip(entry.revision)?;
+            } else {
+                volume.sync_merge(&entry.record, entry.revision, &entry.from, device)?;
+                moved += 1;
+            }
+        }
+        // a moved and rewritten file takes two passes; anything written meanwhile waits
+        for _ in 0..4 {
+            let pending = volume.sync_pending()?;
+            if pending.is_empty() {
+                break;
+            }
+            for record in pending {
+                let revision = self.publish(device, &record).await?;
+                volume.sync_sent(&record, revision)?;
+                moved += 1;
+            }
+        }
+        if let Some(ack) = volume.sync_ack(device)? {
+            let revision = self.publish(device, &ack).await?;
+            volume.sync_sent(&ack, revision)?;
+            moved += 1;
+        }
+        Ok(moved)
     }
 
     /// The revision of an already posted upload `id`, if the channel shows it.

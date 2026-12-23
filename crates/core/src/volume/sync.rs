@@ -555,7 +555,12 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(())
     }
 
-    /// The last record applied from another PC (0: none).
+    /// Message `revision` is this PC's own: read, with nothing to apply.
+    pub fn sync_skip(&self, revision: i64) -> Result<()> {
+        self.inner.db.tx(|c| advance(c, revision))
+    }
+
+    /// The last record read from the log (0: none).
     pub fn sync_position(&self) -> Result<i64> {
         self.inner.db.with(position)
     }
