@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use std::collections::BTreeMap;
-use telefs_core::volume::{SyncChange, SyncContent, SyncRecord, Volume};
+use telefs_core::volume::{Applied, SyncChange, SyncContent, SyncRecord, Volume};
 
 const PART: u64 = 1024;
 const NAMES: [&str; 2] = ["A", "B"];
@@ -308,7 +308,7 @@ async fn a_moved_file_survives_a_delete_in_either_order() {
 }
 
 #[tokio::test]
-async fn a_move_does_not_revive_a_deleted_file_without_its_parts() {
+async fn a_move_of_a_deleted_file_without_parts_is_consumed_before_later_records() {
     let mut pcs = shared().await;
     pcs.a.vol.delete("/f.txt").unwrap();
     assert_eq!(pcs.a.vol.purge_tombstones().unwrap(), 1);
@@ -321,18 +321,19 @@ async fn a_move_does_not_revive_a_deleted_file_without_its_parts() {
 
     pcs.b.rename("/f.txt", "/moved.txt", false).unwrap();
     pcs.publish(1).await;
-    let (from, record) = pcs.log.last().unwrap();
-    assert_eq!(*from, 1);
-    let revision = pcs.log.len() as i64;
+    write(&pcs.b, "/later.txt", "later").await;
+    pcs.publish(1).await;
+    pcs.receive(0);
 
-    assert!(pcs.a.vol.sync_merge(record, revision, "B", "A").is_err());
+    assert_eq!(pcs.a.vol.sync_position().unwrap(), pcs.log.len() as i64);
     assert!(pcs.a.vol.stat("/f.txt").is_err());
     assert!(pcs.a.vol.stat("/moved.txt").is_err());
-    assert!(pcs.a.vol.sync_position().unwrap() < revision);
+    let h = pcs.a.vol.open_file("/later.txt").unwrap();
+    assert_eq!(pcs.a.vol.read(h, 0, 5).await.unwrap(), b"later");
 }
 
 #[tokio::test]
-async fn an_edit_is_not_accepted_without_parts_covering_its_content() {
+async fn an_edit_with_incomplete_parts_is_consumed_without_losing_the_file() {
     let pcs = shared().await;
     let (_, mut edit) = pcs.log[0].clone();
     edit.base = 1;
@@ -345,10 +346,41 @@ async fn an_edit_is_not_accepted_without_parts_covering_its_content() {
         parts: Vec::new(),
     });
 
-    assert!(pcs.b.sync_apply(&edit, 2).is_err());
+    let invalid_revision = pcs.b.sync_position().unwrap() + 1;
+    assert_eq!(
+        pcs.b.sync_apply(&edit, invalid_revision).unwrap(),
+        Applied::Done
+    );
+    assert_eq!(pcs.b.sync_position().unwrap(), invalid_revision);
+
+    let parent = match &pcs.log[0].1.change {
+        SyncChange::Put { parent, .. } => parent.clone(),
+        _ => panic!("the initial file record is a Put"),
+    };
+    let later = SyncRecord {
+        uid: "unrelated-record".into(),
+        base: 0,
+        change: SyncChange::Put {
+            parent,
+            name: "later.txt".into(),
+            dir: false,
+            mtime_ms: 0,
+            ctime_ms: 0,
+            readonly: false,
+            content: Some(SyncContent {
+                version: 1,
+                size: 0,
+                parts: Vec::new(),
+            }),
+        },
+    };
+    assert_eq!(
+        pcs.b.sync_apply(&later, invalid_revision + 1).unwrap(),
+        Applied::Done
+    );
     let h = pcs.b.open_file("/f.txt").unwrap();
     assert_eq!(pcs.b.read(h, 0, 6).await.unwrap(), b"shared");
-    assert!(pcs.b.sync_position().unwrap() < 2);
+    assert!(pcs.b.stat("/later.txt").is_ok());
 }
 
 #[tokio::test]

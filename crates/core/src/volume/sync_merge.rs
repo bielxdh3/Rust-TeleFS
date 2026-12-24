@@ -547,9 +547,8 @@ pub(super) fn merge(
                 return Ok(None);
             }
             if deleted && !dir && !restore_parts(c, id as u64, version as u64, size as u64)? {
-                return Err(CoreError::Integrity(
-                    "deleted file parts do not cover its content".into(),
-                ));
+                // Collected parts cannot return, so leave the tombstone and consume this move.
+                return Ok(None);
             }
             let name = claim(c, folder, name, dir, &arrival, id as u64)?;
             c.execute(
