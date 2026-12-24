@@ -442,3 +442,18 @@ fn claiming_past_many_blocked_jobs_does_not_walk_them() {
     .unwrap();
     assert_eq!(claim().0, 4000);
 }
+
+#[test]
+fn an_upload_that_ends_late_leaves_a_held_job_held() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 1);
+    f.q.claim_next().unwrap();
+    f.q.mark_unverified(n).unwrap();
+    f.q.requeue(n).unwrap();
+    assert_eq!(f.state(n), JobState::Unverified);
+    let failed =
+        f.q.fail_attempt(n, &StorageError::transient("net"))
+            .unwrap();
+    assert_eq!(failed, JobState::Unverified);
+    assert_eq!(f.state(n), JobState::Unverified);
+}

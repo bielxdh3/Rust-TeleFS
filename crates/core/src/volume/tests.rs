@@ -1250,3 +1250,64 @@ fn an_upload_budget_over_the_semaphore_limit_is_clamped() {
     let bytes = UploadBytes::new(usize::MAX);
     assert!(bytes.weight(u64::MAX) as usize <= Semaphore::MAX_PERMITS);
 }
+
+// ---------- cancelled writes ----------
+
+/// The upload takes its snapshot between two chunks of a write, and the write is cancelled while
+/// that upload is still sending.
+#[tokio::test]
+async fn an_upload_that_started_mid_write_does_not_publish_it_once_cancelled() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.part_size = 2048;
+    fx.cfg.staging_limit = Some(4096);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &pattern(2048)).await.unwrap();
+    v.close(h).unwrap();
+    let h = v.open_file("/f").unwrap();
+    fx.storage.close_gate(Op::Put);
+
+    let token = CancellationToken::new();
+    let upload = Arc::new(Mutex::new(None));
+    {
+        let (v2, storage) = (v.clone(), fx.storage.clone());
+        let (token, upload) = (token.clone(), upload.clone());
+        once_at(&v, "make_room.decide", move || {
+            let v3 = v2.clone();
+            let running = spawn_op(async move {
+                v3.run_uploads(1).await.unwrap();
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while storage.calls(Op::Put) == 0 {
+                assert!(std::time::Instant::now() < deadline, "no upload started");
+                std::thread::yield_now();
+            }
+            *lock(&upload) = Some(running);
+            token.cancel();
+        });
+    }
+    let res = v.write_cancellable(h, 2048, &pattern(8192), &token).await;
+    assert_eq!(res.unwrap_err().kind(), ErrorKind::Cancelled);
+    v.close(h).unwrap();
+    fx.storage.open_gate(Op::Put);
+    let (thread, _done) = lock(&upload).take().expect("the writer waited for room");
+    thread.join().unwrap();
+    v.run_uploads(1).await.unwrap();
+
+    assert_eq!(v.stat("/f").unwrap().version, 0, "nothing published");
+    assert_eq!(v.unverified().unwrap().len(), 1);
+}
+
+/// An upload can finish before the cancelled writer gets to hold the file.
+#[tokio::test]
+async fn holding_a_write_that_an_upload_already_took_is_not_an_error() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("A");
+    put(&v, "/f", b"content").await;
+    upload_all(&v).await;
+    let id = v.stat("/f").unwrap().id;
+
+    v.hold_partial_write(id).unwrap();
+    assert!(v.unverified().unwrap().is_empty(), "nothing local to hold");
+}
