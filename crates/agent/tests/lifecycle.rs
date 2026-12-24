@@ -6524,11 +6524,26 @@ async fn an_upload_that_fails_after_the_drive_left_is_retried_by_the_next_unmoun
     })
     .await;
 
-    // the drive is already gone: nothing but another stop attempt can move this file
+    // The drive is already gone: nothing but another stop attempt can move this file. The retry is
+    // held past the stop budget, as a slow network or disk would: that stop is refused too, but it
+    // has queued the upload again, and the uploader it left running finishes it.
+    hold_uploads(&fx.transport);
+    assert!(unmount().await.is_err(), "the retry is still held");
+    assert_eq!(
+        volume.stats().unwrap().queue.failed,
+        0,
+        "the next unmount retries the failed upload"
+    );
+    release_uploads(&fx.transport);
+    eventually("the retried upload", || async {
+        remote_contains(&fx, &data)
+            && volume.stats().unwrap().queue.queued == 0
+            && volume.stats().unwrap().queue.uploading == 0
+    })
+    .await;
     unmount()
         .await
-        .expect("the next unmount retries the failed upload");
-    assert!(remote_contains(&fx, &data));
+        .expect("nothing is left that could refuse the unmount");
     fx.agent.shutdown().await;
 }
 
