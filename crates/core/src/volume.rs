@@ -1561,7 +1561,8 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
-        self.truncate_node(id, len, false, &self.inner.quiesce).await
+        self.truncate_node(id, len, false, &self.inner.quiesce)
+            .await
     }
 
     /// Like [`Volume::truncate`]; cancelling `token` ends it with `Cancelled` before the length
