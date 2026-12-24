@@ -49,7 +49,7 @@ Run on 2026-12-23 at `c28a03a` (this branch with the 1.2 fixes merged), Rust 1.1
 | 2. and 3. Android ARM64 build | Pass: test binaries built for core and Telegram (default features), `check` for Telegram without them |
 | 4. Fake suites on an Android 13 ARM64 phone | 695 passed, 1 failed, 1 ignored (debug build) |
 
-The one failure is `a_hung_chunk_upload_does_not_stop_a_large_ram_staged_write`: after the stalled chunks are retried, the debug build does not move 512 MiB within the test's 90 second bound on the phone. The same suite built with `--release` passes 15 of 15 on the same phone, so this is debug-build speed. No test or timeout was changed.
+The one failure, `a_hung_chunk_upload_does_not_stop_a_large_ram_staged_write`, was debug-build speed, not a stall: two hot paths ran unoptimised, BLAKE3 (C intrinsics on ARM) and the fake transport joining each part byte by byte. With both fixed, the 512 MiB write takes 59-67 s of the 90 s bound in a debug build on an ARM64 Android 13 phone (arm64 and armv7), the same as `--release` (64-67 s), and the suite passes 15 of 15 on both. About 50 s of that is the test hanging 200 chunk uploads on purpose.
 
 The three dead-code warnings of the `--no-default-features` build of `telefs-telegram` are fixed; `clippy --all-targets -- -D warnings` passes with and without default features.
 
