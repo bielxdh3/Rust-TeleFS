@@ -963,6 +963,8 @@ impl Model {
             }
             Incoming::Disconnected { reason } => {
                 self.connection = Connection::Offline { reason };
+                self.sync.clear();
+                self.sync_unchecked.clear();
                 let canceling: Vec<_> = self
                     .pending
                     .values()
@@ -2242,9 +2244,22 @@ impl Model {
             Some(x) => *x = d,
             None => self.drives.push(d),
         }
+        self.forget_stopped_sync();
         if self.mark_first_drive_created_if_needed() {
             self.save_prefs();
         }
+    }
+
+    /// Only a mounted drive is synced; anything else must not keep its last answer.
+    fn forget_stopped_sync(&mut self) {
+        let drives = &self.drives;
+        let mounted = |id: &DriveId| {
+            drives
+                .iter()
+                .any(|d| d.id == *id && d.state == DriveState::Mounted)
+        };
+        self.sync.retain(|id, _| mounted(id));
+        self.sync_unchecked.retain(mounted);
     }
 
     fn mark_first_drive_created_if_needed(&mut self) -> bool {
@@ -2278,6 +2293,8 @@ impl Model {
                     .retain(|busy| !matches!(busy, Busy::ChatDocuments(_)));
                 self.folder_channels.clear();
                 self.folder_mirroring.clear();
+                self.sync.clear();
+                self.sync_unchecked.clear();
                 self.conversation_filter.clear();
                 self.selected_import_chats.clear();
                 self.available_chats_loaded = false;
@@ -2427,6 +2444,7 @@ impl Model {
             }
             (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
                 self.drives = drives;
+                self.forget_stopped_sync();
                 if self.mark_first_drive_created_if_needed() {
                     self.save_prefs();
                 }

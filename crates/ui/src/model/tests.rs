@@ -2622,3 +2622,37 @@ fn turning_sync_on_does_not_count_the_check_made_while_it_was_off() {
     r.event(synced(true));
     assert!(!r.m().sync_unchecked.contains("d1"));
 }
+
+#[test]
+fn a_drive_that_stops_being_mounted_forgets_where_its_sync_stood() {
+    let mounted = || Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.event(Event::Drive(drive("d1", DriveState::Stopped)));
+    assert!(r.m().sync.is_empty(), "unmount");
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.incoming(Incoming::Disconnected {
+        reason: "pipe closed".into(),
+    });
+    assert!(r.m().sync.is_empty(), "agent gone");
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.event(Event::Auth(AuthInfo::LoggedOut));
+    assert!(r.m().sync.is_empty(), "sign out");
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.c.model.refresh();
+    r.c.pump();
+    r.reply(
+        |b| *b == RequestBody::ListDrives,
+        Ok(ResponseBody::Drives {
+            drives: vec![drive("d1", DriveState::Stopped)],
+        }),
+    );
+    assert!(r.m().sync.is_empty(), "drive list");
+}
