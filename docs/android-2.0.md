@@ -53,20 +53,33 @@ Do not model a SAF URI as a filesystem `Path`. `ContentResolver` may return a pi
 7. **Integrate background work and sync.** Choose the appropriate Android job API for each transfer type. Verify notification, metered-network policy, retry, pause/resume, and process-death behavior. Integrate only with the completed shared-drive sync protocol.
 8. **Run the compatibility gate.** Test the chosen Android versions and ABIs on an emulator and physical devices. Check migration from a desktop-created drive, simultaneous clients, conflicting edits, low memory/storage, permission revocation, and encrypted data recovery before calling the 2.0 app ready.
 
-## Decisions for the owner
+## Decisions
 
-This study deliberately leaves these product decisions open:
+Recorded on 2026-12-24. Where a decision differs from the study above, the decision wins.
 
-1. Is the first 2.0 app only a drive browser, or must other Android apps browse and open the drive through a `DocumentsProvider`?
-2. What are the minimum Android version, target SDK, supported device classes, and native ABIs?
-3. Should the UI be native Kotlin/Compose, a port of the current Rust UI, or another approach? Which Rust/Kotlin binding should the prototype compare?
-4. Which Telegram login flows are required at launch: QR, phone/code, 2FA, or a subset? How will Android app credentials be provisioned and protected?
-5. Which operations are writable in the first release, and what is the expected behavior when the phone is offline or two devices edit the same file?
-6. What should be the default read-cache and write-staging budgets, and may the user place cache data on removable or SAF-backed storage?
-7. Which transfers may continue after the user leaves the app? What notification, network-metering, pause, and cancellation behavior is acceptable?
-8. How should the app protect session data and catalog keys across device lock, Android backup/restore, uninstall, and device replacement?
-9. What is the distribution channel and signing/upgrade policy: Play Store, direct APK, or both?
-10. What devices, provider types, and real-account scenarios are required for the 2.0 acceptance gate?
+| # | Topic | Decision | State |
+| --- | --- | --- | --- |
+| 1 | Access from other apps | The drive is also exposed to other Android apps through a `DocumentsProvider`, in addition to the in-app browser | Pending final confirmation |
+| 2 | Devices | Floor is Android 10 (API 29), with the Galaxy A02 as the reference low-end device; it must also run on the Redmi Note 8. ABIs: `arm64-v8a` and `armeabi-v7a` | Android version provisional |
+| 3 | Interface | A rich, carefully designed interface, not the plain desktop look. A mockup is approved before any UI code. Kotlin/Compose with UniFFI is the working choice for the prototype | Decided; stack provisional |
+| 4 | Login | Same as the desktop app | Decided |
+| 5 | Writes in the first release | Upload, create folder, rename and delete; no in-place editing; offline reads only what is cached | Decided |
+| 6 | Budgets | 2 GB read cache and 128 MB RAM write buffer, in app-private storage | Decided; needs a low-end profile (below) |
+| 7 | Background transfers | Continue with a notification that offers pause and cancel, dismissible by the user where Android allows it | Decided |
+| 8 | Session and lock | Optional app lock with PIN or fingerprint, off by default. Session protected by Android Keystore and excluded from backup | Decided |
+| 9 | Distribution | APK on GitHub only, no Play Store | Decided |
+| 10 | Acceptance | Physical device plus emulator, test account, phone and desktop on one drive, network loss, process death, low space | Decided |
+
+### Consequences of the low-end floor
+
+- The Galaxy A02 runs a 32-bit userspace and has as little as 2 GB of RAM and 32 GB of storage. `armeabi-v7a` must build and be tested, and address space is limited.
+- The 2 GB cache and 128 MB buffer defaults should scale down with available RAM and free space on such devices. A measured upload with a 128 MB buffer peaked at about 158 MB of process memory on an arm64 phone, before any app UI.
+- Key derivation and hashing have not been measured on a 32-bit or low-end device.
+- The acceptance gate (10) needs a device or emulator at the floor, including a 32-bit one.
+
+### Notification limits
+
+Whether a user can swipe away the notification of a running transfer depends on the Android version and the job or service type used. This needs a check on each supported version.
 
 ## References
 

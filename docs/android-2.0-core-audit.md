@@ -53,17 +53,6 @@ The one failure is `a_hung_chunk_upload_does_not_stop_a_large_ram_staged_write`:
 
 The three dead-code warnings of the `--no-default-features` build of `telefs-telegram` are fixed; `clippy --all-targets -- -D warnings` passes with and without default features.
 
-## PENDING FOR OWNER
+## Decisions
 
-The study at `docs/android-2.0.md` leaves these ten decisions open:
-
-1. Is the app an in-app drive browser with import/export, or must other apps browse it through a `DocumentsProvider`?
-2. What are the minimum Android version, target SDK, supported device classes, and native ABIs?
-3. Which UI stack and Rust/Kotlin binding should the prototype compare?
-4. Which Telegram login flows are required, and how will Android app credentials be provisioned and protected?
-5. Which operations are writable at launch, and what should happen offline or during simultaneous edits?
-6. What are the default read-cache and write-staging budgets, and may cache data use removable or SAF-backed storage?
-7. Which transfers can continue after the app leaves the foreground, with what notification, metering, pause, and cancellation behavior?
-8. How should session data and catalog keys behave across device lock, backup/restore, uninstall, and device replacement?
-9. What distribution channel and signing/upgrade policy should be used?
-10. Which devices, provider types, and real-account scenarios define the 2.0 acceptance gate?
+The ten product decisions are recorded under "Decisions" in `docs/android-2.0.md`. The floor is Android 10 with both `arm64-v8a` and `armeabi-v7a`. Still open: final confirmation of the `DocumentsProvider` (decision 1).
