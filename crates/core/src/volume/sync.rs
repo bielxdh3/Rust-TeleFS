@@ -324,6 +324,7 @@ pub(super) fn inside(c: &Connection, mut folder: NodeId, id: NodeId) -> Result<b
 
 /// Point node `id` at another PC's parts, as its content version `version`.
 pub(super) fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncContent) -> Result<()> {
+    validate_sync_content(content)?;
     c.execute(
         "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
         (id as i64, next_retention_timestamp_tx(c)?),
@@ -358,6 +359,26 @@ pub(super) fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncCont
     Ok(())
 }
 
+fn validate_sync_content(content: &SyncContent) -> Result<()> {
+    let mut offset = 0u64;
+    for (idx, part) in content.parts.iter().enumerate() {
+        if part.idx as usize != idx || part.offset != offset || part.len == 0 {
+            return Err(CoreError::Integrity(
+                "sync parts do not cover the file".into(),
+            ));
+        }
+        offset = offset.checked_add(part.len).ok_or_else(|| {
+            CoreError::Integrity("sync parts exceed the supported file size".into())
+        })?;
+    }
+    if offset != content.size {
+        return Err(CoreError::Integrity(
+            "sync parts do not cover the file".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Every check comes before the first write. Returns the node whose cached bytes went stale.
 fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied, Option<NodeId>)> {
     const CONFLICT: (Applied, Option<NodeId>) = (Applied::Conflict, None);
@@ -373,6 +394,16 @@ fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied,
     }
     if record.change == SyncChange::Ack {
         sync_gate::acked(c, uid, record.base)?;
+        return Ok((Applied::Done, None));
+    }
+    if let SyncChange::Put {
+        content: Some(content),
+        ..
+    } = &record.change
+        && validate_sync_content(content).is_err()
+    {
+        // Unreadable remote content must not replace the local file or block later revisions.
+        sync_gate::seen(c, revision)?;
         return Ok((Applied::Done, None));
     }
     let published: bool = c.query_row(

@@ -333,6 +333,43 @@ fn create(
     mark(c, uid, PLACE, revision)
 }
 
+/// Restore the current file version after a tombstone only when its retained parts still cover
+/// the whole file. Parts removed by remote collection cannot be reconstructed from a Move.
+fn restore_parts(c: &Connection, id: NodeId, version: u64, size: u64) -> Result<bool> {
+    let parts = {
+        let mut st = c.prepare(
+            "SELECT offset, len FROM parts
+             WHERE node = ?1 AND version = ?2 AND state IN ('live', 'obsolete') ORDER BY idx",
+        )?;
+        st.query_map((id as i64, version as i64), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut end = 0u64;
+    for (offset, len) in parts {
+        if offset < 0 || len <= 0 || offset as u64 != end {
+            return Ok(false);
+        }
+        let Some(next) = end.checked_add(len as u64) else {
+            return Ok(false);
+        };
+        if next > size {
+            return Ok(false);
+        }
+        end = next;
+    }
+    if end != size {
+        return Ok(false);
+    }
+    c.execute(
+        "UPDATE parts SET state = 'live', obsolete_at = 0
+         WHERE node = ?1 AND version = ?2 AND state = 'obsolete'",
+        (id as i64, version as i64),
+    )?;
+    Ok(true)
+}
+
 /// This PC's own change to `uid` is the later one: its node and all it published since `base`
 /// become the conflict copy `copy`.
 fn step_aside(
@@ -493,19 +530,24 @@ pub(super) fn merge(
                 return Ok(None);
             }
             // a move of something deleted here brings it back
-            let found: Option<(i64, bool)> = c
+            let found: Option<(i64, bool, bool, i64, i64)> = c
                 .query_row(
-                    "SELECT id, kind = 0 FROM nodes WHERE uid = ?1 AND uid <> ''",
+                    "SELECT id, kind = 0, deleted = 1, version, size
+                     FROM nodes WHERE uid = ?1 AND uid <> ''",
                     [uid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((id, dir)) = found else {
+            let Some((id, dir, deleted, version, size)) = found else {
                 return Ok(None);
             };
             let folder = folder(c, parent)?;
             // shortcut: two folders moved into each other stay as each PC has them
             if inside(c, folder, id as u64)? {
+                return Ok(None);
+            }
+            if deleted && !dir && !restore_parts(c, id as u64, version as u64, size as u64)? {
+                // Collected parts cannot return, so leave the tombstone and consume this move.
                 return Ok(None);
             }
             let name = claim(c, folder, name, dir, &arrival, id as u64)?;

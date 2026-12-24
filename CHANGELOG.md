@@ -30,6 +30,8 @@
 - Concurrent thumbnail loading stays within the cache limit.
 - Shutting down during a new PC's first sync no longer puts its local files at risk.
 - A thumbnail that fails to save leaves no temporary file behind.
+- A file renamed on another PC after you deleted it comes back readable, or stays deleted if its content is gone.
+- A change from another PC that cannot be applied no longer stops sync.
 
 ## 1.1.0
 
