@@ -481,7 +481,11 @@ struct Drive<T: Transport> {
     rec: Mutex<DriveRecord>,
     routing: Arc<Mutex<RemoteRouting>>,
     run: tokio::sync::Mutex<Running<T>>,
-    /// Serializes sync toggles with stop transitions.
+    /// Serializes sync toggles with each other; a stop never takes it.
+    ///
+    /// Lock order: `lifecycle`, then `run`, then `publishing`; `sync_config` comes before `run`.
+    /// Never wait for `sync_config` or a send lease while holding `run`: a stop needs `run` to
+    /// cancel the send that would release them.
     sync_config: tokio::sync::Mutex<()>,
     /// Orders mount, remove, restore and encryption changes, which may wait for Telegram. Taken
     /// before `run`; stopping a drive and reporting on it do not need it.
@@ -2546,23 +2550,35 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let d = self.need_drive(id)?;
         let dir = self.paths.drive_dir(id);
         let file = sync_file(&dir);
-        let run = d.run.lock().await;
         let sync_change = d.sync_config.lock().await;
-        let gate = run.sync_send_gate.clone();
-        drop(run);
+        let deadline = Instant::now() + self.timings.shutdown_timeout;
         let was_on = sync_setting(&file).is_some_and(|(on, _)| on);
-        if !enabled && let Some(gate) = &gate {
-            gate.close();
-            if !gate.wait_idle(self.timings.shutdown_timeout).await {
-                if was_on {
-                    gate.open();
+        // The setting is saved under `run`, with no send admitted, so no mount or stop can fall
+        // between the two. The wait itself leaves `run` free.
+        let (run, gate) = loop {
+            let run = d.run.lock().await;
+            let gate = run.sync_send_gate.clone();
+            if !enabled && let Some(gate) = &gate {
+                gate.close();
+                if !gate.wait_idle(Duration::ZERO).await {
+                    drop(run);
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if gate.wait_idle(left).await {
+                        // a stop or remount may have replaced the gate meanwhile
+                        continue;
+                    }
+                    // not on a drive that is being torn down
+                    if was_on && d.run.lock().await.cancel.is_some() {
+                        gate.open();
+                    }
+                    return Err(err(
+                        ErrorCode::Conflict,
+                        "a sync message is still being sent; try disabling sync again",
+                    ));
                 }
-                return Err(err(
-                    ErrorCode::Conflict,
-                    "a sync message is still being sent; try disabling sync again",
-                ));
             }
-        }
+            break (run, gate);
+        };
         let device = sync_setting(&file).map_or_else(
             || {
                 let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".to_owned());
@@ -2586,6 +2602,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if enabled && let Some(gate) = &gate {
             gate.open();
         }
+        drop(run);
         drop(sync_change);
         Ok(ResponseBody::Drive(self.info(&d).await))
     }
@@ -3660,7 +3677,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn stop_drive(d: &Arc<Drive<T>>, budget: Duration) -> Stop {
         let deadline = Instant::now() + budget;
         let mut run = d.run.lock().await;
-        let _sync_config = d.sync_config.lock().await;
         // Checked before anything is torn down: the user needs the mounted drive and its uploader
         // to resume, cancel or copy out what only they can move on.
         if run.ram_buffer

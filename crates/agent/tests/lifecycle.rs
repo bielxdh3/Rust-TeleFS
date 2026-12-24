@@ -7933,6 +7933,76 @@ async fn disabling_sync_waits_for_an_in_flight_part_before_returning_success() {
     );
     fx.agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn disabling_sync_and_unmounting_cancel_a_held_sync_send() {
+    let fx = fixture(short_stop(), true).await;
+    let drive = add(&fx.agent, "sync stop", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/pending.txt", b"pending sync record").await;
+    volume.run_uploads(2).await.unwrap();
+    assert!(!volume.sync_pending().unwrap().is_empty());
+
+    let publishes_before = fx.transport.calls("send_document");
+    let (reached, release) = fx.transport.pause_next_call("save_file_part");
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    reached.notified().await;
+
+    let (disable_started, disable_started_rx) = tokio::sync::oneshot::channel();
+    let disable_agent = fx.agent.clone();
+    let disable_drive = drive.id.clone();
+    let disabling = tokio::spawn(async move {
+        let _ = disable_started.send(());
+        disable_agent
+            .handle(RequestBody::SetDriveSync {
+                drive: disable_drive,
+                enabled: false,
+            })
+            .await
+    });
+    disable_started_rx.await.unwrap();
+
+    let (unmount_started, unmount_started_rx) = tokio::sync::oneshot::channel();
+    let unmount_agent = fx.agent.clone();
+    let unmount_drive = drive.id.clone();
+    let unmounting = tokio::spawn(async move {
+        let _ = unmount_started.send(());
+        unmount_agent
+            .handle(RequestBody::Unmount {
+                drive: unmount_drive,
+            })
+            .await
+    });
+    unmount_started_rx.await.unwrap();
+
+    let disabled = disabling.await.unwrap();
+    release.notify_one();
+    let unmounted = unmounting.await.unwrap();
+    fx.agent.shutdown().await;
+
+    assert!(
+        disabled.is_ok(),
+        "unmount must cancel the held sync send so disabling sync can finish: {disabled:?}"
+    );
+    assert!(
+        unmounted.is_ok(),
+        "unmount must finish within its stop budget: {unmounted:?}"
+    );
+    assert_eq!(
+        fx.transport.calls("send_document"),
+        publishes_before,
+        "no sync document may start after sync-off succeeds"
+    );
+}
+
 async fn next_sync(
     events: &mut tokio::sync::broadcast::Receiver<Event>,
     wanted: impl Fn(&SyncStatus) -> bool,
