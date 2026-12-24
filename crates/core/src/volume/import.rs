@@ -151,7 +151,9 @@ impl<S: RemoteStorage> Volume<S> {
         };
         let id = node.id;
         let mut result = self.import_into(id, &file, &stamp, opts).await;
-        if created && result.is_ok() {
+        // an empty file publishes no parts; any other one lost its marker with its publication,
+        // so nothing that can fail comes after it
+        if created && stamp.len == 0 {
             result = result.and_then(|report| self.content_complete(id).map(|()| report));
         }
         if result.is_err() {
@@ -384,6 +386,10 @@ impl<S: RemoteStorage> Volume<S> {
                 ),
             )?;
             crate::catalog::set_size_tx(c, id, size)?;
+            c.execute(
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 2",
+                [id as i64],
+            )?;
             publish(c, id, node.version, size, nparts as u32)
         })?;
         drop(st);
