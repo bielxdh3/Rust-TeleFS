@@ -1118,17 +1118,35 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn create(&self, path: &str) -> Result<Handle> {
         self.require_writable()?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
-        if self.inner.catalog.in_remote_view(&parent)? {
+        self.create_under(&parent, &name)
+    }
+
+    /// [`Volume::create`] for callers that keep node ids instead of paths.
+    pub fn create_in(&self, parent: NodeId, name: &str) -> Result<Handle> {
+        self.require_writable()?;
+        self.create_under(&self.inner.catalog.get(parent)?, name)
+    }
+
+    fn create_under(&self, parent: &Node, name: &str) -> Result<Handle> {
+        if self.inner.catalog.in_remote_view(parent)? {
             return Err(CoreError::InvalidMove(
                 "cannot create a child in a read-only directory",
             ));
         }
-        let node = self.inner.catalog.create(parent.id, &name)?;
+        let node = self.inner.catalog.create(parent.id, name)?;
         Ok(self.new_handle(node.id))
     }
 
     pub fn open_file(&self, path: &str) -> Result<Handle> {
-        let node = self.resolve(path)?;
+        self.open_node(self.resolve(path)?)
+    }
+
+    /// [`Volume::open_file`] by node id: the id still names the file after a rename or move.
+    pub fn open_id(&self, id: NodeId) -> Result<Handle> {
+        self.open_node(self.inner.catalog.get(id)?)
+    }
+
+    fn open_node(&self, node: Node) -> Result<Handle> {
         if node.kind == NodeKind::Dir {
             return Err(CoreError::IsADirectory);
         }
