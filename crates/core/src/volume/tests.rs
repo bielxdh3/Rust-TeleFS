@@ -1242,3 +1242,11 @@ async fn a_same_length_corrupt_preview_block_is_refetched_from_remote() {
         "corrupt preview was refetched"
     );
 }
+
+/// 32-bit targets cap a semaphore at `usize::MAX >> 3` permits (about 512 MiB of bytes): a
+/// larger upload budget must be clamped, not panic when the volume opens.
+#[test]
+fn an_upload_budget_over_the_semaphore_limit_is_clamped() {
+    let bytes = UploadBytes::new(usize::MAX);
+    assert!(bytes.weight(u64::MAX) as usize <= Semaphore::MAX_PERMITS);
+}

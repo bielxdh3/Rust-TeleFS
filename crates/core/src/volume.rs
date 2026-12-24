@@ -601,6 +601,8 @@ pub(super) struct UploadBytes {
 
 impl UploadBytes {
     fn new(capacity: usize) -> Self {
+        // 32-bit targets allow fewer permits than a u32 counts.
+        let capacity = capacity.min(Semaphore::MAX_PERMITS);
         let capacity = u32::try_from(capacity).unwrap_or(u32::MAX).max(1);
         Self {
             permits: Semaphore::new(capacity as usize),
