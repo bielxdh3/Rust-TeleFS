@@ -87,10 +87,10 @@ impl<S: RemoteStorage> Volume<S> {
         (overhead, bs, ps)
     }
 
-    /// The error of a writer that stopped waiting for room: `Cancelled` once the volume is
-    /// quiesced (the caller is going away, so a full queue is not the answer), else `err`.
-    fn stopped_waiting(&self, err: CoreError) -> CoreError {
-        if self.inner.quiesce.is_cancelled() {
+    /// The error of a writer that stopped waiting for room: `Cancelled` once it is stopped (the
+    /// caller is going away, so a full queue is not the answer), else `err`.
+    fn stopped_waiting(err: CoreError, stop: &CancellationToken) -> CoreError {
+        if stop.is_cancelled() {
             CoreError::Cancelled
         } else {
             err
@@ -116,6 +116,7 @@ impl<S: RemoteStorage> Volume<S> {
         keep: &[u64],
         need: u64,
         ram_released: &mut Option<tokio::sync::watch::Receiver<u64>>,
+        stop: &CancellationToken,
     ) -> Result<Option<Spilled>> {
         if self.inner.cfg.memory_staging
             && self.inner.cache.ram_held_elsewhere(need)
@@ -123,14 +124,14 @@ impl<S: RemoteStorage> Volume<S> {
         {
             return tokio::select! {
                 biased;
-                () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+                () = stop.cancelled() => Err(CoreError::Cancelled),
                 changed = released.changed() => {
                     if changed.is_ok() { Ok(None) } else { Err(CoreError::NoSpace) }
                 }
-                spilled = self.spill_some(id, keep) => spilled.map(Some),
+                spilled = self.spill_some_until(id, keep, stop) => spilled.map(Some),
             };
         }
-        self.spill_some(id, keep).await.map(Some)
+        self.spill_some_until(id, keep, stop).await.map(Some)
     }
 
     /// The write queue is full: make room, or wait for the uploads to do so. Fails with
@@ -144,6 +145,7 @@ impl<S: RemoteStorage> Volume<S> {
         wait: &mut Backoff,
         keep: &[u64],
         refusal: Refusal,
+        stop: &CancellationToken,
     ) -> Result<()> {
         self.hook("make_room.decide");
         if self.inner.cfg.staging_limit.is_none() {
@@ -190,7 +192,7 @@ impl<S: RemoteStorage> Volume<S> {
         }
         // 3. send a complete part of this file
         match self
-            .spill_or_shared_release(id, keep, refusal.need, &mut ram_released)
+            .spill_or_shared_release(id, keep, refusal.need, &mut ram_released, stop)
             .await
         {
             Ok(None | Some(Spilled::Uploaded | Spilled::Superseded)) => return Ok(()),
@@ -205,7 +207,7 @@ impl<S: RemoteStorage> Volume<S> {
                 return if retry {
                     Ok(())
                 } else {
-                    Err(self.stopped_waiting(CoreError::Storage(e)))
+                    Err(Self::stopped_waiting(CoreError::Storage(e), stop))
                 };
             }
             Err(e) => return Err(e),
@@ -219,7 +221,7 @@ impl<S: RemoteStorage> Volume<S> {
                     continue;
                 }
                 match self
-                    .spill_or_shared_release(other, &[], refusal.need, &mut ram_released)
+                    .spill_or_shared_release(other, &[], refusal.need, &mut ram_released, stop)
                     .await
                 {
                     Ok(None | Some(Spilled::Uploaded | Spilled::Superseded)) => return Ok(()),
@@ -229,7 +231,7 @@ impl<S: RemoteStorage> Volume<S> {
                         return if retry {
                             Ok(())
                         } else {
-                            Err(self.stopped_waiting(CoreError::Storage(e)))
+                            Err(Self::stopped_waiting(CoreError::Storage(e), stop))
                         };
                     }
                     Err(CoreError::Storage(e)) => {
@@ -247,7 +249,7 @@ impl<S: RemoteStorage> Volume<S> {
         let mut q = self.inner.queue.stats()?;
         if self.inner.cfg.memory_staging && q.queued > 0 {
             let mut reports = Vec::new();
-            while let Some(batch) = self.process_batch(&self.inner.quiesce).await? {
+            while let Some(batch) = self.process_batch(stop).await? {
                 // Return the writer as soon as its retry can fit. Unrelated uploads are
                 // still queued for the uploader.
                 if self.reservation_fits(id, refusal)? {
@@ -281,7 +283,7 @@ impl<S: RemoteStorage> Volume<S> {
                 return if wait.retry().await {
                     Ok(())
                 } else {
-                    Err(self.stopped_waiting(CoreError::Cancelled))
+                    Err(Self::stopped_waiting(CoreError::Cancelled, stop))
                 };
             }
             q = self.inner.queue.stats()?;
@@ -289,7 +291,7 @@ impl<S: RemoteStorage> Volume<S> {
         // A paused file sends nothing more: its writer waits for the resume.
         if self.inner.queue.is_paused(id)? {
             tokio::select! {
-                () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                () = stop.cancelled() => return Err(CoreError::Cancelled),
                 () = tokio::time::sleep(Duration::from_millis(100)) => return Ok(()),
             }
         }
@@ -312,12 +314,12 @@ impl<S: RemoteStorage> Volume<S> {
                 if self.inner.cfg.memory_staging {
                     return tokio::select! {
                         biased;
-                        () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+                        () = stop.cancelled() => Err(CoreError::Cancelled),
                         changed = released.changed() => {
                             if changed.is_ok() { Ok(()) } else { Err(CoreError::NoSpace) }
                         }
                         keep_waiting = wait.retry() => {
-                            if keep_waiting { Ok(()) } else { Err(self.stopped_waiting(CoreError::NoSpace)) }
+                            if keep_waiting { Ok(()) } else { Err(Self::stopped_waiting(CoreError::NoSpace, stop)) }
                         }
                     };
                 }
@@ -327,7 +329,7 @@ impl<S: RemoteStorage> Volume<S> {
                         if changed.is_ok() { Ok(()) } else { Err(CoreError::NoSpace) }
                     }
                     keep_waiting = wait.wait() => {
-                        if keep_waiting { Ok(()) } else { Err(self.stopped_waiting(CoreError::NoSpace)) }
+                        if keep_waiting { Ok(()) } else { Err(Self::stopped_waiting(CoreError::NoSpace, stop)) }
                     }
                 };
             }
@@ -335,13 +337,13 @@ impl<S: RemoteStorage> Volume<S> {
                 return if wait.retry().await {
                     Ok(())
                 } else {
-                    Err(self.stopped_waiting(CoreError::NoSpace))
+                    Err(Self::stopped_waiting(CoreError::NoSpace, stop))
                 };
             }
             return if wait.wait().await {
                 Ok(())
             } else {
-                Err(self.stopped_waiting(CoreError::NoSpace))
+                Err(Self::stopped_waiting(CoreError::NoSpace, stop))
             };
         }
         if self.reservation_fits(id, refusal)? {
@@ -467,6 +469,16 @@ impl<S: RemoteStorage> Volume<S> {
     /// complete parts and return as soon as one is done (its blocks are then released). The parts
     /// in flight hold the node's upload lock together.
     pub(super) async fn spill_some(&self, id: NodeId, keep: &[u64]) -> Result<Spilled> {
+        self.spill_some_until(id, keep, &self.inner.quiesce).await
+    }
+
+    /// [`Volume::spill_some`], waiting only until `stop`.
+    async fn spill_some_until(
+        &self,
+        id: NodeId,
+        keep: &[u64],
+        stop: &CancellationToken,
+    ) -> Result<Spilled> {
         let window = self.spill_window(id);
         loop {
             let notified = window.done.notified();
@@ -475,12 +487,12 @@ impl<S: RemoteStorage> Volume<S> {
             // a part that finished meanwhile already made room
             let popped = lock(&window.state).results.pop_front();
             if let Some(r) = popped {
-                if r.1.is_ok() && !self.inner.quiesce.is_cancelled() {
-                    self.top_up_window(id, keep, &window).await?;
+                if r.1.is_ok() && !stop.is_cancelled() {
+                    self.top_up_window(id, keep, &window, stop).await?;
                 }
                 return self.fresh_result(id, r);
             }
-            self.top_up_window(id, keep, &window).await?;
+            self.top_up_window(id, keep, &window, stop).await?;
             let (popped, idle) = {
                 let mut state = lock(&window.state);
                 (state.results.pop_front(), state.in_flight.is_empty())
@@ -492,10 +504,10 @@ impl<S: RemoteStorage> Volume<S> {
                 return Ok(Spilled::Nothing);
             }
             // The parts in flight go on without this writer; the writer itself stops waiting
-            // for them once the volume is quiesced.
+            // for them once it is stopped.
             tokio::select! {
                 biased;
-                () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                () = stop.cancelled() => return Err(CoreError::Cancelled),
                 () = notified => {}
             }
         }
@@ -532,7 +544,7 @@ impl<S: RemoteStorage> Volume<S> {
         let window = self.spill_window(id);
         tokio::select! {
             biased;
-            started = self.top_up_window(id, &keep, &window) => started,
+            started = self.top_up_window(id, &keep, &window, &self.inner.quiesce) => started,
             () = std::future::ready(()) => Ok(()),
         }
     }
@@ -543,6 +555,7 @@ impl<S: RemoteStorage> Volume<S> {
         id: NodeId,
         keep: &[u64],
         window: &Arc<SpillWindow>,
+        stop: &CancellationToken,
     ) -> Result<()> {
         let held = window
             .lock
@@ -556,7 +569,7 @@ impl<S: RemoteStorage> Volume<S> {
                 let lock = self.upload_lock(id).lock_owned();
                 let guard = tokio::select! {
                     biased;
-                    () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                    () = stop.cancelled() => return Err(CoreError::Cancelled),
                     guard = lock => Arc::new(guard),
                 };
                 *window.lock.lock().unwrap_or_else(PoisonError::into_inner) =

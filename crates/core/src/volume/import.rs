@@ -241,7 +241,7 @@ impl<S: RemoteStorage> Volume<S> {
         if size == 0 {
             if node.size > 0 {
                 let h = self.new_handle(id);
-                let cut = self.truncate_node(id, 0, true).await;
+                let cut = self.truncate_node(id, 0, true, &self.inner.quiesce).await;
                 let _ = self.close(h);
                 cut?;
             }

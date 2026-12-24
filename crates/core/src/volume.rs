@@ -641,6 +641,32 @@ async fn upload_permits<'a>(
     Ok(Some((slot, byte_permit)))
 }
 
+fn ensure_running(stop: &CancellationToken) -> Result<()> {
+    if stop.is_cancelled() {
+        Err(CoreError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Run `operation`, which watches `stop`, and cancel `stop` once `token` is. The operation is not
+/// dropped: it unwinds by itself, so no claim or reservation is left behind.
+async fn stoppable<T>(
+    token: &CancellationToken,
+    stop: &CancellationToken,
+    operation: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        () = token.cancelled() => {
+            stop.cancel();
+            operation.await
+        }
+        result = &mut operation => result,
+    }
+}
+
 impl<S: RemoteStorage> Volume<S> {
     /// Open (or create) a volume in `root`, recovering interrupted uploads.
     pub fn open(root: &Path, storage: Arc<S>, cfg: VolumeConfig) -> Result<Self> {
@@ -1313,16 +1339,6 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.quiesce.cancel();
     }
 
-    /// Refuses a new write or truncate once the volume is quiesced (reads are refused by
-    /// [`Volume::read`], which also stops a read already waiting for the remote).
-    fn ensure_not_quiesced(&self) -> Result<()> {
-        if self.inner.quiesce.is_cancelled() {
-            Err(CoreError::Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-
     /// Before dirty bytes are written: durably record that the file now has data newer than
     /// its last fsync (once per flush cycle, so the cost is one commit per flush).
     fn note_unsynced(&self, id: NodeId, st: &mut NodeState) -> Result<()> {
@@ -1403,8 +1419,54 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
+        let stop = &self.inner.quiesce;
+        self.write_until(h, offset, data, stop, &mut 0).await
+    }
+
+    /// Like [`Volume::write`]; cancelling `token` ends this write with `Cancelled`, leaving other
+    /// operations alone. A write already applied in part (a RAM-backed one waiting for room) is
+    /// not published as it stands: the file is held as `unverified`, with the accepted bytes
+    /// kept, until [`Volume::resolve_unverified`] decides.
+    pub async fn write_cancellable(
+        &self,
+        h: Handle,
+        offset: u64,
+        data: &[u8],
+        token: &CancellationToken,
+    ) -> Result<()> {
+        let stop = self.inner.quiesce.child_token();
+        let mut applied = 0;
+        let write = self.write_until(h, offset, data, &stop, &mut applied);
+        let result = stoppable(token, &stop, write).await;
+        if token.is_cancelled() && result.is_err() {
+            if applied > 0 {
+                self.hold_partial_write(self.node_of(h)?)?;
+            }
+            return Err(CoreError::Cancelled);
+        }
+        result
+    }
+
+    /// Keep a half applied write from being published. The pending mark makes an upload that is
+    /// already running, and would queue the job again, hold it too.
+    fn hold_partial_write(&self, id: NodeId) -> Result<()> {
+        let guard = self.guard(id);
+        let _st = lock(&guard);
+        self.inner.cache.mark_write_pending(id)?;
+        self.inner.queue.mark_unverified(id)
+    }
+
+    /// [`Volume::write`] until `stop`; `applied` counts the bytes the file has taken.
+    async fn write_until(
+        &self,
+        h: Handle,
+        offset: u64,
+        data: &[u8],
+        stop: &CancellationToken,
+        applied: &mut usize,
+    ) -> Result<()> {
         self.require_writable()?;
-        self.ensure_not_quiesced()?;
+        ensure_running(stop)?;
         let id = self.node_of(h)?;
         offset
             .checked_add(data.len() as u64)
@@ -1415,16 +1477,16 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(()); // nothing to change: no download, no dirty data
         }
         let _writer = if self.inner.cfg.memory_staging {
-            Some(self.lock_writer(id).await?)
+            Some(self.lock_writer(id, stop).await?)
         } else {
             None
         };
-        let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
+        let mut wait = Backoff::new(self.inner.cfg.stall_timeout, stop.clone());
         let mut waiting_logged = false;
         let part_size = self.part_geometry().2.max(1);
-        let mut written = 0;
-        while written < data.len() {
-            self.ensure_not_quiesced()?;
+        while *applied < data.len() {
+            let written = *applied;
+            ensure_running(stop)?;
             wait.reset();
             let write_offset = offset + written as u64;
             let chunk_len = if self.inner.cfg.memory_staging {
@@ -1436,14 +1498,14 @@ impl<S: RemoteStorage> Volume<S> {
             let chunk_end = write_offset + chunk_len as u64;
             let chunk = &data[written..written + chunk_len];
             loop {
-                self.ensure_not_quiesced()?;
+                ensure_running(stop)?;
                 match self.write_step(id, write_offset, chunk_end, chunk)? {
                     Step::Done => break,
                     Step::Fetch {
                         blocks,
                         epoch,
                         keep,
-                    } => match self.fetch_blocks_or_quiesce(id, &blocks, epoch).await? {
+                    } => match self.fetch_blocks_until(id, &blocks, epoch, stop).await? {
                         Fetched::Done => {}
                         Fetched::Stale => tokio::task::yield_now().await,
                         Fetched::NoRoom { refusal } => {
@@ -1452,7 +1514,7 @@ impl<S: RemoteStorage> Volume<S> {
                                 waiting_logged = true;
                             }
                             let started = Instant::now();
-                            let result = self.make_room(id, &mut wait, &keep, refusal).await;
+                            let result = self.make_room(id, &mut wait, &keep, refusal, stop).await;
                             self.inner
                                 .write_buffer_stats
                                 .add_buffer_wait(started.elapsed());
@@ -1465,7 +1527,7 @@ impl<S: RemoteStorage> Volume<S> {
                             waiting_logged = true;
                         }
                         let started = Instant::now();
-                        let result = self.make_room(id, &mut wait, &keep, refusal).await;
+                        let result = self.make_room(id, &mut wait, &keep, refusal, stop).await;
                         self.inner
                             .write_buffer_stats
                             .add_buffer_wait(started.elapsed());
@@ -1473,23 +1535,24 @@ impl<S: RemoteStorage> Volume<S> {
                     }
                 }
             }
-            written += chunk_len;
+            *applied += chunk_len;
         }
         Ok(())
     }
 
-    /// [`Volume::fetch_blocks`], which a writer stops waiting for once the volume is quiesced: the
+    /// [`Volume::fetch_blocks`], which a writer stops waiting for once it is stopped: the
     /// remote read it waits for may never answer. Dropping it is safe, since each block becomes
     /// resident only after its bytes have arrived.
-    async fn fetch_blocks_or_quiesce(
+    async fn fetch_blocks_until(
         &self,
         id: NodeId,
         blocks: &[u64],
         epoch: u64,
+        stop: &CancellationToken,
     ) -> Result<Fetched> {
         tokio::select! {
             biased;
-            () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+            () = stop.cancelled() => Err(CoreError::Cancelled),
             fetched = self.fetch_blocks(id, blocks, epoch) => fetched,
         }
     }
@@ -1498,24 +1561,49 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
-        self.truncate_node(id, len, false).await
+        self.truncate_node(id, len, false, &self.inner.quiesce).await
+    }
+
+    /// Like [`Volume::truncate`]; cancelling `token` ends it with `Cancelled` before the length
+    /// changes, leaving other operations alone.
+    pub async fn truncate_cancellable(
+        &self,
+        h: Handle,
+        len: u64,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        self.require_writable()?;
+        let id = self.node_of(h)?;
+        let stop = self.inner.quiesce.child_token();
+        let truncate = self.truncate_node(id, len, false, &stop);
+        let result = stoppable(token, &stop, truncate).await;
+        match result {
+            Err(_) if token.is_cancelled() => Err(CoreError::Cancelled),
+            result => result,
+        }
     }
 
     /// `by_import` is set only by the import that replaces the file, which may cut it while
     /// writers are refused (F15).
-    async fn truncate_node(&self, id: NodeId, len: u64, by_import: bool) -> Result<()> {
-        self.ensure_not_quiesced()?;
+    async fn truncate_node(
+        &self,
+        id: NodeId,
+        len: u64,
+        by_import: bool,
+        stop: &CancellationToken,
+    ) -> Result<()> {
+        ensure_running(stop)?;
         if len > MAX_FILE_SIZE {
             return Err(CoreError::TooLarge);
         }
         let _writer = if !by_import && self.inner.cfg.memory_staging {
-            Some(self.lock_writer(id).await?)
+            Some(self.lock_writer(id, stop).await?)
         } else {
             None
         };
-        let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
+        let mut wait = Backoff::new(self.inner.cfg.stall_timeout, stop.clone());
         loop {
-            self.ensure_not_quiesced()?;
+            ensure_running(stop)?;
             match self.truncate_step(id, len, by_import)? {
                 Step::Done => return Ok(()),
                 Step::Fetch {
@@ -1524,13 +1612,13 @@ impl<S: RemoteStorage> Volume<S> {
                     keep,
                 } => {
                     if let Fetched::NoRoom { refusal } =
-                        self.fetch_blocks_or_quiesce(id, &blocks, epoch).await?
+                        self.fetch_blocks_until(id, &blocks, epoch, stop).await?
                     {
-                        self.make_room(id, &mut wait, &keep, refusal).await?;
+                        self.make_room(id, &mut wait, &keep, refusal, stop).await?;
                     }
                 }
                 Step::NeedSpace { keep, refusal } => {
-                    self.make_room(id, &mut wait, &keep, refusal).await?;
+                    self.make_room(id, &mut wait, &keep, refusal, stop).await?;
                 }
             }
         }
@@ -1589,11 +1677,15 @@ impl<S: RemoteStorage> Volume<S> {
         map.entry(id).or_default().clone()
     }
 
-    async fn lock_writer(&self, id: NodeId) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    async fn lock_writer(
+        &self,
+        id: NodeId,
+        stop: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         let lock = self.write_lock(id);
         tokio::select! {
             biased;
-            () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+            () = stop.cancelled() => Err(CoreError::Cancelled),
             guard = lock.lock_owned() => Ok(guard),
         }
     }
