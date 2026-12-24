@@ -1754,6 +1754,12 @@ impl<T: Transport> Running<T> {
         self.mount.is_some() || self.unmounting.is_some()
     }
 
+    /// A stop was refused or is unfinished after it ended the background work: nothing syncs,
+    /// backs up or mirrors until another unmount finishes it.
+    fn partly_unmounted(&self) -> bool {
+        self.volume.is_some() && self.cancel.is_none()
+    }
+
     fn mount_point(&self) -> Option<String> {
         match (&self.mount, &self.unmounting) {
             (Some(m), _) => Some(m.mount_point()),
@@ -2585,7 +2591,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             break (run, gate);
         };
         // A stop that was refused halfway has ended the sync task: nothing would sync or report.
-        if enabled && run.volume.is_some() && run.cancel.is_none() {
+        if enabled && run.partly_unmounted() {
             return Err(err(
                 ErrorCode::Conflict,
                 "the drive is partly unmounted; unmount again, mount it, then turn sync on",
@@ -2930,6 +2936,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             last_snapshot_at_ms,
             mounted_at: run.mount_point(),
             last_error: run.last_error.clone().or(restore_error),
+            partly_unmounted: run.partly_unmounted(),
         }
     }
 
@@ -3906,7 +3913,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn stop_all_drives(&self, action: &str) -> Result<(), ErrorBody> {
         let all: Vec<_> = lock(&self.drives).values().cloned().collect();
         for drive in all {
-            match Self::stop_drive(&drive, self.timings.shutdown_timeout).await {
+            let stop = Self::stop_drive(&drive, self.timings.shutdown_timeout).await;
+            if !matches!(stop, Stop::Done { .. }) {
+                self.emit_drive(&drive).await;
+            }
+            match stop {
                 Stop::Done { .. } => {}
                 Stop::InProgress => {
                     return Err(err(
@@ -3956,7 +3967,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             Stop::Done { .. } => break None,
                             Stop::InProgress => tokio::time::sleep(Duration::from_millis(10)).await,
                             Stop::Blocked(message) => {
-                                break Some((lock(&d.rec).id.clone(), message));
+                                break Some((d.clone(), message));
                             }
                         }
                     }
@@ -3972,8 +3983,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             // Unsaved edits keep the agent alive, and the user must be able to act on them.
             self.reset_auth_cancellation();
             self.request_gate.reopen();
-            for (id, message) in blocked {
+            for (d, message) in blocked {
+                let id = lock(&d.rec).id.clone();
                 if told.insert(id.clone()) {
+                    self.emit_drive(&d).await;
                     tracing::error!("{message}; keeping the agent alive and retrying");
                     self.emit(Event::Notice {
                         drive: Some(id),

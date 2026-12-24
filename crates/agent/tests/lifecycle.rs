@@ -8168,6 +8168,107 @@ async fn sync_cannot_be_turned_on_while_a_refused_unmount_has_stopped_the_drive(
     fx.agent.shutdown().await;
 }
 
+/// Regression: an unmount that was refused or did not finish has stopped the drive's background
+/// work, but the drive was still reported as mounted and healthy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_left_partly_unmounted_says_so_until_the_unmount_is_through() {
+    let fx = fixture(short_stop(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let unmount = || RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    assert!(!drive_info(&fx.agent).await.partly_unmounted);
+    fx.mounter
+        .set_unmount_delay("X:", Duration::from_millis(1500));
+    let mut events = fx.agent.subscribe();
+    fx.agent.handle(unmount()).await.expect_err("still held");
+
+    let told = next_drive(&mut events).await;
+    assert!(told.partly_unmounted, "{told:?}");
+    assert_eq!(told.state, DriveState::Mounted, "the mount is still live");
+    assert_eq!(told.mounted_at.as_deref(), Some("X:"));
+
+    fx.mounter.set_unmount_delay("X:", Duration::ZERO);
+    eventually("the unmount to finish", || async {
+        fx.agent.handle(unmount()).await.is_ok()
+    })
+    .await;
+    let done = drive_info(&fx.agent).await;
+    assert!(!done.partly_unmounted, "{done:?}");
+    assert_eq!(done.state, DriveState::Stopped);
+    mount(&fx.agent, &drive.id).await;
+    let back = drive_info(&fx.agent).await;
+    assert!(!back.partly_unmounted, "{back:?}");
+    assert_eq!(back.state, DriveState::Mounted);
+    fx.agent.shutdown().await;
+}
+
+/// Regression: an unmount blocked after the drive letter is gone (edits only in memory) has
+/// stopped the background work too, also when it is a sign-out that was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmount_blocked_late_leaves_the_drive_reported_as_partly_unmounted() {
+    let fx = fixture_with_write_settings(
+        Timings {
+            tick: Duration::from_secs(3600),
+            ..short_stop()
+        },
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Late block", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.bin", &[7; 4096]).await;
+
+    let mut events = fx.agent.subscribe();
+    let refused = fx
+        .agent
+        .handle(RequestBody::AuthLogout)
+        .await
+        .expect_err("the uploads are still held");
+    assert!(refused.message.contains("only in memory"), "{refused:?}");
+
+    let told = next_drive(&mut events).await;
+    assert!(told.partly_unmounted, "{told:?}");
+    assert_eq!(told.state, DriveState::Error);
+    assert_eq!(told.mounted_at, None);
+    assert_eq!(told.last_error.as_deref(), Some(refused.message.as_str()));
+
+    release_uploads(&fx.transport);
+    eventually("the unmount to finish", || async {
+        fx.agent
+            .handle(RequestBody::Unmount {
+                drive: drive.id.clone(),
+            })
+            .await
+            .is_ok()
+    })
+    .await;
+    assert!(!drive_info(&fx.agent).await.partly_unmounted);
+    fx.agent.shutdown().await;
+}
+
+async fn drive_info(agent: &Ag) -> DriveInfo {
+    match ok(agent, RequestBody::ListDrives).await {
+        ResponseBody::Drives { mut drives } => drives.remove(0),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn next_drive(events: &mut tokio::sync::broadcast::Receiver<Event>) -> DriveInfo {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Drive(info)) = events.recv().await {
+                return info;
+            }
+        }
+    })
+    .await
+    .expect("the drive's state is sent")
+}
+
 /// The setting the window saves turns grouping on for drives mounted afterwards.
 #[tokio::test]
 async fn the_saved_setting_groups_small_files_from_the_next_mount() {

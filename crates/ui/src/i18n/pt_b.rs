@@ -915,6 +915,11 @@ pub static PT_B: &[(&str, &str)] = &[
         "the drive is partly unmounted; unmount again, mount it, then turn sync on",
         "O drive está parcialmente desmontado; desmonte novamente, monte-o e então ative a sincronização",
     ),
+    ("Partly unmounted", "Parcialmente desmontado"),
+    (
+        "Syncing, backups and folder mirroring are stopped. Unmount this drive again to finish, then mount it.",
+        "Sincronização, backups e espelhamento de pastas estão parados. Desmonte este drive novamente para concluir e depois monte-o.",
+    ),
     (
         "a drive is still unmounting; retry shutdown after it finishes",
         "Um drive ainda está sendo desmontado; tente encerrar novamente depois que terminar",
