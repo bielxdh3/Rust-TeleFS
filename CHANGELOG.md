@@ -2,17 +2,37 @@
 
 ## 1.2.0
 
+- Sync-log batches are serialized per volume, and read cursors never move backwards.
+- Snapshot heads are accepted on synced drives only when their catalog is tied to a validated sync-log position.
 - Pause and resume one upload or all of them; a paused upload stays paused after a restart, keeps the parts already confirmed and lets a large part that is already being sent finish.
+- Cancelling an upload remains available while a large in-flight part finishes pausing.
+- Upload pause and resume controls return to the correct state after reconnecting.
 - Back up the file list once a day at a set time.
 - Limit the read cache by age as well as size, or set no size limit.
 - Files copied inside a drive reuse the parts already on Telegram instead of uploading them again.
 - Check for updates from the app; the downloaded installer is verified before it is offered.
 - Keep a drive in step between your PCs: off by default, switched on per drive.
+- Sync reports when remote changes could not be checked instead of showing the drive as up to date.
 - Live sync recovers a published record after a crash; long chat listings resume where they stopped.
+- Uploads continue while drive sync reads remote history.
 - Group small files into one upload (experimental, off by default).
 - Cancelling a copy returns sooner: large files start uploading before the write buffer fills.
 - The upload speed chart has a text description for screen readers.
-- Signing out no longer hangs when Telegram does not answer.
+- Signing out and shutting down cancel stalled authentication requests.
+- Folder mirroring creates a separate folder when a channel name matches an existing folder.
+- Concurrent upload writers recheck stale plans before sending parts, so completed parts are not resent.
+- A damaged preview cache is read again from Telegram instead of being served.
+- Sync conflict copies of very long names stay openable.
+- Unmounting stops a grouped upload in progress; it is reconciled on the next run.
+- Drive sync no longer confirms changes it has not read yet.
+- Truncating a file while it is being written no longer risks a crash.
+- Very long conflict names no longer stall sync, changing the write buffer size cannot crash a write, and the thumbnail index no longer grows with old versions.
+- A file imported or created on a new PC before its first sync is kept.
+- Concurrent thumbnail loading stays within the cache limit.
+- Shutting down during a new PC's first sync no longer puts its local files at risk.
+- A thumbnail that fails to save leaves no temporary file behind.
+- A file renamed on another PC after you deleted it comes back readable, or stays deleted if its content is gone.
+- A change from another PC that cannot be applied no longer stops sync.
 
 ## 1.1.0
 

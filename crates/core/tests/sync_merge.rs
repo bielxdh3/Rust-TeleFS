@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use std::collections::BTreeMap;
-use telefs_core::volume::{SyncRecord, Volume};
+use telefs_core::volume::{Applied, SyncChange, SyncContent, SyncRecord, Volume};
 
 const PART: u64 = 1024;
 const NAMES: [&str; 2] = ["A", "B"];
@@ -260,6 +260,26 @@ async fn a_folder_that_got_a_new_file_survives_its_delete() {
 }
 
 #[tokio::test]
+async fn conflict_copy_trims_a_truncated_extension_before_validating() {
+    let mut pcs = Pcs::new();
+    let name = format!("f.x{}y", " ".repeat(240));
+    let path = format!("/{name}");
+    write(&pcs.a.vol, &path, "from a").await;
+    write(&pcs.b, &path, "from b").await;
+
+    pcs.settle().await;
+
+    let expected = BTreeMap::from([
+        (path, Some("from a".to_owned())),
+        (
+            "/f (conflict from B).x".to_owned(),
+            Some("from b".to_owned()),
+        ),
+    ]);
+    assert_eq!(pcs.agreed_tree().await, expected);
+}
+
+#[tokio::test]
 async fn a_moved_file_survives_a_delete_in_either_order() {
     for mover in [0, 1] {
         let mut pcs = shared().await;
@@ -274,4 +294,117 @@ async fn a_moved_file_survives_a_delete_in_either_order() {
             "PC {mover} moved"
         );
     }
+
+    let mut pcs = shared().await;
+    pcs.a.vol.delete("/f.txt").unwrap();
+    assert_eq!(pcs.a.vol.purge_tombstones().unwrap(), 1);
+    pcs.b.rename("/f.txt", "/moved.txt", false).unwrap();
+    pcs.publish(1).await;
+    pcs.a.reopen_with_cold_cache();
+    pcs.receive(0);
+
+    let h = pcs.a.vol.open_file("/moved.txt").unwrap();
+    assert_eq!(pcs.a.vol.read(h, 0, 6).await.unwrap(), b"shared");
+}
+
+#[tokio::test]
+async fn a_move_of_a_deleted_file_without_parts_is_consumed_before_later_records() {
+    let mut pcs = shared().await;
+    pcs.a.vol.delete("/f.txt").unwrap();
+    assert_eq!(pcs.a.vol.purge_tombstones().unwrap(), 1);
+    let db = rusqlite::Connection::open(pcs.a.root().join("catalog.db")).unwrap();
+    db.execute(
+        "DELETE FROM parts WHERE node = (SELECT id FROM nodes WHERE name = 'f.txt' AND deleted = 1)",
+        [],
+    )
+    .unwrap();
+
+    pcs.b.rename("/f.txt", "/moved.txt", false).unwrap();
+    pcs.publish(1).await;
+    write(&pcs.b, "/later.txt", "later").await;
+    pcs.publish(1).await;
+    pcs.receive(0);
+
+    assert_eq!(pcs.a.vol.sync_position().unwrap(), pcs.log.len() as i64);
+    assert!(pcs.a.vol.stat("/f.txt").is_err());
+    assert!(pcs.a.vol.stat("/moved.txt").is_err());
+    let h = pcs.a.vol.open_file("/later.txt").unwrap();
+    assert_eq!(pcs.a.vol.read(h, 0, 5).await.unwrap(), b"later");
+}
+
+#[tokio::test]
+async fn an_edit_with_incomplete_parts_is_consumed_without_losing_the_file() {
+    let pcs = shared().await;
+    let (_, mut edit) = pcs.log[0].clone();
+    edit.base = 1;
+    let SyncChange::Put { content, .. } = &mut edit.change else {
+        panic!("the initial file record is a Put");
+    };
+    *content = Some(SyncContent {
+        version: 2,
+        size: 6,
+        parts: Vec::new(),
+    });
+
+    let invalid_revision = pcs.b.sync_position().unwrap() + 1;
+    assert_eq!(
+        pcs.b.sync_apply(&edit, invalid_revision).unwrap(),
+        Applied::Done
+    );
+    assert_eq!(pcs.b.sync_position().unwrap(), invalid_revision);
+
+    let parent = match &pcs.log[0].1.change {
+        SyncChange::Put { parent, .. } => parent.clone(),
+        _ => panic!("the initial file record is a Put"),
+    };
+    let later = SyncRecord {
+        uid: "unrelated-record".into(),
+        base: 0,
+        change: SyncChange::Put {
+            parent,
+            name: "later.txt".into(),
+            dir: false,
+            mtime_ms: 0,
+            ctime_ms: 0,
+            readonly: false,
+            content: Some(SyncContent {
+                version: 1,
+                size: 0,
+                parts: Vec::new(),
+            }),
+        },
+    };
+    assert_eq!(
+        pcs.b.sync_apply(&later, invalid_revision + 1).unwrap(),
+        Applied::Done
+    );
+    let h = pcs.b.open_file("/f.txt").unwrap();
+    assert_eq!(pcs.b.read(h, 0, 6).await.unwrap(), b"shared");
+    assert!(pcs.b.stat("/later.txt").is_ok());
+}
+
+#[tokio::test]
+async fn a_conflict_copy_of_a_near_limit_unicode_name_stays_openable() {
+    let mut pcs = Pcs::new();
+    let name = format!("{}.txt", "😀".repeat(125));
+    assert_eq!(name.encode_utf16().count(), 254);
+    let path = format!("/{name}");
+    write(&pcs.a.vol, &path, "shared").await;
+    pcs.settle().await;
+
+    write(&pcs.a.vol, &path, "from A").await;
+    pcs.publish(0).await;
+    write(&pcs.b, &path, "from B").await;
+    pcs.receive(1);
+
+    let conflict = pcs
+        .b
+        .list("/")
+        .unwrap()
+        .into_iter()
+        .find(|node| node.name.contains("(conflict from B)"))
+        .expect("the local edit is kept as a conflict copy");
+    assert!(conflict.name.encode_utf16().count() <= 255);
+    let h = pcs.b.open_file(&format!("/{}", conflict.name)).unwrap();
+    assert_eq!(pcs.b.read(h, 0, 6).await.unwrap(), b"from B");
 }

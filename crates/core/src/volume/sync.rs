@@ -259,8 +259,8 @@ fn position(c: &Connection) -> Result<i64> {
 
 fn advance(c: &Connection, revision: i64) -> Result<()> {
     c.execute(
-        "INSERT INTO meta(key, value) VALUES ('sync_position', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = ?1",
+        "INSERT INTO meta(key, value) VALUES ('sync_position', MAX(0, ?1))
+         ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
         [revision],
     )?;
     Ok(())
@@ -324,6 +324,7 @@ pub(super) fn inside(c: &Connection, mut folder: NodeId, id: NodeId) -> Result<b
 
 /// Point node `id` at another PC's parts, as its content version `version`.
 pub(super) fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncContent) -> Result<()> {
+    validate_sync_content(content)?;
     c.execute(
         "UPDATE parts SET state = 'obsolete', obsolete_at = ?2 WHERE node = ?1 AND state = 'live'",
         (id as i64, next_retention_timestamp_tx(c)?),
@@ -358,6 +359,26 @@ pub(super) fn adopt(c: &Connection, id: NodeId, version: u64, content: &SyncCont
     Ok(())
 }
 
+fn validate_sync_content(content: &SyncContent) -> Result<()> {
+    let mut offset = 0u64;
+    for (idx, part) in content.parts.iter().enumerate() {
+        if part.idx as usize != idx || part.offset != offset || part.len == 0 {
+            return Err(CoreError::Integrity(
+                "sync parts do not cover the file".into(),
+            ));
+        }
+        offset = offset.checked_add(part.len).ok_or_else(|| {
+            CoreError::Integrity("sync parts exceed the supported file size".into())
+        })?;
+    }
+    if offset != content.size {
+        return Err(CoreError::Integrity(
+            "sync parts do not cover the file".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Every check comes before the first write. Returns the node whose cached bytes went stale.
 fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied, Option<NodeId>)> {
     const CONFLICT: (Applied, Option<NodeId>) = (Applied::Conflict, None);
@@ -373,6 +394,16 @@ fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied,
     }
     if record.change == SyncChange::Ack {
         sync_gate::acked(c, uid, record.base)?;
+        return Ok((Applied::Done, None));
+    }
+    if let SyncChange::Put {
+        content: Some(content),
+        ..
+    } = &record.change
+        && validate_sync_content(content).is_err()
+    {
+        // Unreadable remote content must not replace the local file or block later revisions.
+        sync_gate::seen(c, revision)?;
         return Ok((Applied::Done, None));
     }
     let published: bool = c.query_row(
@@ -506,6 +537,11 @@ pub enum Applied {
 }
 
 impl<S: RemoteStorage> Volume<S> {
+    /// Serialize sync-log passes across every clone of this volume.
+    pub async fn sync_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.sync_lock.lock().await
+    }
+
     /// Apply a record another PC published as message `revision`. Records are applied in that
     /// order; one already applied is ignored.
     pub fn sync_apply(&self, record: &SyncRecord, revision: i64) -> Result<Applied> {
@@ -616,6 +652,19 @@ impl<S: RemoteStorage> Volume<S> {
     /// The last record read from the log (0: none).
     pub fn sync_position(&self) -> Result<i64> {
         self.inner.db.with(position)
+    }
+
+    /// The newest log record this PC has read or published.
+    pub fn sync_seen_position(&self) -> Result<i64> {
+        self.inner.db.with(|c| {
+            Ok(
+                c.query_row("SELECT value FROM meta WHERE key = 'sync_seen'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .unwrap_or(0),
+            )
+        })
     }
 
     /// What changed here since it was last published, in an order another PC can apply: deleted

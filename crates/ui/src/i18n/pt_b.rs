@@ -1111,6 +1111,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "Ligue primeiro aqui e depois no outro PC.",
     ),
     ("Up to date", "Em dia"),
+    (
+        "Could not check changes from other PCs",
+        "Não foi possível verificar alterações de outros PCs",
+    ),
     ("Changes still to send: {}", "Alterações a enviar: {}"),
     (
         "Conflicting copies to review: {}",

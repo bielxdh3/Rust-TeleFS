@@ -219,6 +219,9 @@ pub struct Head {
     pub seq: u64,
     pub time: i64,
     pub snapshot: SnapshotRef,
+    /// Last sync-log revision represented by the catalog, when the publisher could verify it.
+    #[serde(default)]
+    pub sync_position: Option<i64>,
     pub encrypted: bool,
     /// The previous head message and snapshot, kept as a fallback.
     pub prev: Option<(i32, SnapshotRef)>,
@@ -248,6 +251,7 @@ pub struct SnapshotStore<T> {
     storage: TelegramStorage<T>,
     key: Option<MasterKey>,
     key_envelope: Option<Vec<u8>>,
+    sync_position: Option<i64>,
     trusted_legacy_routing: Option<RemoteRouting>,
     clock: crate::auth::Clock,
 }
@@ -262,6 +266,7 @@ impl<T: Transport> SnapshotStore<T> {
             storage,
             key,
             key_envelope: None,
+            sync_position: None,
             trusted_legacy_routing: None,
             clock: crate::auth::system_clock(),
         }
@@ -276,6 +281,11 @@ impl<T: Transport> SnapshotStore<T> {
 
     pub fn with_key_envelope(mut self, key_envelope: Option<Vec<u8>>) -> Self {
         self.key_envelope = key_envelope;
+        self
+    }
+
+    pub fn with_sync_position(mut self, sync_position: Option<i64>) -> Self {
+        self.sync_position = sync_position;
         self
     }
 
@@ -400,6 +410,7 @@ impl<T: Transport> SnapshotStore<T> {
                 b3: hex(&b3),
                 taken_ms,
             },
+            sync_position: self.sync_position,
             encrypted: self.key.is_some(),
             prev: current.as_ref().map(|(id, h)| (*id, h.snapshot.clone())),
             routing: if self.key.is_some() {

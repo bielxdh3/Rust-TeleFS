@@ -88,6 +88,7 @@ struct Inner {
     inflight: HashMap<&'static str, u64>,
     max_inflight: HashMap<&'static str, u64>,
     create_channel_pause: Option<(Arc<Notify>, Arc<Notify>)>,
+    paused_calls: HashMap<&'static str, (Arc<Notify>, Arc<Notify>)>,
     gates: HashMap<&'static str, Arc<tokio::sync::watch::Sender<bool>>>,
     /// `(channel, message)` -> the data center its document moves to on the next lookup.
     dc_on_lookup: HashMap<(i64, i32), i32>,
@@ -246,6 +247,13 @@ impl FakeTransport {
     pub fn pause_next_create_channel(&self) -> (Arc<Notify>, Arc<Notify>) {
         let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         self.g().create_channel_pause = Some(gates.clone());
+        gates
+    }
+
+    /// Hold the next call of op until the test releases it, without a timer.
+    pub fn pause_next_call(&self, op: &'static str) -> (Arc<Notify>, Arc<Notify>) {
+        let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        self.g().paused_calls.insert(op, gates.clone());
         gates
     }
 
@@ -638,7 +646,7 @@ impl FakeTransport {
         if hang {
             std::future::pending::<()>().await;
         }
-        let (latency, fault, gate) = {
+        let (latency, fault, gate, pause) = {
             let mut g = self.g();
             *g.calls.entry(op).or_default() += 1;
             let now = {
@@ -650,10 +658,15 @@ impl FakeTransport {
             *m = (*m).max(now);
             let fault = g.faults.get_mut(op).and_then(VecDeque::pop_front);
             let gate = g.gates.get(op).map(|gate| gate.subscribe());
-            (g.latency, fault, gate)
+            let pause = g.paused_calls.remove(op);
+            (g.latency, fault, gate, pause)
         };
         // released however the call ends, including when it is dropped while it waits
         let _in_flight = InFlight { fake: self, op };
+        if let Some((reached, release)) = pause {
+            reached.notify_one();
+            release.notified().await;
+        }
         if let Some(mut gate) = gate {
             let _ = gate.wait_for(|open| *open).await;
         }

@@ -971,6 +971,7 @@ impl Model {
                 for key in canceling {
                     self.uploads.canceling.remove(&key);
                 }
+                self.uploads.pausing.clear();
                 self.restore_uncertain
                     .extend(self.pending.values().filter_map(|pending| {
                         if let Pending::Restore(id) = pending {
@@ -1085,6 +1086,7 @@ impl Model {
                         file.state,
                         UploadFileState::Queued
                             | UploadFileState::Sending
+                            | UploadFileState::Pausing
                             | UploadFileState::Paused
                     )
                 });

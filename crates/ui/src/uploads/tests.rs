@@ -1,6 +1,7 @@
 use super::*;
+use crate::backend::Incoming;
 use crate::i18n::{Lang, set_lang};
-use crate::model::{Action, Connection, Model};
+use crate::model::{Action, Connection, Model, Page};
 use crate::settings::UiPrefs;
 use egui::{accesskit::Role, vec2};
 use egui_kittest::{
@@ -10,8 +11,8 @@ use egui_kittest::{
 use std::cell::RefCell;
 use std::rc::Rc;
 use telefs_ipc::protocol::{
-    DriveUploadProgress, TransferInfo, UploadFileProgress, UploadFileState, UploadThroughputSample,
-    WriteMode,
+    DriveUploadProgress, ResponseBody, TransferInfo, UploadFileProgress, UploadFileState,
+    UploadThroughputSample, WriteMode,
 };
 
 const MINUTE_MS: i64 = 60_000;
@@ -1754,6 +1755,67 @@ fn canceling_a_paused_upload_sends_the_exact_ipc_request() {
 }
 
 #[test]
+fn clicking_cancel_during_pausing_sends_the_selected_publication() {
+    let publication_id = [0x2A; 16];
+    let mut state = sample_state();
+    let upload = state.files.get_mut(&("d1".into(), 7)).unwrap();
+    upload.state = UploadFileState::Pausing;
+    upload.publication_id = publication_id;
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let captured = Rc::clone(&actions);
+    let mut harness = Harness::builder()
+        .with_size(vec2(1_280.0, 1_000.0))
+        .with_context_setup(|ctx| {
+            crate::fonts::install(ctx);
+        })
+        .build_ui_state(
+            move |ui, state: &mut UploadsState| {
+                captured.borrow_mut().extend(render(
+                    ui,
+                    state,
+                    &[],
+                    120_000,
+                    0,
+                    0,
+                    WriteMode::SaveSsd,
+                ));
+            },
+            state,
+        );
+    harness.run_steps(10);
+    harness
+        .get_by_role_and_label(Role::Button, "Cancel upload")
+        .click();
+    harness.run();
+
+    let action = actions.borrow_mut().pop().expect("cancel button action");
+    assert!(matches!(
+        &action,
+        Action::CancelUploadExact {
+            drive,
+            node,
+            path,
+            publication_id: sent_id,
+        } if drive == "d1" && *node == 7 && path == "/notes.txt" && *sent_id == publication_id
+    ));
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    let mut upload = file(UploadFileState::Pausing);
+    upload.publication_id = publication_id;
+    model.uploads.files.insert(("d1".into(), 7), upload);
+    model.act(action);
+
+    assert!(model.take_requests().iter().any(|(_, request)| matches!(
+        request,
+        telefs_ipc::protocol::RequestBody::CancelUploadExact {
+            drive, path, node, publication_id: sent_id
+        } if drive == "d1" && path == "/notes.txt" && *node == 7 && *sent_id == publication_id
+    )));
+}
+
+#[test]
 fn pause_upload_actions_send_identity_scoped_ipc_requests() {
     let now = std::time::Instant::now();
     let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
@@ -1786,6 +1848,64 @@ fn pause_upload_actions_send_identity_scoped_ipc_requests() {
         telefs_ipc::protocol::RequestBody::PauseAllUploads { drive: Some(drive) }
             if drive == "d1"
     )));
+}
+
+#[test]
+fn reconnect_makes_a_paused_upload_resumable_after_a_lost_pause_reply() {
+    let now = std::time::Instant::now();
+    let mut model = Model::new(UiPrefs::default(), Default::default(), now, 120);
+    model.connection = Connection::Online;
+    model.auth = Some(telefs_ipc::protocol::AuthInfo::LoggedIn);
+    model.page = Page::Uploads;
+
+    model
+        .uploads
+        .files
+        .insert(("d1".into(), 7), file(UploadFileState::Sending));
+
+    model.act(Action::SetUploadPaused {
+        drive: "d1".into(),
+        node: 7,
+        path: "/notes.txt".into(),
+        publication_id: [1; 16],
+        paused: true,
+    });
+    let _ = model.take_requests();
+
+    model.handle(Incoming::Disconnected {
+        reason: "event pipe closed".into(),
+    });
+
+    model.handle(Incoming::Connected);
+    let upload_progress_tag = model
+        .take_requests()
+        .into_iter()
+        .find_map(|(tag, request)| {
+            matches!(
+                request,
+                telefs_ipc::protocol::RequestBody::UploadProgress { drive: None }
+            )
+            .then_some(tag)
+        })
+        .expect("reconnect should refresh upload progress");
+
+    let paused = file(UploadFileState::Paused);
+    model.handle(Incoming::Reply {
+        tag: upload_progress_tag,
+        result: Ok(ResponseBody::UploadProgress {
+            drives: vec![drive("d1", vec![paused])],
+        }),
+    });
+
+    let harness = harness_with(1_280.0, model.uploads);
+    let resume_buttons = harness
+        .query_all_by_label("Resume upload")
+        .filter(|node| node.accesskit_node().role() == Role::Button)
+        .count();
+    assert_eq!(
+        resume_buttons, 1,
+        "the refreshed paused upload should be resumable after its old request was dropped"
+    );
 }
 
 #[test]

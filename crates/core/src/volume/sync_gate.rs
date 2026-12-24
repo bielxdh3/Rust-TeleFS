@@ -38,6 +38,7 @@ pub(super) fn checkpoint(c: &Connection) -> Result<()> {
 
 /// `device` says it has applied every change up to `acked`.
 pub(super) fn acked(c: &Connection, device: &str, acked: i64) -> Result<()> {
+    let acked = acked.max(0);
     c.execute(
         "INSERT INTO sync_devices(device, acked) VALUES (?1, ?2)
          ON CONFLICT(device) DO UPDATE SET acked = MAX(acked, ?2)",
@@ -68,6 +69,42 @@ fn floor(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn join_tx(c: &Connection, source: &str) -> Result<()> {
+    // The snapshot's node floor distinguishes changes made here from the source's unpublished
+    // files. New local files can have no upload job or cache entry.
+    const THEIRS: &str = "SELECT id FROM nodes WHERE kind = 1
+         AND uid NOT IN (SELECT uid FROM sync_nodes)
+         AND id NOT IN (SELECT node FROM upload_jobs)
+         AND id NOT IN (SELECT node FROM cache_entries)
+         AND id NOT IN (SELECT node FROM remote_view_files)
+         AND id <= COALESCE((SELECT value FROM meta WHERE key = 'sync_join_node_floor'), id)";
+    c.execute(&format!("DELETE FROM parts WHERE node IN ({THEIRS})"), [])?;
+    c.execute(
+        &format!(
+            "UPDATE nodes SET deleted = 1, uid = lower(hex(randomblob(16)))
+             WHERE id IN ({THEIRS})"
+        ),
+        [],
+    )?;
+    // A newly enrolled device starts its own acknowledgement stream.
+    c.execute_batch(
+        "DELETE FROM parts WHERE state <> 'live' AND node NOT IN
+             (SELECT node FROM upload_jobs)
+             AND node <= COALESCE((SELECT value FROM meta WHERE key = 'sync_join_node_floor'), node);
+         DELETE FROM sync_nodes
+             WHERE uid NOT IN (SELECT uid FROM nodes WHERE deleted = 0);
+         UPDATE sync_nodes SET (parent, name, version, mtime, readonly) =
+             (SELECT p.uid, n.name, n.version, n.mtime, n.readonly
+              FROM nodes n JOIN nodes p ON p.id = n.parent
+              WHERE n.uid = sync_nodes.uid AND n.uid <> '')
+             WHERE uid NOT IN (SELECT n.uid FROM nodes n JOIN upload_jobs j ON j.node = n.id);
+         DELETE FROM sync_devices;
+         DELETE FROM sync_checkpoints;
+         DELETE FROM meta WHERE key IN ('sync_acked', 'sync_join_node_floor');",
+    )?;
+    acked(c, source, 0)
+}
+
 impl<S: RemoteStorage> Volume<S> {
     /// The record telling the other PCs what this one has applied, when there is news for them.
     /// `None` while this PC still has something to publish or upload: it may be about to refer to
@@ -82,7 +119,7 @@ impl<S: RemoteStorage> Volume<S> {
                 [],
                 |r| r.get(0),
             )?;
-            let seen = meta(c, "sync_seen")?;
+            let seen = meta(c, "sync_seen")?.min(meta(c, "sync_position")?);
             Ok(
                 (!busy && seen > meta(c, "sync_acked")?).then(|| SyncRecord {
                     uid: device.to_owned(),
@@ -99,58 +136,26 @@ impl<S: RemoteStorage> Volume<S> {
     /// part of a published item, forgets the rest (`source` publishes it itself), and deletes
     /// nothing until `source` acks.
     pub fn sync_join(&self, source: &str) -> Result<()> {
-        self.inner.db.tx_durable(|c| {
-            // Files `source` had not published. A snapshot carries no uploads or cache, so a
-            // file with either was made here and stays.
-            const THEIRS: &str = "SELECT id FROM nodes WHERE kind = 1
-                 AND uid NOT IN (SELECT uid FROM sync_nodes)
-                 AND id NOT IN (SELECT node FROM upload_jobs)
-                 AND id NOT IN (SELECT node FROM cache_entries)
-                 AND id NOT IN (SELECT node FROM remote_view_files)";
-            c.execute(
-                &format!("DELETE FROM parts WHERE node IN ({THEIRS})"),
-                [],
-            )?;
-            c.execute(
-                &format!(
-                    "UPDATE nodes SET deleted = 1, uid = lower(hex(randomblob(16)))
-                     WHERE id IN ({THEIRS})"
-                ),
-                [],
-            )?;
-            c.execute_batch(
-                "DELETE FROM parts WHERE state <> 'live' AND node NOT IN
-                     (SELECT node FROM upload_jobs);
-                 DELETE FROM sync_nodes
-                     WHERE uid NOT IN (SELECT uid FROM nodes WHERE deleted = 0);
-                 UPDATE sync_nodes SET (parent, name, version, mtime, readonly) =
-                     (SELECT p.uid, n.name, n.version, n.mtime, n.readonly
-                      FROM nodes n JOIN nodes p ON p.id = n.parent
-                      WHERE n.uid = sync_nodes.uid AND n.uid <> '')
-                     WHERE uid NOT IN (SELECT n.uid FROM nodes n JOIN upload_jobs j ON j.node = n.id);
-                 DELETE FROM sync_devices;
-                 DELETE FROM sync_checkpoints;
-                 DELETE FROM meta WHERE key = 'sync_acked';",
-            )?;
-            acked(c, source, 0)
-        })
+        self.inner.db.tx_durable(|c| join_tx(c, source))
     }
 
     /// Call before syncing as `device`: a catalog that was another PC's joins it first.
     pub fn sync_enroll(&self, device: &str) -> Result<()> {
+        // Compaction moves remote refs without publishing sync records, so enrollment shares
+        // its lock and retries if an an in-flight bundle operation still owns the bundle.
+        let Ok(_alone) = self.inner.bundling.try_lock() else {
+            return Err(CoreError::Cancelled);
+        };
         const OWNER: &str = "sync_device";
-        let owner: Option<String> = self.inner.db.with(|c| {
-            Ok(
-                c.query_row("SELECT value FROM meta_text WHERE key = ?1", [OWNER], |r| {
+        self.inner.db.tx_durable(|c| {
+            let owner: Option<String> = c
+                .query_row("SELECT value FROM meta_text WHERE key = ?1", [OWNER], |r| {
                     r.get(0)
                 })
-                .optional()?,
-            )
-        })?;
-        if let Some(source) = owner.as_deref().filter(|source| *source != device) {
-            self.sync_join(source)?;
-        }
-        self.inner.db.tx_durable(|c| {
+                .optional()?;
+            if let Some(source) = owner.as_deref().filter(|source| *source != device) {
+                join_tx(c, source)?;
+            }
             c.execute(
                 "INSERT INTO meta_text(key, value) VALUES (?1, ?2)
                  ON CONFLICT(key) DO UPDATE SET value = ?2",
@@ -180,5 +185,5 @@ impl<S: RemoteStorage> Volume<S> {
 
 /// This PC's own ack is in the log.
 pub(super) fn ack_sent(c: &Connection, seen: i64) -> Result<()> {
-    set_meta(c, "sync_acked", seen)
+    set_meta(c, "sync_acked", seen.max(meta(c, "sync_acked")?))
 }

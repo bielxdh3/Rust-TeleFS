@@ -78,17 +78,21 @@ impl Previews {
         lock(&self.entries).contains_key(key)
     }
 
-    fn get(&self, key: &str, len: u64) -> Option<Vec<u8>> {
+    fn get(&self, key: &str, hash: &[u8], len: u64) -> Option<Vec<u8>> {
         if !self.contains(key) {
             return None;
         }
         let data = std::fs::read(self.dir.join(key)).ok()?;
-        (data.len() as u64 == len).then_some(data)
+        (data.len() as u64 == len && blake3::hash(&data).as_bytes() == hash).then_some(data)
     }
 
     /// Whether an entry of `len` bytes still fits, within the limit and the disk's reserve.
     fn has_room(&self, key: &str, len: u64) -> bool {
-        let used: u64 = lock(&self.entries)
+        self.has_room_in(&lock(&self.entries), key, len)
+    }
+
+    fn has_room_in(&self, entries: &HashMap<String, u64>, key: &str, len: u64) -> bool {
+        let used: u64 = entries
             .iter()
             .filter(|(k, _)| *k != key)
             .map(|(_, l)| l)
@@ -101,17 +105,27 @@ impl Previews {
 
     /// `false` when there is no room (or the file cannot be written).
     fn put(&self, key: &str, data: &[u8]) -> bool {
+        self.put_after_preflight(key, data, || {})
+    }
+
+    fn put_after_preflight(&self, key: &str, data: &[u8], after_preflight: impl FnOnce()) -> bool {
         let len = data.len() as u64;
         if !self.has_room(key, len) {
             return false;
         }
+        after_preflight();
         let mut entries = lock(&self.entries);
+        if !self.has_room_in(&entries, key, len) {
+            return false;
+        }
         let tmp = self.dir.join(format!("{key}.tmp"));
         let stored = std::fs::write(&tmp, data)
             .and_then(|()| std::fs::rename(&tmp, self.dir.join(key)))
             .is_ok();
         if stored {
             entries.insert(key.to_owned(), len);
+        } else {
+            let _ = std::fs::remove_file(tmp);
         }
         stored
     }
@@ -142,7 +156,8 @@ fn le32(b: &[u8], at: usize) -> Option<u32> {
 impl<S: RemoteStorage> Volume<S> {
     /// Block `k` of `p`, when the preview cache holds it.
     pub(super) fn preview_hit(&self, p: &PartRec, k: u64) -> Option<Vec<u8>> {
-        self.inner.previews.get(&block_key(p, k)?, p.block_len(k))
+        let hash = p.block_hashes.get(k as usize * 32..(k as usize + 1) * 32)?;
+        self.inner.previews.get(&key(hash)?, hash, p.block_len(k))
     }
 
     pub(super) fn preview_has(&self, p: &PartRec, k: u64) -> bool {
@@ -193,6 +208,11 @@ impl<S: RemoteStorage> Volume<S> {
             Ok((live, files))
         })?;
         self.inner.previews.retain(&live);
+        let current: HashSet<_> = files
+            .iter()
+            .map(|(id, _, version, _)| (*id as NodeId, *version as u64))
+            .collect();
+        lock(&self.inner.previews.done).retain(|entry| current.contains(entry));
         let mut failures = 0;
         for (id, name, version, size) in files {
             let (id, version, size) = (id as u64, version as u64, size as u64);
@@ -376,5 +396,143 @@ impl<S: RemoteStorage> Volume<S> {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::QueueConfig;
+    use crate::storage::MemoryStorage;
+    use crate::volume::{UploadOutcome, VolumeConfig};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn done_index_keeps_only_live_file_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(MemoryStorage::new());
+        let volume = Volume::open(
+            &dir.path().join("vol"),
+            storage,
+            VolumeConfig {
+                cache_limit: 1 << 20,
+                preview_limit: 1 << 20,
+                read_cache: false,
+                part_size: 1024,
+                block_size: 256,
+                queue: QueueConfig {
+                    retry_base: Duration::ZERO,
+                    max_attempts: 4,
+                },
+                purge_grace: Duration::ZERO,
+                ..VolumeConfig::default()
+            },
+        )
+        .unwrap();
+        let handle = volume.create("/photo.jpg").unwrap();
+        volume.write(handle, 0, &[1; 512]).await.unwrap();
+        volume.flush(handle).unwrap();
+        assert_eq!(
+            volume.run_uploads(1).await.unwrap()[0].outcome,
+            UploadOutcome::Confirmed
+        );
+        let id = volume.stat("/photo.jpg").unwrap().id;
+        let first_version = volume.stat("/photo.jpg").unwrap().version;
+        volume
+            .preload_previews(&CancellationToken::new())
+            .await
+            .unwrap();
+
+        volume.write(handle, 0, &[2; 512]).await.unwrap();
+        volume.flush(handle).unwrap();
+        assert_eq!(
+            volume.run_uploads(1).await.unwrap()[0].outcome,
+            UploadOutcome::Confirmed
+        );
+        let current_version = volume.stat("/photo.jpg").unwrap().version;
+        assert!(current_version > first_version);
+        volume
+            .preload_previews(&CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            *lock(&volume.inner.previews.done),
+            HashSet::from([(id, current_version)])
+        );
+
+        volume.delete("/photo.jpg").unwrap();
+        volume
+            .preload_previews(&CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(lock(&volume.inner.previews.done).is_empty());
+    }
+
+    use std::sync::Barrier;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_preview_write_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let previews = Previews::open(dir.path().join(PREVIEW_DIR), 1, None).unwrap();
+        let tmp = previews.dir.join("broken.tmp");
+        std::os::unix::fs::symlink("/dev/full", &tmp).unwrap();
+
+        assert!(!previews.put("broken", &[1]));
+
+        assert!(std::fs::symlink_metadata(&tmp).is_err());
+        assert!(previews.put("next", &[2]));
+    }
+
+    #[test]
+    fn failed_preview_rename_removes_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let previews = Previews::open(dir.path().join(PREVIEW_DIR), 1, None).unwrap();
+        std::fs::create_dir(previews.dir.join("blocked")).unwrap();
+        let tmp = previews.dir.join("blocked.tmp");
+
+        assert!(!previews.put("blocked", &[1]));
+
+        assert!(!tmp.exists());
+        assert!(previews.put("next", &[2]));
+    }
+
+    #[test]
+    fn open_removes_temporary_files_left_by_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let preview_dir = dir.path().join(PREVIEW_DIR);
+        std::fs::create_dir_all(&preview_dir).unwrap();
+        let tmp = preview_dir.join("abandoned.tmp");
+        std::fs::write(&tmp, [0; 4]).unwrap();
+
+        let previews = Previews::open(preview_dir, 1, None).unwrap();
+
+        assert!(!tmp.exists());
+        assert!(previews.put("next", &[2]));
+    }
+
+    #[test]
+    fn concurrent_puts_do_not_exceed_preview_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let previews = Previews::open(dir.path().join(PREVIEW_DIR), 1, None).unwrap();
+        let barrier = Barrier::new(2);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                previews.put_after_preflight("first", &[1], || {
+                    barrier.wait();
+                })
+            });
+            let second = scope.spawn(|| {
+                previews.put_after_preflight("second", &[2], || {
+                    barrier.wait();
+                })
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+
+        assert_eq!(usize::from(first) + usize::from(second), 1);
+        assert_eq!(lock(&previews.entries).values().sum::<u64>(), 1);
     }
 }

@@ -20,6 +20,9 @@ pub(super) struct Mirrored {
     /// exists, so it never gets a channel of its own.
     #[serde(default)]
     adopting: BTreeMap<i64, String>,
+    /// The folder chosen for each in-progress adoption. `None` marks older state files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adopting_folders: Option<BTreeMap<i64, u64>>,
 }
 
 pub(super) fn keeps_title(file: &Path, folder: u64, name: &str) -> bool {
@@ -85,6 +88,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 channels: channels.iter().map(|chat| chat.id).collect(),
                 titles: BTreeMap::new(),
                 adopting: BTreeMap::new(),
+                adopting_folders: Some(BTreeMap::new()),
             };
             self.save_mirrored(id, &state)?;
         }
@@ -191,7 +195,37 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
 
         // Channel → folder.
-        for chat in self.transport.private_channels().await.map_err(failed)? {
+        // The transport returns a complete listing or an error; only a successful listing can
+        // prove that a reserved channel disappeared.
+        let chats = self.transport.private_channels().await.map_err(failed)?;
+        let listed: BTreeSet<_> = chats.iter().map(|chat| chat.id).collect();
+        let stale: Vec<_> = state
+            .adopting
+            .keys()
+            .filter(|chat| !listed.contains(chat))
+            .copied()
+            .collect();
+        if !stale.is_empty() {
+            let mapped: BTreeSet<_> = lock(&drive.rec)
+                .folder_channels
+                .values()
+                .filter_map(|route| route.node_id)
+                .collect();
+            for chat in stale {
+                state.adopting.remove(&chat);
+                if let Some(folder) = state
+                    .adopting_folders
+                    .as_mut()
+                    .and_then(|folders| folders.remove(&chat))
+                    .filter(|folder| !mapped.contains(folder))
+                {
+                    state.folders.remove(&folder);
+                    state.titles.remove(&folder);
+                }
+            }
+            self.save_mirrored(&id, &state)?;
+        }
+        for chat in chats {
             let Some(channel) = chat.channel else {
                 continue;
             };
@@ -206,9 +240,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             // another PC's drive storage is not a folder
             if VolumeMarker::parse(&about).is_none() {
                 let wanted = safe_remote_file_name(&chat.title, chat.id);
+                let legacy_pending_adoption =
+                    state.adopting_folders.is_none() && state.adopting.contains_key(&chat.id);
+                state.adopting_folders.get_or_insert_with(BTreeMap::new);
                 state.adopting.insert(chat.id, wanted);
                 self.save_mirrored(&id, &state)?;
-                let folder = folder_for(&volume, &drive.rec, &chat)?;
+                let folder =
+                    folder_for(&volume, &drive.rec, &state, &chat, legacy_pending_adoption)?;
+                state
+                    .adopting_folders
+                    .get_or_insert_with(BTreeMap::new)
+                    .insert(chat.id, folder.id);
                 state.folders.insert(folder.id);
                 state.titles.insert(folder.id, folder.name.clone());
                 self.save_mirrored(&id, &state)?;
@@ -221,6 +263,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 self.apply_folder_route(drive, &folder, &folder.name, Some(route))
                     .await?;
                 state.adopting.remove(&chat.id);
+                state
+                    .adopting_folders
+                    .get_or_insert_with(BTreeMap::new)
+                    .remove(&chat.id);
             }
             state.channels.insert(chat.id);
             self.save_mirrored(&id, &state)?;
@@ -264,11 +310,26 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 fn folder_for<S: telefs_core::storage::RemoteStorage>(
     volume: &Volume<S>,
     rec: &Mutex<DriveRecord>,
+    state: &Mirrored,
     chat: &telefs_telegram::transport::DialogInfo,
+    legacy_pending_adoption: bool,
 ) -> Result<telefs_core::catalog::Node, ErrorBody> {
+    let reserved = state
+        .adopting_folders
+        .as_ref()
+        .and_then(|folders| folders.get(&chat.id))
+        .copied();
     let free = |node: &telefs_core::catalog::Node| {
+        let legacy_reserved = legacy_pending_adoption
+            && state.adopting.get(&chat.id).is_some_and(|wanted| {
+                state.titles.get(&node.id) == Some(&node.name)
+                    && folder_names(wanted, chat.id).contains(&node.name)
+            });
         node.kind == telefs_core::catalog::NodeKind::Dir
             && !node.readonly
+            && (reserved == Some(node.id)
+                || (!state.folders.contains(&node.id) && reserved.is_none())
+                || legacy_reserved)
             && !lock(rec)
                 .folder_channels
                 .values()

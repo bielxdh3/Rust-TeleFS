@@ -4322,6 +4322,7 @@ async fn mounting_legacy_encrypted_snapshot_keeps_local_trusted_folder_routes() 
             b3: blake3::hash(&encrypted).to_hex().to_string(),
             taken_ms: 0,
         },
+        sync_position: None,
         encrypted: true,
         prev: None,
         routing: forged_routes,
@@ -6755,6 +6756,105 @@ async fn in_flight(t: &FakeTransport, op: &'static str) {
     eventually(op, || async { t.in_flight(op) == 1 }).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logout_cancels_a_stalled_code_submission() {
+    let fx = fixture(fast(), false).await;
+    ok(
+        &fx.agent,
+        RequestBody::AuthRequestCode {
+            phone: Secret::new("+15550000000"),
+        },
+    )
+    .await;
+    fx.transport.close_gate("sign_in");
+    let agent = fx.agent.clone();
+    let submission = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::AuthSubmitCode {
+                code: Secret::new("12345"),
+            })
+            .await
+    });
+    in_flight(&fx.transport, "sign_in").await;
+
+    let agent = fx.agent.clone();
+    let mut logout = tokio::spawn(async move { agent.handle(RequestBody::AuthLogout).await });
+    let logout_before_release = tokio::time::timeout(Duration::from_secs(1), &mut logout).await;
+    let logout_was_prompt = logout_before_release.is_ok();
+
+    fx.transport.open_gate("sign_in");
+    let submission_result = tokio::time::timeout(Duration::from_secs(5), submission)
+        .await
+        .expect("the code submission did not leave the fake Telegram call")
+        .unwrap();
+    let logout_result = match logout_before_release {
+        Ok(joined) => joined.unwrap(),
+        Err(_) => tokio::time::timeout(Duration::from_secs(5), &mut logout)
+            .await
+            .expect("logout did not finish after the fake Telegram call was released")
+            .unwrap(),
+    };
+    fx.agent.shutdown().await;
+
+    assert!(
+        logout_was_prompt,
+        "logout waited for the stalled sign-in RPC"
+    );
+    assert!(
+        submission_result.is_err(),
+        "logout did not cancel code submission"
+    );
+    assert!(logout_result.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_cancels_a_stalled_code_submission_before_draining_requests() {
+    let fx = fixture(fast(), false).await;
+    ok(
+        &fx.agent,
+        RequestBody::AuthRequestCode {
+            phone: Secret::new("+15550000000"),
+        },
+    )
+    .await;
+    fx.transport.close_gate("sign_in");
+    let agent = fx.agent.clone();
+    let submission = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::AuthSubmitCode {
+                code: Secret::new("12345"),
+            })
+            .await
+    });
+    in_flight(&fx.transport, "sign_in").await;
+
+    let agent = fx.agent.clone();
+    let mut shutdown = tokio::spawn(async move { agent.shutdown().await });
+    let shutdown_before_release = tokio::time::timeout(Duration::from_secs(1), &mut shutdown).await;
+    let shutdown_was_prompt = shutdown_before_release.is_ok();
+
+    fx.transport.open_gate("sign_in");
+    let submission_result = tokio::time::timeout(Duration::from_secs(5), submission)
+        .await
+        .expect("the code submission did not leave the fake Telegram call")
+        .unwrap();
+    if shutdown_before_release.is_err() {
+        tokio::time::timeout(Duration::from_secs(5), &mut shutdown)
+            .await
+            .expect("shutdown did not drain after the fake Telegram call was released")
+            .unwrap();
+    }
+
+    assert!(
+        shutdown_was_prompt,
+        "shutdown waited for the stalled sign-in RPC"
+    );
+    assert!(
+        submission_result.is_err(),
+        "shutdown did not cancel code submission"
+    );
+}
+
 /// Signs out while the session check is unanswered; the old session's answer arrives after the
 /// drives were stopped and before Telegram confirmed the sign-out.
 async fn sign_out_across_the_session_check(fx: &Fx) {
@@ -7280,6 +7380,31 @@ async fn a_new_top_level_folder_gets_a_private_channel() {
 }
 
 #[tokio::test]
+async fn a_channel_uses_a_new_folder_when_its_name_already_exists() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Phone").unwrap();
+    let existing = volume.stat("/Phone").unwrap().id;
+    mirroring(&fx, &drive.id, true).await;
+
+    let phone = fx.transport.seed_channel("Phone", "");
+    let adopted = format!("/Phone ({})", phone.channel.id);
+    eventually("the new channel route", || async {
+        !mirrored_folders(&fx, &drive.id).await.is_empty()
+    })
+    .await;
+
+    assert_eq!(mirrored_folders(&fx, &drive.id).await, [adopted.as_str()]);
+    assert_eq!(volume.stat("/Phone").unwrap().id, existing);
+    assert!(volume.stat(&adopted).is_ok());
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_private_channel_created_later_shows_up_as_a_folder() {
     let mut timings = fast();
     timings.remote_check_every = Duration::from_millis(100);
@@ -7494,6 +7619,99 @@ async fn a_synced_drive_shows_each_pc_what_the_other_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_on_client_conflicts_with_a_sync_off_snapshot_publish() {
+    let base = fixture(fast(), true).await;
+    let original = add(&base.agent, "shared", "X:").await;
+    mount(&base.agent, &original.id).await;
+    let original_volume = base.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&original_volume, "/base.txt", b"common base").await;
+    settled(&base.agent, &original.id).await;
+    ok(
+        &base.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&base.paths.drives_file()).unwrap()[0].channel_id;
+
+    let local = tempfile::tempdir().unwrap();
+    let paths = Paths::new(local.path().join("agent"));
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(20);
+    let (synced, mounter) = build(&paths, &base.transport, timings);
+    synced.start().await;
+    let drive = match ok(
+        &synced,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared-sync-on".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(drive) => drive,
+        other => panic!("{other:?}"),
+    };
+    mount(&synced, &drive.id).await;
+    ok(
+        &synced,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    let local_volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&local_volume, "/local-edit.txt", b"local edit to preserve").await;
+    settled(&synced, &drive.id).await;
+    eventually("the local edit to enter the sync log", || async {
+        local_volume.sync_pending().unwrap().is_empty() && local_volume.sync_position().unwrap() > 0
+    })
+    .await;
+
+    // This mounted client has sync off, so its new catalog content never enters the sync log.
+    write_file(&original_volume, "/remote-edit.txt", b"not in the sync log").await;
+    settled(&base.agent, &original.id).await;
+    ok(
+        &base.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let storage = telefs_telegram::storage::TelegramStorage::new(
+        base.transport.clone(),
+        telefs_telegram::transport::ChannelRef {
+            id: channel,
+            access_hash: channel * 7,
+        },
+        telefs_telegram::storage::StorageConfig::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let remote = telefs_telegram::snapshot::SnapshotStore::new(storage, None);
+    let remote_head = remote.latest().await.unwrap().unwrap().0;
+
+    let result = synced
+        .handle(RequestBody::SnapshotNow {
+            drive: drive.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(result.code, ErrorCode::Conflict);
+    assert_eq!(
+        remote.latest().await.unwrap().unwrap().0,
+        remote_head,
+        "the sync-on client must not replace a head whose changes are absent from its log"
+    );
+
+    synced.shutdown().await;
+    base.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_synced_drive_reports_where_it_stands() {
     let fx = fixture(fast(), true).await;
     let drive = add(&fx.agent, "v", "X:").await;
@@ -7525,9 +7743,89 @@ async fn a_synced_drive_reports_where_it_stands() {
     .expect("the drive says it is up to date");
 
     assert_eq!((told.drive, told.conflicts), (drive.id, 0));
+    assert!(told.remote_check_succeeded);
     fx.agent.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_remote_history_read_with_no_local_changes_is_not_confirmed_as_current() {
+    let mut timings = fast();
+    timings.tick = Duration::from_millis(500);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let mut events = fx.agent.subscribe();
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+
+    let current = next_sync(&mut events, |status| status.on && status.pending == 0).await;
+    assert_eq!(
+        current.pending, 0,
+        "the local queue is empty before the failure"
+    );
+
+    fx.transport
+        .fail_next("history_after", 3, TgError::Io("offline".into()));
+    // The loop may have entered one read just before the failure was armed. Two events cover
+    // that in-flight success and the first failed read without timing assumptions.
+    let _ = next_sync(&mut events, |status| status.on && status.pending == 0).await;
+    let failed = next_sync(&mut events, |status| status.on && status.pending == 0).await;
+
+    assert_eq!(
+        failed.pending, 0,
+        "remote failure does not add local pending work"
+    );
+    assert_eq!(
+        serde_json::to_value(&failed).unwrap()["remote_check_succeeded"],
+        false
+    );
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_sync_history_does_not_block_upload_drain_or_part_collection() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "sync upload", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/file.txt", b"before sync").await;
+    settled(&fx.agent, &drive.id).await;
+    let deletes_before = fx.transport.calls("delete_messages");
+
+    fx.transport.close_gate("history_after");
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    in_flight(&fx.transport, "history_after").await;
+
+    overwrite(&volume, "/file.txt", b"after sync").await;
+    settled(&fx.agent, &drive.id).await;
+    assert_eq!(fx.transport.in_flight("history_after"), 1);
+    assert_eq!(
+        fx.transport.calls("delete_messages"),
+        deletes_before,
+        "remote parts were collected before the sync ACK",
+    );
+
+    fx.transport.open_gate("history_after");
+    eventually(
+        "obsolete remote parts to be collected after sync ACK",
+        || async { fx.transport.calls("delete_messages") > deletes_before },
+    )
+    .await;
+    fx.agent.shutdown().await;
+}
 async fn next_sync(
     events: &mut tokio::sync::broadcast::Receiver<Event>,
     wanted: impl Fn(&SyncStatus) -> bool,
@@ -7687,6 +7985,148 @@ async fn mirrored_once(fx: &Fx, drive: &str, folder: &str, channels: u64) {
 
 fn mirror_state(fx: &Fx, drive: &str) -> PathBuf {
     fx.paths.drive_dir(drive).join("folder-mirroring.json")
+}
+
+async fn wait_for_channel_listing_after(fx: &Fx, previous: u64) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while fx.transport.calls("private_channels") <= previous {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("folder mirroring checks the private-channel list");
+}
+
+async fn a_reserved_channel_folder_resumes_after_a_stop(folder_was_saved: bool) {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(300);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Phone").unwrap();
+    let existing = volume.stat("/Phone").unwrap().id;
+    mirroring(&fx, &drive.id, true).await;
+
+    let previous = fx.transport.calls("private_channels");
+    wait_for_channel_listing_after(&fx, previous).await;
+    let phone = fx.transport.seed_channel("Phone", "");
+    let reserved = format!("/Phone ({})", phone.channel.id);
+    volume.mkdir(&reserved).unwrap();
+    let reserved_id = volume.stat(&reserved).unwrap().id;
+
+    let file = mirror_state(&fx, &drive.id);
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    state["adopting"] = serde_json::json!({ phone.channel.id.to_string(): "Phone" });
+    if folder_was_saved {
+        state["folders"]
+            .as_array_mut()
+            .unwrap()
+            .push(reserved_id.into());
+        state["titles"][reserved_id.to_string()] =
+            serde_json::json!(reserved.trim_start_matches('/'));
+        state["adopting_folders"] =
+            serde_json::json!({ phone.channel.id.to_string(): reserved_id });
+    }
+    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let routed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let folders = mirrored_folders(&fx, &drive.id).await;
+            if !folders.is_empty() {
+                return folders;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the reserved folder receives the channel route after recovery");
+    assert_eq!(routed, [reserved.as_str()]);
+    assert_eq!(volume.stat("/Phone").unwrap().id, existing);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_folder_created_after_the_adoption_marker_is_reused_after_recovery() {
+    a_reserved_channel_folder_resumes_after_a_stop(false).await;
+}
+
+#[tokio::test]
+async fn a_saved_adoption_folder_is_reused_before_its_route_is_saved() {
+    a_reserved_channel_folder_resumes_after_a_stop(true).await;
+}
+
+#[tokio::test]
+async fn a_deleted_channel_clears_its_adoption_marker_before_a_folder_is_mirrored() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    mirroring(&fx, &drive.id, true).await;
+
+    let file = mirror_state(&fx, &drive.id);
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    state["adopting"] = serde_json::json!({ "9999999": "Phone" });
+    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+    let channels = fx.transport.calls("create_channel");
+    volume.mkdir("/Phone").unwrap();
+
+    let routed = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let folders = mirrored_folders(&fx, &drive.id).await;
+            if !folders.is_empty() {
+                return folders;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the folder is mirrored once the deleted channel's marker is cleared");
+    assert_eq!(routed, ["/Phone"]);
+    assert_eq!(fx.transport.calls("create_channel"), channels + 1);
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_failed_channel_listing_keeps_an_adoption_marker() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_secs(1);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    mirroring(&fx, &drive.id, true).await;
+
+    let previous = fx.transport.calls("private_channels");
+    wait_for_channel_listing_after(&fx, previous).await;
+    let file = mirror_state(&fx, &drive.id);
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    state["adopting"] = serde_json::json!({ "9999999": "Phone" });
+    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    fx.transport.close_gate("private_channels");
+    fx.transport
+        .fail_next("private_channels", 1, TgError::Io("offline".into()));
+    let previous = fx.transport.calls("private_channels");
+    wait_for_channel_listing_after(&fx, previous).await;
+    assert_eq!(fx.transport.in_flight("private_channels"), 1);
+    fx.transport.open_gate("private_channels");
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while fx.transport.in_flight("private_channels") != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the failed channel listing returns");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert!(state["adopting"].get("9999999").is_some());
+    fx.agent.shutdown().await;
 }
 
 #[tokio::test]

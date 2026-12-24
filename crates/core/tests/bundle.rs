@@ -136,6 +136,9 @@ struct LosesOneAnswer {
     lost: AtomicBool,
     /// Lookups fail while set.
     offline: AtomicBool,
+    hold_after_accept: AtomicBool,
+    accepted: AtomicBool,
+    resume: tokio::sync::Notify,
 }
 
 impl RemoteStorage for LosesOneAnswer {
@@ -158,6 +161,10 @@ impl RemoteStorage for LosesOneAnswer {
         data: R,
     ) -> Result<RemoteRef, telefs_core::error::StorageError> {
         let remote = self.inner.put_part_with_id(id, len, data).await?;
+        if self.hold_after_accept.swap(false, Ordering::SeqCst) {
+            self.accepted.store(true, Ordering::SeqCst);
+            self.resume.notified().await;
+        }
         if !self.lost.swap(true, Ordering::SeqCst) {
             return Err(telefs_core::error::StorageError::transient("answer lost"));
         }
@@ -974,6 +981,45 @@ async fn bundles_made_before_their_size_was_recorded_are_still_compacted() {
     assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
 }
 
+#[tokio::test]
+async fn sync_enrollment_cannot_begin_during_bundle_compaction() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    for (path, ..) in &EIGHT[..7] {
+        fx.vol.delete(path).unwrap();
+    }
+    fx.vol.purge_tombstones().unwrap();
+
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let compacting = tokio::spawn(async move { vol.process_deletions(10).await });
+    wait_until(|| fx.storage.calls(Op::Put) == 2).await;
+    let enrolled_during_compaction = fx.vol.sync_enroll("PC");
+
+    fx.storage.open_gate(Op::Put);
+    compacting.await.unwrap().unwrap();
+    assert!(
+        enrolled_during_compaction.is_err(),
+        "sync enrolled while compaction could still move shared references"
+    );
+    fx.vol.sync_enroll("PC").unwrap();
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
+/// Enrollment protects shared documents before the first sync record is published.
+#[tokio::test]
+async fn an_enrolled_drive_keeps_its_bundle_before_its_first_sync_record() {
+    let mut fx = bundling(&EIGHT).await;
+    fx.vol.run_uploads(1).await.unwrap();
+    fx.vol.sync_enroll("PC").unwrap();
+
+    delete_and_collect(&fx, &["/a", "/b", "/c", "/d", "/e", "/f", "/g"]).await;
+
+    assert_eq!(fx.storage.calls(Op::Put), 1, "the survivor was moved");
+    assert_eq!(fx.storage.calls(Op::Delete), 0);
+    assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
 /// Other PCs hold references into a synced drive's documents, and moving a file to a new one
 /// sends them no record: such a drive is never compacted.
 #[tokio::test]
@@ -989,4 +1035,63 @@ async fn a_synced_drive_keeps_its_shared_documents_where_other_pcs_expect_them()
     assert_eq!(fx.storage.calls(Op::Put), 1, "the survivor was moved");
     assert_eq!(fx.storage.calls(Op::Delete), 0);
     assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
+}
+
+/// Cancelling after remote acceptance leaves the bundle journal for reconciliation.
+#[tokio::test]
+async fn cancelling_an_accepted_bundle_keeps_its_journal_for_reconciliation() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(LosesOneAnswer::default());
+    storage.hold_after_accept.store(true, Ordering::SeqCst);
+    let vol = Volume::open(dir.path(), storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    for (path, byte, len) in THREE {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, &vec![byte; len]).await.unwrap();
+        vol.flush(h).unwrap();
+        vol.close(h).unwrap();
+    }
+
+    let cancel = CancellationToken::new();
+    let (worker, token) = (vol.clone(), cancel.clone());
+    let run = tokio::spawn(async move { worker.run_uploads_cancellable(1, &token).await });
+    wait_until(|| storage.accepted.load(Ordering::SeqCst)).await;
+    cancel.cancel();
+    let reports = tokio::time::timeout(Duration::from_secs(1), run)
+        .await
+        .expect("the cancelled worker kept waiting for the grouped send")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reports.len(), THREE.len());
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Cancelled)
+    );
+
+    let db = rusqlite::Connection::open(dir.path().join("catalog.db")).unwrap();
+    let journaled: i64 = db
+        .query_row("SELECT COUNT(*) FROM bundle_members", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journaled, THREE.len() as i64);
+
+    let reconciled = vol.run_uploads(1).await.unwrap();
+    assert!(!reconciled.is_empty());
+    assert!(
+        reconciled
+            .iter()
+            .all(|r| r.outcome == UploadOutcome::Confirmed)
+    );
+    assert_eq!(
+        storage.inner.calls(Op::Put),
+        1,
+        "the accepted bundle was not sent again"
+    );
+    assert_eq!(vol.stats().unwrap().queue.pending_bytes, 0);
+    vol.clear_read_cache().unwrap();
+    for (path, byte, len) in THREE {
+        let h = vol.open_file(path).unwrap();
+        assert_eq!(vol.read(h, 0, len).await.unwrap(), vec![byte; len]);
+        vol.close(h).unwrap();
+    }
 }

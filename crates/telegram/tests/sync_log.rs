@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use telefs_core::crypto::{KdfParams, MasterKey, MemoryKeyStore, create_key};
-use telefs_core::volume::{Volume, VolumeConfig};
+use telefs_core::volume::{SyncChange, SyncRecord, Volume, VolumeConfig};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::sync_log::SyncLog;
 use telefs_telegram::testing::FakeTransport;
@@ -194,4 +194,49 @@ async fn a_replaced_part_leaves_the_channel_only_after_the_other_pc_has_acked() 
 
     assert_eq!(a.vol.process_deletions(100).await.unwrap(), 1);
     assert_eq!(read(&b, "/f").await, b"second");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlapping_sync_batches_do_not_rewind_after_an_older_own_record_resumes() {
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let pc = pc(&t, channel, None);
+    let own = SyncRecord {
+        uid: "PC-A".into(),
+        base: 0,
+        change: SyncChange::Ack,
+    };
+    let other = SyncRecord {
+        uid: "PC-B".into(),
+        base: 0,
+        change: SyncChange::Ack,
+    };
+    assert_eq!(pc.log.publish("PC-A", &own).await.unwrap(), 1);
+
+    let (reached, release) = t.pause_next_call("get_file");
+    let first_log = SyncLog::new(storage(&t, channel), None);
+    let first_volume = pc.vol.clone();
+    let first = tokio::spawn(async move { first_log.sync_once(&first_volume, "PC-A").await });
+    reached.notified().await;
+
+    assert_eq!(pc.log.publish("PC-B", &other).await.unwrap(), 2);
+    let second_log = SyncLog::new(storage(&t, channel), None);
+    let second_volume = pc.vol.clone();
+    let (started, started_rx) = tokio::sync::oneshot::channel();
+    let second = tokio::spawn(async move {
+        let _ = started.send(());
+        second_log.sync_once(&second_volume, "PC-A").await
+    });
+    started_rx.await.unwrap();
+    let second_finished_before_resume = second.is_finished();
+
+    release.notify_one();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+
+    assert!(
+        !second_finished_before_resume,
+        "the later batch must wait for the paused batch on this volume"
+    );
+    assert_eq!(pc.vol.sync_position().unwrap(), 2);
 }
