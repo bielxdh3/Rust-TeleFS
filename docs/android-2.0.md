@@ -60,7 +60,7 @@ Recorded on 2026-12-24. Where a decision differs from the study above, the decis
 | # | Topic | Decision | State |
 | --- | --- | --- | --- |
 | 1 | Access from other apps | The drive is also exposed to other Android apps through a `DocumentsProvider`, in addition to the in-app browser | Pending final confirmation |
-| 2 | Devices | Floor is Android 10 (API 29), with the Galaxy A02 as the reference low-end device; it must also run on the Redmi Note 8. ABIs: `arm64-v8a` and `armeabi-v7a` | Android version provisional |
+| 2 | Devices | Floor is Android 10 (API 29), with the Galaxy A02 (32-bit `armeabi-v7a`, 2 GB RAM) as the reference low-end device; it must also run on the Redmi Note 8. ABIs: `arm64-v8a` and `armeabi-v7a` | Decided |
 | 3 | Interface | A rich, carefully designed interface, not the plain desktop look. A mockup is approved before any UI code. Kotlin/Compose with UniFFI is the working choice for the prototype | Decided; stack provisional |
 | 4 | Login | Same as the desktop app | Decided |
 | 5 | Writes in the first release | Upload, create folder, rename and delete; no in-place editing; offline reads only what is cached | Decided |
@@ -75,7 +75,7 @@ Recorded on 2026-12-24. Where a decision differs from the study above, the decis
 - The Galaxy A02 runs a 32-bit userspace and has as little as 2 GB of RAM and 32 GB of storage. `armeabi-v7a` must build and be tested, and address space is limited.
 - The 2 GB cache and 128 MB buffer defaults should scale down with available RAM and free space on such devices. A measured upload with a 128 MB buffer peaked at about 158 MB of process memory on an arm64 phone, before any app UI.
 - Key derivation and hashing have not been measured on a 32-bit or low-end device.
-- The acceptance gate (10) needs a device or emulator at the floor, including a 32-bit one.
+- The acceptance gate (10) runs on an arm64 phone and on an emulator with an A02 profile (Android 10, 32-bit, 2 GB RAM); no physical A02 is available.
 
 ### Notification limits
 

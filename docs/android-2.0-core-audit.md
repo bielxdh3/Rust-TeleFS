@@ -55,4 +55,4 @@ The three dead-code warnings of the `--no-default-features` build of `telefs-tel
 
 ## Decisions
 
-The ten product decisions are recorded under "Decisions" in `docs/android-2.0.md`. The floor is Android 10 with both `arm64-v8a` and `armeabi-v7a`. Still open: final confirmation of the `DocumentsProvider` (decision 1).
+The ten product decisions are recorded under "Decisions" in `docs/android-2.0.md`. The floor is confirmed: Galaxy A02 (Android 10, `armeabi-v7a`, 2 GB RAM), with `arm64-v8a` supported too. Testing uses an arm64 phone and an emulator with an A02 profile; no physical A02 is available. Still open: final confirmation of the `DocumentsProvider` (decision 1).
