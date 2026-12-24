@@ -447,3 +447,34 @@ async fn a_stale_new_folder_does_not_bring_back_its_deleted_parent() {
     assert!(pcs.a.vol.stat("/P").is_err());
     assert!(pcs.a.vol.stat("/F").is_ok());
 }
+
+/// B deleted the folder both PCs made before it was ever published: the other PC's record must not
+/// make it again there, and the deletion goes out to the PC that still has it.
+#[tokio::test]
+async fn a_shared_folder_deleted_before_it_was_published_stays_deleted() {
+    let mut pcs = Pcs::new();
+    let uid = "0123456789abcdef0123456789abcdef";
+    pcs.a.vol.mkdir_with_uid("/Trip", uid).unwrap();
+    pcs.b.mkdir_with_uid("/Trip", uid).unwrap();
+    pcs.b.delete("/Trip").unwrap();
+    pcs.publish(0).await;
+    pcs.receive(1);
+    assert!(pcs.b.stat("/Trip").is_err());
+    pcs.settle().await;
+    assert_eq!(pcs.agreed_tree().await, BTreeMap::new());
+}
+
+/// The deletion does not win over what the other PC put inside the folder.
+#[tokio::test]
+async fn a_shared_folder_deleted_before_it_was_published_keeps_the_other_pcs_files() {
+    let mut pcs = Pcs::new();
+    let uid = "0123456789abcdef0123456789abcdef";
+    pcs.a.vol.mkdir_with_uid("/Trip", uid).unwrap();
+    write(&pcs.a.vol, "/Trip/photo", "kept").await;
+    pcs.b.mkdir_with_uid("/Trip", uid).unwrap();
+    pcs.b.delete("/Trip").unwrap();
+    pcs.settle().await;
+    let mut expected = files(&[("/Trip/photo", "kept")]);
+    expected.insert("/Trip".into(), None);
+    assert_eq!(pcs.agreed_tree().await, expected);
+}
