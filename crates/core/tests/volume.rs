@@ -3089,3 +3089,38 @@ async fn a_dispatched_part_larger_than_the_reopened_byte_budget_is_still_uploade
     let h = vol.open_file("/f").unwrap();
     assert_eq!(vol.read(h, 0, 4096).await.unwrap(), [7; 4096]);
 }
+
+/// A folder channel's view is written while the person, or sync, may be renaming or deleting the
+/// folder: it must never bring the old folder back.
+#[test]
+fn a_folder_view_follows_its_folder_instead_of_the_name_it_had() {
+    let fx = Fx::new(1024, 1 << 20);
+    let folder = fx.vol.mkdir("/Phone").unwrap();
+    let root = || -> Vec<String> {
+        let nodes = fx.vol.list("/").unwrap();
+        nodes.into_iter().map(|node| node.name).collect()
+    };
+    fx.vol.rename("/Phone", "/Mobile", false).unwrap();
+
+    let name = fx
+        .vol
+        .replace_readonly_remote_view(folder.id, "Telegram", &[], &[])
+        .unwrap();
+
+    assert_eq!(name, "Mobile");
+    assert_eq!(root(), ["Mobile"]);
+    assert!(fx.vol.stat("/Mobile/Telegram").unwrap().readonly);
+
+    fx.vol
+        .remove_readonly_remote_tree("/Mobile/Telegram")
+        .unwrap();
+    fx.vol.delete("/Mobile").unwrap();
+    assert_eq!(
+        kind(
+            fx.vol
+                .replace_readonly_remote_view(folder.id, "Telegram", &[], &[])
+        ),
+        ErrorKind::NotFound
+    );
+    assert!(root().is_empty());
+}

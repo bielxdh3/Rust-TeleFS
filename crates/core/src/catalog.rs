@@ -92,6 +92,135 @@ fn ensure_remote_view_directory(c: &Connection, path: &VPath) -> Result<Node> {
     get(c, node.id)
 }
 
+fn replace_remote_tree(
+    c: &Connection,
+    root: &VPath,
+    directories: &[String],
+    files: &[RemoteViewFile],
+) -> Result<()> {
+    let mut desired_dirs = HashSet::new();
+    let mut dir_nodes = HashMap::new();
+    let root_node = ensure_remote_view_directory(c, root)?;
+    desired_dirs.insert(root_node.id);
+    dir_nodes.insert(root.key(), root_node.id);
+
+    for relative in directories {
+        let relative = VPath::parse(relative)?;
+        let mut path = root.clone();
+        for component in relative.components() {
+            path = path.join(component)?;
+            let node = ensure_remote_view_directory(c, &path)?;
+            desired_dirs.insert(node.id);
+            dir_nodes.insert(path.key(), node.id);
+        }
+    }
+
+    let mut desired_files = HashSet::new();
+    let mut seen_paths = HashSet::new();
+    for file in files {
+        if file.size > crate::volume::MAX_FILE_SIZE {
+            return Err(CoreError::TooLarge);
+        }
+        let relative = VPath::parse(&file.path)?;
+        let Some(name) = relative.name() else {
+            return Err(CoreError::InvalidName("remote file path is empty".into()));
+        };
+        let mut parent_path = root.clone();
+        for component in &relative.components()[..relative.components().len() - 1] {
+            parent_path = parent_path.join(component)?;
+            let node = ensure_remote_view_directory(c, &parent_path)?;
+            desired_dirs.insert(node.id);
+            dir_nodes.insert(parent_path.key(), node.id);
+        }
+        let path = parent_path.join(name)?;
+        if !seen_paths.insert(path.key()) {
+            return Err(CoreError::AlreadyExists);
+        }
+        let parent = *dir_nodes
+            .get(&parent_path.key())
+            .ok_or(CoreError::NotFound)?;
+        let node = match find(c, parent, name)? {
+            Some(node) if node.kind == NodeKind::Dir => {
+                return Err(CoreError::AlreadyExists);
+            }
+            Some(node) => {
+                let current: Option<String> = c
+                    .query_row(
+                        "SELECT remote_ref FROM remote_view_files WHERE node = ?1",
+                        [node.id as i64],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(current) = current else {
+                    return Err(CoreError::AlreadyExists);
+                };
+                if current == file.remote.0 && node.size == file.size {
+                    node
+                } else {
+                    // Another document behind the same name is another file: open
+                    // handles must fail rather than splice the two together.
+                    c.execute(
+                        "DELETE FROM remote_view_files WHERE node = ?1",
+                        [node.id as i64],
+                    )?;
+                    tombstone(c, node.id)?;
+                    create(c, parent, name)?
+                }
+            }
+            None => create(c, parent, name)?,
+        };
+        c.execute(
+            "UPDATE nodes SET size = ?1, readonly = 1 WHERE id = ?2",
+            (file.size as i64, node.id as i64),
+        )?;
+        c.execute(
+            "INSERT OR IGNORE INTO remote_view_files(node, remote_ref) VALUES (?1, ?2)",
+            (node.id as i64, &file.remote.0),
+        )?;
+        desired_files.insert(node.id);
+    }
+
+    let descendants = remote_view_descendants(c, root_node.id)?;
+    for (id, _) in &descendants {
+        let is_remote_file: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_view_files WHERE node = ?1)",
+            [*id as i64],
+            |row| row.get(0),
+        )?;
+        if is_remote_file && !desired_files.contains(id) {
+            c.execute(
+                "DELETE FROM remote_view_files WHERE node = ?1",
+                [*id as i64],
+            )?;
+            tombstone(c, *id)?;
+        }
+    }
+    for (id, _) in descendants.into_iter().rev() {
+        let is_remote_dir: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM remote_view_directories WHERE node = ?1)",
+            [id as i64],
+            |row| row.get(0),
+        )?;
+        if !is_remote_dir || desired_dirs.contains(&id) {
+            continue;
+        }
+        let children: i64 = c.query_row(
+            "SELECT COUNT(*) FROM nodes WHERE parent = ?1 AND deleted = 0",
+            [id as i64],
+            |row| row.get(0),
+        )?;
+        if children != 0 {
+            return Err(CoreError::NotEmpty);
+        }
+        c.execute(
+            "DELETE FROM remote_view_directories WHERE node = ?1",
+            [id as i64],
+        )?;
+        tombstone(c, id)?;
+    }
+    Ok(())
+}
+
 fn remote_view_descendants(c: &Connection, root: NodeId) -> Result<Vec<(NodeId, u64)>> {
     let mut statement = c.prepare(
         "WITH RECURSIVE tree(id, depth) AS (
@@ -567,128 +696,28 @@ impl Catalog {
                 "a remote view cannot replace the volume root",
             ));
         }
+        self.db
+            .tx(|c| replace_remote_tree(c, &root, directories, files))
+    }
+
+    /// [`Self::replace_readonly_remote_tree`] for the view `child` of a top-level folder known by
+    /// node. The folder's name is read in the same transaction, so a rename or removal meanwhile
+    /// cannot bring the old folder back. Returns that name.
+    pub fn replace_readonly_remote_view(
+        &self,
+        folder: NodeId,
+        child: &str,
+        directories: &[String],
+        files: &[RemoteViewFile],
+    ) -> Result<String> {
         self.db.tx(|c| {
-            let mut desired_dirs = HashSet::new();
-            let mut dir_nodes = HashMap::new();
-            let root_node = ensure_remote_view_directory(c, &root)?;
-            desired_dirs.insert(root_node.id);
-            dir_nodes.insert(root.key(), root_node.id);
-
-            for relative in directories {
-                let relative = VPath::parse(relative)?;
-                let mut path = root.clone();
-                for component in relative.components() {
-                    path = path.join(component)?;
-                    let node = ensure_remote_view_directory(c, &path)?;
-                    desired_dirs.insert(node.id);
-                    dir_nodes.insert(path.key(), node.id);
-                }
+            let node = get(c, folder)?;
+            if node.parent != Some(ROOT_ID) || node.kind != NodeKind::Dir {
+                return Err(CoreError::NotFound);
             }
-
-            let mut desired_files = HashSet::new();
-            let mut seen_paths = HashSet::new();
-            for file in files {
-                if file.size > crate::volume::MAX_FILE_SIZE {
-                    return Err(CoreError::TooLarge);
-                }
-                let relative = VPath::parse(&file.path)?;
-                let Some(name) = relative.name() else {
-                    return Err(CoreError::InvalidName("remote file path is empty".into()));
-                };
-                let mut parent_path = root.clone();
-                for component in &relative.components()[..relative.components().len() - 1] {
-                    parent_path = parent_path.join(component)?;
-                    let node = ensure_remote_view_directory(c, &parent_path)?;
-                    desired_dirs.insert(node.id);
-                    dir_nodes.insert(parent_path.key(), node.id);
-                }
-                let path = parent_path.join(name)?;
-                if !seen_paths.insert(path.key()) {
-                    return Err(CoreError::AlreadyExists);
-                }
-                let parent = *dir_nodes
-                    .get(&parent_path.key())
-                    .ok_or(CoreError::NotFound)?;
-                let node = match find(c, parent, name)? {
-                    Some(node) if node.kind == NodeKind::Dir => {
-                        return Err(CoreError::AlreadyExists);
-                    }
-                    Some(node) => {
-                        let current: Option<String> = c
-                            .query_row(
-                                "SELECT remote_ref FROM remote_view_files WHERE node = ?1",
-                                [node.id as i64],
-                                |row| row.get(0),
-                            )
-                            .optional()?;
-                        let Some(current) = current else {
-                            return Err(CoreError::AlreadyExists);
-                        };
-                        if current == file.remote.0 && node.size == file.size {
-                            node
-                        } else {
-                            // Another document behind the same name is another file: open
-                            // handles must fail rather than splice the two together.
-                            c.execute(
-                                "DELETE FROM remote_view_files WHERE node = ?1",
-                                [node.id as i64],
-                            )?;
-                            tombstone(c, node.id)?;
-                            create(c, parent, name)?
-                        }
-                    }
-                    None => create(c, parent, name)?,
-                };
-                c.execute(
-                    "UPDATE nodes SET size = ?1, readonly = 1 WHERE id = ?2",
-                    (file.size as i64, node.id as i64),
-                )?;
-                c.execute(
-                    "INSERT OR IGNORE INTO remote_view_files(node, remote_ref) VALUES (?1, ?2)",
-                    (node.id as i64, &file.remote.0),
-                )?;
-                desired_files.insert(node.id);
-            }
-
-            let descendants = remote_view_descendants(c, root_node.id)?;
-            for (id, _) in &descendants {
-                let is_remote_file: bool = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM remote_view_files WHERE node = ?1)",
-                    [*id as i64],
-                    |row| row.get(0),
-                )?;
-                if is_remote_file && !desired_files.contains(id) {
-                    c.execute(
-                        "DELETE FROM remote_view_files WHERE node = ?1",
-                        [*id as i64],
-                    )?;
-                    tombstone(c, *id)?;
-                }
-            }
-            for (id, _) in descendants.into_iter().rev() {
-                let is_remote_dir: bool = c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM remote_view_directories WHERE node = ?1)",
-                    [id as i64],
-                    |row| row.get(0),
-                )?;
-                if !is_remote_dir || desired_dirs.contains(&id) {
-                    continue;
-                }
-                let children: i64 = c.query_row(
-                    "SELECT COUNT(*) FROM nodes WHERE parent = ?1 AND deleted = 0",
-                    [id as i64],
-                    |row| row.get(0),
-                )?;
-                if children != 0 {
-                    return Err(CoreError::NotEmpty);
-                }
-                c.execute(
-                    "DELETE FROM remote_view_directories WHERE node = ?1",
-                    [id as i64],
-                )?;
-                tombstone(c, id)?;
-            }
-            Ok(())
+            let root = VPath::parse(&format!("/{}/{child}", node.name))?;
+            replace_remote_tree(c, &root, directories, files)?;
+            Ok(node.name)
         })
     }
 

@@ -3584,37 +3584,38 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         }
                         // Only routing without a node_id is identified by name: a deleted
                         // folder's route must not move to a new folder that reuses it.
-                        let folder_path = match route.node_id {
-                            Some(node_id) => path_for_node(&vol, node_id),
-                            None => {
-                                let path = format!("/{folder}");
-                                vol.stat(&path)
-                                    .is_ok_and(|node| {
-                                        node.kind == telefs_core::catalog::NodeKind::Dir
-                                    })
-                                    .then_some(path)
+                        let folder_node = match route.node_id {
+                            Some(node_id) => Some(node_id),
+                            None => vol.stat(&format!("/{folder}")).ok().map(|node| node.id),
+                        };
+                        let Some(folder_node) = folder_node else {
+                            set_folder_view_status(
+                                &statuses,
+                                status_key,
+                                FolderSyncState::Error,
+                                None,
+                            );
+                            continue;
+                        };
+                        // by node: the person may rename the folder while this runs
+                        let current_name = match vol.replace_readonly_remote_view(
+                            folder_node,
+                            "Telegram",
+                            &tree.0,
+                            &tree.1,
+                        ) {
+                            Ok(name) => name,
+                            Err(error) => {
+                                set_folder_view_status(
+                                    &statuses,
+                                    status_key,
+                                    FolderSyncState::Error,
+                                    None,
+                                );
+                                tracing::warn!("folder channel {folder} on {id_s}: {error}");
+                                continue;
                             }
                         };
-                        let Some(folder_path) = folder_path else {
-                            set_folder_view_status(
-                                &statuses,
-                                status_key,
-                                FolderSyncState::Error,
-                                None,
-                            );
-                            continue;
-                        };
-                        let root = format!("{folder_path}/Telegram");
-                        if let Err(error) = apply_remote_tree(&vol, &root, &tree.0, &tree.1) {
-                            set_folder_view_status(
-                                &statuses,
-                                status_key,
-                                FolderSyncState::Error,
-                                None,
-                            );
-                            tracing::warn!("folder channel {folder} on {id_s}: {error}");
-                            continue;
-                        }
                         set_folder_view_status(
                             &statuses,
                             status_key,
@@ -3622,8 +3623,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             Some(tree.1.len() as u64),
                         );
                         drop(drive_sync);
-                        let current_name =
-                            folder_path.rsplit('/').next().unwrap_or(&folder).to_owned();
                         if let Some(node_id) = route.node_id {
                             let key = (node_id, route.dialog_id);
                             // a channel mirrored into a folder keeps its own title until the
