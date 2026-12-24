@@ -11,6 +11,7 @@ publish.workspace = true
 telefs-core = { path = "../core", version = "1.2.0" }
 telefs-telegram = { path = "../telegram", version = "1.2.0", default-features = false }
 thiserror.workspace = true
+tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]

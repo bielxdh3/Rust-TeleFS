@@ -1,7 +1,7 @@
 //! Files and folders of one open drive, addressed by node id (the app never keeps paths).
 
 use crate::error::{BridgeError, ErrorCode};
-use crate::runtime::Cancellation;
+use crate::runtime::{Cancellation, run};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +9,7 @@ use telefs_core::catalog::{Node, NodeId};
 use telefs_core::crypto::MasterKey;
 use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::{Handle, Volume, VolumeConfig};
+use tokio_util::sync::CancellationToken;
 
 /// Largest single [`OpenFile::read_at`]: the core allocates the requested length.
 pub const MAX_READ: u32 = 1 << 20;
@@ -26,12 +27,16 @@ impl<S: RemoteStorage> Drive<S> {
 
     /// Open (or create) the drive kept in `root`; `key` is the master key of an encrypted one.
     pub fn open_drive(
-        _root: &Path,
-        _storage: Arc<S>,
-        _config: VolumeConfig,
-        _key: Option<&MasterKey>,
+        root: &Path,
+        storage: Arc<S>,
+        config: VolumeConfig,
+        key: Option<&MasterKey>,
     ) -> Result<Self> {
-        Err(ErrorCode::Io.into())
+        let volume = match key {
+            Some(key) => Volume::open_encrypted(root, storage, config, key)?,
+            None => Volume::open(root, storage, config)?,
+        };
+        Ok(Self::new(volume))
     }
 
     pub fn stat(&self, id: NodeId) -> Result<Node> {
@@ -94,25 +99,40 @@ impl<S: RemoteStorage> OpenFile<S> {
 
     /// Up to `len` bytes from `offset`; shorter at the end of the file, empty past it. More than
     /// [`MAX_READ`] is refused.
-    pub async fn read_at(&self, _offset: u64, len: u32, _cancel: &Cancellation) -> Result<Vec<u8>> {
+    pub async fn read_at(&self, offset: u64, len: u32, cancel: &Cancellation) -> Result<Vec<u8>> {
         if len > MAX_READ {
             return Err(ErrorCode::TooLarge.into());
         }
-        Err(ErrorCode::Io.into())
+        let (volume, handle, token) = self.parts(cancel);
+        run(async move {
+            volume
+                .read_cancellable(handle, offset, len as usize, &token)
+                .await
+        })
+        .await
     }
 
-    pub async fn write_at(
-        &self,
-        _offset: u64,
-        _data: Vec<u8>,
-        _cancel: &Cancellation,
-    ) -> Result<()> {
-        Err(ErrorCode::Io.into())
+    /// A write cancelled after part of it was taken leaves the file unverified (see
+    /// [`Volume::write_cancellable`]).
+    pub async fn write_at(&self, offset: u64, data: Vec<u8>, cancel: &Cancellation) -> Result<()> {
+        let (volume, handle, token) = self.parts(cancel);
+        run(async move {
+            volume
+                .write_cancellable(handle, offset, &data, &token)
+                .await
+        })
+        .await
     }
 
     /// Set the file length, extending with zeros or discarding the tail.
-    pub async fn truncate(&self, _len: u64, _cancel: &Cancellation) -> Result<()> {
-        Err(ErrorCode::Io.into())
+    pub async fn truncate(&self, len: u64, cancel: &Cancellation) -> Result<()> {
+        let (volume, handle, token) = self.parts(cancel);
+        run(async move { volume.truncate_cancellable(handle, len, &token).await }).await
+    }
+
+    /// What a call takes along to the bridge's runtime.
+    fn parts(&self, cancel: &Cancellation) -> (Volume<S>, Handle, CancellationToken) {
+        (self.volume.clone(), self.handle, cancel.token())
     }
 
     /// Make what was written durable on the device and queue it for upload.
