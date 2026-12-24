@@ -1457,6 +1457,8 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                 if stats.uploading == 1 { "" } else { "s" }
                             ),
                         );
+                    } else if stats.paused > 0 && stats.paused >= stats.staged + stats.queued {
+                        widgets::muted(ui, "Uploads are paused");
                     } else {
                         widgets::muted(ui, "Waiting for an upload slot");
                     }
@@ -1926,7 +1928,8 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             );
             ui.add_space(theme::space::M);
             if let Some(status) = model.sync.get(&id) {
-                sync_section(ui, status, actions);
+                let checking = model.sync_unchecked.contains(&status.drive);
+                sync_section(ui, status, checking, actions);
                 ui.add_space(theme::space::M);
             }
             widgets::muted(ui, snapshot_backup_status(drive.last_snapshot_at_ms));
@@ -2120,7 +2123,7 @@ fn forget_device(ui: &mut egui::Ui, drive: &str, device: &str, actions: &mut Vec
 }
 
 /// Keeping a mounted drive in step with other PCs: the switch, then where it stands in words.
-fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, actions: &mut Vec<Action>) {
+fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, checking: bool, actions: &mut Vec<Action>) {
     let mut on = status.on;
     if ui
         .checkbox(&mut on, tr("Keep this drive in step with my other PCs"))
@@ -2135,12 +2138,15 @@ fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, actions: &mut Vec<Action
         widgets::small_muted(ui, "Turn it on here first, then on the other PC.");
         return;
     }
+    if checking {
+        widgets::muted(ui, tr("Checking for changes from other PCs…"));
+    }
     if status.remote_check_succeeded && status.pending == 0 {
         widgets::muted(ui, tr("Up to date"));
     } else if status.pending > 0 {
         widgets::muted(ui, tf!("Changes still to send: {}", status.pending));
     }
-    if !status.remote_check_succeeded {
+    if !checking && !status.remote_check_succeeded {
         widgets::muted(ui, tr("Could not check changes from other PCs"));
     }
     if status.conflicts > 0 {
@@ -2158,7 +2164,11 @@ fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, actions: &mut Vec<Action
 /// Hour and minute fields; the change is sent with its button, not on every step.
 fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(u16)) {
     let pending_id = ui.scope_id().with(("daily-sync-pending", drive));
-    let mut minute_of_day: u16 = ui.data(|data| data.get_temp(pending_id)).unwrap_or(saved);
+    // an edit belongs to the time it started from: another saved time replaces it
+    let mut minute_of_day = ui
+        .data(|data| data.get_temp::<(u16, u16)>(pending_id))
+        .filter(|(from, _)| *from == saved)
+        .map_or(saved, |(_, edit)| edit);
     ui.horizontal(|ui| {
         let (mut hour, mut minute) = (minute_of_day / 60, minute_of_day % 60);
         let label = ui.label(tr("Hour"));
@@ -2174,7 +2184,7 @@ fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(
             apply(minute_of_day);
         }
     });
-    ui.data_mut(|data| data.insert_temp(pending_id, minute_of_day));
+    ui.data_mut(|data| data.insert_temp(pending_id, (saved, minute_of_day)));
 }
 
 const SNAPSHOT_INTERVALS: [(u64, &str); 11] = [
@@ -4329,6 +4339,86 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("Changes still to send: 3");
         harness.get_by_label("Conflicting copies to review: 2");
+    }
+
+    #[test]
+    fn a_sync_just_turned_on_says_it_is_checking_in_either_language() {
+        for (lang, expected, up_to_date) in [
+            (
+                crate::i18n::Lang::EnUs,
+                "Checking for changes from other PCs…",
+                "Up to date",
+            ),
+            (
+                crate::i18n::Lang::PtBr,
+                "Verificando alterações de outros PCs…",
+                "Em dia",
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            state.model.sync.insert(
+                "a".into(),
+                SyncStatus {
+                    drive: "a".into(),
+                    on: true,
+                    remote_check_succeeded: false,
+                    pending: 0,
+                    conflicts: 0,
+                    devices: Vec::new(),
+                },
+            );
+            state.model.sync_unchecked.insert("a".into());
+            let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+            harness.get_by_label(expected);
+            assert!(harness.query_by_label(up_to_date).is_none());
+            assert!(
+                harness
+                    .query_all_by_label_contains("Could not check")
+                    .next()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn the_daily_time_follows_a_time_saved_elsewhere() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.drives[0].snapshot_daily_at = Some(9 * 60);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness.state_mut().model.drives[0].snapshot_daily_at = Some(3 * 60);
+        harness.run_steps(4);
+        assert!(harness.query_by_label("Apply time").is_none());
+    }
+
+    #[test]
+    fn a_drive_with_every_pending_file_paused_does_not_say_it_waits_for_a_slot() {
+        for (paused_files, expected, absent) in [
+            (2, "Uploads are paused", "Waiting for an upload slot"),
+            (1, "Waiting for an upload slot", "Uploads are paused"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Uploads;
+            state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            state.model.transfers.insert(
+                "a".into(),
+                TransferInfo {
+                    queued: 2,
+                    paused: paused_files,
+                    pending_bytes: 512,
+                    ..Default::default()
+                },
+            );
+            let harness = harness_for(state, vec2(1_080.0, 3_000.0));
+            assert!(harness.query_all_by_label(expected).next().is_some());
+            assert!(harness.query_all_by_label(absent).next().is_none());
+        }
     }
 
     #[test]

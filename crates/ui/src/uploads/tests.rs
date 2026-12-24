@@ -2605,3 +2605,11 @@ fn the_speed_chart_tells_a_screen_reader_what_it_shows() {
     }
     set_lang(Lang::EnUs);
 }
+
+#[test]
+fn pause_all_is_not_offered_once_every_file_is_already_pausing() {
+    let mut state = sample_state();
+    state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Pausing;
+    let harness = harness_with(1_280.0, state);
+    assert!(harness.query_by_label("Pause all").is_none());
+}

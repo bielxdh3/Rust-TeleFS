@@ -1536,3 +1536,16 @@ async fn premium_detection_that_never_answers_gives_up_instead_of_blocking_the_m
         started.elapsed()
     );
 }
+
+#[tokio::test]
+async fn checking_a_part_sees_that_its_message_was_deleted() {
+    let (t, s) = setup();
+    let remote = put(&s, b"gone soon").await;
+    let (channel, message) = decode_ref(&remote).unwrap();
+    s.get_range(&remote, 0, 4).await.unwrap(); // its document is now cached
+    s.check_part(&remote).await.unwrap();
+
+    t.delete_messages(channel, &[message]).await.unwrap();
+
+    assert!(s.check_part(&remote).await.is_err());
+}

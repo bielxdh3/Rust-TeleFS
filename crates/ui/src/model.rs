@@ -583,6 +583,8 @@ pub struct Model {
     pub drives: Vec<DriveInfo>,
     pub transfers: BTreeMap<DriveId, TransferInfo>,
     /// Told by the agent for each mounted drive.
+    /// Drives whose sync was just turned on and has not reported a check yet.
+    pub sync_unchecked: BTreeSet<DriveId>,
     pub sync: BTreeMap<DriveId, SyncStatus>,
     pub uploads: UploadsState,
     pub page: Page,
@@ -672,6 +674,7 @@ impl Model {
             login: LoginForm::default(),
             drives: Vec::new(),
             transfers: BTreeMap::new(),
+            sync_unchecked: BTreeSet::new(),
             sync: BTreeMap::new(),
             uploads: UploadsState::default(),
             page: Page::default(),
@@ -806,6 +809,7 @@ impl Model {
             t.uploading += s.uploading;
             t.failed += s.failed;
             t.unverified += s.unverified;
+            t.paused += s.paused;
             t.pending_bytes += s.pending_bytes;
             t.failed_bytes += s.failed_bytes;
             t.confirmed_bytes += s.confirmed_bytes;
@@ -923,7 +927,10 @@ impl Model {
         let mapped: Vec<_> = self
             .folder_channels
             .iter()
-            .filter(|(_, routes)| !routes.is_empty())
+            // mirroring creates the first destination by itself
+            .filter(|(drive, routes)| {
+                !routes.is_empty() || self.folder_mirroring.get(*drive) == Some(&true)
+            })
             .map(|(drive, _)| drive.clone())
             .collect();
         for id in mapped {
@@ -960,6 +967,8 @@ impl Model {
             }
             Incoming::Disconnected { reason } => {
                 self.connection = Connection::Offline { reason };
+                self.sync.clear();
+                self.sync_unchecked.clear();
                 let canceling: Vec<_> = self
                     .pending
                     .values()
@@ -1007,6 +1016,7 @@ impl Model {
                 Event::Auth(a) => self.set_auth(a),
                 Event::Drive(d) => self.upsert(d),
                 Event::Sync(status) => {
+                    self.sync_unchecked.remove(&status.drive);
                     self.sync.insert(status.drive.clone(), status);
                 }
                 Event::Transfers(t) => {
@@ -2238,9 +2248,22 @@ impl Model {
             Some(x) => *x = d,
             None => self.drives.push(d),
         }
+        self.forget_stopped_sync();
         if self.mark_first_drive_created_if_needed() {
             self.save_prefs();
         }
+    }
+
+    /// Only a mounted drive is synced; anything else must not keep its last answer.
+    fn forget_stopped_sync(&mut self) {
+        let drives = &self.drives;
+        let mounted = |id: &DriveId| {
+            drives
+                .iter()
+                .any(|d| d.id == *id && d.state == DriveState::Mounted)
+        };
+        self.sync.retain(|id, _| mounted(id));
+        self.sync_unchecked.retain(mounted);
     }
 
     fn mark_first_drive_created_if_needed(&mut self) -> bool {
@@ -2274,6 +2297,8 @@ impl Model {
                     .retain(|busy| !matches!(busy, Busy::ChatDocuments(_)));
                 self.folder_channels.clear();
                 self.folder_mirroring.clear();
+                self.sync.clear();
+                self.sync_unchecked.clear();
                 self.conversation_filter.clear();
                 self.selected_import_chats.clear();
                 self.available_chats_loaded = false;
@@ -2423,6 +2448,7 @@ impl Model {
             }
             (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
                 self.drives = drives;
+                self.forget_stopped_sync();
                 if self.mark_first_drive_created_if_needed() {
                     self.save_prefs();
                 }
@@ -2685,6 +2711,11 @@ impl Model {
             (Pending::SetDriveSync(id, enabled), r) => match r {
                 Ok(_) => {
                     if let Some(status) = self.sync.get_mut(&id) {
+                        // what was checked while it was off says nothing about the other PCs
+                        if enabled && !status.on {
+                            status.remote_check_succeeded = false;
+                            self.sync_unchecked.insert(id);
+                        }
                         status.on = enabled;
                     }
                 }

@@ -426,6 +426,27 @@ impl Catalog {
         self.db.tx(|c| mkdir(c, parent, name))
     }
 
+    /// [`Catalog::mkdir`] with a given [`Catalog::uid`], or `None` if a node, deleted or not,
+    /// already has it.
+    pub fn mkdir_with_uid(&self, parent: NodeId, name: &str, uid: &str) -> Result<Option<Node>> {
+        self.db.tx(|c| {
+            let held: bool = c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM nodes WHERE uid = ?1)",
+                [uid],
+                |r| r.get(0),
+            )?;
+            if held {
+                return Ok(None);
+            }
+            let node = mkdir(c, parent, name)?;
+            c.execute(
+                "UPDATE nodes SET uid = ?2 WHERE id = ?1",
+                (node.id as i64, uid),
+            )?;
+            Ok(Some(node))
+        })
+    }
+
     pub fn create(&self, parent: NodeId, name: &str) -> Result<Node> {
         self.db.tx(|c| create(c, parent, name))
     }
