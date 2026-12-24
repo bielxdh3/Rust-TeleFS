@@ -51,7 +51,7 @@ Run on 2026-12-23 at `c28a03a` (this branch with the 1.2 fixes merged), Rust 1.1
 
 The one failure is `a_hung_chunk_upload_does_not_stop_a_large_ram_staged_write`: after the stalled chunks are retried, the debug build does not move 512 MiB within the test's 90 second bound on the phone. The same suite built with `--release` passes 15 of 15 on the same phone, so this is debug-build speed. No test or timeout was changed.
 
-The `--no-default-features` build of `telefs-telegram` reports three dead-code warnings (`slow_lane_hedge_delay`, `first_success_with_optional_hedge`, `take_round_trip_samples`); it still builds and passes.
+The three dead-code warnings of the `--no-default-features` build of `telefs-telegram` are fixed; `clippy --all-targets -- -D warnings` passes with and without default features.
 
 ## PENDING FOR OWNER
 
