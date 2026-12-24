@@ -2604,7 +2604,6 @@ fn synced(on: bool) -> Event {
     })
 }
 
-
 #[test]
 fn turning_sync_on_does_not_count_the_check_made_while_it_was_off() {
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);

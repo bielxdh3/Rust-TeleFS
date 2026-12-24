@@ -1929,7 +1929,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             ui.add_space(theme::space::M);
             if let Some(status) = model.sync.get(&id) {
                 let checking = model.sync_unchecked.contains(&status.drive);
-                        sync_section(ui, status, checking, actions);
+                sync_section(ui, status, checking, actions);
                 ui.add_space(theme::space::M);
             }
             widgets::muted(ui, snapshot_backup_status(drive.last_snapshot_at_ms));
@@ -2123,12 +2123,7 @@ fn forget_device(ui: &mut egui::Ui, drive: &str, device: &str, actions: &mut Vec
 }
 
 /// Keeping a mounted drive in step with other PCs: the switch, then where it stands in words.
-fn sync_section(
-    ui: &mut egui::Ui,
-    status: &SyncStatus,
-    checking: bool,
-    actions: &mut Vec<Action>,
-) {
+fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, checking: bool, actions: &mut Vec<Action>) {
     let mut on = status.on;
     if ui
         .checkbox(&mut on, tr("Keep this drive in step with my other PCs"))
