@@ -670,3 +670,36 @@ fn a_clean_block_the_cache_file_no_longer_reaches_is_stored_again_when_fetched()
         "the block is accounted once"
     );
 }
+
+#[test]
+fn staging_a_block_zero_fills_it_in_bulk_not_byte_by_byte() {
+    use std::time::{Duration, Instant};
+    // `Vec::resize` on bytes is one checked write per byte in a debug build: drive writes, which
+    // stage one block per request, crawled. A bulk copy of the same size is the yardstick, timed
+    // next to each block so that a loaded machine slows both.
+    const LEN: usize = 1 << 20;
+    const BLOCKS: u64 = 64;
+    let zeros = vec![0u8; LEN];
+    let mut staging = MemoryStaging::new(Arc::new(Default::default()), u64::MAX, None);
+    let (mut bulk, mut staged) = (Duration::ZERO, Duration::ZERO);
+    let mut copies = Vec::new();
+    for block in 0..BLOCKS {
+        let start = Instant::now();
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(LEN).unwrap();
+        copy.extend_from_slice(&zeros);
+        copies.push(std::hint::black_box(copy));
+        bulk += start.elapsed();
+
+        // a fresh block, then growth of an existing one: the two ways a block gets zeros
+        let start = Instant::now();
+        staging.set_block((ROOT_ID, block), LEN / 2, None).unwrap();
+        staging.set_block((ROOT_ID, block), LEN, None).unwrap();
+        staged += start.elapsed();
+    }
+    assert!(staging.blocks.values().all(|b| b == &zeros));
+    assert!(
+        staged < bulk * 8 + Duration::from_millis(50),
+        "staging {BLOCKS} blocks took {staged:?}; bulk copies of them took {bulk:?}"
+    );
+}
