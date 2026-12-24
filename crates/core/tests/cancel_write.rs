@@ -145,3 +145,46 @@ async fn an_upload_already_running_does_not_publish_a_cancelled_write() {
     assert_eq!(fx.vol.stat("/f").unwrap().version, 0, "nothing published");
     assert_eq!(fx.vol.unverified().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn closing_the_handle_while_a_write_waits_still_holds_the_partial_data() {
+    let fx = ram();
+    let h = fx.vol.create("/f").unwrap();
+    fx.storage.close_gate(Op::Put);
+    let data = pattern(8192);
+    let token = CancellationToken::new();
+    let (res, ()) = tokio::join!(fx.vol.write_cancellable(h, 0, &data, &token), async {
+        wait_until(|| fx.vol.fstat(h).unwrap().size == 4096).await;
+        fx.vol.close(h).unwrap();
+        token.cancel();
+    });
+    assert_eq!(res.unwrap_err().kind(), ErrorKind::Cancelled);
+    fx.storage.open_gate(Op::Put);
+
+    assert!(fx.vol.run_uploads(2).await.unwrap().is_empty());
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 0, "nothing published");
+    assert_eq!(fx.vol.unverified().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_later_write_does_not_release_a_held_file_to_the_upload_already_running() {
+    let fx = ram();
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.write(h, 0, &pattern(2048)).await.unwrap();
+    fx.vol.close(h).unwrap();
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let upload = tokio::spawn(async move { vol.run_uploads(1).await });
+    wait_until(|| fx.storage.calls(Op::Put) > 0).await;
+
+    let h = fx.vol.open_file("/f").unwrap();
+    cancel_partial_write(&fx, h, 2048, &pattern(8192), 4096).await;
+    fx.vol.write(h, 0, &[9; 10]).await.unwrap();
+    fx.vol.close(h).unwrap();
+    fx.storage.open_gate(Op::Put);
+    upload.await.unwrap().unwrap();
+    fx.vol.run_uploads(1).await.unwrap();
+
+    assert_eq!(fx.vol.stat("/f").unwrap().version, 0, "nothing published");
+    assert_eq!(fx.vol.unverified().unwrap().len(), 1);
+}
