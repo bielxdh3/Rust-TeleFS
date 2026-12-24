@@ -39,7 +39,7 @@ use telefs_telegram::error::{TgError, classify};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
 use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage, encode_dialog_ref};
-use telefs_telegram::sync_log::SyncLog;
+use telefs_telegram::sync_log::{SyncError, SyncLog};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute, ChatDocument, DialogKind, Transport};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -1111,6 +1111,10 @@ impl<T: Transport> SnapCtx<T> {
                 .await;
             if self.cancel.is_cancelled() {
                 return Ok(None);
+            }
+            // not yet joined while a grouped send runs: nothing is known to conflict
+            if matches!(synced, Err(SyncError::Drive(CoreError::Cancelled))) {
+                return Err("the drive is busy sending files; try again later".to_owned());
             }
             if synced.is_ok_and(|moved| moved.is_some())
                 && self

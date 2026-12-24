@@ -8446,3 +8446,90 @@ async fn a_refused_unmount_leaves_sync_sending() {
     .await;
     fx.agent.shutdown().await;
 }
+
+/// Regression: a PC joining the sync while a grouped send was in flight took the busy sync pass
+/// for a conflict and saved a conflict copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_sync_pass_is_not_a_conflict() {
+    async fn sync_on(agent: &Ag, drive: &str) {
+        ok(
+            agent,
+            RequestBody::SetDriveSync {
+                drive: drive.into(),
+                enabled: true,
+            },
+        )
+        .await;
+    }
+    let first = fixture(fast(), true).await;
+    let original = add(&first.agent, "shared", "X:").await;
+    mount(&first.agent, &original.id).await;
+    sync_on(&first.agent, &original.id).await;
+    let a = first.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&a, "/a.txt", b"from a").await;
+    eventually("A to publish its file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a.txt").unwrap().version > 0
+    })
+    .await;
+    ok(
+        &first.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let channel =
+        telefs_agent::drive::load_drives(&first.paths.drives_file()).unwrap()[0].channel_id;
+
+    let other_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(other_pc.path().join("agent"));
+    let (second, mounter) = build(&paths, &first.transport, fast());
+    second.start().await;
+    second.set_bundle_limit(1 << 20);
+    let adopted = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &adopted.id).await;
+    let b = mounter.mounted.lock().unwrap()[0].1.clone();
+    // a head newer than the one B started from
+    write_file(&a, "/a2.txt", b"more from a").await;
+    eventually("A to publish its second file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a2.txt").unwrap().version > 0
+    })
+    .await;
+    ok(
+        &first.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    let (reached, release) = first.transport.pause_next_call("save_file_part");
+    for path in ["/b1.txt", "/b2.txt", "/b3.txt"] {
+        write_file(&b, path, b"from b").await;
+    }
+    reached.notified().await;
+    sync_on(&second, &adopted.id).await;
+
+    let busy = second
+        .handle(RequestBody::SnapshotNow {
+            drive: adopted.id.clone(),
+        })
+        .await;
+    release.notify_one();
+    let busy = busy.unwrap_err();
+    assert_ne!(busy.code, ErrorCode::Conflict, "{busy:?}");
+
+    second.shutdown().await;
+    first.agent.shutdown().await;
+}
