@@ -443,6 +443,12 @@ impl Catalog {
                 "UPDATE nodes SET uid = ?2 WHERE id = ?1",
                 (node.id as i64, uid),
             )?;
+            // where it was made: sync tells a folder still there from one the person moved
+            c.execute(
+                "INSERT OR REPLACE INTO meta_text(key, value)
+                 SELECT 'made:' || ?2, uid || '/' || ?3 FROM nodes WHERE id = ?1",
+                (parent as i64, uid, &node.name),
+            )?;
             Ok(Some(node))
         })
     }

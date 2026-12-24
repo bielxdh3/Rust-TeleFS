@@ -9253,3 +9253,31 @@ async fn a_folder_that_fails_does_not_stop_the_next_one() {
     assert_eq!(mirrored_folders(&fx, &drive.id).await, ["/Second"]);
     fx.agent.shutdown().await;
 }
+
+/// B renames the adopted folder before reading A's copy of it: the rename is published on top.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adopted_folder_renamed_on_the_second_pc_keeps_the_new_name_on_both() {
+    let check = Duration::from_millis(100);
+    let pcs = SharedDrive::new(check, check).await;
+    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
+    let channels = pcs.first.transport.calls("create_channel");
+    let phone = pcs.first.transport.seed_channel("Phone", "").channel.id;
+    eventually("the folder on both PCs", || async {
+        !SharedDrive::routes(&pcs.first.agent, &pcs.on_a)
+            .await
+            .is_empty()
+            && !SharedDrive::routes(&pcs.second, &pcs.on_b).await.is_empty()
+    })
+    .await;
+    pcs.b.rename("/Phone", "/Mobile", false).unwrap();
+    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
+    eventually("A's folder published", || async {
+        pcs.a.sync_pending().unwrap().is_empty()
+    })
+    .await;
+
+    pcs.assert_converge(phone, channels).await;
+    pcs.assert_one("Mobile", phone, channels).await;
+    pcs.shutdown().await;
+}
