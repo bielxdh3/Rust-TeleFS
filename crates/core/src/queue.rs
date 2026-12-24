@@ -451,14 +451,26 @@ impl Queue {
 
     /// Give a claimed job back without penalty (its data changed while uploading).
     pub fn requeue(&self, node: NodeId) -> Result<()> {
-        self.db.tx(|c| set_state(c, node, JobState::Queued))
+        self.db.tx(|c| {
+            // only the user takes a job out of `unverified`
+            let held: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM upload_jobs WHERE node = ?1 AND state = 'unverified')",
+                [node as i64],
+                |r| r.get(0),
+            )?;
+            if held {
+                return Ok(());
+            }
+            set_state(c, node, JobState::Queued)
+        })
     }
 
     /// Record a failed attempt; returns the job's new state.
     pub fn fail_attempt(&self, node: NodeId, err: &StorageError) -> Result<JobState> {
         self.db.tx(|c| {
             let write_pending: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE node = ?1 AND dirty = 1 AND write_pending = 1)",
+                "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE node = ?1 AND dirty = 1 AND write_pending = 1)
+                     OR EXISTS(SELECT 1 FROM upload_jobs WHERE node = ?1 AND state = 'unverified')",
                 [node as i64],
                 |r| r.get(0),
             )?;

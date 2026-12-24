@@ -1437,23 +1437,30 @@ impl<S: RemoteStorage> Volume<S> {
         token: &CancellationToken,
     ) -> Result<()> {
         let stop = self.inner.quiesce.child_token();
+        // resolved first: the handle may be closed while the write waits
+        let id = self.node_of(h);
         let mut applied = 0;
         let write = self.write_until(h, offset, data, &stop, &mut applied);
         let result = stoppable(token, &stop, write).await;
         if token.is_cancelled() && result.is_err() {
             if applied > 0 {
-                self.hold_partial_write(self.node_of(h)?)?;
+                self.hold_partial_write(id?)?;
             }
             return Err(CoreError::Cancelled);
         }
         result
     }
 
-    /// Keep a half applied write from being published. The pending mark makes an upload that is
-    /// already running, and would queue the job again, hold it too.
+    /// Keep a half applied write from being published. The new epoch stops an upload that is
+    /// already running before it publishes. With nothing dirty, an upload already took the data
+    /// and there is nothing left to hold.
     fn hold_partial_write(&self, id: NodeId) -> Result<()> {
         let guard = self.guard(id);
-        let _st = lock(&guard);
+        let mut st = lock(&guard);
+        if !self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+            return Ok(());
+        }
+        st.bump_all();
         self.inner.cache.mark_write_pending(id)?;
         self.inner.queue.mark_unverified(id)
     }
