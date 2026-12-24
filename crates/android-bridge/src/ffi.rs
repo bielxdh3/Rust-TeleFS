@@ -5,12 +5,14 @@
 //! [`Cancellation::cancel`]. The calls that are not `suspend` touch the SQLite catalog, so the app
 //! makes them off the main thread.
 
-use crate::{error, facade, runtime};
+use crate::{error, facade, login, runtime};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use telefs_core::catalog;
 use telefs_core::storage::RemoteStorage;
+use telefs_telegram::auth::AuthState;
+use telefs_telegram::transport::Transport;
 
 #[uniffi::export]
 pub fn bridge_version() -> String {
@@ -279,5 +281,142 @@ impl OpenFile {
     /// twice is not an error, and it reports a failure that releasing would swallow.
     pub fn close_file(&self) -> Result<()> {
         self.0.close()
+    }
+}
+
+/// Where the sign-in stands. It carries nothing secret, so the app may log it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum LoginState {
+    LoggedOut,
+    /// Show [`Login::qr_url`] as a QR code until `expires_at` (unix seconds).
+    QrPending {
+        expires_at: i64,
+    },
+    CodeSent,
+    PasswordRequired {
+        hint: Option<String>,
+    },
+    LoggedIn,
+}
+
+impl From<AuthState> for LoginState {
+    fn from(state: AuthState) -> Self {
+        match state {
+            AuthState::LoggedOut => Self::LoggedOut,
+            AuthState::QrPending { expires, .. } => Self::QrPending {
+                expires_at: expires,
+            },
+            AuthState::CodeSent => Self::CodeSent,
+            AuthState::PasswordRequired { hint } => Self::PasswordRequired { hint },
+            AuthState::LoggedIn => Self::LoggedIn,
+        }
+    }
+}
+
+trait LoginOps: Send + Sync {
+    fn state(&self) -> AuthState;
+    fn check<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, LoginState>;
+    fn request_code<'a>(
+        &'a self,
+        phone: String,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, ()>;
+    fn submit_code<'a>(
+        &'a self,
+        code: String,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, LoginState>;
+    fn submit_password<'a>(
+        &'a self,
+        password: String,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, ()>;
+    fn run_qr<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, ()>;
+}
+
+impl<T: Transport> LoginOps for login::Login<T> {
+    fn state(&self) -> AuthState {
+        self.state()
+    }
+
+    fn check<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, LoginState> {
+        Box::pin(async move { Ok(self.check(cancel).await?.into()) })
+    }
+
+    fn request_code<'a>(
+        &'a self,
+        phone: String,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(self.request_code(phone, cancel).await?) })
+    }
+
+    fn submit_code<'a>(
+        &'a self,
+        code: String,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, LoginState> {
+        Box::pin(async move { Ok(self.submit_code(code, cancel).await?.into()) })
+    }
+
+    fn submit_password<'a>(
+        &'a self,
+        password: String,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(self.submit_password(password, cancel).await?) })
+    }
+
+    fn run_qr<'a>(&'a self, cancel: &'a runtime::Cancellation) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(self.run_qr(cancel).await?) })
+    }
+}
+
+/// The sign-in. Like [`Drive`], Kotlin gets no constructor until the bridge carries the real
+/// Telegram client and a session store.
+#[derive(uniffi::Object)]
+pub struct Login(Box<dyn LoginOps>);
+
+impl Login {
+    pub fn wrap<T: Transport>(login: login::Login<T>) -> Arc<Self> {
+        Arc::new(Self(Box::new(login)))
+    }
+}
+
+#[uniffi::export]
+impl Login {
+    pub fn state(&self) -> LoginState {
+        self.0.state().into()
+    }
+
+    /// The link to draw while the state is `QrPending`. It signs a device in: never log it.
+    pub fn qr_url(&self) -> Option<String> {
+        match self.0.state() {
+            AuthState::QrPending { url, .. } => Some(url),
+            _ => None,
+        }
+    }
+
+    /// Whether the stored session still signs in.
+    pub async fn check(&self, cancel: Arc<Cancellation>) -> Result<LoginState> {
+        self.0.check(&cancel.0).await
+    }
+
+    pub async fn request_code(&self, phone: String, cancel: Arc<Cancellation>) -> Result<()> {
+        self.0.request_code(phone, &cancel.0).await
+    }
+
+    pub async fn submit_code(&self, code: String, cancel: Arc<Cancellation>) -> Result<LoginState> {
+        self.0.submit_code(code, &cancel.0).await
+    }
+
+    pub async fn submit_password(&self, password: String, cancel: Arc<Cancellation>) -> Result<()> {
+        self.0.submit_password(password, &cancel.0).await
+    }
+
+    /// Returns when the code was scanned: signed in, or the state asks for the 2FA password.
+    /// Poll [`Login::state`] meanwhile. Any other step stops it, with `cancelled`.
+    pub async fn run_qr(&self, cancel: Arc<Cancellation>) -> Result<()> {
+        self.0.run_qr(&cancel.0).await
     }
 }
