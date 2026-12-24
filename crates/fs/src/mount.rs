@@ -492,7 +492,7 @@ impl<S: RemoteStorage> Mount<S> {
                     (self.shared.api.FspFileSystemStopDispatcher)(self.fs);
                 }
                 self.shared.contexts.drain_with(|context| {
-                    adapter::release_ctx(
+                    adapter::abandon_ctx(
                         &self.shared.vol,
                         &self.shared.open_count,
                         context,

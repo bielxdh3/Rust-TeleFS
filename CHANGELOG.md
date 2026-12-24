@@ -2,6 +2,7 @@
 
 ## 1.2.0
 
+- A file still being copied when TeleFS closed or the drive was force-unmounted is held for your decision instead of being uploaded as complete.
 - Sync-log batches are serialized per volume, and read cursors never move backwards.
 - A refused unmount no longer stops a mounted drive from syncing.
 - A drive left partly unmounted says that syncing, backups and folder mirroring are stopped, and offers to unmount it again.

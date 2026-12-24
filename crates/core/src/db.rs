@@ -391,6 +391,20 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
     if !present {
         tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")?;
     }
+    // `open_write`: a handle wrote and was not closed yet. `content_lost`: a never published
+    // file whose bytes existed only in RAM when the process ended.
+    for (table, column) in [("cache_entries", "open_write"), ("nodes", "content_lost")] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            ))?;
+        }
+    }
     tx.execute_batch(
         "CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_job AFTER INSERT ON upload_jobs BEGIN
              UPDATE upload_jobs SET blocked = EXISTS(

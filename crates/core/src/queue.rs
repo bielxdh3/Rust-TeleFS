@@ -298,9 +298,10 @@ impl Queue {
         })
     }
 
-    /// Crash recovery: interrupted uploads go back to the queue. Jobs with an interrupted write
-    /// are `unverified`; after a reboot, other data written after its last fsync is unverified too.
-    /// Unflushed staged data is queued when neither condition applies.
+    /// Crash recovery: interrupted uploads go back to the queue. Jobs with an interrupted write, or
+    /// with a writer that never closed the file, are `unverified`; after a reboot, other data
+    /// written after its last fsync is unverified too. Unflushed data the application had closed
+    /// is queued when neither condition applies.
     pub fn recover(&self, rebooted: bool) -> Result<()> {
         self.db.tx(|c| {
             let staged = if rebooted { "unverified" } else { "queued" };
@@ -323,7 +324,8 @@ impl Queue {
             )?;
             c.execute(
                 "UPDATE upload_jobs SET state = 'unverified', updated_at = ?1
-                 WHERE node IN (SELECT node FROM cache_entries WHERE dirty = 1 AND write_pending = 1)",
+                 WHERE node IN (SELECT node FROM cache_entries
+                                WHERE dirty = 1 AND (write_pending = 1 OR open_write = 1))",
                 [now_ms()],
             )?;
             Ok(())
@@ -355,7 +357,7 @@ impl Queue {
             )?;
             if n > 0 {
                 c.execute(
-                    "UPDATE cache_entries SET write_pending = 0 WHERE node = ?1",
+                    "UPDATE cache_entries SET write_pending = 0, open_write = 0 WHERE node = ?1",
                     [node as i64],
                 )?;
             }
@@ -451,14 +453,26 @@ impl Queue {
 
     /// Give a claimed job back without penalty (its data changed while uploading).
     pub fn requeue(&self, node: NodeId) -> Result<()> {
-        self.db.tx(|c| set_state(c, node, JobState::Queued))
+        self.db.tx(|c| {
+            // only the user takes a job out of `unverified`
+            let held: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM upload_jobs WHERE node = ?1 AND state = 'unverified')",
+                [node as i64],
+                |r| r.get(0),
+            )?;
+            if held {
+                return Ok(());
+            }
+            set_state(c, node, JobState::Queued)
+        })
     }
 
     /// Record a failed attempt; returns the job's new state.
     pub fn fail_attempt(&self, node: NodeId, err: &StorageError) -> Result<JobState> {
         self.db.tx(|c| {
             let write_pending: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE node = ?1 AND dirty = 1 AND write_pending = 1)",
+                "SELECT EXISTS(SELECT 1 FROM cache_entries WHERE node = ?1 AND dirty = 1 AND write_pending = 1)
+                     OR EXISTS(SELECT 1 FROM upload_jobs WHERE node = ?1 AND state = 'unverified')",
                 [node as i64],
                 |r| r.get(0),
             )?;

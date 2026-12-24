@@ -77,6 +77,8 @@ struct Row {
     readonly: bool,
     /// An upload of newer content is not confirmed yet.
     busy: bool,
+    /// Never published, and its bytes were lost with the RAM: the empty node is not its content.
+    lost: bool,
     sent: Option<Sent>,
 }
 
@@ -97,7 +99,8 @@ fn rows(c: &Connection, uid: Option<&str>) -> Result<Vec<Row>> {
                 EXISTS (SELECT 1 FROM upload_jobs j
                         WHERE j.node = n.id AND j.state <> 'remote_confirmed'),
                 s.parent, s.name, s.version, s.mtime, s.readonly, s.revision, n.size,
-                EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = n.id AND e.dirty = 1)
+                EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = n.id AND e.dirty = 1),
+                n.content_lost = 1 AND n.version = 0
          FROM nodes n JOIN nodes p ON p.id = n.parent LEFT JOIN sync_nodes s ON s.uid = n.uid
          WHERE n.deleted = 0 AND (?1 IS NULL OR (n.uid = ?1 AND n.uid <> ''))
            AND n.id NOT IN (SELECT node FROM remote_view_directories
@@ -129,6 +132,7 @@ fn rows(c: &Connection, uid: Option<&str>) -> Result<Vec<Row>> {
             busy: r.get(10)?,
             size: r.get::<_, i64>(17)? as u64,
             dirty: r.get(18)?,
+            lost: r.get(19)?,
             sent,
         })
     })?;
@@ -188,7 +192,7 @@ fn change(c: &Connection, row: &Row) -> Result<Option<SyncRecord>> {
         };
         return record(sent.revision, to);
     }
-    if row.busy {
+    if row.busy || row.lost {
         return Ok(None);
     }
     let new_content = !row.dir && row.sent.as_ref().is_none_or(|s| s.version != row.version);

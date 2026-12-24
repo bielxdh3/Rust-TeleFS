@@ -160,3 +160,38 @@ async fn a_remote_view_keeps_its_name_when_another_pc_uses_it() {
         ]
     );
 }
+
+fn ram() -> Fx {
+    let mut cfg = common::config(PART, 1 << 20);
+    cfg.memory_staging = true;
+    Fx::with_config(cfg)
+}
+
+#[tokio::test]
+async fn a_new_file_lost_with_ram_is_never_announced_as_empty() {
+    let mut fx = ram();
+    let open = fx.vol.create("/open.bin").unwrap();
+    fx.vol.write(open, 0, b"half").await.unwrap();
+    let closed = fx.vol.create("/closed.bin").unwrap();
+    fx.vol.write(closed, 0, b"whole").await.unwrap();
+    fx.vol.close(closed).unwrap();
+    let empty = fx.vol.create("/empty.bin").unwrap();
+    fx.vol.close(empty).unwrap();
+    fx.reopen();
+    assert_eq!(
+        names(&fx.vol.sync_pending().unwrap()),
+        ["put empty.bin +data"]
+    );
+
+    let mut log = 0;
+    send_all(&fx, &mut log);
+
+    // saved again over the shell, as an empty file: now it is what the user wants
+    let h = fx.vol.open_file("/open.bin").unwrap();
+    fx.vol.truncate(h, 0).await.unwrap();
+    fx.vol.close(h).unwrap();
+    assert_eq!(
+        names(&fx.vol.sync_pending().unwrap()),
+        ["put open.bin +data"]
+    );
+}

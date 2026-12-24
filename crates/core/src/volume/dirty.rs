@@ -346,6 +346,7 @@ impl<S: RemoteStorage> Volume<S> {
 
         let new_blocks: Vec<u64> = (b0..=b1).filter(|b| !resident.contains(b)).collect();
         let new_size = node.size.max(end);
+        cache.mark_open_write(id)?;
         cache.mark_write_pending(id)?;
         match cache.mark_resident(id, &new_blocks, new_size) {
             Ok(()) => {}
@@ -753,6 +754,9 @@ impl<S: RemoteStorage> Volume<S> {
             .entry(id)?
             .filter(|e| e.dirty)
             .ok_or_else(|| CoreError::Integrity("dirty entry vanished".into()))?;
+        if !by_import {
+            cache.mark_open_write(id)?;
+        }
         if len > node.size {
             st.bump(node.size, len);
             self.note_unsynced(id, &mut st)?;

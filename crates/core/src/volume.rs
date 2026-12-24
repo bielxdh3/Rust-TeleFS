@@ -375,7 +375,8 @@ struct Inner<S> {
     /// Publications with a put in flight (an import, a spill part). Their journal rows are not
     /// orphans, whatever the file's current publication has become (F13).
     live: Live,
-    handles: Mutex<HashMap<u64, NodeId>>,
+    /// Open handles: the node, and whether this handle changed content it has not flushed.
+    handles: Mutex<HashMap<u64, (NodeId, bool)>>,
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
     /// Serializes one RAM-backed write operation while its chunks wait for buffer room.
@@ -1101,9 +1102,14 @@ impl<S: RemoteStorage> Volume<S> {
     /// marked unsynced, so recovery after a power loss never trusts it blindly.
     /// The handle is released even when queueing fails (the error is still returned).
     pub fn close(&self, h: Handle) -> Result<()> {
-        let id = lock(&self.inner.handles)
+        let finished = self.finish_writes(h);
+        let (id, _) = lock(&self.inner.handles)
             .remove(&h.0)
             .ok_or(CoreError::BadHandle)?;
+        finished.and(self.queue_closed(id))
+    }
+
+    fn queue_closed(&self, id: NodeId) -> Result<()> {
         match self.inner.catalog.get(id) {
             Ok(n) if n.kind == NodeKind::File => match self.inner.cache.entry(id) {
                 Ok(Some(entry)) if entry.dirty => self.inner.queue.promote(id),
@@ -1112,6 +1118,46 @@ impl<S: RemoteStorage> Volume<S> {
             },
             Ok(_) | Err(CoreError::NotFound) => Ok(()),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Release a handle the application never closed (a forced unmount). If it changed the file,
+    /// the content may be half copied: it stays here as `unverified` until the user decides.
+    pub fn abandon(&self, h: Handle) -> Result<()> {
+        let (id, wrote) = lock(&self.inner.handles)
+            .remove(&h.0)
+            .ok_or(CoreError::BadHandle)?;
+        if wrote {
+            let guard = self.guard(id);
+            let mut st = lock(&guard);
+            if self.inner.cache.open_write(id)? {
+                st.bump_all(); // an upload of it in flight must not publish
+                return self.inner.queue.mark_unverified(id);
+            }
+        }
+        self.queue_closed(id)
+    }
+
+    /// The application closed or flushed this handle: what it wrote so far is what it meant to.
+    pub fn finish_writes(&self, h: Handle) -> Result<()> {
+        let id = {
+            let mut handles = lock(&self.inner.handles);
+            let entry = handles.get_mut(&h.0).ok_or(CoreError::BadHandle)?;
+            if !std::mem::replace(&mut entry.1, false) {
+                return Ok(());
+            }
+            let id = entry.0;
+            if handles.values().any(|&(node, wrote)| node == id && wrote) {
+                return Ok(());
+            }
+            id
+        };
+        self.inner.cache.clear_open_write(id)
+    }
+
+    fn mark_handle_wrote(&self, h: Handle) {
+        if let Some(entry) = lock(&self.inner.handles).get_mut(&h.0) {
+            entry.1 = true;
         }
     }
 
@@ -1141,6 +1187,7 @@ impl<S: RemoteStorage> Volume<S> {
             if st.epoch == epoch {
                 self.inner.queue.promote_synced(id)?;
                 st.unsynced = false;
+                self.finish_writes(h)?;
             } else {
                 self.inner.queue.promote(id)?;
             }
@@ -1323,6 +1370,7 @@ impl<S: RemoteStorage> Volume<S> {
         } else {
             None
         };
+        self.mark_handle_wrote(h);
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
         let mut waiting_logged = false;
         let part_size = self.part_geometry().2.max(1);
@@ -1402,6 +1450,18 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
+        let node = self.file(id)?;
+        // saving over a file whose content was lost, even as an empty file, is a new content
+        self.inner.db.tx(|c| {
+            c.execute(
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 1",
+                [id as i64],
+            )?;
+            Ok(())
+        })?;
+        if node.size != len {
+            self.mark_handle_wrote(h);
+        }
         self.truncate_node(id, len, false).await
     }
 
@@ -1448,14 +1508,14 @@ impl<S: RemoteStorage> Volume<S> {
 
     fn new_handle(&self, id: NodeId) -> Handle {
         let h = self.inner.next_handle.fetch_add(1, Ordering::Relaxed);
-        lock(&self.inner.handles).insert(h, id);
+        lock(&self.inner.handles).insert(h, (id, false));
         Handle(h)
     }
 
     fn node_of(&self, h: Handle) -> Result<NodeId> {
         lock(&self.inner.handles)
             .get(&h.0)
-            .copied()
+            .map(|&(id, _)| id)
             .ok_or(CoreError::BadHandle)
     }
 

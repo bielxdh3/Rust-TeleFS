@@ -1463,6 +1463,11 @@ impl Cache {
                     |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
                 )?;
                 if !deleted {
+                    // nothing was ever published: the node left behind is not an empty file
+                    c.execute(
+                        "UPDATE nodes SET content_lost = 1 WHERE id = ?1 AND version = 0 AND size > 0",
+                        [node],
+                    )?;
                     let size: i64 = c.query_row(
                         "SELECT COALESCE(SUM(len), 0) FROM parts
                          WHERE node = ?1 AND version = ?2 AND state = 'live'",
@@ -1864,6 +1869,41 @@ impl Cache {
         })
     }
 
+    /// A handle is writing this file: until the application closes it (or flushes), the content
+    /// is not known to be complete, and recovery must not upload it.
+    pub(crate) fn mark_open_write(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE cache_entries SET open_write = 1 WHERE node = ?1 AND open_write = 0",
+                [node as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn clear_open_write(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE cache_entries SET open_write = 0 WHERE node = ?1 AND open_write = 1",
+                [node as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn open_write(&self, node: NodeId) -> Result<bool> {
+        self.db.with(|c| {
+            let open: Option<bool> = c
+                .query_row(
+                    "SELECT open_write FROM cache_entries WHERE node = ?1 AND dirty = 1",
+                    [node as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok(open.unwrap_or(false))
+        })
+    }
+
     pub(crate) fn write_pending(&self, node: NodeId) -> Result<bool> {
         self.db.with(|c| {
             let pending: Option<i64> = c
@@ -1951,7 +1991,7 @@ impl Cache {
     ) -> Result<()> {
         let bytes: u64 = blocks.iter().map(|b| b.1).sum();
         c.execute(
-            "UPDATE cache_entries SET dirty = 0, unsynced = 0, write_pending = 0, version = ?1, bytes = ?2, last_access = ?3,
+            "UPDATE cache_entries SET dirty = 0, unsynced = 0, write_pending = 0, open_write = 0, version = ?1, bytes = ?2, last_access = ?3,
                  base_len = 0, res_block = 0, volatile = 0, base_mtime = 0 WHERE node = ?4",
             (version as i64, bytes as i64, now_ms(), node as i64),
         )?;

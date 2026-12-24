@@ -442,3 +442,13 @@ fn claiming_past_many_blocked_jobs_does_not_walk_them() {
     .unwrap();
     assert_eq!(claim().0, 4000);
 }
+
+#[test]
+fn an_upload_in_flight_cannot_take_a_job_out_of_unverified() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 5);
+    f.q.claim_next().unwrap();
+    f.q.mark_unverified(n).unwrap();
+    f.q.requeue(n).unwrap();
+    assert_eq!(f.state(n), JobState::Unverified);
+}

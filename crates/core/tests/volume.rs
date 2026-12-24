@@ -755,6 +755,7 @@ async fn unflushed_writes_are_not_lost_across_a_restart() {
     let mut fx = Fx::new(1000, 1 << 20);
     let h = fx.vol.create("/f").unwrap();
     fx.vol.write(h, 0, b"never flushed").await.unwrap();
+    fx.vol.close(h).unwrap(); // a file still open is not complete
     fx.reopen();
     assert_eq!(fx.vol.stat("/f").unwrap().size, 13);
     let h = fx.vol.open_file("/f").unwrap();
@@ -1020,6 +1021,7 @@ async fn pausing_a_ram_staged_upload_survives_a_graceful_restart() {
             .unwrap()
     );
     assert_eq!(fx.vol.read(handle, 0, data.len()).await.unwrap(), data);
+    fx.vol.close(handle).unwrap(); // a graceful restart of a file still open would hold it
 
     fx.vol.persist_pending_writes_to_disk().unwrap();
     fx.reopen();
@@ -2268,6 +2270,7 @@ async fn unflushed_data_is_still_published_after_a_plain_process_restart() {
         .write(h, 0, b"survives a crash of the app")
         .await
         .unwrap();
+    fx.vol.close(h).unwrap(); // closed but never flushed; a file still open is not complete
     on_boot(&mut fx, "boot-A"); // same boot: the OS still has the data
     assert_eq!(
         fx.vol.upload_state("/f").unwrap().unwrap().state,
@@ -3123,4 +3126,105 @@ fn a_folder_view_follows_its_folder_instead_of_the_name_it_had() {
         ErrorKind::NotFound
     );
     assert!(root().is_empty());
+}
+
+// ---------- copies interrupted before the application closed the file ----------
+
+fn assert_waits_for_the_user(fx: &Fx, path: &str) {
+    assert_eq!(
+        fx.vol.upload_state(path).unwrap().unwrap().state,
+        JobState::Unverified
+    );
+}
+
+#[tokio::test]
+async fn a_file_still_open_when_the_process_died_is_not_uploaded() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.truncate(h, 3000).await.unwrap(); // preallocated by the copy
+    fx.vol.write(h, 0, &pattern(100)).await.unwrap();
+    fx.reopen();
+    assert_waits_for_the_user(&fx, "/f");
+    assert!(fx.vol.process_next().await.unwrap().is_none());
+    assert_eq!(fx.storage.calls(Op::Put), 0);
+    // nothing is lost, and the user may still publish what arrived
+    let h = fx.vol.open_file("/f").unwrap();
+    assert_eq!(fx.vol.read(h, 0, 100).await.unwrap(), pattern(100));
+    fx.vol.resolve_unverified("/f", true).unwrap();
+    fx.upload_all().await;
+    fx.reopen();
+    assert!(fx.vol.unverified().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_file_only_preallocated_and_still_open_at_death_is_not_uploaded() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let h = fx.vol.create("/f").unwrap();
+    fx.vol.truncate(h, 3000).await.unwrap();
+    fx.reopen();
+    assert_waits_for_the_user(&fx, "/f");
+}
+
+#[tokio::test]
+async fn a_queued_file_reopened_and_half_rewritten_at_death_is_not_uploaded() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let h = fx.put_file("/f", b"first version").await;
+    fx.vol.close(h).unwrap();
+    let h = fx.vol.open_file("/f").unwrap();
+    fx.vol.write(h, 0, b"half").await.unwrap();
+    fx.reopen();
+    assert_waits_for_the_user(&fx, "/f");
+}
+
+#[tokio::test]
+async fn closing_one_of_two_writers_does_not_clear_the_other() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let a = fx.vol.create("/f").unwrap();
+    let b = fx.vol.open_file("/f").unwrap();
+    fx.vol.write(a, 0, b"aaaa").await.unwrap();
+    fx.vol.write(b, 4, b"bbbb").await.unwrap();
+    fx.vol.close(a).unwrap();
+    fx.reopen();
+    assert_waits_for_the_user(&fx, "/f");
+}
+
+#[tokio::test]
+async fn a_forced_release_of_a_writer_leaves_the_file_waiting_for_the_user() {
+    for memory in [false, true] {
+        let mut cfg = common::config(1000, 1 << 20);
+        cfg.memory_staging = memory;
+        let fx = Fx::with_config(cfg);
+        let h = fx.vol.create("/f").unwrap();
+        fx.vol.write(h, 0, b"partial").await.unwrap();
+        fx.vol.abandon(h).unwrap();
+        assert_waits_for_the_user(&fx, "/f");
+        assert!(fx.vol.process_next().await.unwrap().is_none(), "{memory}");
+        assert_eq!(fx.storage.calls(Op::Put), 0);
+        let h = fx.vol.open_file("/f").unwrap();
+        assert_eq!(fx.vol.read(h, 0, 7).await.unwrap(), b"partial");
+    }
+}
+
+#[tokio::test]
+async fn files_the_application_closed_or_flushed_still_upload_after_a_restart_or_release() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    let closed = fx.vol.create("/closed").unwrap();
+    fx.vol.write(closed, 0, b"done").await.unwrap();
+    fx.vol.close(closed).unwrap();
+    let flushed = fx.put_file("/flushed", b"done").await;
+    fx.vol.abandon(flushed).unwrap();
+    let cleaned = fx.vol.create("/cleaned").unwrap();
+    fx.vol.write(cleaned, 0, b"done").await.unwrap();
+    fx.vol.finish_writes(cleaned).unwrap(); // the application closed it
+    fx.vol.abandon(cleaned).unwrap();
+    let empty = fx.vol.create("/empty").unwrap();
+    fx.vol.truncate(empty, 10).await.unwrap();
+    fx.vol.truncate(empty, 0).await.unwrap();
+    fx.vol.close(empty).unwrap();
+    fx.reopen();
+    assert!(fx.vol.unverified().unwrap().is_empty());
+    fx.upload_all().await;
+    for path in ["/closed", "/flushed", "/cleaned", "/empty"] {
+        assert_eq!(fx.vol.stat(path).unwrap().version, 1, "{path}");
+    }
 }
