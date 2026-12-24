@@ -58,7 +58,7 @@ jobs:
           echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$bin/armv7a-linux-androideabi29-clang" >> "$GITHUB_ENV"
           echo "CC_armv7_linux_androideabi=$bin/armv7a-linux-androideabi29-clang" >> "$GITHUB_ENV"
           echo "AR_armv7_linux_androideabi=$bin/llvm-ar" >> "$GITHUB_ENV"
-      - run: cargo test --no-run --locked -p telefs-core -p telefs-telegram --target aarch64-linux-android --target armv7-linux-androideabi
+      - run: cargo test --no-run --locked -p telefs-boot -p telefs-core -p telefs-telegram --target aarch64-linux-android --target armv7-linux-androideabi
       - run: cargo check --locked -p telefs-telegram --no-default-features --target aarch64-linux-android --target armv7-linux-androideabi
 
   deny:

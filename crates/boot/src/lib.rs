@@ -52,6 +52,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn android_prefers_the_kernel_boot_id() {
+        assert_eq!(
+            android_boot_id(Some("3f0c-a1\n"), Some(12)),
+            Some("3f0c-a1".to_owned())
+        );
+    }
+
+    #[test]
+    fn android_falls_back_to_the_boot_count_when_the_kernel_id_is_unusable() {
+        for kernel in [None, Some(""), Some(" \n")] {
+            assert_eq!(android_boot_id(kernel, Some(12)), Some("boot:12".to_owned()));
+        }
+        assert_eq!(android_boot_id(None, None), None);
+    }
+
+    /// `same_boot` tolerates a drift of 120000 between numeric ids (Windows boot time), so a
+    /// bare boot count would make every reboot look like the same boot.
+    #[test]
+    fn android_boot_counts_are_never_compared_as_numbers() {
+        let id = android_boot_id(None, Some(12)).unwrap();
+        assert!(id.parse::<i64>().is_err(), "{id}");
+    }
+
+    /// Compile-time check, run by the Android job (`cargo test --no-run`): Android must build the
+    /// module that reads the kernel id, not the "no id" fallback.
+    #[cfg(target_os = "android")]
+    #[test]
+    fn android_reads_the_kernel_boot_id() {
+        let _ = imp::kernel_boot_id();
+    }
+
     #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn the_os_provides_an_id() {
