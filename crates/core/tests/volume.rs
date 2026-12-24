@@ -3228,3 +3228,36 @@ async fn files_the_application_closed_or_flushed_still_upload_after_a_restart_or
         assert_eq!(fx.vol.stat(path).unwrap().version, 1, "{path}");
     }
 }
+
+#[tokio::test]
+async fn another_handle_does_not_queue_a_file_in_the_middle_of_a_copy() {
+    for memory in [false, true] {
+        let mut cfg = common::config(1000, 1 << 20);
+        cfg.memory_staging = memory;
+        let fx = Fx::with_config(cfg);
+        let writer = fx.vol.create("/f").unwrap();
+        fx.vol.write(writer, 0, b"half").await.unwrap();
+
+        let reader = fx.vol.open_file("/f").unwrap();
+        assert_eq!(fx.vol.flush(reader).is_err(), memory);
+        fx.vol.close(reader).unwrap();
+        let reader = fx.vol.open_file("/f").unwrap();
+        fx.vol.abandon(reader).unwrap();
+        let second = fx.vol.open_file("/f").unwrap();
+        fx.vol.write(second, 4, b"more").await.unwrap();
+        fx.vol.close(second).unwrap();
+
+        assert_eq!(
+            fx.vol.upload_state("/f").unwrap().unwrap().state,
+            JobState::Staged,
+            "{memory}"
+        );
+        assert!(fx.vol.process_next().await.unwrap().is_none());
+
+        fx.vol.close(writer).unwrap();
+        assert_eq!(
+            fx.vol.upload_state("/f").unwrap().unwrap().state,
+            JobState::Queued
+        );
+    }
+}

@@ -2,6 +2,7 @@
 
 ## 1.2.0
 
+- A file still being created, copied or discarded is no longer synced to other PCs as empty, and another program closing it mid-copy no longer starts its upload.
 - A file still being copied when TeleFS closed or the drive was force-unmounted is held for your decision instead of being uploaded as complete.
 - Sync-log batches are serialized per volume, and read cursors never move backwards.
 - A refused unmount no longer stops a mounted drive from syncing.

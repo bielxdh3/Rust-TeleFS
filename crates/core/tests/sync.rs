@@ -195,3 +195,56 @@ async fn a_new_file_lost_with_ram_is_never_announced_as_empty() {
         ["put open.bin +data"]
     );
 }
+
+#[tokio::test]
+async fn a_file_being_created_is_not_announced_as_empty() {
+    let mut fx = Fx::new(PART, 1 << 20);
+    let h = fx.vol.create("/new.bin").unwrap();
+    // nothing written yet, and another program looks at it and lets go
+    let other = fx.vol.open_file("/new.bin").unwrap();
+    fx.vol.close(other).unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+
+    fx.vol.write(h, 0, b"data").await.unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+
+    // never written, never closed: a crash does not turn it into an empty file either
+    fx.vol.create("/dead.bin").unwrap();
+    fx.reopen();
+    let other = fx.vol.open_file("/dead.bin").unwrap();
+    fx.vol.close(other).unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+}
+
+#[test]
+fn an_empty_file_is_announced_once_the_handle_that_made_it_is_done() {
+    let fx = Fx::new(PART, 1 << 20);
+    let h = fx.vol.create("/empty.bin").unwrap();
+    let other = fx.vol.open_file("/empty.bin").unwrap();
+    fx.vol.finish_writes(h).unwrap(); // the application closed it
+    fx.vol.abandon(other).unwrap(); // another program still had it at a forced unmount
+    assert_eq!(
+        names(&fx.vol.sync_pending().unwrap()),
+        ["put empty.bin +data"]
+    );
+}
+
+#[tokio::test]
+async fn discarding_a_never_published_file_does_not_announce_it_as_empty() {
+    let mut fx = Fx::new(PART, 1 << 20);
+    let h = fx.vol.create("/f.bin").unwrap();
+    fx.vol.write(h, 0, b"half").await.unwrap();
+    fx.reopen();
+    fx.vol.resolve_unverified("/f.bin", false).unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+    let h = fx.vol.open_file("/f.bin").unwrap();
+    fx.vol.close(h).unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+
+    // saved over it as an empty file: that one is wanted
+    let h = fx.vol.open_file("/f.bin").unwrap();
+    fx.vol.truncate(h, 0).await.unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+    fx.vol.close(h).unwrap();
+    assert_eq!(names(&fx.vol.sync_pending().unwrap()), ["put f.bin +data"]);
+}

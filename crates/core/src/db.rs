@@ -392,7 +392,7 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
         tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")?;
     }
     // `open_write`: a handle wrote and was not closed yet. `content_lost`: a never published
-    // file whose bytes existed only in RAM when the process ended.
+    // file whose empty node is not its content (1: bytes lost or discarded, 2: being created).
     for (table, column) in [("cache_entries", "open_write"), ("nodes", "content_lost")] {
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",

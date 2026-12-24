@@ -77,7 +77,8 @@ struct Row {
     readonly: bool,
     /// An upload of newer content is not confirmed yet.
     busy: bool,
-    /// Never published, and its bytes were lost with the RAM: the empty node is not its content.
+    /// Never published, and the empty node is not its content: still being created, or its bytes
+    /// were lost or discarded.
     lost: bool,
     sent: Option<Sent>,
 }
@@ -100,7 +101,7 @@ fn rows(c: &Connection, uid: Option<&str>) -> Result<Vec<Row>> {
                         WHERE j.node = n.id AND j.state <> 'remote_confirmed'),
                 s.parent, s.name, s.version, s.mtime, s.readonly, s.revision, n.size,
                 EXISTS (SELECT 1 FROM cache_entries e WHERE e.node = n.id AND e.dirty = 1),
-                n.content_lost = 1 AND n.version = 0
+                n.content_lost <> 0 AND n.version = 0
          FROM nodes n JOIN nodes p ON p.id = n.parent LEFT JOIN sync_nodes s ON s.uid = n.uid
          WHERE n.deleted = 0 AND (?1 IS NULL OR (n.uid = ?1 AND n.uid <> ''))
            AND n.id NOT IN (SELECT node FROM remote_view_directories
