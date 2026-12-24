@@ -84,6 +84,15 @@ pub struct CacheStats {
     pub clean_bytes: u64,
 }
 
+/// Grows `block` to `len` zero bytes with bulk copies. `Vec::resize` writes one checked byte at a
+/// time in a debug build, which made every staged write crawl there.
+fn zero_extend(block: &mut Vec<u8>, len: usize) {
+    static ZEROS: [u8; 4096] = [0; 4096];
+    while block.len() < len {
+        block.extend_from_slice(&ZEROS[..ZEROS.len().min(len - block.len())]);
+    }
+}
+
 struct MemoryStaging {
     blocks: HashMap<(NodeId, u64), Vec<u8>>,
     bytes: u64,
@@ -127,7 +136,7 @@ impl MemoryStaging {
                 block
                     .try_reserve_exact(len - old_len)
                     .map_err(|_| CoreError::NoSpace)?;
-                block.resize(len, 0);
+                zero_extend(block, len);
             }
             self.bytes = self.bytes - old_capacity + block.capacity() as u64;
             self.stats.set_staging_bytes(self.bytes);
@@ -141,7 +150,7 @@ impl MemoryStaging {
         block
             .try_reserve_exact(len)
             .map_err(|_| CoreError::NoSpace)?;
-        block.resize(len, 0);
+        zero_extend(&mut block, len);
         if self.bytes.saturating_add(block.capacity() as u64) > self.limit {
             return Err(CoreError::NoSpace);
         }

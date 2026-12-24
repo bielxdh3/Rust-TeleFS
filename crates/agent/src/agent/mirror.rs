@@ -26,6 +26,10 @@ pub(super) struct Mirrored {
     /// The folder chosen for each in-progress adoption. `None` marks older state files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     adopting_folders: Option<BTreeMap<i64, u64>>,
+    /// Channels of folders that sync has not brought here yet, by the folder's uid: the folder
+    /// may arrive under another name than the channel's.
+    #[serde(default)]
+    awaiting: BTreeMap<String, i64>,
 }
 
 pub(super) fn keeps_title(file: &Path, folder: u64, name: &str) -> bool {
@@ -92,6 +96,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 titles: BTreeMap::new(),
                 adopting: BTreeMap::new(),
                 adopting_folders: Some(BTreeMap::new()),
+                awaiting: BTreeMap::new(),
             };
             self.save_mirrored(id, &state)?;
         }
@@ -240,19 +245,27 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let old_about = format!("{FOLDER_MARKER}{id}:{}", folder.id);
         let failed =
             |error: telefs_telegram::error::TgError| err(ErrorCode::Internal, error.to_string());
-        let marked = self
-            .marked_channel(state, &folder.name, &about, &old_about)
+        let chats = self.transport.private_channels().await.map_err(failed)?;
+        // the person's channel another PC made this folder for keeps its title
+        let adopted = chats
+            .iter()
+            .find(|chat| channel_folder_uid(drive_channel, chat.id) == uid)
+            .and_then(|chat| chat.channel);
+        let channel = if let Some(channel) = adopted {
+            state.titles.insert(folder.id, folder.name.clone());
+            channel
+        } else if let Some(channel) = self
+            .marked_channel(state, chats, &folder.name, &uid, &about, &old_about)
             .await
-            .map_err(failed)?;
-        let channel = match marked {
-            Some(channel) => channel,
-            None => {
-                self.transport
-                    .create_channel(&folder.name, &about)
-                    .await
-                    .map_err(failed)?
-                    .channel
-            }
+            .map_err(failed)?
+        {
+            channel
+        } else {
+            self.transport
+                .create_channel(&folder.name, &about)
+                .await
+                .map_err(failed)?
+                .channel
         };
         let dialog_id = self.transport.dialog_id(channel);
         let route = ChannelRoute {
@@ -264,6 +277,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .await?;
         state.folders.insert(folder.id);
         state.channels.insert(dialog_id);
+        state.awaiting.remove(&uid);
         self.save_mirrored(&id, state)
     }
 
@@ -309,6 +323,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             // their channels would sync back as one more. Old markers do not name the drive.
             if syncing && (shared.is_some() || !marker.starts_with("v2:")) {
                 adopt = false;
+                if let Some(uid) = shared {
+                    let first = state.awaiting.entry(uid.to_owned()).or_insert(chat.id);
+                    *first = (*first).min(chat.id); // two PCs pick the same one
+                }
             }
         }
         if adopt {
@@ -318,7 +336,21 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             state.adopting_folders.get_or_insert_with(BTreeMap::new);
             state.adopting.insert(chat.id, wanted);
             self.save_mirrored(&id, state)?;
-            let folder = folder_for(volume, &drive.rec, state, &chat, legacy_pending_adoption)?;
+            let uid = channel_folder_uid(drive_channel, chat.id);
+            let Some(folder) = folder_for(
+                volume,
+                &drive.rec,
+                state,
+                &chat,
+                legacy_pending_adoption,
+                &uid,
+                syncing,
+            )?
+            else {
+                state.adopting.remove(&chat.id);
+                state.channels.insert(chat.id);
+                return self.save_mirrored(&id, state);
+            };
             state
                 .adopting_folders
                 .get_or_insert_with(BTreeMap::new)
@@ -350,11 +382,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn marked_channel(
         &self,
         state: &Mirrored,
+        mut chats: Vec<telefs_telegram::transport::DialogInfo>,
         title: &str,
+        uid: &str,
         about: &str,
         old_about: &str,
     ) -> Result<Option<ChannelRef>, telefs_telegram::error::TgError> {
-        let mut chats = self.transport.private_channels().await?;
+        // its description was already read, before the folder got here
+        if let Some(chat) = chats
+            .iter()
+            .find(|chat| state.awaiting.get(uid) == Some(&chat.id))
+        {
+            return Ok(chat.channel);
+        }
         chats.sort_by_key(|chat| chat.id); // two PCs pick the same one
         for chat in chats {
             let Some(channel) = chat.channel else {
@@ -389,14 +429,36 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 }
 
-/// The folder for a channel: a free folder of that name, else a new one, told apart by ID.
+/// The uid of the folder made for a channel the person created: the same on every PC sharing the
+/// drive, so that sync sees one folder, and each PC can tell which channel it came from.
+fn channel_folder_uid(drive_channel: i64, chat: i64) -> String {
+    format!("{drive_channel:016x}{chat:016x}")
+}
+
+/// The folder for a channel: the one already made for it, a free folder of that name, else a new
+/// one, told apart by ID. `None` if it was made and then moved away or, with sync, deleted.
 fn folder_for<S: telefs_core::storage::RemoteStorage>(
     volume: &Volume<S>,
     rec: &Mutex<DriveRecord>,
     state: &Mirrored,
     chat: &telefs_telegram::transport::DialogInfo,
     legacy_pending_adoption: bool,
-) -> Result<telefs_core::catalog::Node, ErrorBody> {
+    uid: &str,
+    syncing: bool,
+) -> Result<Option<telefs_core::catalog::Node>, ErrorBody> {
+    let mapped = |id| {
+        lock(rec)
+            .folder_channels
+            .values()
+            .any(|route| route.node_id == Some(id))
+    };
+    // another PC made it and sync brought it here, maybe renamed since
+    if let Ok(node) = volume.by_uid(uid) {
+        let top = volume
+            .stat(&format!("/{}", node.name))
+            .is_ok_and(|found| found.id == node.id);
+        return Ok((top && !mapped(node.id)).then_some(node));
+    }
     let reserved = state
         .adopting_folders
         .as_ref()
@@ -413,19 +475,20 @@ fn folder_for<S: telefs_core::storage::RemoteStorage>(
             && (reserved == Some(node.id)
                 || (!state.folders.contains(&node.id) && reserved.is_none())
                 || legacy_reserved)
-            && !lock(rec)
-                .folder_channels
-                .values()
-                .any(|route| route.node_id == Some(node.id))
+            && !mapped(node.id)
     };
     for name in folder_names(&safe_remote_file_name(&chat.title, chat.id), chat.id) {
         let path = format!("/{name}");
         match volume.stat(&path) {
-            Ok(node) if free(&node) => return Ok(node),
+            Ok(node) if free(&node) => return Ok(Some(node)),
             Ok(_) => {}
             Err(_) => {
-                volume.mkdir(&path).map_err(core_err)?;
-                return volume.stat(&path).map_err(core_err);
+                return match volume.mkdir_with_uid(&path, uid).map_err(core_err)? {
+                    Some(node) => Ok(Some(node)),
+                    // the person deleted it on another PC
+                    None if syncing => Ok(None),
+                    None => volume.mkdir(&path).map(Some).map_err(core_err),
+                };
             }
         }
     }

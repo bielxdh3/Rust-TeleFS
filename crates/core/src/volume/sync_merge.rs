@@ -440,6 +440,39 @@ pub(super) fn merge(
                 content: content.as_ref(),
             };
             validate_component(item.name)?;
+            // Two PCs made this folder on their own, under one uid, and may both have published
+            // it before reading the other: the place published first is everyone's.
+            if let Some(node) = &here
+                && record.base == 0
+                && item.dir
+                && node.dir
+                && published
+                    .as_ref()
+                    .is_none_or(|p| p.parent == node.parent && p.name == node.name)
+            {
+                let ours: Option<i64> = c.query_row(
+                    "SELECT MIN(revision) FROM sync_history WHERE uid = ?1 AND kind = ?2",
+                    (uid, PLACE),
+                    |r| r.get(0),
+                )?;
+                let folder = folder(c, item.parent)?;
+                // shortcut: two folders moved into each other stay as each PC has them
+                if ours.is_none_or(|ours| revision < ours) && !inside(c, folder, node.id)? {
+                    let name = claim(c, folder, item.name, true, &arrival, node.id)?;
+                    c.execute(
+                        "UPDATE nodes SET parent = ?2, name = ?3, name_key = ?4 WHERE id = ?1",
+                        (node.id as i64, folder as i64, &name, name_key(&name)),
+                    )?;
+                    c.execute(
+                        "INSERT OR REPLACE INTO sync_nodes(uid, parent, name, dir, version, mtime, readonly, revision)
+                         VALUES (?1, ?2, ?3, 1, 0, ?4, ?5, ?6)",
+                        (uid, item.parent, &name, item.mtime_ms, item.readonly, revision),
+                    )?;
+                    mark(c, uid, CONTENT, revision)?;
+                    mark(c, uid, PLACE, revision)?;
+                    return Ok(None);
+                }
+            }
             let Some(published) = published else {
                 // new, or changed by another PC while this one deleted it: a change survives
                 if here.is_none() && (record.base == 0 || item.content.is_some()) {
