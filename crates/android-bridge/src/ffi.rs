@@ -1,0 +1,283 @@
+//! The UniFFI shell: what Kotlin sees. Each object forwards to [`crate::facade`], with the remote
+//! storage type erased because bindings cannot be generic.
+//!
+//! Kotlin does not cancel a Rust call by cancelling its coroutine: the app has to call
+//! [`Cancellation::cancel`]. The calls that are not `suspend` touch the SQLite catalog, so the app
+//! makes them off the main thread.
+
+use crate::{error, facade, runtime};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use telefs_core::catalog;
+use telefs_core::storage::RemoteStorage;
+
+#[uniffi::export]
+pub fn bridge_version() -> String {
+    env!("CARGO_PKG_VERSION").to_owned()
+}
+
+/// Kotlin's `BridgeException.Failed`; `code` is [`error::ErrorCode::as_str`].
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum BridgeError {
+    #[error("{code}")]
+    Failed {
+        code: String,
+        retry_after_seconds: Option<u32>,
+    },
+}
+
+impl From<error::BridgeError> for BridgeError {
+    fn from(error: error::BridgeError) -> Self {
+        Self::Failed {
+            code: error.code.as_str().to_owned(),
+            retry_after_seconds: error.retry_after_seconds,
+        }
+    }
+}
+
+type Result<T> = std::result::Result<T, BridgeError>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum NodeKind {
+    Folder,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Node {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub name: String,
+    pub kind: NodeKind,
+    pub size: u64,
+    pub mtime_ms: i64,
+}
+
+impl From<catalog::Node> for Node {
+    fn from(node: catalog::Node) -> Self {
+        Self {
+            id: node.id,
+            parent: node.parent,
+            name: node.name,
+            kind: match node.kind {
+                catalog::NodeKind::Dir => NodeKind::Folder,
+                catalog::NodeKind::File => NodeKind::File,
+            },
+            size: node.size,
+            mtime_ms: node.mtime_ms,
+        }
+    }
+}
+
+/// Cancels the calls it was given to. Once cancelled it stays cancelled.
+#[derive(Default, uniffi::Object)]
+pub struct Cancellation(runtime::Cancellation);
+
+#[uniffi::export]
+impl Cancellation {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+}
+
+type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+trait DriveOps: Send + Sync {
+    fn stat(&self, id: u64) -> Result<Node>;
+    fn list_children(&self, id: u64, offset: u32, limit: u32) -> Result<Vec<Node>>;
+    fn mkdir(&self, parent: u64, name: &str) -> Result<Node>;
+    fn rename(&self, id: u64, new_parent: u64, new_name: &str) -> Result<Node>;
+    fn delete(&self, id: u64) -> Result<()>;
+    fn open(&self, id: u64) -> Result<Arc<OpenFile>>;
+    fn create_file(&self, parent: u64, name: &str) -> Result<Arc<OpenFile>>;
+}
+
+impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
+    fn stat(&self, id: u64) -> Result<Node> {
+        Ok(self.stat(id)?.into())
+    }
+
+    fn list_children(&self, id: u64, offset: u32, limit: u32) -> Result<Vec<Node>> {
+        let page = self.list_children(id, offset, limit)?;
+        Ok(page.into_iter().map(Node::from).collect())
+    }
+
+    fn mkdir(&self, parent: u64, name: &str) -> Result<Node> {
+        Ok(self.mkdir(parent, name)?.into())
+    }
+
+    fn rename(&self, id: u64, new_parent: u64, new_name: &str) -> Result<Node> {
+        Ok(self.rename(id, new_parent, new_name)?.into())
+    }
+
+    fn delete(&self, id: u64) -> Result<()> {
+        Ok(self.delete(id)?)
+    }
+
+    fn open(&self, id: u64) -> Result<Arc<OpenFile>> {
+        Ok(OpenFile::wrap(self.open(id)?))
+    }
+
+    fn create_file(&self, parent: u64, name: &str) -> Result<Arc<OpenFile>> {
+        Ok(OpenFile::wrap(self.create_file(parent, name)?))
+    }
+}
+
+/// One open drive. Kotlin gets no constructor yet: opening one needs a signed-in Telegram client,
+/// which the bridge does not expose so far.
+#[derive(uniffi::Object)]
+pub struct Drive(Box<dyn DriveOps>);
+
+impl Drive {
+    pub fn wrap<S: RemoteStorage>(drive: facade::Drive<S>) -> Arc<Self> {
+        Arc::new(Self(Box::new(drive)))
+    }
+}
+
+#[uniffi::export]
+impl Drive {
+    pub fn stat(&self, id: u64) -> Result<Node> {
+        self.0.stat(id)
+    }
+
+    /// At most `limit` children from position `offset`, in name order. A short page is the last.
+    pub fn list_children(&self, id: u64, offset: u32, limit: u32) -> Result<Vec<Node>> {
+        self.0.list_children(id, offset, limit)
+    }
+
+    pub fn mkdir(&self, parent: u64, name: String) -> Result<Node> {
+        self.0.mkdir(parent, &name)
+    }
+
+    /// Rename or move. Never replaces what is already at the destination.
+    pub fn rename(&self, id: u64, new_parent: u64, new_name: String) -> Result<Node> {
+        self.0.rename(id, new_parent, &new_name)
+    }
+
+    /// Delete a file or an empty folder.
+    pub fn delete(&self, id: u64) -> Result<()> {
+        self.0.delete(id)
+    }
+
+    pub fn open(&self, id: u64) -> Result<Arc<OpenFile>> {
+        self.0.open(id)
+    }
+
+    pub fn create_file(&self, parent: u64, name: String) -> Result<Arc<OpenFile>> {
+        self.0.create_file(parent, &name)
+    }
+}
+
+trait FileOps: Send + Sync {
+    fn stat(&self) -> Result<Node>;
+    fn read_at<'a>(
+        &'a self,
+        offset: u64,
+        len: u32,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, Vec<u8>>;
+    fn write_at<'a>(
+        &'a self,
+        offset: u64,
+        data: Vec<u8>,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, ()>;
+    fn truncate<'a>(&'a self, len: u64, cancel: &'a runtime::Cancellation) -> Pending<'a, ()>;
+    fn sync_local(&self) -> Result<()>;
+    fn close(&self) -> Result<()>;
+}
+
+impl<S: RemoteStorage> FileOps for facade::OpenFile<S> {
+    fn stat(&self) -> Result<Node> {
+        Ok(self.stat()?.into())
+    }
+
+    fn read_at<'a>(
+        &'a self,
+        offset: u64,
+        len: u32,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, Vec<u8>> {
+        Box::pin(async move { Ok(self.read_at(offset, len, cancel).await?) })
+    }
+
+    fn write_at<'a>(
+        &'a self,
+        offset: u64,
+        data: Vec<u8>,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(self.write_at(offset, data, cancel).await?) })
+    }
+
+    fn truncate<'a>(&'a self, len: u64, cancel: &'a runtime::Cancellation) -> Pending<'a, ()> {
+        Box::pin(async move { Ok(self.truncate(len, cancel).await?) })
+    }
+
+    fn sync_local(&self) -> Result<()> {
+        Ok(self.sync_local()?)
+    }
+
+    fn close(&self) -> Result<()> {
+        Ok(self.close()?)
+    }
+}
+
+/// An open file. Releasing the Kotlin object closes it too.
+#[derive(uniffi::Object)]
+pub struct OpenFile(Box<dyn FileOps>);
+
+impl OpenFile {
+    fn wrap<S: RemoteStorage>(file: facade::OpenFile<S>) -> Arc<Self> {
+        Arc::new(Self(Box::new(file)))
+    }
+}
+
+#[uniffi::export]
+impl OpenFile {
+    /// The file as it is now, including bytes written and not yet uploaded.
+    pub fn stat(&self) -> Result<Node> {
+        self.0.stat()
+    }
+
+    /// Shorter at the end of the file, empty past it; more than 1 MiB is refused.
+    pub async fn read_at(
+        &self,
+        offset: u64,
+        len: u32,
+        cancel: Arc<Cancellation>,
+    ) -> Result<Vec<u8>> {
+        self.0.read_at(offset, len, &cancel.0).await
+    }
+
+    /// A write cancelled after part of it was taken leaves the file unverified.
+    pub async fn write_at(
+        &self,
+        offset: u64,
+        data: Vec<u8>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<()> {
+        self.0.write_at(offset, data, &cancel.0).await
+    }
+
+    pub async fn truncate(&self, len: u64, cancel: Arc<Cancellation>) -> Result<()> {
+        self.0.truncate(len, &cancel.0).await
+    }
+
+    /// Make what was written durable on the device and queue it for upload.
+    pub fn sync_local(&self) -> Result<()> {
+        self.0.sync_local()
+    }
+
+    /// Not `close`: the Kotlin object already has a `close` that only releases it. Calling this
+    /// twice is not an error, and it reports a failure that releasing would swallow.
+    pub fn close_file(&self) -> Result<()> {
+        self.0.close()
+    }
+}

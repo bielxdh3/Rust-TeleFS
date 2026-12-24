@@ -7,12 +7,25 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+# Only for the binary that writes the Kotlin bindings; the app's library does not need it.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
 [dependencies]
 telefs-core = { path = "../core", version = "1.2.0" }
 telefs-telegram = { path = "../telegram", version = "1.2.0", default-features = false }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+uniffi = "=0.33.0"
 
 [dev-dependencies]
 rusqlite.workspace = true

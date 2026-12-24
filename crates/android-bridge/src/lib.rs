@@ -1,7 +1,10 @@
-//! What the Android app calls in Rust. Plain Rust and generic over the remote storage, so it is
-//! tested on the host; the generated-bindings layer stays outside [`facade`], [`error`] and
-//! [`runtime`].
+//! What the Android app calls in Rust. [`facade`], [`error`] and [`runtime`] are plain Rust and
+//! generic over the remote storage, so they are tested on the host; [`ffi`] is the UniFFI shell
+//! the Kotlin bindings are generated from.
 
 pub mod error;
 pub mod facade;
+pub mod ffi;
 pub mod runtime;
+
+uniffi::setup_scaffolding!();
