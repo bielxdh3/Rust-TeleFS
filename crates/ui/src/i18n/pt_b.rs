@@ -1149,4 +1149,121 @@ pub static PT_B: &[(&str, &str)] = &[
         "Only for a PC that will not come back: files it has not caught up with may stop opening there.",
         "Só para um PC que não vai voltar: arquivos que ele ainda não recebeu podem parar de abrir lá.",
     ),
+    (
+        "Telegram did not finish listing this chat; the previous folder was kept",
+        "O Telegram não terminou de listar esta conversa; a pasta anterior foi mantida",
+    ),
+    (
+        "the wait for Telegram was cancelled",
+        "a espera pelo Telegram foi cancelada",
+    ),
+    (
+        "the drive is busy sending files; try again later",
+        "o drive está ocupado enviando arquivos; tente novamente mais tarde",
+    ),
+    (
+        "remote snapshot changed during publication",
+        "o instantâneo remoto mudou durante a publicação",
+    ),
+    (
+        "published snapshot head is missing",
+        "o cabeçalho do instantâneo publicado não foi encontrado",
+    ),
+    (
+        "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.",
+        "As alterações ainda não enviadas existem somente na memória. Mantenha o TeleFS aberto até o envio terminar e tente desmontar de novo.",
+    ),
+    (
+        "authentication request cancelled by logout or shutdown",
+        "a autenticação foi cancelada pela saída da conta ou pelo encerramento",
+    ),
+    (
+        "TeleFS is signing out or closing",
+        "O TeleFS está saindo da conta ou encerrando",
+    ),
+    (
+        "this chat is not imported",
+        "esta conversa não está importada",
+    ),
+    (
+        "a sync message is still being sent; try disabling sync again",
+        "uma mensagem de sincronização ainda está sendo enviada; tente desativar a sincronização de novo",
+    ),
+    (
+        "Paused or failed uploads exist only in memory. Resume or cancel the paused ones and copy failed files elsewhere, then retry unmount.",
+        "Há envios pausados ou com falha que existem somente na memória. Retome ou cancele os pausados, copie os arquivos com falha para outro lugar e tente desmontar de novo.",
+    ),
+    (
+        "the local drive data is incomplete; its registration and files were kept",
+        "os dados locais do drive estão incompletos; o cadastro e os arquivos foram mantidos",
+    ),
+    (
+        "Checking for updates took too long. Try again.",
+        "A verificação de atualizações demorou demais. Tente novamente.",
+    ),
+    (
+        "Preparing the update took too long. Try again.",
+        "A preparação da atualização demorou demais. Tente novamente.",
+    ),
+    (
+        "The selected upload has changed; refresh the upload list before cancelling.",
+        "O envio selecionado mudou; atualize a lista de envios antes de cancelar.",
+    ),
+    (
+        "The selected upload has changed or finished; refresh the upload list.",
+        "O envio selecionado mudou ou terminou; atualize a lista de envios.",
+    ),
+    (
+        "mount the drive before turning this on",
+        "monte o drive antes de ligar esta opção",
+    ),
+    (
+        "no free folder name for the channel",
+        "não há nome de pasta livre para o canal",
+    ),
+    (
+        "the drive has an invalid folder name",
+        "o drive tem um nome de pasta inválido",
+    ),
+    (
+        "the cache folder is not a safe place to delete from",
+        "não é seguro apagar arquivos da pasta do cache",
+    ),
+    ("mount failed: {}", "Falha ao montar: {}"),
+    (
+        "cannot inspect the mount folder {}",
+        "não foi possível examinar a pasta de montagem {}",
+    ),
+    (
+        "the mount point {} is a file, not a folder",
+        "o ponto de montagem {} é um arquivo, não uma pasta",
+    ),
+    (
+        "the mount folder {} is not empty; choose an empty folder",
+        "a pasta de montagem {} não está vazia; escolha uma pasta vazia",
+    ),
+    (
+        "catalog restore needs recovery before mounting: {}",
+        "A restauração do catálogo precisa ser recuperada antes de montar: {}",
+    ),
+    (
+        "could not install the remote catalog: {}",
+        "Não foi possível instalar o catálogo remoto: {}",
+    ),
+    (
+        "could not install the restored catalog (the current one is kept): {}",
+        "Não foi possível instalar o catálogo restaurado (o atual foi mantido): {}",
+    ),
+    (
+        "Could not refresh imported chat {}",
+        "Não foi possível atualizar a conversa importada {}",
+    ),
+    (
+        "a drive is still unmounting; retry sign-out after it finishes",
+        "Um drive ainda está sendo desmontado; tente sair da conta de novo quando terminar",
+    ),
+    (
+        "could not delete the local files of the removed drive: {}",
+        "Não foi possível apagar os arquivos locais do drive removido: {}",
+    ),
 ];

@@ -1251,6 +1251,56 @@ fn agent_notice_templates_are_localized_before_they_reach_toasts() {
     crate::i18n::set_lang(crate::i18n::Lang::EnUs);
 }
 
+#[test]
+fn agent_messages_that_carry_a_value_are_translated() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    for (message, expected) in [
+        (
+            "mount failed: the mount folder D:\\a is not empty; choose an empty folder",
+            "Falha ao montar: a pasta de montagem D:\\a não está vazia; escolha uma pasta vazia",
+        ),
+        (
+            "mount failed: the mount point D:\\a is a file, not a folder",
+            "Falha ao montar: o ponto de montagem D:\\a é um arquivo, não uma pasta",
+        ),
+        (
+            "mount failed: cannot inspect the mount folder D:\\a: denied",
+            "Falha ao montar: não foi possível examinar a pasta de montagem D:\\a: denied",
+        ),
+        (
+            "catalog restore needs recovery before mounting: disk full",
+            "A restauração do catálogo precisa ser recuperada antes de montar: disk full",
+        ),
+        (
+            "could not install the remote catalog: disk full",
+            "Não foi possível instalar o catálogo remoto: disk full",
+        ),
+        (
+            "could not install the restored catalog (the current one is kept): disk full",
+            "Não foi possível instalar o catálogo restaurado (o atual foi mantido): disk full",
+        ),
+        (
+            "Could not refresh imported chat Fotos",
+            "Não foi possível atualizar a conversa importada Fotos",
+        ),
+        (
+            "a drive is still unmounting; retry shutdown after it finishes",
+            "Um drive ainda está sendo desmontado; tente encerrar novamente depois que terminar",
+        ),
+        (
+            "a drive is still unmounting; retry sign-out after it finishes",
+            "Um drive ainda está sendo desmontado; tente sair da conta de novo quando terminar",
+        ),
+        (
+            "could not delete the local files of the removed drive: denied",
+            "Não foi possível apagar os arquivos locais do drive removido: denied",
+        ),
+    ] {
+        assert_eq!(super::localized_message(message), expected, "{message}");
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
 // --- transfers and backup ---------------------------------------------------------------------
 
 #[test]

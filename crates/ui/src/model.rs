@@ -643,7 +643,34 @@ fn as_shown(mut d: DriveInfo) -> DriveInfo {
     d
 }
 
-fn localized_notice(message: &str) -> String {
+/// The agent's words in the window's language, including the sentences that carry a value.
+pub(crate) fn localized_message(message: &str) -> String {
+    // The detail after these may itself be a sentence of the agent.
+    for template in [
+        "mount failed: {}",
+        "catalog restore needs recovery before mounting: {}",
+        "could not install the remote catalog: {}",
+        "could not install the restored catalog (the current one is kept): {}",
+        "could not delete the local files of the removed drive: {}",
+        "Could not refresh imported chat {}",
+        "cannot inspect the mount folder {}",
+    ] {
+        if let Some(detail) = message.strip_prefix(template.trim_end_matches("{}")) {
+            return crate::i18n::trf(template, &[localized_message(detail)]);
+        }
+    }
+    for template in [
+        "the mount point {} is a file, not a folder",
+        "the mount folder {} is not empty; choose an empty folder",
+    ] {
+        if let Some((before, after)) = template.split_once("{}")
+            && let Some(value) = message
+                .strip_prefix(before)
+                .and_then(|rest| rest.strip_suffix(after))
+        {
+            return crate::i18n::trf(template, &[value.to_owned()]);
+        }
+    }
     if let Some(detail) = message.strip_prefix("snapshot failed: ") {
         return tf!("Backup failed: {}", detail);
     }
@@ -1046,7 +1073,7 @@ impl Model {
                     self.transfers.insert(t.drive, t.stats);
                 }
                 Event::Notice { drive, message } => {
-                    let message = localized_notice(&message);
+                    let message = localized_message(&message);
                     let text = match drive.as_deref().and_then(|id| self.drive(id)) {
                         Some(d) => tf!("{}: {}", d.name, message),
                         None => message.clone(),
@@ -2100,8 +2127,7 @@ impl Model {
     }
 
     fn toast(&mut self, kind: ToastKind, text: impl Into<String>) {
-        let text = text.into();
-        let text = tr(&text).into_owned();
+        let text = localized_message(&text.into());
         let life = match kind {
             ToastKind::Success => TOAST_SUCCESS,
             ToastKind::Info | ToastKind::Error => TOAST_ERROR,
@@ -3029,7 +3055,7 @@ impl Model {
     /// An action on a drive failed: keep the reason on its card and show it.
     fn fail(&mut self, id: &str, e: &ReplyError) {
         let msg = match e {
-            ReplyError::Server(b) => tr(&b.message).into_owned(),
+            ReplyError::Server(b) => localized_message(&b.message),
             ReplyError::Transport(m) => tf!("The agent did not answer: {}", tr(m)),
         };
         let text = tf!("{}: {}", self.drive_name(id), msg);

@@ -193,9 +193,88 @@ mod tests {
         out
     }
 
+    /// The code before the unit-test module. A `#[cfg(test)]` on a single item earlier in the
+    /// file does not end it.
+    fn production(source: &str) -> &str {
+        let end = source.match_indices("#[cfg(test)]").find(|(at, found)| {
+            let next = source[at + found.len()..].trim_start();
+            next.starts_with("mod ") && next.lines().next().is_some_and(|l| l.ends_with('{'))
+        });
+        end.map_or(source, |(at, _)| &source[..at])
+    }
+
+    /// Every fixed sentence in the code, leaving out comments, logs and `expect` texts.
+    fn sentences(source: &str) -> Vec<String> {
+        let source = production(source).replace("'\"'", "' '");
+        let bytes = source.as_bytes();
+        let (mut at, mut statement, mut found) = (0, 0, Vec::new());
+        while at < bytes.len() {
+            match bytes[at] {
+                b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                    while at < bytes.len() && bytes[at] != b'\n' {
+                        at += 1;
+                    }
+                }
+                b';' | b'{' | b'}' => statement = at + 1,
+                b'"' => {
+                    let start = at + 1;
+                    let mut end = start;
+                    while end < bytes.len() && bytes[end] != b'"' {
+                        end += if bytes[end] == b'\\' { 2 } else { 1 };
+                    }
+                    let before = source[statement.min(at)..at].trim_end();
+                    let text = unescape(&source[start..end.min(source.len())]);
+                    if text.trim().contains(' ')
+                        && !text.contains(['{', '}'])
+                        && !before.contains("tracing::")
+                        && !before.ends_with("expect(")
+                    {
+                        found.push(text);
+                    }
+                    at = end;
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        found
+    }
+
+    /// The agent's words reach the window as they are (replies, drive cards, notices), so every
+    /// fixed sentence in these files needs a Portuguese entry. Add one, or list the text below
+    /// with the reason a person never reads it.
+    #[test]
+    fn every_fixed_agent_sentence_is_translated() {
+        const NEVER_SHOWN: &[&str] = &[
+            // Damaged internal bookkeeping, only logged or retried.
+            "no parent directory",
+            "snapshot cursor has no parent",
+            "pending publish has no parent",
+            // Result of a channel rename, only logged.
+            "no answer in time",
+            // Thread name.
+            "upload diagnostics",
+            // Import jobs, which this window does not offer.
+            "cancelled; the files that finished before the cancel stay published",
+            "cancelled; nothing of it was published",
+        ];
+        let known: HashSet<&str> = pt_entries().map(|(en, _)| en).collect();
+        let missing: Vec<String> = [
+            include_str!("../../agent/src/agent.rs"),
+            include_str!("../../agent/src/agent/mirror.rs"),
+            include_str!("../../agent/src/drive.rs"),
+            include_str!("../../agent/src/mounter.rs"),
+        ]
+        .into_iter()
+        .flat_map(sentences)
+        .filter(|s| !known.contains(s.as_str()) && !NEVER_SHOWN.contains(&s.as_str()))
+        .collect();
+        assert!(missing.is_empty(), "untranslated:\n{}", missing.join("\n"));
+    }
+
     /// Static messages passed directly to the app's error protocol are visible in the UI too.
     fn error_literals(source: &str, call: &str, error_code_first: bool) -> Vec<String> {
-        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let source = production(source);
         let mut found = Vec::new();
         let mut cursor = 0;
         while let Some(at) = source[cursor..].find(call) {

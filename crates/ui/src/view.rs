@@ -721,7 +721,7 @@ fn error_message(ui: &mut egui::Ui, message: &str) {
         widgets::Tone::Danger,
         widgets::icon::ERROR,
         "There was a problem",
-        &short_error(message),
+        &short_error(&crate::model::localized_message(message)),
         |_| {},
     );
 }
