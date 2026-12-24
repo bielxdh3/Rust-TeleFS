@@ -9,11 +9,30 @@ pub fn current_boot_id() -> Option<String> {
     imp::boot_id()
 }
 
-#[cfg(target_os = "linux")]
+/// Picks the boot identity on Android: the kernel's boot id when the app could read it, else
+/// `Settings.Global.BOOT_COUNT`, which only Java code can read and so is passed in by the app.
+/// The count is prefixed because [`current_boot_id`] ids that are bare numbers are compared with
+/// a clock drift tolerance. A change of source between runs reads as a reboot, the safe side.
+pub fn android_boot_id(kernel: Option<&str>, boot_count: Option<u32>) -> Option<String> {
+    match kernel.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Some(id.to_owned()),
+        None => boot_count.map(|count| format!("boot:{count}")),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
-    pub fn boot_id() -> Option<String> {
+    pub fn kernel_boot_id() -> Option<String> {
         let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         Some(id.trim().to_owned())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub use kernel_boot_id as boot_id;
+
+    #[cfg(target_os = "android")]
+    pub fn boot_id() -> Option<String> {
+        super::android_boot_id(kernel_boot_id().as_deref(), None)
     }
 }
 
@@ -31,7 +50,7 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
 mod imp {
     pub fn boot_id() -> Option<String> {
         None
@@ -63,7 +82,10 @@ mod tests {
     #[test]
     fn android_falls_back_to_the_boot_count_when_the_kernel_id_is_unusable() {
         for kernel in [None, Some(""), Some(" \n")] {
-            assert_eq!(android_boot_id(kernel, Some(12)), Some("boot:12".to_owned()));
+            assert_eq!(
+                android_boot_id(kernel, Some(12)),
+                Some("boot:12".to_owned())
+            );
         }
         assert_eq!(android_boot_id(None, None), None);
     }
