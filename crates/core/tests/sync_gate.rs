@@ -160,3 +160,47 @@ async fn ack_stops_at_the_read_cursor_when_another_pc_publishes_mid_pass() {
     let ack = a.vol.sync_ack("A").unwrap().unwrap();
     assert_eq!(ack.base, 1, "A has not read B's revision 2");
 }
+
+#[test]
+fn an_older_own_record_cannot_rewind_the_sync_position() {
+    let fx = Fx::new(PART, 1 << 20);
+    fx.vol.sync_skip(-1).unwrap();
+    assert_eq!(fx.vol.sync_position().unwrap(), 0);
+    fx.vol.sync_skip(2).unwrap();
+
+    let older = SyncRecord {
+        uid: "A".into(),
+        base: 0,
+        change: telefs_core::volume::SyncChange::Ack,
+    };
+    fx.vol.sync_read_own(&older, 1).unwrap();
+    fx.vol.sync_skip(0).unwrap();
+
+    assert_eq!(fx.vol.sync_position().unwrap(), 2);
+}
+
+#[test]
+fn an_older_sent_ack_cannot_rewind_the_acknowledged_position() {
+    let fx = Fx::new(PART, 1 << 20);
+    fx.vol.sync_skip(5).unwrap();
+    let seen_record = SyncRecord {
+        uid: "A".into(),
+        base: 0,
+        change: telefs_core::volume::SyncChange::Delete,
+    };
+    fx.vol.sync_sent(&seen_record, 5).unwrap();
+
+    let latest_ack = SyncRecord {
+        uid: "A".into(),
+        base: 5,
+        change: telefs_core::volume::SyncChange::Ack,
+    };
+    fx.vol.sync_sent(&latest_ack, 6).unwrap();
+    let older_ack = SyncRecord {
+        base: 3,
+        ..latest_ack
+    };
+    fx.vol.sync_sent(&older_ack, 7).unwrap();
+
+    assert!(fx.vol.sync_ack("A").unwrap().is_none());
+}

@@ -38,6 +38,7 @@ pub(super) fn checkpoint(c: &Connection) -> Result<()> {
 
 /// `device` says it has applied every change up to `acked`.
 pub(super) fn acked(c: &Connection, device: &str, acked: i64) -> Result<()> {
+    let acked = acked.max(0);
     c.execute(
         "INSERT INTO sync_devices(device, acked) VALUES (?1, ?2)
          ON CONFLICT(device) DO UPDATE SET acked = MAX(acked, ?2)",
@@ -85,6 +86,7 @@ fn join_tx(c: &Connection, source: &str) -> Result<()> {
         ),
         [],
     )?;
+    // A newly enrolled device starts its own acknowledgement stream.
     c.execute_batch(
         "DELETE FROM parts WHERE state <> 'live' AND node NOT IN
              (SELECT node FROM upload_jobs)
@@ -183,5 +185,5 @@ impl<S: RemoteStorage> Volume<S> {
 
 /// This PC's own ack is in the log.
 pub(super) fn ack_sent(c: &Connection, seen: i64) -> Result<()> {
-    set_meta(c, "sync_acked", seen)
+    set_meta(c, "sync_acked", seen.max(meta(c, "sync_acked")?))
 }

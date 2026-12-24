@@ -259,8 +259,8 @@ fn position(c: &Connection) -> Result<i64> {
 
 fn advance(c: &Connection, revision: i64) -> Result<()> {
     c.execute(
-        "INSERT INTO meta(key, value) VALUES ('sync_position', ?1)
-         ON CONFLICT(key) DO UPDATE SET value = ?1",
+        "INSERT INTO meta(key, value) VALUES ('sync_position', MAX(0, ?1))
+         ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
         [revision],
     )?;
     Ok(())
@@ -537,6 +537,11 @@ pub enum Applied {
 }
 
 impl<S: RemoteStorage> Volume<S> {
+    /// Serialize sync-log passes across every clone of this volume.
+    pub async fn sync_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.sync_lock.lock().await
+    }
+
     /// Apply a record another PC published as message `revision`. Records are applied in that
     /// order; one already applied is ignored.
     pub fn sync_apply(&self, record: &SyncRecord, revision: i64) -> Result<Applied> {

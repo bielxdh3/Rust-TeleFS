@@ -76,6 +76,8 @@ impl<T: Transport> SyncLog<T> {
         volume: &Volume<TelegramStorage<T>>,
         device: &str,
     ) -> Result<usize, SyncError> {
+        let _sync = volume.sync_lock().await;
+        volume.sync_enroll(device)?;
         let mut moved = 0;
         for entry in self.read_after(volume.sync_position()?).await? {
             if entry.from == device {

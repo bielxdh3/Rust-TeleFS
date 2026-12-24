@@ -675,9 +675,6 @@ impl<T: Transport> SnapCtx<T> {
         let Some(device) = self.sync_device() else {
             return Ok(());
         };
-        self.volume
-            .sync_enroll(&device)
-            .map_err(|e| e.to_string())?;
         SyncLog::new(self.storage.clone(), self.key.clone())
             .sync_once(&self.volume, &device)
             .await
@@ -1072,8 +1069,7 @@ impl<T: Transport> SnapCtx<T> {
             && let Some(device) = self.sync_device()
         {
             let log = SyncLog::new(self.storage.clone(), self.key.clone());
-            if self.volume.sync_enroll(&device).is_ok()
-                && log.sync_once(&self.volume, &device).await.is_ok()
+            if log.sync_once(&self.volume, &device).await.is_ok()
                 && self
                     .volume
                     .sync_position()
