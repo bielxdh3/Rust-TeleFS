@@ -35,7 +35,10 @@ fn galaxy_a02_resources_apply_conservative_shared_defaults() {
         first.ram_budget.as_ref().unwrap(),
         second.ram_budget.as_ref().unwrap()
     ));
-    assert_eq!(first.ram_budget.as_ref().unwrap().staging_limit(), 128 * MIB);
+    assert_eq!(
+        first.ram_budget.as_ref().unwrap().staging_limit(),
+        128 * MIB
+    );
 }
 
 #[test]
