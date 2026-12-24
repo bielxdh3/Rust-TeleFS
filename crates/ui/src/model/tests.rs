@@ -2641,7 +2641,7 @@ fn the_freed_space_toast_follows_the_selected_language() {
     );
     let text = r.toast_texts().last().unwrap().1.clone();
     crate::i18n::set_lang(crate::i18n::Lang::EnUs);
-    assert_eq!(text, "Liberado 1.5 KB");
+    assert_eq!(text, "Liberado 1,5 KB");
 }
 
 fn synced(on: bool) -> Event {

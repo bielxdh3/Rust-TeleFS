@@ -298,6 +298,12 @@ pub enum Dialog {
         chat_id: Option<i64>,
         error: Option<String>,
     },
+    CancelUpload {
+        drive: DriveId,
+        node: u64,
+        path: String,
+        publication_id: [u8; 16],
+    },
     Logout,
     StopAgent {
         pending_files: u64,
@@ -333,6 +339,13 @@ pub enum Action {
         node: u64,
         path: String,
     },
+    AskCancelUpload {
+        drive: DriveId,
+        node: u64,
+        path: String,
+        publication_id: [u8; 16],
+    },
+    ConfirmCancelUpload,
     CancelUploadExact {
         drive: DriveId,
         node: u64,
@@ -1132,6 +1145,36 @@ impl Model {
                         },
                         Pending::CancelUpload(drive, node, publication_id),
                     );
+                }
+            }
+            Action::AskCancelUpload {
+                drive,
+                node,
+                path,
+                publication_id,
+            } => {
+                self.dialog = Some(Dialog::CancelUpload {
+                    drive,
+                    node,
+                    path,
+                    publication_id,
+                });
+            }
+            Action::ConfirmCancelUpload => {
+                if let Some(Dialog::CancelUpload {
+                    drive,
+                    node,
+                    path,
+                    publication_id,
+                }) = self.dialog.clone()
+                {
+                    self.dialog = None;
+                    self.act(Action::CancelUploadExact {
+                        drive,
+                        node,
+                        path,
+                        publication_id,
+                    });
                 }
             }
             Action::CancelUploadExact {
