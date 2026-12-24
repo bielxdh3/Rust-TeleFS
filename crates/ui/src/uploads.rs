@@ -790,7 +790,7 @@ fn page(
             .is_none_or(|selected| selected == drive)
             && matches!(
                 effective_state(file),
-                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
+                UploadFileState::Queued | UploadFileState::Sending
             )
     });
     ui.horizontal_wrapped(|ui| {
