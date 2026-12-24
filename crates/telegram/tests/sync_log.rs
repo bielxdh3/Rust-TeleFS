@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use telefs_core::crypto::{KdfParams, MasterKey, MemoryKeyStore, create_key};
 use telefs_core::volume::{SyncChange, SyncRecord, Volume, VolumeConfig};
-use telefs_telegram::storage::{StorageConfig, TelegramStorage};
+use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage};
 use telefs_telegram::sync_log::SyncLog;
 use telefs_telegram::testing::FakeTransport;
 use telefs_telegram::transport::ChannelRef;
@@ -50,7 +50,11 @@ fn pc(t: &Arc<FakeTransport>, channel: ChannelRef, key: Option<&MasterKey>) -> P
     Pc {
         _dir: dir,
         vol,
-        log: SyncLog::new(self::storage(t, channel), key.cloned()),
+        log: SyncLog::new(
+            self::storage(t, channel),
+            key.cloned(),
+            SyncSendGate::new(true),
+        ),
     }
 }
 
@@ -231,7 +235,7 @@ async fn overlapping_sync_batches_do_not_rewind_after_an_older_own_record_resume
     );
 
     let (reached, release) = t.pause_next_call("get_file");
-    let first_log = SyncLog::new(storage(&t, channel), None);
+    let first_log = SyncLog::new(storage(&t, channel), None, SyncSendGate::new(true));
     let first_volume = pc.vol.clone();
     let first = tokio::spawn(async move {
         first_log
@@ -248,7 +252,7 @@ async fn overlapping_sync_batches_do_not_rewind_after_an_older_own_record_resume
         pc.log.publish("PC-B", &other, || true).await.unwrap(),
         Some(2)
     );
-    let second_log = SyncLog::new(storage(&t, channel), None);
+    let second_log = SyncLog::new(storage(&t, channel), None, SyncSendGate::new(true));
     let second_volume = pc.vol.clone();
     let (started, started_rx) = tokio::sync::oneshot::channel();
     let second = tokio::spawn(async move {
@@ -282,7 +286,7 @@ async fn a_cancelled_pass_waiting_for_the_volume_lock_never_enrolls_or_reads() {
     let pc = pc(&t, channel, None);
     let guard = pc.vol.sync_lock().await;
     let cancel = CancellationToken::new();
-    let log = SyncLog::new(storage(&t, channel), None);
+    let log = SyncLog::new(storage(&t, channel), None, SyncSendGate::new(true));
     let volume = pc.vol.clone();
     let (started, started_rx) = tokio::sync::oneshot::channel();
     let pass_cancel = cancel.clone();
@@ -311,7 +315,7 @@ async fn sync_off_after_marker_search_skips_the_pending_record_publication() {
     let enabled = Arc::new(AtomicBool::new(true));
     let check = enabled.clone();
     let cancel = CancellationToken::new();
-    let log = SyncLog::new(storage(&t, channel), None);
+    let log = SyncLog::new(storage(&t, channel), None, SyncSendGate::new(true));
     let volume = pc.vol.clone();
     let (reached, release) = t.pause_next_call("find_document_by_marker");
     let pass = tokio::spawn(async move {

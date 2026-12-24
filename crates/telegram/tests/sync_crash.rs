@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use telefs_core::crypto::{KdfParams, MasterKey, MemoryKeyStore, create_key};
 use telefs_core::volume::{Volume, VolumeConfig};
-use telefs_telegram::storage::{StorageConfig, TelegramStorage};
+use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage};
 use telefs_telegram::sync_log::SyncLog;
 use telefs_telegram::testing::FakeTransport;
 use telefs_telegram::transport::ChannelRef;
@@ -58,7 +58,11 @@ fn open(
     Pc {
         dir,
         vol,
-        log: SyncLog::new(self::storage(t, channel), key.cloned()),
+        log: SyncLog::new(
+            self::storage(t, channel),
+            key.cloned(),
+            SyncSendGate::new(true),
+        ),
     }
 }
 

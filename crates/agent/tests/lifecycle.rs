@@ -7877,6 +7877,62 @@ async fn disabling_sync_while_a_history_read_is_running_does_not_publish_after_s
     assert!(!volume.sync_pending().unwrap().is_empty());
     fx.agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn disabling_sync_waits_for_an_in_flight_part_before_returning_success() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "sync send gate", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/pending.txt", b"pending sync record").await;
+    volume.run_uploads(2).await.unwrap();
+    assert!(!volume.sync_pending().unwrap().is_empty());
+
+    let mut events = fx.agent.subscribe();
+    let publishes_before = fx.transport.calls("send_document");
+    let (reached, release) = fx.transport.pause_next_call("save_file_part");
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    reached.notified().await;
+
+    let (started, started_rx) = tokio::sync::oneshot::channel();
+    let agent = fx.agent.clone();
+    let drive_id = drive.id.clone();
+    let disable = tokio::spawn(async move {
+        let _ = started.send(());
+        ok(
+            &agent,
+            RequestBody::SetDriveSync {
+                drive: drive_id,
+                enabled: false,
+            },
+        )
+        .await
+    });
+    started_rx.await.unwrap();
+    let waited_for_part = !disable.is_finished();
+
+    release.notify_one();
+    disable.await.unwrap();
+    next_sync(&mut events, |status| !status.on).await;
+
+    assert!(
+        waited_for_part,
+        "sync-off success waits for the active part send"
+    );
+    assert_eq!(
+        fx.transport.calls("send_document"),
+        publishes_before,
+        "no document publication starts after sync-off succeeds"
+    );
+    fx.agent.shutdown().await;
+}
 async fn next_sync(
     events: &mut tokio::sync::broadcast::Receiver<Event>,
     wanted: impl Fn(&SyncStatus) -> bool,

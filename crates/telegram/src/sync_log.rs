@@ -2,7 +2,9 @@
 //! message id is the revision, the one order every PC agrees on.
 
 use crate::snapshot::{self, SnapshotError};
-use crate::storage::{CAPTION_TAG, SnapshotReadError, TelegramStorage, upload_marker};
+use crate::storage::{
+    CAPTION_TAG, SnapshotReadError, SyncSendGate, TelegramStorage, upload_marker,
+};
 use crate::transport::Transport;
 use serde::{Deserialize, Serialize};
 use telefs_core::crypto::MasterKey;
@@ -38,11 +40,20 @@ pub enum SyncError {
 pub struct SyncLog<T> {
     storage: TelegramStorage<T>,
     key: Option<MasterKey>,
+    send_gate: SyncSendGate,
 }
 
 impl<T: Transport> SyncLog<T> {
-    pub fn new(storage: TelegramStorage<T>, key: Option<MasterKey>) -> Self {
-        Self { storage, key }
+    pub fn new(
+        storage: TelegramStorage<T>,
+        key: Option<MasterKey>,
+        send_gate: SyncSendGate,
+    ) -> Self {
+        Self {
+            storage,
+            key,
+            send_gate,
+        }
     }
 
     /// Post one record and return its revision. Posting the same record again, after an answer
@@ -70,7 +81,14 @@ impl<T: Transport> SyncLog<T> {
         let document = snapshot::encode(&plain, self.key.as_ref())?;
         let (message, _) = self
             .storage
-            .put_tagged_with_id(channel, KIND, document.len() as u64, &document[..], id)
+            .put_sync_record_with_id(
+                channel,
+                KIND,
+                document.len() as u64,
+                &document[..],
+                id,
+                &self.send_gate,
+            )
             .await?;
         Ok(Some(i64::from(message.id)))
     }

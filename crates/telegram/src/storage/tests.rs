@@ -445,7 +445,7 @@ async fn a_wait_that_does_not_fit_the_remaining_budget_is_sat_out_and_the_budget
 
     let result: Result<(), StorageError> = s
         .inner
-        .call_with_timeout("get_message", Some(Duration::from_secs(30)), {
+        .call_with_timeout("get_message", Some(Duration::from_secs(30)), None, {
             let attempts = attempts.clone();
             move || {
                 let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1151,7 +1151,7 @@ async fn alternating_timeouts_and_flood_waits_end_at_one_active_time_deadline() 
 
     let result: Result<(), StorageError> = s
         .inner
-        .call_with_timeout("get_message", Some(cfg.call_timeout), {
+        .call_with_timeout("get_message", Some(cfg.call_timeout), None, {
             let calls = calls.clone();
             move || {
                 let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

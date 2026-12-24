@@ -15,13 +15,13 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use telefs_core::error::StorageError;
 use telefs_core::storage::{RemoteRef, RemoteStorage, UploadId};
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::sync::Semaphore;
+use tokio::sync::{RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -172,6 +172,60 @@ pub struct TelegramStorage<T> {
     inner: Arc<Inner<T>>,
 }
 
+/// Prevents a sync pass from starting channel writes after it has been disabled.
+#[derive(Clone)]
+pub struct SyncSendGate {
+    enabled: Arc<AtomicBool>,
+    generation: Arc<AtomicU64>,
+    active: Arc<RwLock<()>>,
+}
+
+impl SyncSendGate {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+            generation: Arc::new(AtomicU64::new(0)),
+            active: Arc::new(RwLock::new(())),
+        }
+    }
+
+    pub fn close(&self) {
+        if self.enabled.swap(false, Ordering::SeqCst) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn open(&self) {
+        if !self.enabled.swap(true, Ordering::SeqCst) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Wait only for writes admitted before `close`; callers must not report success on timeout.
+    pub async fn wait_idle(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, self.active.write())
+            .await
+            .is_ok()
+    }
+
+    pub async fn run<R, F, Fut>(&self, send: F) -> Option<R>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = R>,
+    {
+        // Keep the lease through the future so a successful close cannot overtake a send.
+        let _active = self.active.read().await;
+        if !self.enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(send().await)
+    }
+}
+
 pub(crate) enum SnapshotReadError {
     MissingDocument,
     ShortDocument,
@@ -316,7 +370,7 @@ impl<T: Transport> Inner<T> {
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<R, TgError>>,
     {
-        self.call_with_timeout(op, Some(self.cfg.call_timeout), f)
+        self.call_with_timeout(op, Some(self.cfg.call_timeout), None, f)
             .await
     }
 
@@ -326,6 +380,7 @@ impl<T: Transport> Inner<T> {
         &self,
         op: &'static str,
         timeout: Option<Duration>,
+        sync_gate: Option<&SyncSendGate>,
         mut f: F,
     ) -> Result<R, StorageError>
     where
@@ -338,11 +393,20 @@ impl<T: Transport> Inner<T> {
             let remaining = self.cfg.operation_deadline - st.active;
             let started = tokio::time::Instant::now();
             let attempt = async {
+                let request = async {
+                    if let Some(gate) = sync_gate {
+                        gate.run(&mut f)
+                            .await
+                            .unwrap_or_else(|| Err(TgError::Other("sync is disabled".into())))
+                    } else {
+                        f().await
+                    }
+                };
                 // an attempt never runs past the operation's deadline
                 let Some(limit) = timeout.map(|t| t.min(remaining)) else {
-                    return f().await;
+                    return request.await;
                 };
-                match tokio::time::timeout(limit, f()).await {
+                match tokio::time::timeout(limit, request).await {
                     Ok(result) => result,
                     Err(_) => {
                         tracing::warn!("{op} got no answer within {limit:?}; sending it again");
@@ -437,6 +501,7 @@ impl<T: Transport> Inner<T> {
         &self,
         channel: ChannelRef,
         expect: &Publication<'_>,
+        sync_gate: Option<&SyncSendGate>,
         mut f: F,
     ) -> Result<Message, StorageError>
     where
@@ -458,10 +523,19 @@ impl<T: Transport> Inner<T> {
                 .publish_timeout
                 .min(self.cfg.operation_deadline - st.active);
             let started = tokio::time::Instant::now();
+            let request = async {
+                if let Some(gate) = sync_gate {
+                    gate.run(&mut f)
+                        .await
+                        .unwrap_or_else(|| Err(TgError::Other("sync is disabled".into())))
+                } else {
+                    f().await
+                }
+            };
             let attempt = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => None,
-                result = tokio::time::timeout(timeout, f()) => Some(result),
+                result = tokio::time::timeout(timeout, request) => Some(result),
             };
             let Some(attempt) = attempt else {
                 return self.settle_cancelled(channel, expect).await;
@@ -660,12 +734,13 @@ async fn upload_part<T: Transport>(
     total: u32,
     big: bool,
     bytes: Arc<Vec<u8>>,
+    sync_gate: Option<SyncSendGate>,
 ) -> Result<(), StorageError> {
     // A full chunk gets extra time, and the clock only runs while nothing is answered at all:
     // a chunk queued behind many others on a slow uplink is slow, not stuck.
     let timeout = crate::lanes::scaled_for_chunk(inner.cfg.chunk_timeout, bytes.len());
     inner
-        .call_with_timeout("save_file_part", None, || {
+        .call_with_timeout("save_file_part", None, sync_gate.as_ref(), || {
             let (inner, payload) = (inner.clone(), bytes.clone());
             async move {
                 // A silent request is given up after `timeout`; `call` then retries the chunk.
@@ -885,8 +960,34 @@ impl<T: Transport> TelegramStorage<T> {
         channel: ChannelRef,
         kind: &str,
         len: u64,
+        data: R,
+        upload_id: UploadId,
+    ) -> Result<(Message, [u8; 32]), StorageError> {
+        self.put_tagged_with_id_gated(channel, kind, len, data, upload_id, None)
+            .await
+    }
+
+    pub(crate) async fn put_sync_record_with_id<R: AsyncRead + Send + Unpin>(
+        &self,
+        channel: ChannelRef,
+        kind: &str,
+        len: u64,
+        data: R,
+        upload_id: UploadId,
+        sync_gate: &SyncSendGate,
+    ) -> Result<(Message, [u8; 32]), StorageError> {
+        self.put_tagged_with_id_gated(channel, kind, len, data, upload_id, Some(sync_gate.clone()))
+            .await
+    }
+
+    async fn put_tagged_with_id_gated<R: AsyncRead + Send + Unpin>(
+        &self,
+        channel: ChannelRef,
+        kind: &str,
+        len: u64,
         mut data: R,
         upload_id: UploadId,
+        sync_gate: Option<SyncSendGate>,
     ) -> Result<(Message, [u8; 32]), StorageError> {
         let inner = &self.inner;
         if len == 0 {
@@ -961,8 +1062,9 @@ impl<T: Transport> TelegramStorage<T> {
             hasher.update(&buf);
             let bytes = Arc::new(buf);
             let inner = inner.clone();
+            let sync_gate = sync_gate.clone();
             tasks.spawn(async move {
-                let r = upload_part(inner, file_id, idx, total, big, bytes).await;
+                let r = upload_part(inner, file_id, idx, total, big, bytes, sync_gate).await;
                 drop(adaptive_permit);
                 drop(upload_permit);
                 drop(permit);
@@ -1011,7 +1113,9 @@ impl<T: Transport> TelegramStorage<T> {
             len,
         };
         let msg = inner
-            .publish(channel, &expect, || inner.t.send_document(up))
+            .publish(channel, &expect, sync_gate.as_ref(), || {
+                inner.t.send_document(up)
+            })
             .await?;
         match &msg.doc {
             Some(doc) if doc.size == len => {
@@ -1021,7 +1125,12 @@ impl<T: Transport> TelegramStorage<T> {
             _ => {
                 let ids = [msg.id];
                 let _ = inner
-                    .call("delete_messages", || inner.t.delete_messages(channel, &ids))
+                    .call_with_timeout(
+                        "delete_messages",
+                        Some(inner.cfg.call_timeout),
+                        sync_gate.as_ref(),
+                        || inner.t.delete_messages(channel, &ids),
+                    )
                     .await;
                 Err(permanent("Telegram stored a document of a different size"))
             }
