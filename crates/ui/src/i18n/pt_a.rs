@@ -375,6 +375,10 @@ pub static PT_A: &[(&str, &str)] = &[
     ("Uploading {} file{}", "Enviando {} arquivo{}"),
     ("Waiting for an upload slot", "Esperando uma vaga de envio"),
     (
+        "Recovered files are waiting for your decision",
+        "Arquivos recuperados aguardam sua decisão",
+    ),
+    (
         "No recovered unverified files.",
         "Nenhum arquivo recuperado sem verificação.",
     ),

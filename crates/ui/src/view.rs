@@ -1459,6 +1459,8 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         );
                     } else if stats.paused > 0 && stats.paused >= stats.staged + stats.queued {
                         widgets::muted(ui, "Uploads are paused");
+                    } else if stats.unverified > 0 && stats.staged + stats.queued == 0 {
+                        widgets::muted(ui, "Recovered files are waiting for your decision");
                     } else {
                         widgets::muted(ui, "Waiting for an upload slot");
                     }
@@ -4411,6 +4413,38 @@ mod tests {
                 TransferInfo {
                     queued: 2,
                     paused: paused_files,
+                    pending_bytes: 512,
+                    ..Default::default()
+                },
+            );
+            let harness = harness_for(state, vec2(1_080.0, 3_000.0));
+            assert!(harness.query_all_by_label(expected).next().is_some());
+            assert!(harness.query_all_by_label(absent).next().is_none());
+        }
+    }
+
+    #[test]
+    fn a_drive_with_only_unverified_files_asks_for_a_decision_in_either_language() {
+        for (lang, expected, absent) in [
+            (
+                crate::i18n::Lang::EnUs,
+                "Recovered files are waiting for your decision",
+                "Waiting for an upload slot",
+            ),
+            (
+                crate::i18n::Lang::PtBr,
+                "Arquivos recuperados aguardam sua decisão",
+                "Esperando uma vaga de envio",
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Uploads;
+            state.model.prefs.lang = Some(lang);
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            state.model.transfers.insert(
+                "a".into(),
+                TransferInfo {
+                    unverified: 2,
                     pending_bytes: 512,
                     ..Default::default()
                 },
