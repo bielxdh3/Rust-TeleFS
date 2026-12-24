@@ -8035,19 +8035,23 @@ async fn a_sync_pass_interrupted_by_a_toggle_is_not_reported_as_a_check() {
         // the next pass is held too, so only the interrupted one can report in between
         let (next, release_next) = fx.transport.pause_next_call("history_after");
         release.notify_one();
-        let reported = if back_on {
+        let reported: Vec<SyncStatus> = if back_on {
             next.notified().await;
-            std::iter::from_fn(|| events.try_recv().ok()).collect()
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    Event::Sync(status) => Some(status),
+                    _ => None,
+                })
+                .collect()
         } else {
-            vec![events.recv().await.unwrap()]
+            // other events may come first: the arm has to see what sync itself says
+            vec![next_sync(&mut events, |_| true).await]
         };
-        for event in reported {
-            if let Event::Sync(status) = event {
-                assert!(
-                    !status.remote_check_succeeded,
-                    "back_on={back_on}: {status:?}"
-                );
-            }
+        for status in reported {
+            assert!(
+                !status.remote_check_succeeded,
+                "back_on={back_on}: {status:?}"
+            );
         }
         release_next.notify_one();
         fx.agent.shutdown().await;
