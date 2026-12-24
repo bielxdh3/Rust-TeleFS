@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use telefs_core::volume::{SyncChange, SyncRecord};
+use telefs_core::volume::{ImportOptions, SyncChange, SyncRecord};
 
 const PART: u64 = 1024;
 
@@ -247,4 +247,34 @@ async fn discarding_a_never_published_file_does_not_announce_it_as_empty() {
     assert!(fx.vol.sync_pending().unwrap().is_empty());
     fx.vol.close(h).unwrap();
     assert_eq!(names(&fx.vol.sync_pending().unwrap()), ["put f.bin +data"]);
+}
+
+#[tokio::test]
+async fn a_file_being_imported_is_not_announced_as_empty() {
+    let fx = Fx::new(PART, 1 << 20);
+    let src = fx.dir.path().join("src.bin");
+    std::fs::write(&src, pattern(PART as usize * 3)).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (vol, during) = (fx.vol.clone(), seen.clone());
+    let opts = ImportOptions {
+        // a sync pass while the parts are on their way
+        progress: Some(std::sync::Arc::new(move |_, _| {
+            during
+                .lock()
+                .unwrap()
+                .extend(names(&vol.sync_pending().unwrap()));
+        })),
+        ..ImportOptions::default()
+    };
+    fx.vol.import_file(&src, "/f.bin", &opts).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(names(&fx.vol.sync_pending().unwrap()), ["put f.bin +data"]);
+
+    // an empty source is a wanted empty file once the import is done
+    std::fs::write(&src, b"").unwrap();
+    fx.vol.import_file(&src, "/empty.bin", &opts).await.unwrap();
+    assert_eq!(
+        names(&fx.vol.sync_pending().unwrap()),
+        ["put f.bin +data", "put empty.bin +data"]
+    );
 }

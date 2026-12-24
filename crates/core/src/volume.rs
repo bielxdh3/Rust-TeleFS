@@ -1092,14 +1092,7 @@ impl<S: RemoteStorage> Volume<S> {
                 "cannot create a child in a read-only directory",
             ));
         }
-        let node = self.inner.catalog.create(parent.id, &name)?;
-        self.inner.db.tx(|c| {
-            c.execute(
-                "UPDATE nodes SET content_lost = 2 WHERE id = ?1",
-                [node.id as i64],
-            )?;
-            Ok(())
-        })?;
+        let node = self.inner.catalog.create_incomplete(parent.id, &name)?;
         let h = self.new_handle(node.id);
         if let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
             open.creating = true;
@@ -1180,18 +1173,23 @@ impl<S: RemoteStorage> Volume<S> {
             (open.node, wrote, creating)
         };
         if creating {
-            self.inner.db.tx(|c| {
-                c.execute(
-                    "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 2",
-                    [id as i64],
-                )?;
-                Ok(())
-            })?;
+            self.content_complete(id)?;
         }
         if wrote && !self.being_written(id, None) {
             self.inner.cache.clear_open_write(id)?;
         }
         Ok(())
+    }
+
+    /// The content a new file was waiting for is all there.
+    fn content_complete(&self, id: NodeId) -> Result<()> {
+        self.inner.db.tx(|c| {
+            c.execute(
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 2",
+                [id as i64],
+            )?;
+            Ok(())
+        })
     }
 
     fn mark_handle_wrote(&self, h: Handle) {

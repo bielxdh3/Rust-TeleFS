@@ -8888,6 +8888,7 @@ struct SharedDrive {
     channel: i64,
     mounter: FakeMounter,
     _other_pc: tempfile::TempDir,
+    second_paths: Paths,
 }
 
 impl SharedDrive {
@@ -8938,6 +8939,7 @@ impl SharedDrive {
             channel,
             mounter,
             _other_pc: other_pc,
+            second_paths: paths,
         }
     }
 
@@ -9279,5 +9281,63 @@ async fn an_adopted_folder_renamed_on_the_second_pc_keeps_the_new_name_on_both()
 
     pcs.assert_converge(phone, channels).await;
     pcs.assert_one("Mobile", phone, channels).await;
+    pcs.shutdown().await;
+}
+
+/// Both PCs list the channels before either has made one for the folder sync gave them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_pcs_making_a_channel_for_one_folder_end_on_the_same_one() {
+    let check = Duration::from_millis(100);
+    let pcs = SharedDrive::new(check, check).await;
+    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.sync_on(&pcs.second, &pcs.on_b).await;
+    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
+    let transport = &pcs.first.transport;
+    let channels = transport.calls("create_channel");
+
+    transport.close_gate("create_channel");
+    pcs.a.mkdir("/Fotos").unwrap();
+    eventually("both PCs making a channel", || async {
+        transport.in_flight("create_channel") == 2
+    })
+    .await;
+    transport.open_gate("create_channel");
+
+    let mut made: Vec<i64> = Vec::new();
+    eventually("both PCs on the first channel", || async {
+        let a = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
+        let b = SharedDrive::routes(&pcs.second, &pcs.on_b).await;
+        let mut ids: Vec<i64> = transport
+            .owned_channels()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|info| info.title == "Fotos")
+            .map(|info| info.channel.id)
+            .collect();
+        ids.sort_unstable();
+        ids.first()
+            .is_some_and(|&first| a == [("/Fotos".to_owned(), first)] && a == b)
+    })
+    .await;
+    pcs.several_channel_checks().await;
+    for info in transport.owned_channels().await.unwrap() {
+        if info.title == "Fotos" {
+            made.push(info.channel.id);
+        }
+    }
+    // neither is deleted, and each PC can still read what was sent to either
+    assert_eq!(made.len(), 2);
+    assert_eq!(transport.calls("create_channel"), channels + 2);
+    for paths in [&pcs.first.paths, &pcs.second_paths] {
+        let record = &telefs_agent::drive::load_drives(&paths.drives_file()).unwrap()[0];
+        for id in &made {
+            assert!(
+                record.known_channels.iter().any(|known| known.id == *id),
+                "channel {id} is not readable"
+            );
+        }
+    }
     pcs.shutdown().await;
 }

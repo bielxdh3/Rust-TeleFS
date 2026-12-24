@@ -317,7 +317,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     .is_some_and(|node| volume.stat_id(node).is_ok()),
             };
             if own_folder {
-                return Ok(()); // the folder side routes it
+                // the folder side routes it; another PC may have made one for the same folder
+                if let Some(uid) = shared {
+                    self.settle_duplicate(drive, volume, state, uid, &about, &chat)
+                        .await?;
+                }
+                return Ok(());
             }
             // With sync on, this drive's folders arrive by sync: a folder made here from one of
             // their channels would sync back as one more. Old markers do not name the drive.
@@ -374,6 +379,81 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         state.channels.insert(chat.id);
         self.save_mirrored(&id, state)
+    }
+
+    /// Two PCs can each make a channel for one folder before either sees the other's. Both move
+    /// to the one with the lowest ID. Neither is deleted, and both stay known to the drive, so
+    /// files already sent to the other one are still read from there.
+    async fn settle_duplicate(
+        &self,
+        drive: &Arc<Drive<T>>,
+        volume: &Volume<TelegramStorage<T>>,
+        state: &mut Mirrored,
+        uid: &str,
+        about: &str,
+        chat: &telefs_telegram::transport::DialogInfo,
+    ) -> Result<(), ErrorBody> {
+        let Some(channel) = chat.channel else {
+            return Ok(());
+        };
+        let folder = volume.by_uid(uid).map_err(core_err)?;
+        let current = lock(&drive.rec)
+            .folder_channels
+            .values()
+            .find(|route| route.node_id == Some(folder.id))
+            .copied();
+        let Some(current) = current else {
+            return Ok(()); // the folder side picks the lowest ID too
+        };
+        // a channel the person chose for the folder is not replaced
+        let replace = chat.id < current.dialog_id
+            && self
+                .transport
+                .channel_about(current.channel)
+                .await
+                .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+                == about;
+        if replace {
+            let route = ChannelRoute {
+                dialog_id: chat.id,
+                channel,
+                node_id: Some(folder.id),
+            };
+            self.apply_folder_route(drive, &folder, &folder.name, Some(route))
+                .await?;
+        } else {
+            self.keep_channel(drive, channel).await?;
+        }
+        state.channels.insert(chat.id);
+        let id = lock(&drive.rec).id.clone();
+        self.save_mirrored(&id, state)
+    }
+
+    /// Let the drive read from a channel that no folder is routed to.
+    async fn keep_channel(
+        &self,
+        drive: &Arc<Drive<T>>,
+        channel: ChannelRef,
+    ) -> Result<(), ErrorBody> {
+        lock(&drive.rec).known_channels.push(channel);
+        if let Err(error) = self.save() {
+            lock(&drive.rec)
+                .known_channels
+                .retain(|known| *known != channel);
+            return Err(error);
+        }
+        let routing = {
+            let rec = lock(&drive.rec);
+            RemoteRouting {
+                folder_channels: rec.folder_channels.clone(),
+                known_channels: rec.known_channels.clone(),
+            }
+        };
+        *lock(&drive.routing) = routing.clone();
+        if let Some(storage) = drive.run.lock().await.storage.clone() {
+            storage.configure_routes(&routing.folder_channels, &routing.known_channels);
+        }
+        Ok(())
     }
 
     /// The channel already made for a folder, told by its description: by another PC sharing the

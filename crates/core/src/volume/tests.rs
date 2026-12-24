@@ -1242,3 +1242,25 @@ async fn a_same_length_corrupt_preview_block_is_refetched_from_remote() {
         "corrupt preview was refetched"
     );
 }
+
+#[test]
+fn a_new_file_and_its_incomplete_marker_are_committed_together() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    // stands for a crash, or a sync pass, between the two commits: the marker cannot be written
+    v.inner
+        .db
+        .tx(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER no_marker BEFORE UPDATE OF content_lost ON nodes
+                 BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(v.create("/new.bin").is_err());
+    assert!(
+        v.list("/").unwrap().is_empty(),
+        "an unmarked empty file was left visible"
+    );
+}

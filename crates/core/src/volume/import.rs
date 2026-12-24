@@ -143,11 +143,17 @@ impl<S: RemoteStorage> Volume<S> {
                 return Err(CoreError::AlreadyExists);
             }
             Ok(n) => (n, false),
-            Err(CoreError::NotFound) => (self.inner.catalog.create(parent.id, &name)?, true),
+            Err(CoreError::NotFound) => (
+                self.inner.catalog.create_incomplete(parent.id, &name)?,
+                true,
+            ),
             Err(e) => return Err(e),
         };
         let id = node.id;
-        let result = self.import_into(id, &file, &stamp, opts).await;
+        let mut result = self.import_into(id, &file, &stamp, opts).await;
+        if created && result.is_ok() {
+            result = result.and_then(|report| self.content_complete(id).map(|()| report));
+        }
         if result.is_err() {
             self.abandon_import(id);
             if created {

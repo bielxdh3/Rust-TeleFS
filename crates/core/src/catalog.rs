@@ -586,6 +586,19 @@ impl Catalog {
         self.db.tx(|c| create(c, parent, name))
     }
 
+    /// Like [`Catalog::create`], for a file whose content is still to come: it is marked in the
+    /// same transaction, so neither a sync pass nor a crash ever sees it as an empty file.
+    pub(crate) fn create_incomplete(&self, parent: NodeId, name: &str) -> Result<Node> {
+        self.db.tx(|c| {
+            let node = create(c, parent, name)?;
+            c.execute(
+                "UPDATE nodes SET content_lost = 2 WHERE id = ?1",
+                [node.id as i64],
+            )?;
+            Ok(node)
+        })
+    }
+
     pub fn list(&self, dir_id: NodeId) -> Result<Vec<Node>> {
         self.db.read(|c| {
             dir(c, dir_id)?;
