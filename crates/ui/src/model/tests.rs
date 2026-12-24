@@ -55,6 +55,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         last_snapshot_at_ms: None,
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
+        partly_unmounted: false,
     }
 }
 
@@ -2685,4 +2686,44 @@ fn the_unmounted_for_restore_toast_is_translated() {
         text,
         "Drive d1 está desmontado. Confira os detalhes da restauração para continuar."
     );
+}
+
+#[test]
+fn the_tray_offers_to_unmount_a_partly_unmounted_drive_again() {
+    let mut partly = drive("d1", DriveState::Error);
+    partly.partly_unmounted = true;
+    let r = Rig::logged_in(vec![partly]);
+    let menu = r.m().tray_menu();
+    assert!(
+        menu.iter()
+            .any(|e| e.command == TrayCommand::Unmount("d1".into())),
+        "{menu:?}"
+    );
+    assert!(
+        !menu
+            .iter()
+            .any(|e| e.command == TrayCommand::Mount("d1".into())),
+        "{menu:?}"
+    );
+}
+
+/// The agent still calls it mounted while the letter is there, but nothing syncs any more.
+#[test]
+fn a_partly_unmounted_drive_is_not_shown_as_mounted_or_up_to_date() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.event(Event::Sync(telefs_ipc::protocol::SyncStatus {
+        drive: "d1".into(),
+        on: true,
+        remote_check_succeeded: true,
+        pending: 0,
+        conflicts: 0,
+        devices: Vec::new(),
+    }));
+    assert!(r.m().sync.contains_key("d1"));
+    let mut partly = drive("d1", DriveState::Mounted);
+    partly.partly_unmounted = true;
+    r.event(Event::Drive(partly));
+    assert_eq!(r.m().drive("d1").unwrap().state, DriveState::Error);
+    assert_eq!(r.m().drive_counts(), (0, 1));
+    assert!(!r.m().sync.contains_key("d1"));
 }

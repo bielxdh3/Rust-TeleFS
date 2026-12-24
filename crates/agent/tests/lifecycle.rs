@@ -443,7 +443,8 @@ async fn mounted_drives_share_one_ram_write_buffer() {
 /// A dirty file recovered from disk uses the durable staging quota but not the RAM buffer. When
 /// that quota fills during another open file's copy, the writer must spill a complete part even
 /// though the RAM buffer itself still has room. The agent's background uploader holds the older
-/// file at publication so only the new file's progressive spill can make the copy move.
+/// file at publication for the whole copy, so only the new file's progressive spill can make it
+/// move: the copy finishing is the proof, however long this machine takes to write it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_copy_spills_when_a_restored_dirty_file_uses_staging_quota() {
     const MIB: usize = 1 << 20;
@@ -476,16 +477,13 @@ async fn an_open_copy_spills_when_a_restored_dirty_file_uses_staging_quota() {
 
     // Keep the recovered file's durable publication pending. Its bytes occupy the staging
     // quota, but do not consume RAM after the remount.
-    fx.transport.close_gate("send_document");
+    // Only this first send is held: the parts the copy spills must get through.
+    let (restored_held, release_restored) = fx.transport.pause_next_call("send_document");
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap().last().unwrap().1.clone();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while fx.transport.in_flight("send_document") == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the agent's background uploader starts the restored dirty file");
+    tokio::time::timeout(Duration::from_secs(10), restored_held.notified())
+        .await
+        .expect("the agent's background uploader starts the restored dirty file");
     let uploads_before_copy = fx.transport.calls("save_file_part");
 
     let handle = volume.create("/large.iso").unwrap();
@@ -500,30 +498,26 @@ async fn an_open_copy_spills_when_a_restored_dirty_file_uses_staging_quota() {
     });
 
     // With 8 MiB already staged on disk, the new file reaches the 64 MiB quota at 56 MiB. The
-    // RAM buffer still has 8 MiB free, but a complete 32 MiB part is ready to upload.
-    let part_started = tokio::time::timeout(Duration::from_secs(8), async {
-        while fx.transport.calls("save_file_part") <= uploads_before_copy {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .is_ok();
-
-    // Release the older file so even the RED version can be cleaned up before asserting.
-    fx.transport.open_gate("send_document");
+    // RAM buffer still has 8 MiB free, but a complete 32 MiB part is ready to upload. The timeout
+    // only ends a copy that is stuck.
     let handle = tokio::time::timeout(Duration::from_secs(90), writer)
         .await
-        .expect("the copy finishes after the restored file releases its staging quota")
+        .expect("the open copy spills complete parts while the restored dirty file is held")
         .unwrap()
         .expect("the open copy succeeds");
+    assert!(
+        fx.transport.calls("save_file_part") > uploads_before_copy,
+        "the open copy must spill a complete part while the restored dirty file still occupies staging quota"
+    );
+    assert!(
+        volume.stat("/previous.bin").unwrap().version == 0,
+        "the restored file was still unpublished when the copy finished"
+    );
+
+    release_restored.notify_one();
     volume.close(handle).unwrap();
     settled(&fx.agent, &drive.id).await;
     fx.agent.shutdown().await;
-
-    assert!(
-        part_started,
-        "the open copy must spill a complete part while the restored dirty file still occupies staging quota"
-    );
 }
 
 /// Holds every upload call until [`release_uploads`]: the RAM edits stay unsaved meanwhile.
@@ -8018,6 +8012,52 @@ async fn disabling_sync_and_unmounting_cancel_a_held_sync_send() {
     );
 }
 
+/// Regression: a pass that sync was turned off under is not a check of the other PCs, so it must
+/// not be reported as one, also when sync is back on by the time it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_pass_interrupted_by_a_toggle_is_not_reported_as_a_check() {
+    for back_on in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let drive = add(&fx.agent, "v", "X:").await;
+        mount(&fx.agent, &drive.id).await;
+        let toggle = |enabled| RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled,
+        };
+        let (reached, release) = fx.transport.pause_next_call("history_after");
+        ok(&fx.agent, toggle(true)).await;
+        reached.notified().await;
+        ok(&fx.agent, toggle(false)).await;
+        if back_on {
+            ok(&fx.agent, toggle(true)).await;
+        }
+        let mut events = fx.agent.subscribe();
+        // the next pass is held too, so only the interrupted one can report in between
+        let (next, release_next) = fx.transport.pause_next_call("history_after");
+        release.notify_one();
+        let reported: Vec<SyncStatus> = if back_on {
+            next.notified().await;
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    Event::Sync(status) => Some(status),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            // other events may come first: the arm has to see what sync itself says
+            vec![next_sync(&mut events, |_| true).await]
+        };
+        for status in reported {
+            assert!(
+                !status.remote_check_succeeded,
+                "back_on={back_on}: {status:?}"
+            );
+        }
+        release_next.notify_one();
+        fx.agent.shutdown().await;
+    }
+}
+
 async fn next_sync(
     events: &mut tokio::sync::broadcast::Receiver<Event>,
     wanted: impl Fn(&SyncStatus) -> bool,
@@ -8089,6 +8129,144 @@ async fn refused_unmount_then_uploads(tick: Duration, refusal: &str) {
     )
     .await;
     fx.agent.shutdown().await;
+}
+
+/// Regression: a refused unmount has already ended the drive's sync task, so turning sync on then
+/// was accepted and the card stayed on "checking" for good, with nothing syncing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_cannot_be_turned_on_while_a_refused_unmount_has_stopped_the_drive() {
+    let fx = fixture(short_stop(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let unmount = || RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    let turn_on = || RequestBody::SetDriveSync {
+        drive: drive.id.clone(),
+        enabled: true,
+    };
+    fx.mounter
+        .set_unmount_delay("X:", Duration::from_millis(1500));
+    let refused = fx.agent.handle(unmount()).await.expect_err("still held");
+    assert!(refused.message.contains("in progress"), "{refused:?}");
+
+    let answer = fx.agent.handle(turn_on()).await;
+    let refused = answer.expect_err("nothing is left to sync this drive");
+    assert!(refused.message.contains("unmount again"), "{refused:?}");
+
+    // once the unmount is through and the drive is back, sync turns on and reports
+    fx.mounter.set_unmount_delay("X:", Duration::ZERO);
+    eventually("the unmount to finish", || async {
+        fx.agent.handle(unmount()).await.is_ok()
+    })
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    let mut events = fx.agent.subscribe();
+    ok(&fx.agent, turn_on()).await;
+    let told = next_sync(&mut events, |status| status.on).await;
+    assert!(told.remote_check_succeeded, "{told:?}");
+    fx.agent.shutdown().await;
+}
+
+/// Regression: an unmount that was refused or did not finish has stopped the drive's background
+/// work, but the drive was still reported as mounted and healthy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_left_partly_unmounted_says_so_until_the_unmount_is_through() {
+    let fx = fixture(short_stop(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let unmount = || RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    assert!(!drive_info(&fx.agent).await.partly_unmounted);
+    fx.mounter
+        .set_unmount_delay("X:", Duration::from_millis(1500));
+    let mut events = fx.agent.subscribe();
+    fx.agent.handle(unmount()).await.expect_err("still held");
+
+    let told = next_drive(&mut events).await;
+    assert!(told.partly_unmounted, "{told:?}");
+    assert_eq!(told.state, DriveState::Mounted, "the mount is still live");
+    assert_eq!(told.mounted_at.as_deref(), Some("X:"));
+
+    fx.mounter.set_unmount_delay("X:", Duration::ZERO);
+    eventually("the unmount to finish", || async {
+        fx.agent.handle(unmount()).await.is_ok()
+    })
+    .await;
+    let done = drive_info(&fx.agent).await;
+    assert!(!done.partly_unmounted, "{done:?}");
+    assert_eq!(done.state, DriveState::Stopped);
+    mount(&fx.agent, &drive.id).await;
+    let back = drive_info(&fx.agent).await;
+    assert!(!back.partly_unmounted, "{back:?}");
+    assert_eq!(back.state, DriveState::Mounted);
+    fx.agent.shutdown().await;
+}
+
+/// Regression: an unmount blocked after the drive letter is gone (edits only in memory) has
+/// stopped the background work too, also when it is a sign-out that was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmount_blocked_late_leaves_the_drive_reported_as_partly_unmounted() {
+    let fx = fixture_with_write_settings(
+        Timings {
+            tick: Duration::from_secs(3600),
+            ..short_stop()
+        },
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Late block", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.bin", &[7; 4096]).await;
+
+    let mut events = fx.agent.subscribe();
+    let refused = fx
+        .agent
+        .handle(RequestBody::AuthLogout)
+        .await
+        .expect_err("the uploads are still held");
+    assert!(refused.message.contains("only in memory"), "{refused:?}");
+
+    let told = next_drive(&mut events).await;
+    assert!(told.partly_unmounted, "{told:?}");
+    assert_eq!(told.state, DriveState::Error);
+    assert_eq!(told.mounted_at, None);
+    assert_eq!(told.last_error.as_deref(), Some(refused.message.as_str()));
+
+    release_uploads(&fx.transport);
+    eventually("the unmount to finish", || async {
+        fx.agent
+            .handle(RequestBody::Unmount {
+                drive: drive.id.clone(),
+            })
+            .await
+            .is_ok()
+    })
+    .await;
+    assert!(!drive_info(&fx.agent).await.partly_unmounted);
+    fx.agent.shutdown().await;
+}
+
+async fn drive_info(agent: &Ag) -> DriveInfo {
+    match ok(agent, RequestBody::ListDrives).await {
+        ResponseBody::Drives { mut drives } => drives.remove(0),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn next_drive(events: &mut tokio::sync::broadcast::Receiver<Event>) -> DriveInfo {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Drive(info)) = events.recv().await {
+                return info;
+            }
+        }
+    })
+    .await
+    .expect("the drive's state is sent")
 }
 
 /// The setting the window saves turns grouping on for drives mounted afterwards.

@@ -1188,6 +1188,17 @@ fn unit_name(unit: RetentionUnit) -> &'static str {
     }
 }
 
+fn partly_unmounted_notice(ui: &mut egui::Ui) {
+    widgets::banner(
+        ui,
+        widgets::Tone::Warning,
+        widgets::icon::WARNING,
+        "Partly unmounted",
+        "Syncing, backups and folder mirroring are stopped. Unmount this drive again to finish, then mount it.",
+        |_| {},
+    );
+}
+
 fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut Vec<Action>) {
     let id = drive.id.clone();
     let busy = model.is_busy(&Busy::Drive(id.clone()));
@@ -1219,6 +1230,10 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                     .as_deref()
                     .unwrap_or(&drive.options.mount_point);
                 widgets::small_muted(ui, tf!("{}  ·  {}", mount, drive.options.label));
+                if drive.partly_unmounted {
+                    ui.add_space(theme::space::XS);
+                    partly_unmounted_notice(ui);
+                }
                 if let Some(error) = drive
                     .last_error
                     .as_deref()
@@ -1320,6 +1335,32 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                     .clicked()
                     {
                         actions.push(Action::AskUnlock(id.clone()));
+                    }
+                }
+                DriveState::Error if drive.partly_unmounted => {
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Primary,
+                        Some(widgets::icon::STOP),
+                        "Unmount",
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::Unmount(id.clone()));
+                    }
+                    // files that did not upload may have to be copied out first
+                    if drive.mounted_at.is_some()
+                        && widgets::button(
+                            ui,
+                            widgets::Kind::Secondary,
+                            Some(widgets::icon::FOLDER_OPEN),
+                            "Open in Explorer",
+                            !busy,
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::OpenDrive(id.clone()));
                     }
                 }
                 DriveState::Stopped | DriveState::Error => {
@@ -1459,6 +1500,8 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         );
                     } else if stats.paused > 0 && stats.paused >= stats.staged + stats.queued {
                         widgets::muted(ui, "Uploads are paused");
+                    } else if stats.unverified > 0 && stats.staged + stats.queued == 0 {
+                        widgets::muted(ui, "Recovered files are waiting for your decision");
                     } else {
                         widgets::muted(ui, "Waiting for an upload slot");
                     }
@@ -1867,6 +1910,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 widgets::badge(ui, drive_state_label(drive.state), drive_tone(drive.state));
             });
             ui.add_space(theme::space::S);
+            if drive.partly_unmounted {
+                partly_unmounted_notice(ui);
+                ui.add_space(theme::space::S);
+            }
             widgets::title(ui, "Automatic file list backup", 15.0);
             widgets::muted(
                 ui,
@@ -1998,7 +2045,11 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                     route.folder,
                                     channel_name,
                                     route.remote_file_count,
-                                    tr(folder_sync_state_label(route.sync_state))
+                                    tr(if drive.partly_unmounted {
+                                        "Stopped"
+                                    } else {
+                                        folder_sync_state_label(route.sync_state)
+                                    })
                                 ),
                             );
                             if widgets::button(
@@ -4210,6 +4261,7 @@ mod tests {
             last_snapshot_at_ms: None,
             mounted_at: None,
             last_error: None,
+            partly_unmounted: false,
         });
         state.model.available_chats = vec![
             ChatInfo {
@@ -4342,6 +4394,55 @@ mod tests {
     }
 
     #[test]
+    fn a_partly_unmounted_drive_says_what_stopped_and_offers_to_unmount_again() {
+        for (lang, title, unmount, mount) in [
+            (
+                crate::i18n::Lang::EnUs,
+                "Partly unmounted",
+                "Unmount",
+                "Mount",
+            ),
+            (
+                crate::i18n::Lang::PtBr,
+                "Parcialmente desmontado",
+                "Desmontar",
+                "Montar",
+            ),
+        ] {
+            for page in [Page::Drives, Page::Backup] {
+                let mut state = logged_in_ui();
+                state.model.page = page;
+                state.model.prefs.lang = Some(lang);
+                let mut drive = sample_drive("a", DriveState::Error);
+                drive.partly_unmounted = true;
+                state.model.drives = vec![drive];
+                let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+                // the banner names it on the card and again for screen readers
+                assert!(harness.query_all_by_label_contains(title).next().is_some());
+                if page != Page::Drives {
+                    continue;
+                }
+                assert!(
+                    harness
+                        .query_by_role_and_label(egui::accesskit::Role::Button, mount)
+                        .is_none()
+                );
+                harness
+                    .get_by_role_and_label(egui::accesskit::Role::Button, unmount)
+                    .click();
+                harness.run_steps(4);
+                assert!(
+                    harness
+                        .state()
+                        .actions
+                        .iter()
+                        .any(|action| matches!(action, Action::Unmount(id) if id == "a"))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_sync_just_turned_on_says_it_is_checking_in_either_language() {
         for (lang, expected, up_to_date) in [
             (
@@ -4411,6 +4512,38 @@ mod tests {
                 TransferInfo {
                     queued: 2,
                     paused: paused_files,
+                    pending_bytes: 512,
+                    ..Default::default()
+                },
+            );
+            let harness = harness_for(state, vec2(1_080.0, 3_000.0));
+            assert!(harness.query_all_by_label(expected).next().is_some());
+            assert!(harness.query_all_by_label(absent).next().is_none());
+        }
+    }
+
+    #[test]
+    fn a_drive_with_only_unverified_files_asks_for_a_decision_in_either_language() {
+        for (lang, expected, absent) in [
+            (
+                crate::i18n::Lang::EnUs,
+                "Recovered files are waiting for your decision",
+                "Waiting for an upload slot",
+            ),
+            (
+                crate::i18n::Lang::PtBr,
+                "Arquivos recuperados aguardam sua decisão",
+                "Esperando uma vaga de envio",
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Uploads;
+            state.model.prefs.lang = Some(lang);
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            state.model.transfers.insert(
+                "a".into(),
+                TransferInfo {
+                    unverified: 2,
                     pending_bytes: 512,
                     ..Default::default()
                 },
@@ -4653,6 +4786,7 @@ mod tests {
             last_snapshot_at_ms: None,
             mounted_at: None,
             last_error: None,
+            partly_unmounted: false,
         });
         let mut harness = Harness::builder()
             .with_size(vec2(1_080.0, 1_600.0))
@@ -5022,6 +5156,7 @@ mod tests {
             last_snapshot_at_ms: None,
             mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
             last_error: None,
+            partly_unmounted: false,
         }
     }
 

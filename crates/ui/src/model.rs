@@ -634,6 +634,15 @@ pub struct Model {
     imported_chats_loaded: bool,
 }
 
+/// A partly unmounted drive may still hold its letter, but nothing runs behind it: the window
+/// must not treat it as a mounted, healthy drive.
+fn as_shown(mut d: DriveInfo) -> DriveInfo {
+    if d.partly_unmounted {
+        d.state = DriveState::Error;
+    }
+    d
+}
+
 fn localized_notice(message: &str) -> String {
     if let Some(detail) = message.strip_prefix("snapshot failed: ") {
         return tf!("Backup failed: {}", detail);
@@ -871,6 +880,10 @@ impl Model {
                             TrayCommand::Unmount(d.id.clone()),
                         ));
                     }
+                    DriveState::Error if d.partly_unmounted => out.push(entry(
+                        tf!("Unmount {}", d.name),
+                        TrayCommand::Unmount(d.id.clone()),
+                    )),
                     DriveState::Stopped | DriveState::Error => out.push(entry(
                         tf!("Mount {}", d.name),
                         TrayCommand::Mount(d.id.clone()),
@@ -1279,8 +1292,8 @@ impl Model {
                 }
             }
             Action::OpenDrive(id) => match self.drive(&id) {
+                // the letter is there while mounted, and while an unmount has not finished
                 Some(DriveInfo {
-                    state: DriveState::Mounted,
                     mounted_at: Some(at),
                     ..
                 }) => {
@@ -2244,6 +2257,7 @@ impl Model {
     }
 
     fn upsert(&mut self, d: DriveInfo) {
+        let d = as_shown(d);
         match self.drives.iter_mut().find(|x| x.id == d.id) {
             Some(x) => *x = d,
             None => self.drives.push(d),
@@ -2447,7 +2461,7 @@ impl Model {
                 self.agent = Some(s);
             }
             (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
-                self.drives = drives;
+                self.drives = drives.into_iter().map(as_shown).collect();
                 self.forget_stopped_sync();
                 if self.mark_first_drive_created_if_needed() {
                     self.save_prefs();
