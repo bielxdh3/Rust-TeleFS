@@ -1112,6 +1112,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Up to date", "Em dia"),
     (
+        "Checking for changes from other PCs…",
+        "Verificando alterações de outros PCs…",
+    ),
+    (
         "Could not check changes from other PCs",
         "Não foi possível verificar alterações de outros PCs",
     ),

@@ -2592,3 +2592,33 @@ fn the_freed_space_toast_follows_the_selected_language() {
     crate::i18n::set_lang(crate::i18n::Lang::EnUs);
     assert_eq!(text, "Liberado 1.5 KB");
 }
+
+fn synced(on: bool) -> Event {
+    Event::Sync(telefs_ipc::protocol::SyncStatus {
+        drive: "d1".into(),
+        on,
+        remote_check_succeeded: true,
+        pending: 0,
+        conflicts: 0,
+        devices: Vec::new(),
+    })
+}
+
+
+#[test]
+fn turning_sync_on_does_not_count_the_check_made_while_it_was_off() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.event(synced(false));
+    r.act(Action::SetDriveSync {
+        drive: "d1".into(),
+        enabled: true,
+    });
+    r.reply(
+        |b| matches!(b, RequestBody::SetDriveSync { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert!(r.m().sync["d1"].on);
+    assert!(r.m().sync_unchecked.contains("d1"));
+    r.event(synced(true));
+    assert!(!r.m().sync_unchecked.contains("d1"));
+}

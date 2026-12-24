@@ -583,6 +583,8 @@ pub struct Model {
     pub drives: Vec<DriveInfo>,
     pub transfers: BTreeMap<DriveId, TransferInfo>,
     /// Told by the agent for each mounted drive.
+    /// Drives whose sync was just turned on and has not reported a check yet.
+    pub sync_unchecked: BTreeSet<DriveId>,
     pub sync: BTreeMap<DriveId, SyncStatus>,
     pub uploads: UploadsState,
     pub page: Page,
@@ -672,6 +674,7 @@ impl Model {
             login: LoginForm::default(),
             drives: Vec::new(),
             transfers: BTreeMap::new(),
+            sync_unchecked: BTreeSet::new(),
             sync: BTreeMap::new(),
             uploads: UploadsState::default(),
             page: Page::default(),
@@ -1007,6 +1010,7 @@ impl Model {
                 Event::Auth(a) => self.set_auth(a),
                 Event::Drive(d) => self.upsert(d),
                 Event::Sync(status) => {
+                    self.sync_unchecked.remove(&status.drive);
                     self.sync.insert(status.drive.clone(), status);
                 }
                 Event::Transfers(t) => {
@@ -2685,6 +2689,11 @@ impl Model {
             (Pending::SetDriveSync(id, enabled), r) => match r {
                 Ok(_) => {
                     if let Some(status) = self.sync.get_mut(&id) {
+                        // what was checked while it was off says nothing about the other PCs
+                        if enabled && !status.on {
+                            status.remote_check_succeeded = false;
+                            self.sync_unchecked.insert(id);
+                        }
                         status.on = enabled;
                     }
                 }

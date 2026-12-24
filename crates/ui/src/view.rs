@@ -1926,7 +1926,8 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
             );
             ui.add_space(theme::space::M);
             if let Some(status) = model.sync.get(&id) {
-                sync_section(ui, status, actions);
+                let checking = model.sync_unchecked.contains(&status.drive);
+                        sync_section(ui, status, checking, actions);
                 ui.add_space(theme::space::M);
             }
             widgets::muted(ui, snapshot_backup_status(drive.last_snapshot_at_ms));
@@ -2120,7 +2121,12 @@ fn forget_device(ui: &mut egui::Ui, drive: &str, device: &str, actions: &mut Vec
 }
 
 /// Keeping a mounted drive in step with other PCs: the switch, then where it stands in words.
-fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, actions: &mut Vec<Action>) {
+fn sync_section(
+    ui: &mut egui::Ui,
+    status: &SyncStatus,
+    checking: bool,
+    actions: &mut Vec<Action>,
+) {
     let mut on = status.on;
     if ui
         .checkbox(&mut on, tr("Keep this drive in step with my other PCs"))
@@ -2135,12 +2141,15 @@ fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, actions: &mut Vec<Action
         widgets::small_muted(ui, "Turn it on here first, then on the other PC.");
         return;
     }
+    if checking {
+        widgets::muted(ui, tr("Checking for changes from other PCs…"));
+    }
     if status.remote_check_succeeded && status.pending == 0 {
         widgets::muted(ui, tr("Up to date"));
     } else if status.pending > 0 {
         widgets::muted(ui, tf!("Changes still to send: {}", status.pending));
     }
-    if !status.remote_check_succeeded {
+    if !checking && !status.remote_check_succeeded {
         widgets::muted(ui, tr("Could not check changes from other PCs"));
     }
     if status.conflicts > 0 {
@@ -4329,6 +4338,48 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("Changes still to send: 3");
         harness.get_by_label("Conflicting copies to review: 2");
+    }
+
+    #[test]
+    fn a_sync_just_turned_on_says_it_is_checking_in_either_language() {
+        for (lang, expected, up_to_date) in [
+            (
+                crate::i18n::Lang::EnUs,
+                "Checking for changes from other PCs…",
+                "Up to date",
+            ),
+            (
+                crate::i18n::Lang::PtBr,
+                "Verificando alterações de outros PCs…",
+                "Em dia",
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            state.model.sync.insert(
+                "a".into(),
+                SyncStatus {
+                    drive: "a".into(),
+                    on: true,
+                    remote_check_succeeded: false,
+                    pending: 0,
+                    conflicts: 0,
+                    devices: Vec::new(),
+                },
+            );
+            state.model.sync_unchecked.insert("a".into());
+            let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+            harness.get_by_label(expected);
+            assert!(harness.query_by_label(up_to_date).is_none());
+            assert!(
+                harness
+                    .query_all_by_label_contains("Could not check")
+                    .next()
+                    .is_none()
+            );
+        }
     }
 
     #[test]
