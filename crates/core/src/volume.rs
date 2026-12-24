@@ -1031,9 +1031,7 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     fn move_node(&self, node: Node, parent: &Node, name: &str, replace: bool) -> Result<Node> {
-        if self.inner.catalog.in_remote_view(&node)?
-            || self.inner.catalog.in_remote_view(parent)?
-        {
+        if self.inner.catalog.in_remote_view(&node)? || self.inner.catalog.in_remote_view(parent)? {
             return Err(CoreError::InvalidMove(
                 "a read-only remote view cannot be changed",
             ));
