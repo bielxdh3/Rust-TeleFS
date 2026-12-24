@@ -14,10 +14,12 @@ fn galaxy_a02_resources_apply_conservative_shared_defaults() {
     assert_eq!(profile.part_size, 8 * MIB);
     assert_eq!(profile.max_remote_concurrency, 4);
 
-    let mut first = VolumeConfig::default();
-    first.read_cache = false;
-    first.disk_free_reserve_percent = 17;
-    first.stall_timeout = Duration::from_secs(7);
+    let mut first = VolumeConfig {
+        read_cache: false,
+        disk_free_reserve_percent: 17,
+        stall_timeout: Duration::from_secs(7),
+        ..VolumeConfig::default()
+    };
     profile.apply_to(&mut first);
 
     let mut second = VolumeConfig::default();
