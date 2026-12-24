@@ -1,6 +1,6 @@
 # Android 2.0 shared-core portability audit
 
-**Scope:** `telefs-core`, `telefs-telegram`, their declared and locked dependencies, and their tests. This is a source and manifest audit only. No Rust toolchain or Android NDK build was run, so Linux/Android compilation remains unverified.
+**Scope:** `telefs-core`, `telefs-telegram`, their declared and locked dependencies, and their tests. This is a source and manifest audit only. The findings come from that source audit; build and test results are under "Verification".
 
 ## Findings
 
@@ -38,6 +38,20 @@ These steps need no product decision. Do not change production behavior unless a
 4. **Run the existing fake test suites on an Android test runner.** Configure the target runner for an ARM64 emulator/device and run the core and Telegram tests without the Windows live test. This exercises local SQLite, cache files, positional I/O, `getrandom`, and fake Telegram flows at runtime. No login or real account is required. If the runner exposes a failure, add the smallest failing regression test first, then fix and rerun the host and target gates.
 
 The app-level SAF adapter and persistent Android secret store are not in these owner-independent steps: provider behavior, bindings, and secret protection need the decisions below.
+
+## Verification
+
+Run on 2026-12-23 at `c28a03a` (this branch with the 1.2 fixes merged), Rust 1.100.1, NDK r30, API 33.
+
+| Plan step | Result |
+| --- | --- |
+| 1. Linux host, core and Telegram | Pass, both default and `--no-default-features` for Telegram |
+| 2. and 3. Android ARM64 build | Pass: test binaries built for core and Telegram (default features), `check` for Telegram without them |
+| 4. Fake suites on an Android 13 ARM64 phone | 695 passed, 1 failed, 1 ignored (debug build) |
+
+The one failure is `a_hung_chunk_upload_does_not_stop_a_large_ram_staged_write`: after the stalled chunks are retried, the debug build does not move 512 MiB within the test's 90 second bound on the phone. The same suite built with `--release` passes 15 of 15 on the same phone, so this is debug-build speed. No test or timeout was changed.
+
+The `--no-default-features` build of `telefs-telegram` reports three dead-code warnings (`slow_lane_hedge_delay`, `first_success_with_optional_hedge`, `take_round_trip_samples`); it still builds and passes.
 
 ## PENDING FOR OWNER
 
