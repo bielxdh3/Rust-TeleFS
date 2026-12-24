@@ -443,7 +443,8 @@ async fn mounted_drives_share_one_ram_write_buffer() {
 /// A dirty file recovered from disk uses the durable staging quota but not the RAM buffer. When
 /// that quota fills during another open file's copy, the writer must spill a complete part even
 /// though the RAM buffer itself still has room. The agent's background uploader holds the older
-/// file at publication so only the new file's progressive spill can make the copy move.
+/// file at publication for the whole copy, so only the new file's progressive spill can make it
+/// move: the copy finishing is the proof, however long this machine takes to write it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_open_copy_spills_when_a_restored_dirty_file_uses_staging_quota() {
     const MIB: usize = 1 << 20;
@@ -476,16 +477,13 @@ async fn an_open_copy_spills_when_a_restored_dirty_file_uses_staging_quota() {
 
     // Keep the recovered file's durable publication pending. Its bytes occupy the staging
     // quota, but do not consume RAM after the remount.
-    fx.transport.close_gate("send_document");
+    // Only this first send is held: the parts the copy spills must get through.
+    let (restored_held, release_restored) = fx.transport.pause_next_call("send_document");
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap().last().unwrap().1.clone();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while fx.transport.in_flight("send_document") == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the agent's background uploader starts the restored dirty file");
+    tokio::time::timeout(Duration::from_secs(10), restored_held.notified())
+        .await
+        .expect("the agent's background uploader starts the restored dirty file");
     let uploads_before_copy = fx.transport.calls("save_file_part");
 
     let handle = volume.create("/large.iso").unwrap();
@@ -500,30 +498,26 @@ async fn an_open_copy_spills_when_a_restored_dirty_file_uses_staging_quota() {
     });
 
     // With 8 MiB already staged on disk, the new file reaches the 64 MiB quota at 56 MiB. The
-    // RAM buffer still has 8 MiB free, but a complete 32 MiB part is ready to upload.
-    let part_started = tokio::time::timeout(Duration::from_secs(8), async {
-        while fx.transport.calls("save_file_part") <= uploads_before_copy {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .is_ok();
-
-    // Release the older file so even the RED version can be cleaned up before asserting.
-    fx.transport.open_gate("send_document");
+    // RAM buffer still has 8 MiB free, but a complete 32 MiB part is ready to upload. The timeout
+    // only ends a copy that is stuck.
     let handle = tokio::time::timeout(Duration::from_secs(90), writer)
         .await
-        .expect("the copy finishes after the restored file releases its staging quota")
+        .expect("the open copy spills complete parts while the restored dirty file is held")
         .unwrap()
         .expect("the open copy succeeds");
+    assert!(
+        fx.transport.calls("save_file_part") > uploads_before_copy,
+        "the open copy must spill a complete part while the restored dirty file still occupies staging quota"
+    );
+    assert!(
+        volume.stat("/previous.bin").unwrap().version == 0,
+        "the restored file was still unpublished when the copy finished"
+    );
+
+    release_restored.notify_one();
     volume.close(handle).unwrap();
     settled(&fx.agent, &drive.id).await;
     fx.agent.shutdown().await;
-
-    assert!(
-        part_started,
-        "the open copy must spill a complete part while the restored dirty file still occupies staging quota"
-    );
 }
 
 /// Holds every upload call until [`release_uploads`]: the RAM edits stay unsaved meanwhile.
