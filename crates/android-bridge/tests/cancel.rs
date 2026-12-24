@@ -265,8 +265,12 @@ async fn a_write_or_truncate_stuck_on_the_remote_can_be_cancelled() {
 #[tokio::test]
 async fn a_write_cancelled_part_way_is_held_as_unverified() {
     let dir = tempfile::tempdir().unwrap();
-    let (_fake, storage) = remote();
-    // A 4 KiB RAM buffer and no uploader: the writer is left waiting for room.
+    let (fake, storage) = remote();
+    // A writer out of room sends parts out itself, so the remote has to take no part: only then
+    // is it left waiting with half of its data applied.
+    fake.close_gate("save_file_part");
+    fake.close_gate("send_document");
+    // A 4 KiB RAM buffer.
     let config = VolumeConfig {
         memory_staging: true,
         staging_limit: Some(4096),
