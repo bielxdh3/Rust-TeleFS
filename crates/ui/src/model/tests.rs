@@ -2656,3 +2656,16 @@ fn a_drive_that_stops_being_mounted_forgets_where_its_sync_stood() {
     );
     assert!(r.m().sync.is_empty(), "drive list");
 }
+
+#[test]
+fn a_mirrored_drive_without_routes_is_polled_for_its_first_destination() {
+    let list = RequestBody::ListFolderChannels { drive: "d1".into() };
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::Navigate(Page::Backup));
+    r.c.model.folder_channels.insert("d1".into(), Vec::new());
+    r.c.model.folder_mirroring.insert("d1".into(), true);
+    r.c.model.busy.clear();
+    r.take_sent();
+    r.advance(6.0);
+    assert_eq!(r.take_sent(), vec![list]);
+}

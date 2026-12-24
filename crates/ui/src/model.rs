@@ -926,7 +926,10 @@ impl Model {
         let mapped: Vec<_> = self
             .folder_channels
             .iter()
-            .filter(|(_, routes)| !routes.is_empty())
+            // mirroring creates the first destination by itself
+            .filter(|(drive, routes)| {
+                !routes.is_empty() || self.folder_mirroring.get(*drive) == Some(&true)
+            })
             .map(|(drive, _)| drive.clone())
             .collect();
         for id in mapped {
