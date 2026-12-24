@@ -8514,23 +8514,18 @@ async fn a_busy_sync_pass_is_not_a_conflict() {
         },
     )
     .await;
-    // A file the uploader finds on its own is sent alone, without holding up sync. So let each
-    // one fail first and then retry them together: that always makes one grouped send.
-    first.transport.fail_next(
-        "save_file_part",
-        100,
-        TgError::rpc(400, "FILE_PARTS_INVALID", None),
-    );
+    // While a lone file is on its way, the upload pass takes no other small file, so the three
+    // written meanwhile are queued together and make one grouped send. The holds match the
+    // bytes: the first PC sends in the background too, and must not be the one held.
+    let (lone, release_lone) = first.transport.hold_upload_of(b"alone");
+    write_file(&b, "/b0.txt", b"alone").await;
+    lone.notified().await;
     for path in ["/b1.txt", "/b2.txt", "/b3.txt"] {
         write_file(&b, path, b"from b").await;
     }
-    eventually("B's sends to fail", || async {
-        b.stats().unwrap().queue.failed == 3
-    })
-    .await;
-    first.transport.clear_faults("save_file_part");
-    let (reached, release) = first.transport.pause_next_call("save_file_part");
-    b.retry_failed().unwrap();
+    assert_eq!(b.stats().unwrap().queue.queued, 3);
+    let (reached, release) = first.transport.hold_upload_of(b"from bfrom bfrom b");
+    release_lone.send_replace(true);
     reached.notified().await;
     assert_eq!(b.stats().unwrap().queue.uploading, 3);
     sync_on(&second, &adopted.id).await;
@@ -8540,9 +8535,11 @@ async fn a_busy_sync_pass_is_not_a_conflict() {
             drive: adopted.id.clone(),
         })
         .await;
-    release.notify_one();
+    release.send_replace(true);
     let busy = busy.unwrap_err();
     assert_ne!(busy.code, ErrorCode::Conflict, "{busy:?}");
+    // only a pass that found the bundle lock taken answers this
+    assert!(busy.message.contains("busy sending files"), "{busy:?}");
 
     second.shutdown().await;
     first.agent.shutdown().await;

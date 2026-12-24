@@ -15,6 +15,9 @@ struct Stored {
     doc: Option<(i64, Vec<u8>)>, // doc id, bytes
 }
 
+/// The "reached" signal of held chunks and the receiver that lets them go.
+type Hold = (Arc<Notify>, tokio::sync::watch::Receiver<bool>);
+
 #[derive(Default)]
 struct Inner {
     // scripts: the next call pops from here, otherwise default behaviour
@@ -59,6 +62,8 @@ struct Inner {
     stalled_upload_calls: Vec<(u64, std::time::Duration)>,
     /// One upload part index to pause, with a signal for tests to observe and release it.
     paused_upload_parts: HashMap<u32, (Arc<Notify>, Arc<Notify>)>,
+    /// The chunk content to hold.
+    held_upload: Option<(&'static [u8], Hold)>,
     /// Connections that carry file chunks (chunk `n` goes through `n % lanes`) and how many
     /// bytes per second each can send; a connection sends one chunk at a time.
     lanes: Vec<Arc<tokio::sync::Mutex<()>>>,
@@ -294,6 +299,18 @@ impl FakeTransport {
         gates
     }
 
+    /// Hold every send of a chunk made of exactly `content`, repeats after a stall included, until
+    /// `true` is sent. Other uploads go on, so none of them can take the hold meant for this one.
+    pub fn hold_upload_of(
+        &self,
+        content: &'static [u8],
+    ) -> (Arc<Notify>, tokio::sync::watch::Sender<bool>) {
+        let reached = Arc::new(Notify::new());
+        let (release, released) = tokio::sync::watch::channel(false);
+        self.g().held_upload = Some((content, (reached.clone(), released)));
+        (reached, release)
+    }
+
     /// Model Telegram's per-connection cap: `connections` lanes, each sending one chunk at a time
     /// at `bytes_per_sec`.
     pub fn set_connection_cap(&self, connections: usize, bytes_per_sec: u64) {
@@ -399,11 +416,6 @@ impl FakeTransport {
         for _ in 0..n {
             q.push_back(err.clone());
         }
-    }
-
-    /// Drop the failures of `op` still queued by [`fail_next`](FakeTransport::fail_next).
-    pub fn clear_faults(&self, op: &'static str) {
-        self.g().faults.remove(op);
     }
 
     /// Most simultaneous calls of `op` seen (meaningful with a latency set).
@@ -1131,6 +1143,17 @@ impl Transport for FakeTransport {
             .fetch_max(now, Ordering::SeqCst);
         let _upload = UploadChunkGuard(self);
         let byte_count = bytes.len();
+        let held = self
+            .g()
+            .held_upload
+            .as_ref()
+            .filter(|(content, _)| *content == bytes.as_slice())
+            .map(|(_, hold)| hold.clone());
+        // outside the lane's stall clock, which would give the chunk up and send it again
+        if let Some((reached, mut released)) = held {
+            reached.notify_one();
+            let _ = released.wait_for(|open| *open).await;
+        }
         let (mut stall, mut part_pause) = {
             let mut g = self.g();
             g.upload_part_calls += 1;
