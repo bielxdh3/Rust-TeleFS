@@ -3537,6 +3537,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 continue;
                             }
                         };
+                        // sync must not rename the folder between reading its path and writing
+                        // the view there, or the old name comes back as a second folder
+                        let drive_sync = tokio::select! {
+                            biased;
+                            () = c.cancelled() => return,
+                            guard = vol.sync_lock() => guard,
+                        };
                         let _sync_guard = tokio::select! {
                             biased;
                             () = c.cancelled() => return,
@@ -3598,6 +3605,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             FolderSyncState::Synced,
                             Some(tree.1.len() as u64),
                         );
+                        drop(drive_sync);
                         let current_name =
                             folder_path.rsplit('/').next().unwrap_or(&folder).to_owned();
                         if let Some(node_id) = route.node_id {

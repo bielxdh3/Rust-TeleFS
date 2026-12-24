@@ -408,3 +408,42 @@ async fn a_conflict_copy_of_a_near_limit_unicode_name_stays_openable() {
     let h = pcs.b.open_file(&format!("/{}", conflict.name)).unwrap();
     assert_eq!(pcs.b.read(h, 0, 6).await.unwrap(), b"from B");
 }
+
+/// B renamed the folder both PCs made before it read A's: that is a change on top of the shared
+/// folder, not a second place to choose between.
+#[tokio::test]
+async fn a_shared_folder_renamed_before_it_was_published_keeps_the_new_name() {
+    let mut pcs = Pcs::new();
+    let uid = "0123456789abcdef0123456789abcdef";
+    pcs.a.vol.mkdir_with_uid("/Trip", uid).unwrap();
+    pcs.b.mkdir_with_uid("/Trip", uid).unwrap();
+    pcs.b.rename("/Trip", "/Holidays", false).unwrap();
+    pcs.publish(0).await;
+    pcs.receive(1);
+    assert!(pcs.b.stat("/Holidays").is_ok());
+    pcs.settle().await;
+    assert_eq!(
+        pcs.agreed_tree().await,
+        BTreeMap::from([("/Holidays".to_owned(), None)])
+    );
+}
+
+#[tokio::test]
+async fn a_stale_new_folder_does_not_bring_back_its_deleted_parent() {
+    let mut pcs = Pcs::new();
+    pcs.a.vol.mkdir("/P").unwrap();
+    pcs.a
+        .vol
+        .mkdir_with_uid("/P/F", "0123456789abcdef0123456789abcdef")
+        .unwrap();
+    pcs.publish(0).await;
+    let (_, stale) = pcs.log[1].clone();
+    pcs.a.vol.rename("/P/F", "/F", false).unwrap();
+    pcs.a.vol.delete("/P").unwrap();
+    pcs.publish(0).await;
+
+    pcs.a.vol.sync_merge(&stale, 20, "B", "A").unwrap();
+
+    assert!(pcs.a.vol.stat("/P").is_err());
+    assert!(pcs.a.vol.stat("/F").is_ok());
+}
