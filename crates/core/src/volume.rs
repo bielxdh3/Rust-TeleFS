@@ -859,12 +859,30 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn mkdir(&self, path: &str) -> Result<Node> {
         self.require_writable()?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
-        if self.inner.catalog.in_remote_view(&parent)? {
+        self.mkdir_under(&parent, &name)
+    }
+
+    /// [`Volume::mkdir`] for callers that keep node ids instead of paths.
+    pub fn mkdir_in(&self, parent: NodeId, name: &str) -> Result<Node> {
+        self.require_writable()?;
+        self.mkdir_under(&self.dir_id(parent)?, name)
+    }
+
+    fn mkdir_under(&self, parent: &Node, name: &str) -> Result<Node> {
+        if self.inner.catalog.in_remote_view(parent)? {
             return Err(CoreError::InvalidMove(
                 "cannot create a child in a read-only directory",
             ));
         }
-        self.inner.catalog.mkdir(parent.id, &name)
+        self.inner.catalog.mkdir(parent.id, name)
+    }
+
+    fn dir_id(&self, id: NodeId) -> Result<Node> {
+        let node = self.inner.catalog.get(id)?;
+        if node.kind != NodeKind::Dir {
+            return Err(CoreError::NotADirectory);
+        }
+        Ok(node)
     }
 
     /// [`Volume::mkdir`] for a folder that every PC sharing the drive makes on its own: the same
@@ -996,15 +1014,32 @@ impl<S: RemoteStorage> Volume<S> {
         self.require_writable()?;
         let node = self.resolve(from)?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
+        self.move_node(node, &parent, &name, replace)
+    }
+
+    /// [`Volume::rename`] by node id: move `id` under the folder `new_parent` as `new_name`.
+    pub fn rename_id(
+        &self,
+        id: NodeId,
+        new_parent: NodeId,
+        new_name: &str,
+        replace: bool,
+    ) -> Result<Node> {
+        self.require_writable()?;
+        let node = self.inner.catalog.get(id)?;
+        self.move_node(node, &self.dir_id(new_parent)?, new_name, replace)
+    }
+
+    fn move_node(&self, node: Node, parent: &Node, name: &str, replace: bool) -> Result<Node> {
         if self.inner.catalog.in_remote_view(&node)?
-            || self.inner.catalog.in_remote_view(&parent)?
+            || self.inner.catalog.in_remote_view(parent)?
         {
             return Err(CoreError::InvalidMove(
                 "a read-only remote view cannot be changed",
             ));
         }
         let replacing_file = if replace && node.kind == NodeKind::File {
-            match self.inner.catalog.lookup(parent.id, &name) {
+            match self.inner.catalog.lookup(parent.id, name) {
                 Ok(target) => {
                     target.id != node.id && target.kind == NodeKind::File && !target.readonly
                 }
@@ -1031,11 +1066,11 @@ impl<S: RemoteStorage> Volume<S> {
             }
             self.inner
                 .catalog
-                .rename_replacing(node.id, parent.id, &name, replace)?
+                .rename_replacing(node.id, parent.id, name, replace)?
         } else {
             self.inner
                 .catalog
-                .rename_replacing(node.id, parent.id, &name, replace)?
+                .rename_replacing(node.id, parent.id, name, replace)?
         };
         if let Some(old) = replaced {
             self.forget(old)?;
@@ -1046,12 +1081,17 @@ impl<S: RemoteStorage> Volume<S> {
     /// Delete a file or an empty directory (logical tombstone).
     pub fn delete(&self, path: &str) -> Result<()> {
         self.require_writable()?;
-        let node = self.resolve(path)?;
-        if self.inner.catalog.in_remote_view(&node)? {
-            return Err(CoreError::InvalidMove(
-                "a read-only remote view cannot be changed",
-            ));
-        }
+        self.delete_node(self.resolve(path)?)
+    }
+
+    /// [`Volume::delete`] by node id.
+    pub fn delete_id(&self, id: NodeId) -> Result<()> {
+        self.require_writable()?;
+        self.delete_node(self.inner.catalog.get(id)?)
+    }
+
+    fn delete_node(&self, node: Node) -> Result<()> {
+        self.ensure_not_remote_view(&node)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
         self.inner.catalog.delete(node.id)?;
