@@ -700,14 +700,14 @@ impl<T: Transport> SnapCtx<T> {
         .await
         .map_err(|e| e.to_string())?;
         Ok(match result {
-            Some(_) => SyncPassState::Completed,
+            Some(_) if generation == self.sync_send_gate.generation() => SyncPassState::Completed,
             None if !enabled_at_start
                 && self.sync_device().is_none()
                 && generation == self.sync_send_gate.generation() =>
             {
                 SyncPassState::Disabled
             }
-            None => SyncPassState::Interrupted,
+            _ => SyncPassState::Interrupted,
         })
     }
 
@@ -3304,36 +3304,38 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     () = sync_cancel.cancelled() => return,
                     result = synced.sync() => result,
                 };
-                let (sync_succeeded, sync_pass) = match result {
-                    Ok(pass) => (true, pass),
+                let sync_pass = match result {
+                    // Sync was toggled under this pass: it says nothing either way about the
+                    // other PCs, so the next one reports.
+                    Ok(SyncPassState::Interrupted) => continue,
+                    Ok(pass) => Some(pass),
                     Err(e) => {
                         tracing::warn!("sync of {sync_id}: {e}");
-                        (false, SyncPassState::Interrupted)
+                        None
                     }
                 };
-                match synced.sync_status(&sync_id, sync_succeeded) {
+                let checked = matches!(sync_pass, Some(SyncPassState::Completed));
+                match synced.sync_status(&sync_id, checked) {
                     Ok(status) => {
                         let _ = sync_events.send(Event::Sync(status));
                     }
                     Err(e) => tracing::warn!("sync status of {sync_id}: {e}"),
                 }
-                if sync_succeeded {
-                    let deletions = match sync_pass {
-                        SyncPassState::Completed => {
-                            synced
-                                .sync_send_gate
-                                .run(|| sync_volume.process_deletions(16))
-                                .await
-                        }
-                        SyncPassState::Disabled => {
-                            // Keep ordinary volume cleanup available when sync is disabled.
-                            Some(sync_volume.process_deletions(16).await)
-                        }
-                        SyncPassState::Interrupted => None,
-                    };
-                    if let Some(Err(e)) = deletions {
-                        tracing::warn!("deletions on {sync_id}: {e}");
+                let deletions = match sync_pass {
+                    Some(SyncPassState::Completed) => {
+                        synced
+                            .sync_send_gate
+                            .run(|| sync_volume.process_deletions(16))
+                            .await
                     }
+                    Some(SyncPassState::Disabled) => {
+                        // Keep ordinary volume cleanup available when sync is disabled.
+                        Some(sync_volume.process_deletions(16).await)
+                    }
+                    Some(SyncPassState::Interrupted) | None => None,
+                };
+                if let Some(Err(e)) = deletions {
+                    tracing::warn!("deletions on {sync_id}: {e}");
                 }
             }
         });

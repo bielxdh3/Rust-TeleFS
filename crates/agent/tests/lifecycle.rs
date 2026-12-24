@@ -8018,6 +8018,48 @@ async fn disabling_sync_and_unmounting_cancel_a_held_sync_send() {
     );
 }
 
+/// Regression: a pass that sync was turned off under is not a check of the other PCs, so it must
+/// not be reported as one, also when sync is back on by the time it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_pass_interrupted_by_a_toggle_is_not_reported_as_a_check() {
+    for back_on in [false, true] {
+        let fx = fixture(fast(), true).await;
+        let drive = add(&fx.agent, "v", "X:").await;
+        mount(&fx.agent, &drive.id).await;
+        let toggle = |enabled| RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled,
+        };
+        let (reached, release) = fx.transport.pause_next_call("history_after");
+        ok(&fx.agent, toggle(true)).await;
+        reached.notified().await;
+        ok(&fx.agent, toggle(false)).await;
+        if back_on {
+            ok(&fx.agent, toggle(true)).await;
+        }
+        let mut events = fx.agent.subscribe();
+        // the next pass is held too, so only the interrupted one can report in between
+        let (next, release_next) = fx.transport.pause_next_call("history_after");
+        release.notify_one();
+        let reported = if back_on {
+            next.notified().await;
+            std::iter::from_fn(|| events.try_recv().ok()).collect()
+        } else {
+            vec![events.recv().await.unwrap()]
+        };
+        for event in reported {
+            if let Event::Sync(status) = event {
+                assert!(
+                    !status.remote_check_succeeded,
+                    "back_on={back_on}: {status:?}"
+                );
+            }
+        }
+        release_next.notify_one();
+        fx.agent.shutdown().await;
+    }
+}
+
 async fn next_sync(
     events: &mut tokio::sync::broadcast::Receiver<Event>,
     wanted: impl Fn(&SyncStatus) -> bool,
