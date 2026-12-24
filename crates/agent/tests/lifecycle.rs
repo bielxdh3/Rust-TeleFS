@@ -8131,6 +8131,43 @@ async fn refused_unmount_then_uploads(tick: Duration, refusal: &str) {
     fx.agent.shutdown().await;
 }
 
+/// Regression: a refused unmount has already ended the drive's sync task, so turning sync on then
+/// was accepted and the card stayed on "checking" for good, with nothing syncing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_cannot_be_turned_on_while_a_refused_unmount_has_stopped_the_drive() {
+    let fx = fixture(short_stop(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let unmount = || RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    let turn_on = || RequestBody::SetDriveSync {
+        drive: drive.id.clone(),
+        enabled: true,
+    };
+    fx.mounter
+        .set_unmount_delay("X:", Duration::from_millis(1500));
+    let refused = fx.agent.handle(unmount()).await.expect_err("still held");
+    assert!(refused.message.contains("in progress"), "{refused:?}");
+
+    let answer = fx.agent.handle(turn_on()).await;
+    let refused = answer.expect_err("nothing is left to sync this drive");
+    assert!(refused.message.contains("unmount again"), "{refused:?}");
+
+    // once the unmount is through and the drive is back, sync turns on and reports
+    fx.mounter.set_unmount_delay("X:", Duration::ZERO);
+    eventually("the unmount to finish", || async {
+        fx.agent.handle(unmount()).await.is_ok()
+    })
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    let mut events = fx.agent.subscribe();
+    ok(&fx.agent, turn_on()).await;
+    let told = next_sync(&mut events, |status| status.on).await;
+    assert!(told.remote_check_succeeded, "{told:?}");
+    fx.agent.shutdown().await;
+}
+
 /// The setting the window saves turns grouping on for drives mounted afterwards.
 #[tokio::test]
 async fn the_saved_setting_groups_small_files_from_the_next_mount() {

@@ -912,6 +912,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("agent is shutting down", "O agente está sendo encerrado"),
     (
+        "the drive is partly unmounted; unmount again, mount it, then turn sync on",
+        "O drive está parcialmente desmontado; desmonte novamente, monte-o e então ative a sincronização",
+    ),
+    (
         "a drive is still unmounting; retry shutdown after it finishes",
         "Um drive ainda está sendo desmontado; tente encerrar novamente depois que terminar",
     ),

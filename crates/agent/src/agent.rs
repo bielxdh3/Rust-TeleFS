@@ -2584,6 +2584,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
             break (run, gate);
         };
+        // A stop that was refused halfway has ended the sync task: nothing would sync or report.
+        if enabled && run.volume.is_some() && run.cancel.is_none() {
+            return Err(err(
+                ErrorCode::Conflict,
+                "the drive is partly unmounted; unmount again, mount it, then turn sync on",
+            ));
+        }
         let device = sync_setting(&file).map_or_else(
             || {
                 let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".to_owned());
