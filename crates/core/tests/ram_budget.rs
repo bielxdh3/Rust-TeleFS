@@ -435,7 +435,9 @@ async fn concurrent_large_writes_share_the_ram_limit_and_all_finish() {
     }
 }
 
-#[tokio::test]
+// The clock is paused: it only moves when the writer is waiting on a timer, so the time asserted
+// below does not depend on how fast this machine is.
+#[tokio::test(start_paused = true)]
 async fn queued_files_without_complete_parts_are_uploaded_to_make_room() {
     let budget = RamBudget::new(LIMIT);
     let dir = tempfile::tempdir().unwrap();
@@ -456,13 +458,17 @@ async fn queued_files_without_complete_parts_are_uploaded_to_make_room() {
     }
     assert_eq!(ram(&vol), LIMIT);
     let handle = vol.create("/blocked.bin").unwrap();
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let data = vec![0xff; (MIB / 2) as usize];
     vol.write(handle, 0, &data)
         .await
         .expect("queued small files must be sent before returning NoSpace");
 
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "the writer sends the queued files itself instead of waiting"
+    );
     assert_eq!(
         storage.calls(Op::Put),
         1,

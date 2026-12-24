@@ -867,6 +867,20 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.catalog.mkdir(parent.id, &name)
     }
 
+    /// [`Volume::mkdir`] for a folder that every PC sharing the drive makes on its own: the same
+    /// `uid` makes sync see one folder. `None` if the uid was already used, even by a folder
+    /// since deleted.
+    pub fn mkdir_with_uid(&self, path: &str, uid: &str) -> Result<Option<Node>> {
+        self.require_writable()?;
+        let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
+        if self.inner.catalog.in_remote_view(&parent)? {
+            return Err(CoreError::InvalidMove(
+                "cannot create a child in a read-only directory",
+            ));
+        }
+        self.inner.catalog.mkdir_with_uid(parent.id, &name, uid)
+    }
+
     /// Reconcile a read-only tree whose files already exist in remote storage. This only updates
     /// catalog metadata; file contents are fetched through `RemoteStorage::get_range` when read.
     pub fn replace_readonly_remote_tree(
@@ -897,6 +911,15 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub fn stat(&self, path: &str) -> Result<Node> {
         self.resolve(path)
+    }
+
+    /// See [`Catalog::uid`].
+    pub fn uid(&self, id: NodeId) -> Result<String> {
+        self.inner.catalog.uid(id)
+    }
+
+    pub fn by_uid(&self, uid: &str) -> Result<Node> {
+        self.inner.catalog.by_uid(uid)
     }
 
     /// Attributes by node id, for callers that keep ids instead of paths.

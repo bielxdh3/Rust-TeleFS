@@ -790,7 +790,7 @@ fn page(
             .is_none_or(|selected| selected == drive)
             && matches!(
                 effective_state(file),
-                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
+                UploadFileState::Queued | UploadFileState::Sending
             )
     });
     ui.horizontal_wrapped(|ui| {
@@ -1712,7 +1712,7 @@ fn speed_window_stats(buckets: &[Option<u64>]) -> Option<(f64, f64)> {
         .fold((0_u128, 0_u128, 0_u64), |(sum, count, peak), rate| {
             (sum + u128::from(*rate), count + 1, peak.max(*rate))
         });
-    (count > 0 && peak > 0).then(|| (sum as f64 / count as f64, peak as f64))
+    (count > 0 && peak > 0).then_some((sum as f64 / count as f64, peak as f64))
 }
 
 /// Used by the chart-geometry regression tests.

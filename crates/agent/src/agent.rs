@@ -38,8 +38,8 @@ use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::error::{TgError, classify};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
-use telefs_telegram::storage::{StorageConfig, TelegramStorage, encode_dialog_ref};
-use telefs_telegram::sync_log::SyncLog;
+use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage, encode_dialog_ref};
+use telefs_telegram::sync_log::{SyncError, SyncLog};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute, ChatDocument, DialogKind, Transport};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use tokio::task::JoinHandle;
@@ -451,6 +451,7 @@ enum SessionCheck<'a> {
 struct Running<T: Transport> {
     volume: Option<Vol<T>>,
     storage: Option<TelegramStorage<T>>,
+    sync_send_gate: Option<SyncSendGate>,
     mount: Option<Box<dyn MountHandle>>,
     /// An unmount that outlived its deadline: the mount point and the blocking task, which still
     /// owns the mount. The drive counts as mounted until the task has finished.
@@ -480,6 +481,12 @@ struct Drive<T: Transport> {
     rec: Mutex<DriveRecord>,
     routing: Arc<Mutex<RemoteRouting>>,
     run: tokio::sync::Mutex<Running<T>>,
+    /// Serializes sync toggles with each other; a stop never takes it.
+    ///
+    /// Lock order: `lifecycle`, then `run`, then `publishing`; `sync_config` comes before `run`.
+    /// Never wait for `sync_config` or a send lease while holding `run`: a stop needs `run` to
+    /// cancel the send that would release them.
+    sync_config: tokio::sync::Mutex<()>,
     /// Orders mount, remove, restore and encryption changes, which may wait for Telegram. Taken
     /// before `run`; stopping a drive and reporting on it do not need it.
     lifecycle: tokio::sync::Mutex<()>,
@@ -618,6 +625,7 @@ impl<T: Transport> Drive<T> {
             rec: Mutex::new(rec),
             routing: Arc::new(Mutex::new(routing)),
             lifecycle: tokio::sync::Mutex::new(()),
+            sync_config: tokio::sync::Mutex::new(()),
             publishing: tokio::sync::Mutex::new(()),
             run: tokio::sync::Mutex::new(Running::empty()),
             restore_error: Mutex::new(restore_error),
@@ -629,9 +637,17 @@ impl<T: Transport> Drive<T> {
 }
 
 /// Everything one snapshot publication needs.
+#[derive(Clone, Copy)]
+enum SyncPassState {
+    Disabled,
+    Completed,
+    Interrupted,
+}
+
 struct SnapCtx<T: Transport> {
     volume: Vol<T>,
     storage: TelegramStorage<T>,
+    sync_send_gate: SyncSendGate,
     key: Option<MasterKey>,
     key_envelope: Option<Vec<u8>>,
     tmp: PathBuf,
@@ -642,6 +658,7 @@ struct SnapCtx<T: Transport> {
     lock: Arc<tokio::sync::Mutex<()>>,
     routing: Arc<Mutex<RemoteRouting>>,
     sync_file: PathBuf,
+    cancel: CancellationToken,
 }
 
 impl<T: Transport> SnapCtx<T> {
@@ -671,15 +688,27 @@ impl<T: Transport> SnapCtx<T> {
     }
 
     /// Apply what the other PCs posted and post what changed here.
-    async fn sync(&self) -> Result<(), String> {
-        let Some(device) = self.sync_device() else {
-            return Ok(());
-        };
-        SyncLog::new(self.storage.clone(), self.key.clone())
-            .sync_once(&self.volume, &device)
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+    async fn sync(&self) -> Result<SyncPassState, String> {
+        let generation = self.sync_send_gate.generation();
+        let enabled_at_start = self.sync_device().is_some();
+        let result = SyncLog::new(
+            self.storage.clone(),
+            self.key.clone(),
+            self.sync_send_gate.clone(),
+        )
+        .sync_once(&self.volume, || self.sync_device(), &self.cancel)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(match result {
+            Some(_) if generation == self.sync_send_gate.generation() => SyncPassState::Completed,
+            None if !enabled_at_start
+                && self.sync_device().is_none()
+                && generation == self.sync_send_gate.generation() =>
+            {
+                SyncPassState::Disabled
+            }
+            _ => SyncPassState::Interrupted,
+        })
     }
 
     fn sync_position_for_snapshot(&self) -> Result<Option<(String, i64)>, String> {
@@ -715,6 +744,7 @@ impl<T: Transport> Clone for SnapCtx<T> {
         Self {
             volume: self.volume.clone(),
             storage: self.storage.clone(),
+            sync_send_gate: self.sync_send_gate.clone(),
             key: self.key.clone(),
             key_envelope: self.key_envelope.clone(),
             tmp: self.tmp.clone(),
@@ -725,6 +755,7 @@ impl<T: Transport> Clone for SnapCtx<T> {
             lock: self.lock.clone(),
             routing: self.routing.clone(),
             sync_file: self.sync_file.clone(),
+            cancel: self.cancel.clone(),
         }
     }
 }
@@ -1026,6 +1057,9 @@ impl<T: Transport> SnapCtx<T> {
         &self,
         latest: Option<(i32, Head)>,
     ) -> Result<Option<ConflictNotice>, String> {
+        if self.cancel.is_cancelled() {
+            return Ok(None);
+        }
         let mut cursor = load_snapshot_cursor(&self.cursor_file)?;
         let remote_id = latest.as_ref().map(|(id, _)| *id);
         if let Some(pending) = load_pending_publish(&self.pending_publish_file)? {
@@ -1066,10 +1100,23 @@ impl<T: Transport> SnapCtx<T> {
         if let Some((head_id, head)) = latest.as_ref()
             && let Some(position) = head.sync_position
             && position >= 0
-            && let Some(device) = self.sync_device()
         {
-            let log = SyncLog::new(self.storage.clone(), self.key.clone());
-            if log.sync_once(&self.volume, &device).await.is_ok()
+            let log = SyncLog::new(
+                self.storage.clone(),
+                self.key.clone(),
+                self.sync_send_gate.clone(),
+            );
+            let synced = log
+                .sync_once(&self.volume, || self.sync_device(), &self.cancel)
+                .await;
+            if self.cancel.is_cancelled() {
+                return Ok(None);
+            }
+            // not yet joined while a grouped send runs: nothing is known to conflict
+            if matches!(synced, Err(SyncError::Drive(CoreError::Cancelled))) {
+                return Err("the drive is busy sending files; try again later".to_owned());
+            }
+            if synced.is_ok_and(|moved| moved.is_some())
                 && self
                     .volume
                     .sync_position()
@@ -1606,6 +1653,7 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
         uploading: s.queue.uploading,
         failed: s.queue.failed,
         unverified: s.queue.unverified,
+        paused: s.queue.paused,
         pending_bytes: s.queue.pending_bytes,
         failed_bytes: s.queue.failed_bytes,
         confirmed_bytes: s.queue.confirmed_bytes,
@@ -1685,6 +1733,7 @@ impl<T: Transport> Running<T> {
         Self {
             volume: None,
             storage: None,
+            sync_send_gate: None,
             mount: None,
             unmounting: None,
             key: None,
@@ -2506,6 +2555,35 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let d = self.need_drive(id)?;
         let dir = self.paths.drive_dir(id);
         let file = sync_file(&dir);
+        let sync_change = d.sync_config.lock().await;
+        let deadline = Instant::now() + self.timings.shutdown_timeout;
+        let was_on = sync_setting(&file).is_some_and(|(on, _)| on);
+        // The setting is saved under `run`, with no send admitted, so no mount or stop can fall
+        // between the two. The wait itself leaves `run` free.
+        let (run, gate) = loop {
+            let run = d.run.lock().await;
+            let gate = run.sync_send_gate.clone();
+            if !enabled && let Some(gate) = &gate {
+                gate.close();
+                if !gate.wait_idle(Duration::ZERO).await {
+                    drop(run);
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if gate.wait_idle(left).await {
+                        // a stop or remount may have replaced the gate meanwhile
+                        continue;
+                    }
+                    // not on a drive that is being torn down
+                    if was_on && d.run.lock().await.cancel.is_some() {
+                        gate.open();
+                    }
+                    return Err(err(
+                        ErrorCode::Conflict,
+                        "a sync message is still being sent; try disabling sync again",
+                    ));
+                }
+            }
+            break (run, gate);
+        };
         let device = sync_setting(&file).map_or_else(
             || {
                 let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".to_owned());
@@ -2517,10 +2595,20 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         );
         let text = format!("{}\n{device}", if enabled { "on" } else { "off" });
         let tmp = file.with_extension("tmp");
-        std::fs::create_dir_all(&dir)
+        if let Err(e) = std::fs::create_dir_all(&dir)
             .and_then(|()| std::fs::write(&tmp, text))
             .and_then(|()| std::fs::rename(&tmp, &file))
-            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        {
+            if was_on && let Some(gate) = &gate {
+                gate.open();
+            }
+            return Err(err(ErrorCode::Internal, e.to_string()));
+        }
+        if enabled && let Some(gate) = &gate {
+            gate.open();
+        }
+        drop(run);
+        drop(sync_change);
         Ok(ResponseBody::Drive(self.info(&d).await))
     }
 
@@ -2569,6 +2657,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         Some(SnapCtx {
             volume: run.volume.clone()?,
             storage: run.storage.clone()?,
+            sync_send_gate: run.sync_send_gate.clone()?,
             key: run.key.clone(),
             key_envelope: std::fs::read(self.paths.drive_dir(&id).join("key.bin")).ok(),
             tmp: self.paths.tmp_dir(),
@@ -2582,6 +2671,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             lock: d.snap.clone(),
             routing: d.routing.clone(),
             sync_file: sync_file(&self.paths.drive_dir(&id)),
+            cancel: run.cancel.clone()?,
         })
     }
 
@@ -2949,6 +3039,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let cancel = CancellationToken::new();
         let storage_cancel = CancellationToken::new();
+        let sync_send_gate = SyncSendGate::new(
+            sync_setting(&sync_file(&self.paths.drive_dir(&rec.id))).is_some_and(|(on, _)| on),
+        );
         let storage = TelegramStorage::new(
             self.transport.clone(),
             Self::channel_of(&rec),
@@ -3087,6 +3180,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let snap = SnapCtx {
             volume: volume.clone(),
             storage: storage.clone(),
+            sync_send_gate: sync_send_gate.clone(),
             key: run.key.clone(),
             key_envelope: std::fs::read(self.paths.drive_dir(&rec.id).join("key.bin")).ok(),
             tmp: self.paths.tmp_dir(),
@@ -3100,6 +3194,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             lock: d.snap.clone(),
             routing: d.routing.clone(),
             sync_file: sync_file(&self.paths.drive_dir(&rec.id)),
+            cancel: cancel.clone(),
         };
         let tasks = if local_startup_mount {
             run.provisional = Some(snap);
@@ -3117,6 +3212,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         run.volume = Some(volume);
         run.ram_buffer = ram_buffer;
         run.storage = Some(storage);
+        run.sync_send_gate = Some(sync_send_gate);
         run.mount = Some(mount);
         run.cancel = Some(cancel);
         run.storage_cancel = Some(storage_cancel);
@@ -3208,20 +3304,37 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     () = sync_cancel.cancelled() => return,
                     result = synced.sync() => result,
                 };
-                let sync_succeeded = match result {
-                    Ok(()) => true,
+                let sync_pass = match result {
+                    // Sync was toggled under this pass: it says nothing either way about the
+                    // other PCs, so the next one reports.
+                    Ok(SyncPassState::Interrupted) => continue,
+                    Ok(pass) => Some(pass),
                     Err(e) => {
                         tracing::warn!("sync of {sync_id}: {e}");
-                        false
+                        None
                     }
                 };
-                match synced.sync_status(&sync_id, sync_succeeded) {
+                let checked = matches!(sync_pass, Some(SyncPassState::Completed));
+                match synced.sync_status(&sync_id, checked) {
                     Ok(status) => {
                         let _ = sync_events.send(Event::Sync(status));
                     }
                     Err(e) => tracing::warn!("sync status of {sync_id}: {e}"),
                 }
-                if sync_succeeded && let Err(e) = sync_volume.process_deletions(16).await {
+                let deletions = match sync_pass {
+                    Some(SyncPassState::Completed) => {
+                        synced
+                            .sync_send_gate
+                            .run(|| sync_volume.process_deletions(16))
+                            .await
+                    }
+                    Some(SyncPassState::Disabled) => {
+                        // Keep ordinary volume cleanup available when sync is disabled.
+                        Some(sync_volume.process_deletions(16).await)
+                    }
+                    Some(SyncPassState::Interrupted) | None => None,
+                };
+                if let Some(Err(e)) = deletions {
                     tracing::warn!("deletions on {sync_id}: {e}");
                 }
             }
@@ -3594,6 +3707,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             tracing::warn!("a snapshot is still being saved; still in progress");
             return Stop::InProgress;
         }
+        // only now: a refused stop must leave the drive sending
+        if let Some(gate) = &run.sync_send_gate {
+            gate.close();
+        }
         if let Some(c) = run.cancel.take() {
             c.cancel();
         }
@@ -3620,6 +3737,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 return Stop::InProgress;
             }
+        }
+        if let Some(gate) = &run.sync_send_gate
+            && !gate
+                .wait_idle(deadline.saturating_duration_since(Instant::now()))
+                .await
+        {
+            tracing::warn!("a sync channel send is still active; still in progress");
+            return Stop::InProgress;
         }
         let mut drained = true;
         let pending = match run.mount.take() {
@@ -3755,6 +3880,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         run.provisional = None;
         run.storage = None;
+        run.sync_send_gate = None;
         if let Some(c) = run.storage_cancel.take() {
             c.cancel();
         }

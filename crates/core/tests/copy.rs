@@ -107,3 +107,31 @@ async fn a_copy_of_a_bundled_file_keeps_its_offset() {
 
     assert_eq!(contents(&fx, "/b.bin", data.len()).await, data);
 }
+
+/// The original's message is gone from the remote while its row still says live: a new copy of
+/// the same bytes must be sent, and a later copy must reuse that one.
+async fn copy_of_a_lost_part_is_sent_again(mut fx: Fx) {
+    let data = pattern(600);
+    let h = fx.put_file("/a.bin", &data).await;
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    let original = telefs_core::storage::RemoteRef("mem-1".into());
+    fx.storage.delete(&original).await.unwrap();
+
+    let h = fx.put_file("/b.bin", &data).await;
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    fx.reopen_with_cold_cache();
+    assert_eq!(contents(&fx, "/b.bin", data.len()).await, data);
+
+    let sent = fx.storage.calls(Op::Put);
+    let h = fx.put_file("/c.bin", &data).await;
+    fx.vol.close(h).unwrap();
+    fx.upload_all().await;
+    assert_eq!(fx.storage.calls(Op::Put), sent, "the good part is reused");
+}
+
+#[tokio::test]
+async fn a_copy_of_a_lost_part_is_sent_again() {
+    copy_of_a_lost_part_is_sent_again(Fx::new(PART, 1 << 20)).await;
+}

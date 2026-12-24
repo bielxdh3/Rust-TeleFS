@@ -4,6 +4,7 @@ mod common;
 
 use common::{Fx, config};
 use std::path::Path;
+use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
 use telefs_core::storage::Op;
 use tokio_util::sync::CancellationToken;
 
@@ -167,6 +168,29 @@ async fn a_program_downloads_only_its_headers_and_icon() {
     assert_eq!(
         read(&fx, "/setup.exe", icon, 100).await,
         exe[icon as usize..][..100]
+    );
+    assert_eq!(fx.storage.calls(Op::Get), gets);
+}
+
+#[tokio::test]
+async fn encrypted_previews_are_served_locally() {
+    let mut fx = fx(64 * MIB);
+    let cheap = KdfParams {
+        memory_kib: 8,
+        iterations: 1,
+        parallelism: 1,
+    };
+    fx.key = Some(create_key(&MemoryKeyStore::new(), "password1", cheap).unwrap());
+    fx.reopen();
+    let photo = bytes(2 * MIB, 4);
+    upload(&fx, "/photo.jpg", &photo).await;
+    preload(&fx).await;
+    let gets = fx.storage.calls(Op::Get);
+    assert!(gets > 0);
+    fx.reopen();
+    assert_eq!(
+        read(&fx, "/photo.jpg", 0, BLOCK).await,
+        photo[..BLOCK as usize]
     );
     assert_eq!(fx.storage.calls(Op::Get), gets);
 }

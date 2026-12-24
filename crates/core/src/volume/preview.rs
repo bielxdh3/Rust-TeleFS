@@ -3,7 +3,8 @@
 //! read cache and filled in the background.
 //!
 //! An entry is named after the block's verified hash, so it can never be stale: changed content
-//! has another hash. Nothing is evicted to make room; entries of content that no longer exists
+//! has another hash. That hash covers the stored bytes, so on an encrypted drive the name also
+//! carries the hash of the plaintext kept here (`stored.plain`), to detect a damaged entry. Nothing is evicted to make room; entries of content that no longer exists
 //! are removed at the next preload pass, and preloading stops when the cache is full.
 
 use super::{PartRec, Volume, lock, parts_in};
@@ -34,10 +35,20 @@ pub(super) struct Previews {
     dir: PathBuf,
     limit: u64,
     reserve: Option<(u8, FreeSpace)>,
-    /// Size of every stored entry, by name.
-    entries: Mutex<HashMap<String, u64>>,
+    /// Every stored entry, by the block's hash.
+    entries: Mutex<HashMap<String, Entry>>,
     /// Files (node, version) already preloaded in this session.
     done: Mutex<HashSet<(NodeId, u64)>>,
+}
+
+struct Entry {
+    len: u64,
+    /// Hash of the file's bytes, when it is not the block's hash (encrypted drives).
+    check: Option<blake3::Hash>,
+}
+
+fn file_name(key: &str, check: Option<blake3::Hash>) -> String {
+    check.map_or_else(|| key.to_owned(), |c| format!("{key}.{}", c.to_hex()))
 }
 
 impl Previews {
@@ -61,7 +72,15 @@ impl Previews {
                     std::fs::remove_file(item.path())?;
                 } else {
                     total += len;
-                    entries.insert(name, len);
+                    let (key, check) = match name.split_once('.') {
+                        Some((key, check)) => (key, blake3::Hash::from_hex(check).ok()),
+                        None => (name.as_str(), None),
+                    };
+                    let entry = Entry { len, check };
+                    if let Some(old) = entries.insert(key.to_owned(), entry) {
+                        total -= old.len;
+                        std::fs::remove_file(dir.join(file_name(key, old.check)))?;
+                    }
                 }
             }
         }
@@ -79,11 +98,10 @@ impl Previews {
     }
 
     fn get(&self, key: &str, hash: &[u8], len: u64) -> Option<Vec<u8>> {
-        if !self.contains(key) {
-            return None;
-        }
-        let data = std::fs::read(self.dir.join(key)).ok()?;
-        (data.len() as u64 == len && blake3::hash(&data).as_bytes() == hash).then_some(data)
+        let check = lock(&self.entries).get(key)?.check;
+        let data = std::fs::read(self.dir.join(file_name(key, check))).ok()?;
+        let expected = check.as_ref().map_or(hash, |c| c.as_bytes());
+        (data.len() as u64 == len && blake3::hash(&data).as_bytes() == expected).then_some(data)
     }
 
     /// Whether an entry of `len` bytes still fits, within the limit and the disk's reserve.
@@ -91,11 +109,11 @@ impl Previews {
         self.has_room_in(&lock(&self.entries), key, len)
     }
 
-    fn has_room_in(&self, entries: &HashMap<String, u64>, key: &str, len: u64) -> bool {
+    fn has_room_in(&self, entries: &HashMap<String, Entry>, key: &str, len: u64) -> bool {
         let used: u64 = entries
             .iter()
             .filter(|(k, _)| *k != key)
-            .map(|(_, l)| l)
+            .map(|(_, e)| e.len)
             .sum();
         used + len <= self.limit
             && !matches!(&self.reserve, Some((percent, space))
@@ -103,12 +121,24 @@ impl Previews {
                     free.saturating_sub(len) < total / 100 * u64::from(*percent)))
     }
 
-    /// `false` when there is no room (or the file cannot be written).
+    #[cfg(test)]
     fn put(&self, key: &str, data: &[u8]) -> bool {
         self.put_after_preflight(key, data, || {})
     }
 
+    #[cfg(test)]
     fn put_after_preflight(&self, key: &str, data: &[u8], after_preflight: impl FnOnce()) -> bool {
+        self.store(key, None, data, after_preflight)
+    }
+
+    /// `false` when there is no room (or the file cannot be written).
+    fn store(
+        &self,
+        key: &str,
+        check: Option<blake3::Hash>,
+        data: &[u8],
+        after_preflight: impl FnOnce(),
+    ) -> bool {
         let len = data.len() as u64;
         if !self.has_room(key, len) {
             return false;
@@ -120,10 +150,13 @@ impl Previews {
         }
         let tmp = self.dir.join(format!("{key}.tmp"));
         let stored = std::fs::write(&tmp, data)
-            .and_then(|()| std::fs::rename(&tmp, self.dir.join(key)))
+            .and_then(|()| std::fs::rename(&tmp, self.dir.join(file_name(key, check))))
             .is_ok();
         if stored {
-            entries.insert(key.to_owned(), len);
+            let old = entries.insert(key.to_owned(), Entry { len, check });
+            if let Some(old) = old.filter(|old| old.check != check) {
+                let _ = std::fs::remove_file(self.dir.join(file_name(key, old.check)));
+            }
         } else {
             let _ = std::fs::remove_file(tmp);
         }
@@ -131,8 +164,9 @@ impl Previews {
     }
 
     fn retain(&self, live: &HashSet<String>) {
-        lock(&self.entries).retain(|key, _| {
-            live.contains(key) || std::fs::remove_file(self.dir.join(key)).is_err()
+        lock(&self.entries).retain(|key, entry| {
+            live.contains(key)
+                || std::fs::remove_file(self.dir.join(file_name(key, entry.check))).is_err()
         });
     }
 }
@@ -295,7 +329,8 @@ impl<S: RemoteStorage> Volume<S> {
                                 Some(block) => block,
                                 None => self.fetch_run(&p, k, k).await?,
                             };
-                        if !self.inner.previews.put(&key, &block) {
+                        let check = (p.overhead > 0).then(|| blake3::hash(&block));
+                        if !self.inner.previews.store(&key, check, &block, || {}) {
                             return Ok(None);
                         }
                         block
@@ -533,6 +568,9 @@ mod tests {
         });
 
         assert_eq!(usize::from(first) + usize::from(second), 1);
-        assert_eq!(lock(&previews.entries).values().sum::<u64>(), 1);
+        assert_eq!(
+            lock(&previews.entries).values().map(|e| e.len).sum::<u64>(),
+            1
+        );
     }
 }

@@ -30,7 +30,7 @@ pub(super) fn still_live(c: &Connection, remote: &RemoteRef) -> Result<bool> {
 impl<S: RemoteStorage> Volume<S> {
     /// Where an identical part ends up for `node`: referenced where it is when that is already
     /// the folder's channel, else forwarded there. `None` means upload it, also when a forward
-    /// fails. The flag says whether the part still points at the original's remote message.
+    /// fails or the original's message is gone (one metadata request, only for a match). The flag says whether the part still points at the original's remote message.
     pub(super) async fn placed_part(
         &self,
         node: &Node,
@@ -47,7 +47,13 @@ impl<S: RemoteStorage> Volume<S> {
             .forward_part(namespace, &source.remote, source.hashes.read, upload_id)
             .await
         {
-            Ok(None) => Ok((Some(source), true)),
+            Ok(None) => match self.inner.storage.check_part(&source.remote).await {
+                Ok(()) => Ok((Some(source), true)),
+                Err(error) => {
+                    tracing::warn!("could not confirm a published part, uploading it: {error}");
+                    Ok((None, false))
+                }
+            },
             // its own message: the original may go. The seal travels with the bytes.
             Ok(Some(remote)) => {
                 source.remote = remote;
@@ -109,7 +115,7 @@ impl<S: RemoteStorage> Volume<S> {
                             ref_offset
                      FROM parts WHERE {SAME_PLACE}
                        AND COALESCE(content_hash, CASE WHEN overhead = 0 THEN hash END) = ?6
-                     LIMIT 1"
+                     ORDER BY id DESC LIMIT 1"
                 ),
                 (
                     len as i64,

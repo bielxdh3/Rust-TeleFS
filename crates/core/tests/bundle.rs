@@ -1095,3 +1095,26 @@ async fn cancelling_an_accepted_bundle_keeps_its_journal_for_reconciliation() {
         vol.close(h).unwrap();
     }
 }
+
+/// Regression: every sync pass enrolls, so an enrolled PC must not wait for a grouped send.
+#[tokio::test]
+async fn an_enrolled_pc_can_sync_while_a_grouped_send_is_in_flight() {
+    let fx = bundling(&[]).await;
+    fx.vol.sync_enroll("PC A").unwrap();
+    fill(&fx, &THREE).await;
+    fx.storage.close_gate(Op::Put);
+    let vol = fx.vol.clone();
+    let upload = tokio::spawn(async move { vol.run_uploads(1).await });
+    while fx.storage.calls(Op::Put) == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    let enrolled = fx.vol.sync_enroll("PC A");
+    // a change of device still shares the lock with compaction and grouped sends
+    let other = fx.vol.sync_enroll("PC B");
+    fx.storage.open_gate(Op::Put);
+    upload.await.unwrap().unwrap();
+
+    enrolled.unwrap();
+    assert!(other.is_err());
+}

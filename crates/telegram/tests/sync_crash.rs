@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use telefs_core::crypto::{KdfParams, MasterKey, MemoryKeyStore, create_key};
 use telefs_core::volume::{Volume, VolumeConfig};
-use telefs_telegram::storage::{StorageConfig, TelegramStorage};
+use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage};
 use telefs_telegram::sync_log::SyncLog;
 use telefs_telegram::testing::FakeTransport;
 use telefs_telegram::transport::ChannelRef;
@@ -58,7 +58,11 @@ fn open(
     Pc {
         dir,
         vol,
-        log: SyncLog::new(self::storage(t, channel), key.cloned()),
+        log: SyncLog::new(
+            self::storage(t, channel),
+            key.cloned(),
+            SyncSendGate::new(true),
+        ),
     }
 }
 
@@ -83,7 +87,11 @@ async fn read(pc: &Pc, path: &str) -> Vec<u8> {
 /// Upload what is pending, then run one sync cycle. Returns how many records moved.
 async fn cycle(pc: &Pc, name: &str) -> usize {
     pc.vol.run_uploads(2).await.unwrap();
-    pc.log.sync_once(&pc.vol, name).await.unwrap()
+    pc.log
+        .sync_once(&pc.vol, || Some(name.to_owned()), &CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap_or_default()
 }
 
 async fn settle(a: &Pc, b: &Pc) {
@@ -105,7 +113,7 @@ async fn die_after_publishing(
 ) -> Pc {
     pc.vol.run_uploads(2).await.unwrap();
     let pending = pc.vol.sync_pending().unwrap();
-    pc.log.publish(name, &pending[0]).await.unwrap();
+    pc.log.publish(name, &pending[0], || true).await.unwrap();
     let Pc { dir, vol, log } = pc;
     drop((vol, log));
     open(t, channel, Some(key), dir)

@@ -1,9 +1,10 @@
 //! Two PCs keeping a drive in step through the channel.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use telefs_core::crypto::{KdfParams, MasterKey, MemoryKeyStore, create_key};
 use telefs_core::volume::{SyncChange, SyncRecord, Volume, VolumeConfig};
-use telefs_telegram::storage::{StorageConfig, TelegramStorage};
+use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage};
 use telefs_telegram::sync_log::SyncLog;
 use telefs_telegram::testing::FakeTransport;
 use telefs_telegram::transport::ChannelRef;
@@ -49,7 +50,11 @@ fn pc(t: &Arc<FakeTransport>, channel: ChannelRef, key: Option<&MasterKey>) -> P
     Pc {
         _dir: dir,
         vol,
-        log: SyncLog::new(self::storage(t, channel), key.cloned()),
+        log: SyncLog::new(
+            self::storage(t, channel),
+            key.cloned(),
+            SyncSendGate::new(true),
+        ),
     }
 }
 
@@ -57,9 +62,18 @@ async fn publish_all(from: &str, pc: &Pc) -> Vec<i64> {
     pc.vol.run_uploads(2).await.unwrap();
     let mut revisions = Vec::new();
     for record in pc.vol.sync_pending().unwrap() {
-        let revision = pc.log.publish(from, &record).await.unwrap();
+        let revision = pc
+            .log
+            .publish(from, &record, || true)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            pc.log.publish(from, &record).await.unwrap(),
+            pc.log
+                .publish(from, &record, || true)
+                .await
+                .unwrap()
+                .unwrap(),
             revision,
             "posting it again adds nothing"
         );
@@ -139,7 +153,11 @@ async fn read(pc: &Pc, path: &str) -> Vec<u8> {
 /// Upload what is pending, then run one sync cycle. Returns how many records moved.
 async fn cycle(pc: &Pc, name: &str) -> usize {
     pc.vol.run_uploads(2).await.unwrap();
-    pc.log.sync_once(&pc.vol, name).await.unwrap()
+    pc.log
+        .sync_once(&pc.vol, || Some(name.to_owned()), &CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap_or_default()
 }
 
 async fn settle(a: &Pc, b: &Pc) {
@@ -211,21 +229,41 @@ async fn overlapping_sync_batches_do_not_rewind_after_an_older_own_record_resume
         base: 0,
         change: SyncChange::Ack,
     };
-    assert_eq!(pc.log.publish("PC-A", &own).await.unwrap(), 1);
+    assert_eq!(
+        pc.log.publish("PC-A", &own, || true).await.unwrap(),
+        Some(1)
+    );
 
     let (reached, release) = t.pause_next_call("get_file");
-    let first_log = SyncLog::new(storage(&t, channel), None);
+    let first_log = SyncLog::new(storage(&t, channel), None, SyncSendGate::new(true));
     let first_volume = pc.vol.clone();
-    let first = tokio::spawn(async move { first_log.sync_once(&first_volume, "PC-A").await });
+    let first = tokio::spawn(async move {
+        first_log
+            .sync_once(
+                &first_volume,
+                || Some("PC-A".to_owned()),
+                &CancellationToken::new(),
+            )
+            .await
+    });
     reached.notified().await;
 
-    assert_eq!(pc.log.publish("PC-B", &other).await.unwrap(), 2);
-    let second_log = SyncLog::new(storage(&t, channel), None);
+    assert_eq!(
+        pc.log.publish("PC-B", &other, || true).await.unwrap(),
+        Some(2)
+    );
+    let second_log = SyncLog::new(storage(&t, channel), None, SyncSendGate::new(true));
     let second_volume = pc.vol.clone();
     let (started, started_rx) = tokio::sync::oneshot::channel();
     let second = tokio::spawn(async move {
         let _ = started.send(());
-        second_log.sync_once(&second_volume, "PC-A").await
+        second_log
+            .sync_once(
+                &second_volume,
+                || Some("PC-A".to_owned()),
+                &CancellationToken::new(),
+            )
+            .await
     });
     started_rx.await.unwrap();
     let second_finished_before_resume = second.is_finished();
@@ -239,4 +277,61 @@ async fn overlapping_sync_batches_do_not_rewind_after_an_older_own_record_resume
         "the later batch must wait for the paused batch on this volume"
     );
     assert_eq!(pc.vol.sync_position().unwrap(), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_pass_waiting_for_the_volume_lock_never_enrolls_or_reads() {
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let pc = pc(&t, channel, None);
+    let guard = pc.vol.sync_lock().await;
+    let cancel = CancellationToken::new();
+    let log = SyncLog::new(storage(&t, channel), None, SyncSendGate::new(true));
+    let volume = pc.vol.clone();
+    let (started, started_rx) = tokio::sync::oneshot::channel();
+    let pass_cancel = cancel.clone();
+    let pass = tokio::spawn(async move {
+        let _ = started.send(());
+        log.sync_once(&volume, || Some("PC-A".to_owned()), &pass_cancel)
+            .await
+    });
+    started_rx.await.unwrap();
+
+    cancel.cancel();
+    drop(guard);
+
+    assert!(pass.await.unwrap().unwrap().is_none());
+    assert!(pc.vol.sync_devices().unwrap().is_empty());
+    assert_eq!(t.calls("history_after"), 0);
+    assert_eq!(t.calls("send_document"), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sync_off_after_marker_search_skips_the_pending_record_publication() {
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let pc = pc(&t, channel, None);
+    pc.vol.mkdir("/pending").unwrap();
+    let enabled = Arc::new(AtomicBool::new(true));
+    let check = enabled.clone();
+    let cancel = CancellationToken::new();
+    let log = SyncLog::new(storage(&t, channel), None, SyncSendGate::new(true));
+    let volume = pc.vol.clone();
+    let (reached, release) = t.pause_next_call("find_document_by_marker");
+    let pass = tokio::spawn(async move {
+        log.sync_once(
+            &volume,
+            || check.load(Ordering::SeqCst).then(|| "PC-A".to_owned()),
+            &cancel,
+        )
+        .await
+    });
+    reached.notified().await;
+
+    enabled.store(false, Ordering::SeqCst);
+    release.notify_one();
+
+    assert!(pass.await.unwrap().unwrap().is_none());
+    assert_eq!(t.calls("send_document"), 0);
+    assert!(!pc.vol.sync_pending().unwrap().is_empty());
 }

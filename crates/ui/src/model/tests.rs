@@ -2592,3 +2592,97 @@ fn the_freed_space_toast_follows_the_selected_language() {
     crate::i18n::set_lang(crate::i18n::Lang::EnUs);
     assert_eq!(text, "Liberado 1.5 KB");
 }
+
+fn synced(on: bool) -> Event {
+    Event::Sync(telefs_ipc::protocol::SyncStatus {
+        drive: "d1".into(),
+        on,
+        remote_check_succeeded: true,
+        pending: 0,
+        conflicts: 0,
+        devices: Vec::new(),
+    })
+}
+
+#[test]
+fn turning_sync_on_does_not_count_the_check_made_while_it_was_off() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.event(synced(false));
+    r.act(Action::SetDriveSync {
+        drive: "d1".into(),
+        enabled: true,
+    });
+    r.reply(
+        |b| matches!(b, RequestBody::SetDriveSync { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert!(r.m().sync["d1"].on);
+    assert!(r.m().sync_unchecked.contains("d1"));
+    r.event(synced(true));
+    assert!(!r.m().sync_unchecked.contains("d1"));
+}
+
+#[test]
+fn a_drive_that_stops_being_mounted_forgets_where_its_sync_stood() {
+    let mounted = || Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.event(Event::Drive(drive("d1", DriveState::Stopped)));
+    assert!(r.m().sync.is_empty(), "unmount");
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.incoming(Incoming::Disconnected {
+        reason: "pipe closed".into(),
+    });
+    assert!(r.m().sync.is_empty(), "agent gone");
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.event(Event::Auth(AuthInfo::LoggedOut));
+    assert!(r.m().sync.is_empty(), "sign out");
+
+    let mut r = mounted();
+    r.event(synced(true));
+    r.c.model.refresh();
+    r.c.pump();
+    r.reply(
+        |b| *b == RequestBody::ListDrives,
+        Ok(ResponseBody::Drives {
+            drives: vec![drive("d1", DriveState::Stopped)],
+        }),
+    );
+    assert!(r.m().sync.is_empty(), "drive list");
+}
+
+#[test]
+fn a_mirrored_drive_without_routes_is_polled_for_its_first_destination() {
+    let list = RequestBody::ListFolderChannels { drive: "d1".into() };
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::Navigate(Page::Backup));
+    r.c.model.folder_channels.insert("d1".into(), Vec::new());
+    r.c.model.folder_mirroring.insert("d1".into(), true);
+    r.c.model.busy.clear();
+    r.take_sent();
+    r.advance(6.0);
+    assert_eq!(r.take_sent(), vec![list]);
+}
+
+#[test]
+fn the_unmounted_for_restore_toast_is_translated() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::AskRestore("d1".into()));
+    r.act(Action::ConfirmUnmountForRestore);
+    r.reply(
+        |b| matches!(b, RequestBody::Unmount { .. }),
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Stopped))),
+    );
+    let text = r.toast_texts().last().unwrap().1.clone();
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+    assert_eq!(
+        text,
+        "Drive d1 está desmontado. Confira os detalhes da restauração para continuar."
+    );
+}

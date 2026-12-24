@@ -445,7 +445,7 @@ async fn a_wait_that_does_not_fit_the_remaining_budget_is_sat_out_and_the_budget
 
     let result: Result<(), StorageError> = s
         .inner
-        .call_with_timeout("get_message", Some(Duration::from_secs(30)), {
+        .call_with_timeout("get_message", Some(Duration::from_secs(30)), None, {
             let attempts = attempts.clone();
             move || {
                 let n = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1151,7 +1151,7 @@ async fn alternating_timeouts_and_flood_waits_end_at_one_active_time_deadline() 
 
     let result: Result<(), StorageError> = s
         .inner
-        .call_with_timeout("get_message", Some(cfg.call_timeout), {
+        .call_with_timeout("get_message", Some(cfg.call_timeout), None, {
             let calls = calls.clone();
             move || {
                 let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1535,4 +1535,17 @@ async fn premium_detection_that_never_answers_gives_up_instead_of_blocking_the_m
         "{:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn checking_a_part_sees_that_its_message_was_deleted() {
+    let (t, s) = setup();
+    let remote = put(&s, b"gone soon").await;
+    let (channel, message) = decode_ref(&remote).unwrap();
+    s.get_range(&remote, 0, 4).await.unwrap(); // its document is now cached
+    s.check_part(&remote).await.unwrap();
+
+    t.delete_messages(channel, &[message]).await.unwrap();
+
+    assert!(s.check_part(&remote).await.is_err());
 }

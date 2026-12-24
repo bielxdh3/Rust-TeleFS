@@ -290,3 +290,216 @@ fn logout_reset_does_not_replace_cancelled_auth_after_shutdown_closes_gate() {
         "logout reset replaced shutdown cancellation"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn disabling_sync_stops_active_and_queued_passes_before_they_publish_or_read() {
+    use telefs_telegram::storage::StorageConfig;
+    use telefs_telegram::testing::FakeTransport;
+
+    let dir = tempfile::tempdir().unwrap();
+    let transport = Arc::new(FakeTransport::new());
+    let channel = transport
+        .seed_channel("volume", "telefs-volume:1:test")
+        .channel;
+    let storage = TelegramStorage::new(
+        transport.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let volume = Volume::open(
+        &dir.path().join("volume"),
+        Arc::new(storage.clone()),
+        telefs_core::volume::VolumeConfig::default(),
+    )
+    .unwrap();
+    volume.mkdir("/pending").unwrap();
+
+    let sync_file = dir.path().join("sync");
+    std::fs::write(&sync_file, "on\nPC-A").unwrap();
+    let ctx = SnapCtx {
+        volume: volume.clone(),
+        storage,
+        sync_send_gate: SyncSendGate::new(true),
+        key: None,
+        key_envelope: None,
+        tmp: dir.path().join("tmp"),
+        ledger: dir.path().join("snapshots.json"),
+        cursor_file: dir.path().join("snapshot-state.json"),
+        pending_publish_file: dir.path().join("snapshot-publish.pending.json"),
+        conflicts: dir.path().join("conflicts"),
+        lock: Arc::new(AsyncMutex::new(())),
+        routing: Arc::new(Mutex::new(RemoteRouting::default())),
+        sync_file: sync_file.clone(),
+        cancel: CancellationToken::new(),
+    };
+
+    let publishes_before = transport.calls("send_document");
+    let (reached, release) = transport.pause_next_call("history_after");
+    let first_ctx = ctx.clone();
+    let first = tokio::spawn(async move { first_ctx.sync().await });
+    reached.notified().await;
+
+    let (started, started_rx) = tokio::sync::oneshot::channel();
+    let queued_ctx = ctx.clone();
+    let queued = tokio::spawn(async move {
+        let _ = started.send(());
+        queued_ctx.sync().await
+    });
+    started_rx.await.unwrap();
+
+    let tmp = sync_file.with_extension("tmp");
+    std::fs::write(&tmp, "off\nPC-A").unwrap();
+    std::fs::rename(tmp, &sync_file).unwrap();
+    release.notify_one();
+
+    first.await.unwrap().unwrap();
+    queued.await.unwrap().unwrap();
+
+    assert_eq!(
+        transport.calls("history_after"),
+        1,
+        "the queued pass must recheck sync after acquiring the pass lock"
+    );
+    assert_eq!(
+        transport.calls("send_document"),
+        publishes_before,
+        "a pass must not publish after sync is turned off"
+    );
+    assert!(!volume.sync_pending().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sync_off_while_waiting_for_upload_slot_does_not_start_document_send() {
+    use telefs_telegram::testing::FakeTransport;
+
+    let dir = tempfile::tempdir().unwrap();
+    let transport = Arc::new(FakeTransport::new());
+    let channel = transport
+        .seed_channel("volume", "telefs-volume:1:test")
+        .channel;
+    let storage = TelegramStorage::new(
+        transport.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let volume = Volume::open(
+        &dir.path().join("volume"),
+        Arc::new(storage.clone()),
+        telefs_core::volume::VolumeConfig::default(),
+    )
+    .unwrap();
+    volume.mkdir("/pending").unwrap();
+
+    let sync_file = dir.path().join("sync");
+    std::fs::write(&sync_file, "on\nPC-A").unwrap();
+    let ctx = SnapCtx {
+        volume: volume.clone(),
+        storage,
+        sync_send_gate: SyncSendGate::new(true),
+        key: None,
+        key_envelope: None,
+        tmp: dir.path().join("tmp"),
+        ledger: dir.path().join("snapshots.json"),
+        cursor_file: dir.path().join("snapshot-state.json"),
+        pending_publish_file: dir.path().join("snapshot-publish.pending.json"),
+        conflicts: dir.path().join("conflicts"),
+        lock: Arc::new(AsyncMutex::new(())),
+        routing: Arc::new(Mutex::new(RemoteRouting::default())),
+        sync_file: sync_file.clone(),
+        cancel: CancellationToken::new(),
+    };
+
+    let slots = transport.upload_slots();
+    let count = u32::try_from(slots.available_permits()).unwrap();
+    assert!(count > 0, "the fake upload pool starts with free slots");
+    let occupied = slots.acquire_many_owned(count).await.unwrap();
+    let publishes_before = transport.calls("send_document");
+    let mut pass = Box::pin(ctx.sync());
+    let waiting_for_slot = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(matches!(pass.as_mut().poll(cx), std::task::Poll::Pending))
+    })
+    .await;
+
+    assert!(
+        waiting_for_slot,
+        "the sync pass waits for the occupied slot"
+    );
+    assert!(transport.calls("history_after") > 0);
+    assert!(transport.calls("find_document_by_marker") > 0);
+    assert_eq!(transport.calls("save_file_part"), 0);
+
+    std::fs::write(&sync_file, "off\nPC-A").unwrap();
+    ctx.sync_send_gate.close();
+    drop(occupied);
+    let _ = pass.await;
+
+    assert_eq!(
+        transport.calls("send_document"),
+        publishes_before,
+        "sync disabled while part preparation waited for a slot"
+    );
+    assert!(!volume.sync_pending().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sync_off_while_part_send_is_suspended_does_not_start_document_send() {
+    use telefs_telegram::testing::FakeTransport;
+
+    let dir = tempfile::tempdir().unwrap();
+    let transport = Arc::new(FakeTransport::new());
+    let channel = transport
+        .seed_channel("volume", "telefs-volume:1:test")
+        .channel;
+    let storage = TelegramStorage::new(
+        transport.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let volume = Volume::open(
+        &dir.path().join("volume"),
+        Arc::new(storage.clone()),
+        telefs_core::volume::VolumeConfig::default(),
+    )
+    .unwrap();
+    volume.mkdir("/pending").unwrap();
+
+    let sync_file = dir.path().join("sync");
+    std::fs::write(&sync_file, "on\nPC-A").unwrap();
+    let ctx = SnapCtx {
+        volume: volume.clone(),
+        storage,
+        sync_send_gate: SyncSendGate::new(true),
+        key: None,
+        key_envelope: None,
+        tmp: dir.path().join("tmp"),
+        ledger: dir.path().join("snapshots.json"),
+        cursor_file: dir.path().join("snapshot-state.json"),
+        pending_publish_file: dir.path().join("snapshot-publish.pending.json"),
+        conflicts: dir.path().join("conflicts"),
+        lock: Arc::new(AsyncMutex::new(())),
+        routing: Arc::new(Mutex::new(RemoteRouting::default())),
+        sync_file: sync_file.clone(),
+        cancel: CancellationToken::new(),
+    };
+
+    let publishes_before = transport.calls("send_document");
+    let (reached, release) = transport.pause_next_call("save_file_part");
+    let pass_ctx = ctx.clone();
+    let pass = tokio::spawn(async move { pass_ctx.sync().await });
+    reached.notified().await;
+
+    std::fs::write(&sync_file, "off\nPC-A").unwrap();
+    ctx.sync_send_gate.close();
+    release.notify_one();
+    let _ = pass.await.unwrap();
+
+    assert_eq!(
+        transport.calls("send_document"),
+        publishes_before,
+        "sync disabled while a prepared part was suspended"
+    );
+    assert!(!volume.sync_pending().unwrap().is_empty());
+}

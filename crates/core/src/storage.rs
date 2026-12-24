@@ -187,6 +187,11 @@ pub trait RemoteStorage: Send + Sync + 'static {
         offset: u64,
         len: u64,
     ) -> impl Future<Output = Result<Vec<u8>, StorageError>> + Send;
+    /// Ask the remote, not a local cache, whether the part is still there, without downloading
+    /// it. Called before a part is referenced instead of sent; an error means send it.
+    fn check_part(&self, _r: &RemoteRef) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async { Ok(()) }
+    }
     /// Deleting an already missing part succeeds.
     fn delete(&self, r: &RemoteRef) -> impl Future<Output = Result<(), StorageError>> + Send;
 }
@@ -570,6 +575,14 @@ impl RemoteStorage for MemoryStorage {
             }
         }
         Ok(out)
+    }
+
+    async fn check_part(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        if self.contains(r) {
+            Ok(())
+        } else {
+            Err(StorageError::permanent("part not found"))
+        }
     }
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {

@@ -63,6 +63,8 @@ pub struct QueueStats {
     pub uploading: u64,
     pub failed: u64,
     pub unverified: u64,
+    /// Staged, queued or uploading files the user paused.
+    pub paused: u64,
     /// Bytes of files whose latest data is not yet confirmed remotely.
     pub pending_bytes: u64,
     pub failed_bytes: u64,
@@ -588,6 +590,12 @@ impl Queue {
                     JobState::RemoteConfirmed => {}
                 }
             }
+            s.paused = c.query_row(
+                "SELECT COUNT(*) FROM upload_jobs
+                 WHERE paused = 1 AND state IN ('staged', 'queued', 'uploading')",
+                [],
+                |r| Ok(r.get::<_, i64>(0)? as u64),
+            )?;
             // A job whose current version already has parts on the wire is sending, even while its
             // file is still open for writing (`staged`). Count it as uploading, not as waiting.
             let mut in_flight = c.prepare(

@@ -141,19 +141,26 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// Call before syncing as `device`: a catalog that was another PC's joins it first.
     pub fn sync_enroll(&self, device: &str) -> Result<()> {
+        const OWNER: &str = "sync_device";
+        let owner = |c: &Connection| -> Result<Option<String>> {
+            Ok(
+                c.query_row("SELECT value FROM meta_text WHERE key = ?1", [OWNER], |r| {
+                    r.get(0)
+                })
+                .optional()?,
+            )
+        };
+        // every sync pass enrolls; with nothing to change it must not wait for a grouped send
+        if self.inner.db.with(owner)?.as_deref() == Some(device) {
+            return Ok(());
+        }
         // Compaction moves remote refs without publishing sync records, so enrollment shares
         // its lock and retries if an an in-flight bundle operation still owns the bundle.
         let Ok(_alone) = self.inner.bundling.try_lock() else {
             return Err(CoreError::Cancelled);
         };
-        const OWNER: &str = "sync_device";
         self.inner.db.tx_durable(|c| {
-            let owner: Option<String> = c
-                .query_row("SELECT value FROM meta_text WHERE key = ?1", [OWNER], |r| {
-                    r.get(0)
-                })
-                .optional()?;
-            if let Some(source) = owner.as_deref().filter(|source| *source != device) {
+            if let Some(source) = owner(c)?.as_deref().filter(|source| *source != device) {
                 join_tx(c, source)?;
             }
             c.execute(
