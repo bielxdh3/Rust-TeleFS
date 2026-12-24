@@ -401,6 +401,11 @@ impl FakeTransport {
         }
     }
 
+    /// Drop the failures of `op` still queued by [`fail_next`](FakeTransport::fail_next).
+    pub fn clear_faults(&self, op: &'static str) {
+        self.g().faults.remove(op);
+    }
+
     /// Most simultaneous calls of `op` seen (meaningful with a latency set).
     pub fn max_in_flight(&self, op: &'static str) -> u64 {
         self.g().max_inflight.get(op).copied().unwrap_or(0)
