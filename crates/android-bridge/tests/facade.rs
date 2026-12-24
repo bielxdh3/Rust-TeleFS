@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use telefs_android_bridge::error::{BridgeError, ErrorCode};
 use telefs_android_bridge::facade::{Drive, MAX_READ};
+use telefs_android_bridge::runtime::Cancellation;
 use telefs_core::catalog::{NodeKind, ROOT_ID};
 use telefs_core::queue::JobState;
 use telefs_core::storage::MemoryStorage;
@@ -59,25 +60,43 @@ async fn a_created_file_is_written_synced_and_read_back_by_id() {
     let folder = fx.drive.mkdir(ROOT_ID, "in").unwrap();
     let file = fx.drive.create_file(folder.id, "new.bin").unwrap();
     let id = file.stat().unwrap().id;
-    file.write_at(0, b"hello world").await.unwrap();
+    file.write_at(0, b"hello world".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
     file.sync_local().unwrap();
     file.close().unwrap();
 
     let node = fx.drive.stat(id).unwrap();
     assert_eq!((node.kind, node.size), (NodeKind::File, 11));
     let file = fx.drive.open(id).unwrap();
-    assert_eq!(file.read_at(6, 100).await.unwrap(), b"world");
-    assert_eq!(file.read_at(0, 5).await.unwrap(), b"hello");
-    assert!(file.read_at(11, 5).await.unwrap().is_empty());
+    assert_eq!(
+        file.read_at(6, 100, &Cancellation::new()).await.unwrap(),
+        b"world"
+    );
+    assert_eq!(
+        file.read_at(0, 5, &Cancellation::new()).await.unwrap(),
+        b"hello"
+    );
+    assert!(
+        file.read_at(11, 5, &Cancellation::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
 async fn a_read_larger_than_the_limit_is_refused() {
     let fx = fx();
     let file = fx.drive.create_file(ROOT_ID, "a").unwrap();
-    assert!(file.read_at(0, MAX_READ).await.unwrap().is_empty());
+    assert!(
+        file.read_at(0, MAX_READ, &Cancellation::new())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        code(file.read_at(0, MAX_READ + 1).await),
+        code(file.read_at(0, MAX_READ + 1, &Cancellation::new()).await),
         ErrorCode::TooLarge
     );
 }
@@ -88,15 +107,23 @@ async fn closing_twice_is_fine_and_a_closed_file_cannot_be_used() {
     let file = fx.drive.create_file(ROOT_ID, "a").unwrap();
     file.close().unwrap();
     file.close().unwrap();
-    assert_eq!(code(file.read_at(0, 1).await), ErrorCode::BadHandle);
-    assert_eq!(code(file.write_at(0, b"x").await), ErrorCode::BadHandle);
+    assert_eq!(
+        code(file.read_at(0, 1, &Cancellation::new()).await),
+        ErrorCode::BadHandle
+    );
+    assert_eq!(
+        code(file.write_at(0, b"x".to_vec(), &Cancellation::new()).await),
+        ErrorCode::BadHandle
+    );
 }
 
 #[tokio::test]
 async fn dropping_a_file_closes_it() {
     let fx = fx();
     let file = fx.drive.create_file(ROOT_ID, "a").unwrap();
-    file.write_at(0, b"x").await.unwrap();
+    file.write_at(0, b"x".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
     let state = || fx.volume.upload_state("/a").unwrap().unwrap().state;
     assert_eq!(state(), JobState::Staged);
     // Closing is what queues the written data for upload.

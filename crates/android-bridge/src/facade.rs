@@ -1,10 +1,14 @@
 //! Files and folders of one open drive, addressed by node id (the app never keeps paths).
 
 use crate::error::{BridgeError, ErrorCode};
+use crate::runtime::Cancellation;
+use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use telefs_core::catalog::{Node, NodeId};
+use telefs_core::crypto::MasterKey;
 use telefs_core::storage::RemoteStorage;
-use telefs_core::volume::{Handle, Volume};
+use telefs_core::volume::{Handle, Volume, VolumeConfig};
 
 /// Largest single [`OpenFile::read_at`]: the core allocates the requested length.
 pub const MAX_READ: u32 = 1 << 20;
@@ -18,6 +22,16 @@ pub struct Drive<S> {
 impl<S: RemoteStorage> Drive<S> {
     pub fn new(volume: Volume<S>) -> Self {
         Self { volume }
+    }
+
+    /// Open (or create) the drive kept in `root`; `key` is the master key of an encrypted one.
+    pub fn open_drive(
+        _root: &Path,
+        _storage: Arc<S>,
+        _config: VolumeConfig,
+        _key: Option<&MasterKey>,
+    ) -> Result<Self> {
+        Err(ErrorCode::Io.into())
     }
 
     pub fn stat(&self, id: NodeId) -> Result<Node> {
@@ -80,15 +94,25 @@ impl<S: RemoteStorage> OpenFile<S> {
 
     /// Up to `len` bytes from `offset`; shorter at the end of the file, empty past it. More than
     /// [`MAX_READ`] is refused.
-    pub async fn read_at(&self, offset: u64, len: u32) -> Result<Vec<u8>> {
+    pub async fn read_at(&self, _offset: u64, len: u32, _cancel: &Cancellation) -> Result<Vec<u8>> {
         if len > MAX_READ {
             return Err(ErrorCode::TooLarge.into());
         }
-        Ok(self.volume.read(self.handle, offset, len as usize).await?)
+        Err(ErrorCode::Io.into())
     }
 
-    pub async fn write_at(&self, offset: u64, data: &[u8]) -> Result<()> {
-        Ok(self.volume.write(self.handle, offset, data).await?)
+    pub async fn write_at(
+        &self,
+        _offset: u64,
+        _data: Vec<u8>,
+        _cancel: &Cancellation,
+    ) -> Result<()> {
+        Err(ErrorCode::Io.into())
+    }
+
+    /// Set the file length, extending with zeros or discarding the tail.
+    pub async fn truncate(&self, _len: u64, _cancel: &Cancellation) -> Result<()> {
+        Err(ErrorCode::Io.into())
     }
 
     /// Make what was written durable on the device and queue it for upload.
