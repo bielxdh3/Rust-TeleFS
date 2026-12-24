@@ -1,5 +1,5 @@
 use std::time::Duration;
-use telefs_android_bridge::error::{BridgeError, ErrorCode};
+use telefs_android_bridge::error::BridgeError;
 use telefs_core::error::{CoreError, StorageError};
 use telefs_telegram::auth::AuthError;
 use telefs_telegram::error::TgError;
