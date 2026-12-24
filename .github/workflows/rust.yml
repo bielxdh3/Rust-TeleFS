@@ -37,6 +37,26 @@ jobs:
           TMP: ${{ runner.temp }}
       - run: cargo build --release
 
+  # Keeps the shared crates portable: builds them, tests included, for 64-bit ARM Android.
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      # The NDK ships with the runner image; bundled SQLite and zstd need its C compiler.
+      - name: Point Cargo at the NDK
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$bin/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
+      - run: cargo test --no-run --locked -p telefs-core -p telefs-telegram --target aarch64-linux-android
+      - run: cargo check --locked -p telefs-telegram --no-default-features --target aarch64-linux-android
+
   deny:
     runs-on: ubuntu-latest
     timeout-minutes: 15
