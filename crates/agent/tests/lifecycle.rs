@@ -8179,14 +8179,19 @@ fn mirror_state(fx: &Fx, drive: &str) -> PathBuf {
     fx.paths.drive_dir(drive).join("folder-mirroring.json")
 }
 
-async fn wait_for_channel_listing_after(fx: &Fx, previous: u64) {
-    tokio::time::timeout(Duration::from_secs(2), async {
-        while fx.transport.calls("private_channels") <= previous {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("folder mirroring checks the private-channel list");
+/// Wait for folder mirroring's next private-channel listing to run and return. It waits for the
+/// call itself: a wall-clock bound also counts every stall of the single-threaded test runtime.
+async fn wait_for_channel_listing(fx: &Fx) {
+    let (reached, release) = fx.transport.pause_next_call("private_channels");
+    reached.notified().await;
+    release.notify_one();
+    channel_listing_returned(fx).await;
+}
+
+async fn channel_listing_returned(fx: &Fx) {
+    while fx.transport.in_flight("private_channels") != 0 {
+        tokio::task::yield_now().await;
+    }
 }
 
 async fn a_reserved_channel_folder_resumes_after_a_stop(folder_was_saved: bool) {
@@ -8200,8 +8205,7 @@ async fn a_reserved_channel_folder_resumes_after_a_stop(folder_was_saved: bool) 
     let existing = volume.stat("/Phone").unwrap().id;
     mirroring(&fx, &drive.id, true).await;
 
-    let previous = fx.transport.calls("private_channels");
-    wait_for_channel_listing_after(&fx, previous).await;
+    wait_for_channel_listing(&fx).await;
     let phone = fx.transport.seed_channel("Phone", "");
     let reserved = format!("/Phone ({})", phone.channel.id);
     volume.mkdir(&reserved).unwrap();
@@ -8223,17 +8227,10 @@ async fn a_reserved_channel_folder_resumes_after_a_stop(folder_was_saved: bool) 
     }
     std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
 
-    let routed = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let folders = mirrored_folders(&fx, &drive.id).await;
-            if !folders.is_empty() {
-                return folders;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the reserved folder receives the channel route after recovery");
+    // this pass recovers the channel; the listing after it starts once that pass is over
+    wait_for_channel_listing(&fx).await;
+    wait_for_channel_listing(&fx).await;
+    let routed = mirrored_folders(&fx, &drive.id).await;
     assert_eq!(routed, [reserved.as_str()]);
     assert_eq!(volume.stat("/Phone").unwrap().id, existing);
     fx.agent.shutdown().await;
@@ -8265,19 +8262,15 @@ async fn a_deleted_channel_clears_its_adoption_marker_before_a_folder_is_mirrore
     state["adopting"] = serde_json::json!({ "9999999": "Phone" });
     std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
     let channels = fx.transport.calls("create_channel");
+    let (creating, create) = fx.transport.pause_next_create_channel();
     volume.mkdir("/Phone").unwrap();
 
-    let routed = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let folders = mirrored_folders(&fx, &drive.id).await;
-            if !folders.is_empty() {
-                return folders;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the folder is mirrored once the deleted channel's marker is cleared");
+    // the folder is mirrored once the deleted channel's marker is cleared
+    creating.notified().await;
+    create.notify_one();
+    // the next listing starts only after the new route is saved
+    wait_for_channel_listing(&fx).await;
+    let routed = mirrored_folders(&fx, &drive.id).await;
     assert_eq!(routed, ["/Phone"]);
     assert_eq!(fx.transport.calls("create_channel"), channels + 1);
     fx.agent.shutdown().await;
@@ -8292,29 +8285,20 @@ async fn a_failed_channel_listing_keeps_an_adoption_marker() {
     mount(&fx.agent, &drive.id).await;
     mirroring(&fx, &drive.id, true).await;
 
-    let previous = fx.transport.calls("private_channels");
-    wait_for_channel_listing_after(&fx, previous).await;
+    wait_for_channel_listing(&fx).await;
     let file = mirror_state(&fx, &drive.id);
     let mut state: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     state["adopting"] = serde_json::json!({ "9999999": "Phone" });
     std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
 
-    fx.transport.close_gate("private_channels");
+    let (reached, release) = fx.transport.pause_next_call("private_channels");
     fx.transport
         .fail_next("private_channels", 1, TgError::Io("offline".into()));
-    let previous = fx.transport.calls("private_channels");
-    wait_for_channel_listing_after(&fx, previous).await;
+    reached.notified().await;
     assert_eq!(fx.transport.in_flight("private_channels"), 1);
-    fx.transport.open_gate("private_channels");
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while fx.transport.in_flight("private_channels") != 0 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the failed channel listing returns");
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    release.notify_one();
+    channel_listing_returned(&fx).await;
 
     let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     assert!(state["adopting"].get("9999999").is_some());
