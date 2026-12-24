@@ -4,7 +4,7 @@
 //! spans an `.await`.
 
 use crate::error::{CoreError, Result};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -382,7 +382,9 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
 /// claiming never walks the jobs being written. Additive, and kept by triggers for releases that
 /// do not know the column, so it takes no schema version.
 fn index_upload_queue(conn: &mut Connection) -> Result<()> {
-    let tx = conn.transaction()?;
+    // It reads, then writes: a deferred transaction fails at once, busy timeout or not, while
+    // another connection is writing. Taking the write lock first waits for it.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let present: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_jobs') WHERE name = 'blocked')",
         [],
@@ -478,6 +480,26 @@ fn migrate_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_waits_for_a_writer_still_finishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        drop(Db::open(&path).unwrap());
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO meta(key, value) VALUES ('held', 1);")
+            .unwrap();
+        let commit = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            writer.execute_batch("COMMIT").unwrap();
+        });
+
+        let opened = Db::open(&path);
+
+        commit.join().unwrap();
+        opened.expect("opening waits for the writer instead of failing");
+    }
 
     #[test]
     fn retention_timestamps_do_not_move_backwards_with_the_wall_clock() {
