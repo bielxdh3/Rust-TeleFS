@@ -1495,6 +1495,24 @@ impl<T: Transport> RemoteStorage for TelegramStorage<T> {
         Err(permanent("malformed remote reference"))
     }
 
+    async fn check_part(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        self.check_held()?;
+        // the message is read again: a cached document outlives a deleted message
+        let source = if let Some((channel, message)) = decode_ref(r)
+            && self.allows(channel)
+        {
+            (MessageSource::Channel(channel), message)
+        } else if let Some((dialog, message)) = decode_dialog_ref(r)
+            && self.allows_dialog(dialog)
+        {
+            (MessageSource::Dialog(dialog), message)
+        } else {
+            return Err(permanent("the reference cannot be checked"));
+        };
+        self.inner.refresh_from(source.0, source.1).await?;
+        Ok(())
+    }
+
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {
         self.check_held()?;
         let (channel, message) = self.own_message(r)?;

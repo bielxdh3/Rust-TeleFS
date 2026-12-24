@@ -1653,6 +1653,7 @@ fn transfer_info(s: &VolumeStats) -> TransferInfo {
         uploading: s.queue.uploading,
         failed: s.queue.failed,
         unverified: s.queue.unverified,
+        paused: s.queue.paused,
         pending_bytes: s.queue.pending_bytes,
         failed_bytes: s.queue.failed_bytes,
         confirmed_bytes: s.queue.confirmed_bytes,
