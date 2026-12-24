@@ -35,6 +35,11 @@ const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
 /// RAM staging is capped at 1024 MiB even when an internal caller supplies a larger limit.
 pub const MAX_MEMORY_STAGING_BYTES: u64 = 4096 << 20;
 pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
+const DEVICE_CACHE_LIMIT_BYTES: u64 = 2 << 30;
+const DEVICE_MEMORY_STAGING_LIMIT_BYTES: u64 = 128 << 20;
+const DEVICE_UPLOAD_PART_SIZE_BYTES: u64 = 8 << 20;
+const MIN_DEVICE_UPLOAD_PART_SIZE_BYTES: u64 = 1 << 20;
+const DEVICE_REMOTE_CONCURRENCY: u64 = 4;
 
 pub use crate::cache::FreeSpace;
 pub use crate::catalog::RemoteViewFile;
@@ -121,6 +126,54 @@ impl Default for VolumeConfig {
             free_space: None,
             ram_budget: None,
         }
+    }
+}
+
+/// Conservative cache and upload settings derived from a device resource snapshot.
+///
+/// Create one profile when opening volumes for a device and apply it to each config so the
+/// volumes share the same RAM staging budget. Resource readings are snapshots; callers can
+/// create a new profile when they next open or remount after available storage changes.
+#[derive(Debug, Clone)]
+pub struct DeviceResourceProfile {
+    pub cache_limit: u64,
+    pub staging_limit: u64,
+    pub part_size: u64,
+    pub max_remote_concurrency: usize,
+    ram_budget: Arc<crate::cache::RamBudget>,
+}
+
+impl DeviceResourceProfile {
+    /// Compute mobile defaults from installed RAM and the cache disk's current free bytes.
+    pub fn from_snapshot(total_memory_bytes: u64, free_storage_bytes: u64) -> Self {
+        let cache_limit = (free_storage_bytes / 4).min(DEVICE_CACHE_LIMIT_BYTES);
+        let staging_limit = (total_memory_bytes / 16)
+            .min(free_storage_bytes / 32)
+            .min(DEVICE_MEMORY_STAGING_LIMIT_BYTES);
+        let part_size = (staging_limit / 8).clamp(
+            MIN_DEVICE_UPLOAD_PART_SIZE_BYTES,
+            DEVICE_UPLOAD_PART_SIZE_BYTES,
+        );
+        let max_remote_concurrency = (staging_limit / part_size / DEVICE_REMOTE_CONCURRENCY)
+            .clamp(1, DEVICE_REMOTE_CONCURRENCY) as usize;
+
+        Self {
+            cache_limit,
+            staging_limit,
+            part_size,
+            max_remote_concurrency,
+            ram_budget: crate::cache::RamBudget::new(staging_limit),
+        }
+    }
+
+    /// Apply this profile's limits while preserving other caller-selected volume options.
+    pub fn apply_to(&self, config: &mut VolumeConfig) {
+        config.cache_limit = self.cache_limit;
+        config.staging_limit = Some(self.staging_limit);
+        config.memory_staging = true;
+        config.part_size = self.part_size;
+        config.max_remote_concurrency = self.max_remote_concurrency;
+        config.ram_budget = Some(self.ram_budget.clone());
     }
 }
 

@@ -40,11 +40,21 @@ fn galaxy_a02_resources_apply_conservative_shared_defaults() {
 
 #[test]
 fn low_memory_and_storage_reduce_all_derived_limits() {
-    let profile = DeviceResourceProfile::from_snapshot(512 * MIB, 512 * MIB);
+    let profile = DeviceResourceProfile::from_snapshot(2 * GIB, 512 * MIB);
 
     assert_eq!(profile.cache_limit, 128 * MIB);
     assert_eq!(profile.staging_limit, 16 * MIB);
     assert_eq!(profile.part_size, 2 * MIB);
+    assert_eq!(profile.max_remote_concurrency, 2);
+}
+
+#[test]
+fn low_memory_caps_staging_when_storage_is_plentiful() {
+    let profile = DeviceResourceProfile::from_snapshot(512 * MIB, 32 * GIB);
+
+    assert_eq!(profile.cache_limit, 2 * GIB);
+    assert_eq!(profile.staging_limit, 32 * MIB);
+    assert_eq!(profile.part_size, 4 * MIB);
     assert_eq!(profile.max_remote_concurrency, 2);
 }
 
