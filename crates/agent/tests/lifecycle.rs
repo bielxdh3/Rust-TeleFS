@@ -7826,6 +7826,57 @@ async fn slow_sync_history_does_not_block_upload_drain_or_part_collection() {
     .await;
     fx.agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabling_sync_while_a_history_read_is_running_does_not_publish_after_success() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "sync setting", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/pending.txt", b"pending sync record").await;
+    volume.run_uploads(2).await.unwrap();
+    assert!(!volume.sync_pending().unwrap().is_empty());
+    let publishes_before = fx.transport.calls("send_document");
+
+    let (reached, release) = fx.transport.pause_next_call("history_after");
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    reached.notified().await;
+
+    let disabled = tokio::time::timeout(
+        Duration::from_secs(1),
+        ok(
+            &fx.agent,
+            RequestBody::SetDriveSync {
+                drive: drive.id.clone(),
+                enabled: false,
+            },
+        ),
+    )
+    .await;
+    if disabled.is_err() {
+        release.notify_one();
+    }
+    disabled.expect("turning sync off waited for the slow history read");
+
+    let mut events = fx.agent.subscribe();
+    release.notify_one();
+    next_sync(&mut events, |status| !status.on).await;
+
+    assert_eq!(
+        fx.transport.calls("send_document"),
+        publishes_before,
+        "the in-flight pass must recheck sync before publishing"
+    );
+    assert!(!volume.sync_pending().unwrap().is_empty());
+    fx.agent.shutdown().await;
+}
 async fn next_sync(
     events: &mut tokio::sync::broadcast::Receiver<Event>,
     wanted: impl Fn(&SyncStatus) -> bool,

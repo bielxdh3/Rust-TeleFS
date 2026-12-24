@@ -9,6 +9,7 @@ use telefs_core::crypto::MasterKey;
 use telefs_core::error::CoreError;
 use telefs_core::storage::UploadId;
 use telefs_core::volume::{SyncRecord, Volume};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -46,7 +47,12 @@ impl<T: Transport> SyncLog<T> {
 
     /// Post one record and return its revision. Posting the same record again, after an answer
     /// was lost, returns the revision it already has.
-    pub async fn publish(&self, from: &str, record: &SyncRecord) -> Result<i64, SnapshotError> {
+    pub async fn publish(
+        &self,
+        from: &str,
+        record: &SyncRecord,
+        can_publish: impl Fn() -> bool,
+    ) -> Result<Option<i64>, SnapshotError> {
         let plain = serde_json::to_vec(&Document {
             from: from.to_owned(),
             record: record.clone(),
@@ -56,14 +62,17 @@ impl<T: Transport> SyncLog<T> {
         let id = UploadId::of_content(&plain);
         let channel = self.storage.channel();
         if let Some(message) = self.find(&id).await? {
-            return Ok(message);
+            return Ok(Some(message));
+        }
+        if !can_publish() {
+            return Ok(None);
         }
         let document = snapshot::encode(&plain, self.key.as_ref())?;
         let (message, _) = self
             .storage
             .put_tagged_with_id(channel, KIND, document.len() as u64, &document[..], id)
             .await?;
-        Ok(i64::from(message.id))
+        Ok(Some(i64::from(message.id)))
     }
 
     /// One pass of keeping `volume` in step: apply what the others posted, post what changed
@@ -74,16 +83,38 @@ impl<T: Transport> SyncLog<T> {
     pub async fn sync_once(
         &self,
         volume: &Volume<TelegramStorage<T>>,
-        device: &str,
-    ) -> Result<usize, SyncError> {
-        let _sync = volume.sync_lock().await;
-        volume.sync_enroll(device)?;
+        sync_device: impl Fn() -> Option<String>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<usize>, SyncError> {
+        let _sync = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            guard = volume.sync_lock() => guard,
+        };
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let Some(device) = sync_device() else {
+            return Ok(None);
+        };
+        volume.sync_enroll(&device)?;
         let mut moved = 0;
-        for entry in self.read_after(volume.sync_position()?).await? {
+        let entries = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(None),
+            entries = self.read_after(volume.sync_position()?) => entries?,
+        };
+        if cancel.is_cancelled() || sync_device().as_deref() != Some(device.as_str()) {
+            return Ok(None);
+        }
+        for entry in entries {
+            if cancel.is_cancelled() || sync_device().as_deref() != Some(device.as_str()) {
+                return Ok(None);
+            }
             if entry.from == device {
                 volume.sync_read_own(&entry.record, entry.revision)?;
             } else {
-                volume.sync_merge(&entry.record, entry.revision, &entry.from, device)?;
+                volume.sync_merge(&entry.record, entry.revision, &entry.from, &device)?;
                 moved += 1;
             }
         }
@@ -94,17 +125,47 @@ impl<T: Transport> SyncLog<T> {
                 break;
             }
             for record in pending {
-                let revision = self.publish(device, &record).await?;
+                if cancel.is_cancelled() || sync_device().as_deref() != Some(device.as_str()) {
+                    return Ok(None);
+                }
+                let revision = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Ok(None),
+                    revision = self.publish(&device, &record, || {
+                        sync_device().as_deref() == Some(device.as_str())
+                    }) => revision?,
+                };
+                let Some(revision) = revision else {
+                    return Ok(None);
+                };
+                if cancel.is_cancelled() || sync_device().as_deref() != Some(device.as_str()) {
+                    return Ok(None);
+                }
                 volume.sync_sent(&record, revision)?;
                 moved += 1;
             }
         }
-        if let Some(ack) = volume.sync_ack(device)? {
-            let revision = self.publish(device, &ack).await?;
+        if let Some(ack) = volume.sync_ack(&device)? {
+            if cancel.is_cancelled() || sync_device().as_deref() != Some(device.as_str()) {
+                return Ok(None);
+            }
+            let revision = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(None),
+                revision = self.publish(&device, &ack, || {
+                    sync_device().as_deref() == Some(device.as_str())
+                }) => revision?,
+            };
+            let Some(revision) = revision else {
+                return Ok(None);
+            };
+            if cancel.is_cancelled() || sync_device().as_deref() != Some(device.as_str()) {
+                return Ok(None);
+            }
             volume.sync_sent(&ack, revision)?;
             moved += 1;
         }
-        Ok(moved)
+        Ok(Some(moved))
     }
 
     /// The revision of an already posted upload `id`, if the channel shows it.

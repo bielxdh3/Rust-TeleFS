@@ -290,3 +290,80 @@ fn logout_reset_does_not_replace_cancelled_auth_after_shutdown_closes_gate() {
         "logout reset replaced shutdown cancellation"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn disabling_sync_stops_active_and_queued_passes_before_they_publish_or_read() {
+    use telefs_telegram::storage::StorageConfig;
+    use telefs_telegram::testing::FakeTransport;
+
+    let dir = tempfile::tempdir().unwrap();
+    let transport = Arc::new(FakeTransport::new());
+    let channel = transport
+        .seed_channel("volume", "telefs-volume:1:test")
+        .channel;
+    let storage = TelegramStorage::new(
+        transport.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let volume = Volume::open(
+        &dir.path().join("volume"),
+        Arc::new(storage.clone()),
+        telefs_core::volume::VolumeConfig::default(),
+    )
+    .unwrap();
+    volume.mkdir("/pending").unwrap();
+
+    let sync_file = dir.path().join("sync");
+    std::fs::write(&sync_file, "on\nPC-A").unwrap();
+    let ctx = SnapCtx {
+        volume: volume.clone(),
+        storage,
+        key: None,
+        key_envelope: None,
+        tmp: dir.path().join("tmp"),
+        ledger: dir.path().join("snapshots.json"),
+        cursor_file: dir.path().join("snapshot-state.json"),
+        pending_publish_file: dir.path().join("snapshot-publish.pending.json"),
+        conflicts: dir.path().join("conflicts"),
+        lock: Arc::new(AsyncMutex::new(())),
+        routing: Arc::new(Mutex::new(RemoteRouting::default())),
+        sync_file: sync_file.clone(),
+        cancel: CancellationToken::new(),
+    };
+
+    let publishes_before = transport.calls("send_document");
+    let (reached, release) = transport.pause_next_call("history_after");
+    let first_ctx = ctx.clone();
+    let first = tokio::spawn(async move { first_ctx.sync().await });
+    reached.notified().await;
+
+    let (started, started_rx) = tokio::sync::oneshot::channel();
+    let queued_ctx = ctx.clone();
+    let queued = tokio::spawn(async move {
+        let _ = started.send(());
+        queued_ctx.sync().await
+    });
+    started_rx.await.unwrap();
+
+    let tmp = sync_file.with_extension("tmp");
+    std::fs::write(&tmp, "off\nPC-A").unwrap();
+    std::fs::rename(tmp, &sync_file).unwrap();
+    release.notify_one();
+
+    first.await.unwrap().unwrap();
+    queued.await.unwrap().unwrap();
+
+    assert_eq!(
+        transport.calls("history_after"),
+        1,
+        "the queued pass must recheck sync after acquiring the pass lock"
+    );
+    assert_eq!(
+        transport.calls("send_document"),
+        publishes_before,
+        "a pass must not publish after sync is turned off"
+    );
+    assert!(!volume.sync_pending().unwrap().is_empty());
+}

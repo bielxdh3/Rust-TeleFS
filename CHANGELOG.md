@@ -3,6 +3,7 @@
 ## 1.2.0
 
 - Sync-log batches are serialized per volume, and read cursors never move backwards.
+- Disabling sync stops queued passes before they read and active passes before they publish.
 - Snapshot heads are accepted on synced drives only when their catalog is tied to a validated sync-log position.
 - Pause and resume one upload or all of them; a paused upload stays paused after a restart, keeps the parts already confirmed and lets a large part that is already being sent finish.
 - Cancelling an upload remains available while a large in-flight part finishes pausing.

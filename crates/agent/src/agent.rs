@@ -642,6 +642,7 @@ struct SnapCtx<T: Transport> {
     lock: Arc<tokio::sync::Mutex<()>>,
     routing: Arc<Mutex<RemoteRouting>>,
     sync_file: PathBuf,
+    cancel: CancellationToken,
 }
 
 impl<T: Transport> SnapCtx<T> {
@@ -672,11 +673,8 @@ impl<T: Transport> SnapCtx<T> {
 
     /// Apply what the other PCs posted and post what changed here.
     async fn sync(&self) -> Result<(), String> {
-        let Some(device) = self.sync_device() else {
-            return Ok(());
-        };
         SyncLog::new(self.storage.clone(), self.key.clone())
-            .sync_once(&self.volume, &device)
+            .sync_once(&self.volume, || self.sync_device(), &self.cancel)
             .await
             .map(|_| ())
             .map_err(|e| e.to_string())
@@ -725,6 +723,7 @@ impl<T: Transport> Clone for SnapCtx<T> {
             lock: self.lock.clone(),
             routing: self.routing.clone(),
             sync_file: self.sync_file.clone(),
+            cancel: self.cancel.clone(),
         }
     }
 }
@@ -1026,6 +1025,9 @@ impl<T: Transport> SnapCtx<T> {
         &self,
         latest: Option<(i32, Head)>,
     ) -> Result<Option<ConflictNotice>, String> {
+        if self.cancel.is_cancelled() {
+            return Ok(None);
+        }
         let mut cursor = load_snapshot_cursor(&self.cursor_file)?;
         let remote_id = latest.as_ref().map(|(id, _)| *id);
         if let Some(pending) = load_pending_publish(&self.pending_publish_file)? {
@@ -1066,10 +1068,15 @@ impl<T: Transport> SnapCtx<T> {
         if let Some((head_id, head)) = latest.as_ref()
             && let Some(position) = head.sync_position
             && position >= 0
-            && let Some(device) = self.sync_device()
         {
             let log = SyncLog::new(self.storage.clone(), self.key.clone());
-            if log.sync_once(&self.volume, &device).await.is_ok()
+            let synced = log
+                .sync_once(&self.volume, || self.sync_device(), &self.cancel)
+                .await;
+            if self.cancel.is_cancelled() {
+                return Ok(None);
+            }
+            if synced.is_ok_and(|moved| moved.is_some())
                 && self
                     .volume
                     .sync_position()
@@ -2582,6 +2589,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             lock: d.snap.clone(),
             routing: d.routing.clone(),
             sync_file: sync_file(&self.paths.drive_dir(&id)),
+            cancel: run.cancel.clone()?,
         })
     }
 
@@ -3100,6 +3108,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             lock: d.snap.clone(),
             routing: d.routing.clone(),
             sync_file: sync_file(&self.paths.drive_dir(&rec.id)),
+            cancel: cancel.clone(),
         };
         let tasks = if local_startup_mount {
             run.provisional = Some(snap);
