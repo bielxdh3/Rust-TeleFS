@@ -2749,7 +2749,15 @@ impl<S: RemoteStorage> Volume<S> {
             Err(CoreError::NotFound) => self.drop_job(id),
             Err(e) => Err(e),
             Ok(_) => {
-                self.inner.queue.requeue(id)?;
+                let guard = self.guard(id);
+                let _st = lock(&guard);
+                // A write cancelled part way (see `hold_partial_write`) left its mark: queued,
+                // the job would stay blocked and unseen until a restart.
+                if self.inner.cache.write_pending(id)? {
+                    self.inner.queue.mark_unverified(id)?;
+                } else {
+                    self.inner.queue.requeue(id)?;
+                }
                 Ok(UploadOutcome::Superseded)
             }
         }
