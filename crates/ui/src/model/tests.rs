@@ -2669,3 +2669,21 @@ fn a_mirrored_drive_without_routes_is_polled_for_its_first_destination() {
     r.advance(6.0);
     assert_eq!(r.take_sent(), vec![list]);
 }
+
+#[test]
+fn the_unmounted_for_restore_toast_is_translated() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::AskRestore("d1".into()));
+    r.act(Action::ConfirmUnmountForRestore);
+    r.reply(
+        |b| matches!(b, RequestBody::Unmount { .. }),
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Stopped))),
+    );
+    let text = r.toast_texts().last().unwrap().1.clone();
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+    assert_eq!(
+        text,
+        "Drive d1 está desmontado. Confira os detalhes da restauração para continuar."
+    );
+}

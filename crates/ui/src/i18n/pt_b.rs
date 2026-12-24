@@ -299,8 +299,8 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Unmount before restore?", "Desmontar antes de restaurar?"),
     ("Unmount drive", "Desmontar drive"),
     (
-        "Drive unmounted. Review the restore details to continue.",
-        "Drive desmontado. Confira os detalhes da restauração para continuar.",
+        "{} is unmounted. Review the restore details to continue.",
+        "{} está desmontado. Confira os detalhes da restauração para continuar.",
     ),
     (
         "Unlock {} before restoring its backup.",
