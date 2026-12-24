@@ -1,0 +1,18 @@
+[package]
+name = "telefs-android-bridge"
+version = "1.2.0"
+description = "Facade over the telefs-core volume for the Android app, addressed by node id"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+telefs-core = { path = "../core", version = "1.2.0" }
+telefs-telegram = { path = "../telegram", version = "1.2.0", default-features = false }
+thiserror.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

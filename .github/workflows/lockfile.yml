@@ -1,0 +1,30 @@
+name: lockfile
+
+# Produces an updated Cargo.lock for machines that do not run cargo: download the artifact and commit it.
+# Runs on any manifest change pushed to rust/**. By hand: gh workflow run lockfile.yml --ref <branch>
+# (the Actions page only shows a run button once this file is on the default branch).
+on:
+  push:
+    branches: ["rust/**"]
+    paths: ["Cargo.toml", "crates/*/Cargo.toml", ".github/workflows/lockfile.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # Only adds or drops what the manifests require; locked versions are not upgraded.
+      - run: cargo update --workspace
+      - run: git diff --stat -- Cargo.lock
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Cargo.lock-${{ github.sha }}
+          path: Cargo.lock
+          if-no-files-found: error
+          retention-days: 7

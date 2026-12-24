@@ -4140,6 +4140,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "telefs-android-bridge"
+version = "1.2.0"
+dependencies = [
+ "rusqlite",
+ "telefs-core",
+ "telefs-telegram",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "telefs-boot"
 version = "1.2.0"
 dependencies = [
