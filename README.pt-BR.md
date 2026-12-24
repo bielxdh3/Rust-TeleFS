@@ -28,6 +28,13 @@ O **Rust TeleFS** leva um drive conectado ao Telegram para o Explorador de Arqui
 
 ## Destaques do 1.2.0
 
+### Mantenha um drive igual nos seus PCs
+
+- Ligue a sincronização de um drive e os dois PCs passam a ver as alterações um do outro. Ela vem desativada e é ligada em cada drive. Ligue primeiro no PC que tem os arquivos e depois no outro; os dois precisam da versão 1.2.0 ou mais recente.
+- Um arquivo novo ou alterado chega ao outro PC depois que o Telegram confirma o envio.
+- Quando os dois PCs alteram o mesmo arquivo, as duas versões são mantidas, e a cópia em conflito leva o nome do PC de onde veio. Uma alteração também prevalece sobre uma exclusão, então o arquivo editado permanece.
+- O cartão do drive mostra as alterações que faltam enviar, as cópias em conflito para revisar e quando não foi possível verificar as alterações de outros PCs.
+
 ### Acompanhe e controle envios
 
 - Veja na tela Transferências o que está na fila, sendo enviado, em nova tentativa, confirmado ou com falha.
@@ -44,6 +51,7 @@ O **Rust TeleFS** leva um drive conectado ao Telegram para o Explorador de Arqui
 
 - Defina limites de idade e tamanho para o cache de leitura ou escolha não limitar o tamanho, mantendo uma reserva de espaço livre no disco.
 - Copie arquivos dentro do drive sem enviar novamente as mesmas partes remotas. Alterações posteriores em cada cópia permanecem independentes.
+- Se quiser, agrupe arquivos pequenos em um só envio. O recurso é experimental, vem desativado e vale a partir da próxima montagem do drive.
 - Agende um backup diário do catálogo e restaure o catálogo salvo mais recente quando precisar.
 
 ### Verifique atualizações e continue trabalhando
@@ -85,7 +93,7 @@ Um envio fica pendente até o Telegram confirmá-lo. O agente pode continuar a t
 
 - A criptografia opcional no cliente protege o conteúdo dos arquivos antes do envio.
 - Você escolhe quais conversas do Telegram importar; elas aparecem somente para leitura no TeleFS.
-- Os backups do catálogo permitem restaurar um drive em outro PC. São cópias pontuais do catálogo, não uma sincronização contínua entre vários PCs.
+- Os backups do catálogo permitem restaurar um drive em outro PC. São cópias pontuais do catálogo; para manter dois PCs iguais, ligue a sincronização do drive.
 - O armazenamento do Telegram continua sujeito aos limites e termos da conta. O TeleFS não é um serviço de backup; mantenha outra cópia dos arquivos insubstituíveis.
 
 ## Licença e afiliação
