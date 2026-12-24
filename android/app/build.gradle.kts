@@ -1,0 +1,65 @@
+plugins {
+    id("com.android.application")
+}
+
+// Written by CI before Gradle runs (.github/workflows/android.yml); never committed.
+val rustJniLibs = layout.buildDirectory.dir("rustJniLibs").get().asFile
+val uniffiKotlin = layout.buildDirectory.dir("generated/uniffi").get().asFile
+
+android {
+    namespace = "io.github.bielxdh3.telefs"
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
+    ndkVersion = "30.0.16248370"
+
+    defaultConfig {
+        applicationId = "io.github.bielxdh3.telefs"
+        minSdk = 29
+        targetSdk = 36
+        versionCode = 1
+        versionName = "2.0.0-dev"
+    }
+
+    buildTypes {
+        // No signingConfig: the release APKs come out unsigned.
+        release {
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("armeabi-v7a", "arm64-v8a")
+            isUniversalApk = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        variant.sources.jniLibs?.addStaticSourceDirectory(rustJniLibs.path)
+        variant.sources.kotlin?.addStaticSourceDirectory(uniffiKotlin.path)
+    }
+}
+
+dependencies {
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+
+    testImplementation("junit:junit:4.13.2")
+    // The jar, unlike the aar, carries JNA's native part for the machine that runs the unit tests.
+    testImplementation("net.java.dev.jna:jna:5.19.1")
+}
+
+tasks.withType<Test>().configureEach {
+    // The host build of the bridge, so that unit tests call the real Rust code.
+    systemProperty("jna.library.path", rootDir.resolve("../target/debug").absolutePath)
+}
