@@ -500,6 +500,20 @@ pub(super) fn merge(
                     return Ok(None);
                 }
             }
+            // made on both PCs under one uid and deleted here before it was ever published: theirs
+            // is noted as published, so the deletion goes out to them
+            if here.is_none() && published.is_none() && record.base == 0 && item.dir {
+                let deleted: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM nodes WHERE uid = ?1)
+                        AND EXISTS (SELECT 1 FROM meta_text WHERE key = 'made:' || ?1)",
+                    [uid],
+                    |r| r.get(0),
+                )?;
+                if deleted {
+                    note_folder(c, uid, &item, item.name, revision)?;
+                    return Ok(None);
+                }
+            }
             let Some(published) = published else {
                 // new, or changed by another PC while this one deleted it: a change survives
                 if here.is_none() && (record.base == 0 || item.content.is_some()) {

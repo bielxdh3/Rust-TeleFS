@@ -430,7 +430,13 @@ fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied,
                 let Some(folder) = free_place(c, parent, name, 0)? else {
                     return Ok(CONFLICT);
                 };
-                if published || node_of_uid(c, uid)?.is_some() {
+                // a folder deleted here before it was published still holds its uid
+                let held: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM nodes WHERE uid = ?1 AND uid <> '')",
+                    [uid],
+                    |r| r.get(0),
+                )?;
+                if published || held {
                     return Ok(CONFLICT);
                 }
                 c.execute(
