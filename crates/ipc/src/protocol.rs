@@ -898,6 +898,9 @@ pub struct TransferInfo {
     pub uploading: u64,
     pub failed: u64,
     pub unverified: u64,
+    /// Staged, queued or uploading files the user paused.
+    #[serde(default)]
+    pub paused: u64,
     pub pending_bytes: u64,
     pub failed_bytes: u64,
     pub confirmed_bytes: u64,

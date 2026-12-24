@@ -1457,6 +1457,8 @@ fn transfer_cards(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                 if stats.uploading == 1 { "" } else { "s" }
                             ),
                         );
+                    } else if stats.paused > 0 && stats.paused >= stats.staged + stats.queued {
+                        widgets::muted(ui, "Uploads are paused");
                     } else {
                         widgets::muted(ui, "Waiting for an upload slot");
                     }
@@ -4397,6 +4399,31 @@ mod tests {
         harness.state_mut().model.drives[0].snapshot_daily_at = Some(3 * 60);
         harness.run_steps(4);
         assert!(harness.query_by_label("Apply time").is_none());
+    }
+
+    #[test]
+    fn a_drive_with_every_pending_file_paused_does_not_say_it_waits_for_a_slot() {
+        for (paused_files, expected, absent) in [
+            (2, "Uploads are paused", "Waiting for an upload slot"),
+            (1, "Waiting for an upload slot", "Uploads are paused"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Uploads;
+            state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            state.model.transfers.insert(
+                "a".into(),
+                TransferInfo {
+                    queued: 2,
+                    paused: paused_files,
+                    pending_bytes: 512,
+                    ..Default::default()
+                },
+            );
+            let harness = harness_for(state, vec2(1_080.0, 3_000.0));
+            assert!(harness.query_all_by_label(expected).next().is_some());
+            assert!(harness.query_all_by_label(absent).next().is_none());
+        }
     }
 
     #[test]

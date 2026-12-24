@@ -1111,6 +1111,7 @@ pub static PT_B: &[(&str, &str)] = &[
         "Ligue primeiro aqui e depois no outro PC.",
     ),
     ("Up to date", "Em dia"),
+    ("Uploads are paused", "Os envios estão pausados"),
     (
         "Checking for changes from other PCs…",
         "Verificando alterações de outros PCs…",

@@ -123,3 +123,12 @@ async fn a_copy_that_is_still_writing_starts_no_part_while_paused_and_waits() {
     fx.vol.close(handle).unwrap();
     fx.upload_all().await;
 }
+
+#[tokio::test]
+async fn stats_say_how_many_pending_files_are_paused() {
+    let fx = fx(32 * MIB, false);
+    fx.put_file("/held.bin", &[7; 10]).await;
+    assert_eq!(fx.vol.stats().unwrap().queue.paused, 0);
+    set_paused(&fx, true);
+    assert_eq!(fx.vol.stats().unwrap().queue.paused, 1);
+}

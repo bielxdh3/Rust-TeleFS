@@ -809,6 +809,7 @@ impl Model {
             t.uploading += s.uploading;
             t.failed += s.failed;
             t.unverified += s.unverified;
+            t.paused += s.paused;
             t.pending_bytes += s.pending_bytes;
             t.failed_bytes += s.failed_bytes;
             t.confirmed_bytes += s.confirmed_bytes;
