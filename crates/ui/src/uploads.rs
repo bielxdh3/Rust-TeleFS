@@ -1,7 +1,8 @@
 //! Upload progress screen: the three header cards, the file list and the details of the selected file.
 
 use crate::format;
-use crate::i18n::{self, Lang, tr, trf};
+use crate::format::localized;
+use crate::i18n::{tr, trf};
 use crate::model::Action;
 use crate::theme;
 use crate::widgets::{self, Kind};
@@ -63,6 +64,7 @@ const PAGE_PADDING_X: i8 = 40;
 const LIST_HEADING_HEIGHT: f32 = 24.0;
 /// The file card never gets shorter than this, even before the details panel has been measured.
 const LIST_MIN_HEIGHT: f32 = 120.0;
+const LIST_STACKED_HEIGHT: f32 = 360.0;
 /// Text sizes of the page: step titles, step details, captions and the tile labels.
 const TEXT_STEP: f32 = 15.0;
 const TEXT_BODY: f32 = 14.0;
@@ -472,17 +474,8 @@ pub fn part_states(total: u32, confirmed: u32, in_flight: u32) -> Vec<PartState>
         .collect()
 }
 
-/// Decimal numbers use a comma in Portuguese.
-fn localized(text: &str) -> String {
-    if i18n::lang() == Lang::PtBr {
-        text.replace('.', ",")
-    } else {
-        text.to_owned()
-    }
-}
-
 pub fn size_text(bytes: u64) -> String {
-    localized(&format::bytes(bytes))
+    format::bytes(bytes)
 }
 
 pub fn format_speed(bytes_per_sec: u64) -> String {
@@ -1025,7 +1018,13 @@ fn page(
             });
         });
     } else {
-        file_list(ui, &tones, state, &visible_files, now_ms, 0.0);
+        // Stacked, nothing sets the height: keep a few rows in sight.
+        let height = if visible_files.len() > 1 {
+            LIST_STACKED_HEIGHT
+        } else {
+            0.0
+        };
+        file_list(ui, &tones, state, &visible_files, now_ms, height);
         ui.add_space(theme::space::L);
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
@@ -1364,7 +1363,7 @@ fn sent_of_total(sent: u64, total: u64) -> String {
         "{} of {}",
         &[
             localized(&format!("{:.1}", sent as f64 / divisor)),
-            localized(&total_text),
+            total_text.clone(),
         ],
     )
 }
@@ -1903,6 +1902,7 @@ fn file_row(
         Sense::click(),
     );
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, file.name.as_str()));
+    let response = response.on_hover_text(file.name.as_str());
     let (fill, stroke) = row_style(selected, response.hovered(), response.has_focus(), tones);
     ui.painter().set(
         background,
@@ -2003,9 +2003,24 @@ fn detail_header(
     } else {
         widgets::icon::STOP
     };
+    // The name has the whole width; the buttons share the row below it.
+    ui.add(
+        Label::new(
+            RichText::new(&file.name)
+                .font(widgets::semibold(18.0))
+                .color(tones.text),
+        )
+        .truncate(),
+    )
+    .on_hover_text(file.name.as_str());
+    let cancel_label = if detail.canceling {
+        "Cancelling..."
+    } else {
+        "Cancel upload"
+    };
     ui.horizontal(|ui| {
         let reserve = if can_control {
-            cancel_width(ui, "Cancel upload")
+            cancel_width(ui, cancel_label)
                 + ui.spacing().item_spacing.x
                 + action_button_width(ui, action_icon, action_label)
                 + theme::space::L
@@ -2014,15 +2029,6 @@ fn detail_header(
         };
         ui.vertical(|ui| {
             ui.set_max_width((ui.available_width() - reserve).max(0.0));
-            ui.add(
-                Label::new(
-                    RichText::new(&file.name)
-                        .font(widgets::semibold(18.0))
-                        .color(tones.text),
-                )
-                .truncate(),
-            )
-            .on_hover_text(file.name.as_str());
             let size = size_text(file.size);
             let line = match (effective_state(file), state_timer(file, detail.now_ms)) {
                 (UploadFileState::Confirmed, _) | (_, None) => size,
@@ -2032,7 +2038,7 @@ fn detail_header(
         });
         if can_control {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if cancel_button(ui, tones, !detail.canceling).clicked()
+                if cancel_button(ui, tones, cancel_label, !detail.canceling).clicked()
                     && let Some((drive, node)) = detail.key.clone()
                 {
                     actions.push(Action::CancelUploadExact {
@@ -2114,8 +2120,8 @@ fn cancel_width(ui: &Ui, label: &str) -> f32 {
 }
 
 /// The 44 px cancel button of the details panel.
-fn cancel_button(ui: &mut Ui, tones: &Tones, enabled: bool) -> egui::Response {
-    let label = tr("Cancel upload").into_owned();
+fn cancel_button(ui: &mut Ui, tones: &Tones, label: &str, enabled: bool) -> egui::Response {
+    let label = tr(label).into_owned();
     let (icon_width, _) = cancel_metrics(ui, &label);
     let width = cancel_width(ui, &label);
     let sense = if enabled {

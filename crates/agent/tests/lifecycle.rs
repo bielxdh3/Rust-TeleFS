@@ -9341,3 +9341,76 @@ async fn two_pcs_making_a_channel_for_one_folder_end_on_the_same_one() {
     }
     pcs.shutdown().await;
 }
+
+async fn route_folder(fx: &Fx, drive: &str, folder: &str, chat_id: Option<i64>) {
+    let request = RequestBody::SetFolderChannel {
+        drive: drive.into(),
+        folder: folder.into(),
+        chat_id,
+    };
+    ok(&fx.agent, request).await;
+}
+
+/// Regression (review 5050867870): the route was read before asking Telegram about it, so a route
+/// the person removed meanwhile was put back.
+#[tokio::test]
+async fn a_route_removed_while_a_duplicate_channel_is_examined_stays_removed() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await.id;
+    mount(&fx.agent, &drive).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Fotos").unwrap(); // there before mirroring: no channel is made for it
+    mirroring(&fx, &drive, true).await;
+
+    let (listing, list) = fx.transport.pause_next_call("private_channels");
+    listing.notified().await;
+    let channel = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
+    let uid = volume.uid(volume.stat("/Fotos").unwrap().id).unwrap();
+    let about = format!("telefs-folder:v2:{channel}:{uid}");
+    let lower = fx.transport.seed_channel("Fotos", &about).channel.id;
+    let higher = fx.transport.seed_channel("Fotos", &about).channel.id;
+    route_folder(&fx, &drive, "/Fotos", Some(higher)).await;
+
+    let (first, answer_first) = fx.transport.pause_next_call("channel_about");
+    list.notify_one();
+    first.notified().await; // about the lower one
+    let (second, answer_second) = fx.transport.pause_next_call("channel_about");
+    answer_first.notify_one();
+    second.notified().await; // about the routed one
+    route_folder(&fx, &drive, "/Fotos", None).await;
+    let (next, resume) = fx.transport.pause_next_call("private_channels");
+    answer_second.notify_one();
+    next.notified().await; // that pass is over
+
+    assert!(mirrored_folders(&fx, &drive).await.is_empty());
+    let record = &telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0];
+    assert!(record.known_channels.iter().any(|known| known.id == lower));
+    resume.notify_one();
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_channel_chosen_while_a_folders_channel_is_made_is_kept() {
+    let (fx, drive, volume) = mirrored_drive().await;
+    let (created, release) = fx.transport.pause_next_create_channel();
+    volume.mkdir("/Fotos").unwrap();
+    created.notified().await;
+    let chosen = fx.transport.seed_channel("Chosen", "").channel.id;
+    route_folder(&fx, &drive, "/Fotos", Some(chosen)).await;
+    let (next, resume) = fx.transport.pause_next_call("private_channels");
+    release.notify_one();
+    next.notified().await; // that pass is over
+
+    let request = RequestBody::ListFolderChannels {
+        drive: drive.clone(),
+    };
+    let ResponseBody::FolderChannels { mappings, .. } = ok(&fx.agent, request).await else {
+        panic!("no folder channels");
+    };
+    let routes: Vec<_> = mappings.iter().map(|m| m.chat_id).collect();
+    assert_eq!(routes, [chosen]);
+    resume.notify_one();
+    fx.agent.shutdown().await;
+}

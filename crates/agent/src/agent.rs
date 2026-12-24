@@ -2816,6 +2816,34 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         name: &str,
         selected: Option<ChannelRoute>,
     ) -> Result<(), ErrorBody> {
+        self.change_folder_route(drive, node, name, None, selected)
+            .await
+            .map(drop)
+    }
+
+    /// Route a folder only if its route is still `expected` (`None`: it has none). For routes
+    /// decided before an await, which must not undo what the person did meanwhile.
+    async fn replace_folder_route(
+        &self,
+        drive: &Arc<Drive<T>>,
+        node: &telefs_core::catalog::Node,
+        name: &str,
+        expected: Option<ChannelRoute>,
+        route: ChannelRoute,
+    ) -> Result<bool, ErrorBody> {
+        self.change_folder_route(drive, node, name, Some(expected), Some(route))
+            .await
+    }
+
+    /// `false` if `expected` was given and the folder's route is no longer that one.
+    async fn change_folder_route(
+        &self,
+        drive: &Arc<Drive<T>>,
+        node: &telefs_core::catalog::Node,
+        name: &str,
+        expected: Option<Option<ChannelRoute>>,
+        selected: Option<ChannelRoute>,
+    ) -> Result<bool, ErrorBody> {
         // Older routing data has no node_id: the folder name identifies those routes.
         let key = telefs_core::path::name_key(name);
         let of_folder = |existing: &str, route: &ChannelRoute| {
@@ -2827,6 +2855,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let mut cleanup = None;
         let previous = {
             let mut rec = lock(&drive.rec);
+            // checked under the same lock as the change
+            if let Some(expected) = expected {
+                let current = rec
+                    .folder_channels
+                    .iter()
+                    .filter(|(existing, route)| of_folder(existing, route))
+                    .map(|(_, route)| (route.dialog_id, route.channel));
+                if !current.eq(expected.map(|route| (route.dialog_id, route.channel))) {
+                    return Ok(false);
+                }
+            }
             let previous = (
                 rec.folder_channels.clone(),
                 rec.known_channels.clone(),
@@ -2905,7 +2944,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.save()?;
         }
         self.notify_remote_views_changed();
-        Ok(())
+        Ok(true)
     }
 
     fn emit(&self, e: Event) {

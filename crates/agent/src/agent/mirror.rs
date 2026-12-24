@@ -273,8 +273,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             channel,
             node_id: Some(folder.id),
         };
-        self.apply_folder_route(drive, &folder, &folder.name, Some(route))
-            .await?;
+        if !self
+            .replace_folder_route(drive, &folder, &folder.name, None, route)
+            .await?
+        {
+            // the person chose a channel meanwhile: files already sent to this one are still read
+            self.keep_channel(drive, channel).await?;
+        }
         state.folders.insert(folder.id);
         state.channels.insert(dialog_id);
         state.awaiting.remove(&uid);
@@ -369,8 +374,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 node_id: Some(folder.id),
             };
             // until this is saved the channel stays unhandled, and is tried again
-            self.apply_folder_route(drive, &folder, &folder.name, Some(route))
-                .await?;
+            if !self
+                .replace_folder_route(drive, &folder, &folder.name, None, route)
+                .await?
+            {
+                self.keep_channel(drive, channel).await?;
+            }
             state.adopting.remove(&chat.id);
             state
                 .adopting_folders
@@ -413,15 +422,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .await
                 .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
                 == about;
-        if replace {
-            let route = ChannelRoute {
-                dialog_id: chat.id,
-                channel,
-                node_id: Some(folder.id),
-            };
-            self.apply_folder_route(drive, &folder, &folder.name, Some(route))
+        let route = ChannelRoute {
+            dialog_id: chat.id,
+            channel,
+            node_id: Some(folder.id),
+        };
+        // the route may have been changed or removed while Telegram answered
+        let replaced = replace
+            && self
+                .replace_folder_route(drive, &folder, &folder.name, Some(current), route)
                 .await?;
-        } else {
+        if !replaced {
             self.keep_channel(drive, channel).await?;
         }
         state.channels.insert(chat.id);
