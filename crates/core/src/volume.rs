@@ -846,6 +846,15 @@ impl<S: RemoteStorage> Volume<S> {
         self.resolve(path)
     }
 
+    /// See [`Catalog::uid`].
+    pub fn uid(&self, id: NodeId) -> Result<String> {
+        self.inner.catalog.uid(id)
+    }
+
+    pub fn by_uid(&self, uid: &str) -> Result<Node> {
+        self.inner.catalog.by_uid(uid)
+    }
+
     /// Attributes by node id, for callers that keep ids instead of paths.
     pub fn stat_id(&self, id: NodeId) -> Result<Node> {
         self.inner.catalog.get(id)

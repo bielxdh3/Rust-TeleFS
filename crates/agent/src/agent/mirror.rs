@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use telefs_telegram::channel::VolumeMarker;
 
+/// Starts the description of a channel made for a folder.
+const FOLDER_MARKER: &str = "telefs-folder:";
+
 /// What already existed when mirroring was turned on, plus what it has handled since. The file
 /// being there is what "on" means.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -145,53 +148,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let failed =
             |error: telefs_telegram::error::TgError| err(ErrorCode::Internal, error.to_string());
 
-        // Folder → channel. Recorded only once the route is saved: stopped half way, the next
-        // pass finishes the job with the channel it finds by its marker.
+        // Every item gets its turn; one that fails is reported and tried again on a later check.
+        let mut failure: Option<ErrorBody> = None;
+        let mut note = |result: Result<(), ErrorBody>| {
+            if let Err(error) = result
+                && let Some(earlier) = failure.replace(error)
+            {
+                tracing::warn!("folder mirroring: {}", earlier.message);
+            }
+        };
+
+        // Folder → channel.
         for folder in top_folders(&volume)? {
-            if state.folders.contains(&folder.id) {
-                continue;
-            }
-            let mapped = lock(&drive.rec)
-                .folder_channels
-                .values()
-                .any(|route| route.node_id == Some(folder.id));
-            if mapped {
-                state.folders.insert(folder.id);
-                self.save_mirrored(&id, &state)?;
-                continue;
-            }
-            let half_made = state
-                .adopting
-                .iter()
-                .any(|(chat, name)| folder_names(name, *chat).contains(&folder.name));
-            if half_made {
-                continue; // the channel side finishes it
-            }
-            let about = format!("telefs-folder:{id}:{}", folder.id);
-            let channel = match self.marked_channel(&state, &about).await.map_err(failed)? {
-                Some(channel) => channel,
-                None => {
-                    self.transport
-                        .create_channel(&folder.name, &about)
-                        .await
-                        .map_err(failed)?
-                        .channel
-                }
-            };
-            let dialog_id = self.transport.dialog_id(channel);
-            let route = ChannelRoute {
-                dialog_id,
-                channel,
-                node_id: Some(folder.id),
-            };
-            self.apply_folder_route(drive, &folder, &folder.name, Some(route))
-                .await?;
-            state.folders.insert(folder.id);
-            state.channels.insert(dialog_id);
-            self.save_mirrored(&id, &state)?;
+            note(self.mirror_folder(drive, &volume, &mut state, folder).await);
         }
         if !discover {
-            return Ok(());
+            return failure.map_or(Ok(()), Err);
         }
 
         // Channel → folder.
@@ -223,71 +195,182 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     state.titles.remove(&folder);
                 }
             }
-            self.save_mirrored(&id, &state)?;
+            note(self.save_mirrored(&id, &state));
         }
+        for chat in chats {
+            note(self.adopt_channel(drive, &volume, &mut state, chat).await);
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Give a new top-level folder its channel. Recorded only once the route is saved: stopped
+    /// half way, the next pass finishes the job with the channel it finds by its marker.
+    async fn mirror_folder(
+        &self,
+        drive: &Arc<Drive<T>>,
+        volume: &Volume<TelegramStorage<T>>,
+        state: &mut Mirrored,
+        folder: telefs_core::catalog::Node,
+    ) -> Result<(), ErrorBody> {
+        if state.folders.contains(&folder.id) {
+            return Ok(());
+        }
+        let (id, drive_channel) = {
+            let rec = lock(&drive.rec);
+            (rec.id.clone(), rec.channel_id)
+        };
+        let mapped = lock(&drive.rec)
+            .folder_channels
+            .values()
+            .any(|route| route.node_id == Some(folder.id));
+        if mapped {
+            state.folders.insert(folder.id);
+            return self.save_mirrored(&id, state);
+        }
+        let half_made = state
+            .adopting
+            .iter()
+            .any(|(chat, name)| folder_names(name, *chat).contains(&folder.name));
+        if half_made {
+            return Ok(()); // the channel side finishes it
+        }
+        // The same on every PC sharing the drive, so they all find the same channel.
+        let uid = volume.uid(folder.id).map_err(core_err)?;
+        let about = format!("{FOLDER_MARKER}v2:{drive_channel}:{uid}");
+        let old_about = format!("{FOLDER_MARKER}{id}:{}", folder.id);
+        let failed =
+            |error: telefs_telegram::error::TgError| err(ErrorCode::Internal, error.to_string());
+        let marked = self
+            .marked_channel(state, &folder.name, &about, &old_about)
+            .await
+            .map_err(failed)?;
+        let channel = match marked {
+            Some(channel) => channel,
+            None => {
+                self.transport
+                    .create_channel(&folder.name, &about)
+                    .await
+                    .map_err(failed)?
+                    .channel
+            }
+        };
+        let dialog_id = self.transport.dialog_id(channel);
+        let route = ChannelRoute {
+            dialog_id,
+            channel,
+            node_id: Some(folder.id),
+        };
+        self.apply_folder_route(drive, &folder, &folder.name, Some(route))
+            .await?;
+        state.folders.insert(folder.id);
+        state.channels.insert(dialog_id);
+        self.save_mirrored(&id, state)
+    }
+
+    /// Show a private channel made in Telegram as a folder.
+    async fn adopt_channel(
+        &self,
+        drive: &Arc<Drive<T>>,
+        volume: &Volume<TelegramStorage<T>>,
+        state: &mut Mirrored,
+        chat: telefs_telegram::transport::DialogInfo,
+    ) -> Result<(), ErrorBody> {
+        let Some(channel) = chat.channel else {
+            return Ok(());
+        };
+        if state.channels.contains(&chat.id) || self.channel_in_use(channel) {
+            return Ok(());
+        }
+        let (id, drive_channel) = {
+            let rec = lock(&drive.rec);
+            (rec.id.clone(), rec.channel_id)
+        };
+        let about = self
+            .transport
+            .channel_about(channel)
+            .await
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        let syncing =
+            sync_setting(&sync_file(&self.paths.drive_dir(&id))).is_some_and(|(on, _)| on);
+        let mut adopt = VolumeMarker::parse(&about).is_none(); // drive storage is not a folder
+        if let Some(marker) = about.strip_prefix(FOLDER_MARKER) {
+            let shared = marker.strip_prefix(&format!("v2:{drive_channel}:"));
+            let own_folder = match shared {
+                Some(uid) => volume.by_uid(uid).is_ok(),
+                None => marker
+                    .strip_prefix(&format!("{id}:"))
+                    .and_then(|node| node.parse().ok())
+                    .is_some_and(|node| volume.stat_id(node).is_ok()),
+            };
+            if own_folder {
+                return Ok(()); // the folder side routes it
+            }
+            // With sync on, this drive's folders arrive by sync: a folder made here from one of
+            // their channels would sync back as one more. Old markers do not name the drive.
+            if syncing && (shared.is_some() || !marker.starts_with("v2:")) {
+                adopt = false;
+            }
+        }
+        if adopt {
+            let wanted = safe_remote_file_name(&chat.title, chat.id);
+            let legacy_pending_adoption =
+                state.adopting_folders.is_none() && state.adopting.contains_key(&chat.id);
+            state.adopting_folders.get_or_insert_with(BTreeMap::new);
+            state.adopting.insert(chat.id, wanted);
+            self.save_mirrored(&id, state)?;
+            let folder = folder_for(volume, &drive.rec, state, &chat, legacy_pending_adoption)?;
+            state
+                .adopting_folders
+                .get_or_insert_with(BTreeMap::new)
+                .insert(chat.id, folder.id);
+            state.folders.insert(folder.id);
+            state.titles.insert(folder.id, folder.name.clone());
+            self.save_mirrored(&id, state)?;
+            let route = ChannelRoute {
+                dialog_id: chat.id,
+                channel,
+                node_id: Some(folder.id),
+            };
+            // until this is saved the channel stays unhandled, and is tried again
+            self.apply_folder_route(drive, &folder, &folder.name, Some(route))
+                .await?;
+            state.adopting.remove(&chat.id);
+            state
+                .adopting_folders
+                .get_or_insert_with(BTreeMap::new)
+                .remove(&chat.id);
+        }
+        state.channels.insert(chat.id);
+        self.save_mirrored(&id, state)
+    }
+
+    /// The channel already made for a folder, told by its description: by another PC sharing the
+    /// drive, or here when its route was never saved. Channels known before are read only when
+    /// they carry the folder's name.
+    async fn marked_channel(
+        &self,
+        state: &Mirrored,
+        title: &str,
+        about: &str,
+        old_about: &str,
+    ) -> Result<Option<ChannelRef>, telefs_telegram::error::TgError> {
+        let mut chats = self.transport.private_channels().await?;
+        chats.sort_by_key(|chat| chat.id); // two PCs pick the same one
         for chat in chats {
             let Some(channel) = chat.channel else {
                 continue;
             };
-            if state.channels.contains(&chat.id) || self.channel_in_use(channel) {
+            let known = state.channels.contains(&chat.id);
+            if known && chat.title != title {
                 continue;
             }
-            let about = self
-                .transport
-                .channel_about(channel)
-                .await
-                .map_err(failed)?;
-            // another PC's drive storage is not a folder
-            if VolumeMarker::parse(&about).is_none() {
-                let wanted = safe_remote_file_name(&chat.title, chat.id);
-                let legacy_pending_adoption =
-                    state.adopting_folders.is_none() && state.adopting.contains_key(&chat.id);
-                state.adopting_folders.get_or_insert_with(BTreeMap::new);
-                state.adopting.insert(chat.id, wanted);
-                self.save_mirrored(&id, &state)?;
-                let folder =
-                    folder_for(&volume, &drive.rec, &state, &chat, legacy_pending_adoption)?;
-                state
-                    .adopting_folders
-                    .get_or_insert_with(BTreeMap::new)
-                    .insert(chat.id, folder.id);
-                state.folders.insert(folder.id);
-                state.titles.insert(folder.id, folder.name.clone());
-                self.save_mirrored(&id, &state)?;
-                let route = ChannelRoute {
-                    dialog_id: chat.id,
-                    channel,
-                    node_id: Some(folder.id),
-                };
-                // until this is saved the channel stays unhandled, and is tried again
-                self.apply_folder_route(drive, &folder, &folder.name, Some(route))
-                    .await?;
-                state.adopting.remove(&chat.id);
-                state
-                    .adopting_folders
-                    .get_or_insert_with(BTreeMap::new)
-                    .remove(&chat.id);
-            }
-            state.channels.insert(chat.id);
-            self.save_mirrored(&id, &state)?;
-        }
-        Ok(())
-    }
-
-    /// A channel made for a folder whose route was never saved, told by its description.
-    async fn marked_channel(
-        &self,
-        state: &Mirrored,
-        about: &str,
-    ) -> Result<Option<ChannelRef>, telefs_telegram::error::TgError> {
-        for chat in self.transport.private_channels().await? {
-            let Some(channel) = chat.channel else {
-                continue;
-            };
-            if !state.channels.contains(&chat.id)
-                && self.transport.channel_about(channel).await? == about
-            {
-                return Ok(Some(channel));
+            match self.transport.channel_about(channel).await {
+                Ok(found) if found == about || (!known && found == old_about) => {
+                    return Ok(Some(channel));
+                }
+                // it may be the one: better no channel yet than a second one
+                Err(error) if chat.title == title => return Err(error),
+                _ => {}
             }
         }
         Ok(None)
