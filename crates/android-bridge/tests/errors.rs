@@ -27,14 +27,19 @@ fn every_core_error_has_a_stable_code_without_its_detail() {
     check(CoreError::NoSpace, "no_space", None);
     check(CoreError::ReadOnly, "read_only", None);
     check(CoreError::Integrity(PATH.into()), "integrity", None);
-    let storage = |transient| {
-        CoreError::Storage(StorageError {
-            transient,
-            message: PATH.into(),
-        })
-    };
-    check(storage(true), "storage_transient", None);
-    check(storage(false), "storage_permanent", None);
+    check(
+        CoreError::Storage(StorageError::transient(PATH)),
+        "storage_transient",
+        None,
+    );
+    check(
+        CoreError::Storage(StorageError::permanent(PATH)),
+        "storage_permanent",
+        None,
+    );
+    // A wait asked by the server is kept, rounded up to whole seconds.
+    let wait = StorageError::transient_after(PATH, Duration::from_millis(1500));
+    check(CoreError::Storage(wait), "storage_transient", Some(2));
     check(CoreError::Cancelled, "cancelled", None);
     check(CoreError::Io(std::io::Error::other(PATH)), "io", None);
     check(
