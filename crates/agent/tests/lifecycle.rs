@@ -8250,6 +8250,73 @@ async fn an_unmount_blocked_late_leaves_the_drive_reported_as_partly_unmounted()
     fx.agent.shutdown().await;
 }
 
+/// Regression: the drive kept saying its edits were not uploaded after the uploader left running by
+/// a refused unmount had sent them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partly_unmounted_drive_stops_saying_edits_are_waiting_once_they_are_uploaded() {
+    let fx = fixture_with_write_settings(
+        Timings {
+            tick: Duration::from_secs(3600),
+            ..short_stop()
+        },
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Late block", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.bin", &[7; 4096]).await;
+    let unmount = RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    let refused = fx
+        .agent
+        .handle(unmount)
+        .await
+        .expect_err("uploads are held");
+    let waiting = drive_info(&fx.agent).await;
+    assert_eq!(waiting.last_error, Some(refused.message));
+
+    release_uploads(&fx.transport);
+    eventually("the drive to say the uploads are through", || async {
+        drive_info(&fx.agent).await.last_error.as_deref()
+            == Some("Everything is uploaded. Unmount this drive again to finish.")
+    })
+    .await;
+    assert!(drive_info(&fx.agent).await.partly_unmounted);
+    fx.agent.shutdown().await;
+}
+
+/// Regression: a shutdown that cannot go through sends the drive's state, not only a notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_that_is_refused_sends_the_partly_unmounted_drive() {
+    let fx = fixture_with_write_settings(
+        Timings {
+            tick: Duration::from_secs(3600),
+            ..short_stop()
+        },
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Late block", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.bin", &[7; 4096]).await;
+
+    let mut events = fx.agent.subscribe();
+    let agent = fx.agent.clone();
+    let shutdown = tokio::spawn(async move { agent.shutdown().await });
+
+    let told = next_drive(&mut events).await;
+    assert!(told.partly_unmounted, "{told:?}");
+    assert_eq!(told.mounted_at, None);
+
+    release_uploads(&fx.transport);
+    shutdown.await.unwrap();
+}
+
 async fn drive_info(agent: &Ag) -> DriveInfo {
     match ok(agent, RequestBody::ListDrives).await {
         ResponseBody::Drives { mut drives } => drives.remove(0),

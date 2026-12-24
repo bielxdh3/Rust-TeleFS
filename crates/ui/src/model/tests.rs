@@ -2688,6 +2688,30 @@ fn the_unmounted_for_restore_toast_is_translated() {
     );
 }
 
+/// Nothing sends transfer or drive events for a partly unmounted drive, while its uploads go on.
+#[test]
+fn a_partly_unmounted_drive_is_asked_about_every_second() {
+    for (partly, asked) in [(true, true), (false, false)] {
+        let mut d = drive("d1", DriveState::Mounted);
+        d.partly_unmounted = partly;
+        let mut r = Rig::logged_in(vec![d]);
+        r.take_sent();
+        r.advance(1.0);
+        let sent = r.take_sent();
+        assert_eq!(
+            sent.iter()
+                .any(|b| matches!(b, RequestBody::Transfers { drive: None })),
+            asked,
+            "{sent:?}"
+        );
+        assert_eq!(
+            sent.iter().any(|b| matches!(b, RequestBody::ListDrives)),
+            asked,
+            "{sent:?}"
+        );
+    }
+}
+
 #[test]
 fn the_tray_offers_to_unmount_a_partly_unmounted_drive_again() {
     let mut partly = drive("d1", DriveState::Error);

@@ -1633,6 +1633,10 @@ async fn keep_uploading<T: Transport>(volume: Vol<T>, token: CancellationToken) 
     }
 }
 
+const UNSAVED_EDITS: &str = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.";
+/// What [`UNSAVED_EDITS`] turns into once the uploader of the refused stop has sent everything.
+const EDITS_UPLOADED: &str = "Everything is uploaded. Unmount this drive again to finish.";
+
 /// A preload pass runs once per this many ticks (one minute in production).
 const PREVIEW_EVERY_TICKS: u32 = 12;
 
@@ -2925,6 +2929,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         } else {
             DriveState::Stopped
         };
+        let mut last_error = run.last_error.clone().or(restore_error);
+        if run.partly_unmounted()
+            && last_error.as_deref() == Some(UNSAVED_EDITS)
+            && run
+                .volume
+                .as_ref()
+                .is_some_and(|v| matches!(v.ram_only_uploads(), Ok((0, _))))
+        {
+            last_error = Some(EDITS_UPLOADED.to_owned());
+        }
         DriveInfo {
             id: rec.id,
             name: rec.name,
@@ -2935,7 +2949,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             snapshot_daily_at: rec.snapshot_daily_at,
             last_snapshot_at_ms,
             mounted_at: run.mount_point(),
-            last_error: run.last_error.clone().or(restore_error),
+            last_error,
             partly_unmounted: run.partly_unmounted(),
         }
     }
@@ -3846,7 +3860,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     }
                 }
                 if unsaved {
-                    let message = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.".to_owned();
+                    let message = UNSAVED_EDITS.to_owned();
                     run.last_error = Some(message.clone());
                     return Stop::Blocked(message);
                 }

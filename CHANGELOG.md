@@ -5,6 +5,7 @@
 - Sync-log batches are serialized per volume, and read cursors never move backwards.
 - A refused unmount no longer stops a mounted drive from syncing.
 - A drive left partly unmounted says that syncing, backups and folder mirroring are stopped, and offers to unmount it again.
+- While a drive is partly unmounted, the window keeps its upload counts current and says when everything has been uploaded.
 - Sync keeps running while small files are sent in groups, without saving false conflict copies.
 - Disabling sync stops queued passes before they read and active passes before they publish.
 - Turning sync off, unmounting or signing out now prevents later sync messages from being sent.

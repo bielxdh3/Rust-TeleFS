@@ -916,6 +916,16 @@ impl Model {
             self.last_refresh = now;
             self.refresh();
         }
+        // No events come from a partly unmounted drive, yet its uploads may still be going on.
+        if self.window_visible
+            && self.connection == Connection::Online
+            && self.logged_in()
+            && self.drives.iter().any(|d| d.partly_unmounted)
+            && now.saturating_duration_since(self.last_refresh) >= UPLOAD_PROGRESS_EVERY
+        {
+            self.last_refresh = now;
+            self.refresh();
+        }
         if self.window_visible
             && self.page == Page::Uploads
             && now.saturating_duration_since(self.last_upload_refresh) >= UPLOAD_PROGRESS_EVERY

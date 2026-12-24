@@ -4443,6 +4443,42 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_route_of_a_partly_unmounted_drive_says_stopped_in_either_language() {
+        for (lang, state_word) in [
+            (crate::i18n::Lang::EnUs, "3 files · Stopped"),
+            (crate::i18n::Lang::PtBr, "3 arquivos · Parado"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            let mut drive = sample_drive("a", DriveState::Error);
+            drive.partly_unmounted = true;
+            state.model.drives = vec![drive];
+            state.model.folder_channels.insert(
+                "a".into(),
+                vec![FolderChannelInfo {
+                    folder: "/Archive".into(),
+                    chat_id: -1001,
+                    channel_id: 42,
+                    remote_file_count: 3,
+                    sync_state: FolderSyncState::Synced,
+                }],
+            );
+            let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+            harness.get_by_label_contains(state_word);
+        }
+    }
+
+    #[test]
+    fn the_uploads_are_through_message_of_a_partly_unmounted_drive_is_translated() {
+        let text = "Everything is uploaded. Unmount this drive again to finish.";
+        assert_eq!(
+            crate::i18n::tr_in(crate::i18n::Lang::PtBr, text),
+            "Tudo foi enviado. Desmonte este drive novamente para concluir."
+        );
+    }
+
+    #[test]
     fn a_sync_just_turned_on_says_it_is_checking_in_either_language() {
         for (lang, expected, up_to_date) in [
             (
