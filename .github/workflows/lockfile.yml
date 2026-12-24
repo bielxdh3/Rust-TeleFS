@@ -1,8 +1,8 @@
 name: lockfile
 
 # Produces an updated Cargo.lock for machines that do not run cargo: download the artifact and commit it.
-# Runs on any manifest change pushed to rust/**, because workflow_dispatch is only offered by GitHub
-# once this file is on the default branch.
+# Runs on any manifest change pushed to rust/**. By hand: gh workflow run lockfile.yml --ref <branch>
+# (the Actions page only shows a run button once this file is on the default branch).
 on:
   push:
     branches: ["rust/**"]
