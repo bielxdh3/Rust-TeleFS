@@ -8396,3 +8396,53 @@ async fn a_folder_left_half_made_for_a_channel_gets_no_channel_of_its_own() {
     assert_eq!(fx.transport.calls("create_channel"), channels);
     fx.agent.shutdown().await;
 }
+
+/// Regression: an unmount refused because a snapshot was still being saved left the sync send gate
+/// closed, so a drive that stayed mounted with sync on never sent another change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_unmount_leaves_sync_sending() {
+    let fx = fixture(short_stop(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.txt", b"before").await;
+    settled(&fx.agent, &drive.id).await;
+    eventually("the first change to be sent", || async {
+        volume.sync_pending().unwrap().is_empty() && volume.stat("/a.txt").unwrap().version > 0
+    })
+    .await;
+
+    fx.transport.close_gate("pin_message");
+    let (agent, id) = (fx.agent.clone(), drive.id.clone());
+    let snapshot =
+        tokio::spawn(async move { agent.handle(RequestBody::SnapshotNow { drive: id }).await });
+    in_flight(&fx.transport, "pin_message").await;
+    let refused = fx
+        .agent
+        .handle(RequestBody::Unmount {
+            drive: drive.id.clone(),
+        })
+        .await
+        .unwrap_err();
+    assert!(refused.message.contains("in progress"), "{refused:?}");
+    fx.transport.open_gate("pin_message");
+    snapshot.await.unwrap().unwrap();
+
+    write_file(&volume, "/b.txt", b"after").await;
+    eventually(
+        "the change made after the refused unmount to be sent",
+        || async {
+            volume.sync_pending().unwrap().is_empty() && volume.stat("/b.txt").unwrap().version > 0
+        },
+    )
+    .await;
+    fx.agent.shutdown().await;
+}

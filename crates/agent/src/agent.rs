@@ -3688,9 +3688,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             run.last_error = Some(message.clone());
             return Stop::Blocked(message);
         }
-        if let Some(gate) = &run.sync_send_gate {
-            gate.close();
-        }
         if let Some(stop) = run.remote.take() {
             stop.cancel();
         }
@@ -3702,6 +3699,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         {
             tracing::warn!("a snapshot is still being saved; still in progress");
             return Stop::InProgress;
+        }
+        // only now: a refused stop must leave the drive sending
+        if let Some(gate) = &run.sync_send_gate {
+            gate.close();
         }
         if let Some(c) = run.cancel.take() {
             c.cancel();
