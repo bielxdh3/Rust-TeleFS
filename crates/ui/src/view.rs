@@ -2167,7 +2167,11 @@ fn sync_section(
 /// Hour and minute fields; the change is sent with its button, not on every step.
 fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(u16)) {
     let pending_id = ui.scope_id().with(("daily-sync-pending", drive));
-    let mut minute_of_day: u16 = ui.data(|data| data.get_temp(pending_id)).unwrap_or(saved);
+    // an edit belongs to the time it started from: another saved time replaces it
+    let mut minute_of_day = ui
+        .data(|data| data.get_temp::<(u16, u16)>(pending_id))
+        .filter(|(from, _)| *from == saved)
+        .map_or(saved, |(_, edit)| edit);
     ui.horizontal(|ui| {
         let (mut hour, mut minute) = (minute_of_day / 60, minute_of_day % 60);
         let label = ui.label(tr("Hour"));
@@ -2183,7 +2187,7 @@ fn daily_time(ui: &mut egui::Ui, drive: &str, saved: u16, mut apply: impl FnMut(
             apply(minute_of_day);
         }
     });
-    ui.data_mut(|data| data.insert_temp(pending_id, minute_of_day));
+    ui.data_mut(|data| data.insert_temp(pending_id, (saved, minute_of_day)));
 }
 
 const SNAPSHOT_INTERVALS: [(u64, &str); 11] = [
@@ -4380,6 +4384,19 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn the_daily_time_follows_a_time_saved_elsewhere() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(crate::i18n::Lang::EnUs);
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.drives[0].snapshot_daily_at = Some(9 * 60);
+        let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness.state_mut().model.drives[0].snapshot_daily_at = Some(3 * 60);
+        harness.run_steps(4);
+        assert!(harness.query_by_label("Apply time").is_none());
     }
 
     #[test]
