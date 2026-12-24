@@ -8035,19 +8035,23 @@ async fn a_sync_pass_interrupted_by_a_toggle_is_not_reported_as_a_check() {
         // the next pass is held too, so only the interrupted one can report in between
         let (next, release_next) = fx.transport.pause_next_call("history_after");
         release.notify_one();
-        let reported = if back_on {
+        let reported: Vec<SyncStatus> = if back_on {
             next.notified().await;
-            std::iter::from_fn(|| events.try_recv().ok()).collect()
+            std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    Event::Sync(status) => Some(status),
+                    _ => None,
+                })
+                .collect()
         } else {
-            vec![events.recv().await.unwrap()]
+            // other events may come first: the arm has to see what sync itself says
+            vec![next_sync(&mut events, |_| true).await]
         };
-        for event in reported {
-            if let Event::Sync(status) = event {
-                assert!(
-                    !status.remote_check_succeeded,
-                    "back_on={back_on}: {status:?}"
-                );
-            }
+        for status in reported {
+            assert!(
+                !status.remote_check_succeeded,
+                "back_on={back_on}: {status:?}"
+            );
         }
         release_next.notify_one();
         fx.agent.shutdown().await;
@@ -8124,6 +8128,43 @@ async fn refused_unmount_then_uploads(tick: Duration, refusal: &str) {
         },
     )
     .await;
+    fx.agent.shutdown().await;
+}
+
+/// Regression: a refused unmount has already ended the drive's sync task, so turning sync on then
+/// was accepted and the card stayed on "checking" for good, with nothing syncing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_cannot_be_turned_on_while_a_refused_unmount_has_stopped_the_drive() {
+    let fx = fixture(short_stop(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let unmount = || RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    let turn_on = || RequestBody::SetDriveSync {
+        drive: drive.id.clone(),
+        enabled: true,
+    };
+    fx.mounter
+        .set_unmount_delay("X:", Duration::from_millis(1500));
+    let refused = fx.agent.handle(unmount()).await.expect_err("still held");
+    assert!(refused.message.contains("in progress"), "{refused:?}");
+
+    let answer = fx.agent.handle(turn_on()).await;
+    let refused = answer.expect_err("nothing is left to sync this drive");
+    assert!(refused.message.contains("unmount again"), "{refused:?}");
+
+    // once the unmount is through and the drive is back, sync turns on and reports
+    fx.mounter.set_unmount_delay("X:", Duration::ZERO);
+    eventually("the unmount to finish", || async {
+        fx.agent.handle(unmount()).await.is_ok()
+    })
+    .await;
+    mount(&fx.agent, &drive.id).await;
+    let mut events = fx.agent.subscribe();
+    ok(&fx.agent, turn_on()).await;
+    let told = next_sync(&mut events, |status| status.on).await;
+    assert!(told.remote_check_succeeded, "{told:?}");
     fx.agent.shutdown().await;
 }
 
