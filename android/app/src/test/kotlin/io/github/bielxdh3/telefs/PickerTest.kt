@@ -154,3 +154,8 @@ class PickerTest {
         assertEquals(0, asked)
     }
 }
+
+private var demoFiles = 0
+
+/** What the other tests queue when any file will do. */
+fun AppModel.addUpload() = addFiles { listOf(PickedFile("VID_${++demoFiles}.mp4", 310L * 1024 * 1024)) }

@@ -1,5 +1,7 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
@@ -50,6 +53,7 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
+import io.github.bielxdh3.telefs.pickedFiles
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Entry
 import io.github.bielxdh3.telefs.FileKind
@@ -129,6 +133,13 @@ fun FilesScreen(model: AppModel, state: AppState) {
     val entries = state.visible()
     val firstFile = entries.firstOrNull { !it.isFolder }?.id
     val folder = state.folder
+    val resolver = LocalContext.current.contentResolver
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            model.addFiles { pickedFiles(resolver, uris) }
+            model.select(io.github.bielxdh3.telefs.Tab.Uploads)
+        }
+    }
     if (state.deletingFolder && folder != null) {
         AlertDialog(
             onDismissRequest = model::keepFolder,
@@ -192,8 +203,8 @@ fun FilesScreen(model: AppModel, state: AppState) {
             )
             Button(
                 {
-                    model.addUpload()
-                    model.select(io.github.bielxdh3.telefs.Tab.Uploads)
+                    // The system's own picker: it grants each chosen file, so no storage permission.
+                    picker.launch(arrayOf("*/*"))
                 },
                 Modifier.heightIn(min = 48.dp),
                 shape = RoundedCornerShape(8.dp),
