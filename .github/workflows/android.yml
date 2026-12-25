@@ -60,7 +60,7 @@ jobs:
           cargo build --locked -p telefs-android-bridge
           cargo run --locked -p telefs-android-bridge --features bindgen --bin uniffi-bindgen -- generate target/debug/libtelefs_android_bridge.so --language kotlin --no-format --out-dir android/app/build/generated/uniffi
       - name: Test and assemble
-        run: gradle -p android testReleaseUnitTest lintRelease assembleRelease
+        run: gradle -p android testDebugUnitTest lintRelease assembleRelease
       - name: Check the APKs and report their sizes
         run: |
           out=android/app/build/outputs/apk/release
