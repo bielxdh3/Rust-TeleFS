@@ -333,6 +333,23 @@ fn create(
     mark(c, uid, PLACE, revision)
 }
 
+/// Note folder `uid` as published at `revision`, under `name` in the record's parent.
+fn note_folder(
+    c: &Connection,
+    uid: &str,
+    item: &Item<'_>,
+    name: &str,
+    revision: i64,
+) -> Result<()> {
+    c.execute(
+        "INSERT OR REPLACE INTO sync_nodes(uid, parent, name, dir, version, mtime, readonly, revision)
+         VALUES (?1, ?2, ?3, 1, 0, ?4, ?5, ?6)",
+        (uid, item.parent, name, item.mtime_ms, item.readonly, revision),
+    )?;
+    mark(c, uid, CONTENT, revision)?;
+    mark(c, uid, PLACE, revision)
+}
+
 /// Restore the current file version after a tombstone only when its retained parts still cover
 /// the whole file. Parts removed by remote collection cannot be reconstructed from a Move.
 fn restore_parts(c: &Connection, id: NodeId, version: u64, size: u64) -> Result<bool> {
@@ -446,30 +463,54 @@ pub(super) fn merge(
                 && record.base == 0
                 && item.dir
                 && node.dir
-                && published
-                    .as_ref()
-                    .is_none_or(|p| p.parent == node.parent && p.name == node.name)
             {
+                let untouched = match &published {
+                    Some(p) => p.parent == node.parent && p.name == node.name,
+                    None => c.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM meta_text WHERE key = ?1 AND value = ?2)",
+                        (
+                            format!("made:{uid}"),
+                            format!("{}/{}", node.parent, node.name),
+                        ),
+                        |r| r.get(0),
+                    )?,
+                };
                 let ours: Option<i64> = c.query_row(
                     "SELECT MIN(revision) FROM sync_history WHERE uid = ?1 AND kind = ?2",
                     (uid, PLACE),
                     |r| r.get(0),
                 )?;
-                let folder = folder(c, item.parent)?;
-                // shortcut: two folders moved into each other stay as each PC has them
-                if ours.is_none_or(|ours| revision < ours) && !inside(c, folder, node.id)? {
-                    let name = claim(c, folder, item.name, true, &arrival, node.id)?;
-                    c.execute(
-                        "UPDATE nodes SET parent = ?2, name = ?3, name_key = ?4 WHERE id = ?1",
-                        (node.id as i64, folder as i64, &name, name_key(&name)),
-                    )?;
-                    c.execute(
-                        "INSERT OR REPLACE INTO sync_nodes(uid, parent, name, dir, version, mtime, readonly, revision)
-                         VALUES (?1, ?2, ?3, 1, 0, ?4, ?5, ?6)",
-                        (uid, item.parent, &name, item.mtime_ms, item.readonly, revision),
-                    )?;
-                    mark(c, uid, CONTENT, revision)?;
-                    mark(c, uid, PLACE, revision)?;
+                if untouched && ours.is_none_or(|ours| revision < ours) {
+                    let folder = folder(c, item.parent)?;
+                    // shortcut: two folders moved into each other stay as each PC has them
+                    if !inside(c, folder, node.id)? {
+                        let name = claim(c, folder, item.name, true, &arrival, node.id)?;
+                        c.execute(
+                            "UPDATE nodes SET parent = ?2, name = ?3, name_key = ?4 WHERE id = ?1",
+                            (node.id as i64, folder as i64, &name, name_key(&name)),
+                        )?;
+                        note_folder(c, uid, &item, &name, revision)?;
+                        return Ok(None);
+                    }
+                }
+                // moved here before it was ever published: that is a change on top of theirs,
+                // so it goes out as a move
+                if published.is_none() && !untouched {
+                    note_folder(c, uid, &item, item.name, revision)?;
+                    return Ok(None);
+                }
+            }
+            // made on both PCs under one uid and deleted here before it was ever published: theirs
+            // is noted as published, so the deletion goes out to them
+            if here.is_none() && published.is_none() && record.base == 0 && item.dir {
+                let deleted: bool = c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM nodes WHERE uid = ?1)
+                        AND EXISTS (SELECT 1 FROM meta_text WHERE key = 'made:' || ?1)",
+                    [uid],
+                    |r| r.get(0),
+                )?;
+                if deleted {
+                    note_folder(c, uid, &item, item.name, revision)?;
                     return Ok(None);
                 }
             }

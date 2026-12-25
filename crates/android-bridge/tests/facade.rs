@@ -118,7 +118,7 @@ async fn closing_twice_is_fine_and_a_closed_file_cannot_be_used() {
 }
 
 #[tokio::test]
-async fn dropping_a_file_closes_it() {
+async fn dropping_a_written_file_without_closing_it_holds_it_back() {
     let fx = fx();
     let file = fx.drive.create_file(ROOT_ID, "a").unwrap();
     file.write_at(0, b"x".to_vec(), &Cancellation::new())
@@ -126,9 +126,10 @@ async fn dropping_a_file_closes_it() {
         .unwrap();
     let state = || fx.volume.upload_state("/a").unwrap().unwrap().state;
     assert_eq!(state(), JobState::Staged);
-    // Closing is what queues the written data for upload.
+    // Only an explicit close says the content is complete: a half copy must not be uploaded.
     drop(file);
-    assert_eq!(state(), JobState::Queued);
+    assert_eq!(state(), JobState::Unverified);
+    assert_eq!(fx.volume.unverified().unwrap().len(), 1);
 }
 
 #[test]

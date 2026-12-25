@@ -298,12 +298,15 @@ impl Queue {
         })
     }
 
-    /// Crash recovery: interrupted uploads go back to the queue. Jobs with an interrupted write
-    /// are `unverified`; after a reboot, other data written after its last fsync is unverified too.
-    /// Unflushed staged data is queued when neither condition applies.
+    /// Crash recovery: interrupted uploads go back to the queue. Jobs with an interrupted write, or
+    /// with a writer that never closed the file, are `unverified`; after a reboot, other data
+    /// written after its last fsync is unverified too. Unflushed data the application had closed
+    /// is queued when neither condition applies.
     pub fn recover(&self, rebooted: bool) -> Result<()> {
         self.db.tx(|c| {
             let staged = if rebooted { "unverified" } else { "queued" };
+            // a file its creator never closed is not an empty file
+            c.execute("UPDATE nodes SET content_lost = 1 WHERE content_lost = 2", [])?;
             if rebooted {
                 // data written after its last fsync may be damaged, whatever the job's state
                 c.execute(
@@ -323,7 +326,8 @@ impl Queue {
             )?;
             c.execute(
                 "UPDATE upload_jobs SET state = 'unverified', updated_at = ?1
-                 WHERE node IN (SELECT node FROM cache_entries WHERE dirty = 1 AND write_pending = 1)",
+                 WHERE node IN (SELECT node FROM cache_entries
+                                WHERE dirty = 1 AND (write_pending = 1 OR open_write = 1))",
                 [now_ms()],
             )?;
             Ok(())
@@ -355,7 +359,7 @@ impl Queue {
             )?;
             if n > 0 {
                 c.execute(
-                    "UPDATE cache_entries SET write_pending = 0 WHERE node = ?1",
+                    "UPDATE cache_entries SET write_pending = 0, open_write = 0 WHERE node = ?1",
                     [node as i64],
                 )?;
             }

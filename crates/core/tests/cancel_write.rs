@@ -188,3 +188,14 @@ async fn a_later_write_does_not_release_a_held_file_to_the_upload_already_runnin
     assert_eq!(fx.vol.stat("/f").unwrap().version, 0, "nothing published");
     assert_eq!(fx.vol.unverified().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn a_closed_cancellable_truncate_is_not_held_after_a_restart() {
+    let mut fx = Fx::new(1024, 1 << 20);
+    let h = fx.put_file("/f", &pattern(600)).await;
+    let token = CancellationToken::new();
+    fx.vol.truncate_cancellable(h, 100, &token).await.unwrap();
+    fx.vol.close(h).unwrap();
+    fx.reopen();
+    assert!(fx.vol.unverified().unwrap().is_empty());
+}

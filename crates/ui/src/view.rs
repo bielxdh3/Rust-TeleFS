@@ -721,7 +721,7 @@ fn error_message(ui: &mut egui::Ui, message: &str) {
         widgets::Tone::Danger,
         widgets::icon::ERROR,
         "There was a problem",
-        &short_error(message),
+        &short_error(&crate::model::localized_message(message)),
         |_| {},
     );
 }
@@ -790,7 +790,7 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                                                     ui.add_space(theme::space::L);
                                                 }
                                                 let totals = model.total_transfers();
-                                                actions.extend(crate::uploads::render(
+                                                let asked = crate::uploads::render(
                                                     ui,
                                                     &mut model.uploads,
                                                     &model.drives,
@@ -798,7 +798,24 @@ fn render_main(ui: &mut egui::Ui, model: &mut Model, actions: &mut Vec<Action>) 
                                                     totals.failed,
                                                     totals.failed_bytes,
                                                     model.prefs.write_mode,
-                                                ));
+                                                );
+                                                // Cancelling removes the file, so it asks first.
+                                                actions.extend(asked.into_iter().map(|action| {
+                                                    match action {
+                                                        Action::CancelUploadExact {
+                                                            drive,
+                                                            node,
+                                                            path,
+                                                            publication_id,
+                                                        } => Action::AskCancelUpload {
+                                                            drive,
+                                                            node,
+                                                            path,
+                                                            publication_id,
+                                                        },
+                                                        other => other,
+                                                    }
+                                                }));
                                                 ui.add_space(theme::space::XL);
                                                 transfer_cards(ui, model, actions);
                                             }
@@ -921,7 +938,9 @@ fn render_sidebar(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>, h
                                     model
                                         .agent
                                         .as_ref()
-                                        .map_or("starting".to_owned(), |a| a.agent_version.clone())
+                                        .map_or(tr("starting").into_owned(), |a| a
+                                            .agent_version
+                                            .clone())
                                 ),
                             );
                             ui.horizontal(|ui| {
@@ -1188,6 +1207,17 @@ fn unit_name(unit: RetentionUnit) -> &'static str {
     }
 }
 
+fn partly_unmounted_notice(ui: &mut egui::Ui) {
+    widgets::banner(
+        ui,
+        widgets::Tone::Warning,
+        widgets::icon::WARNING,
+        "Partly unmounted",
+        "Syncing, backups and folder mirroring are stopped. Unmount this drive again to finish, then mount it.",
+        |_| {},
+    );
+}
+
 fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut Vec<Action>) {
     let id = drive.id.clone();
     let busy = model.is_busy(&Busy::Drive(id.clone()));
@@ -1219,14 +1249,6 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                     .as_deref()
                     .unwrap_or(&drive.options.mount_point);
                 widgets::small_muted(ui, tf!("{}  ·  {}", mount, drive.options.label));
-                if let Some(error) = drive
-                    .last_error
-                    .as_deref()
-                    .or_else(|| model.card_errors.get(&id).map(String::as_str))
-                {
-                    ui.add_space(theme::space::XS);
-                    error_message(ui, error);
-                }
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if widgets::button(
@@ -1242,6 +1264,18 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                 }
             });
         });
+        if drive.partly_unmounted {
+            ui.add_space(theme::space::XS);
+            partly_unmounted_notice(ui);
+        }
+        if let Some(error) = drive
+            .last_error
+            .as_deref()
+            .or_else(|| model.card_errors.get(&id).map(String::as_str))
+        {
+            ui.add_space(theme::space::XS);
+            error_message(ui, error);
+        }
         ui.add_space(theme::space::M);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -1320,6 +1354,32 @@ fn drive_card(ui: &mut egui::Ui, drive: &DriveInfo, model: &Model, actions: &mut
                     .clicked()
                     {
                         actions.push(Action::AskUnlock(id.clone()));
+                    }
+                }
+                DriveState::Error if drive.partly_unmounted => {
+                    if widgets::button(
+                        ui,
+                        widgets::Kind::Primary,
+                        Some(widgets::icon::STOP),
+                        "Unmount",
+                        !busy,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Action::Unmount(id.clone()));
+                    }
+                    // files that did not upload may have to be copied out first
+                    if drive.mounted_at.is_some()
+                        && widgets::button(
+                            ui,
+                            widgets::Kind::Secondary,
+                            Some(widgets::icon::FOLDER_OPEN),
+                            "Open in Explorer",
+                            !busy,
+                        )
+                        .clicked()
+                    {
+                        actions.push(Action::OpenDrive(id.clone()));
                     }
                 }
                 DriveState::Stopped | DriveState::Error => {
@@ -1590,8 +1650,10 @@ fn metric_grid(ui: &mut egui::Ui, metrics: &[(&str, String)]) {
                     .show(ui, |ui| {
                         // the frame adds its margin and the 1 px border on both sides
                         ui.set_width(tile - 2.0 * (margin + 1.0));
-                        widgets::small_muted(ui, *label);
-                        widgets::title(ui, value, 15.0);
+                        ui.vertical(|ui| {
+                            widgets::small_muted(ui, *label);
+                            widgets::title(ui, value, 15.0);
+                        });
                     });
             }
         });
@@ -1869,6 +1931,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 widgets::badge(ui, drive_state_label(drive.state), drive_tone(drive.state));
             });
             ui.add_space(theme::space::S);
+            if drive.partly_unmounted {
+                partly_unmounted_notice(ui);
+                ui.add_space(theme::space::S);
+            }
             widgets::title(ui, "Automatic file list backup", 15.0);
             widgets::muted(
                 ui,
@@ -1892,6 +1958,8 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         });
                     }
                     if let Some(at) = drive.snapshot_daily_at {
+                        // Its own line: the fields do not break apart from the choices.
+                        ui.end_row();
                         daily_time(ui, id.as_str(), at, |minute| {
                             actions.push(Action::SetSnapshotInterval {
                                 drive: id.clone(),
@@ -1986,23 +2054,29 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
                 Some(routes) => {
                     for route in routes {
-                        ui.horizontal_wrapped(|ui| {
+                        ui.horizontal(|ui| {
                             let channel_name = model
                                 .available_chats
                                 .iter()
                                 .find(|chat| chat.id == route.chat_id)
                                 .map(|chat| chat.title.clone())
-                                .unwrap_or_else(|| tf!("Channel {}", route.channel_id));
-                            widgets::muted(
-                                ui,
-                                tf!(
-                                    "Folder {} · Channel {} · {} files · {}",
-                                    route.folder,
-                                    channel_name,
-                                    route.remote_file_count,
-                                    tr(folder_sync_state_label(route.sync_state))
-                                ),
+                                .unwrap_or_else(|| route.channel_id.to_string());
+                            let text = tf!(
+                                "Folder {} · Channel {} · {} files · {}",
+                                route.folder,
+                                channel_name,
+                                route.remote_file_count,
+                                tr(if drive.partly_unmounted {
+                                    "Stopped"
+                                } else {
+                                    folder_sync_state_label(route.sync_state)
+                                })
                             );
+                            // The sentence wraps in what is left, so Edit stays beside it.
+                            ui.vertical(|ui| {
+                                ui.set_max_width((ui.available_width() - 100.0).max(0.0));
+                                widgets::muted(ui, text);
+                            });
                             if widgets::button(
                                 ui,
                                 widgets::Kind::Ghost,
@@ -2377,6 +2451,8 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     *crate::settings::ZOOM_RANGE.start()..=*crate::settings::ZOOM_RANGE.end(),
                 )
                 .text(tr("Interface size"))
+                .custom_formatter(|value, _| format::localized(&format!("{value:.2}")))
+                .custom_parser(|text| text.replace(',', ".").parse().ok())
                 .suffix("×"),
             );
             if response.changed() {
@@ -3092,6 +3168,20 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             false,
                         );
                     }
+                    Dialog::CancelUpload { path, .. } => {
+                        widgets::muted(ui, tf!("Stop uploading {}?", path));
+                        ui.add_space(theme::space::S);
+                        widgets::small_muted(ui, "The file is removed from the drive and TeleFS deletes its copy of it. This cannot be undone. To stop for now, pause the upload instead.");
+                        ui.add_space(theme::space::L);
+                        ui.horizontal_wrapped(|ui| {
+                            if widgets::button(ui, widgets::Kind::Ghost, None, "Keep the file", true).clicked() {
+                                actions.push(Action::CloseDialog);
+                            }
+                            if widgets::button(ui, widgets::Kind::Danger, None, "Cancel and remove the file", true).clicked() {
+                                actions.push(Action::ConfirmCancelUpload);
+                            }
+                        });
+                    }
                     Dialog::Logout => {
                         widgets::muted(ui, "Sign out of Telegram on this agent? You will need to authenticate again before mounting drives.");
                         ui.add_space(theme::space::S);
@@ -3310,6 +3400,7 @@ fn dialog_title(dialog: &Dialog) -> &'static str {
         Dialog::Restore { .. } => "Restore from a backup?",
         Dialog::UnmountBeforeRestore { .. } => "Unmount before restore?",
         Dialog::FolderMapping { .. } => "Choose a channel for a folder",
+        Dialog::CancelUpload { .. } => "Cancel this upload?",
         Dialog::Logout => "Sign out?",
         Dialog::StopAgent { .. } => "Stop the agent?",
         Dialog::CloseHint => "Keep running in the notification area",
@@ -3331,7 +3422,7 @@ fn dialog_is_busy(dialog: &Dialog, busy: &std::collections::BTreeSet<Busy>) -> b
         Dialog::FolderMapping { drive, .. } => Busy::FolderRoute(drive.clone()),
         Dialog::Logout => Busy::Logout,
         Dialog::StopAgent { .. } => Busy::Shutdown,
-        Dialog::CloseHint => return false,
+        Dialog::CancelUpload { .. } | Dialog::CloseHint => return false,
     };
     busy.contains(&key)
 }
@@ -4212,6 +4303,7 @@ mod tests {
             last_snapshot_at_ms: None,
             mounted_at: None,
             last_error: None,
+            partly_unmounted: false,
         });
         state.model.available_chats = vec![
             ChatInfo {
@@ -4341,6 +4433,91 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("Changes still to send: 3");
         harness.get_by_label("Conflicting copies to review: 2");
+    }
+
+    #[test]
+    fn a_partly_unmounted_drive_says_what_stopped_and_offers_to_unmount_again() {
+        for (lang, title, unmount, mount) in [
+            (
+                crate::i18n::Lang::EnUs,
+                "Partly unmounted",
+                "Unmount",
+                "Mount",
+            ),
+            (
+                crate::i18n::Lang::PtBr,
+                "Parcialmente desmontado",
+                "Desmontar",
+                "Montar",
+            ),
+        ] {
+            for page in [Page::Drives, Page::Backup] {
+                let mut state = logged_in_ui();
+                state.model.page = page;
+                state.model.prefs.lang = Some(lang);
+                let mut drive = sample_drive("a", DriveState::Error);
+                drive.partly_unmounted = true;
+                state.model.drives = vec![drive];
+                let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+                // the banner names it on the card and again for screen readers
+                assert!(harness.query_all_by_label_contains(title).next().is_some());
+                if page != Page::Drives {
+                    continue;
+                }
+                assert!(
+                    harness
+                        .query_by_role_and_label(egui::accesskit::Role::Button, mount)
+                        .is_none()
+                );
+                harness
+                    .get_by_role_and_label(egui::accesskit::Role::Button, unmount)
+                    .click();
+                harness.run_steps(4);
+                assert!(
+                    harness
+                        .state()
+                        .actions
+                        .iter()
+                        .any(|action| matches!(action, Action::Unmount(id) if id == "a"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_folder_route_of_a_partly_unmounted_drive_says_stopped_in_either_language() {
+        for (lang, state_word) in [
+            (crate::i18n::Lang::EnUs, "3 files · Stopped"),
+            (crate::i18n::Lang::PtBr, "3 arquivos · Parado"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            let mut drive = sample_drive("a", DriveState::Error);
+            drive.partly_unmounted = true;
+            state.model.drives = vec![drive];
+            state.model.folder_channels.insert(
+                "a".into(),
+                vec![FolderChannelInfo {
+                    folder: "/Archive".into(),
+                    chat_id: -1001,
+                    channel_id: 42,
+                    remote_file_count: 3,
+                    sync_state: FolderSyncState::Synced,
+                }],
+            );
+            let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+            harness.get_by_label_contains(state_word);
+        }
+    }
+
+    #[test]
+    fn the_uploads_are_through_message_of_a_partly_unmounted_drive_is_translated() {
+        let text = "Everything is uploaded. Unmount this drive again to finish.";
+        assert_eq!(
+            crate::i18n::tr_in(crate::i18n::Lang::PtBr, text),
+            "Tudo foi enviado. Desmonte este drive novamente para concluir."
+        );
     }
 
     #[test]
@@ -4687,6 +4864,7 @@ mod tests {
             last_snapshot_at_ms: None,
             mounted_at: None,
             last_error: None,
+            partly_unmounted: false,
         });
         let mut harness = Harness::builder()
             .with_size(vec2(1_080.0, 1_600.0))
@@ -5056,6 +5234,7 @@ mod tests {
             last_snapshot_at_ms: None,
             mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
             last_error: None,
+            partly_unmounted: false,
         }
     }
 
@@ -5249,8 +5428,8 @@ mod tests {
         );
         let harness = harness_for(state, vec2(1_280.0, 900.0));
         harness.get_by_label_contains("Gravado no disco (estimativa)");
-        harness.get_by_label_contains("2.5 GB");
-        harness.get_by_label_contains("700.0 MB");
+        harness.get_by_label_contains("2,5 GB");
+        harness.get_by_label_contains("700,0 MB");
     }
 
     /// Rounded rectangles of the theme radius painted with `fill`.
@@ -6363,5 +6542,221 @@ mod tests {
         harness.get_by_label_contains(
             "Só este computador é afetado: o disco sai da lista e o cache local dele é apagado. Os arquivos no Telegram ficam, e você pode importar o disco de novo.",
         );
+    }
+
+    fn min_window_pt(page: Page, drives: Vec<DriveInfo>) -> Harness<'static, TestUi> {
+        let mut state = pt(logged_in_ui());
+        state.model.page = page;
+        state.model.drives = drives;
+        harness_for(state, vec2(860.0, 2_600.0))
+    }
+
+    /// Every card of the page ends on the same edge, inside the window's right gutter.
+    fn assert_cards_keep_one_right_edge(harness: &Harness<'static, TestUi>) {
+        let rights = page_card_rights(&harness.output().shapes);
+        assert!(!rights.is_empty(), "no card was painted");
+        let (min, max) = rights
+            .iter()
+            .fold((f32::MAX, 0.0_f32), |(a, b), r| (a.min(*r), b.max(*r)));
+        assert!(max - min <= 1.0, "cards differ in width: {rights:?}");
+        assert!(
+            max <= 860.0 - theme::space::M - 10.0,
+            "a card reaches the window edge: {rights:?}"
+        );
+    }
+
+    /// Right edges of the page's own cards: those starting at the leftmost card edge (banners
+    /// inside a card share the card radius but start further in).
+    fn page_card_rights(shapes: &[egui::epaint::ClippedShape]) -> Vec<f32> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<egui::Rect>) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                egui::epaint::Shape::Rect(r)
+                    if r.corner_radius == egui::CornerRadius::same(theme::CARD_RADIUS)
+                        && r.rect.width() > 300.0 =>
+                {
+                    out.push(r.rect);
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        let left = out.iter().map(|r| r.left()).fold(f32::MAX, f32::min);
+        out.iter()
+            .filter(|r| r.left() <= left + 1.0)
+            .map(|r| r.right())
+            .collect()
+    }
+
+    fn troubled_drives() -> Vec<DriveInfo> {
+        let mut partly = sample_drive("b", DriveState::Error);
+        partly.partly_unmounted = true;
+        let mut daily = sample_drive("c", DriveState::Mounted);
+        daily.snapshot_daily_at = Some(540);
+        vec![sample_drive("a", DriveState::Mounted), partly, daily]
+    }
+
+    #[test]
+    fn a_warning_does_not_widen_the_drive_cards() {
+        assert_cards_keep_one_right_edge(&min_window_pt(Page::Drives, troubled_drives()));
+    }
+
+    #[test]
+    fn the_daily_time_row_does_not_widen_the_backup_cards() {
+        assert_cards_keep_one_right_edge(&min_window_pt(Page::Backup, troubled_drives()));
+    }
+
+    #[test]
+    fn the_transfer_cards_fit_the_minimum_window_in_portuguese() {
+        let harness = min_window_pt(Page::Uploads, vec![sample_drive("a", DriveState::Mounted)]);
+        assert_cards_keep_one_right_edge(&harness);
+    }
+
+    #[test]
+    fn the_sidebar_is_translated_before_the_agent_answers() {
+        let harness = harness_for(pt(logged_in_ui()), vec2(1_160.0, 780.0));
+        harness.get_by_label("Agente iniciando");
+        harness.get_by_label("ESPAÇO DE TRABALHO");
+    }
+
+    fn folder_route_harness(width: f32) -> Harness<'static, TestUi> {
+        let mut state = pt(logged_in_ui());
+        state.model.page = Page::Backup;
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.folder_channels.insert(
+            "a".into(),
+            vec![FolderChannelInfo {
+                folder: "/Videos from the 2025 summer trip".into(),
+                chat_id: 5,
+                channel_id: 102,
+                remote_file_count: 86,
+                sync_state: FolderSyncState::Syncing,
+            }],
+        );
+        harness_for(state, vec2(width, 2_000.0))
+    }
+
+    #[test]
+    fn an_unloaded_channel_is_named_once() {
+        let harness = folder_route_harness(1_160.0);
+        harness.get_by_label_contains("· Canal 102 ·");
+        assert_eq!(
+            harness.query_all_by_label_contains("Canal Canal").count(),
+            0
+        );
+    }
+
+    #[test]
+    fn a_long_folder_name_keeps_edit_beside_its_route() {
+        for width in [860.0, 1_160.0] {
+            let harness = folder_route_harness(width);
+            let text = harness
+                .get_by_label_contains("/Videos from the 2025")
+                .rect();
+            let edit = harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "Editar")
+                .rect();
+            assert!(
+                edit.left() >= text.right() && edit.center().y < text.bottom(),
+                "{width}: Edit left its row: {text:?} {edit:?}"
+            );
+            assert!(edit.right() <= width, "{width}: {edit:?}");
+        }
+    }
+
+    #[test]
+    fn the_interface_scale_uses_a_decimal_comma_in_portuguese() {
+        let mut state = pt(logged_in_ui());
+        state.model.page = Page::Settings;
+        let harness = harness_for(state, vec2(1_160.0, 2_000.0));
+        assert!(
+            harness.query_all_by_value("1,00×").count() > 0,
+            "the scale is not written with a comma"
+        );
+    }
+
+    fn cancel_dialog_harness(lang: Lang) -> Harness<'static, TestUi> {
+        let mut state = logged_in_ui();
+        state.model.prefs.lang = Some(lang);
+        state.model.page = Page::Uploads;
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.uploads.files.insert(
+            ("a".into(), 7),
+            telefs_ipc::protocol::UploadFileProgress {
+                node: 7,
+                publication_id: [3; 16],
+                path: "/notes.txt".into(),
+                name: "notes.txt".into(),
+                size: 1_000,
+                part_size_bytes: 1_000,
+                total_parts: 1,
+                confirmed_parts: 0,
+                in_flight_parts: 1,
+                started_at_ms: Some(0),
+                finished_at_ms: None,
+                bytes_sent: 0,
+                state: telefs_ipc::protocol::UploadFileState::Sending,
+                retries: 0,
+            },
+        );
+        harness_for(state, vec2(1_160.0, 1_600.0))
+    }
+
+    fn click(harness: &mut Harness<'static, TestUi>, label: &str) {
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::Button, label)
+            .click();
+        harness.run_steps(6);
+    }
+
+    fn cancel_requested(harness: &mut Harness<'static, TestUi>) -> bool {
+        harness
+            .state_mut()
+            .model
+            .take_requests()
+            .iter()
+            .any(|(_, request)| {
+                matches!(
+                    request,
+                    telefs_ipc::protocol::RequestBody::CancelUploadExact { node: 7, .. }
+                )
+            })
+    }
+
+    #[test]
+    fn cancelling_an_upload_asks_first_because_the_file_leaves_the_drive() {
+        for (lang, cancel, title, keep, confirm, progress) in [
+            (
+                Lang::EnUs,
+                "Cancel upload",
+                "Cancel this upload?",
+                "Keep the file",
+                "Cancel and remove the file",
+                "Cancelling...",
+            ),
+            (
+                Lang::PtBr,
+                "Cancelar envio",
+                "Cancelar este envio?",
+                "Manter o arquivo",
+                "Cancelar e remover o arquivo",
+                "Cancelando...",
+            ),
+        ] {
+            let mut harness = cancel_dialog_harness(lang);
+            click(&mut harness, cancel);
+            assert!(!cancel_requested(&mut harness), "{lang:?}: sent unasked");
+            harness.get_by_label(title);
+            click(&mut harness, keep);
+            assert!(!cancel_requested(&mut harness), "{lang:?}: sent on keep");
+            assert_eq!(harness.query_all_by_label(title).count(), 0);
+
+            click(&mut harness, cancel);
+            click(&mut harness, confirm);
+            assert!(cancel_requested(&mut harness), "{lang:?}: not sent");
+            let button = harness.get_by_role_and_label(egui::accesskit::Role::Button, progress);
+            assert!(button.accesskit_node().is_disabled(), "{lang:?}");
+        }
     }
 }

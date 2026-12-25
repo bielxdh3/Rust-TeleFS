@@ -860,6 +860,10 @@ pub struct DriveInfo {
     /// Mount point actually in use while mounted (`*:` resolves to a letter).
     pub mounted_at: Option<String>,
     pub last_error: Option<String>,
+    /// An unmount was refused or is unfinished: the drive's background work (sync, backups,
+    /// folder mirroring) has stopped, and unmounting again is what finishes it.
+    #[serde(default)]
+    pub partly_unmounted: bool,
 }
 
 /// Login state. The QR url carries a login token: it is a `Secret`.
@@ -1526,6 +1530,7 @@ mod wire_tests {
             last_snapshot_at_ms: Some(1_700_000_000_000),
             mounted_at: Some("X:".into()),
             last_error: None,
+            partly_unmounted: false,
         }
     }
 

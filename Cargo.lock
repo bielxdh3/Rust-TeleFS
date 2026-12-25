@@ -4439,6 +4439,7 @@ dependencies = [
 name = "telefs-sparse"
 version = "1.2.0"
 dependencies = [
+ "libc",
  "telefs-core",
  "tempfile",
  "tokio",

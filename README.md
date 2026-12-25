@@ -28,6 +28,13 @@
 
 ## Highlights in 1.2.0
 
+### Keep a drive in step between your PCs
+
+- Turn on sync for a drive and both PCs see each other's changes. It is off by default and switched on per drive. Turn it on first on the PC that has the files, then on the other one; both need version 1.2.0 or later.
+- A new or changed file reaches the other PC after Telegram confirms its upload.
+- When both PCs change the same file, both versions are kept, and the conflicting copy carries the name of the PC it came from. A change also wins over a deletion, so the edited file stays.
+- The drive card shows changes left to send, conflicting copies to review, and when changes from other PCs could not be checked.
+
 ### Follow and control uploads
 
 - See queued, uploading, retrying, confirmed, and failed items in the Transfers view.
@@ -44,6 +51,7 @@
 
 - Set both age and size limits for the read cache, or choose no size limit while reserving free disk space.
 - Copy files inside a drive without uploading the same remote parts again. Later edits to each copy remain independent.
+- Optionally group small files into one upload. This is experimental, off by default, and applies from the next drive mount.
 - Schedule a daily catalog backup and restore the latest saved catalog when needed.
 
 ### Check updates and keep working
@@ -85,7 +93,7 @@ An upload remains pending until Telegram confirms it. The background agent can k
 
 - Optional client-side encryption protects file content before it is uploaded.
 - Imported Telegram chats are selected by you and are read-only in TeleFS.
-- Catalog backups can restore a drive on another PC. They are snapshots, not continuous multi-PC synchronization.
+- Catalog backups can restore a drive on another PC. They are point-in-time snapshots; to keep two PCs in step, turn on sync for the drive.
 - Telegram storage remains subject to Telegram's account limits and terms. TeleFS is not a backup service; keep another copy of irreplaceable files.
 
 ## License and affiliation

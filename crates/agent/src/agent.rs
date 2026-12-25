@@ -636,6 +636,27 @@ impl<T: Transport> Drive<T> {
     }
 }
 
+/// The only way a drive's routes are installed (after `Drive::new`): they are read from the record
+/// and installed under its lock, so a copy that a later change replaced is never put back.
+/// `storage` is the mounted one, or the one being mounted, and needs `run` held.
+fn install_routes<T: Transport>(drive: &Drive<T>, storage: Option<&TelegramStorage<T>>) {
+    let rec = lock(&drive.rec);
+    *lock(&drive.routing) = RemoteRouting {
+        folder_channels: rec.folder_channels.clone(),
+        known_channels: rec.known_channels.clone(),
+    };
+    if let Some(storage) = storage {
+        storage.configure_routes(&rec.folder_channels, &rec.known_channels);
+    }
+}
+
+/// Install a route change: at once for the folder views, and in the storage once `run` is free.
+async fn apply_routes<T: Transport>(drive: &Drive<T>) {
+    install_routes(drive, None);
+    let run = drive.run.lock().await;
+    install_routes(drive, run.storage.as_ref());
+}
+
 /// Everything one snapshot publication needs.
 #[derive(Clone, Copy)]
 enum SyncPassState {
@@ -1498,6 +1519,14 @@ fn write_mode_gap() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only: the next save on this thread runs this step and then fails, so a test can
+    /// change the records while the change being saved can still be rolled back.
+    static FAILING_SAVE: std::cell::RefCell<Option<Box<dyn FnOnce() -> ErrorBody>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
     ErrorBody::new(code, m)
 }
@@ -1633,6 +1662,10 @@ async fn keep_uploading<T: Transport>(volume: Vol<T>, token: CancellationToken) 
     }
 }
 
+const UNSAVED_EDITS: &str = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.";
+/// What [`UNSAVED_EDITS`] turns into once the uploader of the refused stop has sent everything.
+const EDITS_UPLOADED: &str = "Everything is uploaded. Unmount this drive again to finish.";
+
 /// A preload pass runs once per this many ticks (one minute in production).
 const PREVIEW_EVERY_TICKS: u32 = 12;
 
@@ -1752,6 +1785,12 @@ impl<T: Transport> Running<T> {
     /// Mounted, or still unmounting.
     fn active(&self) -> bool {
         self.mount.is_some() || self.unmounting.is_some()
+    }
+
+    /// A stop was refused or is unfinished after it ended the background work: nothing syncs,
+    /// backs up or mirrors until another unmount finishes it.
+    fn partly_unmounted(&self) -> bool {
+        self.volume.is_some() && self.cancel.is_none()
     }
 
     fn mount_point(&self) -> Option<String> {
@@ -2307,6 +2346,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 
     fn save(&self) -> Result<(), ErrorBody> {
+        #[cfg(test)]
+        if let Some(step) = FAILING_SAVE.with(|step| step.borrow_mut().take()) {
+            return Err(step());
+        }
         let _persist = lock(&self.persist);
         let recs: Vec<DriveRecord> = lock(&self.drives)
             .values()
@@ -2585,7 +2628,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             break (run, gate);
         };
         // A stop that was refused halfway has ended the sync task: nothing would sync or report.
-        if enabled && run.volume.is_some() && run.cancel.is_none() {
+        if enabled && run.partly_unmounted() {
             return Err(err(
                 ErrorCode::Conflict,
                 "the drive is partly unmounted; unmount again, mount it, then turn sync on",
@@ -2806,6 +2849,34 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         name: &str,
         selected: Option<ChannelRoute>,
     ) -> Result<(), ErrorBody> {
+        self.change_folder_route(drive, node, name, None, selected)
+            .await
+            .map(drop)
+    }
+
+    /// Route a folder only if its route is still `expected` (`None`: it has none). For routes
+    /// decided before an await, which must not undo what the person did meanwhile.
+    async fn replace_folder_route(
+        &self,
+        drive: &Arc<Drive<T>>,
+        node: &telefs_core::catalog::Node,
+        name: &str,
+        expected: Option<ChannelRoute>,
+        route: ChannelRoute,
+    ) -> Result<bool, ErrorBody> {
+        self.change_folder_route(drive, node, name, Some(expected), Some(route))
+            .await
+    }
+
+    /// `false` if `expected` was given and the folder's route is no longer that one.
+    async fn change_folder_route(
+        &self,
+        drive: &Arc<Drive<T>>,
+        node: &telefs_core::catalog::Node,
+        name: &str,
+        expected: Option<Option<ChannelRoute>>,
+        selected: Option<ChannelRoute>,
+    ) -> Result<bool, ErrorBody> {
         // Older routing data has no node_id: the folder name identifies those routes.
         let key = telefs_core::path::name_key(name);
         let of_folder = |existing: &str, route: &ChannelRoute| {
@@ -2815,13 +2886,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // still removes it. It names the folder by node, which a rename does not change.
         let view = format!("{FOLDER_VIEW}{}", node.id);
         let mut cleanup = None;
+        // what this call adds, so a failed save undoes only that
+        let mut added_view = false;
+        let mut added_channel = None;
         let previous = {
             let mut rec = lock(&drive.rec);
-            let previous = (
-                rec.folder_channels.clone(),
-                rec.known_channels.clone(),
-                rec.pending_remote_view_removals.clone(),
-            );
+            // checked under the same lock as the change
+            if let Some(expected) = expected {
+                let current = rec
+                    .folder_channels
+                    .iter()
+                    .filter(|(existing, route)| of_folder(existing, route))
+                    .map(|(_, route)| (route.dialog_id, route.channel));
+                if !current.eq(expected.map(|route| (route.dialog_id, route.channel))) {
+                    return Ok(false);
+                }
+            }
+            let previous = rec.folder_channels.clone();
             let route_changed = rec.folder_channels.iter().any(|(existing, old)| {
                 of_folder(existing, old)
                     && selected.is_none_or(|new| {
@@ -2831,8 +2912,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             if route_changed {
                 if !rec.pending_remote_view_removals.contains(&view) {
                     rec.pending_remote_view_removals.push(view.clone());
+                    added_view = true;
                 }
-                cleanup = Some(view);
+                cleanup = Some(view.clone());
             }
             rec.folder_channels
                 .retain(|existing, route| !of_folder(existing, route));
@@ -2840,19 +2922,53 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 rec.folder_channels.insert(name.to_owned(), route);
                 if !rec.known_channels.contains(&route.channel) {
                     rec.known_channels.push(route.channel);
+                    added_channel = Some(route.channel);
                 }
             }
             previous
         };
         if let Err(e) = self.save() {
-            let mut rec = lock(&drive.rec);
-            rec.folder_channels = previous.0;
-            rec.known_channels = previous.1;
-            rec.pending_remote_view_removals = previous.2;
+            {
+                let mut rec = lock(&drive.rec);
+                // a route changed again meanwhile belongs to that later change
+                let ours = rec
+                    .folder_channels
+                    .iter()
+                    .filter(|(existing, route)| of_folder(existing, route))
+                    .map(|(_, route)| (route.dialog_id, route.channel))
+                    .eq(selected.map(|route| (route.dialog_id, route.channel)));
+                if ours {
+                    rec.folder_channels
+                        .retain(|existing, route| !of_folder(existing, route));
+                    rec.folder_channels.extend(
+                        previous
+                            .into_iter()
+                            .filter(|(existing, route)| of_folder(existing, route)),
+                    );
+                    if added_view {
+                        rec.pending_remote_view_removals
+                            .retain(|pending| pending != &view);
+                    }
+                }
+                // one entry only: keeping the channel meanwhile added its own
+                if let Some(channel) = added_channel
+                    && let Some(at) = rec
+                        .known_channels
+                        .iter()
+                        .position(|known| *known == channel)
+                    && (rec.known_channels[at + 1..].contains(&channel)
+                        || !rec.folder_channels.values().any(|r| r.channel == channel))
+                {
+                    rec.known_channels.remove(at);
+                }
+            }
+            // a save made meanwhile may have written the change that failed
+            if let Err(again) = self.save() {
+                tracing::warn!("saving the rolled back route failed: {}", again.message);
+            }
             return Err(e);
         }
         let old_routes: Vec<_> = previous
-            .0
             .iter()
             .filter(|(existing, route)| of_folder(existing, route))
             .collect();
@@ -2872,17 +2988,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 );
             }
         }
-        {
-            let rec = lock(&drive.rec);
-            *lock(&drive.routing) = RemoteRouting {
-                folder_channels: rec.folder_channels.clone(),
-                known_channels: rec.known_channels.clone(),
-            };
-        }
-        if let Some(storage) = drive.run.lock().await.storage.clone() {
-            let routing = lock(&drive.routing).clone();
-            storage.configure_routes(&routing.folder_channels, &routing.known_channels);
-        }
+        apply_routes(drive).await;
         self.configure_imported_dialogs().await;
         if let Some(view) = cleanup
             && let Some(volume) = drive.run.lock().await.volume.clone()
@@ -2895,7 +3001,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             self.save()?;
         }
         self.notify_remote_views_changed();
-        Ok(())
+        Ok(true)
     }
 
     fn emit(&self, e: Event) {
@@ -2919,6 +3025,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         } else {
             DriveState::Stopped
         };
+        let mut last_error = run.last_error.clone().or(restore_error);
+        if run.partly_unmounted()
+            && last_error.as_deref() == Some(UNSAVED_EDITS)
+            && run
+                .volume
+                .as_ref()
+                .is_some_and(|v| matches!(v.ram_only_uploads(), Ok((0, _))))
+        {
+            last_error = Some(EDITS_UPLOADED.to_owned());
+        }
         DriveInfo {
             id: rec.id,
             name: rec.name,
@@ -2929,7 +3045,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             snapshot_daily_at: rec.snapshot_daily_at,
             last_snapshot_at_ms,
             mounted_at: run.mount_point(),
-            last_error: run.last_error.clone().or(restore_error),
+            last_error,
+            partly_unmounted: run.partly_unmounted(),
         }
     }
 
@@ -2997,6 +3114,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if run.removed {
             return Err(err(ErrorCode::NotFound, "no such drive"));
         }
+        // settings and routes may have changed while the locks were awaited
+        rec = lock(&d.rec).clone();
         // A stop that timed out may also leave the drive mounted with its tasks already told to
         // end (the token is taken): that drive would upload nothing.
         if run.unmounting.is_some() || (run.mount.is_some() && run.cancel.is_none()) {
@@ -3059,7 +3178,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             },
             storage_cancel.clone(),
         );
-        storage.configure_routes(&rec.folder_channels, &rec.known_channels);
+        install_routes(d, Some(&storage));
         let mut imported_dialogs: Vec<_> = lock(&self.imported_chats).keys().copied().collect();
         imported_dialogs.extend(rec.folder_channels.values().map(|route| route.dialog_id));
         storage.configure_dialog_views(&imported_dialogs);
@@ -3097,11 +3216,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Ok((_, routing, restored_head_id)) => {
                     let bytes = std::fs::read(&staged)
                         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-                    rec.folder_channels = routing.folder_channels.clone();
-                    rec.known_channels = routing.known_channels.clone();
-                    storage.configure_routes(&rec.folder_channels, &rec.known_channels);
-                    *lock(&d.rec) = rec.clone();
-                    *lock(&d.routing) = routing;
+                    {
+                        let mut current = lock(&d.rec);
+                        current.folder_channels = routing.folder_channels;
+                        current.known_channels = routing.known_channels;
+                        rec = current.clone();
+                    }
+                    install_routes(d, Some(&storage));
                     save_snapshot_cursor(
                         &self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
                         &SnapshotCursor {
@@ -3145,15 +3266,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .values()
                 .map(imported_chat_root)
                 .collect();
-            let (kept, due): (Vec<_>, Vec<_>) =
-                std::mem::take(&mut rec.pending_remote_view_removals)
-                    .into_iter()
-                    .partition(|view| listed.contains(view));
+            let due: Vec<_> = rec
+                .pending_remote_view_removals
+                .iter()
+                .filter(|view| !listed.contains(*view))
+                .cloned()
+                .collect();
             for view in &due {
                 remove_pending_view(&volume, view).map_err(core_err)?;
             }
-            rec.pending_remote_view_removals = kept;
-            *lock(&d.rec) = rec.clone();
+            // only what was removed: the record may have changed while the volume opened
+            lock(&d.rec)
+                .pending_remote_view_removals
+                .retain(|view| !due.contains(view));
             self.save()?;
         }
         // before anything can process deletions: parts retained snapshots reference must stay
@@ -3546,6 +3671,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 continue;
                             }
                         };
+                        // sync must not rename the folder between reading its path and writing
+                        // the view there, or the old name comes back as a second folder
+                        let drive_sync = tokio::select! {
+                            biased;
+                            () = c.cancelled() => return,
+                            guard = vol.sync_lock() => guard,
+                        };
                         let _sync_guard = tokio::select! {
                             biased;
                             () = c.cancelled() => return,
@@ -3570,45 +3702,45 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         }
                         // Only routing without a node_id is identified by name: a deleted
                         // folder's route must not move to a new folder that reuses it.
-                        let folder_path = match route.node_id {
-                            Some(node_id) => path_for_node(&vol, node_id),
-                            None => {
-                                let path = format!("/{folder}");
-                                vol.stat(&path)
-                                    .is_ok_and(|node| {
-                                        node.kind == telefs_core::catalog::NodeKind::Dir
-                                    })
-                                    .then_some(path)
+                        let folder_node = match route.node_id {
+                            Some(node_id) => Some(node_id),
+                            None => vol.stat(&format!("/{folder}")).ok().map(|node| node.id),
+                        };
+                        let Some(folder_node) = folder_node else {
+                            set_folder_view_status(
+                                &statuses,
+                                status_key,
+                                FolderSyncState::Error,
+                                None,
+                            );
+                            continue;
+                        };
+                        // by node: the person may rename the folder while this runs
+                        let current_name = match vol.replace_readonly_remote_view(
+                            folder_node,
+                            "Telegram",
+                            &tree.0,
+                            &tree.1,
+                        ) {
+                            Ok(name) => name,
+                            Err(error) => {
+                                set_folder_view_status(
+                                    &statuses,
+                                    status_key,
+                                    FolderSyncState::Error,
+                                    None,
+                                );
+                                tracing::warn!("folder channel {folder} on {id_s}: {error}");
+                                continue;
                             }
                         };
-                        let Some(folder_path) = folder_path else {
-                            set_folder_view_status(
-                                &statuses,
-                                status_key,
-                                FolderSyncState::Error,
-                                None,
-                            );
-                            continue;
-                        };
-                        let root = format!("{folder_path}/Telegram");
-                        if let Err(error) = apply_remote_tree(&vol, &root, &tree.0, &tree.1) {
-                            set_folder_view_status(
-                                &statuses,
-                                status_key,
-                                FolderSyncState::Error,
-                                None,
-                            );
-                            tracing::warn!("folder channel {folder} on {id_s}: {error}");
-                            continue;
-                        }
                         set_folder_view_status(
                             &statuses,
                             status_key,
                             FolderSyncState::Synced,
                             Some(tree.1.len() as u64),
                         );
-                        let current_name =
-                            folder_path.rsplit('/').next().unwrap_or(&folder).to_owned();
+                        drop(drive_sync);
                         if let Some(node_id) = route.node_id {
                             let key = (node_id, route.dialog_id);
                             // a channel mirrored into a folder keeps its own title until the
@@ -3839,7 +3971,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     }
                 }
                 if unsaved {
-                    let message = "Edits that are not uploaded yet exist only in memory. Keep TeleFS open until they are uploaded, then retry unmount.".to_owned();
+                    let message = UNSAVED_EDITS.to_owned();
                     run.last_error = Some(message.clone());
                     return Stop::Blocked(message);
                 }
@@ -3906,7 +4038,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     async fn stop_all_drives(&self, action: &str) -> Result<(), ErrorBody> {
         let all: Vec<_> = lock(&self.drives).values().cloned().collect();
         for drive in all {
-            match Self::stop_drive(&drive, self.timings.shutdown_timeout).await {
+            let stop = Self::stop_drive(&drive, self.timings.shutdown_timeout).await;
+            if !matches!(stop, Stop::Done { .. }) {
+                self.emit_drive(&drive).await;
+            }
+            match stop {
                 Stop::Done { .. } => {}
                 Stop::InProgress => {
                     return Err(err(
@@ -3956,7 +4092,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             Stop::Done { .. } => break None,
                             Stop::InProgress => tokio::time::sleep(Duration::from_millis(10)).await,
                             Stop::Blocked(message) => {
-                                break Some((lock(&d.rec).id.clone(), message));
+                                break Some((d.clone(), message));
                             }
                         }
                     }
@@ -3972,8 +4108,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             // Unsaved edits keep the agent alive, and the user must be able to act on them.
             self.reset_auth_cancellation();
             self.request_gate.reopen();
-            for (id, message) in blocked {
+            for (d, message) in blocked {
+                let id = lock(&d.rec).id.clone();
                 if told.insert(id.clone()) {
+                    self.emit_drive(&d).await;
                     tracing::error!("{message}; keeping the agent alive and retrying");
                     self.emit(Event::Notice {
                         drive: Some(id),
@@ -4757,12 +4895,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // Persist the routes from the same snapshot as the staged catalog before exposing the
         // restored catalog to the next mount. The on-disk journal makes this pair recoverable if
         // the process stops before installation completes.
-        let mut restored_rec = rec.clone();
-        restored_rec.folder_channels = routing.folder_channels.clone();
-        restored_rec.known_channels = routing.known_channels.clone();
-        *lock(&d.rec) = restored_rec;
+        // only the routes: other settings may change meanwhile
+        let set_routes = |folders: &BTreeMap<String, ChannelRoute>, known: &[ChannelRef]| {
+            let mut current = lock(&d.rec);
+            current.folder_channels = folders.clone();
+            current.known_channels = known.to_vec();
+        };
+        set_routes(&routing.folder_channels, &routing.known_channels);
         if let Err(e) = self.save() {
-            *lock(&d.rec) = rec;
+            set_routes(&rec.folder_channels, &rec.known_channels);
             return Err(err(
                 ErrorCode::Internal,
                 format!(
@@ -4773,7 +4914,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let installed = install_catalog(&root, &pending_catalog);
         if let Err(e) = installed {
-            *lock(&d.rec) = rec.clone();
+            set_routes(&rec.folder_channels, &rec.known_channels);
             if let Err(rollback) = self.save() {
                 return Err(err(
                     ErrorCode::Internal,
@@ -4799,7 +4940,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 format!("could not install the restored catalog (the current one is kept): {e}"),
             ));
         }
-        *lock(&d.routing) = routing;
+        install_routes(&d, None);
         save_snapshot_cursor(
             &self.paths.drive_dir(id).join("snapshot-state.json"),
             &SnapshotCursor {

@@ -143,11 +143,19 @@ impl<S: RemoteStorage> Volume<S> {
                 return Err(CoreError::AlreadyExists);
             }
             Ok(n) => (n, false),
-            Err(CoreError::NotFound) => (self.inner.catalog.create(parent.id, &name)?, true),
+            Err(CoreError::NotFound) => (
+                self.inner.catalog.create_incomplete(parent.id, &name)?,
+                true,
+            ),
             Err(e) => return Err(e),
         };
         let id = node.id;
-        let result = self.import_into(id, &file, &stamp, opts).await;
+        let mut result = self.import_into(id, &file, &stamp, opts).await;
+        // an empty file publishes no parts; any other one lost its marker with its publication,
+        // so nothing that can fail comes after it
+        if created && stamp.len == 0 {
+            result = result.and_then(|report| self.content_complete(id).map(|()| report));
+        }
         if result.is_err() {
             self.abandon_import(id);
             if created {
@@ -378,6 +386,10 @@ impl<S: RemoteStorage> Volume<S> {
                 ),
             )?;
             crate::catalog::set_size_tx(c, id, size)?;
+            c.execute(
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 2",
+                [id as i64],
+            )?;
             publish(c, id, node.version, size, nparts as u32)
         })?;
         drop(st);

@@ -2613,3 +2613,50 @@ fn pause_all_is_not_offered_once_every_file_is_already_pausing() {
     let harness = harness_with(1_280.0, state);
     assert!(harness.query_by_label("Pause all").is_none());
 }
+
+#[test]
+fn the_stacked_file_list_shows_several_rows() {
+    let mut state = sample_state();
+    for node in 8..14 {
+        let mut upload = file(UploadFileState::Queued);
+        upload.node = node;
+        state.files.insert(("d1".into(), node), upload);
+    }
+    let harness = harness_with(600.0, state);
+    let row = harness
+        .query_all_by_label("notes.txt")
+        .find(|node| node.accesskit_node().role() == Role::Button)
+        .expect("a file row")
+        .rect();
+    let cards = card_rects(&harness);
+    let list = cards
+        .iter()
+        .find(|card| card.contains_rect(row))
+        .expect("the file card");
+    assert!(
+        list.height() >= 4.0 * row.height(),
+        "barely any row is visible: card {list:?}, row {row:?}"
+    );
+}
+
+#[test]
+fn a_long_file_name_uses_the_width_of_the_details_panel() {
+    let name = "holiday-2026-beach-and-mountains-full-length-final-cut.mp4";
+    let mut state = sample_state();
+    state.files.get_mut(&("d1".into(), 7)).unwrap().name = name.into();
+    let harness = harness_with(900.0, state);
+    let widest = harness
+        .query_all_by_label(name)
+        .filter(|node| node.accesskit_node().role() == Role::Label)
+        .map(|node| node.rect().width())
+        .fold(0.0_f32, f32::max);
+    assert!(widest > 300.0, "the name is cut early: {widest}");
+}
+
+#[test]
+fn sizes_use_one_decimal_mark_per_language() {
+    crate::i18n::set_lang(Lang::PtBr);
+    assert_eq!(crate::format::bytes(52_000_000_000), "52,0 GB");
+    crate::i18n::set_lang(Lang::EnUs);
+    assert_eq!(crate::format::bytes(52_000_000_000), "52.0 GB");
+}
