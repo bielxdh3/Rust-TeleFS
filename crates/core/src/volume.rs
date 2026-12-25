@@ -1063,13 +1063,13 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.catalog.by_uid(uid)
     }
 
-    /// Attributes by node id, for callers that keep ids instead of paths.
     /// Whether `id` has no content to read yet: it is still being written or imported, or what
     /// it was to hold was lost before it was ever published.
     pub fn is_incomplete(&self, id: NodeId) -> Result<bool> {
         self.inner.catalog.is_incomplete(id)
     }
 
+    /// Attributes by node id, for callers that keep ids instead of paths.
     pub fn stat_id(&self, id: NodeId) -> Result<Node> {
         self.inner.catalog.get(id)
     }
