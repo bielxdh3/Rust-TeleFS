@@ -57,7 +57,6 @@
     <string name="status_queued">Na fila</string>
     <string name="status_uploading">Enviando</string>
     <string name="status_paused">Pausado</string>
-    <string name="status_failed">Falhou</string>
     <string name="status_done">Concluído</string>
     <string name="status_waiting">Esperando conexão</string>
     <string name="to_folder">para %1$s</string>
@@ -116,6 +115,11 @@
     <string name="type_sheet">Planilha</string>
     <string name="type_video">Vídeo</string>
     <string name="type_other">Arquivo</string>
+    <string name="failed_access">Falhou: o app perdeu acesso ao arquivo.</string>
+    <string name="remove">Remover</string>
+    <string name="retry_named">Tentar enviar %1$s de novo</string>
+    <string name="remove_named">Remover %1$s da lista</string>
+    <string name="demo_lose_access">Simular perda de acesso a um arquivo</string>
     <plurals name="items">
         <item quantity="one">%1$d item</item>
         <item quantity="many">%1$d itens</item>

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,11 +49,16 @@ import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Entry
+import io.github.bielxdh3.telefs.FileKind
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.fileKind
 import io.github.bielxdh3.telefs.formatSize
 import io.github.bielxdh3.telefs.itemsQuantity
+import io.github.bielxdh3.telefs.monthLabel
+import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
+import java.util.Locale
 
 @Composable
 fun OfflineBanner(offline: Boolean) {
@@ -169,7 +176,9 @@ fun FilesScreen(model: AppModel, state: AppState) {
                     Note(stringResource(text), if (state.query.isNotBlank()) Icons.search else Icons.folder)
                 }
             }
-            items(entries, key = Entry::id) { entry ->
+            if (state.photoGrid) {
+                photos(model, state, locale)
+            } else items(entries, key = Entry::id) { entry ->
                 // Folders come first, so the first file starts the files section.
                 if (entry.id == firstFile) {
                     Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -230,6 +239,41 @@ fun FilesScreen(model: AppModel, state: AppState) {
                 Spacer(Modifier.width(8.dp))
                 Text(stringResource(R.string.upload))
             }
+        }
+    }
+}
+
+/** Month headings over rows of three square tiles. */
+private fun LazyListScope.photos(model: AppModel, state: AppState, locale: Locale) {
+    for ((month, photos) in state.photoMonths()) {
+        item(key = month.toString()) { Section(monthLabel(month, locale, LocalDate.now().year)) }
+        items(photos.chunked(COLUMNS), key = { it.first().id }) { row ->
+            Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                for (photo in row) PhotoTile(photo, state.offline, Modifier.weight(1f)) { model.openFile(photo.id) }
+                repeat(COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    }
+}
+
+private const val COLUMNS = 3
+
+/** TalkBack reads the file's name, and offline whether it can be opened. */
+@Composable
+private fun PhotoTile(photo: Entry, offline: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    var label = photo.name
+    if (offline) label += ", " + stringResource(if (photo.onPhone) R.string.on_phone else R.string.cloud_only)
+    Box(
+        modifier.aspectRatio(1f)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (fileKind(photo.name) == FileKind.Image) {
+            Picture(photo.id, Modifier.fillMaxSize())
+        } else {
+            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant))
+            Icon(Icons.play, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

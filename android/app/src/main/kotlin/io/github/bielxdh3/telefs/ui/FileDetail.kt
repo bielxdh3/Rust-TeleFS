@@ -55,7 +55,7 @@ import java.time.format.FormatStyle
 
 /** An invented, flat landscape standing in for a photo's own thumbnail. */
 @Composable
-private fun Picture(id: Int, modifier: Modifier) {
+fun Picture(id: Int, modifier: Modifier) {
     val (sky, hill, ground) = when (id % 3) {
         0 -> Triple(Color(0xFFD8D6CF), Color(0xFF9AA3A0), Color(0xFF65767A))
         1 -> Triple(Color(0xFFCDD3D2), Color(0xFF8F998D), Color(0xFF56624F))

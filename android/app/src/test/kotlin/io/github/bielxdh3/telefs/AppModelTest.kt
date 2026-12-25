@@ -242,7 +242,7 @@ class AppModelTest {
         fake.fail(fake.uploads().single().id)
         model.tick()
         assertEquals(UploadStatus.Failed, upload().status)
-        model.togglePause(upload().id)
+        model.retryUpload(upload().id)
         assertEquals(UploadStatus.Queued, upload().status)
     }
 

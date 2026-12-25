@@ -3,6 +3,8 @@ package io.github.bielxdh3.telefs
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import io.github.bielxdh3.telefs.upload.UploadExecutor
 import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.delay
 import uniffi.telefs_android_bridge.UploadState
@@ -95,13 +97,24 @@ data class AppState(
 
     val qrExpired get() = qrAge >= QR_SECONDS
 
-    /** The upload shown large: the first one not finished, a failed one only when nothing else is left. */
-    val current
-        get() = uploads.find { it.status != UploadStatus.Done && it.status != UploadStatus.Failed }
-            ?: uploads.find { it.status == UploadStatus.Failed }
+    /** The upload the queue is on; a paused one holds the queue. */
+    val current get() = uploads.find { it.status != UploadStatus.Done && it.status != UploadStatus.Failed }
 
     /** The upload whose cancellation is waiting for a yes. */
     val cancelling get() = uploads.find { it.id == cancelId && it.status != UploadStatus.Done }
+
+    /** A folder holding only pictures and videos, at least one of them a picture. */
+    val photoGrid: Boolean
+        get() {
+            if (folderId == null) return false
+            val inside = entries.filter { it.parent == folderId }
+            val kinds = inside.map { if (it.isFolder) FileKind.Other else fileKind(it.name) }
+            return FileKind.Image in kinds && kinds.all { it == FileKind.Image || it == FileKind.Video }
+        }
+
+    /** What the grid shows, newest first whatever the list is sorted by. */
+    fun photoMonths(): List<Pair<YearMonth, List<Entry>>> =
+        visible().sortedByDescending { it.modified }.groupBy { YearMonth.from(it.modified) }.toList()
 
     /** Folders first; the search only looks in the current folder. */
     fun visible(): List<Entry> {
@@ -344,13 +357,13 @@ class AppModel(
         if (new != state) set(new)
     }
 
-    /** Pauses a running upload; resumes a paused or failed one. */
+    /** Pauses a running upload or resumes a paused one; a failed one has its own retry. */
     fun togglePause(id: Int) {
         val job = job(id) ?: return
         when (job.state) {
             UploadState.QUEUED, UploadState.SENDING -> executor.pause(job)
-            UploadState.PAUSED, UploadState.PAUSING, UploadState.FAILED -> executor.resume(job)
-            UploadState.CONFIRMED, UploadState.UNVERIFIED -> return
+            UploadState.PAUSED, UploadState.PAUSING -> executor.resume(job)
+            UploadState.FAILED, UploadState.CONFIRMED, UploadState.UNVERIFIED -> return
         }
         refresh()
         onUploadAction(false)
@@ -377,12 +390,40 @@ class AppModel(
         onUploadAction(false)
     }
 
+    /** Demo: the app can no longer read the file it is sending, or the next one if none is queued. */
+    fun loseAccess() {
+        val fake = executor as? FakeUploadExecutor ?: return
+        if (state.current == null) addUpload()
+        val id = state.current?.id ?: return
+        fake.fail(job(id)?.id ?: return)
+        refresh()
+        set(state.copy(tab = Tab.Uploads, cancelId = state.cancelling?.id?.takeIf { it != id }))
+        onUploadAction(false)
+    }
+
+    private fun failed(id: Int) = state.uploads.find { it.id == id && it.status == UploadStatus.Failed }
+
+    fun retryUpload(id: Int) {
+        if (failed(id) == null) return
+        executor.resume(job(id) ?: return)
+        refresh()
+        onUploadAction(false)
+    }
+
+    /** Nothing of a failed upload is on the drive, so it goes without asking. */
+    fun removeUpload(id: Int) = cancel(listOfNotNull(failed(id)))
+
     /** Once a second: ages the QR code and looks at what the service has done. */
     fun tick() {
         if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
         if (state.screen == Screen.Main) refresh()
     }
 }
+
+/** "December", or "December 2026" when that is not this year. */
+fun monthLabel(month: YearMonth, locale: Locale, thisYear: Int): String =
+    DateTimeFormatter.ofPattern(if (month.year == thisYear) "LLLL" else "LLLL yyyy", locale).format(month)
+        .replaceFirstChar { it.titlecase(locale) }
 
 /** The plural quantity for a folder's item count: zero reads as many. */
 fun itemsQuantity(count: Int) = if (count == 0) 2 else count
