@@ -44,6 +44,7 @@
     <string name="sort_newest">Newest</string>
     <string name="sort_name">Name</string>
     <string name="sorted_by">Sorted by: %1$s</string>
+    <string name="change_order">Change order</string>
     <string name="search_empty">Nothing by that name.</string>
     <string name="folder_empty">Empty folder.</string>
     <string name="drive_empty">Your drive is empty. Tap Upload.</string>

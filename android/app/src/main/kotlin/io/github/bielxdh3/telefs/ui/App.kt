@@ -10,16 +10,18 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -30,7 +32,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.MainActivity
@@ -88,7 +96,9 @@ private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (Stri
                 unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Column {
+            val bar = MaterialTheme.colorScheme.onSurface
+            // With the keyboard open the space goes to what is being typed about.
+            if (!keyboardOpen()) Column {
                 HorizontalDivider()
                 NavigationBar {
                     for (tab in Tab.entries) {
@@ -100,8 +110,13 @@ private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (Stri
                         NavigationBarItem(
                             selected = state.tab == tab,
                             onClick = { model.select(tab) },
-                            icon = { Icon(icon, null) },
-                            label = { Text(stringResource(label)) },
+                            // A bar and bold text, so the selected tab does not rest on colour alone.
+                            icon = { Icon(icon, null, if (state.tab == tab) Modifier.drawBehind {
+                                drawRect(bar, Offset(0f, -4.dp.toPx()), Size(size.width, 3.dp.toPx()))
+                            } else Modifier) },
+                            label = {
+                                Text(stringResource(label), fontWeight = if (state.tab == tab) FontWeight.Bold else null)
+                            },
                             colors = colors,
                         )
                     }
@@ -118,3 +133,6 @@ private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (Stri
         }
     }
 }
+
+@Composable
+fun keyboardOpen() = WindowInsets.ime.getBottom(LocalDensity.current) > 0
