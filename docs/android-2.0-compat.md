@@ -2,7 +2,7 @@
 
 **Status:** source and manifest audit, written before the Android app existed. The findings below that changed since are summarised here; `docs/android-2.0.md` records what was run on a phone.
 
-**Since the audit:** `android/` and `crates/android-bridge` exist, with `minSdk` 29 and both ARM ABIs. `.github/workflows/android.yml` builds the APKs with NDK 30.0.16248370 (`rust.yml` still uses the runner's latest NDK). There is still no Keystore-backed `SecretStore`, `DocumentsProvider` or SAF integration, the bridge applies `DeviceResourceProfile` when it opens a drive in Rust (not yet reachable from Kotlin), and the API 29 emulator tests have not been run. File and line references below are as of the audit.
+**Since the audit:** `android/` and `crates/android-bridge` exist, with `minSdk` 29 and both ARM ABIs. `.github/workflows/android.yml` builds the APKs with NDK 30.0.16248370 (`rust.yml` still uses the runner's latest NDK). There is still no Keystore-backed `SecretStore` or `DocumentsProvider`; the app uses the system picker and share sheet over fake data only, the bridge applies `DeviceResourceProfile` when it opens a drive in Rust (not yet reachable from Kotlin), and the API 29 emulator tests have not been run. File and line references below are as of the audit.
 
 ## Target and audit boundary
 
@@ -67,7 +67,7 @@ Android 2.0 compatibility is ready only when all of these are evidenced:
 4. The Android app uses an explicit memory profile suitable for 2 GiB devices and preserves dirty data under memory pressure and process death.
 5. The test report names the emulator and F101 configurations and explicitly says that no physical A02 was tested.
 
-This audit does not close overall 2.0 readiness. `DocumentsProvider`/SAF integration, the Keystore-backed secret store and the connection of the app to a real drive are still separate implementation and validation gates.
+This audit does not close overall 2.0 readiness. The `DocumentsProvider`, real file transfer through the system picker, the Keystore-backed secret store and the connection of the app to a real drive are still separate implementation and validation gates.
 
 ## References
 
