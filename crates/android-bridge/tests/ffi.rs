@@ -90,3 +90,17 @@ async fn uploads_are_listed_and_controlled_through_the_exported_objects() {
     assert!(drive.cancel_upload(upload.id, publication).unwrap());
     assert!(drive.uploads(0).unwrap().is_empty());
 }
+
+#[test]
+fn a_folder_tree_is_deleted_through_the_exported_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let drive = drive(dir.path());
+    let top = drive.mkdir(ROOT_ID, "top".into()).unwrap();
+    drive.mkdir(top.id, "inner".into()).unwrap();
+
+    let cancel = Cancellation::new();
+    cancel.cancel();
+    assert_eq!(code(drive.delete_tree(top.id, cancel)), "cancelled");
+    drive.delete_tree(top.id, Cancellation::new()).unwrap();
+    assert_eq!(code(drive.stat(top.id)), "not_found");
+}

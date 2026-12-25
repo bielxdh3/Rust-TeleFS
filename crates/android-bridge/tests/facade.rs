@@ -168,3 +168,84 @@ fn a_write_blocked_drive_refuses_changes() {
     );
     assert_eq!(code(fx.drive.delete(folder.id)), ErrorCode::ReadOnly);
 }
+
+#[tokio::test]
+async fn deleting_a_folder_tree_takes_pending_uploads_and_open_files_with_it() {
+    let fx = fx();
+    let top = fx.drive.mkdir(ROOT_ID, "top").unwrap();
+    let sub = fx.drive.mkdir(top.id, "sub").unwrap();
+    fx.drive.mkdir(sub.id, "empty").unwrap();
+    let keep = fx.drive.mkdir(ROOT_ID, "keep").unwrap();
+
+    let queued = fx.drive.create_file(sub.id, "queued").unwrap();
+    queued
+        .write_at(0, b"x".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
+    queued.close().unwrap();
+    let open = fx.drive.create_file(top.id, "open").unwrap();
+    open.write_at(0, b"y".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
+
+    fx.drive.delete_tree(top.id, &Cancellation::new()).unwrap();
+
+    for id in [top.id, sub.id] {
+        assert_eq!(code(fx.drive.stat(id)), ErrorCode::NotFound);
+    }
+    let left = fx.drive.list_children(ROOT_ID, 0, 10).unwrap();
+    assert_eq!(left, [keep]);
+    assert!(fx.drive.uploads(0).unwrap().is_empty());
+    assert_eq!(code(open.stat()), ErrorCode::NotFound);
+    assert!(
+        open.write_at(0, b"z".to_vec(), &Cancellation::new())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn a_cancelled_folder_delete_removes_nothing_and_the_root_is_never_deleted() {
+    let fx = fx();
+    let top = fx.drive.mkdir(ROOT_ID, "top").unwrap();
+    let inner = fx.drive.mkdir(top.id, "inner").unwrap();
+
+    let cancel = Cancellation::new();
+    cancel.cancel();
+    assert_eq!(
+        code(fx.drive.delete_tree(top.id, &cancel)),
+        ErrorCode::Cancelled
+    );
+    assert_eq!(
+        code(fx.drive.delete_tree(ROOT_ID, &Cancellation::new())),
+        ErrorCode::InvalidMove
+    );
+    assert!(fx.drive.stat(inner.id).is_ok());
+}
+
+#[test]
+fn a_folder_delete_stops_at_what_cannot_be_deleted_and_keeps_the_rest() {
+    let fx = fx();
+    let top = fx.drive.mkdir(ROOT_ID, "top").unwrap();
+    let first = fx.drive.mkdir(top.id, "a").unwrap();
+    let last = fx.drive.mkdir(top.id, "z").unwrap();
+    // A read-only view of remote files cannot be changed, as on the PC.
+    fx.volume
+        .replace_readonly_remote_view(top.id, "view", &[], &[])
+        .unwrap();
+
+    assert_eq!(
+        code(fx.drive.delete_tree(top.id, &Cancellation::new())),
+        ErrorCode::InvalidMove
+    );
+    assert_eq!(code(fx.drive.stat(first.id)), ErrorCode::NotFound);
+    assert!(fx.drive.stat(last.id).is_ok());
+    let names: Vec<String> = fx
+        .drive
+        .list_children(top.id, 0, 10)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.name)
+        .collect();
+    assert_eq!(names, ["view", "z"]);
+}

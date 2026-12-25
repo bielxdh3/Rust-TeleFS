@@ -146,6 +146,7 @@ trait DriveOps: Send + Sync {
     fn mkdir(&self, parent: u64, name: &str) -> Result<Node>;
     fn rename(&self, id: u64, new_parent: u64, new_name: &str) -> Result<Node>;
     fn delete(&self, id: u64) -> Result<()>;
+    fn delete_tree(&self, id: u64, cancel: &runtime::Cancellation) -> Result<()>;
     fn open(&self, id: u64) -> Result<Arc<OpenFile>>;
     fn create_file(&self, parent: u64, name: &str) -> Result<Arc<OpenFile>>;
     fn uploads(&self, day_start_ms: i64) -> Result<Vec<Upload>>;
@@ -175,6 +176,10 @@ impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
 
     fn delete(&self, id: u64) -> Result<()> {
         Ok(self.delete(id)?)
+    }
+
+    fn delete_tree(&self, id: u64, cancel: &runtime::Cancellation) -> Result<()> {
+        Ok(self.delete_tree(id, cancel)?)
     }
 
     fn open(&self, id: u64) -> Result<Arc<OpenFile>> {
@@ -241,6 +246,12 @@ impl Drive {
     /// Delete a file or an empty folder.
     pub fn delete(&self, id: u64) -> Result<()> {
         self.0.delete(id)
+    }
+
+    /// Delete a folder with everything in it: ask the user first. It stops at the first failure or
+    /// cancellation, leaving what it had not deleted yet.
+    pub fn delete_tree(&self, id: u64, cancel: Arc<Cancellation>) -> Result<()> {
+        self.0.delete_tree(id, &cancel.0)
     }
 
     pub fn open(&self, id: u64) -> Result<Arc<OpenFile>> {
