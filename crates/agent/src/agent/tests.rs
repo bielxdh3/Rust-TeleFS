@@ -803,3 +803,94 @@ async fn a_failed_catalog_restore_does_not_let_anyone_else_save_its_routes() {
         assert!(record.known_channels.contains(&spare));
     }
 }
+
+/// A drive whose last snapshot routes `docs`, and whose route the person removed since.
+async fn routed_since_the_snapshot() -> Routed {
+    let fx = Routed::new().await;
+    fx.choose().await.unwrap();
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+    let volume = fx.drive.run.lock().await.volume.clone().unwrap();
+    volume.mkdir("/kept").unwrap();
+    fx.agent.snapshot_now("d1").await.unwrap();
+    drop(volume);
+    fx.agent
+        .handle(RequestBody::Unmount { drive: "d1".into() })
+        .await
+        .unwrap();
+    fx.agent
+        .apply_folder_route(&fx.drive, &fx.folder, "docs", None)
+        .await
+        .unwrap();
+    fx
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_catalog_restore_that_could_not_save_its_routes_is_not_left_to_be_applied() {
+    let fx = routed_since_the_snapshot().await;
+    FAILING_SAVE.with(|step| {
+        *step.borrow_mut() = Some(Box::new(|| err(ErrorCode::Internal, "save failed")));
+    });
+    assert!(fx.agent.restore_catalog("d1").await.is_err());
+
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    assert!(!pending_restore_path(&root).exists());
+    assert!(!pending_catalog_path(&root).exists());
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_catalog_install_keeps_a_route_chosen_while_it_ran() {
+    let fx = routed_since_the_snapshot().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    // the current catalog cannot be set aside, so installing the restored one fails
+    std::fs::create_dir_all(root.join("catalog.db.before-restore").join("in the way")).unwrap();
+
+    let other = ChannelRoute {
+        dialog_id: fx.agent.transport.dialog_id(fx.spare),
+        channel: fx.spare,
+        node_id: Some(fx.folder.id),
+    };
+    let (agent, drive, folder) = (fx.agent.clone(), fx.drive.clone(), fx.folder.clone());
+    let choosing_drive = fx.drive.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let later = Arc::new(Mutex::new(None));
+    let choosing = later.clone();
+    BEFORE_INSTALL.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || {
+            // if a change can be saved now, it is made now; if not, as soon as it can be
+            let free = agent.persist.try_lock().is_ok();
+            let choice = std::thread::spawn(move || {
+                runtime.block_on(agent.apply_folder_route(&drive, &folder, "docs", Some(other)))
+            });
+            if free {
+                // saved at once; installing it in the storage waits for the restore
+                while !choice.is_finished()
+                    && lock(&choosing_drive.rec)
+                        .folder_channels
+                        .get("docs")
+                        .is_none_or(|route| route.channel != other.channel)
+                {
+                    std::thread::yield_now();
+                }
+            }
+            *lock(&choosing) = Some(choice);
+        }));
+    });
+    assert!(fx.agent.restore_catalog("d1").await.is_err());
+    let choice = lock(&later).take().unwrap();
+    tokio::task::spawn_blocking(move || choice.join().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
+        assert_eq!(
+            record
+                .folder_channels
+                .get("docs")
+                .map(|route| route.channel),
+            Some(fx.spare)
+        );
+    }
+}

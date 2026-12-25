@@ -1527,6 +1527,14 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only: runs once on this thread between a catalog restore saving its routes and
+    /// installing its catalog.
+    static BEFORE_INSTALL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
     ErrorBody::new(code, m)
 }
@@ -2366,7 +2374,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         change: impl Fn(&mut DriveRecord) -> Option<R>,
     ) -> Result<Option<R>, ErrorBody> {
         Self::failing_save()?;
-        let _persist = lock(&self.persist);
+        self.change_routes_held(&lock(&self.persist), drive, change)
+    }
+
+    /// [`Self::change_routes`] for a caller that keeps `persist` over several steps.
+    fn change_routes_held<R>(
+        &self,
+        _persist: &std::sync::MutexGuard<'_, ()>,
+        drive: &Drive<T>,
+        change: impl Fn(&mut DriveRecord) -> Option<R>,
+    ) -> Result<Option<R>, ErrorBody> {
         let mut next = lock(&drive.rec).clone();
         if change(&mut next).is_none() {
             return Ok(None);
@@ -4828,8 +4845,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&staged);
             })?;
-        // settings may have changed while the lock was free
-        let rec = lock(&d.rec).clone();
         let (_, routing, restored_head_id) =
             restored.map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
 
@@ -4884,26 +4899,66 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // Persist the routes from the same snapshot as the staged catalog before exposing the
         // restored catalog to the next mount. The on-disk journal makes this pair recoverable if
         // the process stops before installation completes.
-        // only the routes: other settings may change meanwhile
-        let set_routes = |folders: &BTreeMap<String, ChannelRoute>, known: &[ChannelRef]| {
-            self.change_routes(&d, |current| {
+        // only the routes: other settings may change meanwhile. Answers with the ones replaced.
+        let set_routes = |persist: &std::sync::MutexGuard<'_, ()>,
+                          folders: &BTreeMap<String, ChannelRoute>,
+                          known: &[ChannelRef]| {
+            self.change_routes_held(persist, &d, |current| {
+                let replaced = (
+                    current.folder_channels.clone(),
+                    current.known_channels.clone(),
+                );
                 current.folder_channels = folders.clone();
                 current.known_channels = known.to_vec();
-                Some(())
+                Some(replaced)
             })
         };
-        if let Err(e) = set_routes(&routing.folder_channels, &routing.known_channels) {
-            return Err(err(
-                ErrorCode::Internal,
-                format!(
-                    "could not persist routes for catalog restore: {}",
-                    e.message
-                ),
-            ));
+        let writable = Self::failing_save();
+        // Held until the journal is settled: no route change can be saved in between, to be
+        // undone by the rollback below or by the journal. Nothing from here on awaits.
+        let persist = lock(&self.persist);
+        // A journal left behind would apply, after a restart, a restore reported as failed.
+        // Without a catalog it is what keeps the next mount from starting an empty one.
+        let discard_journal = || {
+            if root.join("catalog.db").exists() {
+                discard_pending_restore(&root)
+            } else {
+                Ok(())
+            }
+        };
+        let replaced = writable
+            .and_then(|()| set_routes(&persist, &routing.folder_channels, &routing.known_channels));
+        let replaced = match replaced {
+            Ok(replaced) => replaced,
+            Err(e) => {
+                if let Err(cleanup) = discard_journal() {
+                    return Err(err(
+                        ErrorCode::Internal,
+                        format!(
+                            "could not persist routes for catalog restore ({}); could not clear its recovery journal ({cleanup})",
+                            e.message
+                        ),
+                    ));
+                }
+                let _ = std::fs::remove_file(&staged);
+                return Err(err(
+                    ErrorCode::Internal,
+                    format!(
+                        "could not persist routes for catalog restore: {}",
+                        e.message
+                    ),
+                ));
+            }
+        };
+        #[cfg(test)]
+        if let Some(step) = BEFORE_INSTALL.with(|step| step.borrow_mut().take()) {
+            step();
         }
         let installed = install_catalog(&root, &pending_catalog);
         if let Err(e) = installed {
-            if let Err(rollback) = set_routes(&rec.folder_channels, &rec.known_channels) {
+            if let Some((folders, known)) = &replaced
+                && let Err(rollback) = set_routes(&persist, folders, known)
+            {
                 return Err(err(
                     ErrorCode::Internal,
                     format!(
@@ -4912,9 +4967,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     ),
                 ));
             }
-            if root.join("catalog.db").exists()
-                && let Err(cleanup) = discard_pending_restore(&root)
-            {
+            if let Err(cleanup) = discard_journal() {
                 return Err(err(
                     ErrorCode::Internal,
                     format!(
@@ -4949,6 +5002,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 format!("catalog restored, but its recovery journal could not be cleared: {e}"),
             )
         })?;
+        drop(persist);
         *lock(&d.restore_error) = None;
         let _ = std::fs::remove_file(&staged);
         let _ = std::fs::remove_dir_all(root.join("cache")); // cache files belonged to the old catalog
