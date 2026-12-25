@@ -58,12 +58,12 @@ private val COUNTRIES = listOf(
 @Composable
 fun SignInScreen(model: AppModel, state: AppState) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
+        val roomy = maxHeight >= 500.dp
         // At least as tall as the screen, so a weighted spacer can push the action down.
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            val roomy = maxHeight >= 500.dp
             when (state.screen) {
                 Screen.Qr -> {
                     Logo()
