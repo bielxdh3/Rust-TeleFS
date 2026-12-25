@@ -11,6 +11,8 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,6 +20,7 @@ import io.github.bielxdh3.telefs.ui.App
 import io.github.bielxdh3.telefs.upload.UploadHost
 import io.github.bielxdh3.telefs.upload.UploadService
 import io.github.bielxdh3.telefs.upload.askForUploadNotifications
+import java.io.File
 import java.io.IOException
 import java.util.Locale
 
@@ -32,6 +35,9 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         set(value) {
             saved[SAVING] = value
         }
+
+    /** A finished copy waiting for the app to be on screen, where Android lets it open the share sheet. */
+    var ready: File? = null
 
     // One thread, so that what the screen asks of the queue happens in the order it was asked.
     val model = AppModel(
@@ -85,14 +91,31 @@ class MainActivity : ComponentActivity() {
                 viewModel.model.saving(file.id) { throw IOException("No app can create documents") }
             }
         }
-        viewModel.model.onShareReady = { sendCopy(this, it) }
+        viewModel.model.onShareReady = {
+            viewModel.ready = it
+            handOut()
+        }
+        lifecycle.addObserver(LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_START) handOut() })
         val app = applicationContext
         viewModel.model.onShare = { file ->
             viewModel.model.sharing(file) { shareCopy(app, file.id, file.name) }
         }
-        viewModel.model.onSignOut = { deleteShares(app, 0) }
+        viewModel.model.onSignOut = {
+            viewModel.ready = null
+            deleteShares(app, 0)
+        }
         deleteShares(app, SHARE_KEPT_MS)
         setContent { App(viewModel.model, viewModel.state) }
+    }
+
+    private fun handOut() {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        val copy = viewModel.ready ?: return
+        viewModel.ready = null
+        if (!copy.exists()) return
+        // The hour the receiver has starts now.
+        copy.parentFile?.setLastModified(System.currentTimeMillis())
+        sendCopy(this, copy)
     }
 
     override fun onStart() {
