@@ -32,7 +32,7 @@ jobs:
       - name: Install WinFsp
         run: choco install winfsp -y --no-progress
       # Test temp files go to the runner's work drive (D:), never C:.
-      - run: cargo test --workspace --no-fail-fast
+      - run: cargo test --workspace
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
@@ -59,7 +59,7 @@ jobs:
       # The Linux side of the platform code (the same one Android uses); `gates` only runs Windows.
       - run: cargo test --locked -p telefs-sparse
       # The bridge ships on Android only: run its Unix paths (pipes, descriptors) here.
-      - run: cargo test --locked --no-fail-fast -p telefs-android-bridge
+      - run: cargo test --locked -p telefs-android-bridge
       # The NDK ships with the runner image; bundled SQLite and zstd need its C compiler.
       # API 29 is the oldest supported Android version.
       - name: Point Cargo at the NDK

@@ -589,13 +589,48 @@ impl Catalog {
     /// Like [`Catalog::create`], for a file whose content is still to come: it is marked in the
     /// same transaction, so neither a sync pass nor a crash ever sees it as an empty file.
     pub(crate) fn create_incomplete(&self, parent: NodeId, name: &str) -> Result<Node> {
+        self.create_marked(parent, name, 2)
+    }
+
+    /// [`Catalog::create_incomplete`] for a file an import is about to send. The import cannot
+    /// go on after its process ends, so such a node is removed when the volume opens again.
+    pub(crate) fn create_import_placeholder(&self, parent: NodeId, name: &str) -> Result<Node> {
+        self.create_marked(parent, name, 4)
+    }
+
+    fn create_marked(&self, parent: NodeId, name: &str, content_lost: u8) -> Result<Node> {
         self.db.tx(|c| {
             let node = create(c, parent, name)?;
             c.execute(
-                "UPDATE nodes SET content_lost = 2 WHERE id = ?1",
-                [node.id as i64],
+                "UPDATE nodes SET content_lost = ?2 WHERE id = ?1",
+                (node.id as i64, content_lost),
             )?;
             Ok(node)
+        })
+    }
+
+    /// Placeholders of imports that never published.
+    pub(crate) fn import_placeholders(&self) -> Result<Vec<NodeId>> {
+        self.db.with(|c| {
+            let mut query = c.prepare(
+                "SELECT id FROM nodes WHERE content_lost = 4 AND version = 0 AND deleted = 0",
+            )?;
+            let ids = query.query_map([], |row| row.get::<_, i64>(0))?;
+            Ok(ids
+                .map(|id| id.map(|id| id as u64))
+                .collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// Whether the content of `id` never arrived: it is being created or imported, or was lost.
+    pub(crate) fn is_incomplete(&self, id: NodeId) -> Result<bool> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM nodes
+                               WHERE id = ?1 AND content_lost <> 0 AND version = 0)",
+                [id as i64],
+                |row| row.get(0),
+            )?)
         })
     }
 

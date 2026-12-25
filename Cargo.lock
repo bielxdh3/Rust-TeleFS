@@ -4373,6 +4373,7 @@ dependencies = [
 name = "telefs-android-bridge"
 version = "1.2.0"
 dependencies = [
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

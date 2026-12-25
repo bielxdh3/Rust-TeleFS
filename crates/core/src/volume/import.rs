@@ -150,7 +150,9 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Ok(n) => (n, false),
             Err(CoreError::NotFound) => (
-                self.inner.catalog.create_incomplete(parent.id, &name)?,
+                self.inner
+                    .catalog
+                    .create_import_placeholder(parent.id, &name)?,
                 true,
             ),
             Err(e) => return Err(e),
@@ -188,7 +190,10 @@ impl<S: RemoteStorage> Volume<S> {
                 "cannot create a child in a read-only directory",
             ));
         }
-        let node = self.inner.catalog.create_incomplete(parent.id, name)?;
+        let node = self
+            .inner
+            .catalog
+            .create_import_placeholder(parent.id, name)?;
         self.import_node(node.id, true, &file, &stamp, opts).await?;
         self.inner.catalog.get(node.id)
     }
@@ -258,6 +263,15 @@ impl<S: RemoteStorage> Volume<S> {
         Ok(total)
     }
 
+    /// Remove the placeholders of imports that were killed with their process (their staged
+    /// parts were already retired when the volume opened).
+    pub(super) fn drop_dead_imports(&self) -> Result<()> {
+        for id in self.inner.catalog.import_placeholders()? {
+            self.inner.catalog.delete(id)?;
+        }
+        Ok(())
+    }
+
     /// Whatever an import left staged for `id` is garbage: nothing was published.
     fn abandon_import(&self, id: NodeId) {
         let _ = self.inner.db.tx(|c| {
@@ -278,6 +292,8 @@ impl<S: RemoteStorage> Volume<S> {
         stamp: &Stamp,
         opts: &ImportOptions,
     ) -> Result<ImportReport> {
+        // cancelled when the file is deleted or replaced; taken first, so neither is missed
+        let gone = self.node_cancel(id);
         let upload_lock = self.upload_lock(id);
         let _uploading = upload_lock.lock().await;
         let guard = self.guard(id);
@@ -357,6 +373,11 @@ impl<S: RemoteStorage> Volume<S> {
                     tasks.abort_all();
                     while tasks.join_next().await.is_some() {}
                     return Err(CoreError::Cancelled);
+                }
+                () = gone.cancelled() => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    return Err(CoreError::NotFound);
                 }
                 done = tasks.join_next() => done,
             };
@@ -439,7 +460,7 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             crate::catalog::set_size_tx(c, id, size)?;
             c.execute(
-                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 2",
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 4",
                 [id as i64],
             )?;
             publish(c, id, node.version, size, nparts as u32)
