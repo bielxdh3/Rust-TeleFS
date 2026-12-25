@@ -40,6 +40,13 @@ impl From<error::BridgeError> for BridgeError {
 
 type Result<T> = std::result::Result<T, BridgeError>;
 
+/// Always fails with `not_found`. Until the app can open a drive, this is the only way the
+/// on-device smoke test can see a Rust error arrive in Kotlin.
+#[uniffi::export]
+pub fn probe_error() -> Result<()> {
+    Err(error::BridgeError::from(error::ErrorCode::NotFound).into())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum NodeKind {
     Folder,

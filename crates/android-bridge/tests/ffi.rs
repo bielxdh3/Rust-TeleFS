@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use telefs_android_bridge::facade;
-use telefs_android_bridge::ffi::{BridgeError, Cancellation, Drive, NodeKind, bridge_version};
+use telefs_android_bridge::ffi::{BridgeError, Cancellation, Drive, NodeKind, bridge_version, probe_error};
 use telefs_core::catalog::ROOT_ID;
 use telefs_core::storage::MemoryStorage;
 use telefs_core::volume::{Volume, VolumeConfig};
@@ -63,4 +63,9 @@ async fn a_file_is_created_written_listed_and_read_through_the_exported_objects(
     assert_eq!(renamed.parent, Some(ROOT_ID));
     drive.delete(id).unwrap();
     assert_eq!(code(drive.stat(id)), "not_found");
+}
+
+#[test]
+fn probe_error_reports_not_found() {
+    assert_eq!(code(probe_error()), "not_found");
 }

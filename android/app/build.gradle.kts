@@ -18,13 +18,22 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "2.0.0-dev"
+        testInstrumentationRunner = "io.github.bielxdh3.telefs.Smoke"
     }
+
+    // Pass -PtestBuildType=minified to run the instrumented smoke test against R8's output.
+    testBuildType = providers.gradleProperty("testBuildType").getOrElse("debug")
 
     buildTypes {
         // No signingConfig: the release APKs come out unsigned.
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+        // The release build with the debug key, so that it can be installed for testing.
+        create("minified") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
