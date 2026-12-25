@@ -14,7 +14,10 @@ import uniffi.telefs_android_bridge.UploadState
 enum class Phase { Sending, Paused, Waiting, Failed, Done }
 
 /** What the notification says. [left] counts the files not yet confirmed. */
-data class Notice(val phase: Phase, val left: Int, val percent: Int)
+data class Notice(val phase: Phase, val left: Int, val percent: Int, val current: Current? = null)
+
+/** The file the queue is on, for the notification. */
+data class Current(val name: String, val size: Long, val sent: Long)
 
 fun notice(uploads: List<Upload>): Notice {
     // An unverified file waits for the user in the app: the service has nothing to do with it.
@@ -32,7 +35,15 @@ fun notice(uploads: List<Upload>): Notice {
         size == 0L -> 100
         else -> (files.sumOf { it.bytesSent.toLong() } * 100 / size).toInt()
     }
-    return Notice(phase, files.count { it.state != UploadState.CONFIRMED }, percent)
+    fun first(vararg states: UploadState) = files.firstOrNull { it.state in states }
+    val current = first(UploadState.SENDING) ?: first(UploadState.QUEUED)
+        ?: first(UploadState.PAUSED, UploadState.PAUSING)
+    return Notice(
+        phase,
+        files.count { it.state != UploadState.CONFIRMED },
+        percent,
+        current?.let { Current(it.name, it.size.toLong(), it.bytesSent.toLong()) },
+    )
 }
 
 internal const val PAUSE = "pause"

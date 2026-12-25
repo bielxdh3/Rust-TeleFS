@@ -9,6 +9,12 @@ interface Repository {
 
     /** True only for invented data: the screens then say that nothing is real. */
     val demo: Boolean get() = false
+
+    /** Who is signed in; null when that is not known. */
+    val account: Account? get() = null
+
+    /** Telegram's hint for the two-step password, if the account has one. */
+    val passwordHint: String? get() = null
 }
 
 /** Invented data held in memory, standing in for the Telegram bridge. */
@@ -16,6 +22,8 @@ class FakeRepository(
     override val drives: List<Drive> = listOf(Drive(1, "TeleFS"), Drive(2, "TeleFS - Trabalho", encrypted = true)),
 ) : Repository {
     override val demo = true
+    override val account = Account("Marina Alves", "+55 11 9••••-4321")
+    override val passwordHint = "nome do primeiro cachorro"
 
     override val entries: List<Entry> = listOf(
         folder(1, "Fotos", null),

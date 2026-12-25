@@ -144,4 +144,7 @@
     <string name="demo_uploading">Simulando</string>
     <string name="demo_finished">Terminados na demonstração</string>
     <string name="note_save_occupied">Esse arquivo não está vazio e não foi alterado. Salve com outro nome.</string>
+    <string name="upload_cancelled">Envio cancelado.</string>
+    <string name="send_again">Enviar de novo</string>
+    <string name="password_hint">Dica: %1$s</string>
 </resources>
