@@ -124,22 +124,23 @@ async fn a_resume_while_a_full_writer_decides_is_not_no_space() {
     }
 
     let file = v.upload_progress(0).unwrap().0.remove(0);
-    let (v3, path, node, publication) = (v.clone(), file.path, file.node, file.publication_id);
+    let (v3, node) = (v.clone(), file.node);
     let (resumed_tx, resumed) = mpsc::channel();
-    let pause_path = path.clone();
     once_at(&v, "make_room.paused", move || {
         // Reached only once the pause below is set: the writer is blocked until then.
         while !v3.inner.queue.is_paused(node).unwrap() {
             std::thread::sleep(Duration::from_millis(1));
         }
+        // The publication changes as the copy goes on, so it is read again here.
+        let file = v3.upload_progress(0).unwrap().0.remove(0);
         assert!(
-            v3.set_upload_paused(&path, node, publication, false)
+            v3.set_upload_paused(&file.path, node, file.publication_id, false)
                 .unwrap()
         );
         resumed_tx.send(()).unwrap();
     });
     assert!(
-        v.set_upload_paused(&pause_path, node, publication, true)
+        v.set_upload_paused(&file.path, node, file.publication_id, true)
             .unwrap()
     );
     fx.storage.open_gate(Op::Put);
