@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.IBinder
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.Upload
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
@@ -145,10 +146,25 @@ class UploadService : Service() {
             Phase.Failed -> R.string.upload_failed
             Phase.Done -> if (demo) R.string.demo_nothing_sent else R.string.upload_done
         }
+        // The same part arithmetic as the Uploads screen.
+        val current = notice.current?.let { Upload(0, it.name, null, it.size, it.sent) }
+        // A file name shows on the lock screen: never with the app lock on, and only while sending,
+        // as a notification left behind is not rewritten when the lock is turned on.
+        val name = current?.name?.takeIf {
+            running && notice.phase == Phase.Sending &&
+                !getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getBoolean(MainActivity.APP_LOCK, false)
+        }
+        val detail = if (current == null) {
+            text(R.string.upload_left, notice.left, notice.percent)
+        } else {
+            val parts = MainActivity.localized(this).resources
+                .getQuantityString(R.plurals.parts, current.parts, current.partsSent, current.parts)
+            listOfNotNull(name?.let { text(title) }, text(R.string.percent, current.percent), parts).joinToString(" · ")
+        }
         val builder = builder()
-            .setContentTitle(text(title))
-            .setContentText(text(R.string.upload_left, notice.left, notice.percent))
-            .setProgress(100, notice.percent, false)
+            .setContentTitle(name ?: text(title))
+            .setContentText(detail)
+            .setProgress(100, current?.percent ?: notice.percent, false)
             .setOngoing(running)
         if (demo) builder.setSubText(text(R.string.demo_nothing_sent))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {

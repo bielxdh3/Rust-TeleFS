@@ -72,6 +72,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Title(stringResource(R.string.tab_uploads), Modifier.padding(16.dp))
         OfflineBanner(state.offline)
+        if (state.cancelled != null) Cancelled(model)
         if (state.uploads.isEmpty()) Note(stringResource(R.string.uploads_empty), Icons.upload)
         if (current != null) Current(model, state, current)
         for (upload in failed) Failed(model, upload)
@@ -159,6 +160,19 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
             }
             Action(Icons.close, stringResource(R.string.cancel), Modifier) { model.askCancel(upload.id) }
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Cancelled(model: AppModel) {
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            stringResource(R.string.upload_cancelled),
+            Modifier.align(Alignment.CenterVertically).semantics { liveRegion = LiveRegionMode.Polite },
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        LinkButton(stringResource(R.string.send_again), model::sendAgain)
     }
 }
 
