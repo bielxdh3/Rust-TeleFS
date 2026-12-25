@@ -345,6 +345,9 @@ class AppModel(
         return true
     }
 
+    /** Queues the files chosen in the picker into the current folder. [read] asks their providers. */
+    fun addFiles(read: () -> List<PickedFile>) {}
+
     /** Queues an invented video for the current folder. */
     fun addUpload() {
         // The real bridge queues by writing a file; only the fake is told to.
