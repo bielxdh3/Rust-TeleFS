@@ -68,6 +68,8 @@ class MainActivity : ComponentActivity() {
             // Only a new upload asks for notifications; the answer starts the service below.
             if (!added || !askForUploadNotifications(0)) UploadService.start(this)
         }
+        viewModel.model.onEmptyQueue = { UploadService.clearProgress(this) }
+        viewModel.model.reconcile()
         val lock = viewModel.lock(this)
         setContent { App(viewModel.model, viewModel.state, lock, ::authenticate) }
     }

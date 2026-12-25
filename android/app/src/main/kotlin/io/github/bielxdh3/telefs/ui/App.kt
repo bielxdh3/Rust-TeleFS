@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -49,7 +50,12 @@ import io.github.bielxdh3.telefs.Tab
 import kotlinx.coroutines.delay
 
 @Composable
-fun App(model: AppModel, state: AppState, lock: AppLock, ask: Ask) {
+fun App(
+    model: AppModel,
+    state: AppState,
+    lock: AppLock = remember { AppLock(false, { false }, { 0 }) {} },
+    ask: Ask = { _, _ -> {} },
+) {
     val activity = LocalActivity.current as ComponentActivity
     val prefs = remember { activity.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE) }
     // "light", "dark" or empty, which follows the phone.
@@ -96,6 +102,8 @@ private fun Main(
     ask: Ask,
     onTheme: (String) -> Unit,
 ) {
+    // Above the tabs and the file screen, so that the lists keep their place while out of sight.
+    val lists = rememberSaveableStateHolder()
     Scaffold(
         modifier = Modifier.imePadding(),
         bottomBar = {
@@ -137,7 +145,7 @@ private fun Main(
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (state.tab) {
-                Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state)
+                Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state, lists)
                 Tab.Uploads -> UploadsScreen(model, state)
                 Tab.Settings -> SettingsScreen(model, state, theme, onTheme, lock, ask)
             }

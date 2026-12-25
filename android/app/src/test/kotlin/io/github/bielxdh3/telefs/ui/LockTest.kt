@@ -1,5 +1,8 @@
 package io.github.bielxdh3.telefs.ui
 
+import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
@@ -15,6 +18,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
+import io.github.bielxdh3.telefs.LOCK_AFTER_MS
+import io.github.bielxdh3.telefs.PickedProvider
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.Tab
 import org.junit.Assert.assertEquals
@@ -23,7 +28,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -35,11 +42,12 @@ class LockTest {
     private val model = AppModel()
     private val prompts = mutableListOf<(Boolean) -> Unit>()
     private var screenLock = true
+    private var time = 0L
 
     private fun show(enabled: Boolean): AppLock {
         model.qrScanned()
         model.openDrive(model.state.drives.first().id)
-        val lock = AppLock(enabled, { screenLock }, { 0 }) {}
+        val lock = AppLock(enabled, { screenLock }, { time }) {}
         var state by mutableStateOf(model.state)
         model.onChange = { state = it }
         rule.setContent { App(model, state, lock) { _, done -> prompts += done; {} } }
@@ -71,6 +79,31 @@ class LockTest {
         rule.runOnUiThread { prompts.last()(true) }
         rule.waitForIdle()
         assertEquals(1, nodes(text(R.string.tab_settings)))
+    }
+
+    // The system picker is another screen: a slow choice locks the app before the answer arrives.
+    @Test
+    fun filesPickedWhileTheAppLockedAreQueuedOnceUnlocked() {
+        Robolectric.buildContentProvider(PickedProvider::class.java).create("picked")
+        val lock = show(true)
+        rule.runOnUiThread { prompts.last()(true) }
+        rule.waitForIdle()
+        rule.onNode(hasText(text(R.string.upload))).performClick()
+        rule.waitForIdle()
+        val request = shadowOf(rule.activity).nextStartedActivityForResult
+        rule.runOnUiThread {
+            lock.stopped()
+            time += LOCK_AFTER_MS
+            lock.started()
+        }
+        rule.waitForIdle()
+        assertTrue(lock.locked)
+        val data = Intent().setData(Uri.parse("content://picked/1"))
+        rule.runOnUiThread { shadowOf(rule.activity).receiveResult(request.intent, Activity.RESULT_OK, data) }
+        rule.waitForIdle()
+        rule.runOnUiThread { prompts.last()(true) }
+        rule.waitForIdle()
+        assertEquals(listOf("Viagem.mp4"), model.state.uploads.map { it.name })
     }
 
     @Test
