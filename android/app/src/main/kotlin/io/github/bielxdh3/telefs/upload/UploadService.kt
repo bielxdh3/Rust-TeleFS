@@ -15,6 +15,8 @@ import android.os.Build
 import android.os.IBinder
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -30,6 +32,9 @@ object UploadHost {
     /** The offline switch in Settings, which stands in for having no network. */
     @Volatile var offline = false
     var policy = UploadPolicy { !offline }
+
+    /** Where the queue is read and written; a test puts it on the main looper, which it controls. */
+    var io: CoroutineDispatcher = Dispatchers.IO
 }
 
 /**
@@ -75,6 +80,7 @@ class UploadService : Service() {
                     stopSelf()
                 }
             },
+            UploadHost.io,
         )
     }
 
