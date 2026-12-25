@@ -77,6 +77,11 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             Text(stringResource(R.string.demo_catalog_error), Modifier.weight(1f))
             Switch(state.catalogError, null)
         }
+        Text(
+            stringResource(R.string.demo_lose_access),
+            Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::loseAccess)
+                .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
+        )
         HorizontalDivider(Modifier.padding(top = 8.dp))
         // A full-width row, so it starts where the other rows do.
         Text(
