@@ -152,6 +152,7 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
 }
 
 /** An upload that stopped for good, with the reason and the two ways out. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Failed(model: AppModel, upload: Upload) {
     val retry = stringResource(R.string.retry_named, upload.name)
@@ -173,11 +174,12 @@ private fun Failed(model: AppModel, upload: Upload) {
                 )
             }
         }
-        Row(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Action(Icons.upload, stringResource(R.string.retry), Modifier.weight(1f).semantics { contentDescription = retry }) {
+        // As wide as their labels, so neither wraps to a taller button than the other.
+        FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(Icons.upload, stringResource(R.string.retry), Modifier.semantics { contentDescription = retry }) {
                 model.retryUpload(upload.id)
             }
-            Action(Icons.close, stringResource(R.string.remove), Modifier.weight(1f).semantics { contentDescription = remove }) {
+            Action(Icons.close, stringResource(R.string.remove), Modifier.semantics { contentDescription = remove }) {
                 model.removeUpload(upload.id)
             }
         }
