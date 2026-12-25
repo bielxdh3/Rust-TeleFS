@@ -60,7 +60,7 @@ class LockTest {
         show(true)
         rule.waitForIdle()
         assertEquals(0, nodes("Contrato aluguel.pdf"))
-        assertEquals(0, nodes(text(R.string.tab_files)))
+        assertEquals(0, nodes(text(R.string.tab_settings)))
         assertEquals(1, prompts.size)
         assertFalse(rule.activity.onBackPressedDispatcher.hasEnabledCallbacks())
 
@@ -70,7 +70,7 @@ class LockTest {
         assertEquals(2, prompts.size)
         rule.runOnUiThread { prompts.last()(true) }
         rule.waitForIdle()
-        assertEquals(1, nodes(text(R.string.tab_files)))
+        assertEquals(1, nodes(text(R.string.tab_settings)))
     }
 
     @Test
