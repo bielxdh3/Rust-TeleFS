@@ -249,3 +249,45 @@ fn a_folder_delete_stops_at_what_cannot_be_deleted_and_keeps_the_rest() {
         .collect();
     assert_eq!(names, ["view", "z"]);
 }
+
+/// Deletes a tree while `moved` is moved to another folder, right as the first entry is deleted.
+fn delete_tree_moving(fx: &Fx, top: u64, moved: u64, keep: u64) {
+    // A trigger runs inside the walk's first delete: after the listing, before the next step.
+    rusqlite::Connection::open(fx._dir.path().join("catalog.db"))
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TRIGGER move_away AFTER UPDATE OF deleted ON nodes WHEN OLD.name = 'a'
+             BEGIN UPDATE nodes SET parent = {keep} WHERE id = {moved}; END"
+        ))
+        .unwrap();
+    fx.drive.delete_tree(top, &Cancellation::new()).unwrap();
+}
+
+#[test]
+fn a_folder_delete_spares_what_was_moved_out_of_it_meanwhile() {
+    // a file already listed, a folder not yet listed, and a folder in the middle of the walk
+    for (folder, first) in [(false, "a"), (true, "a"), (true, "x/a")] {
+        let fx = fx();
+        let top = fx.drive.mkdir(ROOT_ID, "top").unwrap();
+        let keep = fx.drive.mkdir(ROOT_ID, "keep").unwrap();
+        let x = if folder {
+            fx.drive.mkdir(top.id, "x").unwrap()
+        } else {
+            let file = fx.drive.create_file(top.id, "x").unwrap();
+            let node = file.stat().unwrap();
+            file.close().unwrap();
+            node
+        };
+        let inner = folder.then(|| fx.drive.mkdir(x.id, "z").unwrap());
+        let parent = if first == "a" { top.id } else { x.id };
+        fx.drive.mkdir(parent, "a").unwrap();
+
+        delete_tree_moving(&fx, top.id, x.id, keep.id);
+
+        assert_eq!(code(fx.drive.stat(top.id)), ErrorCode::NotFound);
+        assert_eq!(fx.drive.stat(x.id).unwrap().parent, Some(keep.id));
+        if let Some(inner) = inner {
+            assert!(fx.drive.stat(inner.id).is_ok(), "{first}");
+        }
+    }
+}

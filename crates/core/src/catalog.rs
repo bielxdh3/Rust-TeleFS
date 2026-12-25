@@ -642,6 +642,24 @@ impl Catalog {
         self.db.tx(|c| delete(c, id))
     }
 
+    /// [`Catalog::delete`], only while `id` is still in `parent` and `parent` still in `top` (or is
+    /// `top`); `NotFound` once moved away. Checked and deleted in one transaction.
+    pub fn delete_within(&self, id: NodeId, parent: NodeId, top: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            let mut at = get(c, id)?.parent;
+            if at != Some(parent) {
+                return Err(CoreError::NotFound);
+            }
+            while at != Some(top) {
+                let Some(folder) = at else {
+                    return Err(CoreError::NotFound);
+                };
+                at = get(c, folder)?.parent;
+            }
+            delete(c, id)
+        })
+    }
+
     /// Set any of the creation, modification and access times (ms since the Unix epoch);
     /// `None` leaves a time alone. Later writes still bump the modification time.
     pub fn set_times(
