@@ -144,7 +144,9 @@ impl<S: RemoteStorage> Volume<S> {
             }
             Ok(n) => (n, false),
             Err(CoreError::NotFound) => (
-                self.inner.catalog.create_incomplete(parent.id, &name)?,
+                self.inner
+                    .catalog
+                    .create_import_placeholder(parent.id, &name)?,
                 true,
             ),
             Err(e) => return Err(e),
@@ -204,6 +206,15 @@ impl<S: RemoteStorage> Volume<S> {
             total.resent_parts += part.resent_parts;
         }
         Ok(total)
+    }
+
+    /// Remove the placeholders of imports that were killed with their process (their staged
+    /// parts were already retired when the volume opened).
+    pub(super) fn drop_dead_imports(&self) -> Result<()> {
+        for id in self.inner.catalog.import_placeholders()? {
+            self.inner.catalog.delete(id)?;
+        }
+        Ok(())
     }
 
     /// Whatever an import left staged for `id` is garbage: nothing was published.
@@ -387,7 +398,7 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             crate::catalog::set_size_tx(c, id, size)?;
             c.execute(
-                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 3)",
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 3, 4)",
                 [id as i64],
             )?;
             publish(c, id, node.version, size, nparts as u32)

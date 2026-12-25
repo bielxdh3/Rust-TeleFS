@@ -734,7 +734,7 @@ impl<S: RemoteStorage> Volume<S> {
         let max_upload_bytes = max_upload_part_bytes
             .saturating_mul(max_upload_parts as u64)
             .clamp(1, u64::from(u32::MAX)) as usize;
-        Ok(Self {
+        let volume = Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::new(db.clone()),
                 db,
@@ -775,7 +775,9 @@ impl<S: RemoteStorage> Volume<S> {
                 #[cfg(test)]
                 hook: Mutex::default(),
             }),
-        })
+        };
+        volume.drop_dead_imports()?;
+        Ok(volume)
     }
 
     /// Test-only: run `f` every time the volume passes a named point.
@@ -1195,7 +1197,7 @@ impl<S: RemoteStorage> Volume<S> {
     fn content_complete(&self, id: NodeId) -> Result<()> {
         self.inner.db.tx(|c| {
             c.execute(
-                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 3)",
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 3, 4)",
                 [id as i64],
             )?;
             Ok(())
@@ -1532,9 +1534,9 @@ impl<S: RemoteStorage> Volume<S> {
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
         loop {
             self.ensure_not_quiesced()?;
-            match self.truncate_step(id, len, by_import)? {
+            match self.truncate_step(id, len, by_import, h)? {
                 // still under the writer lock
-                Step::Done => return h.map_or(Ok(()), |h| self.save_over_lost(id, h)),
+                Step::Done => return Ok(()),
                 Step::Fetch {
                     blocks,
                     epoch,
@@ -1554,18 +1556,31 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Saving over a file whose content was lost, even as an empty file, is a new content, which
-    /// closing `h` says is complete. Claimed only once the length is set, in one step: a truncate
-    /// that fails or is cancelled never touches the marker, so no other handle sees it in between.
+    /// closing `h` says is complete. Claimed in the transaction that sets the length (`None`: it
+    /// already is that long): a truncate that fails or is cancelled never touches the marker, and
+    /// an applied one is never reported as failed.
     /// Every handle that saves over it owes that completion (marker 3), so one that goes away
     /// takes nothing from the others; a file still being created (2) stays its creator's.
-    fn save_over_lost(&self, id: NodeId, h: Handle) -> Result<()> {
+    pub(super) fn commit_truncate(
+        &self,
+        id: NodeId,
+        len: Option<u64>,
+        h: Option<Handle>,
+    ) -> Result<()> {
         let claimed = self.inner.db.tx(|c| {
-            Ok(c.execute(
-                "UPDATE nodes SET content_lost = 3 WHERE id = ?1 AND content_lost IN (1, 3)",
-                [id as i64],
-            )?)
-        })? > 0;
-        if claimed && let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
+            if let Some(len) = len {
+                crate::catalog::set_size_tx(c, id, len)?;
+            }
+            Ok(h.is_some()
+                && c.execute(
+                    "UPDATE nodes SET content_lost = 3 WHERE id = ?1 AND content_lost IN (1, 3)",
+                    [id as i64],
+                )? > 0)
+        })?;
+        if claimed
+            && let Some(h) = h
+            && let Some(open) = lock(&self.inner.handles).get_mut(&h.0)
+        {
             open.creating = true;
         }
         Ok(())

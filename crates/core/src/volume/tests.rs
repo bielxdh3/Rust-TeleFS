@@ -1517,3 +1517,49 @@ fn an_empty_catalog_file_is_read_as_no_catalog_and_left_alone() {
     assert_eq!(catalog_identity(dir.path()).unwrap(), None);
     assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
 }
+
+/// Regression (review 5055477969): the marker was claimed after the new size was committed, so a
+/// refused claim reported an applied truncate as failed.
+#[tokio::test]
+async fn a_truncate_the_marker_refuses_does_not_change_the_length() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let (_, h) = lost_file(&v).await;
+    v.write(h, 0, b"content").await.unwrap();
+    v.inner
+        .db
+        .tx(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER refuse BEFORE UPDATE OF content_lost ON nodes
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    for len in [2, 20] {
+        assert!(v.truncate(h, len).await.is_err());
+        assert_eq!(v.stat("/lost.bin").unwrap().size, 7, "{len}");
+    }
+}
+
+#[tokio::test]
+async fn an_import_killed_with_its_process_leaves_no_file_and_can_be_retried() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let src = fx.dir.path().join("source.bin");
+    std::fs::write(&src, pattern(3000)).unwrap();
+    let opts = ImportOptions::default();
+    fx.storage.close_gate(Op::Put);
+    // dropped while the parts are being sent: no cleanup runs, as when the process is killed
+    tokio::select! {
+        _ = v.import_file(&src, "/new.bin", &opts) => panic!("the gate is closed"),
+        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    assert_eq!(v.list("/").unwrap().len(), 1);
+    drop(v);
+    fx.storage.open_gate(Op::Put);
+    let v = fx.open("boot");
+    assert!(v.list("/").unwrap().is_empty(), "a 0-byte file was left");
+    v.import_file(&src, "/new.bin", &opts).await.unwrap();
+    assert_eq!(v.stat("/new.bin").unwrap().size, 3000);
+}

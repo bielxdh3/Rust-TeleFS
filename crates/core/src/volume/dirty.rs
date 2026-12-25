@@ -737,7 +737,13 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// One synchronous attempt to change the length of a file.
-    pub(super) fn truncate_step(&self, id: NodeId, len: u64, by_import: bool) -> Result<Step> {
+    pub(super) fn truncate_step(
+        &self,
+        id: NodeId,
+        len: u64,
+        by_import: bool,
+        h: Option<Handle>,
+    ) -> Result<Step> {
         let guard = self.guard(id);
         let mut st = lock(&guard);
         let node = self.file(id)?;
@@ -746,7 +752,7 @@ impl<S: RemoteStorage> Volume<S> {
             return Err(CoreError::AlreadyExists); // as for a write: see `write_step` (F15)
         }
         if len == node.size {
-            return Ok(Step::Done); // already that long
+            return self.commit_truncate(id, None, h).map(|()| Step::Done); // already that long
         }
         let cache = &self.inner.cache;
         self.ensure_dirty(&node, &mut st)?;
@@ -773,7 +779,7 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 Err(e) => return Err(e),
             }
-            return self.inner.catalog.set_size(id, len).map(|()| Step::Done);
+            return self.commit_truncate(id, Some(len), h).map(|()| Step::Done);
         }
         let r = ent.res_block;
         let rv = self.remote_view(&node, ent.base_len)?;
@@ -824,7 +830,7 @@ impl<S: RemoteStorage> Volume<S> {
         }
         cache.shrink_file(id, len)?;
         cache.set_base_len(id, ent.base_len.min(len))?;
-        self.inner.catalog.set_size(id, len)?;
+        self.commit_truncate(id, Some(len), h)?;
         Ok(Step::Done)
     }
 }

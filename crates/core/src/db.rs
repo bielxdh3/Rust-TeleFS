@@ -395,7 +395,7 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
     }
     // `open_write`: a handle wrote and was not closed yet. `content_lost`: a never published
     // file whose empty node is not its content (1: bytes lost or discarded, 2: being created,
-    // 3: being saved over after 1).
+    // 3: being saved over after 1, 4: being imported).
     for (table, column) in [("cache_entries", "open_write"), ("nodes", "content_lost")] {
         let present: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
