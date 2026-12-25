@@ -1,6 +1,6 @@
 # Android 2.0 bridge and DocumentsProvider
 
-**Status:** architecture plan, partly implemented. `crates/android-bridge` exists (see "UniFFI surface"); the `DocumentsProvider`, the Telegram-backed drive and durable RAM staging do not.
+**Status:** architecture plan, partly implemented. `crates/android-bridge` exists (see "UniFFI surface" and "Drives on the phone"); the `DocumentsProvider`, the real Telegram client on Android and durable RAM staging do not.
 
 ## Decision
 
@@ -31,18 +31,27 @@ For writes, pass each Android callback buffer to core and return only after core
 
 ## UniFFI surface
 
-`crates/android-bridge` holds the facade (`facade`, `login`, `uploads`, `error`, `runtime`, plain Rust tested on the host against fake storage) and the UniFFI shell (`ffi`). `android/build-bridge.sh` builds the library for both ABIs and generates the Kotlin bindings. No generic parameter, Tokio type, core handle or raw `CoreError` reaches Kotlin.
+`crates/android-bridge` holds the facade (`drives`, `facade`, `login`, `uploads`, `error`, `runtime`, plain Rust tested on the host against fake storage) and the UniFFI shell (`ffi`). `android/build-bridge.sh` builds the library for both ABIs and generates the Kotlin bindings. No generic parameter, Tokio type, core handle or raw `CoreError` reaches Kotlin.
 
-- `Drive`: `stat`, `listChildren(id, offset, limit)` (name order; a short page is the last), `mkdir`, `createFile`, `open`, `rename` (never replaces), `delete` (a file or an empty folder), `deleteTree(id, cancel)`, `uploads(dayStartMs)`, `pauseUpload`, `resumeUpload`, `cancelUpload` and `resolveUnverified(id, keep)`.
+- `Drive`: `stat`, `uid` and `byUid` (a name for a node that is the same on every device), `listChildren(id, offset, limit)` (name order; a short page is the last), `mkdir`, `createFile`, `open`, `rename` (never replaces), `delete` (a file or an empty folder), `deleteTree(id, cancel)`, `uploads(dayStartMs)`, `pauseUpload`, `resumeUpload`, `cancelUpload` and `resolveUnverified(id, keep)`.
 - `deleteTree` deletes contents before their folder, one node at a time. What is moved out of the folder meanwhile is kept. It refuses the root, and stops at the first failure or cancellation: what was deleted stays deleted.
-- `uploads` returns every unfinished upload and those confirmed since `dayStartMs`. Pause, resume and cancel take the node id and publication id shown, and return `false` if that upload is gone or replaced. Cancel also deletes the file. `pauseAllUploads` pauses every unfinished upload and `resumeAllUploads` resumes every paused one; both return how many.
-- `OpenFile`: `stat`, suspend `readAt(offset, len, cancel)` (at most 1 MiB), suspend `writeAt(offset, data, cancel)`, suspend `truncate(len, cancel)`, `syncLocal()` and `closeFile()`. Releasing the object after writing without `closeFile()` holds the file as `unverified`.
+- `uploads` returns every unfinished upload and those confirmed since `dayStartMs`. Pause, resume and cancel take the node id and publication id shown, and return `false` if that upload is gone or replaced. Cancel also deletes the file. `pauseAllUploads` pauses every unfinished upload and `resumeAllUploads` resumes every paused one; `retryFailedUploads` queues the failed ones again; all three return how many.
+- Upload executor: suspend `runUploads(gate, cancel)` makes one pass over every due upload, up to 8 files side by side, and returns `false` without starting if the app's `UploadGate` says no. `nextUploadDue()` says when to run the next pass. Suspend `stopUploads()` stops what writers have on the wire and returns how many files have edits only in memory; while that is not zero the process has to stay alive and keep sending. `ramOnlyUploads()` returns the same count and stops nothing.
+- `OpenFile`: `stat`, suspend `readAt(offset, len, cancel)` (at most 1 MiB), suspend `writeAt(offset, data, cancel)`, suspend `truncate(len, cancel)`, `syncLocal()` and `closeFile()`. While reads follow each other, the next 1 MiB chunk is fetched into the cache ahead of them; a jump or closing the file stops that fetch, and nothing is read ahead where the core would not cache it. Releasing the object after writing without `closeFile()` holds the file as `unverified`.
 - `Login`: `state`, `qrUrl`, and suspend `check`, `requestCode`, `submitCode`, `submitPassword` and `runQr`. Steps run one at a time, and a new step stops a waiting QR code.
 - `Cancellation`: `cancel()` stops the calls it was given to. Cancelling a Kotlin coroutine does not.
 - `BridgeException.Failed`: a stable `code` and, when the server gave one, `retryAfterSeconds`. No Rust message or path.
 - `bridgeVersion()`. The `smoke` cargo feature adds test-only exports over fakes; release libraries are checked not to have them.
 
-The calls run on one Tokio runtime owned by the bridge. Kotlin has no constructor for `Drive` or `Login` yet: Rust opens them over a given storage or transport, and the bridge does not yet carry the real Telegram client, a session store or phone resource limits.
+The calls run on one Tokio runtime owned by the bridge. Kotlin has no constructor for `Drive` or `Login` yet: Rust opens them over a given storage or transport, and the bridge does not yet carry the real Telegram client or a session store.
+
+## Drives on the phone
+
+`drives::Registry` is the Rust side of opening a drive; it is not exported to Kotlin yet, and it is tested against a fake transport only. It keeps the list of drives in the app's private directory, opens at most one volume per drive in a process, asks for the password of an encrypted drive the first time, and applies one device profile to all of them: cache and RAM buffer scaled to the phone's memory and free storage, and the Android boot identity. That RAM buffer is still volatile (see "Missing core support"). A drive with no local catalog opens empty: restoring it from the channel's snapshot, and finding or creating channels, are not done.
+
+## What the app does today
+
+`upload/UploadService` is a `dataSync` foreground service with a notification that offers pause, resume and retry. It drives the `UploadExecutor` interface, which mirrors the upload calls of `Drive`; the only implementation is `FakeUploadExecutor`, which invents files and advances counters. The screens act on the same fake queue. The service is not restarted by the system, so a queue resumes only when the app is opened again, and the fake queue does not survive the process at all. The notification does not offer cancel yet.
 
 Still to do for the provider: opaque string document IDs, and refusing writes to published files (`Node.version == 0` marks an unpublished one; the bridge's `Node` does not expose it, and `open` does not gate writes).
 

@@ -2,7 +2,7 @@
 
 **Status:** source and manifest audit, written before the Android app existed. The findings below that changed since are summarised here; `docs/android-2.0.md` records what was run on a phone.
 
-**Since the audit:** `android/` and `crates/android-bridge` exist, with `minSdk` 29 and both ARM ABIs. `.github/workflows/android.yml` builds the APKs with NDK 30.0.16248370 (`rust.yml` still uses the runner's latest NDK). There is still no Keystore-backed `SecretStore`, `DocumentsProvider` or SAF integration, the bridge does not apply `DeviceResourceProfile`, and the API 29 emulator tests have not been run. File and line references below are as of the audit.
+**Since the audit:** `android/` and `crates/android-bridge` exist, with `minSdk` 29 and both ARM ABIs. `.github/workflows/android.yml` builds the APKs with NDK 30.0.16248370 (`rust.yml` still uses the runner's latest NDK). There is still no Keystore-backed `SecretStore`, `DocumentsProvider` or SAF integration, the bridge applies `DeviceResourceProfile` when it opens a drive in Rust (not yet reachable from Kotlin), and the API 29 emulator tests have not been run. File and line references below are as of the audit.
 
 ## Target and audit boundary
 
