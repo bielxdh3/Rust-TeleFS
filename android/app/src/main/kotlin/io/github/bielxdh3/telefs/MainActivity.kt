@@ -9,6 +9,7 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.bielxdh3.telefs.ui.App
@@ -18,7 +19,9 @@ import io.github.bielxdh3.telefs.upload.askForUploadNotifications
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 
-class AppViewModel : ViewModel() {
+private const val SESSION = "session"
+
+class AppViewModel(saved: SavedStateHandle) : ViewModel() {
     // One thread, so that what the screen asks of the queue happens in the order it was asked.
     val model = AppModel(
         executor = UploadHost.executor,
@@ -30,21 +33,18 @@ class AppViewModel : ViewModel() {
         private set
 
     init {
-        model.onChange = { state = it }
+        model.onChange = {
+            state = it
+            saved[SESSION] = model.session
+        }
+        model.restore(saved[SESSION])
     }
 }
 
 class MainActivity : ComponentActivity() {
     private val viewModel: AppViewModel by viewModels()
 
-    // The language picked in Settings; empty follows the phone.
-    override fun attachBaseContext(base: Context) {
-        val tag = base.getSharedPreferences(PREFS, MODE_PRIVATE).getString(LANGUAGE, "").orEmpty()
-        if (tag.isEmpty()) return super.attachBaseContext(base)
-        val configuration = Configuration(base.resources.configuration)
-        configuration.setLocale(Locale.forLanguageTag(tag))
-        super.attachBaseContext(base.createConfigurationContext(configuration))
-    }
+    override fun attachBaseContext(base: Context) = super.attachBaseContext(localized(base))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,5 +65,14 @@ class MainActivity : ComponentActivity() {
         const val PREFS = "ui"
         const val LANGUAGE = "language"
         const val THEME = "theme"
+
+        /** [base] in the language picked in Settings; empty follows the phone. */
+        fun localized(base: Context): Context {
+            val tag = base.getSharedPreferences(PREFS, MODE_PRIVATE).getString(LANGUAGE, "").orEmpty()
+            if (tag.isEmpty()) return base
+            val configuration = Configuration(base.resources.configuration)
+            configuration.setLocale(Locale.forLanguageTag(tag))
+            return base.createConfigurationContext(configuration)
+        }
     }
 }

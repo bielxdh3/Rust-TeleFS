@@ -29,6 +29,9 @@ enum class FileKind { Image, Pdf, Sheet, Video, Other }
 
 enum class FileNote { Shared, Downloaded }
 
+/** [AppModel.session] when signed in with no drive open. No drive has this id. */
+private const val NO_DRIVE = -1
+
 /** How long the sign-in QR code lasts, in seconds. */
 const val QR_SECONDS = 60
 
@@ -103,8 +106,10 @@ data class AppState(
 
     val qrExpired get() = qrAge >= QR_SECONDS
 
-    /** The upload the queue is on; a paused one holds the queue. */
-    val current get() = uploads.find { it.status != UploadStatus.Done && it.status != UploadStatus.Failed }
+    /** The upload the queue is on. A paused one is passed over, and shows only if nothing else can go. */
+    val current
+        get() = uploads.find { it.status == UploadStatus.Queued || it.status == UploadStatus.Uploading }
+            ?: uploads.find { it.status == UploadStatus.Paused }
 
     /** The upload whose cancellation is waiting for a yes. */
     val cancelling get() = uploads.find { it.id == cancelId && it.status != UploadStatus.Done }
@@ -156,6 +161,21 @@ class AppModel(
     private val folders = mutableMapOf<Int, Int?>()
     private val seconds = mutableMapOf<Int, Int>()
     private val listed = mutableSetOf<Int>()
+
+    /** What to keep for a recreated process: null signed out, else the open drive or [NO_DRIVE]. */
+    val session: Int?
+        get() = when (state.screen) {
+            Screen.Qr, Screen.Phone, Screen.Code, Screen.Password -> null
+            Screen.Drives -> NO_DRIVE
+            Screen.DrivePassword, Screen.Main -> state.drive?.id
+        }
+
+    /** Signed in again, on the drive that was open. An encrypted one asks for its password. */
+    fun restore(session: Int?) {
+        if (session == null) return
+        signedIn()
+        openDrive(session)
+    }
 
     private fun set(new: AppState) {
         state = new
@@ -278,13 +298,13 @@ class AppModel(
                 cancelId = null,
             ),
         )
-        cancel(state.uploads.filter { it.folder in gone })
+        val heading = folders.filterValues { it in gone }.keys.toSet()
+        cancelJobs { it.id.toInt() in heading }
     }
 
     fun signOut() {
-        val queued = state.uploads
         set(AppState(offline = state.offline))
-        cancel(queued)
+        cancelJobs { true }
     }
 
     fun select(tab: Tab) = set(state.copy(tab = tab))
@@ -413,14 +433,18 @@ class AppModel(
 
     private fun cancel(uploads: List<Upload>) {
         if (uploads.isEmpty()) return
-        queue(
-            {
-                val jobs = uploads.mapNotNull { job(it.id) }
-                jobs.forEach(executor::cancel)
-                jobs.isNotEmpty()
-            },
-        ) { onUploadAction(false) }
+        val ids = uploads.map { it.id }.toSet()
+        cancelJobs { it.id.toInt() in ids }
     }
+
+    /** Chosen from what the executor holds: the screen's list may be a step behind it. */
+    private fun cancelJobs(which: (Queued) -> Boolean) = queue(
+        {
+            val jobs = executor.uploads().filter { it.state != UploadState.CONFIRMED && which(it) }
+            jobs.forEach(executor::cancel)
+            jobs.isNotEmpty()
+        },
+    ) { onUploadAction(false) }
 
     /** Demo: the app can no longer read the file it is sending, or the next one if none is queued. */
     fun loseAccess() {

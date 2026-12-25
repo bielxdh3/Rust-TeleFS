@@ -57,8 +57,7 @@ class UploadService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        val channel = NotificationChannel(CHANNEL, getString(R.string.upload_channel), NotificationManager.IMPORTANCE_LOW)
-        manager.createNotificationChannel(channel)
+        createChannel()
         runner = UploadRunner(
             UploadHost.executor,
             UploadHost.policy,
@@ -79,7 +78,16 @@ class UploadService : Service() {
         )
     }
 
+    /** In the app's language, not the phone's; read each time, as Settings can change it. */
+    private fun text(id: Int, vararg args: Any) = MainActivity.localized(this).resources.getString(id, *args)
+
+    /** Creating it again only renames it. */
+    private fun createChannel() = manager.createNotificationChannel(
+        NotificationChannel(CHANNEL, text(R.string.upload_channel), NotificationManager.IMPORTANCE_LOW),
+    )
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        createChannel()
         try {
             // Every start has to do this, including the ones from the notification's buttons.
             startForeground(PROGRESS_ID, progress(runner.last, true), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -130,8 +138,8 @@ class UploadService : Service() {
             Phase.Done -> R.string.upload_done
         }
         val builder = builder()
-            .setContentTitle(getString(title))
-            .setContentText(getString(R.string.upload_left, notice.left, notice.percent))
+            .setContentTitle(text(title))
+            .setContentText(text(R.string.upload_left, notice.left, notice.percent))
             .setProgress(100, notice.percent, false)
             .setOngoing(running)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -150,14 +158,14 @@ class UploadService : Service() {
         val intent = Intent(this, UploadService::class.java).setAction(action)
         // A tap on a notification may start a foreground service from the background.
         val pending = PendingIntent.getForegroundService(this, 0, intent, PendingIntent.FLAG_IMMUTABLE)
-        return Notification.Action.Builder(null, getString(label), pending).build()
+        return Notification.Action.Builder(null, text(label), pending).build()
     }
 
     /** The system or an error ended the sending: only the app can start it again. */
     private fun stopped(unsent: Boolean = false) {
-        val builder = builder().setContentTitle(getString(R.string.upload_stopped)).setAutoCancel(true)
+        val builder = builder().setContentTitle(text(R.string.upload_stopped)).setAutoCancel(true)
         if (unsent) {
-            val warning = getString(R.string.upload_stopped_unsent)
+            val warning = text(R.string.upload_stopped_unsent)
             builder.setContentText(warning).setStyle(Notification.BigTextStyle().bigText(warning))
         }
         manager.notify(STOPPED_ID, builder.build())

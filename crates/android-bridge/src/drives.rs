@@ -2,19 +2,21 @@
 //!
 //! A process has one [`Registry`], shared by the provider, the screens and the service, so that
 //! no drive is ever open twice. Passwords and the wrapped key are the caller's: nothing here
-//! keeps them. A drive without a local catalog opens empty; restoring one from the channel's
-//! snapshot is not done here.
+//! keeps them. A drive without a local catalog is first restored from the channel's snapshot, as
+//! on the PC, and does not open until that succeeds.
 
 use crate::error::{BridgeError, ErrorCode};
 use crate::facade::Drive;
+use crate::runtime::wait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use telefs_core::crypto::{KeyStore, unlock_key};
+use telefs_core::crypto::{KeyStore, MasterKey, unlock_key};
 use telefs_core::error::CoreError;
 use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig};
+use telefs_telegram::snapshot::{RemoteRouting, SnapshotError, SnapshotStore, install_catalog};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::transport::{ChannelRef, Transport};
 use tokio_util::sync::CancellationToken;
@@ -160,8 +162,15 @@ impl<T: Transport> Registry<T> {
             storage_config(&config),
             CancellationToken::new(),
         );
-        let root = self.dir.join("drives").join(&record.id).join("vol");
+        let folder = self.dir.join("drives").join(&record.id);
+        let root = folder.join("vol");
+        recover_catalog(&folder, &root, &storage, key.as_ref())?;
+        let routing = load_routing(&folder)?;
+        storage.configure_routes(&routing.folder_channels, &routing.known_channels);
         let drive = Drive::open_drive(&root, Arc::new(storage), config, key.as_ref())?;
+        // This phone publishes no snapshot, so it cannot tell which remote parts the ones in the
+        // channel still refer to: none may be deleted.
+        drive.volume.set_snapshot_floor(Some(0))?;
         open.insert(record.id, drive.volume.clone());
         Ok(drive)
     }
@@ -176,15 +185,75 @@ impl<T: Transport> Registry<T> {
             version: LIST_VERSION,
             drives,
         };
-        std::fs::create_dir_all(&self.dir)?;
-        let temp = self.dir.join("drives.json.tmp");
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(&serde_json::to_vec(&list)?)?;
-        file.sync_all()?;
-        std::fs::rename(&temp, self.list_file())
+        write_atomic(&self.dir, "drives.json", &serde_json::to_vec(&list)?)
     }
 
     fn lock(&self) -> MutexGuard<'_, OpenVolumes<T>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+const ROUTING_FILE: &str = "routes.json";
+
+/// A missing catalog is restored from the channel before a volume may be created over it: an
+/// empty one would hide what another device saved. A channel without a snapshot starts empty.
+fn recover_catalog<T: Transport>(
+    folder: &Path,
+    root: &Path,
+    storage: &TelegramStorage<T>,
+    key: Option<&MasterKey>,
+) -> Result<()> {
+    let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
+    if root.join("catalog.db").try_exists().map_err(io)? {
+        return Ok(());
+    }
+    std::fs::create_dir_all(root).map_err(io)?;
+    // Something else is there: leave it untouched.
+    if std::fs::read_dir(root).map_err(io)?.next().is_some() {
+        return Err(ErrorCode::Integrity.into());
+    }
+    let staged = folder.join("catalog.restore.db");
+    let store = SnapshotStore::new(storage.clone(), key.cloned());
+    let routing = match wait(store.restore_to_with_routing(&staged)) {
+        Ok((_, routing, _)) => routing,
+        Err(SnapshotError::NoSnapshot) => return Ok(()),
+        Err(error) => return Err(restore_error(error)),
+    };
+    // The routes first: once the catalog is in place nothing restores them again.
+    let json = serde_json::to_vec(&routing).map_err(|_| ErrorCode::Integrity)?;
+    write_atomic(folder, ROUTING_FILE, &json).map_err(io)?;
+    install_catalog(root, &staged).map_err(io)
+}
+
+fn load_routing(folder: &Path) -> Result<RemoteRouting> {
+    match std::fs::read(folder.join(ROUTING_FILE)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes).map_err(|_| ErrorCode::Integrity)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RemoteRouting::default()),
+        Err(e) => Err(CoreError::Io(e).into()),
+    }
+}
+
+fn restore_error(error: SnapshotError) -> BridgeError {
+    match error {
+        SnapshotError::Transport(error) => error.into(),
+        SnapshotError::Storage(error) => CoreError::Storage(error).into(),
+        SnapshotError::Io(error) => CoreError::Io(error).into(),
+        SnapshotError::KeyRequired => ErrorCode::KeyUnavailable.into(),
+        SnapshotError::Decrypt => ErrorCode::BadPassword.into(),
+        SnapshotError::UnsupportedVersion(_) | SnapshotError::UnsupportedCatalogSchema { .. } => {
+            ErrorCode::UnsupportedSchema.into()
+        }
+        SnapshotError::HeadChanged => ErrorCode::StorageTransient.into(),
+        _ => ErrorCode::Integrity.into(),
+    }
+}
+
+/// Written aside and renamed: a crash never leaves half a file.
+fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let temp = dir.join(format!("{name}.tmp"));
+    let mut file = std::fs::File::create(&temp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&temp, dir.join(name))
 }

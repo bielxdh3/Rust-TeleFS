@@ -47,7 +47,7 @@ The calls run on one Tokio runtime owned by the bridge. Kotlin has no constructo
 
 ## Drives on the phone
 
-`drives::Registry` is the Rust side of opening a drive; it is not exported to Kotlin yet, and it is tested against a fake transport only. It keeps the list of drives in the app's private directory, opens at most one volume per drive in a process, asks for the password of an encrypted drive the first time, and applies one device profile to all of them: cache and RAM buffer scaled to the phone's memory and free storage, and the Android boot identity. That RAM buffer is still volatile (see "Missing core support"). A drive with no local catalog opens empty: restoring it from the channel's snapshot, and finding or creating channels, are not done.
+`drives::Registry` is the Rust side of opening a drive; it is not exported to Kotlin yet, and it is tested against a fake transport only. It keeps the list of drives in the app's private directory, opens at most one volume per drive in a process, asks for the password of an encrypted drive the first time, and applies one device profile to all of them: cache and RAM buffer scaled to the phone's memory and free storage, and the Android boot identity. That RAM buffer is still volatile (see "Missing core support"). A drive with no local catalog is first restored from the channel's snapshot, with its folder routes, and does not open until that succeeds (a channel without a snapshot starts empty); the phone deletes nothing on the remote. Publishing snapshots, joining the PC's sync and finding or creating channels are not done.
 
 ## What the app does today
 
