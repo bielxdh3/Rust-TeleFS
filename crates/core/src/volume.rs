@@ -1608,6 +1608,19 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// Whether what a read of `h` downloads stays in the cache: not so for a dirty file or a
+    /// remote view, where fetching ahead would only download the same bytes twice.
+    pub fn read_fills_cache(&self, h: Handle) -> Result<bool> {
+        let id = self.node_of(h)?;
+        let guard = self.guard(id);
+        let _st = lock(&guard);
+        let node = self.file(id)?;
+        if node.readonly && self.inner.catalog.remote_view_file(id)?.is_some() {
+            return Ok(false);
+        }
+        Ok(!self.inner.cache.entry(id)?.is_some_and(|e| e.dirty))
+    }
+
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
         let stop = &self.inner.quiesce;
         let mut partial = None;

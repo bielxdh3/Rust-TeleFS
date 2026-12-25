@@ -63,7 +63,7 @@ impl ReadAhead {
         let mut state = self.state();
         state.end = Some(end);
         // A short read reached the end of the file: there is nothing ahead.
-        if sequential && data.len() == len {
+        if sequential && data.len() == len && volume.read_fills_cache(handle).unwrap_or(false) {
             let start = end.next_multiple_of(CHUNK);
             if state.fetch.as_ref().is_none_or(|f| f.start != start) {
                 Self::drop_fetch(&mut state);
