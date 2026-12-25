@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="upload_channel">Uploads</string>
+    <string name="upload_sending">Uploading</string>
+    <string name="upload_paused">Uploads paused</string>
+    <string name="upload_waiting">Uploads waiting</string>
+    <string name="upload_failed">Uploads failed</string>
+    <string name="upload_done">Uploads finished</string>
+    <string name="upload_left">Files left: %1$d · %2$d%%</string>
+    <string name="upload_pause">Pause</string>
+    <string name="upload_resume">Resume</string>
+    <string name="upload_retry">Try again</string>
+    <string name="upload_stopped">Open TeleFS to continue uploading</string>
+</resources>

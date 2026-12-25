@@ -1,6 +1,5 @@
 package io.github.bielxdh3.telefs.upload
 
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -45,7 +44,7 @@ class UploadLoopTest {
     fun theNoticeCountsWhatIsLeftAndSaysWhatItIsDoing() {
         val done = upload(UploadState.CONFIRMED, 100)
         assertEquals(Notice(Phase.Sending, 2, 50), notice(listOf(done, upload(UploadState.SENDING, 50), upload(UploadState.PAUSED))))
-        assertEquals(Notice(Phase.Sending, 1, 0), notice(listOf(upload(UploadState.QUEUED), )))
+        assertEquals(Notice(Phase.Sending, 1, 0), notice(listOf(upload(UploadState.QUEUED))))
         assertEquals(Notice(Phase.Paused, 1, 0), notice(listOf(upload(UploadState.PAUSED))))
         assertEquals(Notice(Phase.Paused, 1, 0), notice(listOf(upload(UploadState.PAUSING), upload(UploadState.CONFIRMED, 0, 0))))
         assertEquals(Notice(Phase.Failed, 1, 0), notice(listOf(upload(UploadState.FAILED))))
@@ -97,11 +96,7 @@ class UploadLoopTest {
         fake.add("b", 100)
         block = true
         val pass = launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                fake.runUploads { true }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            }
+            fake.runUploads { true }
         }
         assertEquals(UploadState.SENDING, fake.uploads().first().state)
         pass.cancelAndJoin()

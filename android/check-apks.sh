@@ -25,7 +25,10 @@ for abi in armeabi-v7a arm64-v8a; do
 
   badging="$("$tools/aapt2" dump badging "$apk")"
   grep -Eq "^(sdkVersion|minSdkVersion):'29'" <<< "$badging" || fail "$abi: minSdk is not 29"
-  if grep -q '^uses-permission' <<< "$badging"; then fail "$abi: the APK asks for a permission"; fi
+  # The upload service's permissions and no other.
+  permissions="$(sed -n "s/^uses-permission[^:]*: name='\([^']*\)'.*/\1/p" <<< "$badging" | sort | tr '\n' ' ')"
+  [ "$permissions" = "android.permission.FOREGROUND_SERVICE android.permission.FOREGROUND_SERVICE_DATA_SYNC android.permission.POST_NOTIFICATIONS " ] \
+    || fail "$abi: unexpected permissions: $permissions"
   if "$tools/apksigner" verify "$apk" > /dev/null 2>&1; then fail "$abi: the APK is signed"; fi
 
   libs="$(unzip -Z1 "$apk" 'lib/*' | sort | tr '\n' ' ')"
