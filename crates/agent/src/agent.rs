@@ -657,6 +657,17 @@ async fn apply_routes<T: Transport>(drive: &Drive<T>) {
     install_routes(drive, run.storage.as_ref());
 }
 
+const BACKUP_POSTPONED: &str = "backup postponed until this PC's changes are uploaded and sent to the other PCs; check Uploads for paused or failed files";
+
+/// Where the catalog stands against the sync log, for the head of a snapshot.
+#[derive(PartialEq, Eq)]
+enum SnapshotSync {
+    Off,
+    /// Everything here is in the log, up to this position, as this device.
+    At(String, i64),
+    Waiting,
+}
+
 /// Everything one snapshot publication needs.
 #[derive(Clone, Copy)]
 enum SyncPassState {
@@ -732,9 +743,9 @@ impl<T: Transport> SnapCtx<T> {
         })
     }
 
-    fn sync_position_for_snapshot(&self) -> Result<Option<(String, i64)>, String> {
+    fn sync_position_for_snapshot(&self) -> Result<SnapshotSync, String> {
         let Some(device) = self.sync_device() else {
-            return Ok(None);
+            return Ok(SnapshotSync::Off);
         };
         // This frontier includes our own records already published but not yet read back.
         let position = self
@@ -747,16 +758,16 @@ impl<T: Transport> SnapCtx<T> {
             .map_err(|e| e.to_string())?
             .is_empty()
         {
-            return Ok(None);
+            return Ok(SnapshotSync::Waiting);
         }
         let stats = self.volume.stats().map_err(|e| e.to_string())?;
         if stats.queue.pending_bytes != 0
             || stats.queue.failed_bytes != 0
             || stats.queue.unverified != 0
         {
-            return Ok(None);
+            return Ok(SnapshotSync::Waiting);
         }
-        Ok(Some((device, position)))
+        Ok(SnapshotSync::At(device, position))
     }
 }
 
@@ -830,6 +841,9 @@ impl ConflictNotice {
 
 enum SnapshotPublish {
     Published(Box<Head>),
+    /// Sync is on and this PC is ahead of the log: a head without a position would read as a
+    /// conflict on the other PCs, so nothing was published.
+    Postponed,
     Conflict(ConflictNotice),
 }
 
@@ -1244,12 +1258,16 @@ impl<T: Transport> SnapCtx<T> {
         if let Some(conflict) = self.preserve_if_stale(latest.clone()).await? {
             return Ok(SnapshotPublish::Conflict(conflict));
         }
+        // before the floor is lowered: a postponed backup must not hold back part deletion
+        let sync_position_before = self.sync_position_for_snapshot()?;
+        if sync_position_before == SnapshotSync::Waiting {
+            return Ok(SnapshotPublish::Postponed);
+        }
         let ledger = Ledger::load(&self.ledger).exporting(snapshots::now_ms());
         ledger.save(&self.ledger)?;
         self.volume
             .set_snapshot_floor(ledger.floor())
             .map_err(|e| e.to_string())?;
-        let sync_position_before = self.sync_position_for_snapshot()?;
         let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
         let (export_ms, bytes, _, saved) =
             tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
@@ -1257,12 +1275,10 @@ impl<T: Transport> SnapCtx<T> {
                 .map_err(|e| e.to_string())??;
         let sync_position_after = self.sync_position_for_snapshot()?;
         let sync_position = match (sync_position_before, sync_position_after) {
-            (Some((device, position)), Some((after_device, after_position)))
-                if device == after_device && position == after_position =>
-            {
-                Some(position)
-            }
-            _ => None,
+            (SnapshotSync::Off, SnapshotSync::Off) => None,
+            (before @ SnapshotSync::At(_, position), after) if before == after => Some(position),
+            // sync is on, or was toggled, and the export may hold what the log does not
+            _ => return Ok(SnapshotPublish::Postponed),
         };
         let store = store.with_sync_position(sync_position);
         let routing = lock(&self.routing).clone();
@@ -3599,6 +3615,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             });
                             true
                         }
+                        // not served: the daily run is tried again
+                        Ok(SnapshotPublish::Postponed) => {
+                            tracing::info!("snapshot of {id_s}: {BACKUP_POSTPONED}");
+                            let _ = events.send(Event::Notice {
+                                drive: Some(id_s.clone()),
+                                message: BACKUP_POSTPONED.to_owned(),
+                            });
+                            false
+                        }
                         Err(e) => {
                             tracing::warn!("snapshot of {id_s} failed: {e}");
                             let _ = events.send(Event::Notice {
@@ -4818,6 +4843,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             SnapshotPublish::Published(head) => *head,
             SnapshotPublish::Conflict(conflict) => {
                 return Err(err(ErrorCode::Conflict, conflict.message()));
+            }
+            SnapshotPublish::Postponed => {
+                return Err(err(ErrorCode::Conflict, BACKUP_POSTPONED));
             }
         };
         let published_at_ms = Ledger::load(&self.ledger_path(id))

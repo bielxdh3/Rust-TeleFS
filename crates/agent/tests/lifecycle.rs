@@ -9414,3 +9414,165 @@ async fn a_channel_chosen_while_a_folders_channel_is_made_is_kept() {
     resume.notify_one();
     fx.agent.shutdown().await;
 }
+
+async fn remote_head(transport: &Arc<FakeTransport>, channel: i64) -> Option<i32> {
+    let storage = telefs_telegram::storage::TelegramStorage::new(
+        transport.clone(),
+        telefs_telegram::transport::ChannelRef {
+            id: channel,
+            access_hash: channel * 7,
+        },
+        telefs_telegram::storage::StorageConfig::default(),
+        tokio_util::sync::CancellationToken::new(),
+    );
+    let remote = telefs_telegram::snapshot::SnapshotStore::new(storage, None);
+    remote.latest().await.unwrap().map(|(id, _)| id)
+}
+
+/// Write `path` and leave it waiting: it is paused before a byte of it can leave.
+async fn write_paused(agent: &Ag, transport: &FakeTransport, drive: &str, vol: &Vol, path: &str) {
+    transport.close_gate("save_file_part");
+    write_file(vol, path, b"not uploaded yet").await;
+    set_pause(agent, drive, vol, path, true).await;
+    transport.open_gate("save_file_part");
+}
+
+/// Regression: a backup made with sync on while an upload was pending published a head without a
+/// sync position, which the other PC could only take for a conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_of_a_synced_drive_waits_for_pending_uploads() {
+    let first = fixture(fast(), true).await;
+    let original = add(&first.agent, "shared", "X:").await;
+    mount(&first.agent, &original.id).await;
+    let turn_on = |drive: &str| RequestBody::SetDriveSync {
+        drive: drive.into(),
+        enabled: true,
+    };
+    let backup = |drive: &str| RequestBody::SnapshotNow {
+        drive: drive.into(),
+    };
+    ok(&first.agent, turn_on(&original.id)).await;
+    let a = first.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&a, "/a.txt", b"from a").await;
+    eventually("A to publish its file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/a.txt").unwrap().version > 0
+    })
+    .await;
+    ok(&first.agent, backup(&original.id)).await;
+    let channel =
+        telefs_agent::drive::load_drives(&first.paths.drives_file()).unwrap()[0].channel_id;
+
+    let other_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(other_pc.path().join("agent"));
+    let (second, mounter) = build(&paths, &first.transport, fast());
+    second.start().await;
+    let adopted = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &adopted.id).await;
+    ok(&second, turn_on(&adopted.id)).await;
+    let b = mounter.mounted.lock().unwrap()[0].1.clone();
+
+    write_paused(&second, &first.transport, &adopted.id, &b, "/held.txt").await;
+    let head = remote_head(&first.transport, channel).await;
+    let refused = second
+        .handle(backup(&adopted.id))
+        .await
+        .expect_err("the backup is postponed");
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert!(
+        refused.message.starts_with("backup postponed"),
+        "{refused:?}"
+    );
+    assert_eq!(remote_head(&first.transport, channel).await, head);
+    ok(&first.agent, backup(&original.id)).await;
+
+    set_pause(&second, &adopted.id, &b, "/held.txt", false).await;
+    eventually("B's file to be told to A", || async {
+        b.sync_pending().unwrap().is_empty() && a.stat("/held.txt").is_ok()
+    })
+    .await;
+    ok(&second, backup(&adopted.id)).await;
+    ok(&first.agent, backup(&original.id)).await;
+
+    second.shutdown().await;
+    first.agent.shutdown().await;
+}
+
+/// The same wait for the scheduled backup: the day is not served until it can be made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daily_backup_of_a_synced_drive_is_made_after_pending_uploads() {
+    const DAY: i64 = 24 * 3600;
+    let now = Arc::new(std::sync::atomic::AtomicI64::new(100 * DAY + 2 * 3600));
+    let clock = now.clone();
+    let mut t = fast();
+    t.clock = telefs_agent::schedule::Clock::new(move || (clock.load(Ordering::SeqCst), 0));
+    t.schedule_poll = Duration::from_millis(20);
+    let fx = fixture(t, true).await;
+    let d = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &d.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: d.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    ok(
+        &fx.agent,
+        RequestBody::SetSnapshotInterval {
+            drive: d.id.clone(),
+            interval_secs: 900,
+            daily_at: Some(3 * 60),
+        },
+    )
+    .await;
+    write_paused(&fx.agent, &fx.transport, &d.id, &volume, "/held.txt").await;
+    let channel = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
+    let mut events = fx.agent.subscribe();
+
+    now.store(100 * DAY + 3 * 3600 + 1, Ordering::SeqCst);
+    let said = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Notice { message, .. }) = events.recv().await
+                && message.starts_with("backup postponed")
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    said.expect("the window is told why there is no backup");
+    assert_eq!(remote_head(&fx.transport, channel).await, None);
+    // a postponed backup must not go on holding back the deletion of replaced parts
+    let ledger = std::fs::read(fx.paths.drive_dir(&d.id).join("snapshots.json")).unwrap();
+    let ledger: serde_json::Value = serde_json::from_slice(&ledger).unwrap();
+    assert!(
+        ledger["pending"].is_null(),
+        "nothing was exported: {ledger}"
+    );
+
+    set_pause(&fx.agent, &d.id, &volume, "/held.txt", false).await;
+    eventually("the upload to be told", || async {
+        volume.stat("/held.txt").unwrap().version > 0 && volume.sync_pending().unwrap().is_empty()
+    })
+    .await;
+    now.store(100 * DAY + 4 * 3600, Ordering::SeqCst);
+    eventually("the postponed daily backup", || async {
+        remote_head(&fx.transport, channel).await.is_some()
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
