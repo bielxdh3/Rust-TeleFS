@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs.ui
 
 import android.content.Context
+import android.os.Build
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -28,13 +29,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
 
 @Composable
-fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (String) -> Unit) {
+fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (String) -> Unit, lock: AppLock, ask: Ask) {
     val activity = LocalActivity.current!!
     val prefs = remember { activity.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE) }
     val language = prefs.getString(MainActivity.LANGUAGE, "").orEmpty()
@@ -58,6 +60,8 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                 activity.recreate()
             }
         }
+        Section(stringResource(R.string.security))
+        AppLockRow(lock, ask)
         Section(stringResource(R.string.demo))
         Row(
             Modifier.fillMaxWidth()
@@ -91,6 +95,35 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             color = MaterialTheme.colorScheme.primary,
             style = MaterialTheme.typography.labelLarge,
         )
+    }
+}
+
+/** The switch moves only once the owner is confirmed, which also shows that the prompt works here. */
+@Composable
+private fun AppLockRow(lock: AppLock, ask: Ask) {
+    val title = stringResource(R.string.app_lock)
+    // A lock left on after the screen lock was removed can still be switched off.
+    val usable = lock.canLock || lock.enabled
+    Row(
+        Modifier.fillMaxWidth()
+            .toggleable(lock.enabled, enabled = usable, role = Role.Switch) { on ->
+                if (lock.canLock) ask(title) { if (it) lock.set(on) } else lock.set(on)
+            }
+            .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(title)
+            val detail = when {
+                !lock.canLock -> stringResource(R.string.app_lock_needs_screen_lock)
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ->
+                    stringResource(R.string.app_lock_text) + " " + stringResource(R.string.app_lock_screenshots)
+                else -> stringResource(R.string.app_lock_text)
+            }
+            Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
+        Switch(lock.enabled, null, enabled = usable)
     }
 }
 

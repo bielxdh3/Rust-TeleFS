@@ -21,14 +21,32 @@ class AppLock(
         private set
     var canLock by mutableStateOf(secure())
         private set
-    var locked by mutableStateOf(false)
+    var locked by mutableStateOf(enabled && canLock)
         private set
 
-    fun stopped() {}
+    /** When the unlocked app left the screen. */
+    private var leftAt: Long? = null
 
-    fun started() {}
+    fun stopped() {
+        leftAt = if (locked) null else now()
+    }
 
-    fun unlocked() {}
+    fun started() {
+        canLock = secure()
+        // Removing the screen lock takes the owner's PIN, and with none left there is nothing to ask.
+        if (!canLock) locked = false
+        else if (enabled && leftAt?.let { now() - it >= LOCK_AFTER_MS } == true) locked = true
+        leftAt = null
+    }
 
-    fun set(on: Boolean) {}
+    fun unlocked() {
+        locked = false
+        leftAt = null
+    }
+
+    fun set(on: Boolean) {
+        enabled = on
+        save(on)
+        unlocked()
+    }
 }

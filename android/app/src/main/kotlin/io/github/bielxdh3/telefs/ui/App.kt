@@ -60,18 +60,21 @@ fun App(model: AppModel, state: AppState, lock: AppLock, ask: Ask) {
         val bars = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark }
         activity.enableEdgeToEdge(bars, bars)
     }
+    LaunchedEffect(lock.enabled) { activity.hideFromRecents(lock.enabled) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(1000)
             model.tick()
         }
     }
-    BackHandler(model.canGoBack) { model.back() }
+    BackHandler(!lock.locked && model.canGoBack) { model.back() }
 
     TeleFsTheme(dark) {
         Surface(Modifier.fillMaxSize()) {
-            when (state.screen) {
-                Screen.Main -> Main(model, state, theme) {
+            // Nothing else is composed while locked, dialogs included. The upload service does not care.
+            if (lock.locked) Box(Modifier.safeDrawingPadding()) { LockScreen(ask, lock::unlocked) }
+            else when (state.screen) {
+                Screen.Main -> Main(model, state, theme, lock, ask) {
                     theme = it
                     prefs.edit().putString(MainActivity.THEME, it).apply()
                 }
@@ -85,7 +88,14 @@ fun App(model: AppModel, state: AppState, lock: AppLock, ask: Ask) {
 }
 
 @Composable
-private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (String) -> Unit) {
+private fun Main(
+    model: AppModel,
+    state: AppState,
+    theme: String,
+    lock: AppLock,
+    ask: Ask,
+    onTheme: (String) -> Unit,
+) {
     Scaffold(
         modifier = Modifier.imePadding(),
         bottomBar = {
@@ -129,7 +139,7 @@ private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (Stri
             when (state.tab) {
                 Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state)
                 Tab.Uploads -> UploadsScreen(model, state)
-                Tab.Settings -> SettingsScreen(model, state, theme, onTheme)
+                Tab.Settings -> SettingsScreen(model, state, theme, onTheme, lock, ask)
             }
         }
     }
