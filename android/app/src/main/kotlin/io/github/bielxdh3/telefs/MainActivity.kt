@@ -1,9 +1,11 @@
 package io.github.bielxdh3.telefs
 
+import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.res.Configuration
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -15,6 +17,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.bielxdh3.telefs.ui.App
+import io.github.bielxdh3.telefs.ui.authenticate
 import io.github.bielxdh3.telefs.upload.UploadHost
 import io.github.bielxdh3.telefs.upload.UploadService
 import io.github.bielxdh3.telefs.upload.askForUploadNotifications
@@ -43,6 +46,19 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
     )
     var state by mutableStateOf(model.state)
         private set
+
+    private var appLock: AppLock? = null
+
+    /** Lives as long as the screens do, so a new process starts locked and a rotation does not. */
+    fun lock(context: Context): AppLock = appLock ?: run {
+        val app = context.applicationContext
+        val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        AppLock(
+            prefs.getBoolean(MainActivity.APP_LOCK, false),
+            { app.getSystemService(KeyguardManager::class.java).isDeviceSecure },
+            SystemClock::elapsedRealtime,
+        ) { prefs.edit().putBoolean(MainActivity.APP_LOCK, it).apply() }.also { appLock = it }
+    }
 
     init {
         model.onChange = {
@@ -76,6 +92,7 @@ class MainActivity : ComponentActivity() {
         }
         viewModel.model.onEmptyQueue = { UploadService.clearProgress(this) }
         viewModel.model.reconcile()
+        val lock = viewModel.lock(this)
         viewModel.model.onSave = { file ->
             viewModel.saving = file.id
             try {
@@ -85,19 +102,28 @@ class MainActivity : ComponentActivity() {
                 viewModel.model.saving(file.id) { throw IOException("No app can create documents") }
             }
         }
-        viewModel.model.onShareReady = { sendCopy(this, it) }
+        // The share sheet names the file, so a copy that is ready after the app locked goes nowhere.
+        viewModel.model.onShareReady = {
+            if (lock.locked) it.parentFile?.deleteRecursively() else sendCopy(this, it)
+        }
         val app = applicationContext
         viewModel.model.onShare = { file ->
             viewModel.model.sharing(file) { shareCopy(app, file.id, file.name) }
         }
         viewModel.model.onSignOut = { deleteShares(app, 0) }
         deleteShares(app, SHARE_KEPT_MS)
-        setContent { App(viewModel.model, viewModel.state) }
+        setContent { App(viewModel.model, viewModel.state, lock, ::authenticate) }
     }
 
     override fun onStart() {
         super.onStart()
+        viewModel.lock(this).started()
         viewModel.model.foregrounded()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.lock(this).stopped()
     }
 
     // A refused permission does not stop the service, only its notification.
@@ -110,6 +136,7 @@ class MainActivity : ComponentActivity() {
         const val PREFS = "ui"
         const val LANGUAGE = "language"
         const val THEME = "theme"
+        const val APP_LOCK = "app_lock"
 
         /** [base] in the language picked in Settings; empty follows the phone. */
         fun localized(base: Context): Context {

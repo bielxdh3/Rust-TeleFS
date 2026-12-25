@@ -40,6 +40,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.MainActivity
@@ -49,7 +50,12 @@ import io.github.bielxdh3.telefs.Tab
 import kotlinx.coroutines.delay
 
 @Composable
-fun App(model: AppModel, state: AppState) {
+fun App(
+    model: AppModel,
+    state: AppState,
+    lock: AppLock = remember { AppLock(false, { false }, { 0 }) {} },
+    ask: Ask = { _, _ -> {} },
+) {
     val activity = LocalActivity.current as ComponentActivity
     val prefs = remember { activity.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE) }
     // "light", "dark" or empty, which follows the phone.
@@ -60,18 +66,23 @@ fun App(model: AppModel, state: AppState) {
         val bars = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT) { dark }
         activity.enableEdgeToEdge(bars, bars)
     }
+    LaunchedEffect(lock.enabled) { activity.hideFromRecents(lock.enabled) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(1000)
             model.tick()
         }
     }
-    BackHandler(model.canGoBack) { model.back() }
+    BackHandler(!lock.locked && model.canGoBack) { model.back() }
 
+    val screens = rememberSaveableStateHolder()
     TeleFsTheme(dark) {
         Surface(Modifier.fillMaxSize()) {
-            when (state.screen) {
-                Screen.Main -> Main(model, state, theme) {
+            // Nothing else is composed while locked, dialogs included. The upload service does not care.
+            // The screens' saved state is kept: typed text, list places and a picker still waiting.
+            if (lock.locked) Box(Modifier.safeDrawingPadding()) { LockScreen(ask, lock::unlocked) }
+            else screens.SaveableStateProvider("screens") { when (state.screen) {
+                Screen.Main -> Main(model, state, theme, lock, ask) {
                     theme = it
                     prefs.edit().putString(MainActivity.THEME, it).apply()
                 }
@@ -79,13 +90,20 @@ fun App(model: AppModel, state: AppState) {
                 else -> Box(Modifier.safeDrawingPadding()) {
                     if (state.connectionFailed) ConnectionError(model) else SignInScreen(model, state)
                 }
-            }
+            } }
         }
     }
 }
 
 @Composable
-private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (String) -> Unit) {
+private fun Main(
+    model: AppModel,
+    state: AppState,
+    theme: String,
+    lock: AppLock,
+    ask: Ask,
+    onTheme: (String) -> Unit,
+) {
     // Above the tabs and the file screen, so that the lists keep their place while out of sight.
     val lists = rememberSaveableStateHolder()
     Scaffold(
@@ -131,7 +149,7 @@ private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (Stri
             when (state.tab) {
                 Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state, lists)
                 Tab.Uploads -> UploadsScreen(model, state)
-                Tab.Settings -> SettingsScreen(model, state, theme, onTheme)
+                Tab.Settings -> SettingsScreen(model, state, theme, onTheme, lock, ask)
             }
         }
     }
