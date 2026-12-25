@@ -149,6 +149,8 @@ type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 trait DriveOps: Send + Sync {
     fn stat(&self, id: u64) -> Result<Node>;
+    fn uid(&self, id: u64) -> Result<String>;
+    fn by_uid(&self, uid: &str) -> Result<Node>;
     fn list_children(&self, id: u64, offset: u32, limit: u32) -> Result<Vec<Node>>;
     fn mkdir(&self, parent: u64, name: &str) -> Result<Node>;
     fn rename(&self, id: u64, new_parent: u64, new_name: &str) -> Result<Node>;
@@ -176,6 +178,14 @@ trait DriveOps: Send + Sync {
 impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
     fn stat(&self, id: u64) -> Result<Node> {
         Ok(self.stat(id)?.into())
+    }
+
+    fn uid(&self, id: u64) -> Result<String> {
+        Ok(self.uid(id)?)
+    }
+
+    fn by_uid(&self, uid: &str) -> Result<Node> {
+        Ok(self.by_uid(uid)?.into())
     }
 
     fn list_children(&self, id: u64, offset: u32, limit: u32) -> Result<Vec<Node>> {
@@ -272,6 +282,15 @@ impl Drive {
 impl Drive {
     pub fn stat(&self, id: u64) -> Result<Node> {
         self.0.stat(id)
+    }
+
+    /// What names this node for good, the same on every device sharing the drive (ids are not).
+    pub fn uid(&self, id: u64) -> Result<String> {
+        self.0.uid(id)
+    }
+
+    pub fn by_uid(&self, uid: String) -> Result<Node> {
+        self.0.by_uid(&uid)
     }
 
     /// At most `limit` children from position `offset`, in name order. A short page is the last.
