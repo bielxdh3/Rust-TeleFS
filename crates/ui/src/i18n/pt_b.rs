@@ -1135,6 +1135,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Changes still to send: {}", "Alterações a enviar: {}"),
     (
+        "Files waiting to upload: {}",
+        "Arquivos aguardando envio: {}",
+    ),
+    (
         "Conflicting copies to review: {}",
         "Cópias em conflito para revisar: {}",
     ),

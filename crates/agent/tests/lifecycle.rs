@@ -9576,3 +9576,31 @@ async fn a_daily_backup_of_a_synced_drive_is_made_after_pending_uploads() {
     .await;
     fx.agent.shutdown().await;
 }
+
+/// Regression: the drive was reported up to date while a file still waited for its upload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_synced_drive_says_a_file_waits_for_its_upload() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    let mut events = fx.agent.subscribe();
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        },
+    )
+    .await;
+    write_paused(&fx.agent, &fx.transport, &drive.id, &volume, "/held.txt").await;
+
+    let told = next_sync(&mut events, |status| status.waiting == 1).await;
+    assert_eq!(told.pending, 0);
+    set_pause(&fx.agent, &drive.id, &volume, "/held.txt", false).await;
+    next_sync(&mut events, |status| {
+        status.waiting == 0 && status.pending == 0
+    })
+    .await;
+    fx.agent.shutdown().await;
+}

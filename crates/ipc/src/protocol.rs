@@ -1131,6 +1131,9 @@ pub struct SyncStatus {
     pub remote_check_succeeded: bool,
     /// Changes made here that the other PCs have not been told about.
     pub pending: u32,
+    /// Files still to be uploaded before the other PCs can be told about them.
+    #[serde(default)]
+    pub waiting: u32,
     /// Files and folders kept beside an original that another PC changed too.
     pub conflicts: u32,
     /// The other PCs deletions wait for.

@@ -698,6 +698,17 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    /// Files whose content here is not confirmed on the remote yet: the other PCs cannot be told
+    /// about it, so [`Volume::sync_pending`] leaves it out.
+    pub fn sync_waiting(&self) -> Result<u64> {
+        self.inner.db.with(|c| {
+            Ok(rows(c, None)?
+                .iter()
+                .filter(|r| !r.dir && !r.lost && (r.busy || r.dirty))
+                .count() as u64)
+        })
+    }
+
     /// `record` is in the channel as message `revision`.
     pub fn sync_sent(&self, record: &SyncRecord, revision: i64) -> Result<()> {
         self.inner.db.tx_durable(|c| {

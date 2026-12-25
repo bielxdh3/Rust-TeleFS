@@ -2650,6 +2650,7 @@ fn synced(on: bool) -> Event {
         on,
         remote_check_succeeded: true,
         pending: 0,
+        waiting: 0,
         conflicts: 0,
         devices: Vec::new(),
     })
@@ -2790,6 +2791,7 @@ fn a_partly_unmounted_drive_is_not_shown_as_mounted_or_up_to_date() {
         on: true,
         remote_check_succeeded: true,
         pending: 0,
+        waiting: 0,
         conflicts: 0,
         devices: Vec::new(),
     }));

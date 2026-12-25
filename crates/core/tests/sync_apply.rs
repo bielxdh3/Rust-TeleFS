@@ -261,3 +261,22 @@ async fn a_synced_delete_keeps_a_folder_with_a_file_of_this_pc() {
     deleted_folder_with_only_a_view(false, true).await;
     deleted_folder_with_only_a_view(true, true).await;
 }
+
+/// Regression: a file still to be uploaded is in no record, so nothing said it was missing on the
+/// other PCs.
+#[tokio::test]
+async fn a_file_not_uploaded_yet_is_counted_as_waiting() {
+    let mut pcs = Pair::new(Fx::new(PART, 1 << 20));
+    write(&pcs.a.vol, "/old.txt", b"old").await;
+    pcs.a_to_b().await;
+    assert_eq!(pcs.a.vol.sync_waiting().unwrap(), 0);
+
+    write(&pcs.a.vol, "/new.txt", b"new").await;
+    let h = pcs.a.vol.open_file("/old.txt").unwrap();
+    pcs.a.vol.write(h, 0, b"OLD").await.unwrap();
+    assert_eq!(pcs.a.vol.sync_waiting().unwrap(), 2, "one queued, one open");
+
+    pcs.a.vol.close(h).unwrap();
+    pcs.a_to_b().await;
+    assert_eq!(pcs.a.vol.sync_waiting().unwrap(), 0);
+}

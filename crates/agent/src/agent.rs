@@ -703,11 +703,12 @@ impl<T: Transport> SnapCtx<T> {
     fn sync_status(&self, drive: &str, remote_check_succeeded: bool) -> Result<SyncStatus, String> {
         let on = self.sync_device().is_some();
         let count = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
-        let pending = if on {
+        let (pending, waiting) = if on {
             let records = self.volume.sync_pending().map_err(|e| e.to_string())?;
-            count(records.len() as u64)
+            let waiting = self.volume.sync_waiting().map_err(|e| e.to_string())?;
+            (count(records.len() as u64), count(waiting))
         } else {
-            0
+            (0, 0)
         };
         Ok(SyncStatus {
             drive: drive.to_owned(),
@@ -715,6 +716,7 @@ impl<T: Transport> SnapCtx<T> {
             on,
             remote_check_succeeded,
             pending,
+            waiting,
             conflicts: count(self.volume.sync_conflicts().map_err(|e| e.to_string())?),
         })
     }
