@@ -1,7 +1,8 @@
 //! Positional file I/O that works on every OS and never touches the file cursor.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
+use std::path::Path;
 
 #[cfg(unix)]
 fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
@@ -18,6 +19,14 @@ fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<usize> {
 #[cfg(windows)]
 fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<usize> {
     std::os::windows::fs::FileExt::seek_write(f, buf, off)
+}
+
+/// Write `bytes` to `path` and wait until they are on disk. Use it for a file that is then renamed
+/// into place: without it a power loss can keep the new name and lose the contents.
+pub fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// Fill `buf` from `off`; bytes past the physical end of a sparse file read as zeros.

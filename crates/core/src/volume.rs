@@ -535,43 +535,6 @@ impl<S> Drop for PartialWrite<S> {
     }
 }
 
-/// A truncate saving over a lost file, which `begin_truncate` marked as new content in the making.
-/// Dropped without [`LostSave::saved`] (it failed or was cancelled), the file is lost again.
-struct LostSave<'a, S> {
-    volume: &'a Volume<S>,
-    id: NodeId,
-    saved: bool,
-}
-
-impl<S> LostSave<'_, S> {
-    /// The length changed: closing `h` now says the new content is complete.
-    fn saved(mut self, h: Handle) {
-        self.saved = true;
-        if let Some(open) = lock(&self.volume.inner.handles).get_mut(&h.0) {
-            open.creating = true;
-        }
-    }
-}
-
-impl<S> Drop for LostSave<'_, S> {
-    fn drop(&mut self) {
-        if self.saved {
-            return;
-        }
-        let undone = self.volume.inner.db.tx(|c| {
-            c.execute(
-                "UPDATE nodes SET content_lost = 1 WHERE id = ?1 AND content_lost = 2",
-                [self.id as i64],
-            )?;
-            Ok(())
-        });
-        if let Err(e) = undone {
-            // still marked as in the making, which no close clears
-            tracing::warn!("could not restore a lost file's marker: {e}");
-        }
-    }
-}
-
 struct ActiveUploadPart<'a>(&'a AtomicU64);
 
 impl ActiveUploadPart<'_> {
@@ -1405,20 +1368,30 @@ impl<S: RemoteStorage> Volume<S> {
             let creating = std::mem::take(&mut open.creating);
             (open.node, wrote, creating)
         };
-        if creating {
-            self.content_complete(id)?;
+        let finished = (|| {
+            if creating {
+                self.content_complete(id)?;
+            }
+            if wrote && !self.being_written(id, None) {
+                self.inner.cache.clear_open_write(id)?;
+            }
+            Ok(())
+        })();
+        // what could not be recorded is still owed: the next flush or close tries again
+        if finished.is_err()
+            && let Some(open) = lock(&self.inner.handles).get_mut(&h.0)
+        {
+            open.wrote |= wrote;
+            open.creating |= creating;
         }
-        if wrote && !self.being_written(id, None) {
-            self.inner.cache.clear_open_write(id)?;
-        }
-        Ok(())
+        finished
     }
 
     /// The content a new file was waiting for is all there.
     fn content_complete(&self, id: NodeId) -> Result<()> {
         self.inner.db.tx(|c| {
             c.execute(
-                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 4)",
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 3, 4)",
                 [id as i64],
             )?;
             Ok(())
@@ -1800,13 +1773,11 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
-        let lost = self.begin_truncate(h, id, len)?;
-        self.truncate_node(id, len, false, &self.inner.quiesce)
-            .await?;
-        if let Some(lost) = lost {
-            lost.saved(h);
+        if self.file(id)?.size != len {
+            self.mark_handle_wrote(h);
         }
-        Ok(())
+        self.truncate_node(id, len, false, &self.inner.quiesce, Some(h))
+            .await
     }
 
     /// Like [`Volume::truncate`]; cancelling `token` ends it with `Cancelled` before the length
@@ -1822,39 +1793,15 @@ impl<S: RemoteStorage> Volume<S> {
         if token.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        let lost = self.begin_truncate(h, id, len)?;
-        let stop = self.inner.quiesce.child_token();
-        let truncate = self.truncate_node(id, len, false, &stop);
-        let result = stoppable(token, &stop, truncate).await;
-        match result {
-            Err(_) if token.is_cancelled() => Err(CoreError::Cancelled),
-            result => {
-                if let (Ok(()), Some(lost)) = (&result, lost) {
-                    lost.saved(h);
-                }
-                result
-            }
-        }
-    }
-
-    /// What a truncate through handle `h` records before the length changes.
-    fn begin_truncate(&self, h: Handle, id: NodeId, len: u64) -> Result<Option<LostSave<'_, S>>> {
-        let node = self.file(id)?;
-        // saving over a file whose content was lost, even as an empty file, is a new content
-        let saving_over_lost = self.inner.db.tx(|c| {
-            Ok(c.execute(
-                "UPDATE nodes SET content_lost = 2 WHERE id = ?1 AND content_lost = 1",
-                [id as i64],
-            )?)
-        })? > 0;
-        if node.size != len {
+        if self.file(id)?.size != len {
             self.mark_handle_wrote(h);
         }
-        Ok(saving_over_lost.then(|| LostSave {
-            volume: self,
-            id,
-            saved: false,
-        }))
+        let stop = self.inner.quiesce.child_token();
+        let truncate = self.truncate_node(id, len, false, &stop, Some(h));
+        match stoppable(token, &stop, truncate).await {
+            Err(_) if token.is_cancelled() => Err(CoreError::Cancelled),
+            result => result,
+        }
     }
 
     /// `by_import` is set only by the import that replaces the file, which may cut it while
@@ -1865,6 +1812,7 @@ impl<S: RemoteStorage> Volume<S> {
         len: u64,
         by_import: bool,
         stop: &CancellationToken,
+        h: Option<Handle>,
     ) -> Result<()> {
         ensure_running(stop)?;
         if len > MAX_FILE_SIZE {
@@ -1878,7 +1826,8 @@ impl<S: RemoteStorage> Volume<S> {
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, stop.clone());
         loop {
             ensure_running(stop)?;
-            match self.truncate_step(id, len, by_import)? {
+            match self.truncate_step(id, len, by_import, h)? {
+                // still under the writer lock
                 Step::Done => return Ok(()),
                 Step::Fetch {
                     blocks,
@@ -1896,6 +1845,40 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
         }
+    }
+
+    /// Saving over a file whose content was lost, even as an empty file, is a new content, which
+    /// closing `h` says is complete. Claimed in the transaction that sets the length (`None`: it
+    /// already is that long): a truncate that fails or is cancelled never touches the marker, and
+    /// an applied one is never reported as failed.
+    /// Every handle that saves over it owes that completion (marker 3), so one that goes away
+    /// takes nothing from the others; a file still being created (2) stays its creator's.
+    /// `also` makes the other catalog changes of the new length in that same transaction.
+    pub(super) fn commit_truncate(
+        &self,
+        id: NodeId,
+        len: Option<u64>,
+        h: Option<Handle>,
+        also: impl FnOnce(&rusqlite::Connection) -> Result<()>,
+    ) -> Result<()> {
+        let claimed = self.inner.db.tx(|c| {
+            also(c)?;
+            if let Some(len) = len {
+                crate::catalog::set_size_tx(c, id, len)?;
+            }
+            Ok(h.is_some()
+                && c.execute(
+                    "UPDATE nodes SET content_lost = 3 WHERE id = ?1 AND content_lost IN (1, 3)",
+                    [id as i64],
+                )? > 0)
+        })?;
+        if claimed
+            && let Some(h) = h
+            && let Some(open) = lock(&self.inner.handles).get_mut(&h.0)
+        {
+            open.creating = true;
+        }
+        Ok(())
     }
 
     // ----- internals: lookup helpers -----
@@ -3528,12 +3511,18 @@ impl<S: RemoteStorage> Volume<S> {
     }
 }
 
+/// Is there a catalog in `root`? An empty file is what a power loss can leave behind: it holds no
+/// drive, so it counts as absent. Ask this before [`Db::open`], which would make it a valid one.
+pub fn holds_a_catalog(root: &Path) -> bool {
+    std::fs::metadata(root.join("catalog.db")).is_ok_and(|file| file.is_file() && file.len() > 0)
+}
+
 /// Does the volume stored in `root` still hold data that is not confirmed remotely: an upload
 /// job that has not finished (queued, failed or unverified) or dirty cache data? Reads the
 /// catalog only, so it works while the volume is not open. No catalog means nothing pending.
 pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
     let db_path = root.join("catalog.db");
-    if !db_path.is_file() {
+    if !holds_a_catalog(root) {
         return Ok(false);
     }
     let db = Db::open(&db_path)?;
@@ -3554,7 +3543,7 @@ pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
 /// `None` when there is nothing to save: no catalog, or no file or folder was ever created.
 pub fn catalog_identity(root: &Path) -> Result<Option<[u8; 32]>> {
     let db_path = root.join("catalog.db");
-    if !db_path.is_file() {
+    if !holds_a_catalog(root) {
         return Ok(None);
     }
     let db = Db::open(&db_path)?;

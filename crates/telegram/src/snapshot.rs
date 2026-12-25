@@ -567,7 +567,7 @@ impl<T: Transport> SnapshotStore<T> {
     }
 
     fn write_and_verify(dest: &Path, bytes: &[u8]) -> Result<u32, SnapshotError> {
-        std::fs::write(dest, bytes)?;
+        telefs_core::write_synced(dest, bytes)?;
         match verify_catalog(dest) {
             Ok(v) => Ok(v),
             Err(e) => {
@@ -625,6 +625,15 @@ pub fn install_catalog(root: &std::path::Path, staged: &std::path::Path) -> std:
         }
     }
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    // Nothing to set aside: an empty file must not replace an earlier backup.
+    if !telefs_core::volume::holds_a_catalog(root) {
+        for ext in ["", "-wal", "-shm"] {
+            match std::fs::remove_file(root.join(format!("catalog.db{ext}"))) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+    }
     for ext in ["", "-wal", "-shm"] {
         let from = root.join(format!("catalog.db{ext}"));
         if !from.exists() {

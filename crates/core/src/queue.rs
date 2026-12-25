@@ -324,7 +324,7 @@ impl Queue {
         self.db.tx(|c| {
             let staged = if rebooted { "unverified" } else { "queued" };
             // a file its creator never closed is not an empty file
-            c.execute("UPDATE nodes SET content_lost = 1 WHERE content_lost = 2", [])?;
+            c.execute("UPDATE nodes SET content_lost = 1 WHERE content_lost IN (2, 3)", [])?;
             if rebooted {
                 // data written after its last fsync may be damaged, whatever the job's state
                 c.execute(

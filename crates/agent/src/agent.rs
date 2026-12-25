@@ -29,7 +29,7 @@ use telefs_core::volume::{
     ImportOptions, RemoteViewFile, UploadFileProgress as CoreUploadFileProgress,
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
 };
-use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data};
+use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data, holds_a_catalog};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::*;
@@ -106,7 +106,7 @@ fn save_imported_chats(path: &Path, chats: &[ImportedChatInfo]) -> Result<(), St
     })
     .map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    telefs_core::write_synced(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -848,7 +848,7 @@ fn save_snapshot_cursor(path: &Path, cursor: &SnapshotCursor) -> Result<(), Stri
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(cursor).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    telefs_core::write_synced(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -1348,9 +1348,9 @@ fn save_conflict_copy(
     let path = root.join(format!("remote-{remote}-{conflict_identity}"));
     std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
     let catalog = path.join("catalog.db");
-    if !catalog.exists() {
+    if !holds_a_catalog(&path) {
         let tmp = path.join("catalog.db.tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        telefs_core::write_synced(&tmp, bytes).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &catalog).map_err(|e| e.to_string())?;
     }
     let manifest = ConflictManifest {
@@ -1364,7 +1364,7 @@ fn save_conflict_copy(
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     let tmp = path.join("manifest.json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    telefs_core::write_synced(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(tmp, path.join("manifest.json")).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -1593,11 +1593,17 @@ fn core_err(e: CoreError) -> ErrorBody {
 fn local_dirs_have_entries(dirs: &[PathBuf]) -> std::io::Result<bool> {
     for dir in dirs {
         match std::fs::read_dir(dir) {
-            Ok(mut entries) => match entries.next() {
-                Some(Ok(_)) => return Ok(true),
-                Some(Err(error)) => return Err(error),
-                None => {}
-            },
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if entry.file_name() != "catalog.db"
+                        || !entry.path().is_file()
+                        || holds_a_catalog(dir)
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
@@ -2324,12 +2330,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 && self
                     .session_pending
                     .load(std::sync::atomic::Ordering::SeqCst)
-                && self
-                    .paths
-                    .drive_dir(&id)
-                    .join("vol")
-                    .join("catalog.db")
-                    .is_file();
+                && holds_a_catalog(&self.paths.drive_dir(&id).join("vol"));
             if auto
                 && !enc
                 && (self.auth.state() == AuthState::LoggedIn || can_mount_from_pending)
@@ -2386,9 +2387,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         drive: &Drive<T>,
         change: impl Fn(&mut DriveRecord) -> Option<R>,
     ) -> Result<Option<R>, ErrorBody> {
+        if !self.save_changed(_persist, drive, &change)? {
+            return Ok(None);
+        }
+        Ok(change(&mut lock(&drive.rec)))
+    }
+
+    /// The first half of a route change: saves the drives as they will be after `change`, and
+    /// leaves the records alone. For a change that no reader may see until a later step has
+    /// worked: make it to the record after that step, or [`Self::save_held`] to take it back,
+    /// without letting go of `persist` in between. `false`: `change` changes nothing.
+    fn save_changed<R>(
+        &self,
+        _persist: &std::sync::MutexGuard<'_, ()>,
+        drive: &Drive<T>,
+        change: impl Fn(&mut DriveRecord) -> Option<R>,
+    ) -> Result<bool, ErrorBody> {
         let mut next = lock(&drive.rec).clone();
         if change(&mut next).is_none() {
-            return Ok(None);
+            return Ok(false);
         }
         let recs: Vec<DriveRecord> = lock(&self.drives)
             .values()
@@ -2401,12 +2418,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             })
             .collect();
         save_drives(&self.paths.drives_file(), &recs).map_err(|e| err(ErrorCode::Internal, e))?;
-        Ok(change(&mut lock(&drive.rec)))
+        Ok(true)
     }
 
     fn save(&self) -> Result<(), ErrorBody> {
         Self::failing_save()?;
-        let _persist = lock(&self.persist);
+        self.save_held(&lock(&self.persist))
+    }
+
+    /// [`Self::save`] for a caller that holds `persist`.
+    fn save_held(&self, _persist: &std::sync::MutexGuard<'_, ()>) -> Result<(), ErrorBody> {
         let recs: Vec<DriveRecord> = lock(&self.drives)
             .values()
             .map(|d| lock(&d.rec).clone())
@@ -2702,7 +2723,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let text = format!("{}\n{device}", if enabled { "on" } else { "off" });
         let tmp = file.with_extension("tmp");
         if let Err(e) = std::fs::create_dir_all(&dir)
-            .and_then(|()| std::fs::write(&tmp, text))
+            .and_then(|()| telefs_core::write_synced(&tmp, text.as_bytes()))
             .and_then(|()| std::fs::rename(&tmp, &file))
         {
             if was_on && let Some(gate) = &gate {
@@ -3103,6 +3124,56 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     // ----- mounting -----
 
+    /// Makes a downloaded backup the local state of a drive that has no catalog: the cursor, then
+    /// the routes, then the catalog. The catalog goes last because without it the next mount
+    /// recovers again and writes the other two anew.
+    ///
+    /// What a failure leaves: at the cursor, the old state; at the routes, a cursor that the next
+    /// recovery replaces; at the catalog, that cursor and the old routes, saved back.
+    ///
+    /// The record gets the routes only once the catalog is in, so nobody sees them before.
+    fn commit_recovered_catalog(
+        &self,
+        d: &Drive<T>,
+        root: &Path,
+        staged: &Path,
+        routing: &RemoteRouting,
+        cursor: &SnapshotCursor,
+    ) -> Result<(), ErrorBody> {
+        let not_installed = |e: std::io::Error| {
+            err(
+                ErrorCode::Internal,
+                format!("could not install the remote catalog: {e}"),
+            )
+        };
+        std::fs::create_dir_all(root).map_err(not_installed)?;
+        let id = lock(&d.rec).id.clone();
+        // held so that no route change is saved between the new routes and putting them back
+        let persist = lock(&self.persist);
+        save_snapshot_cursor(
+            &self.paths.drive_dir(&id).join("snapshot-state.json"),
+            cursor,
+        )
+        .map_err(|e| err(ErrorCode::Internal, e))?;
+        Self::failing_save()?;
+        let set_routes = |current: &mut DriveRecord| {
+            current.folder_channels = routing.folder_channels.clone();
+            current.known_channels = routing.known_channels.clone();
+            Some(())
+        };
+        self.save_changed(&persist, d, set_routes)?;
+        #[cfg(test)]
+        if let Some(step) = BEFORE_INSTALL.with(|step| step.borrow_mut().take()) {
+            step();
+        }
+        if let Err(e) = install_catalog(root, staged) {
+            self.save_held(&persist)?;
+            return Err(not_installed(e));
+        }
+        set_routes(&mut lock(&d.rec));
+        Ok(())
+    }
+
     async fn do_mount(
         &self,
         d: &Arc<Drive<T>>,
@@ -3114,7 +3185,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             && self
                 .session_pending
                 .load(std::sync::atomic::Ordering::SeqCst)
-            && root.join("catalog.db").is_file();
+            && holds_a_catalog(&root);
         if !local_startup_mount {
             self.require_login()?;
         }
@@ -3191,7 +3262,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let mut imported_dialogs: Vec<_> = lock(&self.imported_chats).keys().copied().collect();
         imported_dialogs.extend(rec.folder_channels.values().map(|route| route.dialog_id));
         storage.configure_dialog_views(&imported_dialogs);
-        if !root.join("catalog.db").exists() {
+        // A power loss can keep the name of a catalog and lose its contents. An empty file holds
+        // no drive: leaving it would open an empty one and never recover the real one.
+        let catalog = root.join("catalog.db");
+        if catalog.is_file() && !holds_a_catalog(&root) {
+            std::fs::remove_file(&catalog).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        }
+        if !catalog.exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
                     .map_err(|e| err(ErrorCode::Internal, e.to_string()))?
@@ -3225,30 +3302,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Ok((_, routing, restored_head_id)) => {
                     let bytes = std::fs::read(&staged)
                         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-                    self.change_routes(d, |current| {
-                        current.folder_channels = routing.folder_channels.clone();
-                        current.known_channels = routing.known_channels.clone();
-                        Some(())
-                    })?;
-                    rec = lock(&d.rec).clone();
-                    install_routes(d, Some(&storage));
-                    save_snapshot_cursor(
-                        &self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
+                    self.commit_recovered_catalog(
+                        d,
+                        &root,
+                        &staged,
+                        &routing,
                         &SnapshotCursor {
                             head_message_id: Some(restored_head_id),
                             catalog_hash: Some(hash_hex(&bytes)),
                             ..SnapshotCursor::default()
                         },
-                    )
-                    .map_err(|e| err(ErrorCode::Internal, e))?;
-                    std::fs::create_dir_all(&root)
-                        .and_then(|()| install_catalog(&root, &staged))
-                        .map_err(|e| {
-                            err(
-                                ErrorCode::Internal,
-                                format!("could not install the remote catalog: {e}"),
-                            )
-                        })?;
+                    )?;
+                    rec = lock(&d.rec).clone();
+                    install_routes(d, Some(&storage));
                 }
                 Err(SnapshotError::NoSnapshot) => {}
                 Err(e) => return Err(err(ErrorCode::Internal, e.to_string())),
@@ -4297,7 +4363,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .filter(|dir| dir.as_path() != drive_dir.as_path())
                 .cloned(),
         );
-        let catalog_missing = !root.join("catalog.db").is_file();
+        let catalog_missing = !holds_a_catalog(&root);
         let ledger = self.ledger_path(id);
         let (pending, saved, incomplete) = tokio::task::spawn_blocking(move || {
             let incomplete = catalog_missing && local_dirs_have_entries(&incomplete_dirs)?;
@@ -4797,7 +4863,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             ));
         }
         // Never replace a catalog that describes data not yet confirmed remotely.
-        if root.join("catalog.db").exists() {
+        if holds_a_catalog(&root) {
             let r2 = root.clone();
             let cfg = volume_config(&rec.options, &root, &rec.id);
             let storage = TelegramStorage::new(
@@ -4912,62 +4978,48 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // Persist the routes from the same snapshot as the staged catalog before exposing the
         // restored catalog to the next mount. The on-disk journal makes this pair recoverable if
         // the process stops before installation completes.
-        // only the routes: other settings may change meanwhile. Answers with the ones replaced.
-        let set_routes = |persist: &std::sync::MutexGuard<'_, ()>,
-                          folders: &BTreeMap<String, ChannelRoute>,
-                          known: &[ChannelRef]| {
-            self.change_routes_held(persist, &d, |current| {
-                let replaced = (
-                    current.folder_channels.clone(),
-                    current.known_channels.clone(),
-                );
-                current.folder_channels = folders.clone();
-                current.known_channels = known.to_vec();
-                Some(replaced)
-            })
+        // Only the routes: other settings may change meanwhile. The record gets them once the
+        // catalog is in, so nobody sees them before.
+        let set_routes = |current: &mut DriveRecord| {
+            current.folder_channels = pending.folder_channels.clone();
+            current.known_channels = pending.known_channels.clone();
+            Some(())
         };
         // A journal left behind would apply, after a restart, a restore reported as failed.
         // Without a catalog it is what keeps the next mount from starting an empty one.
         let discard_journal = || {
-            if root.join("catalog.db").exists() {
+            if holds_a_catalog(&root) {
                 discard_pending_restore(&root)
             } else {
                 Ok(())
             }
         };
-        let replaced = writable
-            .and_then(|()| set_routes(&persist, &routing.folder_channels, &pending.known_channels));
-        let replaced = match replaced {
-            Ok(replaced) => replaced,
-            Err(e) => {
-                if let Err(cleanup) = discard_journal() {
-                    return Err(err(
-                        ErrorCode::Internal,
-                        format!(
-                            "could not persist routes for catalog restore ({}); could not clear its recovery journal ({cleanup})",
-                            e.message
-                        ),
-                    ));
-                }
-                let _ = std::fs::remove_file(&staged);
+        if let Err(e) = writable.and_then(|()| self.save_changed(&persist, &d, set_routes)) {
+            if let Err(cleanup) = discard_journal() {
                 return Err(err(
                     ErrorCode::Internal,
                     format!(
-                        "could not persist routes for catalog restore: {}",
+                        "could not persist routes for catalog restore ({}); could not clear its recovery journal ({cleanup})",
                         e.message
                     ),
                 ));
             }
-        };
+            let _ = std::fs::remove_file(&staged);
+            return Err(err(
+                ErrorCode::Internal,
+                format!(
+                    "could not persist routes for catalog restore: {}",
+                    e.message
+                ),
+            ));
+        }
         #[cfg(test)]
         if let Some(step) = BEFORE_INSTALL.with(|step| step.borrow_mut().take()) {
             step();
         }
         let installed = install_catalog(&root, &pending_catalog);
         if let Err(e) = installed {
-            if let Some((folders, known)) = &replaced
-                && let Err(rollback) = set_routes(&persist, folders, known)
-            {
+            if let Err(rollback) = self.save_held(&persist) {
                 return Err(err(
                     ErrorCode::Internal,
                     format!(
@@ -4990,6 +5042,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 format!("could not install the restored catalog (the current one is kept): {e}"),
             ));
         }
+        set_routes(&mut lock(&d.rec));
         install_routes(&d, None);
         save_snapshot_cursor(
             &self.paths.drive_dir(id).join("snapshot-state.json"),
