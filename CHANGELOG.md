@@ -3,6 +3,8 @@
 ## 1.2.0
 
 - A file still being created, copied or discarded is no longer synced to other PCs as empty, and another program closing it mid-copy no longer starts its upload.
+- Cancelling an upload now asks first, because it removes the file from the drive.
+- More screens and error messages are translated into Portuguese, with decimal commas, and the window holds up better at its smallest size.
 - A file still being copied when TeleFS closed or the drive was force-unmounted is not uploaded as complete: what is saved on disk is held for your decision, and what was only in the memory buffer is lost and must be copied again.
 - Sync-log batches are serialized per volume, and read cursors never move backwards.
 - A refused unmount no longer stops a mounted drive from syncing.
