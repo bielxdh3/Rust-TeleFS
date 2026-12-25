@@ -1,13 +1,22 @@
-//! The uploads of one drive and what the user can do with them, over the core queue. An action
-//! names the file and the publication the app showed, so it never hits a newer one.
+//! The uploads of one drive: what sends them and what the user can do with them, over the core
+//! queue. An action names the file and the publication the app showed, so it never hits a newer
+//! one.
 
 use crate::error::{BridgeError, ErrorCode};
 use crate::facade::Drive;
+use crate::runtime::{Cancellation, run};
+use std::time::Duration;
 use telefs_core::catalog::NodeId;
+use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::{UploadFileProgress, UploadFileState};
 
 type Result<T> = std::result::Result<T, BridgeError>;
+
+/// Files sent side by side, as on the PC.
+const UPLOAD_JOBS: usize = 8;
+/// What parts a writer left on the network get to finish when the uploads stop, as on the PC.
+const STOP_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UploadState {
@@ -33,6 +42,56 @@ pub struct Upload {
 }
 
 impl<S: RemoteStorage> Drive<S> {
+    /// One upload pass: sends every job that is due, and returns when none is left or `cancel`
+    /// requeues the ones on their way. Failed and paused uploads stay as they are.
+    ///
+    /// `may_send` is where the caller's own conditions (network, battery) go: `false` starts
+    /// nothing and is returned. If they change during a pass, the caller cancels it.
+    pub async fn run_uploads(
+        &self,
+        may_send: impl FnOnce() -> bool,
+        cancel: &Cancellation,
+    ) -> Result<bool> {
+        if !may_send() {
+            return Ok(false);
+        }
+        let (volume, token) = (self.volume.clone(), cancel.token());
+        run(async move { volume.run_uploads_cancellable(UPLOAD_JOBS, &token).await }).await?;
+        Ok(true)
+    }
+
+    /// For when the service stops, after it cancelled its passes. Returns how many files have
+    /// edits only in memory: while that is not zero the process must stay alive and go on
+    /// sending, as they are never copied to disk. The drive stays usable.
+    pub async fn stop_uploads(&self) -> Result<u64> {
+        let volume = self.volume.clone();
+        run(async move {
+            volume.stop_part_uploads(STOP_GRACE).await;
+            let (in_memory, _) = volume.ram_only_uploads()?;
+            if in_memory == 0 {
+                volume.persist_pending_writes_to_disk()?;
+            }
+            Ok::<_, CoreError>(in_memory)
+        })
+        .await
+    }
+
+    /// When to run the next pass (unix milliseconds; a time already past means now). `None`:
+    /// nothing is waiting to be sent.
+    pub fn next_upload_due(&self) -> Result<Option<i64>> {
+        Ok(self.volume.next_upload_due()?)
+    }
+
+    /// Pause every unfinished upload; returns how many it paused.
+    pub fn pause_all_uploads(&self) -> Result<u64> {
+        Ok(self.volume.pause_all_uploads()?)
+    }
+
+    /// Queue every failed upload again; returns how many there were.
+    pub fn retry_failed_uploads(&self) -> Result<u64> {
+        Ok(self.volume.retry_failed()?)
+    }
+
     /// Every unfinished upload, and those confirmed since `day_start_ms` (unix milliseconds).
     pub fn uploads(&self, day_start_ms: i64) -> Result<Vec<Upload>> {
         let unverified = self.unverified_ids()?;

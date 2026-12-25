@@ -225,7 +225,11 @@ async fn the_executor_is_driven_through_the_exported_object() {
     assert!(drive.next_upload_due().unwrap().is_some());
     assert_eq!(drive.pause_all_uploads().unwrap(), 1);
     let upload = drive.uploads(0).unwrap().remove(0);
-    assert!(drive.resume_upload(upload.id, upload.publication_id).unwrap());
+    assert!(
+        drive
+            .resume_upload(upload.id, upload.publication_id)
+            .unwrap()
+    );
     let held = drive.run_uploads(Arc::new(Gate(false)), cancel.clone());
     assert!(!held.await.unwrap());
     let sent = drive.run_uploads(Arc::new(Gate(true)), cancel);
