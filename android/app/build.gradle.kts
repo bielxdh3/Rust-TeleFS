@@ -51,6 +51,8 @@ androidComponents {
 }
 
 dependencies {
+    // For the @RequiresApi the generated bindings carry.
+    implementation("androidx.annotation:annotation:1.11.0")
     implementation("net.java.dev.jna:jna:5.19.1@aar")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
 
