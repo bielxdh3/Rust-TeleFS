@@ -63,13 +63,14 @@ fun SignInScreen(model: AppModel, state: AppState) {
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            val roomy = maxHeight >= 500.dp
             when (state.screen) {
                 Screen.Qr -> {
                     Logo()
                     Qr(model)
                 }
                 Screen.Phone -> {
-                    Logo()
+                    if (roomy) Logo()
                     Phone(model, state)
                 }
                 Screen.Code -> Code(model, state)

@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -95,4 +96,10 @@ fun MainButton(text: String, onClick: () -> Unit) =
 
 @Composable
 fun LinkButton(text: String, onClick: () -> Unit) =
-    TextButton(onClick, Modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp)) { Text(text) }
+    TextButton(
+        onClick,
+        Modifier.heightIn(min = 48.dp),
+        shape = RoundedCornerShape(8.dp),
+        // No side inset, so the text lines up with the fields and headings.
+        contentPadding = PaddingValues(vertical = 8.dp),
+    ) { Text(text) }

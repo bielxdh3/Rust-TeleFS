@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -15,12 +16,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -87,12 +88,16 @@ fun UploadsScreen(model: AppModel, state: AppState) {
             title = { Text(stringResource(R.string.cancel_title)) },
             text = { Text(stringResource(R.string.cancel_text, upload.name)) },
             confirmButton = {
-                TextButton(model::confirmCancel, Modifier.heightIn(min = 48.dp)) {
-                    Text(stringResource(R.string.cancel_confirm), color = MaterialTheme.colorScheme.error)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MainButton(stringResource(R.string.cancel_keep), model::keepUpload)
+                    OutlinedButton(
+                        model::confirmCancel,
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                    ) { Text(stringResource(R.string.cancel_confirm)) }
                 }
-            },
-            dismissButton = {
-                TextButton(model::keepUpload, Modifier.heightIn(min = 48.dp)) { Text(stringResource(R.string.cancel_keep)) }
             },
         )
     }
@@ -127,21 +132,25 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
                 )
             }
         }
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val paused = upload.status == UploadStatus.Paused
-            Action(if (paused) Icons.play else Icons.pause, stringResource(if (paused) R.string.resume else R.string.pause)) {
+            Action(
+                if (paused) Icons.play else Icons.pause,
+                stringResource(if (paused) R.string.resume else R.string.pause),
+                Modifier.weight(1f),
+            ) {
                 model.togglePause(upload.id)
             }
-            Action(Icons.close, stringResource(R.string.cancel)) { model.askCancel(upload.id) }
+            Action(Icons.close, stringResource(R.string.cancel), Modifier.weight(1f)) { model.askCancel(upload.id) }
         }
     }
 }
 
 @Composable
-private fun Action(icon: ImageVector, text: String, onClick: () -> Unit) =
+private fun Action(icon: ImageVector, text: String, modifier: Modifier, onClick: () -> Unit) =
     OutlinedButton(
         onClick,
-        Modifier.heightIn(min = 48.dp),
+        modifier.heightIn(min = 48.dp),
         shape = RoundedCornerShape(8.dp),
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     ) {

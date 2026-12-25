@@ -2,7 +2,6 @@ package io.github.bielxdh3.telefs.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -24,10 +23,10 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,6 +38,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -56,8 +56,9 @@ fun OfflineBanner(offline: Boolean) {
     if (!offline) return
     Text(
         stringResource(R.string.offline),
-        Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant)
-            .padding(horizontal = 16.dp, vertical = 8.dp)
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp)
             .semantics { liveRegion = LiveRegionMode.Polite },
         style = MaterialTheme.typography.bodySmall,
     )
@@ -119,7 +120,7 @@ fun FilesScreen(model: AppModel, state: AppState) {
         TextField(
             state.query,
             model::search,
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
             placeholder = { Text(stringResource(R.string.search)) },
             leadingIcon = { Icon(Icons.search, null) },
             singleLine = true,
@@ -145,7 +146,12 @@ fun FilesScreen(model: AppModel, state: AppState) {
                 // Folders come first, so the first file starts the files section.
                 if (entry.id == firstFile) {
                     Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.weight(1f)) { Section(stringResource(R.string.tab_files)) }
+                        Text(
+                            stringResource(R.string.tab_files),
+                            Modifier.weight(1f).padding(start = 16.dp).semantics { heading() },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
                         val sort = stringResource(if (state.byName) R.string.sort_name else R.string.sort_newest)
                         val spoken = stringResource(R.string.sorted_by, sort)
                         TextButton(
