@@ -457,3 +457,13 @@ fn an_upload_that_ends_late_leaves_a_held_job_held() {
     assert_eq!(failed, JobState::Unverified);
     assert_eq!(f.state(n), JobState::Unverified);
 }
+
+#[test]
+fn an_upload_in_flight_cannot_take_a_job_out_of_unverified() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 5);
+    f.q.claim_next().unwrap();
+    f.q.mark_unverified(n).unwrap();
+    f.q.requeue(n).unwrap();
+    assert_eq!(f.state(n), JobState::Unverified);
+}

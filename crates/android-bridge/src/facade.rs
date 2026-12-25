@@ -84,7 +84,8 @@ impl<S: RemoteStorage> Drive<S> {
     }
 }
 
-/// An open file. It follows the file when it is renamed and closes itself when dropped.
+/// An open file. It follows the file when it is renamed. Only [`OpenFile::close`] says its content
+/// is complete: one dropped after writing without it is held as `unverified`.
 pub struct OpenFile<S: RemoteStorage> {
     volume: Volume<S>,
     handle: Handle,
@@ -151,7 +152,10 @@ impl<S: RemoteStorage> OpenFile<S> {
 
 impl<S: RemoteStorage> Drop for OpenFile<S> {
     fn drop(&mut self) {
-        // Nobody is left to tell: the data stays in the local queue either way.
-        let _ = self.close();
+        // Nobody said the content is complete (the app failed, or the collector released the
+        // object), so it must not be published as it stands. Nobody is left to tell.
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            let _ = self.volume.abandon(self.handle);
+        }
     }
 }

@@ -503,3 +503,253 @@ async fn sync_off_while_part_send_is_suspended_does_not_start_document_send() {
     );
     assert!(!volume.sync_pending().unwrap().is_empty());
 }
+
+struct NoMount;
+
+impl MountHandle for NoMount {
+    fn mount_point(&self) -> String {
+        "T:".into()
+    }
+
+    fn unmount(&mut self, _timeout: Duration) -> bool {
+        true
+    }
+}
+
+impl<S: telefs_core::storage::RemoteStorage> Mounter<S> for NoMount {
+    fn mount(
+        &self,
+        _volume: Volume<S>,
+        _options: &DriveOptions,
+    ) -> Result<Box<dyn MountHandle>, String> {
+        Ok(Box::new(NoMount))
+    }
+}
+
+type FakeAgent = Agent<telefs_telegram::testing::FakeTransport, NoMount>;
+type FakeDrive = Drive<telefs_telegram::testing::FakeTransport>;
+
+/// One signed-in agent with one unmounted drive, a folder to route and a channel to route it to.
+struct Routed {
+    dir: tempfile::TempDir,
+    agent: Arc<FakeAgent>,
+    drive: Arc<FakeDrive>,
+    folder: telefs_core::catalog::Node,
+    spare: ChannelRef,
+    chosen: ChannelRoute,
+}
+
+impl Routed {
+    async fn new() -> Self {
+        use telefs_telegram::testing::FakeTransport;
+
+        let dir = tempfile::tempdir().unwrap();
+        let transport = Arc::new(FakeTransport::new());
+        transport.set_authorized(true);
+        let primary = transport.seed_channel("volume", "telefs-volume:1:test");
+        let spare = transport.seed_channel("spare", "").channel;
+        let chosen = transport.seed_channel("chosen", "").channel;
+        let agent = Agent::new(AgentDeps {
+            transport,
+            creds: ApiCreds {
+                api_id: 12345,
+                api_hash: "0123456789abcdef0123456789abcdef".into(),
+            },
+            secrets: Arc::new(telefs_telegram::secrets::MemorySecretStore::new()),
+            mounter: NoMount,
+            paths: Paths::new(dir.path().join("agent")),
+            timings: Timings::default(),
+        })
+        .unwrap();
+        agent.start().await;
+        let rec: DriveRecord = serde_json::from_value(serde_json::json!({
+            "id": "d1",
+            "name": "d1",
+            "channel_id": primary.channel.id,
+            "access_hash": primary.channel.access_hash,
+            "options": {
+                "mount_point": "T:",
+                "label": "d1",
+                "cache_limit": 1u64 << 30,
+                "auto_mount": false,
+            },
+            "encrypted": false,
+        }))
+        .unwrap();
+        let drive = Arc::new(Drive::new(rec, None));
+        lock(&agent.drives).insert("d1".into(), drive.clone());
+
+        let storage = TelegramStorage::new(
+            agent.transport.clone(),
+            primary.channel,
+            StorageConfig::default(),
+            CancellationToken::new(),
+        );
+        let names = Volume::open(
+            &dir.path().join("names"),
+            Arc::new(storage),
+            telefs_core::volume::VolumeConfig::default(),
+        )
+        .unwrap();
+        let folder = names.mkdir("/docs").unwrap();
+        let chosen = ChannelRoute {
+            dialog_id: agent.transport.dialog_id(chosen),
+            channel: chosen,
+            node_id: Some(folder.id),
+        };
+        Self {
+            dir,
+            agent,
+            drive,
+            folder,
+            spare,
+            chosen,
+        }
+    }
+
+    fn choose(&self) -> impl Future<Output = Result<(), ErrorBody>> + '_ {
+        self.agent
+            .apply_folder_route(&self.drive, &self.folder, "docs", Some(self.chosen))
+    }
+
+    /// The channel an upload into the routed folder goes to.
+    async fn upload_channel(&self, storage: &TelegramStorage<impl Transport>) -> ChannelRef {
+        use telefs_core::storage::RemoteStorage;
+
+        let folder = format!("node:{}|docs", self.folder.id);
+        let sent = storage
+            .put_part_to(Some(folder), 1, &b"x"[..])
+            .await
+            .unwrap();
+        telefs_telegram::storage::decode_ref(&sent).unwrap().0
+    }
+}
+
+/// Run a future up to its next wait.
+async fn step<F: Future>(future: &mut std::pin::Pin<Box<F>>) {
+    let waiting =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_pending()))
+            .await;
+    assert!(waiting, "the step was expected to wait");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn keeping_a_channel_does_not_reinstall_routes_older_than_a_manual_choice() {
+    let fx = Routed::new().await;
+    let storage = TelegramStorage::new(
+        fx.agent.transport.clone(),
+        FakeAgent::channel_of(&lock(&fx.drive.rec)),
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let mut run = fx.drive.run.lock().await;
+    run.storage = Some(storage.clone());
+    let mut keep = Box::pin(fx.agent.keep_channel(&fx.drive, fx.spare));
+    step(&mut keep).await;
+    let mut choice = Box::pin(fx.choose());
+    step(&mut choice).await;
+    drop(run);
+
+    // only the older step has run by now
+    keep.await.unwrap();
+    assert_eq!(fx.upload_channel(&storage).await, fx.chosen.channel);
+    choice.await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_mount_that_waited_uses_the_route_chosen_meanwhile() {
+    let fx = Routed::new().await;
+    let lifecycle = fx.drive.lifecycle.lock().await;
+    let mut mount = Box::pin(fx.agent.do_mount(&fx.drive, false));
+    step(&mut mount).await;
+    fx.choose().await.unwrap();
+    drop(lifecycle);
+    mount.await.unwrap();
+
+    let storage = fx.drive.run.lock().await.storage.clone().unwrap();
+    assert_eq!(fx.upload_channel(&storage).await, fx.chosen.channel);
+}
+
+#[test]
+fn a_mount_does_not_overwrite_a_route_chosen_while_it_opened_the_volume() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let fx = Routed::new().await;
+        // a catalog already on disk, and a view left to remove once it is open
+        let root = fx.dir.path().join("agent").join("drives");
+        assert!(fx.agent.paths.drive_dir("d1").starts_with(root));
+        let storage = TelegramStorage::new(
+            fx.agent.transport.clone(),
+            fx.spare,
+            StorageConfig::default(),
+            CancellationToken::new(),
+        );
+        drop(
+            Volume::open(
+                &fx.agent.paths.drive_dir("d1").join("vol"),
+                Arc::new(storage),
+                telefs_core::volume::VolumeConfig::default(),
+            )
+            .unwrap(),
+        );
+        lock(&fx.drive.rec)
+            .pending_remote_view_removals
+            .push("/Canais/gone".into());
+
+        // the only blocking thread is taken: opening the volume waits for it
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || held.recv());
+        let mut mount = Box::pin(fx.agent.do_mount(&fx.drive, false));
+        step(&mut mount).await;
+        let mut choice = Box::pin(fx.choose());
+        step(&mut choice).await;
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        // together: the mount reports the drive after the change, which waits its turn first
+        let (mounted, chosen) = tokio::join!(mount, choice);
+        mounted.unwrap();
+        chosen.unwrap();
+
+        let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+        for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
+            assert_eq!(
+                record
+                    .folder_channels
+                    .get("docs")
+                    .map(|route| route.channel),
+                Some(fx.chosen.channel)
+            );
+            assert!(record.pending_remote_view_removals.is_empty());
+        }
+    });
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_route_change_keeps_the_channels_kept_while_it_saved() {
+    let fx = Routed::new().await;
+    let (agent, drive) = (fx.agent.clone(), fx.drive.clone());
+    let (spare, chosen) = (fx.spare, fx.chosen.channel);
+    FAILING_SAVE.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || {
+            // nothing holds the drive, so keeping completes without waiting
+            for channel in [spare, chosen] {
+                let keep = std::pin::pin!(agent.keep_channel(&drive, channel));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(matches!(keep.poll(&mut cx), std::task::Poll::Ready(Ok(()))));
+            }
+            err(ErrorCode::Internal, "save failed")
+        }));
+    });
+    assert!(fx.choose().await.is_err());
+
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
+        assert_eq!(record.known_channels, [spare, chosen]);
+        assert!(record.folder_channels.is_empty());
+        assert!(record.pending_remote_view_removals.is_empty());
+    }
+}

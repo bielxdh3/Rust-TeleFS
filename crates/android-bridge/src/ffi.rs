@@ -231,7 +231,8 @@ impl<S: RemoteStorage> FileOps for facade::OpenFile<S> {
     }
 }
 
-/// An open file. Releasing the Kotlin object closes it too.
+/// An open file. Call [`OpenFile::close_file`] when its content is complete: releasing the Kotlin
+/// object after writing without it holds the file as `unverified`.
 #[derive(uniffi::Object)]
 pub struct OpenFile(Box<dyn FileOps>);
 

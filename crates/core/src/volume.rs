@@ -418,6 +418,15 @@ struct RecentRun {
 /// How many downloaded runs are kept in memory (each is at most `MAX_RUN_BLOCKS` blocks).
 const RECENT_RUNS: usize = 4;
 
+struct OpenHandle {
+    node: NodeId,
+    /// Changed content it has not flushed.
+    wrote: bool,
+    /// Created the file (or is saving over lost content): until it is done, an empty file is
+    /// not known to be meant as empty.
+    creating: bool,
+}
+
 struct Inner<S> {
     db: Db,
     catalog: Catalog,
@@ -430,7 +439,7 @@ struct Inner<S> {
     /// Publications with a put in flight (an import, a spill part). Their journal rows are not
     /// orphans, whatever the file's current publication has become (F13).
     live: Live,
-    handles: Mutex<HashMap<u64, NodeId>>,
+    handles: Mutex<HashMap<u64, OpenHandle>>,
     next_handle: AtomicU64,
     guards: Mutex<HashMap<NodeId, Arc<Mutex<NodeState>>>>,
     /// Serializes one RAM-backed write operation while its chunks wait for buffer room.
@@ -963,6 +972,19 @@ impl<S: RemoteStorage> Volume<S> {
             .replace_readonly_remote_tree(root, directories, files)
     }
 
+    /// See [`Catalog::replace_readonly_remote_view`].
+    pub fn replace_readonly_remote_view(
+        &self,
+        folder: NodeId,
+        child: &str,
+        directories: &[String],
+        files: &[RemoteViewFile],
+    ) -> Result<String> {
+        self.inner
+            .catalog
+            .replace_readonly_remote_view(folder, child, directories, files)
+    }
+
     /// Remove a read-only remote tree from the catalog without deleting any remote documents.
     pub fn remove_readonly_remote_tree(&self, root: &str) -> Result<()> {
         self.inner.catalog.remove_readonly_remote_tree(root)
@@ -1222,8 +1244,12 @@ impl<S: RemoteStorage> Volume<S> {
                 "cannot create a child in a read-only directory",
             ));
         }
-        let node = self.inner.catalog.create(parent.id, name)?;
-        Ok(self.new_handle(node.id))
+        let node = self.inner.catalog.create_incomplete(parent.id, name)?;
+        let h = self.new_handle(node.id);
+        if let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
+            open.creating = true;
+        }
+        Ok(h)
     }
 
     pub fn open_file(&self, path: &str) -> Result<Handle> {
@@ -1248,9 +1274,25 @@ impl<S: RemoteStorage> Volume<S> {
     /// marked unsynced, so recovery after a power loss never trusts it blindly.
     /// The handle is released even when queueing fails (the error is still returned).
     pub fn close(&self, h: Handle) -> Result<()> {
+        let finished = self.finish_writes(h);
         let id = lock(&self.inner.handles)
             .remove(&h.0)
-            .ok_or(CoreError::BadHandle)?;
+            .ok_or(CoreError::BadHandle)?
+            .node;
+        finished.and(self.queue_closed(id))
+    }
+
+    /// Is a handle other than `but` in the middle of changing this file?
+    fn being_written(&self, id: NodeId, but: Option<Handle>) -> bool {
+        lock(&self.inner.handles)
+            .iter()
+            .any(|(&h, open)| open.node == id && open.wrote && but.is_none_or(|b| b.0 != h))
+    }
+
+    fn queue_closed(&self, id: NodeId) -> Result<()> {
+        if self.being_written(id, None) {
+            return Ok(()); // its writer queues it when done
+        }
         match self.inner.catalog.get(id) {
             Ok(n) if n.kind == NodeKind::File => match self.inner.cache.entry(id) {
                 Ok(Some(entry)) if entry.dirty => self.inner.queue.promote(id),
@@ -1259,6 +1301,60 @@ impl<S: RemoteStorage> Volume<S> {
             },
             Ok(_) | Err(CoreError::NotFound) => Ok(()),
             Err(e) => Err(e),
+        }
+    }
+
+    /// Release a handle the application never closed (a forced unmount). If it changed the file,
+    /// the content may be half copied: it stays here as `unverified` until the user decides.
+    pub fn abandon(&self, h: Handle) -> Result<()> {
+        let OpenHandle {
+            node: id, wrote, ..
+        } = lock(&self.inner.handles)
+            .remove(&h.0)
+            .ok_or(CoreError::BadHandle)?;
+        if wrote {
+            let guard = self.guard(id);
+            let mut st = lock(&guard);
+            if self.inner.cache.open_write(id)? {
+                st.bump_all(); // an upload of it in flight must not publish
+                return self.inner.queue.mark_unverified(id);
+            }
+        }
+        self.queue_closed(id)
+    }
+
+    /// The application closed or flushed this handle: what it wrote so far is what it meant to.
+    pub fn finish_writes(&self, h: Handle) -> Result<()> {
+        let (id, wrote, creating) = {
+            let mut handles = lock(&self.inner.handles);
+            let open = handles.get_mut(&h.0).ok_or(CoreError::BadHandle)?;
+            let wrote = std::mem::take(&mut open.wrote);
+            let creating = std::mem::take(&mut open.creating);
+            (open.node, wrote, creating)
+        };
+        if creating {
+            self.content_complete(id)?;
+        }
+        if wrote && !self.being_written(id, None) {
+            self.inner.cache.clear_open_write(id)?;
+        }
+        Ok(())
+    }
+
+    /// The content a new file was waiting for is all there.
+    fn content_complete(&self, id: NodeId) -> Result<()> {
+        self.inner.db.tx(|c| {
+            c.execute(
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 2",
+                [id as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    fn mark_handle_wrote(&self, h: Handle) {
+        if let Some(entry) = lock(&self.inner.handles).get_mut(&h.0) {
+            entry.wrote = true;
         }
     }
 
@@ -1273,9 +1369,13 @@ impl<S: RemoteStorage> Volume<S> {
         }
         if let Some(entry) = self.inner.cache.entry(id)?.filter(|e| e.dirty) {
             let guard = self.guard(id);
+            // another handle's unfinished changes must not go out with this flush
+            let held = self.being_written(id, Some(h));
             if entry.volatile {
                 let _lock = lock(&guard);
-                self.inner.queue.promote(id)?;
+                if !held {
+                    self.inner.queue.promote(id)?;
+                }
                 return Err(std::io::Error::other(
                     "the data is only in RAM: it is not durable until it is uploaded",
                 )
@@ -1286,9 +1386,14 @@ impl<S: RemoteStorage> Volume<S> {
             // data written while we were fsyncing is not covered: leave its flag alone
             let mut st = lock(&guard);
             if st.epoch == epoch {
-                self.inner.queue.promote_synced(id)?;
+                if held {
+                    self.inner.cache.mark_synced(id)?;
+                } else {
+                    self.inner.queue.promote_synced(id)?;
+                }
                 st.unsynced = false;
-            } else {
+                self.finish_writes(h)?;
+            } else if !held {
                 self.inner.queue.promote(id)?;
             }
         }
@@ -1519,6 +1624,7 @@ impl<S: RemoteStorage> Volume<S> {
         } else {
             None
         };
+        self.mark_handle_wrote(h);
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, stop.clone());
         let mut waiting_logged = false;
         let part_size = self.part_geometry().2.max(1);
@@ -1608,6 +1714,7 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
+        self.begin_truncate(h, id, len)?;
         self.truncate_node(id, len, false, &self.inner.quiesce)
             .await
     }
@@ -1622,6 +1729,10 @@ impl<S: RemoteStorage> Volume<S> {
     ) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
+        if token.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        self.begin_truncate(h, id, len)?;
         let stop = self.inner.quiesce.child_token();
         let truncate = self.truncate_node(id, len, false, &stop);
         let result = stoppable(token, &stop, truncate).await;
@@ -1629,6 +1740,25 @@ impl<S: RemoteStorage> Volume<S> {
             Err(_) if token.is_cancelled() => Err(CoreError::Cancelled),
             result => result,
         }
+    }
+
+    /// What a truncate through handle `h` records before the length changes.
+    fn begin_truncate(&self, h: Handle, id: NodeId, len: u64) -> Result<()> {
+        let node = self.file(id)?;
+        // saving over a file whose content was lost, even as an empty file, is a new content
+        let saving_over_lost = self.inner.db.tx(|c| {
+            Ok(c.execute(
+                "UPDATE nodes SET content_lost = 2 WHERE id = ?1 AND content_lost = 1",
+                [id as i64],
+            )?)
+        })? > 0;
+        if saving_over_lost && let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
+            open.creating = true;
+        }
+        if node.size != len {
+            self.mark_handle_wrote(h);
+        }
+        Ok(())
     }
 
     /// `by_import` is set only by the import that replaces the file, which may cut it while
@@ -1680,14 +1810,19 @@ impl<S: RemoteStorage> Volume<S> {
 
     fn new_handle(&self, id: NodeId) -> Handle {
         let h = self.inner.next_handle.fetch_add(1, Ordering::Relaxed);
-        lock(&self.inner.handles).insert(h, id);
+        let open = OpenHandle {
+            node: id,
+            wrote: false,
+            creating: false,
+        };
+        lock(&self.inner.handles).insert(h, open);
         Handle(h)
     }
 
     fn node_of(&self, h: Handle) -> Result<NodeId> {
         lock(&self.inner.handles)
             .get(&h.0)
-            .copied()
+            .map(|open| open.node)
             .ok_or(CoreError::BadHandle)
     }
 
@@ -3167,6 +3302,11 @@ impl<S: RemoteStorage> Volume<S> {
                 ),
             )?;
             Cache::forget_tx(c, node.id)?;
+            // never published: what is left is an empty node, not an empty file
+            c.execute(
+                "UPDATE nodes SET content_lost = 1 WHERE id = ?1 AND version = 0",
+                [node.id as i64],
+            )?;
             crate::catalog::set_size_tx(c, node.id, published as u64)?;
             Ok(true)
         })?;

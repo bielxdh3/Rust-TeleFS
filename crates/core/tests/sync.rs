@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use telefs_core::volume::{SyncChange, SyncRecord};
+use telefs_core::volume::{ImportOptions, SyncChange, SyncRecord};
 
 const PART: u64 = 1024;
 
@@ -158,5 +158,123 @@ async fn a_remote_view_keeps_its_name_when_another_pc_uses_it() {
             ("Channels".to_owned(), true),
             ("Channels (conflict from A)".to_owned(), false)
         ]
+    );
+}
+
+fn ram() -> Fx {
+    let mut cfg = common::config(PART, 1 << 20);
+    cfg.memory_staging = true;
+    Fx::with_config(cfg)
+}
+
+#[tokio::test]
+async fn a_new_file_lost_with_ram_is_never_announced_as_empty() {
+    let mut fx = ram();
+    let open = fx.vol.create("/open.bin").unwrap();
+    fx.vol.write(open, 0, b"half").await.unwrap();
+    let closed = fx.vol.create("/closed.bin").unwrap();
+    fx.vol.write(closed, 0, b"whole").await.unwrap();
+    fx.vol.close(closed).unwrap();
+    let empty = fx.vol.create("/empty.bin").unwrap();
+    fx.vol.close(empty).unwrap();
+    fx.reopen();
+    assert_eq!(
+        names(&fx.vol.sync_pending().unwrap()),
+        ["put empty.bin +data"]
+    );
+
+    let mut log = 0;
+    send_all(&fx, &mut log);
+
+    // saved again over the shell, as an empty file: now it is what the user wants
+    let h = fx.vol.open_file("/open.bin").unwrap();
+    fx.vol.truncate(h, 0).await.unwrap();
+    fx.vol.close(h).unwrap();
+    assert_eq!(
+        names(&fx.vol.sync_pending().unwrap()),
+        ["put open.bin +data"]
+    );
+}
+
+#[tokio::test]
+async fn a_file_being_created_is_not_announced_as_empty() {
+    let mut fx = Fx::new(PART, 1 << 20);
+    let h = fx.vol.create("/new.bin").unwrap();
+    // nothing written yet, and another program looks at it and lets go
+    let other = fx.vol.open_file("/new.bin").unwrap();
+    fx.vol.close(other).unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+
+    fx.vol.write(h, 0, b"data").await.unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+
+    // never written, never closed: a crash does not turn it into an empty file either
+    fx.vol.create("/dead.bin").unwrap();
+    fx.reopen();
+    let other = fx.vol.open_file("/dead.bin").unwrap();
+    fx.vol.close(other).unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+}
+
+#[test]
+fn an_empty_file_is_announced_once_the_handle_that_made_it_is_done() {
+    let fx = Fx::new(PART, 1 << 20);
+    let h = fx.vol.create("/empty.bin").unwrap();
+    let other = fx.vol.open_file("/empty.bin").unwrap();
+    fx.vol.finish_writes(h).unwrap(); // the application closed it
+    fx.vol.abandon(other).unwrap(); // another program still had it at a forced unmount
+    assert_eq!(
+        names(&fx.vol.sync_pending().unwrap()),
+        ["put empty.bin +data"]
+    );
+}
+
+#[tokio::test]
+async fn discarding_a_never_published_file_does_not_announce_it_as_empty() {
+    let mut fx = Fx::new(PART, 1 << 20);
+    let h = fx.vol.create("/f.bin").unwrap();
+    fx.vol.write(h, 0, b"half").await.unwrap();
+    fx.reopen();
+    fx.vol.resolve_unverified("/f.bin", false).unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+    let h = fx.vol.open_file("/f.bin").unwrap();
+    fx.vol.close(h).unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+
+    // saved over it as an empty file: that one is wanted
+    let h = fx.vol.open_file("/f.bin").unwrap();
+    fx.vol.truncate(h, 0).await.unwrap();
+    assert!(fx.vol.sync_pending().unwrap().is_empty());
+    fx.vol.close(h).unwrap();
+    assert_eq!(names(&fx.vol.sync_pending().unwrap()), ["put f.bin +data"]);
+}
+
+#[tokio::test]
+async fn a_file_being_imported_is_not_announced_as_empty() {
+    let fx = Fx::new(PART, 1 << 20);
+    let src = fx.dir.path().join("src.bin");
+    std::fs::write(&src, pattern(PART as usize * 3)).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (vol, during) = (fx.vol.clone(), seen.clone());
+    let opts = ImportOptions {
+        // a sync pass while the parts are on their way
+        progress: Some(std::sync::Arc::new(move |_, _| {
+            during
+                .lock()
+                .unwrap()
+                .extend(names(&vol.sync_pending().unwrap()));
+        })),
+        ..ImportOptions::default()
+    };
+    fx.vol.import_file(&src, "/f.bin", &opts).await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(names(&fx.vol.sync_pending().unwrap()), ["put f.bin +data"]);
+
+    // an empty source is a wanted empty file once the import is done
+    std::fs::write(&src, b"").unwrap();
+    fx.vol.import_file(&src, "/empty.bin", &opts).await.unwrap();
+    assert_eq!(
+        names(&fx.vol.sync_pending().unwrap()),
+        ["put f.bin +data", "put empty.bin +data"]
     );
 }

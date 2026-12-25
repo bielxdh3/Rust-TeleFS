@@ -4,7 +4,7 @@
 //! spans an `.await`.
 
 use crate::error::{CoreError, Result};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -382,7 +382,9 @@ fn catalog_fingerprint(connection: &Connection, with_atime: bool) -> Result<[u8;
 /// claiming never walks the jobs being written. Additive, and kept by triggers for releases that
 /// do not know the column, so it takes no schema version.
 fn index_upload_queue(conn: &mut Connection) -> Result<()> {
-    let tx = conn.transaction()?;
+    // It reads, then writes: a deferred transaction fails at once, busy timeout or not, while
+    // another connection is writing. Taking the write lock first waits for it.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let present: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('upload_jobs') WHERE name = 'blocked')",
         [],
@@ -390,6 +392,20 @@ fn index_upload_queue(conn: &mut Connection) -> Result<()> {
     )?;
     if !present {
         tx.execute_batch("ALTER TABLE upload_jobs ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")?;
+    }
+    // `open_write`: a handle wrote and was not closed yet. `content_lost`: a never published
+    // file whose empty node is not its content (1: bytes lost or discarded, 2: being created).
+    for (table, column) in [("cache_entries", "open_write"), ("nodes", "content_lost")] {
+        let present: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0"
+            ))?;
+        }
     }
     tx.execute_batch(
         "CREATE TRIGGER IF NOT EXISTS upload_jobs_blocked_job AFTER INSERT ON upload_jobs BEGIN
@@ -464,6 +480,26 @@ fn migrate_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_waits_for_a_writer_still_finishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        drop(Db::open(&path).unwrap());
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO meta(key, value) VALUES ('held', 1);")
+            .unwrap();
+        let commit = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            writer.execute_batch("COMMIT").unwrap();
+        });
+
+        let opened = Db::open(&path);
+
+        commit.join().unwrap();
+        opened.expect("opening waits for the writer instead of failing");
+    }
 
     #[test]
     fn retention_timestamps_do_not_move_backwards_with_the_wall_clock() {

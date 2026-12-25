@@ -298,6 +298,12 @@ pub enum Dialog {
         chat_id: Option<i64>,
         error: Option<String>,
     },
+    CancelUpload {
+        drive: DriveId,
+        node: u64,
+        path: String,
+        publication_id: [u8; 16],
+    },
     Logout,
     StopAgent {
         pending_files: u64,
@@ -333,6 +339,13 @@ pub enum Action {
         node: u64,
         path: String,
     },
+    AskCancelUpload {
+        drive: DriveId,
+        node: u64,
+        path: String,
+        publication_id: [u8; 16],
+    },
+    ConfirmCancelUpload,
     CancelUploadExact {
         drive: DriveId,
         node: u64,
@@ -634,7 +647,43 @@ pub struct Model {
     imported_chats_loaded: bool,
 }
 
-fn localized_notice(message: &str) -> String {
+/// A partly unmounted drive may still hold its letter, but nothing runs behind it: the window
+/// must not treat it as a mounted, healthy drive.
+fn as_shown(mut d: DriveInfo) -> DriveInfo {
+    if d.partly_unmounted {
+        d.state = DriveState::Error;
+    }
+    d
+}
+
+/// The agent's words in the window's language, including the sentences that carry a value.
+pub(crate) fn localized_message(message: &str) -> String {
+    // The detail after these may itself be a sentence of the agent.
+    for template in [
+        "mount failed: {}",
+        "catalog restore needs recovery before mounting: {}",
+        "could not install the remote catalog: {}",
+        "could not install the restored catalog (the current one is kept): {}",
+        "could not delete the local files of the removed drive: {}",
+        "Could not refresh imported chat {}",
+        "cannot inspect the mount folder {}",
+    ] {
+        if let Some(detail) = message.strip_prefix(template.trim_end_matches("{}")) {
+            return crate::i18n::trf(template, &[localized_message(detail)]);
+        }
+    }
+    for template in [
+        "the mount point {} is a file, not a folder",
+        "the mount folder {} is not empty; choose an empty folder",
+    ] {
+        if let Some((before, after)) = template.split_once("{}")
+            && let Some(value) = message
+                .strip_prefix(before)
+                .and_then(|rest| rest.strip_suffix(after))
+        {
+            return crate::i18n::trf(template, &[value.to_owned()]);
+        }
+    }
     if let Some(detail) = message.strip_prefix("snapshot failed: ") {
         return tf!("Backup failed: {}", detail);
     }
@@ -871,6 +920,10 @@ impl Model {
                             TrayCommand::Unmount(d.id.clone()),
                         ));
                     }
+                    DriveState::Error if d.partly_unmounted => out.push(entry(
+                        tf!("Unmount {}", d.name),
+                        TrayCommand::Unmount(d.id.clone()),
+                    )),
                     DriveState::Stopped | DriveState::Error => out.push(entry(
                         tf!("Mount {}", d.name),
                         TrayCommand::Mount(d.id.clone()),
@@ -899,6 +952,16 @@ impl Model {
         if self.connection == Connection::Online
             && self.logged_in()
             && now.saturating_duration_since(self.last_refresh) >= REFRESH_EVERY
+        {
+            self.last_refresh = now;
+            self.refresh();
+        }
+        // No events come from a partly unmounted drive, yet its uploads may still be going on.
+        if self.window_visible
+            && self.connection == Connection::Online
+            && self.logged_in()
+            && self.drives.iter().any(|d| d.partly_unmounted)
+            && now.saturating_duration_since(self.last_refresh) >= UPLOAD_PROGRESS_EVERY
         {
             self.last_refresh = now;
             self.refresh();
@@ -1023,7 +1086,7 @@ impl Model {
                     self.transfers.insert(t.drive, t.stats);
                 }
                 Event::Notice { drive, message } => {
-                    let message = localized_notice(&message);
+                    let message = localized_message(&message);
                     let text = match drive.as_deref().and_then(|id| self.drive(id)) {
                         Some(d) => tf!("{}: {}", d.name, message),
                         None => message.clone(),
@@ -1082,6 +1145,36 @@ impl Model {
                         },
                         Pending::CancelUpload(drive, node, publication_id),
                     );
+                }
+            }
+            Action::AskCancelUpload {
+                drive,
+                node,
+                path,
+                publication_id,
+            } => {
+                self.dialog = Some(Dialog::CancelUpload {
+                    drive,
+                    node,
+                    path,
+                    publication_id,
+                });
+            }
+            Action::ConfirmCancelUpload => {
+                if let Some(Dialog::CancelUpload {
+                    drive,
+                    node,
+                    path,
+                    publication_id,
+                }) = self.dialog.clone()
+                {
+                    self.dialog = None;
+                    self.act(Action::CancelUploadExact {
+                        drive,
+                        node,
+                        path,
+                        publication_id,
+                    });
                 }
             }
             Action::CancelUploadExact {
@@ -1279,8 +1372,8 @@ impl Model {
                 }
             }
             Action::OpenDrive(id) => match self.drive(&id) {
+                // the letter is there while mounted, and while an unmount has not finished
                 Some(DriveInfo {
-                    state: DriveState::Mounted,
                     mounted_at: Some(at),
                     ..
                 }) => {
@@ -2077,8 +2170,7 @@ impl Model {
     }
 
     fn toast(&mut self, kind: ToastKind, text: impl Into<String>) {
-        let text = text.into();
-        let text = tr(&text).into_owned();
+        let text = localized_message(&text.into());
         let life = match kind {
             ToastKind::Success => TOAST_SUCCESS,
             ToastKind::Info | ToastKind::Error => TOAST_ERROR,
@@ -2244,6 +2336,7 @@ impl Model {
     }
 
     fn upsert(&mut self, d: DriveInfo) {
+        let d = as_shown(d);
         match self.drives.iter_mut().find(|x| x.id == d.id) {
             Some(x) => *x = d,
             None => self.drives.push(d),
@@ -2447,7 +2540,7 @@ impl Model {
                 self.agent = Some(s);
             }
             (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
-                self.drives = drives;
+                self.drives = drives.into_iter().map(as_shown).collect();
                 self.forget_stopped_sync();
                 if self.mark_first_drive_created_if_needed() {
                     self.save_prefs();
@@ -3005,7 +3098,7 @@ impl Model {
     /// An action on a drive failed: keep the reason on its card and show it.
     fn fail(&mut self, id: &str, e: &ReplyError) {
         let msg = match e {
-            ReplyError::Server(b) => tr(&b.message).into_owned(),
+            ReplyError::Server(b) => localized_message(&b.message),
             ReplyError::Transport(m) => tf!("The agent did not answer: {}", tr(m)),
         };
         let text = tf!("{}: {}", self.drive_name(id), msg);
