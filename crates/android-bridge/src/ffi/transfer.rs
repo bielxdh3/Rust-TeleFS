@@ -68,8 +68,13 @@ impl<S: RemoteStorage> TransferOps for facade::Drive<S> {
     ) -> Pending<'a, Node> {
         Box::pin(async move {
             let source = match source {
+                // Opening can wait for the disk, and this is polled on the caller's thread.
                 LocalFile::Path { path } => {
-                    File::open(path).map_err(|e| BridgeError::from(CoreError::Io(e)))?
+                    runtime::run(async move {
+                        let opened = tokio::task::spawn_blocking(move || File::open(path)).await;
+                        Ok::<_, CoreError>(opened.map_err(std::io::Error::other)??)
+                    })
+                    .await?
                 }
                 LocalFile::Descriptor { fd } => adopt(fd)?,
             };

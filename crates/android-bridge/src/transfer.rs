@@ -55,10 +55,13 @@ impl<S: RemoteStorage> Drive<S> {
         progress: Progress,
         cancel: &Cancellation,
     ) -> Result<()> {
-        self.complete(id)?;
         let (volume, token) = (self.volume.clone(), cancel.token());
         let progress = guarded(progress);
-        run(async move { copy_out(&volume, id, dest, &progress, &token).await }).await
+        run(async move {
+            complete(&volume, id)?;
+            Ok::<_, BridgeError>(copy_out(&volume, id, dest, &progress, &token).await?)
+        })
+        .await
     }
 
     /// Write the file `id` to the new path `dest`, which gets the content only once it is all
@@ -70,16 +73,16 @@ impl<S: RemoteStorage> Drive<S> {
         progress: Progress,
         cancel: &Cancellation,
     ) -> Result<()> {
-        self.complete(id)?;
         let (volume, token) = (self.volume.clone(), cancel.token());
         let (dest, progress) = (dest.to_path_buf(), guarded(progress));
         run(async move {
-            if dest.try_exists()? {
-                return Err(CoreError::AlreadyExists);
+            complete(&volume, id)?;
+            if dest.try_exists().map_err(CoreError::from)? {
+                return Err(CoreError::AlreadyExists.into());
             }
             sweep(&dest);
             let aside = aside(&dest);
-            let file = File::create_new(&aside)?;
+            let file = File::create_new(&aside).map_err(CoreError::from)?;
             let mut result = copy_out(&volume, id, file, &progress, &token).await;
             if result.is_ok() {
                 result = publish(&aside, &dest);
@@ -87,20 +90,18 @@ impl<S: RemoteStorage> Drive<S> {
             if result.is_err() {
                 let _ = std::fs::remove_file(&aside);
             }
-            result
+            result.map_err(BridgeError::from)
         })
         .await
     }
 }
 
-impl<S: RemoteStorage> Drive<S> {
-    /// An export of a file with no content yet would pass for an empty file.
-    fn complete(&self, id: NodeId) -> Result<()> {
-        if self.volume.is_incomplete(id)? {
-            return Err(ErrorCode::Incomplete.into());
-        }
-        Ok(())
+/// An export of a file with no content yet would pass for an empty file.
+fn complete<S: RemoteStorage>(volume: &Volume<S>, id: NodeId) -> Result<()> {
+    if volume.is_incomplete(id)? {
+        return Err(ErrorCode::Incomplete.into());
     }
+    Ok(())
 }
 
 /// A panic in the app's callback must not unwind past the cleanup of the copy it reports on.
