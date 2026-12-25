@@ -64,7 +64,7 @@ class DemoTest {
         rule.setContent { TeleFsTheme(false) { content(state) } }
     }
 
-    private fun app(model: AppModel) = show(model) { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> } }
+    private fun app(model: AppModel) = show(model) { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
 
     private fun signIn(model: AppModel) {
         model.qrScanned()
