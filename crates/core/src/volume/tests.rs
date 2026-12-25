@@ -1311,3 +1311,76 @@ async fn holding_a_write_that_an_upload_already_took_is_not_an_error() {
     v.hold_partial_write(id).unwrap();
     assert!(v.unverified().unwrap().is_empty(), "nothing local to hold");
 }
+
+/// A RAM-backed file whose next write is split in two, with an upload that runs from start to
+/// end between the chunks. `after` runs once that upload has ended, before the writer goes on.
+/// Returns what the upload reported.
+async fn upload_between_chunks(
+    fx: &mut Fx,
+    token: &CancellationToken,
+    after: impl FnOnce() + Send + 'static,
+) -> (Vol, Handle, Result<()>, Vec<UploadOutcome>) {
+    fx.cfg.part_size = 2048;
+    fx.cfg.staging_limit = Some(4096);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &pattern(2048)).await.unwrap();
+    v.close(h).unwrap();
+    let h = v.open_file("/f").unwrap();
+
+    let outcomes = Arc::new(Mutex::new(Vec::new()));
+    {
+        let (v2, outcomes) = (v.clone(), outcomes.clone());
+        once_at(&v, "make_room.decide", move || {
+            let v3 = v2.clone();
+            let seen = outcomes.clone();
+            let (thread, done) = spawn_op(async move {
+                let reports = v3.run_uploads(1).await.unwrap();
+                lock(&seen).extend(reports.into_iter().map(|r| r.outcome));
+            });
+            done.recv_timeout(Duration::from_secs(20))
+                .expect("the upload must not wait for the writer");
+            thread.join().unwrap();
+            after();
+        });
+    }
+    let res = v.write_cancellable(h, 2048, &pattern(8192), token).await;
+    let outcomes = lock(&outcomes).clone();
+    (v, h, res, outcomes)
+}
+
+/// The upload ends before the cancel arrives: it must not have published the half write.
+#[tokio::test]
+async fn an_upload_that_ends_mid_write_does_not_publish_half_of_it() {
+    let mut fx = Fx::new(1 << 20);
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let (v, h, res, _) = upload_between_chunks(&mut fx, &token, move || cancel.cancel()).await;
+    assert_eq!(res.unwrap_err().kind(), ErrorKind::Cancelled);
+    v.close(h).unwrap();
+    v.run_uploads(1).await.unwrap();
+
+    assert_eq!(v.stat("/f").unwrap().version, 0, "nothing published");
+    assert_eq!(v.unverified().unwrap().len(), 1);
+}
+
+/// The deferred publication does not stall the writer at a buffer of two parts, and the whole
+/// write is published right after it ends.
+#[tokio::test]
+async fn publication_deferred_mid_write_does_not_stall_the_writer() {
+    let mut fx = Fx::new(1 << 20);
+    let token = CancellationToken::new();
+    let (v, h, res, outcomes) = upload_between_chunks(&mut fx, &token, || {}).await;
+    res.unwrap();
+    assert_eq!(outcomes, [UploadOutcome::Superseded], "publish deferred");
+    v.close(h).unwrap();
+    upload_all(&v).await;
+
+    let node = v.stat("/f").unwrap();
+    assert_eq!((node.version, node.size), (1, 10240));
+    let h = v.open_file("/f").unwrap();
+    let mut expected = pattern(2048);
+    expected.extend(pattern(8192));
+    assert_eq!(v.read(h, 0, 10240).await.unwrap(), expected);
+}
