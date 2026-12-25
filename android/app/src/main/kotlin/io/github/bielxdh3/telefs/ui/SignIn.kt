@@ -3,7 +3,10 @@ package io.github.bielxdh3.telefs.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -54,16 +57,24 @@ private val COUNTRIES = listOf(
 
 @Composable
 fun SignInScreen(model: AppModel, state: AppState) {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Logo()
-        when (state.screen) {
-            Screen.Qr -> Qr(model)
-            Screen.Phone -> Phone(model, state)
-            Screen.Code -> Code(model, state)
-            else -> Password(model, state)
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        // At least as tall as the screen, so a weighted spacer can push the action down.
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            when (state.screen) {
+                Screen.Qr -> {
+                    Logo()
+                    Qr(model)
+                }
+                Screen.Phone -> {
+                    Logo()
+                    Phone(model, state)
+                }
+                Screen.Code -> Code(model, state)
+                else -> Password(model, state)
+            }
         }
     }
 }
@@ -79,7 +90,7 @@ private fun Fine(text: String) =
     Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
 
 @Composable
-private fun Qr(model: AppModel) {
+private fun ColumnScope.Qr(model: AppModel) {
     Heading(R.string.qr_title, R.string.qr_text)
     val label = stringResource(R.string.qr_sample)
     // A sample pattern, not a scannable code; always dark on white, as a real one has to be.
@@ -97,8 +108,9 @@ private fun Qr(model: AppModel) {
             if (dark) drawRect(Color.Black, Offset(x * cell, y * cell), Size(cell, cell))
         }
     }
-    MainButton(stringResource(R.string.qr_demo), model::qrScanned)
     LinkButton(stringResource(R.string.use_phone), model::usePhone)
+    Spacer(Modifier.weight(1f))
+    MainButton(stringResource(R.string.qr_demo), model::qrScanned)
     Fine(stringResource(R.string.session_stays))
 }
 
@@ -140,7 +152,7 @@ private fun Field(
 }
 
 @Composable
-private fun Phone(model: AppModel, state: AppState) {
+private fun ColumnScope.Phone(model: AppModel, state: AppState) {
     var number by rememberSaveable { mutableStateOf("") }
     var country by rememberSaveable { mutableStateOf(0) }
     var open by remember { mutableStateOf(false) }
@@ -166,12 +178,13 @@ private fun Phone(model: AppModel, state: AppState) {
         model.editing()
     }
     Field(number, type, R.string.phone_label, state.error, KeyboardType.Phone, send, prefix = COUNTRIES[country].second)
-    MainButton(stringResource(R.string.send_code), send)
     LinkButton(stringResource(R.string.use_qr), model::useQr)
+    Spacer(Modifier.weight(1f))
+    MainButton(stringResource(R.string.send_code), send)
 }
 
 @Composable
-private fun Code(model: AppModel, state: AppState) {
+private fun ColumnScope.Code(model: AppModel, state: AppState) {
     var code by rememberSaveable { mutableStateOf("") }
     val send = { model.submitCode(code) }
     Heading(R.string.code_title, R.string.code_text)
@@ -180,13 +193,14 @@ private fun Code(model: AppModel, state: AppState) {
         model.editing()
     }
     Field(code, type, R.string.code_label, state.error, KeyboardType.Number, send)
-    MainButton(stringResource(R.string.sign_in), send)
     LinkButton(stringResource(R.string.change_number), model::usePhone)
+    Spacer(Modifier.weight(1f))
+    MainButton(stringResource(R.string.sign_in), send)
     Fine(stringResource(R.string.demo_code, FakeRepository.CODE))
 }
 
 @Composable
-private fun Password(model: AppModel, state: AppState) {
+private fun ColumnScope.Password(model: AppModel, state: AppState) {
     // Not saveable: a password stays out of the saved instance state.
     var password by remember { mutableStateOf("") }
     val send = { model.submitPassword(password) }
@@ -199,6 +213,7 @@ private fun Password(model: AppModel, state: AppState) {
         }, R.string.password_label, state.error, KeyboardType.Password, send,
         transformation = PasswordVisualTransformation(),
     )
+    Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.sign_in), send)
     Fine(stringResource(R.string.demo_password))
 }

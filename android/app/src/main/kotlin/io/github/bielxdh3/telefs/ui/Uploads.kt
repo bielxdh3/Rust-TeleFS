@@ -64,7 +64,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Title(stringResource(R.string.tab_uploads), Modifier.padding(16.dp))
         OfflineBanner(state.offline)
-        if (state.uploads.isEmpty()) Note(stringResource(R.string.uploads_empty))
+        if (state.uploads.isEmpty()) Note(stringResource(R.string.uploads_empty), Icons.upload)
         if (current != null) Current(model, state, current)
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
         for (upload in queued) {

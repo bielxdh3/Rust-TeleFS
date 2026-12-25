@@ -9,11 +9,15 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -74,19 +78,31 @@ private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (Stri
     Scaffold(
         modifier = Modifier.imePadding(),
         bottomBar = {
-            NavigationBar {
-                for (tab in Tab.entries) {
-                    val (label, icon) = when (tab) {
-                        Tab.Files -> R.string.tab_files to Icons.folder
-                        Tab.Uploads -> R.string.tab_uploads to Icons.upload
-                        Tab.Settings -> R.string.tab_settings to Icons.sliders
+            // Flat, as in the mockup: a rule on top and no pill behind the selected tab.
+            val colors = NavigationBarItemDefaults.colors(
+                selectedIconColor = MaterialTheme.colorScheme.onSurface,
+                selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                indicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Column {
+                HorizontalDivider()
+                NavigationBar {
+                    for (tab in Tab.entries) {
+                        val (label, icon) = when (tab) {
+                            Tab.Files -> R.string.tab_files to Icons.folder
+                            Tab.Uploads -> R.string.tab_uploads to Icons.upload
+                            Tab.Settings -> R.string.tab_settings to Icons.sliders
+                        }
+                        NavigationBarItem(
+                            selected = state.tab == tab,
+                            onClick = { model.select(tab) },
+                            icon = { Icon(icon, null) },
+                            label = { Text(stringResource(label)) },
+                            colors = colors,
+                        )
                     }
-                    NavigationBarItem(
-                        selected = state.tab == tab,
-                        onClick = { model.select(tab) },
-                        icon = { Icon(icon, null) },
-                        label = { Text(stringResource(label)) },
-                    )
                 }
             }
         },
