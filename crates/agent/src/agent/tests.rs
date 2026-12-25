@@ -895,6 +895,56 @@ async fn a_failed_catalog_install_keeps_a_route_chosen_while_it_ran() {
     }
 }
 
+/// No local catalog, and a backup whose routes the saved record no longer has.
+async fn about_to_recover_the_catalog_on_mount() -> Routed {
+    let fx = routed_since_the_snapshot().await;
+    std::fs::remove_dir_all(fx.agent.paths.drive_dir("d1").join("vol")).unwrap();
+    fx
+}
+
+fn assert_routes_of_before_the_recovery(fx: &Routed) {
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
+        assert!(record.folder_channels.is_empty());
+    }
+    assert!(
+        !fx.agent
+            .paths
+            .drive_dir("d1")
+            .join("vol/catalog.db")
+            .exists()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_mount_that_cannot_save_the_recovered_cursor_keeps_the_saved_routes() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let cursor = fx.agent.paths.drive_dir("d1").join("snapshot-state.json");
+    let _ = std::fs::remove_file(&cursor);
+    std::fs::create_dir(&cursor).unwrap();
+
+    assert!(fx.agent.do_mount(&fx.drive, false).await.is_err());
+
+    assert_routes_of_before_the_recovery(&fx);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_mount_that_cannot_install_the_recovered_catalog_keeps_the_saved_routes() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let staged = fx.agent.paths.tmp_dir().join("restore-d1.db");
+    BEFORE_INSTALL.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || std::fs::remove_file(staged).unwrap()));
+    });
+
+    assert!(fx.agent.do_mount(&fx.drive, false).await.is_err());
+
+    assert_routes_of_before_the_recovery(&fx);
+    // nothing is left that stops the next try
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    assert!(saved[0].folder_channels.contains_key("docs"));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloading() {
     let fx = routed_since_the_snapshot().await;

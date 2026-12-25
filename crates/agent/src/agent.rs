@@ -3101,6 +3101,62 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     // ----- mounting -----
 
+    /// Makes a downloaded backup the local state of a drive that has no catalog: the cursor, then
+    /// the routes, then the catalog. The catalog goes last because without it the next mount
+    /// recovers again and writes the other two anew.
+    ///
+    /// What a failure leaves: at the cursor, the old state; at the routes, a cursor that the next
+    /// recovery replaces; at the catalog, that cursor and the old routes, saved back.
+    fn commit_recovered_catalog(
+        &self,
+        d: &Drive<T>,
+        root: &Path,
+        staged: &Path,
+        routing: &RemoteRouting,
+        cursor: &SnapshotCursor,
+    ) -> Result<(), ErrorBody> {
+        let not_installed = |e: std::io::Error| {
+            err(
+                ErrorCode::Internal,
+                format!("could not install the remote catalog: {e}"),
+            )
+        };
+        std::fs::create_dir_all(root).map_err(not_installed)?;
+        let id = lock(&d.rec).id.clone();
+        // held so that no route change is saved between the new routes and putting them back
+        let persist = lock(&self.persist);
+        save_snapshot_cursor(
+            &self.paths.drive_dir(&id).join("snapshot-state.json"),
+            cursor,
+        )
+        .map_err(|e| err(ErrorCode::Internal, e))?;
+        Self::failing_save()?;
+        let previous = self.change_routes_held(&persist, d, |current| {
+            let previous = (
+                current.folder_channels.clone(),
+                current.known_channels.clone(),
+            );
+            current.folder_channels = routing.folder_channels.clone();
+            current.known_channels = routing.known_channels.clone();
+            Some(previous)
+        })?;
+        #[cfg(test)]
+        if let Some(step) = BEFORE_INSTALL.with(|step| step.borrow_mut().take()) {
+            step();
+        }
+        let Err(e) = install_catalog(root, staged) else {
+            return Ok(());
+        };
+        if let Some((folders, known)) = previous {
+            self.change_routes_held(&persist, d, |current| {
+                current.folder_channels = folders.clone();
+                current.known_channels = known.clone();
+                Some(())
+            })?;
+        }
+        Err(not_installed(e))
+    }
+
     async fn do_mount(
         &self,
         d: &Arc<Drive<T>>,
@@ -3223,30 +3279,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Ok((_, routing, restored_head_id)) => {
                     let bytes = std::fs::read(&staged)
                         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-                    self.change_routes(d, |current| {
-                        current.folder_channels = routing.folder_channels.clone();
-                        current.known_channels = routing.known_channels.clone();
-                        Some(())
-                    })?;
-                    rec = lock(&d.rec).clone();
-                    install_routes(d, Some(&storage));
-                    save_snapshot_cursor(
-                        &self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
+                    self.commit_recovered_catalog(
+                        d,
+                        &root,
+                        &staged,
+                        &routing,
                         &SnapshotCursor {
                             head_message_id: Some(restored_head_id),
                             catalog_hash: Some(hash_hex(&bytes)),
                             ..SnapshotCursor::default()
                         },
-                    )
-                    .map_err(|e| err(ErrorCode::Internal, e))?;
-                    std::fs::create_dir_all(&root)
-                        .and_then(|()| install_catalog(&root, &staged))
-                        .map_err(|e| {
-                            err(
-                                ErrorCode::Internal,
-                                format!("could not install the remote catalog: {e}"),
-                            )
-                        })?;
+                    )?;
+                    rec = lock(&d.rec).clone();
+                    install_routes(d, Some(&storage));
                 }
                 Err(SnapshotError::NoSnapshot) => {}
                 Err(e) => return Err(err(ErrorCode::Internal, e.to_string())),
