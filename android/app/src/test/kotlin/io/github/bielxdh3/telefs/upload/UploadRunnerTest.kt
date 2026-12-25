@@ -1,6 +1,8 @@
 package io.github.bielxdh3.telefs.upload
 
+import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
@@ -54,6 +56,9 @@ private class Queue(var state: UploadState) : UploadExecutor {
         state = UploadState.QUEUED
     }
     override fun retryFailed() {}
+    override fun pause(upload: Upload) {}
+    override fun resume(upload: Upload) {}
+    override fun cancel(upload: Upload) {}
 }
 
 private class Screen : UploadRunner.Screen {
@@ -85,7 +90,9 @@ class UploadRunnerTest {
     private fun test(queue: Queue, body: suspend (UploadRunner) -> Unit) = runBlocking {
         val scope = CoroutineScope(coroutineContext + Job(coroutineContext.job))
         try {
-            body(UploadRunner(queue, { true }, { 0 }, ::sleep, scope, screen))
+            // The test's own thread stands for the disk's, so that nothing runs beside the test.
+            val io = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+            body(UploadRunner(queue, { true }, { 0 }, ::sleep, scope, screen, io))
         } finally {
             scope.coroutineContext.job.cancelAndJoin()
         }
@@ -97,9 +104,26 @@ class UploadRunnerTest {
         test(queue) { runner ->
             queue.onStop = {
                 queue.onStop = {}
-                runner.start(2, Command.Resume)
+                runner.start(2, RESUME)
             }
             runner.start(1, null)
+            settle()
+            assertEquals(1, queue.passes)
+            assertEquals(listOf<Pair<Phase?, Int>>(Phase.Done to 2), screen.ends)
+        }
+    }
+
+    @Test
+    fun aTapHandledBeforeTheStopEndsRunsAnotherPass() {
+        val queue = Queue(UploadState.PAUSED)
+        test(queue) { runner ->
+            queue.onStop = {
+                queue.onStop = {}
+                runner.start(2, RESUME)
+                settle()
+            }
+            runner.start(1, null)
+            settle()
             settle()
             assertEquals(1, queue.passes)
             assertEquals(listOf<Pair<Phase?, Int>>(Phase.Done to 2), screen.ends)
@@ -163,7 +187,7 @@ class UploadRunnerTest {
         val queue = Queue(UploadState.QUEUED)
         queue.broken = true
         test(queue) { runner ->
-            runner.start(1, Command.Pause)
+            runner.start(1, PAUSE)
             settle()
             assertTrue(screen.ends.size == 1)
         }

@@ -7,6 +7,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.telefs_android_bridge.Upload
 import uniffi.telefs_android_bridge.UploadState
@@ -33,6 +35,9 @@ private class Script(vararg lists: List<Upload>) : UploadExecutor {
     override fun pauseAll() {}
     override fun resumeAll() {}
     override fun retryFailed() {}
+    override fun pause(upload: Upload) {}
+    override fun resume(upload: Upload) {}
+    override fun cancel(upload: Upload) {}
 }
 
 class UploadLoopTest {
@@ -109,5 +114,35 @@ class UploadLoopTest {
         block = false
         assertEquals(Phase.Done, loop(fake).run().phase)
         assertEquals(listOf(100uL, 100uL), fake.uploads().map { it.bytesSent })
+    }
+
+    @Test
+    fun theExecutorIsNeverCalledOnTheCallersThread() = runBlocking {
+        val caller = Thread.currentThread()
+        val threads = mutableSetOf<Thread>()
+        val fake = FakeUploadExecutor {}
+        fake.add("a", 100)
+        val watched = object : UploadExecutor by fake {
+            fun seen() = threads.add(Thread.currentThread())
+            override fun uploads() = fake.uploads().also { seen() }
+            override fun pauseAll() = fake.pauseAll().also { seen() }
+            override fun resumeAll() = fake.resumeAll().also { seen() }
+            override suspend fun runUploads(maySend: () -> Boolean) = fake.runUploads(maySend).also { seen() }
+        }
+        assertEquals(Phase.Paused, act(watched, PAUSE).phase)
+        assertEquals(Phase.Sending, act(watched, RESUME).phase)
+        assertEquals(Phase.Done, loop(watched).run().phase)
+        assertTrue(threads.isNotEmpty())
+        assertFalse(caller in threads)
+    }
+
+    @Test
+    fun thePassStopsSendingOnceTheConditionsNoLongerHold() = runBlocking {
+        var seconds = 0
+        val fake = FakeUploadExecutor(step = 10) { seconds++ }
+        fake.add("a", 100)
+        assertFalse(fake.runUploads { seconds < 3 })
+        assertEquals(UploadState.QUEUED, fake.uploads().single().state)
+        assertTrue(fake.uploads().single().bytesSent < 100uL)
     }
 }

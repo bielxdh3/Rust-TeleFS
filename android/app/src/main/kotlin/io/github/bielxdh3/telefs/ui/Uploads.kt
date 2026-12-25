@@ -75,6 +75,12 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
         for (upload in queued) {
             ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}", null, { Thumbnail(upload.id, upload.name) }) {
+                // "Pause all" holds rows that are not the large one: resume them from here.
+                if (upload.status == UploadStatus.Paused) {
+                    IconButton({ model.togglePause(upload.id) }) {
+                        Icon(Icons.play, "${stringResource(R.string.resume)}: ${upload.name}")
+                    }
+                }
                 IconButton({ model.askCancel(upload.id) }) {
                     Icon(Icons.close, stringResource(R.string.cancel_named, upload.name))
                 }

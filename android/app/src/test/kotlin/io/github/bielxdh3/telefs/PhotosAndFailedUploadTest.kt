@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs
 
+import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import java.time.YearMonth
 import java.util.Locale
 import org.junit.Assert.assertEquals
@@ -8,8 +9,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PhotosAndFailedUploadTest {
-    private val model = AppModel()
+    private val fake = FakeUploadExecutor {}
+    private val model = AppModel(executor = fake)
     private val state get() = model.state
+
+    /** A second of the service's sending, then the screen's look at it. */
+    private fun second() {
+        fake.step()
+        model.tick()
+    }
 
     private fun signIn() {
         model.qrScanned()
@@ -34,7 +42,7 @@ class PhotosAndFailedUploadTest {
         signIn()
         openFolder("Fotos")
         model.addUpload()
-        repeat(1000) { model.tick() }
+        repeat(1000) { second() }
         assertTrue(state.photoGrid)
     }
 
@@ -66,7 +74,7 @@ class PhotosAndFailedUploadTest {
     private fun failOne(): Int {
         signIn()
         model.addUpload()
-        model.tick()
+        second()
         model.loseAccess()
         return state.uploads.single().id
     }
@@ -76,7 +84,7 @@ class PhotosAndFailedUploadTest {
         val id = failOne()
         assertEquals(UploadStatus.Failed, state.uploads.single().status)
         val sent = state.uploads.single().sent
-        model.tick()
+        second()
         model.togglePause(id)
         assertEquals(UploadStatus.Failed, state.uploads.single().status)
         assertEquals(sent, state.uploads.single().sent)
@@ -88,7 +96,7 @@ class PhotosAndFailedUploadTest {
         model.addUpload()
         val next = state.uploads.last().id
         assertEquals(next, state.current?.id)
-        model.tick()
+        second()
         assertTrue(state.uploads.single { it.id == next }.sent > 0)
         assertEquals(UploadStatus.Failed, state.uploads.single { it.id == id }.status)
     }
@@ -98,7 +106,7 @@ class PhotosAndFailedUploadTest {
         val id = failOne()
         model.retryUpload(id)
         assertEquals(UploadStatus.Queued, state.uploads.single().status)
-        repeat(1000) { model.tick() }
+        repeat(1000) { second() }
         assertEquals(UploadStatus.Done, state.uploads.single().status)
     }
 

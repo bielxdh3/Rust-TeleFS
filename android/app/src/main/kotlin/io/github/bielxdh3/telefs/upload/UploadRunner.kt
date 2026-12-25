@@ -1,14 +1,14 @@
 package io.github.bielxdh3.telefs.upload
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-
-/** What the notification's buttons ask for. */
-enum class Command { Pause, Resume, Retry }
 
 /** The decisions of [UploadService], apart from Android so that they can be tested. */
 class UploadRunner(
@@ -18,6 +18,7 @@ class UploadRunner(
     private val sleep: suspend (Long) -> Unit,
     private val scope: CoroutineScope,
     private val screen: Screen,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
 ) {
     interface Screen {
         fun update(notice: Notice)
@@ -32,71 +33,83 @@ class UploadRunner(
     private var sending: Job? = null
     private var loop: UploadLoop? = null
     private var lastStart = 0
-    private var last = Notice(Phase.Sending, 0, 0)
+    private var acting = 0
 
-    /** What to show now; the last one known if the queue cannot be read. */
-    fun current(): Notice {
-        try {
-            last = notice(executor.uploads())
-        } catch (failure: Exception) {
-            // The sending deals with it.
+    /** The last notice read: what there is to show before the queue is read off the main thread. */
+    var last = Notice(Phase.Sending, 0, 0)
+        private set
+
+    /** [action]: the notification button tapped, if any. */
+    fun start(startId: Int, action: String?) {
+        lastStart = startId
+        acting++
+        scope.launch {
+            try {
+                show(action)
+            } finally {
+                acting--
+            }
+            if (sending?.isActive == true) {
+                loop?.wake()
+            } else {
+                val next = UploadLoop(executor, policy, now, sleep, io)
+                loop = next
+                sending = scope.launch { send(next) }
+            }
         }
-        return last
     }
 
-    fun start(startId: Int, command: Command?) {
-        lastStart = startId
+    private suspend fun show(action: String?) {
         try {
-            when (command) {
-                Command.Pause -> executor.pauseAll()
-                Command.Resume -> executor.resumeAll()
-                Command.Retry -> executor.retryFailed()
-                null -> {}
-            }
+            last = act(executor, action, io)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: Exception) {
-            // Nothing changed: the notification keeps offering the same button.
+            // The last notice stays, with its button; the sending deals with the queue.
         }
-        screen.update(current())
-        if (sending?.isActive == true) {
-            loop?.wake()
-        } else {
-            val next = UploadLoop(executor, policy, now, sleep)
-            loop = next
-            sending = scope.launch { send(next) }
-        }
+        screen.update(last)
     }
 
     private suspend fun send(loop: UploadLoop) {
         val ticker = scope.launch {
             while (true) {
                 delay(1_000)
-                screen.update(current())
+                show(null)
             }
         }
-        val end = try {
-            loop.run()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            null
+        var end: Notice?
+        try {
+            do {
+                end = try {
+                    loop.run()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    null
+                }
+                // A button tapped while the loop was ending runs it again.
+            } while (loop.woken())
         } finally {
             ticker.cancel()
         }
+        // A start still being handled sends again: stopping now would drop it.
+        if (acting > 0) return
         screen.end(end, lastStart)
     }
 
     fun timeout() {
         val job = sending
+        val at = lastStart
         job?.cancel()
         scope.launch {
             // Asked first: stopping may take longer than the system allows.
-            val unsent = executor.holdsUnsent()
+            val unsent = withContext(io) { executor.holdsUnsent() }
             withTimeoutOrNull(3_000) {
                 job?.join()
-                executor.stopQuietly()
+                withContext(io) { executor.stopQuietly() }
             }
             // A start meanwhile was accepted by the system: leave its sending alone.
-            if (sending === job) screen.timedOut(unsent)
+            if (lastStart == at) screen.timedOut(unsent)
         }
     }
 }

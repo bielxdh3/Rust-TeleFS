@@ -1,9 +1,13 @@
 package io.github.bielxdh3.telefs
 
+import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
+import io.github.bielxdh3.telefs.upload.UploadExecutor
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.delay
+import uniffi.telefs_android_bridge.UploadState
 
 enum class Screen { Qr, Phone, Code, Password, Drives, DrivePassword, Main }
 
@@ -46,7 +50,6 @@ data class Entry(
 // The part size and the drawing limit of the phone profile.
 private const val PART = 8L * 1024 * 1024
 private const val MAX_MARKS = 40
-private const val BYTES_PER_TICK = 6_700_000L
 private const val SAMPLE_SECONDS = 5
 
 data class Upload(
@@ -125,13 +128,26 @@ data class AppState(
     }
 }
 
-class AppModel(private val repository: FakeRepository = FakeRepository()) {
+class AppModel(
+    private val repository: FakeRepository = FakeRepository(),
+    private val executor: UploadExecutor = FakeUploadExecutor { delay(it) },
+    private val onOffline: (Boolean) -> Unit = {},
+) {
     var state = AppState()
         private set
 
     var onChange: (AppState) -> Unit = {}
 
+    /** The screen changed the queue, so the service has to look again. True: a file was added. */
+    var onUploadAction: (Boolean) -> Unit = {}
+
     private var nextId = 1000
+
+    // What the executor does not keep: where a file goes, how long it has been sending and
+    // whether it already shows in its folder.
+    private val folders = mutableMapOf<Int, Int?>()
+    private val seconds = mutableMapOf<Int, Int>()
+    private val listed = mutableSetOf<Int>()
 
     private fun set(new: AppState) {
         state = new
@@ -204,12 +220,16 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
         }
     }
 
-    private fun enter(drive: Drive) = set(
-        state.copy(
-            screen = Screen.Main, drive = drive, error = null, tab = Tab.Files, entries = repository.entries,
-            folderId = null, fileId = null, query = "",
-        ),
-    )
+    private fun enter(drive: Drive) {
+        listed.clear()
+        set(
+            state.copy(
+                screen = Screen.Main, drive = drive, error = null, tab = Tab.Files, entries = repository.entries,
+                folderId = null, fileId = null, query = "",
+            ),
+        )
+        refresh()
+    }
 
     fun openFile(id: Int) = set(state.copy(fileId = id, fileNote = null))
 
@@ -244,16 +264,20 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
         set(
             state.copy(
                 entries = state.entries.filterNot { it.id in gone },
-                uploads = state.uploads.filterNot { it.folder in gone },
                 folderId = folder.parent,
                 query = "",
                 deletingFolder = false,
                 cancelId = null,
             ),
         )
+        cancel(state.uploads.filter { it.folder in gone })
     }
 
-    fun signOut() = set(AppState(offline = state.offline))
+    fun signOut() {
+        val queued = state.uploads
+        set(AppState(offline = state.offline))
+        cancel(queued)
+    }
 
     fun select(tab: Tab) = set(state.copy(tab = tab))
 
@@ -263,7 +287,11 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
 
     fun toggleSort() = set(state.copy(byName = !state.byName))
 
-    fun setOffline(offline: Boolean) = set(state.copy(offline = offline))
+    fun setOffline(offline: Boolean) {
+        set(state.copy(offline = offline))
+        onOffline(offline)
+        if (!offline && state.current != null) onUploadAction(false)
+    }
 
     /** True while back has somewhere to go inside the app. */
     val canGoBack: Boolean
@@ -289,20 +317,56 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
 
     /** Queues an invented video for the current folder. */
     fun addUpload() {
-        val id = nextId++
-        val upload = Upload(id, "VID_$id.mp4", state.folderId, 310L * 1024 * 1024, 0)
-        set(state.copy(uploads = state.uploads + upload))
+        // The real bridge queues by writing a file; only the fake is told to.
+        val fake = executor as? FakeUploadExecutor ?: return
+        val number = nextId++
+        folders[fake.add("VID_$number.mp4", 310L * 1024 * 1024)] = state.folderId
+        refresh()
+        onUploadAction(true)
     }
 
-    private fun update(id: Int, change: (Upload) -> Upload) =
-        set(state.copy(uploads = state.uploads.map { if (it.id == id) change(it) else it }))
+    private fun job(id: Int) = executor.uploads().find { it.id.toInt() == id }
 
-    fun togglePause(id: Int) = update(id) {
-        when (it.status) {
-            UploadStatus.Done, UploadStatus.Failed -> it
-            UploadStatus.Paused -> it.copy(status = UploadStatus.Queued)
-            else -> it.copy(status = UploadStatus.Paused)
+    /** The queue as the executor has it now: the screen keeps no list of its own. */
+    private fun refresh() {
+        val before = state.uploads.associateBy { it.id }
+        val uploads = executor.uploads().map {
+            val id = it.id.toInt()
+            val sent = it.bytesSent.toLong()
+            val old = before[id]
+            if (old != null && sent > old.sent) seconds[id] = (seconds[id] ?: 0) + 1
+            val status = when (it.state) {
+                UploadState.QUEUED -> UploadStatus.Queued
+                UploadState.SENDING -> UploadStatus.Uploading
+                UploadState.PAUSED, UploadState.PAUSING -> UploadStatus.Paused
+                UploadState.CONFIRMED -> UploadStatus.Done
+                // The fake never leaves one unverified; the real bridge will need its own question.
+                UploadState.FAILED, UploadState.UNVERIFIED -> UploadStatus.Failed
+            }
+            Upload(id, it.name, folders[id], it.size.toLong(), sent, status, seconds[id] ?: 0)
         }
+        var entries = state.entries
+        if (state.screen == Screen.Main) {
+            for (done in uploads.filter { it.status == UploadStatus.Done && listed.add(it.id) }) {
+                // Apart from the repository's ids.
+                entries = entries + Entry(10_000 + done.id, done.name, done.folder, false, done.size, LocalDate.now(), true)
+            }
+        }
+        val cancelId = state.cancelId?.takeIf { id -> uploads.any { it.id == id && it.status != UploadStatus.Done } }
+        val new = state.copy(uploads = uploads, entries = entries, cancelId = cancelId)
+        if (new != state) set(new)
+    }
+
+    /** Pauses a running upload or resumes a paused one; a failed one has its own retry. */
+    fun togglePause(id: Int) {
+        val job = job(id) ?: return
+        when (job.state) {
+            UploadState.QUEUED, UploadState.SENDING -> executor.pause(job)
+            UploadState.PAUSED, UploadState.PAUSING -> executor.resume(job)
+            UploadState.FAILED, UploadState.CONFIRMED, UploadState.UNVERIFIED -> return
+        }
+        refresh()
+        onUploadAction(false)
     }
 
     fun askCancel(id: Int) {
@@ -312,43 +376,47 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
     fun keepUpload() = set(state.copy(cancelId = null))
 
     fun confirmCancel() {
-        val id = state.cancelling?.id
-        set(state.copy(uploads = state.uploads.filterNot { it.id == id }, cancelId = null))
+        val upload = state.cancelling
+        set(state.copy(cancelId = null))
+        cancel(listOfNotNull(upload))
+    }
+
+    private fun cancel(uploads: List<Upload>) {
+        val jobs = uploads.mapNotNull { job(it.id) }
+        if (jobs.isEmpty()) return
+        jobs.forEach(executor::cancel)
+        // A signed-out app shows no queue.
+        if (state.screen == Screen.Main) refresh()
+        onUploadAction(false)
     }
 
     /** Demo: the app can no longer read the file it is sending, or the next one if none is queued. */
     fun loseAccess() {
+        val fake = executor as? FakeUploadExecutor ?: return
         if (state.current == null) addUpload()
         val id = state.current?.id ?: return
-        update(id) { it.copy(status = UploadStatus.Failed) }
+        fake.fail(job(id)?.id ?: return)
+        refresh()
         set(state.copy(tab = Tab.Uploads, cancelId = state.cancelling?.id?.takeIf { it != id }))
+        onUploadAction(false)
     }
 
-    private fun failed(id: Int) = state.uploads.any { it.id == id && it.status == UploadStatus.Failed }
+    private fun failed(id: Int) = state.uploads.find { it.id == id && it.status == UploadStatus.Failed }
 
     fun retryUpload(id: Int) {
-        if (failed(id)) update(id) { it.copy(status = UploadStatus.Queued) }
+        if (failed(id) == null) return
+        executor.resume(job(id) ?: return)
+        refresh()
+        onUploadAction(false)
     }
 
     /** Nothing of a failed upload is on the drive, so it goes without asking. */
-    fun removeUpload(id: Int) {
-        if (failed(id)) set(state.copy(uploads = state.uploads.filterNot { it.id == id }))
-    }
+    fun removeUpload(id: Int) = cancel(listOfNotNull(failed(id)))
 
-    /** One second of the fake transfer. */
+    /** Once a second: ages the QR code and looks at what the service has done. */
     fun tick() {
         if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
-        val upload = state.current ?: return
-        if (state.offline || upload.status == UploadStatus.Paused) return
-        val sent = (upload.sent + BYTES_PER_TICK).coerceAtMost(upload.size)
-        val done = sent == upload.size
-        update(upload.id) {
-            it.copy(sent = sent, seconds = it.seconds + 1, status = if (done) UploadStatus.Done else UploadStatus.Uploading)
-        }
-        if (done) {
-            val entry = Entry(upload.id, upload.name, upload.folder, false, upload.size, LocalDate.now(), true)
-            set(state.copy(entries = state.entries + entry, cancelId = state.cancelling?.id))
-        }
+        if (state.screen == Screen.Main) refresh()
     }
 }
 

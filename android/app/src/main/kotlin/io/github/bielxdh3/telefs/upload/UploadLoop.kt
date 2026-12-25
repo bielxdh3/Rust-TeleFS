@@ -1,10 +1,13 @@
 package io.github.bielxdh3.telefs.upload
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withContext
 import uniffi.telefs_android_bridge.Upload
 import uniffi.telefs_android_bridge.UploadState
 
@@ -32,21 +35,46 @@ fun notice(uploads: List<Upload>): Notice {
     return Notice(phase, files.count { it.state != UploadState.CONFIRMED }, percent)
 }
 
+internal const val PAUSE = "pause"
+internal const val RESUME = "resume"
+internal const val RETRY = "retry"
+
+/** Does what a notification button asks, off the caller's thread, and says where that leaves the queue. */
+suspend fun act(
+    executor: UploadExecutor,
+    action: String?,
+    io: CoroutineDispatcher = Dispatchers.IO,
+): Notice = withContext(io) {
+    when (action) {
+        PAUSE -> executor.pauseAll()
+        RESUME -> executor.resumeAll()
+        RETRY -> executor.retryFailed()
+    }
+    notice(executor.uploads())
+}
+
 /** Runs upload passes until there is nothing the service can send, and says why it ended. */
 class UploadLoop(
     private val executor: UploadExecutor,
     private val policy: UploadPolicy,
     private val now: () -> Long,
     private val sleep: suspend (Long) -> Unit,
+    private val io: CoroutineDispatcher = Dispatchers.IO,
 ) {
     private val wakes = Channel<Unit>(Channel.CONFLATED)
+
+    /** Asked by the caller once [run] ended: was there a wake it has not looked at? */
+    fun woken() = wakes.tryReceive().isSuccess
 
     /** The queue may have changed: stop waiting and look again. */
     fun wake() {
         wakes.trySend(Unit)
     }
 
-    suspend fun run(): Notice {
+    /** The executor's calls read and write the disk: never on the caller's thread. */
+    suspend fun run(): Notice = withContext(io) { passes() }
+
+    private suspend fun passes(): Notice {
         var passed = false
         var backoff = PAUSE_MS
         while (true) {
@@ -71,18 +99,11 @@ class UploadLoop(
                 if (end.phase == Phase.Sending) end = end.copy(phase = Phase.Waiting)
                 // Edits held only in memory need the process: stay until they are sent. Stopping
                 // cuts off what a writer has on the wire, so it waits until there are none.
-                if (executor.ramOnlyUploads() == 0L && executor.stopUploads() == 0L) {
-                    // A button tapped while stopping.
-                    if (wakes.tryReceive().isSuccess) continue
-                    return end
-                }
+                if (executor.ramOnlyUploads() == 0L && executor.stopUploads() == 0L) return end
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (!executor.holdsUnsent() && executor.stopQuietly() == 0L) {
-                    if (wakes.tryReceive().isSuccess) continue
-                    throw failure
-                }
+                if (!executor.holdsUnsent() && executor.stopQuietly() == 0L) throw failure
             }
             backoff = if (pause(backoff)) PAUSE_MS else (backoff * 2).coerceAtMost(MAX_PAUSE_MS)
         }

@@ -22,14 +22,14 @@ import kotlinx.coroutines.delay
 private const val CHANNEL = "uploads"
 private const val PROGRESS_ID = 1
 private const val STOPPED_ID = 2
-private const val PAUSE = "pause"
-private const val RESUME = "resume"
-private const val RETRY = "retry"
 
 /** What the service works with. The bridge replaces the fake here. */
 object UploadHost {
     var executor: UploadExecutor = FakeUploadExecutor { delay(it) }
-    var policy = UploadPolicy { true }
+
+    /** The offline switch in Settings, which stands in for having no network. */
+    @Volatile var offline = false
+    var policy = UploadPolicy { !offline }
 }
 
 /**
@@ -82,7 +82,7 @@ class UploadService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             // Every start has to do this, including the ones from the notification's buttons.
-            startForeground(PROGRESS_ID, progress(runner.current(), true), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            startForeground(PROGRESS_ID, progress(runner.last, true), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } catch (refused: IllegalStateException) {
             // Android 15: today's time for dataSync is used up until the user opens the app.
             stopped()
@@ -90,13 +90,7 @@ class UploadService : Service() {
             return START_NOT_STICKY
         }
         manager.cancel(STOPPED_ID)
-        val command = when (intent?.action) {
-            PAUSE -> Command.Pause
-            RESUME -> Command.Resume
-            RETRY -> Command.Retry
-            else -> null
-        }
-        runner.start(startId, command)
+        runner.start(startId, intent?.action)
         return START_NOT_STICKY
     }
 
