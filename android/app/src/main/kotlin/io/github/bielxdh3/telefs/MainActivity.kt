@@ -44,14 +44,7 @@ class AppViewModel(saved: SavedStateHandle) : ViewModel() {
 class MainActivity : ComponentActivity() {
     private val viewModel: AppViewModel by viewModels()
 
-    // The language picked in Settings; empty follows the phone.
-    override fun attachBaseContext(base: Context) {
-        val tag = base.getSharedPreferences(PREFS, MODE_PRIVATE).getString(LANGUAGE, "").orEmpty()
-        if (tag.isEmpty()) return super.attachBaseContext(base)
-        val configuration = Configuration(base.resources.configuration)
-        configuration.setLocale(Locale.forLanguageTag(tag))
-        super.attachBaseContext(base.createConfigurationContext(configuration))
-    }
+    override fun attachBaseContext(base: Context) = super.attachBaseContext(localized(base))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -72,5 +65,14 @@ class MainActivity : ComponentActivity() {
         const val PREFS = "ui"
         const val LANGUAGE = "language"
         const val THEME = "theme"
+
+        /** [base] in the language picked in Settings; empty follows the phone. */
+        fun localized(base: Context): Context {
+            val tag = base.getSharedPreferences(PREFS, MODE_PRIVATE).getString(LANGUAGE, "").orEmpty()
+            if (tag.isEmpty()) return base
+            val configuration = Configuration(base.resources.configuration)
+            configuration.setLocale(Locale.forLanguageTag(tag))
+            return base.createConfigurationContext(configuration)
+        }
     }
 }

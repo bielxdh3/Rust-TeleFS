@@ -37,13 +37,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
@@ -75,7 +78,14 @@ fun OfflineBanner(offline: Boolean) {
 
 /** One row, read by TalkBack as a single item. */
 @Composable
-fun ListRow(name: String, detail: String, onClick: (() -> Unit)?, leading: @Composable () -> Unit, trailing: @Composable () -> Unit = {}) {
+fun ListRow(
+    name: String,
+    detail: String,
+    onClick: (() -> Unit)?,
+    leading: @Composable () -> Unit,
+    below: Boolean = false,
+    trailing: @Composable () -> Unit = {},
+) {
     Row(
         Modifier.fillMaxWidth()
             .then(if (onClick == null) Modifier.semantics(mergeDescendants = true) {} else Modifier.clickable(role = Role.Button, onClick = onClick))
@@ -88,8 +98,9 @@ fun ListRow(name: String, detail: String, onClick: (() -> Unit)?, leading: @Comp
         Column(Modifier.weight(1f)) {
             Text(name, style = MaterialTheme.typography.titleMedium)
             Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            if (below) Row { trailing() }
         }
-        trailing()
+        if (!below) trailing()
     }
 }
 
@@ -132,7 +143,10 @@ fun FilesScreen(model: AppModel, state: AppState) {
             },
         )
     }
-    Column(Modifier.fillMaxSize()) {
+    // On a short screen the header, search and footer scroll with the list, or they leave it no room.
+    val short = shortScreen(LocalConfiguration.current.screenHeightDp, LocalDensity.current.fontScale)
+    val typing = keyboardOpen()
+    val header: @Composable () -> Unit = {
         Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (state.folder != null) {
                 IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
@@ -144,12 +158,8 @@ fun FilesScreen(model: AppModel, state: AppState) {
                 IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
             }
         }
-        if (state.catalogError) {
-            Problem(Icons.close, stringResource(R.string.catalog_error)) {
-                MainButton(stringResource(R.string.retry), model::retryCatalog)
-            }
-            return@Column
-        }
+    }
+    val search: @Composable () -> Unit = {
         OfflineBanner(state.offline)
         TextField(
             state.query,
@@ -165,56 +175,9 @@ fun FilesScreen(model: AppModel, state: AppState) {
                 unfocusedIndicatorColor = Color.Transparent,
             ),
         )
-        LazyColumn(Modifier.weight(1f)) {
-            if (entries.isEmpty()) {
-                item {
-                    val text = when {
-                        state.query.isNotBlank() -> R.string.search_empty
-                        state.folder != null -> R.string.folder_empty
-                        else -> R.string.drive_empty
-                    }
-                    Note(stringResource(text), if (state.query.isNotBlank()) Icons.search else Icons.folder)
-                }
-            }
-            if (state.photoGrid) {
-                photos(model, state, locale)
-            } else items(entries, key = Entry::id) { entry ->
-                // Folders come first, so the first file starts the files section.
-                if (entry.id == firstFile) {
-                    Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            stringResource(R.string.tab_files),
-                            Modifier.weight(1f).padding(start = 16.dp).semantics { heading() },
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                        val sort = stringResource(if (state.byName) R.string.sort_name else R.string.sort_newest)
-                        val spoken = stringResource(R.string.sorted_by, sort)
-                        TextButton(
-                            model::toggleSort,
-                            Modifier.heightIn(min = 48.dp).semantics { contentDescription = spoken },
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
-                        ) {
-                            Text(sort)
-                            Icon(Icons.sort, null, Modifier.padding(start = 4.dp).size(16.dp))
-                        }
-                    }
-                }
-                if (entry.isFolder) {
-                    val count = state.entries.count { it.parent == entry.id }
-                    val items = pluralStringResource(R.plurals.items, itemsQuantity(count), count)
-                    ListRow(entry.name, items, { model.open(entry.id) }, { RowIcon(Icons.folder) })
-                } else {
-                    var detail = "${formatSize(entry.size, locale)} · ${date.format(entry.modified)}"
-                    if (state.offline) {
-                        detail += " · " + stringResource(if (entry.onPhone) R.string.on_phone else R.string.cloud_only)
-                    }
-                    ListRow(entry.name, detail, { model.openFile(entry.id) }, { Thumbnail(entry.id, entry.name) })
-                }
-                HorizontalDivider(Modifier.padding(start = 72.dp))
-            }
-        }
+    }
+    // Left out while typing: it would sit over the results.
+    val footer: @Composable () -> Unit = {
         HorizontalDivider()
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -240,6 +203,81 @@ fun FilesScreen(model: AppModel, state: AppState) {
                 Text(stringResource(R.string.upload))
             }
         }
+    }
+    Column(Modifier.fillMaxSize()) {
+        if (state.catalogError) {
+            header()
+            Problem(Icons.close, stringResource(R.string.catalog_error)) {
+                MainButton(stringResource(R.string.retry), model::retryCatalog)
+            }
+            return@Column
+        }
+        if (!short) {
+            header()
+            search()
+        }
+        LazyColumn(Modifier.weight(1f)) {
+            if (short) {
+                item(key = "header") { header() }
+                item(key = "search") { search() }
+            }
+            if (entries.isEmpty()) {
+                item {
+                    val text = when {
+                        state.query.isNotBlank() -> R.string.search_empty
+                        state.folder != null -> R.string.folder_empty
+                        else -> R.string.drive_empty
+                    }
+                    Note(stringResource(text), if (state.query.isNotBlank()) Icons.search else Icons.folder)
+                }
+            }
+            if (state.photoGrid) {
+                photos(model, state, locale)
+            } else items(entries, key = Entry::id) { entry ->
+                // Folders come first, so the first file starts the files section.
+                if (entry.id == firstFile) {
+                    Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            stringResource(R.string.tab_files),
+                            Modifier.weight(1f).padding(start = 16.dp).semantics { heading() },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                        val sort = stringResource(if (state.byName) R.string.sort_name else R.string.sort_newest)
+                        val spoken = stringResource(R.string.sorted_by, sort)
+                        val change = stringResource(R.string.change_order)
+                        TextButton(
+                            model::toggleSort,
+                            Modifier.heightIn(min = 48.dp).semantics {
+                                contentDescription = spoken
+                                // Only names the tap; the button keeps its own action.
+                                onClick(label = change, action = null)
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                        ) {
+                            // The button's description already says it.
+                            Text(sort, Modifier.clearAndSetSemantics {})
+                            Icon(Icons.sort, null, Modifier.padding(start = 4.dp).size(16.dp))
+                        }
+                    }
+                }
+                if (entry.isFolder) {
+                    val count = state.entries.count { it.parent == entry.id }
+                    val items = pluralStringResource(R.plurals.items, itemsQuantity(count), count)
+                    ListRow(entry.name, items, { model.open(entry.id) }, { RowIcon(Icons.folder) })
+                } else {
+                    var detail = "${formatSize(entry.size, locale)} · ${date.format(entry.modified)}"
+                    if (state.offline) {
+                        detail += " · " + stringResource(if (entry.onPhone) R.string.on_phone else R.string.cloud_only)
+                    }
+                    ListRow(entry.name, detail, { model.openFile(entry.id) }, { Thumbnail(entry.id, entry.name) })
+                }
+                HorizontalDivider(Modifier.padding(start = 72.dp))
+            }
+            if (short && !typing) item(key = "footer") { footer() }
+        }
+        if (!short && !typing) footer()
     }
 }
 

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -31,6 +32,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -40,7 +42,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Entry
@@ -88,6 +89,8 @@ fun Thumbnail(id: Int, name: String) {
         Picture(id, Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)))
         return
     }
+    // The page does not grow with the text size, so its letters do not either; the name beside it does.
+    val (letters, line) = with(LocalDensity.current) { 9.dp.toSp() to 12.dp.toSp() }
     Box(
         Modifier.size(32.dp, 40.dp).border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(4.dp))
             .clearAndSetSemantics {},
@@ -97,8 +100,8 @@ fun Thumbnail(id: Int, name: String) {
             extensionLabel(name),
             Modifier.padding(bottom = 4.dp),
             color = MaterialTheme.colorScheme.onSurfaceVariant,
-            fontSize = 9.sp,
-            lineHeight = 12.sp,
+            fontSize = letters,
+            lineHeight = line,
             fontWeight = FontWeight.Bold,
         )
     }
@@ -111,17 +114,25 @@ fun FileScreen(model: AppModel, state: AppState) {
     val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val available = file.onPhone || !state.offline
+    val config = LocalConfiguration.current
+    val scale = LocalDensity.current.fontScale
+    // Little room: the name leaves the fixed header and scrolls with the file.
+    val scrolls = narrowScreen(config.screenWidthDp, scale) || shortScreen(config.screenHeightDp, scale)
+    val name: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier) {
+            Text(file.name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            Text(
+                "${formatSize(file.size, locale)} · ${date.format(file.modified)}",
+                color = muted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+    val below = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
-            Column(Modifier.weight(1f)) {
-                Text(file.name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-                Text(
-                    "${formatSize(file.size, locale)} · ${date.format(file.modified)}",
-                    color = muted,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            }
+            if (scrolls) Spacer(Modifier.weight(1f)) else name(Modifier.weight(1f))
             if (available) {
                 IconButton(model::share) { Icon(Icons.share, stringResource(R.string.share)) }
                 IconButton(model::download, enabled = !state.offline) {
@@ -131,10 +142,12 @@ fun FileScreen(model: AppModel, state: AppState) {
         }
         OfflineBanner(state.offline)
         if (!available) {
+            if (scrolls) name(below)
             Problem(Icons.download, stringResource(R.string.need_connection), stringResource(R.string.need_connection_text))
             return@Column
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            if (scrolls) name(below)
             Preview(file)
             state.fileNote?.let {
                 Text(

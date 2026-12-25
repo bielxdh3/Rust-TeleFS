@@ -4,30 +4,30 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -46,7 +46,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -161,15 +163,15 @@ private fun Field(
     prefix: String? = null,
 ) {
     val name = stringResource(label)
+    val problem = error?.let { stringResource(message(it)) }
     Column {
-        // Spoken by the field itself.
-        Text(name, Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.labelMedium)
         var focused by remember { mutableStateOf(false) }
         val style = MaterialTheme.typography.titleLarge.copy(color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Normal)
         BasicTextField(
             value,
             onValue,
-            modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.semantics { contentDescription = name },
+            // No contentDescription: it would replace what was typed in what TalkBack reads.
+            modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.semantics { problem?.let { error(it) } },
             textStyle = style,
             cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
             singleLine = true,
@@ -177,7 +179,9 @@ private fun Field(
             keyboardActions = KeyboardActions(onDone = { onDone() }),
             visualTransformation = transformation,
             decorationBox = { input ->
+                // Label and prefix sit inside the field, so they are read with its value.
                 Column {
+                    Text(name, style = MaterialTheme.typography.labelMedium)
                     Row(Modifier.heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
                         if (prefix != null) {
                             Text("$prefix ", color = MaterialTheme.colorScheme.onSurfaceVariant, style = style.copy(color = Color.Unspecified))
@@ -197,17 +201,18 @@ private fun Field(
     }
 }
 
+private fun message(error: SignInError) = when (error) {
+    SignInError.PhoneEmpty -> R.string.error_phone_empty
+    SignInError.PhoneInvalid -> R.string.error_phone_invalid
+    SignInError.CodeWrong -> R.string.error_code
+    SignInError.PasswordEmpty -> R.string.error_password_empty
+    SignInError.DrivePasswordWrong -> R.string.error_drive_password
+}
+
 @Composable
 private fun FieldError(error: SignInError) {
-    val message = when (error) {
-        SignInError.PhoneEmpty -> R.string.error_phone_empty
-        SignInError.PhoneInvalid -> R.string.error_phone_invalid
-        SignInError.CodeWrong -> R.string.error_code
-        SignInError.PasswordEmpty -> R.string.error_password_empty
-        SignInError.DrivePasswordWrong -> R.string.error_drive_password
-    }
     Text(
-        stringResource(message),
+        stringResource(message(error)),
         Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
         color = MaterialTheme.colorScheme.error,
         style = MaterialTheme.typography.bodySmall,
@@ -218,33 +223,39 @@ private fun FieldError(error: SignInError) {
 @Composable
 private fun CodeBoxes(value: String, onValue: (String) -> Unit, error: SignInError?, onDone: () -> Unit) {
     val name = stringResource(R.string.code_label)
+    val problem = error?.let { stringResource(message(it)) }
+    var focused by remember { mutableStateOf(false) }
     Column {
-        Text(name, Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.labelMedium)
         BasicTextField(
             value,
             onValue,
-            Modifier.fillMaxWidth().semantics { contentDescription = name },
+            Modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.semantics { problem?.let { error(it) } },
             singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { onDone() }),
             decorationBox = {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    repeat(5) { i ->
-                        Column(Modifier.width(40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(Modifier.heightIn(min = 54.dp), contentAlignment = Alignment.Center) {
-                                Text(
-                                    value.getOrNull(i)?.toString().orEmpty(),
-                                    Modifier.clearAndSetSemantics {},
-                                    style = MaterialTheme.typography.headlineMedium,
-                                    fontFamily = FontFamily.Monospace,
-                                )
+                Column {
+                    Text(name, style = MaterialTheme.typography.labelMedium)
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        repeat(5) { i ->
+                            Column(Modifier.width(40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                Box(Modifier.heightIn(min = 54.dp), contentAlignment = Alignment.Center) {
+                                    Text(
+                                        value.getOrNull(i)?.toString().orEmpty(),
+                                        Modifier.clearAndSetSemantics {},
+                                        style = MaterialTheme.typography.headlineMedium,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                val active = activeBox(i, value.length, focused)
+                                val line = when {
+                                    error != null -> MaterialTheme.colorScheme.error
+                                    active -> MaterialTheme.colorScheme.onSurface
+                                    else -> MaterialTheme.colorScheme.outline
+                                }
+                                // Thicker too, so it does not rest on colour alone.
+                                Box(Modifier.fillMaxWidth().height(if (active) 4.dp else 2.dp).background(line))
                             }
-                            val line = when {
-                                error != null -> MaterialTheme.colorScheme.error
-                                i == value.length -> MaterialTheme.colorScheme.onSurface
-                                else -> MaterialTheme.colorScheme.outline
-                            }
-                            Box(Modifier.fillMaxWidth().height(2.dp).background(line))
                         }
                     }
                 }
@@ -272,7 +283,8 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
                     country = index
                     open = false
                 },
-                modifier = Modifier.heightIn(min = 48.dp),
+                trailingIcon = if (index == country) ({ Icon(Icons.check, null) }) else null,
+                modifier = Modifier.heightIn(min = 48.dp).semantics { selected = index == country },
             )
         }
     }
