@@ -99,6 +99,59 @@ fn spawn_op(
 /// a correct volume the wait always times out; the assertions never depend on its length.
 const BLOCKED: Duration = Duration::from_millis(500);
 
+// ---------- pause ----------
+
+/// The writer reads the queue while its file is paused, so the queue shows nothing under way;
+/// the resume lands before it looks at the pause. That is a reason to try again, not `NoSpace`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_while_a_full_writer_decides_is_not_no_space() {
+    let budget = crate::cache::RamBudget::new(8 * MIB);
+    let fx = ram_fx(&budget);
+    let v = fx.open("A");
+    let h = v.create("/copy.bin").unwrap();
+    fx.storage.close_gate(Op::Put);
+    let v2 = v.clone();
+    let (writer, done) = spawn_op(async move {
+        let block = pattern(MIB as usize);
+        for i in 0..6 {
+            v2.write(h, i * MIB, &block).await.unwrap();
+        }
+    });
+    let started = std::time::Instant::now();
+    while fx.storage.calls(Op::Put) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(20), "no part sent");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let file = v.upload_progress(0).unwrap().0.remove(0);
+    let (v3, path, node, publication) = (v.clone(), file.path, file.node, file.publication_id);
+    let (resumed_tx, resumed) = mpsc::channel();
+    let pause_path = path.clone();
+    once_at(&v, "make_room.paused", move || {
+        // Reached only once the pause below is set: the writer is blocked until then.
+        while !v3.inner.queue.is_paused(node).unwrap() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            v3.set_upload_paused(&path, node, publication, false)
+                .unwrap()
+        );
+        resumed_tx.send(()).unwrap();
+    });
+    assert!(
+        v.set_upload_paused(&pause_path, node, publication, true)
+            .unwrap()
+    );
+    fx.storage.open_gate(Op::Put);
+
+    resumed
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the writer reached its decision");
+    done.recv_timeout(Duration::from_secs(60))
+        .expect("the copy ends");
+    writer.join().expect("the write is not refused");
+}
+
 // ---------- handles ----------
 
 #[tokio::test]
