@@ -266,8 +266,6 @@ class TransferTest {
         val gates = mutableListOf<CompletableDeferred<Unit>>()
         ExportHost.exporter = held(gates)
         share()
-        model.signOut()
-        idle()
         controller.pause().stop().destroy()
 
         gates.single().complete(Unit)
