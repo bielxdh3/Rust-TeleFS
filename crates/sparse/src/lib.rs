@@ -3,7 +3,8 @@
 //!
 //! On NTFS a file that is not marked sparse reserves clusters for every gap (a 100 GB
 //! `set_len` reserves 100 GB) and cannot give a range back; marking it sparse and zeroing a
-//! range with `FSCTL_SET_ZERO_DATA` fixes both. Other platforms fall back to plain files.
+//! range with `FSCTL_SET_ZERO_DATA` fixes both. Linux and Android leave gaps unallocated by
+//! themselves and give a range back with `fallocate`. Other platforms fall back to plain files.
 
 use std::fs::File;
 use std::io;
@@ -122,7 +123,49 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod imp {
+    use std::fs::File;
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    pub fn mark_sparse(_f: &File) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub fn punch_hole(f: &File, off: u64, len: u64) -> io::Result<bool> {
+        off.checked_add(len)
+            .filter(|e| *e <= i64::MAX as u64)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // The 64-bit call: `off_t` is 32 bits wide on armv7.
+        // SAFETY: the descriptor is valid for the lifetime of `f`; no pointers are passed.
+        let result = unsafe {
+            libc::fallocate64(
+                f.as_raw_fd(),
+                libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                off as i64,
+                len as i64,
+            )
+        };
+        if result == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            // the file system cannot punch holes: the file stays plain
+            Some(libc::EOPNOTSUPP) => Ok(false),
+            _ => Err(error),
+        }
+    }
+
+    pub fn allocated_size(f: &File) -> io::Result<Option<u64>> {
+        // `st_blocks` counts 512-byte units whatever the file system block size is.
+        Ok(Some(f.metadata()?.blocks() * 512))
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
 mod imp {
     use std::fs::File;
     use std::io;
