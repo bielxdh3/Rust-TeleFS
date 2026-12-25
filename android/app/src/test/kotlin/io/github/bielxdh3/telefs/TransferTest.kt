@@ -15,9 +15,14 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModelProvider
 import io.github.bielxdh3.telefs.upload.UploadHost
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -39,11 +44,14 @@ import org.robolectric.annotation.Config
 class CreatedDocumentProvider : ContentProvider() {
     val file get() = File(context!!.filesDir, "picked-document")
     var deleted = false
+    var refuses = false
 
     override fun onCreate() = true
 
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
-        ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode) or ParcelFileDescriptor.MODE_CREATE)
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        if (refuses) throw FileNotFoundException("the provider refused")
+        return ParcelFileDescriptor.open(file, ParcelFileDescriptor.parseMode(mode) or ParcelFileDescriptor.MODE_CREATE)
+    }
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? {
         if (method == "android:deleteDocument") deleted = file.delete()
@@ -246,4 +254,116 @@ class TransferTest {
         assertNull(shadowOf(activity).nextStartedActivityForResult)
         assertNull(state.fileNote)
     }
+    /** An export that finishes only when told to and, like the blocking bridge call, ignores cancellation. */
+    private fun held(gates: MutableList<CompletableDeferred<Unit>>) = FileExporter { _, dest ->
+        val gate = CompletableDeferred<Unit>().also { gates += it }
+        withContext(NonCancellable) { gate.await() }
+        FileOutputStream(dest.fileDescriptor).write(bytes)
+    }
+
+    @Test
+    fun aCopyThatFinishesAfterTheAppIsClosedIsRemoved() {
+        val gates = mutableListOf<CompletableDeferred<Unit>>()
+        ExportHost.exporter = held(gates)
+        share()
+        controller.pause().stop().destroy()
+
+        gates.single().complete(Unit)
+        idle()
+
+        assertTrue(copies.isEmpty())
+    }
+
+    @Test
+    fun aPartialCopyOfADeadProcessIsRemovedAtOnce() {
+        val partial = File(shared, "dead.part/Contrato aluguel.pdf")
+        partial.parentFile!!.mkdirs()
+        partial.writeBytes(bytes)
+
+        deleteShares(app, SHARE_KEPT_MS)
+
+        assertFalse(partial.exists())
+    }
+
+    @Test
+    fun aLongCopyIsNotRemovedWhileWrittenAndIsKeptFromWhenItIsReady() {
+        ExportHost.exporter = FileExporter { _, dest ->
+            // As if the export had been running for two hours when the activity is recreated.
+            shared.listFiles()!!.single().setLastModified(System.currentTimeMillis() - 2 * SHARE_KEPT_MS)
+            deleteShares(app, SHARE_KEPT_MS)
+            FileOutputStream(dest.fileDescriptor).write(bytes)
+        }
+
+        assertNotNull(share())
+
+        val copy = copies.single()
+        assertTrue(System.currentTimeMillis() - copy.parentFile!!.lastModified() < 60_000)
+    }
+
+    @Test
+    fun signingOutForgetsTheShareBeingPrepared() {
+        val gates = mutableListOf<CompletableDeferred<Unit>>()
+        ExportHost.exporter = held(gates)
+        val file = state.fileId!!
+        share()
+        model.signOut()
+        model.qrScanned()
+        model.openDrive(state.drives.first().id)
+        model.openFile(file)
+
+        share()
+        assertEquals(2, gates.size)
+        gates[0].complete(Unit)
+        idle()
+        assertNull(shadowOf(activity).nextStartedActivity)
+
+        gates[1].complete(Unit)
+        idle()
+        assertEquals(Intent.ACTION_CHOOSER, shadowOf(activity).nextStartedActivity?.action)
+        assertEquals(1, copies.size)
+    }
+
+    @Test
+    fun aDocumentThatDoesNotOpenIsNotDeleted() {
+        val request = askToSave()
+        documents.file.writeText("the file the user picked to overwrite")
+        documents.refuses = true
+
+        answer(request, Activity.RESULT_OK)
+
+        assertFalse(documents.deleted)
+        assertEquals("the file the user picked to overwrite", documents.file.readText())
+        assertEquals(FileNote.SaveFailed, state.fileNote)
+    }
+
+    @Test
+    fun aNameTooLongForThePhoneIsCutAndKeepsItsExtension() {
+        for (start in listOf("a", "\u00e9", "\ud83d\ude00")) {
+            val copy = runBlocking { shareCopy(app, 1, start.repeat(300) + ".pdf") }
+            assertTrue(copy.name.toByteArray().size <= 255)
+            assertTrue(copy.name.startsWith(start))
+            assertTrue(copy.name.endsWith("$start.pdf"))
+            assertEquals(String(bytes), copy.readText())
+        }
+    }
+
+    @Test
+    fun aShareThatFinishesInTheBackgroundIsOfferedOnReturn() {
+        val gates = mutableListOf<CompletableDeferred<Unit>>()
+        ExportHost.exporter = held(gates)
+        share()
+        controller.pause().stop()
+
+        gates.single().complete(Unit)
+        idle()
+        assertNull(shadowOf(activity).nextStartedActivity)
+
+        controller.restart().start().resume()
+        idle()
+        assertEquals(Intent.ACTION_CHOOSER, shadowOf(activity).nextStartedActivity?.action)
+        controller.pause().stop().restart().start().resume()
+        idle()
+        assertNull(shadowOf(activity).nextStartedActivity)
+    }
+
 }

@@ -300,7 +300,8 @@ class AppModel(
 
     var onSignOut: () -> Unit = {}
 
-    private var preparingShare = false
+    /** The share being prepared, null when there is none. Signing out forgets it. */
+    private var preparing: Any? = null
 
     /** Null while there is nothing to fetch the open file from. */
     private fun reachable() = state.file?.takeIf { it.onPhone || !state.offline }
@@ -323,22 +324,33 @@ class AppModel(
 
     fun share() {
         val file = reachable() ?: return
-        if (preparingShare) return
+        if (preparing != null) return
         set(state.copy(fileNote = null))
         onShare(file)
     }
 
     /** [copy] makes the file to hand out. It is dropped if its screen was left meanwhile. */
     fun sharing(file: Entry, copy: suspend () -> File) {
-        preparingShare = true
+        val mine = Any()
+        preparing = mine
         scope.launch {
-            val made = attempt { copy() }
-            preparingShare = false
-            if (state.fileId != file.id) {
-                made.getOrNull()?.parentFile?.deleteRecursively()
-                return@launch
+            var made: File? = null
+            var handedOut = false
+            try {
+                val result = attempt { copy().also { made = it } }
+                if (preparing !== mine || state.fileId != file.id) return@launch
+                result.fold(
+                    {
+                        handedOut = true
+                        onShareReady(it)
+                    },
+                    { set(state.copy(fileNote = FileNote.ShareFailed)) },
+                )
+            } finally {
+                // Also when the screens closed while the copy was being made.
+                if (!handedOut) made?.parentFile?.deleteRecursively()
+                if (preparing === mine) preparing = null
             }
-            made.fold({ onShareReady(it) }, { set(state.copy(fileNote = FileNote.ShareFailed)) })
         }
     }
 
@@ -383,6 +395,7 @@ class AppModel(
 
     fun signOut() {
         place = null
+        preparing = null
         set(AppState(offline = state.offline))
         onSignOut()
         cancelJobs { true }

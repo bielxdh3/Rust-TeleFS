@@ -13,6 +13,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Writes the contents of the drive file [id] into [dest], which is open for writing. The bridge can
@@ -54,8 +55,10 @@ fun createDocument(name: String) = Intent(Intent.ACTION_CREATE_DOCUMENT)
 /** Fills the document the system created. A failed copy does not leave a partial one. */
 suspend fun saveDocument(context: Context, id: Int, document: Uri) {
     val resolver = context.contentResolver
+    // Outside the try: a document that does not open was not written to, and may be one the user
+    // picked to overwrite.
+    val dest = resolver.openFileDescriptor(document, "wt") ?: throw IOException("The document did not open")
     try {
-        val dest = resolver.openFileDescriptor(document, "wt") ?: throw IOException("The document did not open")
         dest.use { ExportHost.exporter.export(id, it) }
     } catch (failure: Throwable) {
         val deleted = runCatching { DocumentsContract.deleteDocument(resolver, document) }.getOrDefault(false)
@@ -67,21 +70,52 @@ suspend fun saveDocument(context: Context, id: Int, document: Uri) {
 
 private fun shares(context: Context) = File(context.cacheDir, "shared")
 
+/** The end of the name of a folder whose copy is not finished. */
+private const val PART = ".part"
+
+/** The unfinished folders this process is writing; any other one was left by a process that died. */
+private val writing: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+/** The most a file name may take on the phone's file system, in UTF-8 bytes. */
+private const val NAME_BYTES = 255
+
+/** [name], cut between characters before its extension until the phone accepts it. */
+private fun fitting(name: String): String {
+    fun size(text: String) = text.toByteArray().size
+    if (size(name) <= NAME_BYTES) return name
+    val extension = name.substring(name.lastIndexOf('.').takeIf { it > 0 } ?: name.length)
+        .takeIf { size(it) < NAME_BYTES / 2 }.orEmpty()
+    var stem = name.dropLast(extension.length)
+    while (size(stem) + size(extension) > NAME_BYTES) {
+        stem = stem.substring(0, stem.offsetByCodePoints(stem.length, -1))
+    }
+    return stem + extension
+}
+
 /** A copy to share, in a folder of its own so that it keeps its name. */
 suspend fun shareCopy(context: Context, id: Int, name: String): File {
     deleteShares(context, SHARE_KEPT_MS)
-    val folder = File(shares(context), UUID.randomUUID().toString())
+    val id36 = UUID.randomUUID().toString()
+    val folder = File(shares(context), id36 + PART)
+    val done = File(shares(context), id36)
+    writing += folder.name
     try {
         if (!folder.mkdirs()) throw IOException("No folder for the copy")
         // Another device named the file: it must not reach out of the folder.
         val safe = name.replace('/', '_').takeUnless { it.isBlank() || it == "." || it == ".." } ?: "file"
-        val copy = File(folder, safe)
+        val copy = File(folder, fitting(safe))
         val mode = ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_WRITE_ONLY
         ParcelFileDescriptor.open(copy, mode).use { ExportHost.exporter.export(id, it) }
-        return copy
+        // Signing out removes the folder under the export.
+        if (!folder.renameTo(done)) throw IOException("The copy was removed while being made")
+        // It is kept from when it is ready, however long it took.
+        done.setLastModified(System.currentTimeMillis())
+        return File(done, copy.name)
     } catch (failure: Throwable) {
         folder.deleteRecursively()
         throw failure
+    } finally {
+        writing -= folder.name
     }
 }
 
@@ -105,5 +139,11 @@ fun sendCopy(context: Context, copy: File) {
 // reads later than SHARE_KEPT_MS finds nothing.
 fun deleteShares(context: Context, olderThanMs: Long) {
     val limit = System.currentTimeMillis() - olderThanMs
-    shares(context).listFiles()?.filter { it.lastModified() <= limit }?.forEach { it.deleteRecursively() }
+    shares(context).listFiles()?.filter {
+        when {
+            olderThanMs == 0L -> true
+            it.name.endsWith(PART) -> it.name !in writing
+            else -> it.lastModified() <= limit
+        }
+    }?.forEach { it.deleteRecursively() }
 }
