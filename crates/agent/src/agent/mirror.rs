@@ -446,13 +446,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         drive: &Arc<Drive<T>>,
         channel: ChannelRef,
     ) -> Result<(), ErrorBody> {
-        lock(&drive.rec).known_channels.push(channel);
-        if let Err(error) = self.save() {
-            lock(&drive.rec)
-                .known_channels
-                .retain(|known| *known != channel);
-            return Err(error);
-        }
+        self.change_routes(drive, |rec| {
+            rec.known_channels.push(channel);
+            Some(())
+        })?;
         apply_routes(drive).await;
         Ok(())
     }

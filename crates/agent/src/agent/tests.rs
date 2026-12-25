@@ -733,9 +733,18 @@ async fn a_failed_route_change_keeps_the_channels_kept_while_it_saved() {
     let fx = Routed::new().await;
     let (agent, drive) = (fx.agent.clone(), fx.drive.clone());
     let (spare, chosen) = (fx.spare, fx.chosen.channel);
+    let primary = FakeAgent::channel_of(&lock(&fx.drive.rec));
+    let storage = TelegramStorage::new(
+        fx.agent.transport.clone(),
+        primary,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    fx.drive.run.lock().await.storage = Some(storage.clone());
     FAILING_SAVE.with(|step| {
         *step.borrow_mut() = Some(Box::new(move || {
             // nothing holds the drive, so keeping completes without waiting
+            assert!(lock(&drive.rec).folder_channels.is_empty());
             for channel in [spare, chosen] {
                 let keep = std::pin::pin!(agent.keep_channel(&drive, channel));
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
@@ -745,6 +754,8 @@ async fn a_failed_route_change_keeps_the_channels_kept_while_it_saved() {
         }));
     });
     assert!(fx.choose().await.is_err());
+    // the choice was reported as not made: uploads stay where they went before
+    assert_eq!(fx.upload_channel(&storage).await, primary);
 
     let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
     for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
@@ -752,4 +763,175 @@ async fn a_failed_route_change_keeps_the_channels_kept_while_it_saved() {
         assert!(record.folder_channels.is_empty());
         assert!(record.pending_remote_view_removals.is_empty());
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_catalog_restore_does_not_let_anyone_else_save_its_routes() {
+    let fx = Routed::new().await;
+    fx.choose().await.unwrap();
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+    let volume = fx.drive.run.lock().await.volume.clone().unwrap();
+    volume.mkdir("/kept").unwrap();
+    fx.agent.snapshot_now("d1").await.unwrap();
+    drop(volume);
+    fx.agent
+        .handle(RequestBody::Unmount { drive: "d1".into() })
+        .await
+        .unwrap();
+    // since that snapshot the person removed the route
+    fx.agent
+        .apply_folder_route(&fx.drive, &fx.folder, "docs", None)
+        .await
+        .unwrap();
+
+    let (agent, drive, spare) = (fx.agent.clone(), fx.drive.clone(), fx.spare);
+    FAILING_SAVE.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || {
+            assert!(lock(&drive.rec).folder_channels.is_empty());
+            // saves at once; installing waits for the restore
+            let keep = std::pin::pin!(agent.keep_channel(&drive, spare));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(keep.poll(&mut cx).is_pending());
+            err(ErrorCode::Internal, "save failed")
+        }));
+    });
+    assert!(fx.agent.restore_catalog("d1").await.is_err());
+
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
+        assert!(record.folder_channels.is_empty());
+        assert!(record.known_channels.contains(&spare));
+    }
+}
+
+/// A drive whose last snapshot routes `docs`, and whose route the person removed since.
+async fn routed_since_the_snapshot() -> Routed {
+    let fx = Routed::new().await;
+    fx.choose().await.unwrap();
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+    let volume = fx.drive.run.lock().await.volume.clone().unwrap();
+    volume.mkdir("/kept").unwrap();
+    fx.agent.snapshot_now("d1").await.unwrap();
+    drop(volume);
+    fx.agent
+        .handle(RequestBody::Unmount { drive: "d1".into() })
+        .await
+        .unwrap();
+    fx.agent
+        .apply_folder_route(&fx.drive, &fx.folder, "docs", None)
+        .await
+        .unwrap();
+    fx
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_catalog_restore_that_could_not_save_its_routes_is_not_left_to_be_applied() {
+    let fx = routed_since_the_snapshot().await;
+    FAILING_SAVE.with(|step| {
+        *step.borrow_mut() = Some(Box::new(|| err(ErrorCode::Internal, "save failed")));
+    });
+    assert!(fx.agent.restore_catalog("d1").await.is_err());
+
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    assert!(!pending_restore_path(&root).exists());
+    assert!(!pending_catalog_path(&root).exists());
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_catalog_install_keeps_a_route_chosen_while_it_ran() {
+    let fx = routed_since_the_snapshot().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    // the current catalog cannot be set aside, so installing the restored one fails
+    std::fs::create_dir_all(root.join("catalog.db.before-restore").join("in the way")).unwrap();
+
+    let other = ChannelRoute {
+        dialog_id: fx.agent.transport.dialog_id(fx.spare),
+        channel: fx.spare,
+        node_id: Some(fx.folder.id),
+    };
+    let (agent, drive, folder) = (fx.agent.clone(), fx.drive.clone(), fx.folder.clone());
+    let choosing_drive = fx.drive.clone();
+    let runtime = tokio::runtime::Handle::current();
+    let later = Arc::new(Mutex::new(None));
+    let choosing = later.clone();
+    BEFORE_INSTALL.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || {
+            // if a change can be saved now, it is made now; if not, as soon as it can be
+            let free = agent.persist.try_lock().is_ok();
+            let choice = std::thread::spawn(move || {
+                runtime.block_on(agent.apply_folder_route(&drive, &folder, "docs", Some(other)))
+            });
+            if free {
+                // saved at once; installing it in the storage waits for the restore
+                while !choice.is_finished()
+                    && lock(&choosing_drive.rec)
+                        .folder_channels
+                        .get("docs")
+                        .is_none_or(|route| route.channel != other.channel)
+                {
+                    std::thread::yield_now();
+                }
+            }
+            *lock(&choosing) = Some(choice);
+        }));
+    });
+    assert!(fx.agent.restore_catalog("d1").await.is_err());
+    let choice = lock(&later).take().unwrap();
+    tokio::task::spawn_blocking(move || choice.join().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
+        assert_eq!(
+            record
+                .folder_channels
+                .get("docs")
+                .map(|route| route.channel),
+            Some(fx.spare)
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloading() {
+    let fx = routed_since_the_snapshot().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    let journal = Arc::new(Mutex::new(Vec::new()));
+    let (seen, path) = (journal.clone(), pending_restore_path(&root));
+    BEFORE_INSTALL.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || {
+            *lock(&seen) = std::fs::read(path).unwrap();
+        }));
+    });
+
+    let (reached, release) = fx.agent.transport.pause_next_call("pinned_messages");
+    let mut restore = Box::pin(fx.agent.restore_catalog("d1"));
+    tokio::select! {
+        _ = &mut restore => panic!("the download was expected to wait"),
+        () = reached.notified() => {}
+    }
+    fx.agent.keep_channel(&fx.drive, fx.spare).await.unwrap();
+    release.notify_one();
+    restore.await.unwrap();
+
+    let kept = [fx.chosen.channel, fx.spare];
+    // what a restart would apply, had the agent stopped before installing
+    let pending: PendingRestore = serde_json::from_slice(&lock(&journal)).unwrap();
+    assert_eq!(pending.known_channels, kept);
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
+        assert_eq!(record.known_channels, kept);
+        // and the routes of the snapshot are back
+        assert_eq!(
+            record
+                .folder_channels
+                .get("docs")
+                .map(|route| route.channel),
+            Some(fx.chosen.channel)
+        );
+    }
+    assert_eq!(lock(&fx.drive.routing).known_channels, kept);
 }
