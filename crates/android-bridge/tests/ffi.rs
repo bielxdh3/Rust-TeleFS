@@ -148,17 +148,26 @@ where
 #[test]
 fn an_export_does_not_query_the_catalog_on_the_callers_thread() {
     let dir = tempfile::tempdir().unwrap();
-    let drive = drive(dir.path());
-    let file = drive.create_file(ROOT_ID, "a".into()).unwrap();
-    let id = file.stat().unwrap().id;
-    file.close_file().unwrap();
+    let volume = Volume::open(
+        dir.path(),
+        Arc::new(MemoryStorage::new()),
+        VolumeConfig {
+            disk_free_reserve_percent: 0,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let drive = Drive::wrap(facade::Drive::new(volume.clone()));
+    let handle = volume.create("/a").unwrap();
+    let id = volume.stat("/a").unwrap().id;
 
-    // Another writer holds the database, so the next write of the drive keeps its connection.
+    // Another writer holds the database, so a write of the volume waits with its connection.
+    // It is one statement: SQLite waits for those, and not for a transaction that read first.
     let other = rusqlite::Connection::open(dir.path().join("catalog.db")).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let busy = drive.clone();
-    let writer = std::thread::spawn(move || busy.mkdir(ROOT_ID, "b".into()).map(|_| ()));
+    let writer = std::thread::spawn(move || volume.set_times(handle, Some(1), None, None));
     std::thread::sleep(Duration::from_millis(500));
+    assert!(!writer.is_finished(), "the connection is not held");
 
     let path = dir.path().join("out").to_str().unwrap().to_owned();
     let exporting = drive.clone();
