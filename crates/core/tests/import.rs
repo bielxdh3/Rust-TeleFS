@@ -387,7 +387,7 @@ async fn an_import_that_dies_with_the_process_leaves_nothing_published_and_nothi
         .await
         .map(|r| r.bytes)
         .map_err(|e| e.kind());
-    panic!("after reopen: listed {listed:?}, retry {retry:?}");
+    assert_eq!(format!("after reopen: listed {listed:?}, retry {retry:?}"), "");
     // the journal reconciles whatever the remote accepted, then everything is deleted
     for _ in 0..3 {
         fx.vol.process_deletions(100).await.unwrap();
