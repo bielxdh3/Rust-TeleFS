@@ -42,6 +42,9 @@ const DEVICE_MEMORY_STAGING_LIMIT_BYTES: u64 = 128 << 20;
 const DEVICE_UPLOAD_PART_SIZE_BYTES: u64 = 8 << 20;
 const MIN_DEVICE_UPLOAD_PART_SIZE_BYTES: u64 = 1 << 20;
 const DEVICE_REMOTE_CONCURRENCY: u64 = 4;
+/// RAM kept above the write buffer for the two copies of one 512 KiB upload chunk, as on the PC:
+/// without it a backend sharing the budget cannot send anything once the buffer is full.
+const DEVICE_UPLOAD_HEADROOM_BYTES: u64 = 1 << 20;
 
 pub use crate::cache::FreeSpace;
 pub use crate::catalog::RemoteViewFile;
@@ -164,7 +167,10 @@ impl DeviceResourceProfile {
             staging_limit,
             part_size,
             max_remote_concurrency,
-            ram_budget: crate::cache::RamBudget::new(staging_limit),
+            ram_budget: crate::cache::RamBudget::with_upload_headroom(
+                staging_limit,
+                DEVICE_UPLOAD_HEADROOM_BYTES.min(staging_limit),
+            ),
         }
     }
 
