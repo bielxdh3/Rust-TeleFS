@@ -10,6 +10,7 @@ use crate::facade::Drive;
 use crate::runtime::{Cancellation, wait};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -67,9 +68,14 @@ pub struct Registry<T: Transport> {
     /// One for all drives, so they share one RAM budget.
     profile: DeviceResourceProfile,
     boot_id: Option<String>,
-    /// Held while the list changes and while a drive opens, so only one password is derived at
-    /// a time (Argon2id takes 64 MiB).
+    /// Held only to look a volume up or to add one, never across a restore.
     open: Mutex<OpenVolumes<T>>,
+    /// One lock per drive, held while it opens.
+    opening: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held while the list changes.
+    list: Mutex<()>,
+    /// Only one password is derived at a time (Argon2id takes 64 MiB).
+    deriving: Mutex<()>,
 }
 
 impl<T: Transport> Registry<T> {
@@ -87,6 +93,9 @@ impl<T: Transport> Registry<T> {
                 device.boot_count,
             ),
             open: Mutex::default(),
+            opening: Mutex::default(),
+            list: Mutex::default(),
+            deriving: Mutex::default(),
         }
     }
 
@@ -108,7 +117,7 @@ impl<T: Transport> Registry<T> {
         if record.id.is_empty() || !record.id.chars().all(plain) {
             return Err(ErrorCode::InvalidName.into());
         }
-        let _turn = self.lock();
+        let _turn = lock(&self.list);
         let mut drives = self.drives()?;
         if drives.iter().any(|drive| drive.id == record.id) {
             return Err(ErrorCode::AlreadyExists.into());
@@ -129,14 +138,16 @@ impl<T: Transport> Registry<T> {
 
     /// An encrypted drive needs `unlock` (where its wrapped key is, and the password) the first
     /// time in this process. Once open it stays open, and later calls share its volume.
+    ///
+    /// Opening waits only for another call opening the same drive. `cancel` ends that wait and
+    /// the restore from the channel; a later call starts the restore over.
     pub fn open(
         &self,
         id: &str,
         unlock: Option<(&dyn KeyStore, &str)>,
-        _cancel: &Cancellation,
+        cancel: &Cancellation,
     ) -> Result<Drive<TelegramStorage<T>>> {
-        let mut open = self.lock();
-        if let Some(volume) = open.get(id) {
+        if let Some(volume) = lock(&self.open).get(id) {
             return Ok(Drive::new(volume.clone()));
         }
         let record = self
@@ -144,8 +155,19 @@ impl<T: Transport> Registry<T> {
             .into_iter()
             .find(|drive| drive.id == id)
             .ok_or(ErrorCode::NotFound)?;
+        let gate = lock(&self.opening)
+            .entry(record.id.clone())
+            .or_default()
+            .clone();
+        let token = cancel.token();
+        let _turn = wait(cancellable(&token, gate.lock()))?;
+        // Whoever held the lock may have opened it.
+        if let Some(volume) = lock(&self.open).get(id) {
+            return Ok(Drive::new(volume.clone()));
+        }
         let key = if record.encrypted {
             let (store, password) = unlock.ok_or(ErrorCode::KeyUnavailable)?;
+            let _one = lock(&self.deriving);
             Some(unlock_key(store, password).map_err(|e| match e {
                 CoreError::NotFound => ErrorCode::KeyUnavailable.into(),
                 e => BridgeError::from(e),
@@ -165,14 +187,14 @@ impl<T: Transport> Registry<T> {
         );
         let folder = self.dir.join("drives").join(&record.id);
         let root = folder.join("vol");
-        recover_catalog(&folder, &root, &storage, key.as_ref())?;
+        recover_catalog(&folder, &root, &storage, key.as_ref(), &token)?;
         let routing = load_routing(&folder)?;
         storage.configure_routes(&routing.folder_channels, &routing.known_channels);
         let drive = Drive::open_drive(&root, Arc::new(storage), config, key.as_ref())?;
         // This phone publishes no snapshot, so it cannot tell which remote parts the ones in the
         // channel still refer to: none may be deleted.
         drive.volume.set_snapshot_floor(Some(0))?;
-        open.insert(record.id, drive.volume.clone());
+        lock(&self.open).insert(record.id, drive.volume.clone());
         Ok(drive)
     }
 
@@ -188,9 +210,18 @@ impl<T: Transport> Registry<T> {
         };
         write_atomic(&self.dir, "drives.json", &serde_json::to_vec(&list)?)
     }
+}
 
-    fn lock(&self) -> MutexGuard<'_, OpenVolumes<T>> {
-        self.open.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drop `operation` if the caller gives up before it ends.
+async fn cancellable<F: Future>(token: &CancellationToken, operation: F) -> Result<F::Output> {
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(ErrorCode::Cancelled.into()),
+        output = operation => Ok(output),
     }
 }
 
@@ -203,6 +234,7 @@ fn recover_catalog<T: Transport>(
     root: &Path,
     storage: &TelegramStorage<T>,
     key: Option<&MasterKey>,
+    cancel: &CancellationToken,
 ) -> Result<()> {
     let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
     if root.join("catalog.db").try_exists().map_err(io)? {
@@ -214,8 +246,15 @@ fn recover_catalog<T: Transport>(
         return Err(ErrorCode::Integrity.into());
     }
     let staged = folder.join("catalog.restore.db");
+    // What an interrupted restore left: SQLite would apply an old journal to the new file.
+    for end in ["", "-wal", "-shm", "-journal"] {
+        match std::fs::remove_file(folder.join(format!("catalog.restore.db{end}"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+            _ => {}
+        }
+    }
     let store = SnapshotStore::new(storage.clone(), key.cloned());
-    let routing = match wait(store.restore_to_with_routing(&staged)) {
+    let routing = match wait(cancellable(cancel, store.restore_to_with_routing(&staged)))? {
         Ok((_, routing, _)) => routing,
         Err(SnapshotError::NoSnapshot) => return Ok(()),
         Err(error) => return Err(restore_error(error)),
