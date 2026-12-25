@@ -1523,7 +1523,7 @@ fn write_mode_gap() {
 thread_local! {
     /// Test only: the next save on this thread runs this step and then fails, so a test can
     /// change the records while the change being saved can still be rolled back.
-    static FAILING_SAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    static FAILING_SAVE: std::cell::RefCell<Option<Box<dyn FnOnce() -> ErrorBody>>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -2348,8 +2348,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     fn save(&self) -> Result<(), ErrorBody> {
         #[cfg(test)]
         if let Some(step) = FAILING_SAVE.with(|step| step.borrow_mut().take()) {
-            step();
-            return Err(err(ErrorCode::Internal, "save failed"));
+            return Err(step());
         }
         let _persist = lock(&self.persist);
         let recs: Vec<DriveRecord> = lock(&self.drives)

@@ -741,6 +741,7 @@ async fn a_failed_route_change_keeps_the_channels_kept_while_it_saved() {
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 assert!(matches!(keep.poll(&mut cx), std::task::Poll::Ready(Ok(()))));
             }
+            err(ErrorCode::Internal, "save failed")
         }));
     });
     assert!(fx.choose().await.is_err());
