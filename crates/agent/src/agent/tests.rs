@@ -727,3 +727,28 @@ fn a_mount_does_not_overwrite_a_route_chosen_while_it_opened_the_volume() {
         }
     });
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_route_change_keeps_the_channels_kept_while_it_saved() {
+    let fx = Routed::new().await;
+    let (agent, drive) = (fx.agent.clone(), fx.drive.clone());
+    let (spare, chosen) = (fx.spare, fx.chosen.channel);
+    FAILING_SAVE.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || {
+            // nothing holds the drive, so keeping completes without waiting
+            for channel in [spare, chosen] {
+                let keep = std::pin::pin!(agent.keep_channel(&drive, channel));
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(matches!(keep.poll(&mut cx), std::task::Poll::Ready(Ok(()))));
+            }
+        }));
+    });
+    assert!(fx.choose().await.is_err());
+
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
+        assert_eq!(record.known_channels, [spare, chosen]);
+        assert!(record.folder_channels.is_empty());
+        assert!(record.pending_remote_view_removals.is_empty());
+    }
+}

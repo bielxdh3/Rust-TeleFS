@@ -1519,6 +1519,14 @@ fn write_mode_gap() {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test only: the next save on this thread runs this step and then fails, so a test can
+    /// change the records while the change being saved can still be rolled back.
+    static FAILING_SAVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn err(code: ErrorCode, m: impl Into<String>) -> ErrorBody {
     ErrorBody::new(code, m)
 }
@@ -2338,6 +2346,11 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 
     fn save(&self) -> Result<(), ErrorBody> {
+        #[cfg(test)]
+        if let Some(step) = FAILING_SAVE.with(|step| step.borrow_mut().take()) {
+            step();
+            return Err(err(ErrorCode::Internal, "save failed"));
+        }
         let _persist = lock(&self.persist);
         let recs: Vec<DriveRecord> = lock(&self.drives)
             .values()
@@ -2874,6 +2887,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // still removes it. It names the folder by node, which a rename does not change.
         let view = format!("{FOLDER_VIEW}{}", node.id);
         let mut cleanup = None;
+        // what this call adds, so a failed save undoes only that
+        let mut added_view = false;
+        let mut added_channel = None;
         let previous = {
             let mut rec = lock(&drive.rec);
             // checked under the same lock as the change
@@ -2887,11 +2903,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     return Ok(false);
                 }
             }
-            let previous = (
-                rec.folder_channels.clone(),
-                rec.known_channels.clone(),
-                rec.pending_remote_view_removals.clone(),
-            );
+            let previous = rec.folder_channels.clone();
             let route_changed = rec.folder_channels.iter().any(|(existing, old)| {
                 of_folder(existing, old)
                     && selected.is_none_or(|new| {
@@ -2901,8 +2913,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             if route_changed {
                 if !rec.pending_remote_view_removals.contains(&view) {
                     rec.pending_remote_view_removals.push(view.clone());
+                    added_view = true;
                 }
-                cleanup = Some(view);
+                cleanup = Some(view.clone());
             }
             rec.folder_channels
                 .retain(|existing, route| !of_folder(existing, route));
@@ -2910,19 +2923,53 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 rec.folder_channels.insert(name.to_owned(), route);
                 if !rec.known_channels.contains(&route.channel) {
                     rec.known_channels.push(route.channel);
+                    added_channel = Some(route.channel);
                 }
             }
             previous
         };
         if let Err(e) = self.save() {
-            let mut rec = lock(&drive.rec);
-            rec.folder_channels = previous.0;
-            rec.known_channels = previous.1;
-            rec.pending_remote_view_removals = previous.2;
+            {
+                let mut rec = lock(&drive.rec);
+                // a route changed again meanwhile belongs to that later change
+                let ours = rec
+                    .folder_channels
+                    .iter()
+                    .filter(|(existing, route)| of_folder(existing, route))
+                    .map(|(_, route)| (route.dialog_id, route.channel))
+                    .eq(selected.map(|route| (route.dialog_id, route.channel)));
+                if ours {
+                    rec.folder_channels
+                        .retain(|existing, route| !of_folder(existing, route));
+                    rec.folder_channels.extend(
+                        previous
+                            .into_iter()
+                            .filter(|(existing, route)| of_folder(existing, route)),
+                    );
+                    if added_view {
+                        rec.pending_remote_view_removals
+                            .retain(|pending| pending != &view);
+                    }
+                }
+                // one entry only: keeping the channel meanwhile added its own
+                if let Some(channel) = added_channel
+                    && let Some(at) = rec
+                        .known_channels
+                        .iter()
+                        .position(|known| *known == channel)
+                    && (rec.known_channels[at + 1..].contains(&channel)
+                        || !rec.folder_channels.values().any(|r| r.channel == channel))
+                {
+                    rec.known_channels.remove(at);
+                }
+            }
+            // a save made meanwhile may have written the change that failed
+            if let Err(again) = self.save() {
+                tracing::warn!("saving the rolled back route failed: {}", again.message);
+            }
             return Err(e);
         }
         let old_routes: Vec<_> = previous
-            .0
             .iter()
             .filter(|(existing, route)| of_folder(existing, route))
             .collect();
