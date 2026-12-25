@@ -283,15 +283,14 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                         ListRow(entry.name, items, { model.open(entry.id) }, { RowIcon(Icons.folder) })
                     } else {
                         var detail = "${formatSize(entry.size, locale)} · ${date.format(entry.modified)}"
-                        if (state.offline) {
-                            detail += " · " + stringResource(
-                                    when {
-                                        entry.notSent -> R.string.demo_not_sent
-                                        entry.onPhone -> R.string.on_phone
-                                        else -> R.string.cloud_only
-                                    },
-                                )
+                        // A file the demonstration "uploaded" says so in the folder too, connected or not.
+                        val where = when {
+                            entry.notSent -> R.string.demo_not_sent
+                            !state.offline -> null
+                            entry.onPhone -> R.string.on_phone
+                            else -> R.string.cloud_only
                         }
+                        if (where != null) detail += " · " + stringResource(where)
                         ListRow(entry.name, detail, { model.openFile(entry.id) }, { Thumbnail(entry.id, entry.name) })
                     }
                     HorizontalDivider(Modifier.padding(start = 72.dp))
