@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -85,6 +86,8 @@ fun App(model: AppModel, state: AppState) {
 
 @Composable
 private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (String) -> Unit) {
+    // Above the tabs and the file screen, so that the lists keep their place while out of sight.
+    val lists = rememberSaveableStateHolder()
     Scaffold(
         modifier = Modifier.imePadding(),
         bottomBar = {
@@ -126,7 +129,7 @@ private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (Stri
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (state.tab) {
-                Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state)
+                Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state, lists)
                 Tab.Uploads -> UploadsScreen(model, state)
                 Tab.Settings -> SettingsScreen(model, state, theme, onTheme)
             }

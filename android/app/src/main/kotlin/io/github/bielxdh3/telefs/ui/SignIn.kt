@@ -307,7 +307,8 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
 
 @Composable
 private fun ColumnScope.Code(model: AppModel, state: AppState) {
-    var code by rememberSaveable { mutableStateOf("") }
+    // Not saveable: a sign-in code stays out of the saved instance state.
+    var code by remember { mutableStateOf("") }
     val send = { model.submitCode(code) }
     Heading(R.string.code_title, R.string.code_text)
     val type = { value: String ->
