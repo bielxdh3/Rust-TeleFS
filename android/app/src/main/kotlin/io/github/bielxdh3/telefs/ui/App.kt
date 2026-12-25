@@ -75,11 +75,13 @@ fun App(
     }
     BackHandler(!lock.locked && model.canGoBack) { model.back() }
 
+    val screens = rememberSaveableStateHolder()
     TeleFsTheme(dark) {
         Surface(Modifier.fillMaxSize()) {
             // Nothing else is composed while locked, dialogs included. The upload service does not care.
+            // The screens' saved state is kept: typed text, list places and a picker still waiting.
             if (lock.locked) Box(Modifier.safeDrawingPadding()) { LockScreen(ask, lock::unlocked) }
-            else when (state.screen) {
+            else screens.SaveableStateProvider("screens") { when (state.screen) {
                 Screen.Main -> Main(model, state, theme, lock, ask) {
                     theme = it
                     prefs.edit().putString(MainActivity.THEME, it).apply()
@@ -88,7 +90,7 @@ fun App(
                 else -> Box(Modifier.safeDrawingPadding()) {
                     if (state.connectionFailed) ConnectionError(model) else SignInScreen(model, state)
                 }
-            }
+            } }
         }
     }
 }
