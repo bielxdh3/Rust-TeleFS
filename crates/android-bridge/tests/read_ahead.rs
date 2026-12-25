@@ -174,3 +174,13 @@ async fn a_remote_view_is_not_read_ahead() {
     fx.file = Arc::new(Drive::new(volume).open(id).unwrap());
     assert_downloads_only_what_is_read(&fx).await;
 }
+
+#[tokio::test]
+async fn an_empty_read_at_the_largest_offset_is_answered() {
+    let fx = fx().await;
+    // The second one follows the first, so it is taken for a sequential read.
+    for _ in 0..2 {
+        let got = fx.file.read_at(u64::MAX, 0, &Cancellation::new()).await;
+        assert!(got.unwrap().is_empty());
+    }
+}

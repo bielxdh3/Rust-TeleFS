@@ -1,9 +1,14 @@
 //! The surface the generated Kotlin bindings call, run on the host over the in-memory storage.
 
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::pin;
+use std::sync::{Arc, mpsc};
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 use telefs_android_bridge::facade;
 use telefs_android_bridge::ffi::{
-    BridgeError, Cancellation, Drive, NodeKind, UploadState, bridge_version,
+    BridgeError, Cancellation, Drive, LocalFile, NodeKind, TransferProgress, UploadState,
+    bridge_version,
 };
 use telefs_core::catalog::ROOT_ID;
 use telefs_core::storage::MemoryStorage;
@@ -103,4 +108,108 @@ fn a_folder_tree_is_deleted_through_the_exported_object() {
     assert_eq!(code(drive.delete_tree(top.id, cancel)), "cancelled");
     drive.delete_tree(top.id, Cancellation::new()).unwrap();
     assert_eq!(code(drive.stat(top.id)), "not_found");
+}
+
+struct Quiet;
+
+impl TransferProgress for Quiet {
+    fn on_progress(&self, _done: u64, _total: u64) {}
+}
+
+/// Kotlin polls a `suspend` call on the caller's thread, so a poll must not wait for the disk
+/// or the catalog. This polls `call` once on a thread of its own, frees what it needs with
+/// `release`, and finishes it. Returns whether that first poll came back before the release.
+fn poll_then_release<F>(
+    call: impl FnOnce() -> F + Send + 'static,
+    release: impl FnOnce(),
+) -> (bool, F::Output)
+where
+    F: Future,
+    F::Output: Send + 'static,
+{
+    let (polled, first) = mpsc::channel();
+    let caller = std::thread::spawn(move || {
+        let mut call = pin!(call());
+        let poll = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        let _ = polled.send(());
+        match poll {
+            Poll::Ready(output) => output,
+            Poll::Pending => tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(call),
+        }
+    });
+    let returned = first.recv_timeout(Duration::from_secs(3)).is_ok();
+    release();
+    (returned, caller.join().unwrap())
+}
+
+#[test]
+fn an_export_does_not_query_the_catalog_on_the_callers_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let volume = Volume::open(
+        dir.path(),
+        Arc::new(MemoryStorage::new()),
+        VolumeConfig {
+            disk_free_reserve_percent: 0,
+            ..VolumeConfig::default()
+        },
+    )
+    .unwrap();
+    let drive = Drive::wrap(facade::Drive::new(volume.clone()));
+    let handle = volume.create("/a").unwrap();
+    let id = volume.stat("/a").unwrap().id;
+
+    // Another writer holds the database, so a write of the volume waits with its connection.
+    // It is one statement: SQLite waits for those, and not for a transaction that read first.
+    let other = rusqlite::Connection::open(dir.path().join("catalog.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let writer = std::thread::spawn(move || volume.set_times(handle, Some(1), None, None));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!writer.is_finished(), "the connection is not held");
+
+    let path = dir.path().join("out").to_str().unwrap().to_owned();
+    let exporting = drive.clone();
+    let (returned, result) = poll_then_release(
+        move || async move {
+            let dest = LocalFile::Path { path };
+            let cancel = Cancellation::new();
+            exporting
+                .export_file(id, dest, Arc::new(Quiet), cancel)
+                .await
+        },
+        move || other.execute_batch("ROLLBACK").unwrap(),
+    );
+    writer.join().unwrap().unwrap();
+    assert!(returned, "the first poll waited for the catalog");
+    result.unwrap();
+}
+
+/// Opening a pipe for reading waits for its writer, which makes a slow `open` that lasts.
+#[cfg(unix)]
+#[test]
+fn an_import_does_not_open_its_source_on_the_callers_thread() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let drive = drive(dir.path());
+    let pipe = dir.path().join("pipe");
+    let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+
+    let path = pipe.to_str().unwrap().to_owned();
+    let (returned, result) = poll_then_release(
+        move || async move {
+            let source = LocalFile::Path { path };
+            let cancel = Cancellation::new();
+            drive
+                .import_file(source, ROOT_ID, "a".into(), Arc::new(Quiet), cancel)
+                .await
+        },
+        move || drop(std::fs::File::options().write(true).open(pipe).unwrap()),
+    );
+    assert!(returned, "the first poll waited for the source to open");
+    assert_eq!(code(result), "needs_staging");
 }
