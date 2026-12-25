@@ -178,6 +178,10 @@ class UploadService : Service() {
     }
 
     companion object {
+        /** Removes what a paused, failed or waiting queue left in the shade. */
+        fun clearProgress(context: Context) =
+            context.getSystemService(NotificationManager::class.java).cancel(PROGRESS_ID)
+
         /** Call while an activity is visible. False: Android refused. */
         fun start(context: Context): Boolean = try {
             context.startForegroundService(Intent(context, UploadService::class.java)) != null
