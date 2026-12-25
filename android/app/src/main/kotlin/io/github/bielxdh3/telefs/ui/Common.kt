@@ -2,7 +2,9 @@ package io.github.bielxdh3.telefs.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -10,6 +12,7 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -26,6 +29,7 @@ import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.R
 
@@ -47,6 +51,7 @@ object Icons {
     val play = icon("M8 5.5 18 12 8 18.5z")
     val close = icon("M6.5 6.5l11 11M17.5 6.5l-11 11")
     val sliders = icon("M4 8h9M17 8h3M4 16h3M11 16h9M13 8a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0")
+    val search = icon("M4.5 10.5a6 6 0 1 0 12 0a6 6 0 1 0-12 0M15 15l5 5")
     val sort = icon("M12 5v14M7 14l5 5 5-5")
 }
 
@@ -73,12 +78,16 @@ fun Section(text: String) = Text(
     style = MaterialTheme.typography.labelMedium,
 )
 
+/** An empty state: the icon over one centred sentence. */
 @Composable
-fun Note(text: String) = Text(
-    text,
-    Modifier.fillMaxWidth().padding(24.dp),
-    color = MaterialTheme.colorScheme.onSurfaceVariant,
-)
+fun Note(text: String, icon: ImageVector) = Column(
+    Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 48.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+) {
+    Icon(icon, null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(text, textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium)
+}
 
 @Composable
 fun MainButton(text: String, onClick: () -> Unit) =

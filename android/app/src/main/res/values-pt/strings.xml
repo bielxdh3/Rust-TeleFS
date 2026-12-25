@@ -12,7 +12,7 @@
     <string name="use_phone">Usar meu número de telefone</string>
     <string name="use_qr">Entrar com QR code</string>
     <string name="session_stays">A sessão fica neste celular e não entra no backup.</string>
-    <string name="phone_title">Seu número de telefone</string>
+    <string name="phone_title">Entrar no TeleFS</string>
     <string name="phone_text">Use o seu número do Telegram, o mesmo do computador.</string>
     <string name="phone_label">Número de telefone</string>
     <string name="country">País: %1$s (%2$s)</string>
@@ -41,8 +41,9 @@
     <string name="drive_private">Canal privado</string>
     <string name="my_drive">Meu drive</string>
     <string name="search">Buscar nesta pasta</string>
-    <string name="sort_newest">Ordem: mais recentes</string>
-    <string name="sort_name">Ordem: nome</string>
+    <string name="sort_newest">Mais recentes</string>
+    <string name="sort_name">Nome</string>
+    <string name="sorted_by">Ordem: %1$s</string>
     <string name="search_empty">Nada com esse nome.</string>
     <string name="folder_empty">Pasta vazia.</string>
     <string name="drive_empty">Seu drive está vazio. Toque em Enviar.</string>

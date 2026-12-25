@@ -12,7 +12,7 @@
     <string name="use_phone">Use my phone number</string>
     <string name="use_qr">Sign in with a QR code</string>
     <string name="session_stays">Your session stays on this phone and is left out of backups.</string>
-    <string name="phone_title">Your phone number</string>
+    <string name="phone_title">Sign in to TeleFS</string>
     <string name="phone_text">Use your Telegram number, the same one as on your computer.</string>
     <string name="phone_label">Phone number</string>
     <string name="country">Country: %1$s (%2$s)</string>
@@ -41,8 +41,9 @@
     <string name="drive_private">Private channel</string>
     <string name="my_drive">My drive</string>
     <string name="search">Search this folder</string>
-    <string name="sort_newest">Sorted by: newest</string>
-    <string name="sort_name">Sorted by: name</string>
+    <string name="sort_newest">Newest</string>
+    <string name="sort_name">Name</string>
+    <string name="sorted_by">Sorted by: %1$s</string>
     <string name="search_empty">Nothing by that name.</string>
     <string name="folder_empty">Empty folder.</string>
     <string name="drive_empty">Your drive is empty. Tap Upload.</string>

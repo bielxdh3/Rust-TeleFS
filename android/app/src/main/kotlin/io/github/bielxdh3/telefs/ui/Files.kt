@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -17,21 +19,26 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -82,7 +89,7 @@ fun DrivesScreen(model: AppModel, state: AppState) {
         Title(stringResource(R.string.drives_title), Modifier.padding(16.dp))
         OfflineBanner(state.offline)
         if (state.drives.isEmpty()) {
-            Note(stringResource(R.string.drives_empty))
+            Note(stringResource(R.string.drives_empty), Icons.folder)
             Column(Modifier.padding(horizontal = 16.dp)) {
                 MainButton(stringResource(R.string.drive_create), model::createDrive)
             }
@@ -98,6 +105,7 @@ fun FilesScreen(model: AppModel, state: AppState) {
     val locale = LocalConfiguration.current.locales[0]
     val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)
     val entries = state.visible()
+    val firstFile = entries.firstOrNull { !it.isFolder }?.id
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (state.folder != null) {
@@ -108,18 +116,20 @@ fun FilesScreen(model: AppModel, state: AppState) {
             Title(state.folder?.name ?: stringResource(R.string.my_drive), Modifier.weight(1f))
         }
         OfflineBanner(state.offline)
-        OutlinedTextField(
+        TextField(
             state.query,
             model::search,
             Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            label = { Text(stringResource(R.string.search)) },
+            placeholder = { Text(stringResource(R.string.search)) },
+            leadingIcon = { Icon(Icons.search, null) },
             singleLine = true,
+            shape = RoundedCornerShape(8.dp),
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                unfocusedIndicatorColor = Color.Transparent,
+            ),
         )
-        if (entries.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
-                LinkButton(stringResource(if (state.byName) R.string.sort_name else R.string.sort_newest), model::toggleSort)
-            }
-        }
         LazyColumn(Modifier.weight(1f)) {
             if (entries.isEmpty()) {
                 item {
@@ -128,10 +138,27 @@ fun FilesScreen(model: AppModel, state: AppState) {
                         state.folder != null -> R.string.folder_empty
                         else -> R.string.drive_empty
                     }
-                    Note(stringResource(text))
+                    Note(stringResource(text), if (state.query.isNotBlank()) Icons.search else Icons.folder)
                 }
             }
             items(entries, key = Entry::id) { entry ->
+                // Folders come first, so the first file starts the files section.
+                if (entry.id == firstFile) {
+                    Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) { Section(stringResource(R.string.tab_files)) }
+                        val sort = stringResource(if (state.byName) R.string.sort_name else R.string.sort_newest)
+                        val spoken = stringResource(R.string.sorted_by, sort)
+                        TextButton(
+                            model::toggleSort,
+                            Modifier.heightIn(min = 48.dp).semantics { contentDescription = spoken },
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                        ) {
+                            Text(sort)
+                            Icon(Icons.sort, null, Modifier.padding(start = 4.dp).size(16.dp))
+                        }
+                    }
+                }
                 if (entry.isFolder) {
                     val count = state.entries.count { it.parent == entry.id }
                     ListRow(Icons.folder, entry.name, pluralStringResource(R.plurals.items, itemsQuantity(count), count), { model.open(entry.id) })
@@ -142,6 +169,7 @@ fun FilesScreen(model: AppModel, state: AppState) {
                     }
                     ListRow(Icons.file, entry.name, detail, null)
                 }
+                HorizontalDivider(Modifier.padding(start = 56.dp))
             }
         }
         HorizontalDivider()
