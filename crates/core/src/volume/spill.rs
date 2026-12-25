@@ -246,6 +246,9 @@ impl<S: RemoteStorage> Volume<S> {
         }
         // Closed small files can be uploadable only through the queue: they are shorter than a
         // part, so neither the writer's spill window nor the other-file scan above can send them.
+        // Stats read while the file is paused show nothing under way, even if it has been
+        // resumed by the time the pause is checked below, so the pause is noted here too.
+        let mut held = self.inner.queue.is_paused(id)?;
         let mut q = self.inner.queue.stats()?;
         if self.inner.cfg.memory_staging && q.queued > 0 {
             let mut reports = Vec::new();
@@ -286,10 +289,12 @@ impl<S: RemoteStorage> Volume<S> {
                     Err(Self::stopped_waiting(CoreError::Cancelled, stop))
                 };
             }
+            held |= self.inner.queue.is_paused(id)?;
             q = self.inner.queue.stats()?;
         }
+        self.hook("make_room.paused");
         // A paused file sends nothing more: its writer waits for the resume.
-        if self.inner.queue.is_paused(id)? {
+        if held || self.inner.queue.is_paused(id)? {
             tokio::select! {
                 () = stop.cancelled() => return Err(CoreError::Cancelled),
                 () = tokio::time::sleep(Duration::from_millis(100)) => return Ok(()),
