@@ -3261,3 +3261,35 @@ async fn another_handle_does_not_queue_a_file_in_the_middle_of_a_copy() {
         );
     }
 }
+
+#[tokio::test]
+async fn imported_chat_files_keep_their_size_through_an_export_and_restore() {
+    let fx = Fx::new(1024, 1 << 20);
+    let bytes = b"stored in Telegram already";
+    let remote = fx
+        .storage
+        .put_part(bytes.len() as u64, std::io::Cursor::new(bytes.to_vec()))
+        .await
+        .unwrap();
+    fx.vol
+        .replace_readonly_remote_tree(
+            "/Archive",
+            &[],
+            &[RemoteViewFile {
+                path: "notes.txt".into(),
+                size: bytes.len() as u64,
+                remote,
+            }],
+        )
+        .unwrap();
+
+    let restored = fx.dir.path().join("restored");
+    std::fs::create_dir(&restored).unwrap();
+    fx.vol.export_catalog(&restored.join("catalog.db")).unwrap();
+    let vol = Volume::open(&restored, fx.storage.clone(), fx.cfg.clone()).unwrap();
+
+    let file = vol.stat("/Archive/notes.txt").unwrap();
+    assert_eq!(file.size, bytes.len() as u64);
+    let handle = vol.open_file("/Archive/notes.txt").unwrap();
+    assert_eq!(vol.read(handle, 0, 100).await.unwrap(), bytes);
+}
