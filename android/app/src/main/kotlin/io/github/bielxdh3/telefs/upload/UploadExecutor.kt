@@ -1,0 +1,38 @@
+package io.github.bielxdh3.telefs.upload
+
+import uniffi.telefs_android_bridge.Upload
+
+/**
+ * What the upload service drives: the upload calls of the bridge's `Drive`, so that the real one
+ * can replace [FakeUploadExecutor] without touching the service.
+ */
+interface UploadExecutor {
+    /** `Drive.uploads`: every unfinished upload, and today's confirmed ones. */
+    fun uploads(): List<Upload>
+
+    /**
+     * `Drive.run_uploads`: one pass over every job that is due. Cancelling the coroutine must cancel
+     * the bridge's `Cancellation`, which requeues what was on its way. False: [maySend] said no.
+     */
+    suspend fun runUploads(maySend: () -> Boolean): Boolean
+
+    /** `Drive.stop_uploads`: how many files have edits only in memory. */
+    suspend fun stopUploads(): Long
+
+    /** `Drive.next_upload_due`, in unix milliseconds. */
+    fun nextUploadDue(): Long?
+
+    fun pauseAll()
+
+    fun resume(upload: Upload)
+
+    fun retryFailed()
+}
+
+/**
+ * The app's own conditions for sending. Wi-Fi only and the battery rule go here once the owner has
+ * decided them.
+ */
+fun interface UploadPolicy {
+    fun maySend(): Boolean
+}
