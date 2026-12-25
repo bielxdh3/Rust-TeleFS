@@ -1,5 +1,6 @@
 //! Files and folders of one open drive, addressed by node id (the app never keeps paths).
 
+use crate::ahead::ReadAhead;
 use crate::error::{BridgeError, ErrorCode};
 use crate::runtime::{Cancellation, run};
 use std::path::Path;
@@ -118,6 +119,7 @@ impl<S: RemoteStorage> Drive<S> {
             volume: self.volume.clone(),
             handle,
             closed: AtomicBool::new(false),
+            ahead: Arc::default(),
         }
     }
 }
@@ -128,6 +130,7 @@ pub struct OpenFile<S: RemoteStorage> {
     volume: Volume<S>,
     handle: Handle,
     closed: AtomicBool,
+    ahead: Arc<ReadAhead>,
 }
 
 impl<S: RemoteStorage> OpenFile<S> {
@@ -137,15 +140,16 @@ impl<S: RemoteStorage> OpenFile<S> {
     }
 
     /// Up to `len` bytes from `offset`; shorter at the end of the file, empty past it. More than
-    /// [`MAX_READ`] is refused.
+    /// [`MAX_READ`] is refused. Reads that follow each other fetch the next chunk ahead.
     pub async fn read_at(&self, offset: u64, len: u32, cancel: &Cancellation) -> Result<Vec<u8>> {
         if len > MAX_READ {
             return Err(ErrorCode::TooLarge.into());
         }
         let (volume, handle, token) = self.parts(cancel);
+        let ahead = self.ahead.clone();
         run(async move {
-            volume
-                .read_cancellable(handle, offset, len as usize, &token)
+            ahead
+                .read(&volume, handle, offset, len as usize, &token)
                 .await
         })
         .await
@@ -184,6 +188,7 @@ impl<S: RemoteStorage> OpenFile<S> {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        self.ahead.stop();
         Ok(self.volume.close(self.handle)?)
     }
 }
@@ -193,6 +198,7 @@ impl<S: RemoteStorage> Drop for OpenFile<S> {
         // Nobody said the content is complete (the app failed, or the collector released the
         // object), so it must not be published as it stands. Nobody is left to tell.
         if !self.closed.swap(true, Ordering::SeqCst) {
+            self.ahead.stop();
             let _ = self.volume.abandon(self.handle);
         }
     }

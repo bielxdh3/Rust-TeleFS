@@ -3,6 +3,7 @@
 //! generic over the remote storage, so they are tested on the host; [`ffi`] is the UniFFI shell
 //! the Kotlin bindings are generated from.
 
+mod ahead;
 pub mod error;
 pub mod facade;
 pub mod ffi;

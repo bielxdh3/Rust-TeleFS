@@ -84,8 +84,15 @@ async fn a_sequential_read_fetches_the_next_chunk_ahead() {
     wait_for_gets(&fx, 2).await;
     settle().await;
 
+    // Served from what came ahead: the only new request is for the chunk after it.
     read(&fx, CHUNK).await;
-    assert_eq!(fx.storage.calls(Op::Get), 2, "it was already here");
+    wait_for_gets(&fx, 3).await;
+    settle().await;
+    assert_eq!(
+        fx.storage.calls(Op::Get),
+        3,
+        "no chunk was downloaded twice"
+    );
 }
 
 #[tokio::test]
@@ -120,6 +127,6 @@ async fn a_read_reaching_a_chunk_on_its_way_waits_for_it() {
 
     fx.storage.let_through(Op::Get, 1);
     read(&fx, CHUNK).await;
-    assert_eq!(fx.storage.calls(Op::Get), 2);
+    wait_for_gets(&fx, 3).await;
     fx.file.close().unwrap();
 }
