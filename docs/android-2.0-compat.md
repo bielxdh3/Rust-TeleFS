@@ -1,12 +1,14 @@
 # Android 10 and armv7 compatibility audit
 
-**Status:** source and manifest audit only. No Android build or test was run for this document.
+**Status:** source and manifest audit, written before the Android app existed. The findings below that changed since are summarised here; `docs/android-2.0.md` records what was run on a phone.
+
+**Since the audit:** `android/` and `crates/android-bridge` exist, with `minSdk` 29 and both ARM ABIs. `.github/workflows/android.yml` builds the APKs with NDK 30.0.16248370 (`rust.yml` still uses the runner's latest NDK). There is still no Keystore-backed `SecretStore`, `DocumentsProvider` or SAF integration, the bridge does not apply `DeviceResourceProfile`, and the API 29 emulator tests have not been run. File and line references below are as of the audit.
 
 ## Target and audit boundary
 
 The owner-confirmed floor is Android 10 (API 29), 2 GiB RAM, and both `armeabi-v7a` and `arm64-v8a`. The physical Galaxy A02 is unavailable, so its results must not be claimed. The device plan is a Fossibot F101 Pro plus an API 29 emulator configured with an A02 hardware profile.
 
-The workspace still has no Android app module, Android manifest, Gradle/CMake configuration, or JNI boundary. The feasibility note records this platform gap (`docs/android-2.0.md:3-9`). The Rust workspace contains desktop and Windows crates as well as the shared core and Telegram crates (`Cargo.toml:1-3`). Android work should target `telefs-core` and `telefs-telegram`; the desktop agent and UI are not an Android app.
+At the time of the audit the workspace had no Android app module, Android manifest, Gradle configuration, or JNI boundary. The Rust workspace contains desktop and Windows crates as well as the shared core and Telegram crates (`Cargo.toml:1-3`). Android work should target `telefs-core`, `telefs-telegram` and `telefs-android-bridge`; the desktop agent and UI are not an Android app.
 
 **Security verdict:** this static audit found no TLS-root path in the shared crates and no Android-persistent `SecretStore`. The missing Keystore adapter blocks secure persistent login readiness. No credentials, session data, or user logs were inspected.
 
@@ -65,7 +67,7 @@ Android 2.0 compatibility is ready only when all of these are evidenced:
 4. The Android app uses an explicit memory profile suitable for 2 GiB devices and preserves dirty data under memory pressure and process death.
 5. The test report names the emulator and F101 configurations and explicitly says that no physical A02 was tested.
 
-This audit does not close overall 2.0 readiness. The Android app, `DocumentsProvider`/SAF integration, and Keystore-backed secret store are still separate implementation and validation gates (`docs/android-2.0.md:30-43,48-54,62,69`).
+This audit does not close overall 2.0 readiness. `DocumentsProvider`/SAF integration, the Keystore-backed secret store and the connection of the app to a real drive are still separate implementation and validation gates.
 
 ## References
 

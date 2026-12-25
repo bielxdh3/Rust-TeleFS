@@ -1,6 +1,6 @@
 # Android 2.0 bridge and DocumentsProvider
 
-**Status:** architecture plan. This file describes the Rust/Kotlin boundary and the Android file descriptor contract; it adds no Android code.
+**Status:** architecture plan, partly implemented. `crates/android-bridge` exists (see "UniFFI surface"); the `DocumentsProvider`, the Telegram-backed drive and durable RAM staging do not.
 
 ## Decision
 
@@ -31,28 +31,28 @@ For writes, pass each Android callback buffer to core and return only after core
 
 ## UniFFI surface
 
-Add a small `crates/android-bridge` crate that owns a concrete `RemoteStorage` implementation, a `Volume` instantiated with that implementation, the Tokio runtime, and the FFI-safe error conversion. Generate Kotlin bindings and an Android `.so` from this crate; do not expose `Volume<S>`'s generic parameter, Tokio types, `Handle`'s numeric representation, or raw `CoreError` variants to Kotlin. The workspace has no UniFFI dependency or Android/Kotlin module today (`Cargo.toml:1-3`, `crates/core/Cargo.toml:10-22`, `crates/core/src/lib.rs:1-15`, `docs/android-2.0.md:3-7`).
+`crates/android-bridge` holds the facade (`facade`, `login`, `uploads`, `error`, `runtime`, plain Rust tested on the host against fake storage) and the UniFFI shell (`ffi`). `android/build-bridge.sh` builds the library for both ABIs and generates the Kotlin bindings. No generic parameter, Tokio type, core handle or raw `CoreError` reaches Kotlin.
 
-Keep the exported API small:
+- `Drive`: `stat`, `listChildren(id, offset, limit)` (name order; a short page is the last), `mkdir`, `createFile`, `open`, `rename` (never replaces), `delete` (a file or an empty folder), `deleteTree(id, cancel)`, `uploads(dayStartMs)`, `pauseUpload`, `resumeUpload`, `cancelUpload` and `resolveUnverified(id, keep)`.
+- `deleteTree` deletes contents before their folder, one node at a time. It refuses the root, and stops at the first failure or cancellation: what was deleted stays deleted.
+- `uploads` returns every unfinished upload and those confirmed since `dayStartMs`. Pause, resume and cancel take the node id and publication id shown, and return `false` if that upload is gone or replaced. Cancel also deletes the file.
+- `OpenFile`: `stat`, suspend `readAt(offset, len, cancel)` (at most 1 MiB), suspend `writeAt(offset, data, cancel)`, suspend `truncate(len, cancel)`, `syncLocal()` and `closeFile()`. Releasing the object after writing without `closeFile()` holds the file as `unverified`.
+- `Login`: `state`, `qrUrl`, and suspend `check`, `requestCode`, `submitCode`, `submitPassword` and `runQr`. Steps run one at a time, and a new step stops a waiting QR code.
+- `Cancellation`: `cancel()` stops the calls it was given to. Cancelling a Kotlin coroutine does not.
+- `BridgeException.Failed`: a stable `code` and, when the server gave one, `retryAfterSeconds`. No Rust message or path.
+- `bridgeVersion()`. The `smoke` cargo feature adds test-only exports over fakes; release libraries are checked not to have them.
 
-- `AndroidVolume`: root lookup, `stat`, `listChildren`, ID-based `createFile`, `createDirectory`, `rename`, and `delete`; startup recovery status; and upload-drain controls for the app service.
-- `DocumentInfo`: opaque `id`, `parentId`, `name`, `isDirectory`, `size`, `modifiedAtMs`, and `readOnly`.
-- `ReadDocument`: `size()`, async `readAt(offset, maxLength)`, and idempotent `close()` for any readable document.
-- `NewDocumentUpload`: async `writeAt(offset, bytes)`, async `truncate(length)`, `syncLocal()`, and idempotent `close()`. Construct it only from `createFile` or by resuming an unpublished file after explicit recovery resolution; never allow it to edit a published file in place.
-- `Cancellation`: an opaque, per-operation token with `cancel()`. Read, write, truncate, and upload work must accept a token where cancellation can interrupt waiting.
-- `BridgeErrorCode`: stable error categories mapped from `ErrorKind`, preserving transient versus permanent storage failures, plus a sanitized message. Do not expose Rust debug strings or paths (`crates/core/src/error.rs:57-80`, `128-154`).
+The calls run on one Tokio runtime owned by the bridge. Kotlin has no constructor for `Drive` or `Login` yet: Rust opens them over a given storage or transport, and the bridge does not yet carry the real Telegram client, a session store or phone resource limits.
 
-Use strings for Android document IDs even though core IDs are `u64`; this preserves the opaque `String` contract expected by `DocumentsProvider` without exposing path syntax. A read or upload object should own one core handle and release it once. A wrapper-level atomic closed flag can make `close()` idempotent while surfacing the first close error. Gate `NewDocumentUpload` on the file remaining unpublished (`Node.version == 0`); published documents stay read-only to provider callers, consistent with the first-release no-in-place-edit decision (`docs/android-2.0.md:64-67`).
-
-UniFFI supports async Rust exports as Kotlin `suspend` calls. Its async future is normally polled by the foreign runtime; because core uses Tokio APIs, keep one long-lived Tokio runtime in `AndroidVolume` and bridge each core future through `Runtime::spawn` rather than assuming UniFFI creates a Tokio runtime ([UniFFI async support](https://mozilla.github.io/uniffi-rs/latest/futures.html), [runtime integration](https://mozilla.github.io/uniffi-rs/latest/internals/async-overview.html)).
+Still to do for the provider: opaque string document IDs, and refusing writes to published files (`Node.version == 0` marks an unpublished one; the bridge's `Node` does not expose it, and `open` does not gate writes).
 
 ## Missing core support
 
 1. **Stable-ID volume operations.** `stat_id`, `list_id`, `open_id`, `create_in`, `mkdir_in`, `rename_id`, and `delete_id` cover the provider's namespace operations with the same volume checks and side effects as the path-based methods. The provider must not reconstruct paths from a stale URI after a rename.
 2. **Per-operation cancellation.** `read_cancellable`, `write_cancellable`, and `truncate_cancellable` end one operation without quiescing the volume. A cancelled truncate leaves the length unchanged. Only RAM staging splits a write. While a split write is under way an upload may send parts but does not publish them, so no half of a write is ever published by a cancel. A write cancelled after part of it was applied holds the file as `unverified`: the accepted bytes are kept, nothing is published, and the app resolves it with `resolve_unverified`. A split write that fails for another reason returns its error and leaves the accepted bytes queued for upload.
-3. **FFI-safe errors and lifetime.** `CoreError` includes Rust I/O and database errors and is not a Kotlin contract. Convert `ErrorKind` to a stable bridge enum, keep details sanitized, and give each opened descriptor one explicit close/cancel lifecycle.
+3. **FFI-safe errors and lifetime.** Done in the bridge: `CoreError`, Telegram and secret-store errors map to stable codes, and each open file has one explicit close.
 4. **Stream convenience.** There is no generic `AsyncRead`/`Read` import entry point; `import_file` requires a local file. A new stream-import API is optional for this bridge because repeated bounded `writeAt` calls already handle SAF input without whole-file buffering.
-5. **Recovery by ID.** Core already restores dirty upload jobs during `Volume::open` and exposes `unverified()`/`resolve_unverified()` (`crates/core/src/volume.rs:653-686`, `2826-2855`; `crates/core/src/queue.rs:299-328`). `resolve_unverified` is path-based. Expose recovery rows by document ID and an ID-based resolution method so the app can present uncertain edits after a process restart.
+5. **Recovery by ID.** Core restores dirty upload jobs during `Volume::open` and exposes `unverified()` and the path-based `resolve_unverified()`. The bridge resolves by node id and reports such files as `Unverified` in `uploads`.
 6. **Durable RAM staging.** The product profile calls for a 128 MiB RAM write buffer (`docs/android-2.0.md:66-67`), but current `memory_staging` is volatile. On restart, `recover_volatile_entries()` restores the published size, removes the upload job, and discards the volatile bytes (`crates/core/src/cache.rs:1438-1486`). `persist_pending_writes_to_disk()` can spill RAM data to disk during normal operation or shutdown, but Android can kill the process before that call runs (`crates/core/src/volume.rs:1165-1170`). Add a durable backing journal/spool beneath the bounded RAM working set, or use disk-backed staging for provider writes until that exists. Do not acknowledge a provider write as process-death-safe while its only copy is in RAM.
 
 ## Threading and cancellation
@@ -76,6 +76,8 @@ On startup, reopen the volume, display unverified data for explicit resolution, 
 Expose the provider only through Android's document/content URI contract. Use narrow URI grants for selected documents or trees; do not expose the app-private database/cache path or grant the entire drive to arbitrary callers. Keep published documents read-only; advertise upload/write capability only for a new unpublished document and only when the caller's grant, requested mode, login state, and completed sync gate permit it. If the optional app lock is enabled, provider access must honor the same unlock state as the app. Map internal errors to sanitized caller-visible errors and keep Telegram/session data out of logs.
 
 ## Build order
+
+Steps 2 and 3 are partly done: the ID-based operations and the UniFFI crate exist and build for both ABIs; the durable spool and the Telegram-backed volume do not.
 
 1. **Freeze the bridge contract.** Set document-ID encoding, provider modes, local-fsync meaning, URI grant policy, read-only/write gating, and the API 29 floor.
 2. **Add the missing core facade.** Add ID-based recovery operations (open/create/rename/delete exist), and a durable backing spool for the bounded 128 MiB RAM working set. Add regression tests with temporary directories and fake `RemoteStorage`; prove the process-kill case before exposing successful writes to Android. Do not add Android framework types to core.

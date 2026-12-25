@@ -37,7 +37,7 @@ These steps need no product decision. Do not change production behavior unless a
 3. **Cross-compile Telegram in both feature configurations.** Run `cargo check --locked -p telefs-telegram --target aarch64-linux-android` and `cargo check --locked -p telefs-telegram --no-default-features --target aarch64-linux-android`. The default build proves the pinned grammers and zstd dependency graph compiles for the target; the no-default build proves the fake-only path remains independent of it.
 4. **Run the existing fake test suites on an Android test runner.** Configure the target runner for an ARM64 emulator/device and run the core and Telegram tests without the Windows live test. This exercises local SQLite, cache files, positional I/O, `getrandom`, and fake Telegram flows at runtime. No login or real account is required. If the runner exposes a failure, add the smallest failing regression test first, then fix and rerun the host and target gates.
 
-The app-level SAF adapter and persistent Android secret store are not in these owner-independent steps: provider behavior, bindings, and secret protection need the decisions below.
+The app-level SAF adapter and persistent Android secret store are not in these steps: provider behavior and secret protection are separate work. The bindings choice is now UniFFI (`crates/android-bridge`).
 
 ## Verification
 

@@ -1,10 +1,22 @@
 # Android 2.0 Feasibility Study
 
-**Status:** feasibility study and implementation plan; no Android code has been added.
+**Status:** feasibility study and implementation plan, written before the Android code. "Current state" below says what exists now; the study's text is otherwise left as written.
+
+## Current state
+
+- `crates/android-bridge` is a UniFFI facade over `telefs-core` and the Telegram sign-in: files and folders by node id, bounded reads, writes and truncate with per-call cancellation, folder deletion, upload listing and controls, and sign-in by phone, code, 2FA password or QR. Kotlin cannot construct a drive or a sign-in yet: the bridge carries neither the real Telegram client nor a session store. See `docs/android-2.0-bridge.md`.
+- `android/` is a Gradle app (minimum API 29, `arm64-v8a` and `armeabi-v7a`) with Compose screens for sign-in, drives, files, uploads and settings. The screens run over invented in-memory data and do not call the bridge's drive or sign-in. The manifest asks for no permission and excludes app data from backup and device transfer. There is no `DocumentsProvider`, Keystore store, SAF import/export or background transfer yet.
+- `.github/workflows/android.yml` builds the bridge and its Kotlin bindings, runs the unit tests and release lint, checks the unsigned release APKs (one per ABI) and uploads them, then builds debug-signed smoke test APKs. It does not run anything on a device.
+
+### Run on a real phone
+
+On a Fossibot F101 Pro, the instrumented smoke test passed in the debug and minified (R8) builds, each as `arm64-v8a` and as `armeabi-v7a`. It loads the Rust library and calls records, enums, byte arrays, objects, errors and suspend functions across the Kotlin bindings: create a folder and file, write, truncate, sync, close, read, cancel a read, delete, and sign in against a fake Telegram. The drive's remote side is memory.
+
+Not run on the phone by that test: folder deletion with contents, the upload list and controls, QR sign-in and the session check. Nothing has been run against a real Telegram account through the app, on an API 29 device or emulator, or on a Galaxy A02. The unsigned release APKs have not been installed.
 
 ## Outcome
 
-An Android client is feasible as a new platform app that reuses the Rust domain and Telegram layers. It is not a direct port of the Windows desktop app: this workspace has no Android app module, JNI boundary, Android storage adapter, or Android build configuration, and the desktop agent, tray UI, named-pipe IPC, WinFsp adapter, and Windows secret store cannot be used unchanged.
+An Android client is feasible as a new platform app that reuses the Rust domain and Telegram layers. It is not a direct port of the Windows desktop app: the desktop agent, tray UI, named-pipe IPC, WinFsp adapter, and Windows secret store cannot be used unchanged.
 
 Rust provides supported Android standard-library targets and cross-compiles them with the Android NDK. That establishes a viable toolchain path, not compatibility of this workspace's full dependency graph. No Android target build was run for this study. [Rust Android targets](https://doc.rust-lang.org/rustc/platform-support/android.html)
 
@@ -93,4 +105,4 @@ Whether a user can swipe away the notification of a running transfer depends on 
 - [Foreground-service limits](https://developer.android.com/develop/background-work/services/fgs/timeout)
 - [`grammers-client` 0.12.0](https://docs.rs/grammers-client/0.12.0/grammers_client/)
 
-Platform references checked on 22 December 2026. Android target compatibility, dependency builds, login, SAF interoperability, and on-device performance remain unvalidated.
+Platform references checked on 22 December 2026. Real Telegram login on Android, SAF interoperability, and app performance on a device remain unvalidated.
