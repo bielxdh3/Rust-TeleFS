@@ -6,7 +6,9 @@ import android.content.Context
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Bundle
 import android.os.Looper
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
 import io.github.bielxdh3.telefs.ui.showPromptError
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
@@ -104,7 +106,11 @@ class LockActivityTest {
         assertTrue(activity.lock().locked)
         assertNull(shadowOf(activity).nextStartedActivityForResult)
 
-        shadowOf(activity).receiveResult(request.intent, Activity.RESULT_OK, null)
+        rule.onNode(hasText(activity.getString(R.string.unlock))).performClick()
+        idle()
+        val again = shadowOf(activity).nextStartedActivityForResult
+        assertEquals(CONFIRM, again.intent.action)
+        shadowOf(activity).receiveResult(again.intent, Activity.RESULT_OK, null)
         idle()
         assertFalse(activity.lock().locked)
     }
