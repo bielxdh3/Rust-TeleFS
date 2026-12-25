@@ -2384,9 +2384,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         drive: &Drive<T>,
         change: impl Fn(&mut DriveRecord) -> Option<R>,
     ) -> Result<Option<R>, ErrorBody> {
+        if !self.save_changed(_persist, drive, &change)? {
+            return Ok(None);
+        }
+        Ok(change(&mut lock(&drive.rec)))
+    }
+
+    /// The first half of a route change: saves the drives as they will be after `change`, and
+    /// leaves the records alone. For a change that no reader may see until a later step has
+    /// worked: make it to the record after that step, or [`Self::save_held`] to take it back,
+    /// without letting go of `persist` in between. `false`: `change` changes nothing.
+    fn save_changed<R>(
+        &self,
+        _persist: &std::sync::MutexGuard<'_, ()>,
+        drive: &Drive<T>,
+        change: impl Fn(&mut DriveRecord) -> Option<R>,
+    ) -> Result<bool, ErrorBody> {
         let mut next = lock(&drive.rec).clone();
         if change(&mut next).is_none() {
-            return Ok(None);
+            return Ok(false);
         }
         let recs: Vec<DriveRecord> = lock(&self.drives)
             .values()
@@ -2399,12 +2415,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             })
             .collect();
         save_drives(&self.paths.drives_file(), &recs).map_err(|e| err(ErrorCode::Internal, e))?;
-        Ok(change(&mut lock(&drive.rec)))
+        Ok(true)
     }
 
     fn save(&self) -> Result<(), ErrorBody> {
         Self::failing_save()?;
-        let _persist = lock(&self.persist);
+        self.save_held(&lock(&self.persist))
+    }
+
+    /// [`Self::save`] for a caller that holds `persist`.
+    fn save_held(&self, _persist: &std::sync::MutexGuard<'_, ()>) -> Result<(), ErrorBody> {
         let recs: Vec<DriveRecord> = lock(&self.drives)
             .values()
             .map(|d| lock(&d.rec).clone())
@@ -3107,6 +3127,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     ///
     /// What a failure leaves: at the cursor, the old state; at the routes, a cursor that the next
     /// recovery replaces; at the catalog, that cursor and the old routes, saved back.
+    ///
+    /// The record gets the routes only once the catalog is in, so nobody sees them before.
     fn commit_recovered_catalog(
         &self,
         d: &Drive<T>,
@@ -3131,30 +3153,22 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         )
         .map_err(|e| err(ErrorCode::Internal, e))?;
         Self::failing_save()?;
-        let previous = self.change_routes_held(&persist, d, |current| {
-            let previous = (
-                current.folder_channels.clone(),
-                current.known_channels.clone(),
-            );
+        let set_routes = |current: &mut DriveRecord| {
             current.folder_channels = routing.folder_channels.clone();
             current.known_channels = routing.known_channels.clone();
-            Some(previous)
-        })?;
+            Some(())
+        };
+        self.save_changed(&persist, d, set_routes)?;
         #[cfg(test)]
         if let Some(step) = BEFORE_INSTALL.with(|step| step.borrow_mut().take()) {
             step();
         }
-        let Err(e) = install_catalog(root, staged) else {
-            return Ok(());
-        };
-        if let Some((folders, known)) = previous {
-            self.change_routes_held(&persist, d, |current| {
-                current.folder_channels = folders.clone();
-                current.known_channels = known.clone();
-                Some(())
-            })?;
+        if let Err(e) = install_catalog(root, staged) {
+            self.save_held(&persist)?;
+            return Err(not_installed(e));
         }
-        Err(not_installed(e))
+        set_routes(&mut lock(&d.rec));
+        Ok(())
     }
 
     async fn do_mount(
@@ -4955,19 +4969,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // Persist the routes from the same snapshot as the staged catalog before exposing the
         // restored catalog to the next mount. The on-disk journal makes this pair recoverable if
         // the process stops before installation completes.
-        // only the routes: other settings may change meanwhile. Answers with the ones replaced.
-        let set_routes = |persist: &std::sync::MutexGuard<'_, ()>,
-                          folders: &BTreeMap<String, ChannelRoute>,
-                          known: &[ChannelRef]| {
-            self.change_routes_held(persist, &d, |current| {
-                let replaced = (
-                    current.folder_channels.clone(),
-                    current.known_channels.clone(),
-                );
-                current.folder_channels = folders.clone();
-                current.known_channels = known.to_vec();
-                Some(replaced)
-            })
+        // Only the routes: other settings may change meanwhile. The record gets them once the
+        // catalog is in, so nobody sees them before.
+        let set_routes = |current: &mut DriveRecord| {
+            current.folder_channels = pending.folder_channels.clone();
+            current.known_channels = pending.known_channels.clone();
+            Some(())
         };
         // A journal left behind would apply, after a restart, a restore reported as failed.
         // Without a catalog it is what keeps the next mount from starting an empty one.
@@ -4978,39 +4985,32 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Ok(())
             }
         };
-        let replaced = writable
-            .and_then(|()| set_routes(&persist, &routing.folder_channels, &pending.known_channels));
-        let replaced = match replaced {
-            Ok(replaced) => replaced,
-            Err(e) => {
-                if let Err(cleanup) = discard_journal() {
-                    return Err(err(
-                        ErrorCode::Internal,
-                        format!(
-                            "could not persist routes for catalog restore ({}); could not clear its recovery journal ({cleanup})",
-                            e.message
-                        ),
-                    ));
-                }
-                let _ = std::fs::remove_file(&staged);
+        if let Err(e) = writable.and_then(|()| self.save_changed(&persist, &d, set_routes)) {
+            if let Err(cleanup) = discard_journal() {
                 return Err(err(
                     ErrorCode::Internal,
                     format!(
-                        "could not persist routes for catalog restore: {}",
+                        "could not persist routes for catalog restore ({}); could not clear its recovery journal ({cleanup})",
                         e.message
                     ),
                 ));
             }
-        };
+            let _ = std::fs::remove_file(&staged);
+            return Err(err(
+                ErrorCode::Internal,
+                format!(
+                    "could not persist routes for catalog restore: {}",
+                    e.message
+                ),
+            ));
+        }
         #[cfg(test)]
         if let Some(step) = BEFORE_INSTALL.with(|step| step.borrow_mut().take()) {
             step();
         }
         let installed = install_catalog(&root, &pending_catalog);
         if let Err(e) = installed {
-            if let Some((folders, known)) = &replaced
-                && let Err(rollback) = set_routes(&persist, folders, known)
-            {
+            if let Err(rollback) = self.save_held(&persist) {
                 return Err(err(
                     ErrorCode::Internal,
                     format!(
@@ -5033,6 +5033,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 format!("could not install the restored catalog (the current one is kept): {e}"),
             ));
         }
+        set_routes(&mut lock(&d.rec));
         install_routes(&d, None);
         save_snapshot_cursor(
             &self.paths.drive_dir(id).join("snapshot-state.json"),
