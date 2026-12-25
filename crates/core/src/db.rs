@@ -180,7 +180,7 @@ impl Db {
              UPDATE parts SET state = 'obsolete' WHERE state = 'staged';
              UPDATE nodes SET size = COALESCE((SELECT SUM(len) FROM parts
                  WHERE parts.node = nodes.id AND parts.version = nodes.version AND parts.state = 'live'), 0)
-              WHERE kind = 1;
+              WHERE kind = 1 AND id NOT IN (SELECT node FROM remote_view_files);
              VACUUM;",
         )?;
         // Keep the snapshot's creation boundary so a joining PC can retain newer local files,
