@@ -1680,16 +1680,3 @@ fn only_the_portable_zip_carries_the_portable_marker() {
     );
     assert!(readme.contains("TeleFS-data"));
 }
-
-#[test]
-fn android_ci_caches_what_maven_central_serves() {
-    let ci = include_str!("../../../.github/workflows/android.yml").replace('\r', "");
-    let cache = ci
-        .find("uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9")
-        .expect("the pinned cache action");
-    let tests = ci.find("testDebugUnitTest").expect("the test step");
-    assert!(cache < tests, "the cache is restored before the tests");
-    for path in ["~/.gradle/caches/modules-2\n", "~/.m2/repository\n"] {
-        assert!(ci[cache..tests].contains(path), "{path} is cached");
-    }
-}

@@ -60,6 +60,7 @@ object Icons {
     val pause = icon("M9 6v12M15 6v12")
     val play = icon("M8 5.5 18 12 8 18.5z")
     val close = icon("M6.5 6.5l11 11M17.5 6.5l-11 11")
+    val lock = icon("M6 11h12v9.5H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3")
     val sliders = icon("M4 8h9M17 8h3M4 16h3M11 16h9M13 8a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0")
     val search = icon("M4.5 10.5a6 6 0 1 0 12 0a6 6 0 1 0-12 0M15 15l5 5")
     val sort = icon("M12 5v14M7 14l5 5 5-5")

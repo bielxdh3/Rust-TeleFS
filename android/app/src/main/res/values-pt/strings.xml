@@ -132,4 +132,10 @@
         <item quantity="many">%1$d de %2$d partes</item>
         <item quantity="other">%1$d de %2$d partes</item>
     </plurals>
+    <string name="security">Segurança</string>
+    <string name="app_lock">Bloqueio do app</string>
+    <string name="app_lock_text">Pedir a digital ou o bloqueio de tela deste celular para abrir o TeleFS. Os envios continuam.</string>
+    <string name="app_lock_needs_screen_lock">Defina um bloqueio de tela no celular para usar isto.</string>
+    <string name="app_lock_screenshots">Com o bloqueio do app ligado, não dá para capturar a tela.</string>
+    <string name="locked_title">TeleFS bloqueado</string>
 </resources>
