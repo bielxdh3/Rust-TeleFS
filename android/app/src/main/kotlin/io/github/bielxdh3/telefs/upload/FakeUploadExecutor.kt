@@ -44,8 +44,8 @@ class FakeUploadExecutor(
 
     override fun pauseAll() = change({ it.state in SENDABLE }) { it.copy(state = UploadState.PAUSED) }
 
-    override fun resume(upload: Upload) =
-        change({ it.id == upload.id && it.state != UploadState.CONFIRMED }) { it.copy(state = UploadState.QUEUED) }
+    override fun resumeAll() =
+        change({ it.state == UploadState.PAUSED || it.state == UploadState.PAUSING }) { it.copy(state = UploadState.QUEUED) }
 
     override fun retryFailed() =
         change({ it.state == UploadState.FAILED }) { it.copy(state = UploadState.QUEUED) }

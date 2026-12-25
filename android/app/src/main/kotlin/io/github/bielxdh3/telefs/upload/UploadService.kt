@@ -22,7 +22,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import uniffi.telefs_android_bridge.UploadState
 
 private const val CHANNEL = "uploads"
 private const val PROGRESS_ID = 1
@@ -81,9 +80,7 @@ class UploadService : Service() {
         }
         when (intent?.action) {
             PAUSE -> executor.pauseAll()
-            RESUME -> executor.uploads()
-                .filter { it.state == UploadState.PAUSED || it.state == UploadState.PAUSING }
-                .forEach(executor::resume)
+            RESUME -> executor.resumeAll()
             RETRY -> executor.retryFailed()
         }
         manager.cancel(STOPPED_ID)

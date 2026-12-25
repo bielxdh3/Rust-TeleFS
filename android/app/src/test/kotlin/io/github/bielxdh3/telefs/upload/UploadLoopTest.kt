@@ -30,7 +30,7 @@ private class Script(vararg lists: List<Upload>) : UploadExecutor {
     override suspend fun stopUploads() = inMemory.removeFirstOrNull() ?: 0L
     override fun nextUploadDue() = due
     override fun pauseAll() {}
-    override fun resume(upload: Upload) {}
+    override fun resumeAll() {}
     override fun retryFailed() {}
 }
 
@@ -104,7 +104,7 @@ class UploadLoopTest {
         fake.pauseAll()
         assertEquals(listOf(UploadState.PAUSED, UploadState.PAUSED), fake.uploads().map { it.state })
         assertEquals(null, fake.nextUploadDue())
-        fake.uploads().forEach(fake::resume)
+        fake.resumeAll()
         block = false
         assertEquals(Phase.Done, loop(fake).run().phase)
         assertEquals(listOf(100uL, 100uL), fake.uploads().map { it.bytesSent })

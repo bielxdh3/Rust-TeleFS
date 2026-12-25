@@ -24,7 +24,8 @@ interface UploadExecutor {
 
     fun pauseAll()
 
-    fun resume(upload: Upload)
+    /** `Drive.resume_all_uploads`: every paused upload. */
+    fun resumeAll()
 
     fun retryFailed()
 }
