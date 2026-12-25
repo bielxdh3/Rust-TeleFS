@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs
 
 import java.time.LocalDate
+import java.time.YearMonth
 import java.util.Locale
 
 enum class Screen { Qr, Phone, Code, Password, Drives, DrivePassword, Main }
@@ -9,7 +10,7 @@ enum class Tab { Files, Uploads, Settings }
 
 enum class SignInError { PhoneEmpty, PhoneInvalid, CodeWrong, PasswordEmpty, DrivePasswordWrong }
 
-enum class UploadStatus { Queued, Uploading, Paused, Done }
+enum class UploadStatus { Queued, Uploading, Paused, Failed, Done }
 
 data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
@@ -97,6 +98,10 @@ data class AppState(
 
     /** The upload whose cancellation is waiting for a yes. */
     val cancelling get() = uploads.find { it.id == cancelId && it.status != UploadStatus.Done }
+
+    val photoGrid get() = false
+
+    fun photoMonths(): List<Pair<YearMonth, List<Entry>>> = emptyList()
 
     /** Folders first; the search only looks in the current folder. */
     fun visible(): List<Entry> {
@@ -301,6 +306,12 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
         set(state.copy(uploads = state.uploads.filterNot { it.id == id }, cancelId = null))
     }
 
+    fun loseAccess() {}
+
+    fun retryUpload(id: Int) {}
+
+    fun removeUpload(id: Int) {}
+
     /** One second of the fake transfer. */
     fun tick() {
         if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
@@ -317,6 +328,8 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
         }
     }
 }
+
+fun monthLabel(month: YearMonth, locale: Locale, thisYear: Int): String = ""
 
 /** The plural quantity for a folder's item count: zero reads as many. */
 fun itemsQuantity(count: Int) = if (count == 0) 2 else count
