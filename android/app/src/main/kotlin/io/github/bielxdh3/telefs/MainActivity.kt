@@ -17,7 +17,6 @@ import io.github.bielxdh3.telefs.upload.UploadHost
 import io.github.bielxdh3.telefs.upload.UploadService
 import io.github.bielxdh3.telefs.upload.askForUploadNotifications
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
 
 private const val SESSION = "session"
 
@@ -27,7 +26,7 @@ class AppViewModel(saved: SavedStateHandle) : ViewModel() {
         executor = UploadHost.executor,
         onOffline = { UploadHost.offline = it },
         scope = viewModelScope,
-        io = Dispatchers.IO.limitedParallelism(1),
+        io = UploadHost.io.limitedParallelism(1),
     )
     var state by mutableStateOf(model.state)
         private set
