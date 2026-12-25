@@ -169,6 +169,7 @@ trait DriveOps: Send + Sync {
     fn stop_uploads<'a>(&'a self) -> Pending<'a, u64>;
     fn next_upload_due(&self) -> Result<Option<i64>>;
     fn pause_all_uploads(&self) -> Result<u64>;
+    fn resume_all_uploads(&self) -> Result<u64>;
     fn retry_failed_uploads(&self) -> Result<u64>;
 }
 
@@ -245,6 +246,10 @@ impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
 
     fn pause_all_uploads(&self) -> Result<u64> {
         Ok(self.pause_all_uploads()?)
+    }
+
+    fn resume_all_uploads(&self) -> Result<u64> {
+        Ok(self.resume_all_uploads()?)
     }
 
     fn retry_failed_uploads(&self) -> Result<u64> {
@@ -350,6 +355,11 @@ impl Drive {
 
     pub fn pause_all_uploads(&self) -> Result<u64> {
         self.0.pause_all_uploads()
+    }
+
+    /// Resumes every paused upload; returns how many there were.
+    pub fn resume_all_uploads(&self) -> Result<u64> {
+        self.0.resume_all_uploads()
     }
 
     pub fn retry_failed_uploads(&self) -> Result<u64> {

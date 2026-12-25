@@ -35,7 +35,7 @@ For writes, pass each Android callback buffer to core and return only after core
 
 - `Drive`: `stat`, `listChildren(id, offset, limit)` (name order; a short page is the last), `mkdir`, `createFile`, `open`, `rename` (never replaces), `delete` (a file or an empty folder), `deleteTree(id, cancel)`, `uploads(dayStartMs)`, `pauseUpload`, `resumeUpload`, `cancelUpload` and `resolveUnverified(id, keep)`.
 - `deleteTree` deletes contents before their folder, one node at a time. What is moved out of the folder meanwhile is kept. It refuses the root, and stops at the first failure or cancellation: what was deleted stays deleted.
-- `uploads` returns every unfinished upload and those confirmed since `dayStartMs`. Pause, resume and cancel take the node id and publication id shown, and return `false` if that upload is gone or replaced. Cancel also deletes the file.
+- `uploads` returns every unfinished upload and those confirmed since `dayStartMs`. Pause, resume and cancel take the node id and publication id shown, and return `false` if that upload is gone or replaced. Cancel also deletes the file. `pauseAllUploads` pauses every unfinished upload and `resumeAllUploads` resumes every paused one; both return how many.
 - `OpenFile`: `stat`, suspend `readAt(offset, len, cancel)` (at most 1 MiB), suspend `writeAt(offset, data, cancel)`, suspend `truncate(len, cancel)`, `syncLocal()` and `closeFile()`. Releasing the object after writing without `closeFile()` holds the file as `unverified`.
 - `Login`: `state`, `qrUrl`, and suspend `check`, `requestCode`, `submitCode`, `submitPassword` and `runQr`. Steps run one at a time, and a new step stops a waiting QR code.
 - `Cancellation`: `cancel()` stops the calls it was given to. Cancelling a Kotlin coroutine does not.
