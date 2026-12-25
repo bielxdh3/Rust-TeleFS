@@ -68,11 +68,10 @@ impl ReadAhead {
             && volume.read_fills_cache(handle).unwrap_or(false)
             // No chunk starts past the largest offset.
             && let Some(start) = end.checked_next_multiple_of(CHUNK)
+            && state.fetch.as_ref().is_none_or(|f| f.start != start)
         {
-            if state.fetch.as_ref().is_none_or(|f| f.start != start) {
-                Self::drop_fetch(&mut state);
-                state.fetch = Some(Self::fetch(volume.clone(), handle, start));
-            }
+            Self::drop_fetch(&mut state);
+            state.fetch = Some(Self::fetch(volume.clone(), handle, start));
         }
         Ok(data)
     }
