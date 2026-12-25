@@ -104,7 +104,7 @@ fn save_imported_chats(path: &Path, chats: &[ImportedChatInfo]) -> Result<(), St
     })
     .map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    telefs_core::write_synced(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -846,7 +846,7 @@ fn save_snapshot_cursor(path: &Path, cursor: &SnapshotCursor) -> Result<(), Stri
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let bytes = serde_json::to_vec_pretty(cursor).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    telefs_core::write_synced(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -1348,7 +1348,7 @@ fn save_conflict_copy(
     let catalog = path.join("catalog.db");
     if !catalog.exists() {
         let tmp = path.join("catalog.db.tmp");
-        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        telefs_core::write_synced(&tmp, bytes).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &catalog).map_err(|e| e.to_string())?;
     }
     let manifest = ConflictManifest {
@@ -1362,7 +1362,7 @@ fn save_conflict_copy(
     };
     let bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     let tmp = path.join("manifest.json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    telefs_core::write_synced(&tmp, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(tmp, path.join("manifest.json")).map_err(|e| e.to_string())?;
     Ok(path)
 }
@@ -3259,7 +3259,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let mut imported_dialogs: Vec<_> = lock(&self.imported_chats).keys().copied().collect();
         imported_dialogs.extend(rec.folder_channels.values().map(|route| route.dialog_id));
         storage.configure_dialog_views(&imported_dialogs);
-        if !root.join("catalog.db").exists() {
+        // A power loss can keep the name of a catalog and lose its contents. An empty file holds
+        // no drive: leaving it would open an empty one and never recover the real one.
+        let catalog = root.join("catalog.db");
+        if std::fs::metadata(&catalog).is_ok_and(|file| file.len() == 0) {
+            std::fs::remove_file(&catalog).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+        }
+        if !catalog.exists() {
             let has_local_state = root.exists()
                 && std::fs::read_dir(&root)
                     .map_err(|e| err(ErrorCode::Internal, e.to_string()))?

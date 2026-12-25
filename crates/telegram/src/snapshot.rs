@@ -567,7 +567,7 @@ impl<T: Transport> SnapshotStore<T> {
     }
 
     fn write_and_verify(dest: &Path, bytes: &[u8]) -> Result<u32, SnapshotError> {
-        std::fs::write(dest, bytes)?;
+        telefs_core::write_synced(dest, bytes)?;
         match verify_catalog(dest) {
             Ok(v) => Ok(v),
             Err(e) => {

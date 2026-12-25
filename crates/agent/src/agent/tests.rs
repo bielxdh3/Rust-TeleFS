@@ -988,6 +988,19 @@ async fn a_mount_that_cannot_install_the_recovered_catalog_keeps_the_saved_route
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_mount_recovers_a_catalog_left_empty_by_a_power_loss() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+
+    let volume = fx.drive.run.lock().await.volume.clone().unwrap();
+    assert!(volume.list("/").unwrap().iter().any(|n| n.name == "kept"));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloading() {
     let fx = routed_since_the_snapshot().await;
     let root = fx.agent.paths.drive_dir("d1").join("vol");

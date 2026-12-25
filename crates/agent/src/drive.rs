@@ -75,7 +75,7 @@ pub fn save_drives(path: &Path, drives: &[DriveRecord]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    telefs_core::write_synced(&tmp, &json).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -297,7 +297,7 @@ impl KeyStore for FileKeyStore {
             std::fs::create_dir_all(d)?;
         }
         let tmp = self.0.with_extension("tmp");
-        std::fs::write(&tmp, blob)?;
+        telefs_core::write_synced(&tmp, blob)?;
         std::fs::rename(&tmp, &self.0)?;
         Ok(())
     }

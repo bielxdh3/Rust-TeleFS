@@ -13,3 +13,5 @@ pub mod queue;
 pub mod storage;
 mod stream;
 pub mod volume;
+
+pub use fsio::write_synced;
