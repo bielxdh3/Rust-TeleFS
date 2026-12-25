@@ -67,7 +67,8 @@ jobs:
           out=android/app/build/outputs/apk
           for type in debug minified; do
             gradle -p android "-PtestBuildType=$type" "assemble${type^}" "assemble${type^}AndroidTest"
-            install -D -t "smoke/$type" "$out/$type/app-arm64-v8a-$type.apk" "$out/androidTest/$type/app-$type-androidTest.apk"
+            install -D -t "smoke/$type" "$out/$type/app-arm64-v8a-$type.apk" \
+              "$out/$type/app-armeabi-v7a-$type.apk" "$out/androidTest/$type/app-$type-androidTest.apk"
           done
       - name: Check the APKs and report their sizes
         run: |
