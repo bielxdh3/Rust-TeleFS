@@ -63,7 +63,7 @@ impl<S: RemoteStorage> Drive<S> {
         self.set_paused(id, publication_id, true)
     }
 
-    /// Also retries a paused upload that had failed. `false` as in [`Drive::pause_upload`].
+    /// Also retries an upload that had failed. `false` as in [`Drive::pause_upload`].
     pub fn resume_upload(&self, id: NodeId, publication_id: [u8; 16]) -> Result<bool> {
         self.set_paused(id, publication_id, false)
     }

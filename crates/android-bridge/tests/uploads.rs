@@ -10,6 +10,7 @@ use telefs_android_bridge::runtime::Cancellation;
 use telefs_android_bridge::uploads::{Upload, UploadState};
 use telefs_core::catalog::{NodeId, ROOT_ID};
 use telefs_core::volume::{Volume, VolumeConfig};
+use telefs_telegram::error::TgError;
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
 use tokio_util::sync::CancellationToken;
@@ -226,4 +227,33 @@ async fn only_unverified_data_can_be_resolved() {
         );
     }
     assert_eq!(only(&fx.drive).state, UploadState::Queued);
+}
+
+#[tokio::test]
+async fn a_failed_upload_is_resumed_and_completes() {
+    let fx = fx_with(config());
+    let id = queued_file(&fx).await;
+    let publication = only(&fx.drive).publication_id;
+    fx.fake
+        .fail_next("send_document", 1, TgError::rpc(400, "MEDIA_INVALID", None));
+
+    fx.volume.run_uploads(1).await.unwrap();
+    assert_eq!(only(&fx.drive).state, UploadState::Failed);
+
+    assert!(!fx.drive.resume_upload(id, [0; 16]).unwrap());
+    assert!(fx.drive.resume_upload(id, publication).unwrap());
+    assert_eq!(only(&fx.drive).state, UploadState::Queued);
+    fx.volume.run_uploads(1).await.unwrap();
+    assert_eq!(only(&fx.drive).state, UploadState::Confirmed);
+}
+
+#[tokio::test]
+async fn a_cancelled_upload_cannot_be_resumed() {
+    let fx = fx_with(config());
+    let id = queued_file(&fx).await;
+    let publication = only(&fx.drive).publication_id;
+    assert!(fx.drive.cancel_upload(id, publication).unwrap());
+
+    assert!(!fx.drive.resume_upload(id, publication).unwrap());
+    assert!(fx.drive.uploads(0).unwrap().is_empty());
 }
