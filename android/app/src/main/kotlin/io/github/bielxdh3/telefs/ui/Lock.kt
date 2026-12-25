@@ -1,11 +1,14 @@
 package io.github.bielxdh3.telefs.ui
 
 import android.app.Activity
+import android.content.Context
 import android.hardware.biometrics.BiometricManager.Authenticators
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.CancellationSignal
 import android.view.WindowManager
+import android.widget.Toast
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -19,25 +22,33 @@ import io.github.bielxdh3.telefs.R
 typealias Ask = (title: String, done: (Boolean) -> Unit) -> (() -> Unit)
 
 /**
- * The system's own prompt: fingerprint or face, else the phone's PIN, pattern or password. The app
- * keeps no secret of its own.
+ * The system's own prompt on Android 11 and later: fingerprint or face, else the phone's PIN, pattern
+ * or password. The app keeps no secret of its own. Older versions are asked by the activity.
  */
+@RequiresApi(Build.VERSION_CODES.R)
 fun Activity.authenticate(title: String, done: (Boolean) -> Unit): () -> Unit {
-    val builder = BiometricPrompt.Builder(this).setTitle(title)
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        builder.setAllowedAuthenticators(Authenticators.BIOMETRIC_WEAK or Authenticators.DEVICE_CREDENTIAL)
-    } else {
-        // Android 10 has no setAllowedAuthenticators; this is its way to offer the screen lock.
-        @Suppress("DEPRECATION")
-        builder.setDeviceCredentialAllowed(true)
-    }
+    val prompt = BiometricPrompt.Builder(this)
+        .setTitle(title)
+        .setAllowedAuthenticators(Authenticators.BIOMETRIC_WEAK or Authenticators.DEVICE_CREDENTIAL)
+        .build()
     val cancel = CancellationSignal()
-    builder.build().authenticate(cancel, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+    prompt.authenticate(cancel, mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
         override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) = done(true)
 
-        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) = done(false)
+        override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+            showPromptError(errorCode, errString)
+            done(false)
+        }
     })
     return cancel::cancel
+}
+
+/** Says why the prompt gave up, in the system's words, unless it was simply closed. */
+fun Context.showPromptError(errorCode: Int, message: CharSequence) {
+    if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED ||
+        errorCode == BiometricPrompt.BIOMETRIC_ERROR_CANCELED
+    ) return
+    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 }
 
 /**
