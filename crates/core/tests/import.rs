@@ -379,8 +379,15 @@ async fn an_import_that_dies_with_the_process_leaves_nothing_published_and_nothi
     let _ = task.await;
     fx.storage.open_gate(Op::Put);
     fx.reopen();
-    let node = fx.vol.stat("/x.bin").unwrap();
-    assert_eq!((node.size, node.version), (0, 0), "nothing was published");
+    // repro: the retry a user would make, with nothing replaced
+    let listed = fx.vol.stat("/x.bin").map(|n| (n.size, n.version));
+    let retry = fx
+        .vol
+        .import_file(&src, "/x.bin", &ImportOptions::default())
+        .await
+        .map(|r| r.bytes)
+        .map_err(|e| e.kind());
+    panic!("after reopen: listed {listed:?}, retry {retry:?}");
     // the journal reconciles whatever the remote accepted, then everything is deleted
     for _ in 0..3 {
         fx.vol.process_deletions(100).await.unwrap();
