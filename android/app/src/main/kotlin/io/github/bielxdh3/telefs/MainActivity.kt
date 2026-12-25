@@ -102,7 +102,10 @@ class MainActivity : ComponentActivity() {
                 viewModel.model.saving(file.id) { throw IOException("No app can create documents") }
             }
         }
-        viewModel.model.onShareReady = { sendCopy(this, it) }
+        // The share sheet names the file, so a copy that is ready after the app locked goes nowhere.
+        viewModel.model.onShareReady = {
+            if (lock.locked) it.parentFile?.deleteRecursively() else sendCopy(this, it)
+        }
         val app = applicationContext
         viewModel.model.onShare = { file ->
             viewModel.model.sharing(file) { shareCopy(app, file.id, file.name) }
