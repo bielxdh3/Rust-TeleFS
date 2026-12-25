@@ -226,6 +226,22 @@ class AppModelTest {
         assertEquals(0L, again.sent)
     }
 
+    // The service confirms the file while the question is still on the screen.
+    @Test
+    fun aFileThatFinishedBeforeTheYesIsNotSaidToBeCancelled() {
+        signIn()
+        model.addUpload()
+        model.askCancel(upload().id)
+        while (fake.uploads().single().state != UploadState.CONFIRMED) fake.step()
+
+        model.confirmCancel()
+
+        assertNull(state.cancelled)
+        assertEquals(UploadStatus.Done, upload().status)
+        model.sendAgain()
+        assertEquals(1, fake.uploads().size)
+    }
+
     @Test
     fun signingOutForgetsTheCancelledUpload() {
         signIn()

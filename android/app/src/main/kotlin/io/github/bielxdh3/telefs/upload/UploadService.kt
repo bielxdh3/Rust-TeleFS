@@ -137,14 +137,12 @@ class UploadService : Service() {
         )
 
     private fun progress(notice: Notice, running: Boolean): Notification {
-        // The invented queue sends nothing, and its notification has to say so.
-        val demo = UploadHost.executor is FakeUploadExecutor
         val title = when (notice.phase) {
             Phase.Sending -> R.string.upload_sending
             Phase.Paused -> R.string.upload_paused
             Phase.Waiting -> R.string.upload_waiting
             Phase.Failed -> R.string.upload_failed
-            Phase.Done -> if (demo) R.string.demo_nothing_sent else R.string.upload_done
+            Phase.Done -> if (demo()) R.string.demo_nothing_sent else R.string.upload_done
         }
         // The same part arithmetic as the Uploads screen.
         val current = notice.current?.let { Upload(0, it.name, null, it.size, it.sent) }
@@ -159,14 +157,30 @@ class UploadService : Service() {
         } else {
             val parts = MainActivity.localized(this).resources
                 .getQuantityString(R.plurals.parts, current.parts, current.partsSent, current.parts)
-            listOfNotNull(name?.let { text(title) }, text(R.string.percent, current.percent), parts).joinToString(" · ")
+            listOf(text(R.string.percent, current.percent), parts).joinToString(" · ")
         }
+        val percent = current?.percent ?: notice.percent
+        if (name == null) return progress(notice, running, text(title), detail, percent).build()
+        // What a locked phone shows when Android is set to hide sensitive content: no file name.
+        return progress(notice, running, name, "${text(title)} · $detail", percent)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setPublicVersion(progress(notice, running, text(title), detail, percent).build())
+            .build()
+    }
+
+    private fun progress(
+        notice: Notice,
+        running: Boolean,
+        title: String,
+        detail: String,
+        percent: Int,
+    ): Notification.Builder {
         val builder = builder()
-            .setContentTitle(name ?: text(title))
+            .setContentTitle(title)
             .setContentText(detail)
-            .setProgress(100, current?.percent ?: notice.percent, false)
+            .setProgress(100, percent, false)
             .setOngoing(running)
-        if (demo) builder.setSubText(text(R.string.demo_nothing_sent))
+            .markDemo()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }
@@ -176,7 +190,14 @@ class UploadService : Service() {
             Phase.Waiting, Phase.Failed -> builder.addAction(button(RETRY, R.string.upload_retry))
             Phase.Done -> {}
         }
-        return builder.build()
+        return builder
+    }
+
+    /** The invented queue sends nothing, and every notification of it has to say so. */
+    private fun demo() = UploadHost.executor is FakeUploadExecutor
+
+    private fun Notification.Builder.markDemo() = apply {
+        if (demo()) setSubText(text(R.string.demo_nothing_sent))
     }
 
     private fun button(action: String, label: Int): Notification.Action {
@@ -188,7 +209,7 @@ class UploadService : Service() {
 
     /** The system or an error ended the sending: only the app can start it again. */
     private fun stopped(unsent: Boolean = false) {
-        val builder = builder().setContentTitle(text(R.string.upload_stopped)).setAutoCancel(true)
+        val builder = builder().setContentTitle(text(R.string.upload_stopped)).setAutoCancel(true).markDemo()
         if (unsent) {
             val warning = text(R.string.upload_stopped_unsent)
             builder.setContentText(warning).setStyle(Notification.BigTextStyle().bigText(warning))

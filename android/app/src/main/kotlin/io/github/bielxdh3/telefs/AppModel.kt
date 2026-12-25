@@ -572,24 +572,40 @@ class AppModel(
         val upload = state.cancelling
         // shortcut: only the fake can queue a file again by name and size; offer it for the bridge
         // once it can reopen the source.
-        set(state.copy(cancelId = null, cancelled = upload.takeIf { executor is FakeUploadExecutor }))
-        cancel(listOfNotNull(upload))
+        set(state.copy(cancelId = null, cancelled = null))
+        if (upload == null) return
+        val drive = state.drive
+        cancel(listOf(upload)) {
+            // Signed out, on another drive or its folder deleted while the executor was at work.
+            val there = state.screen == Screen.Main && state.drive == drive &&
+                (upload.folder == null || state.entries.any { it.id == upload.folder })
+            if (there && executor is FakeUploadExecutor) set(state.copy(cancelled = upload))
+        }
     }
 
-    private fun cancel(uploads: List<Upload>) {
+    /** [removed] runs only if every one is gone: the executor keeps what has finished meanwhile. */
+    private fun cancel(uploads: List<Upload>, removed: () -> Unit = {}) {
         if (uploads.isEmpty()) return
         val ids = uploads.map { it.id }.toSet()
-        cancelJobs { it.id.toInt() in ids }
+        cancelJobs(removed) { it.id.toInt() in ids }
     }
 
     /** Chosen from what the executor holds: the screen's list may be a step behind it. */
-    private fun cancelJobs(which: (Queued) -> Boolean) = queue(
-        {
-            val jobs = executor.uploads().filter { it.state != UploadState.CONFIRMED && which(it) }
-            jobs.forEach(executor::cancel)
-            jobs.isNotEmpty()
-        },
-    ) { onUploadAction(false) }
+    private fun cancelJobs(removed: () -> Unit = {}, which: (Queued) -> Boolean) {
+        var gone = false
+        queue(
+            {
+                val jobs = executor.uploads().filter { it.state != UploadState.CONFIRMED && which(it) }
+                jobs.forEach(executor::cancel)
+                val ids = jobs.map { it.id }.toSet()
+                gone = jobs.isNotEmpty() && executor.uploads().none { it.id in ids }
+                jobs.isNotEmpty()
+            },
+        ) {
+            if (gone) removed()
+            onUploadAction(false)
+        }
+    }
 
     /** Demo: the app can no longer read the file it is sending, or the next one if none is queued. */
     fun loseAccess() {

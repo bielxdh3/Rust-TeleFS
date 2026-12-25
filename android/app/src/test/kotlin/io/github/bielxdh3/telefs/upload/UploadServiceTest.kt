@@ -260,6 +260,34 @@ class UploadServiceTest {
     }
 
     @Test
+    fun theStoppedNotificationOfTheDemoSaysThatNothingWasSent() {
+        executor.add("a.mp4", 100)
+        val refused = create().get()
+        shadowOf(refused).setThrowInStartForeground(ForegroundServiceStartNotAllowedException("time is up"))
+
+        refused.command()
+
+        val stopped = notification(STOPPED)!!
+        assertEquals("Demo: nothing was sent", stopped.extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString())
+    }
+
+    @Test
+    fun aLockScreenThatHidesContentGetsAVersionWithoutTheFileName() {
+        executor.add("a.mp4", 100)
+        val service = create().get()
+
+        service.command()
+
+        val shown = notification(PROGRESS)!!
+        assertEquals(Notification.VISIBILITY_PRIVATE, shown.visibility)
+        val public = shown.publicVersion!!
+        assertEquals("Uploading", public.title)
+        assertEquals("0% · 0 of 1 part", public.text)
+        assertEquals("Demo: nothing was sent", public.extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString())
+        assertEquals(listOf("Pause"), public.buttons)
+    }
+
+    @Test
     fun aDestroyedServiceSendsNoMore() {
         executor.add("a.mp4", 100)
         val controller = create()
