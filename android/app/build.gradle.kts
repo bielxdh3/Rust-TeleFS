@@ -32,6 +32,7 @@ android {
         // No signingConfig: the release APKs come out unsigned.
         release {
             isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (smoke) proguardFile("proguard-smoke.pro")
         }
