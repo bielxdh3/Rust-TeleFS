@@ -35,5 +35,15 @@
             android:name=".upload.UploadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <!-- Copies being shared: only cache/shared, only to whom the app hands a read grant. -->
+        <provider
+            android:name=".ShareProvider"
+            android:authorities="${applicationId}.share"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/share_paths" />
+        </provider>
     </application>
 </manifest>

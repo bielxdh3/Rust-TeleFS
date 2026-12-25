@@ -151,9 +151,15 @@ fun FileScreen(model: AppModel, state: AppState) {
             Preview(file)
             state.fileNote?.let {
                 Text(
-                    stringResource(if (it == FileNote.Shared) R.string.note_shared else R.string.note_downloaded),
+                    stringResource(
+                        when (it) {
+                            FileNote.Downloaded -> R.string.note_downloaded
+                            FileNote.SaveFailed -> R.string.note_save_failed
+                            FileNote.ShareFailed -> R.string.note_share_failed
+                        },
+                    ),
                     Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                    color = muted,
+                    color = if (it == FileNote.Downloaded) muted else MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
