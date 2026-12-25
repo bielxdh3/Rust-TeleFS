@@ -3,6 +3,7 @@ package io.github.bielxdh3.telefs;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.os.Bundle;
+import dalvik.system.BaseDexClassLoader;
 import uniffi.telefs_android_bridge.BridgeException;
 import uniffi.telefs_android_bridge.Telefs_android_bridgeKt;
 
@@ -26,7 +27,11 @@ public class Smoke extends Instrumentation {
             check(version.matches("\\d+\\.\\d+\\.\\d+.*"), "bad version: " + version);
             String error = errorCode();
             check("not_found".equals(error), "bad error code: " + error);
-            results.putString("stream", "OK bridgeVersion=" + version + " error=" + error + "\n");
+            results.putString("stream", "OK bridgeVersion=" + version + " error=" + error + "\n"
+                    // Which ABI this run really covered.
+                    + "is64Bit=" + android.os.Process.is64Bit() + " library="
+                    + ((BaseDexClassLoader) getTargetContext().getClassLoader())
+                            .findLibrary("telefs_android_bridge") + "\n");
             code = Activity.RESULT_OK;
         } catch (Throwable failure) {
             results.putString("stream", "FAILED " + android.util.Log.getStackTraceString(failure));
