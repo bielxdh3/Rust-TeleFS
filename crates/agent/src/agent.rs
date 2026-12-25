@@ -37,7 +37,9 @@ use telefs_telegram::auth::{Auth, AuthError, AuthState};
 use telefs_telegram::channel::ChannelManager;
 use telefs_telegram::error::{TgError, classify};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
-use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore};
+use telefs_telegram::snapshot::{
+    Head, RemoteRouting, SnapshotError, SnapshotStore, install_catalog,
+};
 use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage, encode_dialog_ref};
 use telefs_telegram::sync_log::{SyncError, SyncLog};
 use telefs_telegram::transport::{ChannelRef, ChannelRoute, ChatDocument, DialogKind, Transport};
@@ -5016,42 +5018,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         tracing::info!("catalog of drive {id} restored from the remote snapshot");
         Ok(ResponseBody::Ack)
     }
-}
-
-/// Set the active catalog and its SQLite sidecars aside as `*.before-restore`, then move `staged`
-/// in as `catalog.db`. If any step fails, whatever was already moved is put back, so the active
-/// catalog stays in use (a missing catalog.db would make the next mount start an empty one).
-fn install_catalog(root: &std::path::Path, staged: &std::path::Path) -> std::io::Result<()> {
-    use std::path::PathBuf;
-    fn roll_back(moved: &[(PathBuf, PathBuf)]) {
-        for (from, to) in moved.iter().rev() {
-            if let Err(e) = std::fs::rename(to, from) {
-                tracing::error!(
-                    "could not move {} back to {}: {e}",
-                    to.display(),
-                    from.display()
-                );
-            }
-        }
-    }
-    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for ext in ["", "-wal", "-shm"] {
-        let from = root.join(format!("catalog.db{ext}"));
-        if !from.exists() {
-            continue;
-        }
-        let to = root.join(format!("catalog.db{ext}.before-restore"));
-        if let Err(e) = std::fs::rename(&from, &to) {
-            roll_back(&moved);
-            return Err(e);
-        }
-        moved.push((from, to));
-    }
-    if let Err(e) = std::fs::rename(staged, root.join("catalog.db")) {
-        roll_back(&moved);
-        return Err(e);
-    }
-    Ok(())
 }
 
 /// Paths of the nodes in `ids`, found by walking the tree (rare, user-driven action).

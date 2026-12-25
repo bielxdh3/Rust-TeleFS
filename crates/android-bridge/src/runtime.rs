@@ -30,6 +30,17 @@ where
     }
 }
 
+/// Like [`run`] for a synchronous caller, which may itself be on a Tokio thread.
+pub(crate) fn wait<T: Send>(operation: impl Future<Output = T> + Send) -> T {
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| RUNTIME.block_on(operation));
+        match waiting.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 /// Cancels the calls it was given to, and only those. Once cancelled it stays cancelled.
 #[derive(Clone, Default)]
 pub struct Cancellation(CancellationToken);

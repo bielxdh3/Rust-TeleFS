@@ -608,6 +608,42 @@ impl<T: Transport> SnapshotStore<T> {
     }
 }
 
+/// Set the active catalog and its SQLite sidecars aside as `*.before-restore`, then move `staged`
+/// in as `catalog.db`. If any step fails, whatever was already moved is put back, so the active
+/// catalog stays in use (a missing catalog.db would make the next mount start an empty one).
+pub fn install_catalog(root: &std::path::Path, staged: &std::path::Path) -> std::io::Result<()> {
+    use std::path::PathBuf;
+    fn roll_back(moved: &[(PathBuf, PathBuf)]) {
+        for (from, to) in moved.iter().rev() {
+            if let Err(e) = std::fs::rename(to, from) {
+                tracing::error!(
+                    "could not move {} back to {}: {e}",
+                    to.display(),
+                    from.display()
+                );
+            }
+        }
+    }
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for ext in ["", "-wal", "-shm"] {
+        let from = root.join(format!("catalog.db{ext}"));
+        if !from.exists() {
+            continue;
+        }
+        let to = root.join(format!("catalog.db{ext}.before-restore"));
+        if let Err(e) = std::fs::rename(&from, &to) {
+            roll_back(&moved);
+            return Err(e);
+        }
+        moved.push((from, to));
+    }
+    if let Err(e) = std::fs::rename(staged, root.join("catalog.db")) {
+        roll_back(&moved);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Open the file read-only and return its schema version (the newest `schema_migrations` row).
 pub fn verify_catalog(path: &Path) -> Result<u32, SnapshotError> {
     let bad = |e: rusqlite::Error| SnapshotError::BadCatalog(e.to_string());
