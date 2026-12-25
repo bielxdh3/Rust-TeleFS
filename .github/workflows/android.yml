@@ -38,38 +38,10 @@ jobs:
       - name: Install the NDK
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null'
       # API 29 (Android 10) is the oldest supported version.
-      - name: Build the bridge for both ABIs
-        env:
-          CARGO_PROFILE_RELEASE_STRIP: "true"
-        run: |
-          bin="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$bin/aarch64-linux-android29-clang"
-          export CC_aarch64_linux_android="$bin/aarch64-linux-android29-clang"
-          export AR_aarch64_linux_android="$bin/llvm-ar"
-          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$bin/armv7a-linux-androideabi29-clang"
-          export CC_armv7_linux_androideabi="$bin/armv7a-linux-androideabi29-clang"
-          export AR_armv7_linux_androideabi="$bin/llvm-ar"
-          cargo build --release --locked -p telefs-android-bridge --target aarch64-linux-android --target armv7-linux-androideabi
-          for pair in aarch64-linux-android:arm64-v8a armv7-linux-androideabi:armeabi-v7a; do
-            install -D "target/${pair%:*}/release/libtelefs_android_bridge.so" \
-              "android/app/build/rustJniLibs/${pair#*:}/libtelefs_android_bridge.so"
-          done
-      # From an unstripped host build, which the unit tests also load.
-      - name: Generate the Kotlin bindings
-        run: |
-          cargo build --locked -p telefs-android-bridge
-          cargo run --locked -p telefs-android-bridge --features bindgen --bin uniffi-bindgen -- generate target/debug/libtelefs_android_bridge.so --language kotlin --no-format --out-dir android/app/build/generated/uniffi
+      - name: Build the bridge and its Kotlin bindings
+        run: bash android/build-bridge.sh
       - name: Test and assemble
         run: gradle -p android testDebugUnitTest lintRelease assembleRelease
-      # Debug-signed, for the instrumented smoke test on a real device; no release key involved.
-      - name: Assemble the smoke test APKs
-        run: |
-          out=android/app/build/outputs/apk
-          for type in debug minified; do
-            gradle -p android "-PtestBuildType=$type" "assemble${type^}" "assemble${type^}AndroidTest"
-            install -D -t "smoke/$type" "$out/$type/app-arm64-v8a-$type.apk" \
-              "$out/$type/app-armeabi-v7a-$type.apk" "$out/androidTest/$type/app-$type-androidTest.apk"
-          done
       - name: Check the APKs and report their sizes
         run: |
           out=android/app/build/outputs/apk/release
@@ -84,6 +56,21 @@ jobs:
             android/app/build/outputs/mapping/release/mapping.txt
           if-no-files-found: error
           retention-days: 14
+      # Debug-signed, for the instrumented smoke test on a real device; no release key involved.
+      # After the release APKs are checked and uploaded: this rebuilds the bridge with test exports.
+      - name: Assemble the smoke test APKs
+        run: |
+          bash android/build-bridge.sh smoke
+          # Shows that the symbol check of check-apks.sh can see these exports.
+          "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" --dyn-syms -W \
+            android/app/build/rustJniLibs/arm64-v8a/libtelefs_android_bridge.so > smoke-symbols.txt
+          grep -q '_fn_func_probe_error' smoke-symbols.txt
+          out=android/app/build/outputs/apk
+          for type in debug minified; do
+            gradle -p android -Psmoke "-PtestBuildType=$type" "assemble${type^}" "assemble${type^}AndroidTest"
+            install -D -t "smoke/$type" "$out/$type/app-arm64-v8a-$type.apk" \
+              "$out/$type/app-armeabi-v7a-$type.apk" "$out/androidTest/$type/app-$type-androidTest.apk"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: TeleFS-android-${{ github.sha }}-smoke

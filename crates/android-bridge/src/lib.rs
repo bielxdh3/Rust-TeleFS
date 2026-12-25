@@ -8,5 +8,7 @@ pub mod facade;
 pub mod ffi;
 pub mod login;
 pub mod runtime;
+#[cfg(feature = "smoke")]
+pub mod smoke;
 
 uniffi::setup_scaffolding!();

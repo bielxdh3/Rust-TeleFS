@@ -35,9 +35,16 @@ for abi in armeabi-v7a arm64-v8a; do
     || fail "$abi: the bindings are not in the DEX"
 
   "$tools/zipalign" -c -P 16 4 "$apk" || fail "$abi: not aligned for 16 KB pages"
+  unzip -q "$apk" 'lib/*' -d "$work"
+  # A release library has no export of the smoke test. bridge_version shows the symbols were read.
+  symbols="$("$readelf" --dyn-syms -W "$work/lib/$abi/libtelefs_android_bridge.so")"
+  grep -q '_fn_func_bridge_version' <<< "$symbols" || fail "$abi: cannot read the bridge's exports"
+  if grep -E '_(fn|checksum)_func_(probe_error|smoke_)' <<< "$symbols"; then
+    fail "$abi: the library exports test functions"
+  fi
+
   # 16 KB pages only exist on 64-bit devices; the libraries themselves must be linked for them.
   if [ "$abi" = arm64-v8a ]; then
-    unzip -q "$apk" 'lib/*' -d "$work"
     for so in "$work/lib/$abi"/*.so; do
       "$readelf" -lW "$so" | awk '$1 == "LOAD" && strtonum($NF) < 16384 { bad = 1 } END { exit bad }' \
         || fail "$abi: ${so##*/} has a segment aligned below 16 KB"

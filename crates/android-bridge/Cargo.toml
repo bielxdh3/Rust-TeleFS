@@ -13,6 +13,8 @@ crate-type = ["cdylib", "lib"]
 [features]
 # Only for the binary that writes the Kotlin bindings; the app's library does not need it.
 bindgen = ["uniffi/cli"]
+# Exports for the on-device smoke test, over in-memory fakes. Never on in a release library.
+smoke = []
 
 [[bin]]
 name = "uniffi-bindgen"

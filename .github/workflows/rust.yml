@@ -27,11 +27,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p telefs-android-bridge --all-targets --features smoke -- -D warnings
       # The telefs-fs integration tests mount a directory through telefs-fs-host and skip silently without WinFsp.
       - name: Install WinFsp
         run: choco install winfsp -y --no-progress
       # Test temp files go to the runner's work drive (D:), never C:.
       - run: cargo test --workspace
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+      - run: cargo test -p telefs-android-bridge --features smoke --test smoke
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
@@ -71,6 +76,9 @@ jobs:
           for name in 'class Drive' 'class OpenFile' 'class Cancellation' 'class BridgeException' 'fun `bridgeVersion`' 'suspend fun `readAt`' 'fun `closeFile`'; do
             grep -qF "$name" "$kotlin" || { echo "missing from the bindings: $name"; exit 1; }
           done
+          if grep -E 'probeError|smokeDrive|smokeLogin' "$kotlin"; then
+            echo "test exports in the default bindings"; exit 1
+          fi
 
   deny:
     runs-on: ubuntu-latest

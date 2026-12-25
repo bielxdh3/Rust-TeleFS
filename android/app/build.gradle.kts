@@ -6,6 +6,10 @@ plugins {
 val rustJniLibs = layout.buildDirectory.dir("rustJniLibs").get().asFile
 val uniffiKotlin = layout.buildDirectory.dir("generated/uniffi").get().asFile
 
+// -Psmoke adds the on-device smoke test's calls; the libraries and bindings must then have been
+// built with the bridge's `smoke` feature (android/build-bridge.sh smoke). Never set for a release.
+val smoke = providers.gradleProperty("smoke").isPresent
+
 android {
     namespace = "io.github.bielxdh3.telefs"
     compileSdk = 36
@@ -29,6 +33,7 @@ android {
         release {
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            if (smoke) proguardFile("proguard-smoke.pro")
         }
         // The release build with the debug key, so that it can be installed for testing.
         create("minified") {
@@ -56,6 +61,7 @@ androidComponents {
     onVariants { variant ->
         variant.sources.jniLibs?.addStaticSourceDirectory(rustJniLibs.path)
         variant.sources.kotlin?.addStaticSourceDirectory(uniffiKotlin.path)
+        if (smoke) variant.sources.kotlin?.addStaticSourceDirectory(file("src/smoke/kotlin").path)
     }
 }
 

@@ -4,12 +4,11 @@ import android.app.Activity;
 import android.app.Instrumentation;
 import android.os.Bundle;
 import dalvik.system.BaseDexClassLoader;
-import uniffi.telefs_android_bridge.BridgeException;
-import uniffi.telefs_android_bridge.Telefs_android_bridgeKt;
 
 /**
  * Loads the Rust library on a device and calls it. Java and no test library on purpose: the test
  * APK shares the app's classes, so anything R8 removed from the minified app would break a runner.
+ * The calls themselves are in {@code src/smoke}; build with -Psmoke.
  */
 public class Smoke extends Instrumentation {
     @Override
@@ -23,11 +22,8 @@ public class Smoke extends Instrumentation {
         Bundle results = new Bundle();
         int code = Activity.RESULT_CANCELED;
         try {
-            String version = Telefs_android_bridgeKt.bridgeVersion();
-            check(version.matches("\\d+\\.\\d+\\.\\d+.*"), "bad version: " + version);
-            String error = errorCode();
-            check("not_found".equals(error), "bad error code: " + error);
-            results.putString("stream", "OK bridgeVersion=" + version + " error=" + error + "\n"
+            String summary = SmokeRun.run(getTargetContext().getCacheDir());
+            results.putString("stream", summary + "\n"
                     // Which ABI this run really covered.
                     + "is64Bit=" + android.os.Process.is64Bit() + " library="
                     + ((BaseDexClassLoader) getTargetContext().getClassLoader())
@@ -37,20 +33,5 @@ public class Smoke extends Instrumentation {
             results.putString("stream", "FAILED " + android.util.Log.getStackTraceString(failure));
         }
         finish(code, results);
-    }
-
-    private static String errorCode() {
-        try {
-            Telefs_android_bridgeKt.probeError();
-        } catch (BridgeException failure) {
-            return ((BridgeException.Failed) failure).getCode();
-        }
-        return "no error";
-    }
-
-    private static void check(boolean ok, String message) {
-        if (!ok) {
-            throw new AssertionError(message);
-        }
     }
 }
