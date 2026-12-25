@@ -10,7 +10,7 @@
 
 ### Run on a real phone
 
-On a Fossibot F101 Pro, the instrumented smoke test passed in the debug and minified (R8) builds, each as `arm64-v8a` and as `armeabi-v7a`. It loads the Rust library and calls records, enums, byte arrays, objects, errors and suspend functions across the Kotlin bindings: create a folder and file, write, truncate, sync, close, read, cancel a read, delete, and sign in against a fake Telegram. The drive's remote side is memory.
+On a Fossibot F101 Pro, the instrumented smoke test, built from commit `9bcd976`, passed in the debug and minified (R8) builds, each as `arm64-v8a` and as `armeabi-v7a`. It loads the Rust library and calls records, enums, byte arrays, objects, errors and suspend functions across the Kotlin bindings: create a folder and file, write, truncate, sync, close, read, cancel a read, delete, and sign in against a fake Telegram. The drive's remote side is memory. Later changes to the bridge and core have not been rerun on the phone. The Compose screens, over their invented data, were also driven and captured on the same phone.
 
 Not run on the phone by that test: folder deletion with contents, the upload list and controls, QR sign-in and the session check. Nothing has been run against a real Telegram account through the app, on an API 29 device or emulator, or on a Galaxy A02. The unsigned release APKs have not been installed.
 
