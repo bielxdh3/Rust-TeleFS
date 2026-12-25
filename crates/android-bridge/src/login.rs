@@ -2,19 +2,27 @@
 //!
 //! The state machine is [`Auth`]; this adds what the app needs around it. Where the session is
 //! kept is the caller's [`SecretStore`].
+//!
+//! As on the PC, steps run one at a time and a new one first stops a QR code that is waiting.
 
-use crate::error::{BridgeError, ErrorCode};
-use crate::runtime::Cancellation;
-use std::sync::Arc;
-use telefs_telegram::auth::{Auth, AuthState, Clock};
+use crate::error::BridgeError;
+use crate::runtime::{Cancellation, run};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use telefs_telegram::auth::{Auth, AuthError, AuthState, Clock};
 use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::transport::Transport;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, BridgeError>;
 
 pub struct Login<T> {
     auth: Arc<Auth<T>>,
+    /// Held by the step that is running.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// Stops the latest QR code.
+    qr: Mutex<CancellationToken>,
 }
 
 impl<T: Transport> Login<T> {
@@ -26,6 +34,8 @@ impl<T: Transport> Login<T> {
     ) -> Self {
         Self {
             auth: Arc::new(Auth::new(transport, creds, secrets, clock)),
+            turn: Arc::default(),
+            qr: Mutex::default(),
         }
     }
 
@@ -37,23 +47,68 @@ impl<T: Transport> Login<T> {
         self.auth.subscribe()
     }
 
-    pub async fn check(&self, _cancel: &Cancellation) -> Result<AuthState> {
-        Err(ErrorCode::WrongState.into())
+    /// Ask the server whether the stored session still signs in.
+    pub async fn check(&self, cancel: &Cancellation) -> Result<AuthState> {
+        let auth = self.auth.clone();
+        self.step(cancel, async move { auth.check().await }).await
     }
 
-    pub async fn request_code(&self, _phone: String, _cancel: &Cancellation) -> Result<()> {
-        Err(ErrorCode::WrongState.into())
+    pub async fn request_code(&self, phone: String, cancel: &Cancellation) -> Result<()> {
+        let auth = self.auth.clone();
+        self.step(cancel, async move { auth.request_code(&phone).await })
+            .await
     }
 
-    pub async fn submit_code(&self, _code: String, _cancel: &Cancellation) -> Result<AuthState> {
-        Err(ErrorCode::WrongState.into())
+    pub async fn submit_code(&self, code: String, cancel: &Cancellation) -> Result<AuthState> {
+        let auth = self.auth.clone();
+        self.step(cancel, async move { auth.submit_code(&code).await })
+            .await
     }
 
-    pub async fn submit_password(&self, _password: String, _cancel: &Cancellation) -> Result<()> {
-        Err(ErrorCode::WrongState.into())
+    pub async fn submit_password(&self, password: String, cancel: &Cancellation) -> Result<()> {
+        let auth = self.auth.clone();
+        self.step(cancel, async move { auth.submit_password(&password).await })
+            .await
     }
 
-    pub async fn run_qr(&self, _cancel: &Cancellation) -> Result<()> {
-        Err(ErrorCode::WrongState.into())
+    /// Show QR codes until one is scanned: signed in, or the state asks for the 2FA password.
+    pub async fn run_qr(&self, cancel: &Cancellation) -> Result<()> {
+        let token = cancel.token().child_token();
+        std::mem::replace(&mut *self.qr(), token.clone()).cancel();
+        let (auth, turn) = (self.auth.clone(), self.turn.clone());
+        run(async move {
+            // Stopped while still waiting: the state now belongs to the step that stopped it.
+            let _turn = tokio::select! {
+                biased;
+                () = token.cancelled() => return Err(AuthError::Cancelled),
+                turn = turn.lock() => turn,
+            };
+            auth.run_qr(&token).await
+        })
+        .await
+    }
+
+    async fn step<R: Send + 'static>(
+        &self,
+        cancel: &Cancellation,
+        action: impl Future<Output = std::result::Result<R, AuthError>> + Send + 'static,
+    ) -> Result<R> {
+        self.qr().cancel();
+        let (turn, token) = (self.turn.clone(), cancel.token());
+        run(async move {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => Err(AuthError::Cancelled),
+                result = async {
+                    let _turn = turn.lock().await;
+                    action.await
+                } => result,
+            }
+        })
+        .await
+    }
+
+    fn qr(&self) -> MutexGuard<'_, CancellationToken> {
+        self.qr.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

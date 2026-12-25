@@ -3,7 +3,6 @@
 use crate::error::{BridgeError, ErrorCode};
 use std::future::Future;
 use std::sync::LazyLock;
-use telefs_core::error::CoreError;
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::sync::CancellationToken;
 
@@ -17,10 +16,13 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
         .expect("the bridge runtime starts")
 });
 
-/// Run a core operation on the bridge's runtime and wait for it from any executor.
-pub(crate) async fn run<T: Send + 'static>(
-    operation: impl Future<Output = Result<T, CoreError>> + Send + 'static,
-) -> Result<T, BridgeError> {
+/// Run a core or Telegram operation on the bridge's runtime and wait for it from any executor.
+pub(crate) async fn run<T: Send + 'static, E: Send + 'static>(
+    operation: impl Future<Output = Result<T, E>> + Send + 'static,
+) -> Result<T, BridgeError>
+where
+    BridgeError: From<E>,
+{
     match RUNTIME.spawn(operation).await {
         Ok(result) => Ok(result?),
         Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
