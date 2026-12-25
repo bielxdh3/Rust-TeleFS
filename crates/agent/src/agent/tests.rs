@@ -839,6 +839,18 @@ async fn a_catalog_restore_that_could_not_save_its_routes_is_not_left_to_be_appl
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_failed_catalog_install_never_shows_the_routes_of_the_snapshot() {
+    let fx = routed_since_the_snapshot().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    std::fs::create_dir_all(root.join("catalog.db.before-restore").join("in the way")).unwrap();
+    let query = query_before_install(&fx, || ());
+
+    assert!(fx.agent.restore_catalog("d1").await.is_err());
+
+    assert_no_routes_seen(&query).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_failed_catalog_install_keeps_a_route_chosen_while_it_ran() {
     let fx = routed_since_the_snapshot().await;
     let root = fx.agent.paths.drive_dir("d1").join("vol");
@@ -895,6 +907,37 @@ async fn a_failed_catalog_install_keeps_a_route_chosen_while_it_ran() {
     }
 }
 
+type FolderQuery = std::pin::Pin<Box<dyn Future<Output = Result<ResponseBody, ErrorBody>>>>;
+
+/// Has a folder query start between the provisional routes being saved and the install being
+/// tried, then runs `then`. The query waits for the drive; `assert_no_routes_seen` reads it.
+fn query_before_install(
+    fx: &Routed,
+    then: impl FnOnce() + 'static,
+) -> std::rc::Rc<std::cell::RefCell<Option<FolderQuery>>> {
+    let started = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (slot, agent) = (started.clone(), fx.agent.clone());
+    BEFORE_INSTALL.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || {
+            let mut query: FolderQuery =
+                Box::pin(async move { agent.list_folder_channels("d1").await });
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(query.as_mut().poll(&mut cx).is_pending());
+            *slot.borrow_mut() = Some(query);
+            then();
+        }));
+    });
+    started
+}
+
+async fn assert_no_routes_seen(started: &std::cell::RefCell<Option<FolderQuery>>) {
+    let query = started.borrow_mut().take().unwrap();
+    let ResponseBody::FolderChannels { mappings, .. } = query.await.unwrap() else {
+        panic!("not a folder list");
+    };
+    assert!(mappings.is_empty(), "{mappings:?}");
+}
+
 /// No local catalog, and a backup whose routes the saved record no longer has.
 async fn about_to_recover_the_catalog_on_mount() -> Routed {
     let fx = routed_since_the_snapshot().await;
@@ -932,12 +975,11 @@ async fn a_mount_that_cannot_save_the_recovered_cursor_keeps_the_saved_routes() 
 async fn a_mount_that_cannot_install_the_recovered_catalog_keeps_the_saved_routes() {
     let fx = about_to_recover_the_catalog_on_mount().await;
     let staged = fx.agent.paths.tmp_dir().join("restore-d1.db");
-    BEFORE_INSTALL.with(|step| {
-        *step.borrow_mut() = Some(Box::new(move || std::fs::remove_file(staged).unwrap()));
-    });
+    let query = query_before_install(&fx, move || std::fs::remove_file(staged).unwrap());
 
     assert!(fx.agent.do_mount(&fx.drive, false).await.is_err());
 
+    assert_no_routes_seen(&query).await;
     assert_routes_of_before_the_recovery(&fx);
     // nothing is left that stops the next try
     fx.agent.do_mount(&fx.drive, false).await.unwrap();
