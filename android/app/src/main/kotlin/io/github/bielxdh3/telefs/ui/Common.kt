@@ -55,6 +55,7 @@ object Icons {
     val folder = icon("M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z")
     val file = icon("M6.5 3.5h7l4.5 4.5v12.5h-11.5zM13.5 3.5v4.5h4.5")
     val upload = icon("M12 16V4.5M7 9l5-5 5 5M5 19.5h14")
+    val check = icon("M5 12.5l4.5 4.5L19 7.5")
     val back = icon("M19 12H5.5M11 6l-6 6 6 6")
     val pause = icon("M9 6v12M15 6v12")
     val play = icon("M8 5.5 18 12 8 18.5z")

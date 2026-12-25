@@ -44,6 +44,7 @@
     <string name="sort_newest">Mais recentes</string>
     <string name="sort_name">Nome</string>
     <string name="sorted_by">Ordem: %1$s</string>
+    <string name="change_order">Mudar a ordem</string>
     <string name="search_empty">Nada com esse nome.</string>
     <string name="folder_empty">Pasta vazia.</string>
     <string name="drive_empty">Seu drive está vazio. Toque em Enviar.</string>

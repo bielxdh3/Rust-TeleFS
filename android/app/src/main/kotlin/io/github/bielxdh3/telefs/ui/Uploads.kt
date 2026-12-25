@@ -31,6 +31,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -66,6 +67,8 @@ fun UploadsScreen(model: AppModel, state: AppState) {
     val queued = state.uploads.filter { it !in failed && it.status != UploadStatus.Done && it.id != current?.id }
     val done = state.uploads.filter { it.status == UploadStatus.Done }
 
+    val narrow = narrowScreen(LocalConfiguration.current.screenWidthDp, LocalDensity.current.fontScale)
+
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Title(stringResource(R.string.tab_uploads), Modifier.padding(16.dp))
         OfflineBanner(state.offline)
@@ -74,7 +77,8 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         for (upload in failed) Failed(model, upload)
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
         for (upload in queued) {
-            ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}", null, { Thumbnail(upload.id, upload.name) }) {
+            val detail = "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}"
+            ListRow(upload.name, detail, null, { Thumbnail(upload.id, upload.name) }, below = narrow) {
                 // "Pause all" holds rows that are not the large one: resume them from here.
                 if (upload.status == UploadStatus.Paused) {
                     IconButton({ model.togglePause(upload.id) }) {
@@ -143,16 +147,17 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
                 )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // As wide as their labels and wrapping, so no word breaks at large text sizes.
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val paused = upload.status == UploadStatus.Paused
             Action(
                 if (paused) Icons.play else Icons.pause,
                 stringResource(if (paused) R.string.resume else R.string.pause),
-                Modifier.weight(1f),
+                Modifier,
             ) {
                 model.togglePause(upload.id)
             }
-            Action(Icons.close, stringResource(R.string.cancel), Modifier.weight(1f)) { model.askCancel(upload.id) }
+            Action(Icons.close, stringResource(R.string.cancel), Modifier) { model.askCancel(upload.id) }
         }
     }
 }
