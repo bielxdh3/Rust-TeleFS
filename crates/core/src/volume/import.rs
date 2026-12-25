@@ -64,7 +64,8 @@ pub struct ImportReport {
 /// What the source looked like when the import began.
 #[derive(Clone)]
 struct Stamp {
-    path: PathBuf,
+    /// `None` for a source known only by its open file.
+    path: Option<PathBuf>,
     len: u64,
     modified: Option<SystemTime>,
 }
@@ -93,19 +94,24 @@ struct ImportPartJob {
 }
 
 impl Stamp {
-    /// The open handle and the path must still describe the file we began with.
+    fn name(&self) -> String {
+        match &self.path {
+            Some(path) => path.display().to_string(),
+            None => "the source".into(),
+        }
+    }
+
+    /// The open handle, and the path if there is one, must still describe the file we began with.
     fn check(&self, file: &File) -> Result<()> {
-        let changed = |why: &str| {
-            Err(CoreError::SourceChanged(format!(
-                "{}: {why}",
-                self.path.display()
-            )))
-        };
+        let changed = |why: &str| Err(CoreError::SourceChanged(format!("{}: {why}", self.name())));
         let open = file.metadata()?;
         if open.len() != self.len || open.modified().ok() != self.modified {
             return changed("the file was modified while it was being copied");
         }
-        match std::fs::metadata(&self.path) {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        match std::fs::metadata(path) {
             Ok(now) if now.len() == self.len && now.modified().ok() == self.modified => Ok(()),
             Ok(_) => changed("the file was replaced while it was being copied"),
             Err(_) => changed("the file was moved or deleted while it was being copied"),
@@ -131,7 +137,7 @@ impl<S: RemoteStorage> Volume<S> {
             return Err(CoreError::TooLarge);
         }
         let stamp = Stamp {
-            path: src.to_path_buf(),
+            path: Some(src.to_path_buf()),
             len: meta.len(),
             modified: meta.modified().ok(),
         };
@@ -149,8 +155,54 @@ impl<S: RemoteStorage> Volume<S> {
             ),
             Err(e) => return Err(e),
         };
-        let id = node.id;
-        let mut result = self.import_into(id, &file, &stamp, opts).await;
+        self.import_node(node.id, created, &file, &stamp, opts)
+            .await
+    }
+
+    /// [`Volume::import_file`] from a file the caller already opened, such as one Android got
+    /// from a content URI, as the new file `name` in the folder `parent`. A source that cannot
+    /// be read by position, such as a pipe, is [`CoreError::NeedsStaging`].
+    pub async fn import_open(
+        &self,
+        file: File,
+        parent: NodeId,
+        name: &str,
+        opts: &ImportOptions,
+    ) -> Result<Node> {
+        self.require_writable()?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(CoreError::NeedsStaging);
+        }
+        if meta.len() > MAX_FILE_SIZE {
+            return Err(CoreError::TooLarge);
+        }
+        let stamp = Stamp {
+            path: None,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        let parent = self.inner.catalog.get(parent)?;
+        if self.inner.catalog.in_remote_view(&parent)? {
+            return Err(CoreError::InvalidMove(
+                "cannot create a child in a read-only directory",
+            ));
+        }
+        let node = self.inner.catalog.create_incomplete(parent.id, name)?;
+        self.import_node(node.id, true, &file, &stamp, opts).await?;
+        self.inner.catalog.get(node.id)
+    }
+
+    /// Send the content of `id`; a placeholder `created` for it goes away if that fails.
+    async fn import_node(
+        &self,
+        id: NodeId,
+        created: bool,
+        file: &File,
+        stamp: &Stamp,
+        opts: &ImportOptions,
+    ) -> Result<ImportReport> {
+        let mut result = self.import_into(id, file, stamp, opts).await;
         // an empty file publishes no parts; any other one lost its marker with its publication,
         // so nothing that can fail comes after it
         if created && stamp.len == 0 {
@@ -553,7 +605,7 @@ impl<S: RemoteStorage> Volume<S> {
                 stamp.check(&file)?;
                 return Err(CoreError::SourceChanged(format!(
                     "{}: the file kept changing while it was being copied",
-                    stamp.path.display()
+                    stamp.name()
                 )));
             }
         }

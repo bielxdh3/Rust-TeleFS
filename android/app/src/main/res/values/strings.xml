@@ -32,7 +32,7 @@
     <string name="password_label">Password</string>
     <string name="demo_password">Demo: any text works. Do not type a real password.</string>
     <string name="error_phone_empty">Enter the area code and the number.</string>
-    <string name="error_phone_invalid">That number is not valid.</string>
+    <string name="error_phone_invalid">That number is not valid. Check the area code and the number.</string>
     <string name="error_code">Wrong code. Check it and try again.</string>
     <string name="error_password_empty">Enter the password.</string>
     <string name="drives_title">Choose a drive</string>
@@ -89,7 +89,7 @@
     <string name="delete_text">“%1$s” and everything inside it will be removed from the drive.</string>
     <string name="delete_keep">Keep folder</string>
     <string name="delete_confirm">Delete</string>
-    <string name="catalog_error">Couldn’t open the catalog.</string>
+    <string name="catalog_error">Couldn’t open the file list.</string>
     <string name="retry">Try again</string>
     <string name="no_connection">Couldn’t connect.</string>
     <string name="offline_sign_in">Offline. Connect to the internet to sign in.</string>
@@ -101,8 +101,8 @@
     <string name="drive_password_label">Drive password</string>
     <string name="unlock">Unlock</string>
     <string name="demo_drive_password">Demo: the password is %1$s.</string>
-    <string name="error_drive_password">Incorrect password.</string>
-    <string name="demo_catalog_error">Simulate a catalog error</string>
+    <string name="error_drive_password">Wrong password. Try again.</string>
+    <string name="demo_catalog_error">Simulate a file list error</string>
     <string name="share">Share</string>
     <string name="download">Download</string>
     <string name="note_shared">Android’s share sheet opens here.</string>
