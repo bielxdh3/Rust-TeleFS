@@ -169,4 +169,19 @@ mod tests {
         }
         assert_eq!(f.metadata().unwrap().len(), 64 << 20);
     }
+
+    /// Android keeps staged and cached blocks in these files: released ones must stop using disk.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn linux_and_android_give_punched_space_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut f = std::fs::File::create(dir.path().join("s")).unwrap();
+        f.write_all(&vec![7u8; 4 << 20]).unwrap();
+        f.sync_all().unwrap();
+        let files = PlatformFiles;
+        assert!(files.punch_hole(&f, 1 << 20, 2 << 20).unwrap());
+        let used = files.allocated_size(&f).unwrap().expect("allocated size");
+        assert!(used < 3 << 20, "{used} bytes still allocated");
+        assert_eq!(f.metadata().unwrap().len(), 4 << 20);
+    }
 }
