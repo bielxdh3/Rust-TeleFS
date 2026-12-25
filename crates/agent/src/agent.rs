@@ -1247,6 +1247,58 @@ impl<T: Transport> SnapCtx<T> {
         }))
     }
 
+    /// Lower the floor, export the catalog and note the publication about to be made. `None`:
+    /// the export may hold what the sync log does not, so it must not be published.
+    async fn export_for_publish(
+        &self,
+        floor: Option<i64>,
+        sync_position_before: SnapshotSync,
+        expected_head: Option<i32>,
+    ) -> Result<Option<PreparedPublish>, String> {
+        self.volume
+            .set_snapshot_floor(floor)
+            .map_err(|e| e.to_string())?;
+        let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
+        let (export_ms, bytes, _, saved) =
+            tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
+                .await
+                .map_err(|e| e.to_string())??;
+        #[cfg(test)]
+        if let Some(step) = AFTER_EXPORT.with(|step| step.borrow_mut().take()) {
+            step();
+        }
+        let sync_position_after = self.sync_position_for_snapshot()?;
+        let sync_position = match (sync_position_before, sync_position_after) {
+            (SnapshotSync::Off, SnapshotSync::Off) => None,
+            (before @ SnapshotSync::At(_, position), after) if before == after => Some(position),
+            // sync is on, or was toggled, and the export may hold what the log does not
+            _ => return Ok(None),
+        };
+        save_pending_publish(
+            &self.pending_publish_file,
+            &PendingPublish {
+                version: 1,
+                base_head_id: expected_head,
+                export_ms,
+                catalog_hash: hash_hex(&bytes),
+            },
+        )?;
+        Ok(Some((export_ms, bytes, saved, sync_position)))
+    }
+
+    /// A publication given up before its head was posted: the ledger and the floor return to
+    /// what they were, keeping a pending export of an earlier attempt.
+    fn put_ledger_back(&self, before: &Ledger) {
+        let put = before.save(&self.ledger).and_then(|()| {
+            self.volume
+                .set_snapshot_floor(before.floor())
+                .map_err(|e| e.to_string())
+        });
+        if let Err(e) = put {
+            tracing::warn!("cannot put the snapshot ledger back: {e}");
+        }
+    }
+
     /// Export the catalog and publish it as the new head, keeping the volume's snapshot floor at
     /// or below the export time of every snapshot that may be retained remotely: lowered before
     /// the export (the new snapshot references parts that may become obsolete meanwhile), raised
@@ -1265,41 +1317,31 @@ impl<T: Transport> SnapCtx<T> {
         if sync_position_before == SnapshotSync::Waiting {
             return Ok(SnapshotPublish::Postponed);
         }
-        let ledger = Ledger::load(&self.ledger).exporting(snapshots::now_ms());
+        let before = Ledger::load(&self.ledger);
+        let ledger = before.exporting(snapshots::now_ms());
         ledger.save(&self.ledger)?;
-        self.volume
-            .set_snapshot_floor(ledger.floor())
-            .map_err(|e| e.to_string())?;
-        let (vol, tmp) = (self.volume.clone(), self.tmp.clone());
-        let (export_ms, bytes, _, saved) =
-            tokio::task::spawn_blocking(move || export_catalog(&vol, &tmp))
-                .await
-                .map_err(|e| e.to_string())??;
-        let sync_position_after = self.sync_position_for_snapshot()?;
-        let sync_position = match (sync_position_before, sync_position_after) {
-            (SnapshotSync::Off, SnapshotSync::Off) => None,
-            (before @ SnapshotSync::At(_, position), after) if before == after => Some(position),
-            // sync is on, or was toggled, and the export may hold what the log does not
-            _ => return Ok(SnapshotPublish::Postponed),
+        let expected_head = latest.as_ref().map(|(id, _)| *id);
+        // until the upload starts, giving up leaves nothing remote that the ledger must cover
+        let prepared = self
+            .export_for_publish(ledger.floor(), sync_position_before, expected_head)
+            .await;
+        let (export_ms, bytes, saved, sync_position) = match prepared {
+            Ok(Some(prepared)) => prepared,
+            other => {
+                self.put_ledger_back(&before);
+                return other.map(|_| SnapshotPublish::Postponed);
+            }
         };
         let store = store.with_sync_position(sync_position);
         let routing = lock(&self.routing).clone();
-        let expected_head = latest.as_ref().map(|(id, _)| *id);
-        save_pending_publish(
-            &self.pending_publish_file,
-            &PendingPublish {
-                version: 1,
-                base_head_id: expected_head,
-                export_ms,
-                catalog_hash: hash_hex(&bytes),
-            },
-        )?;
         let head = match store
             .publish_if_head(&bytes, export_ms, routing, expected_head)
             .await
         {
             Ok(head) => head,
             Err(SnapshotError::HeadChanged) => {
+                // the head was not posted: another PC's is in its place
+                self.put_ledger_back(&before);
                 let latest = store.latest().await.map_err(|e| e.to_string())?;
                 let conflict = self
                     .preserve_if_stale(latest)
@@ -1390,6 +1432,9 @@ type CatalogExport = (i64, Vec<u8>, [u8; 32], [u8; 32]);
 
 /// Export the published catalog state to a temporary file in `tmp` and read it back, with the
 /// time the copy was taken.
+/// Export time, catalog bytes, saved identity and sync position of a backup about to be uploaded.
+type PreparedPublish = (i64, Vec<u8>, [u8; 32], Option<i64>);
+
 fn export_catalog<S: telefs_core::storage::RemoteStorage>(
     vol: &Volume<S>,
     tmp: &Path,
@@ -1550,6 +1595,14 @@ thread_local! {
     /// Test only: runs once on this thread between a catalog restore saving its routes and
     /// installing its catalog.
     static BEFORE_INSTALL: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test only: runs once on this thread between a backup exporting the catalog and checking
+    /// that the sync log still says what the export holds.
+    static AFTER_EXPORT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
