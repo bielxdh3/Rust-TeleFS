@@ -6,8 +6,8 @@ use telefs_android_bridge::error::ErrorCode;
 use telefs_android_bridge::facade::{Drive, MAX_READ, OpenFile};
 use telefs_android_bridge::runtime::Cancellation;
 use telefs_core::catalog::ROOT_ID;
-use telefs_core::storage::{MemoryStorage, Op};
-use telefs_core::volume::{Volume, VolumeConfig};
+use telefs_core::storage::{MemoryStorage, Op, RemoteStorage};
+use telefs_core::volume::{RemoteViewFile, Volume, VolumeConfig};
 
 const CHUNK: u64 = MAX_READ as u64;
 const HALF: u32 = MAX_READ / 2;
@@ -129,4 +129,48 @@ async fn a_read_reaching_a_chunk_on_its_way_waits_for_it() {
     read(&fx, CHUNK).await;
     wait_for_gets(&fx, 3).await;
     fx.file.close().unwrap();
+}
+
+/// Three reads in order where nothing is cached: one download each, none ahead.
+async fn assert_downloads_only_what_is_read(fx: &Fx) {
+    let before = fx.storage.calls(Op::Get);
+    for offset in [0, u64::from(HALF), CHUNK] {
+        read(fx, offset).await;
+        settle().await;
+    }
+    assert_eq!(fx.storage.calls(Op::Get) - before, 3);
+}
+
+#[tokio::test]
+async fn a_dirty_file_is_not_read_ahead() {
+    let fx = fx().await;
+    fx.file
+        .write_at(3 * CHUNK - 1, vec![0], &Cancellation::new())
+        .await
+        .unwrap();
+    assert_downloads_only_what_is_read(&fx).await;
+    fx.file.close().unwrap();
+}
+
+#[tokio::test]
+async fn a_remote_view_is_not_read_ahead() {
+    let mut fx = fx().await;
+    let dir = tempfile::tempdir().unwrap();
+    let remote = fx
+        .storage
+        .put_part(3 * CHUNK, std::io::Cursor::new(fx.data.clone()))
+        .await
+        .unwrap();
+    let volume = Volume::open(dir.path(), fx.storage.clone(), VolumeConfig::default()).unwrap();
+    let file = RemoteViewFile {
+        path: "f".into(),
+        size: 3 * CHUNK,
+        remote,
+    };
+    volume
+        .replace_readonly_remote_tree("/Channels/view", &[], &[file])
+        .unwrap();
+    let id = volume.stat("/Channels/view/f").unwrap().id;
+    fx.file = Arc::new(Drive::new(volume).open(id).unwrap());
+    assert_downloads_only_what_is_read(&fx).await;
 }
