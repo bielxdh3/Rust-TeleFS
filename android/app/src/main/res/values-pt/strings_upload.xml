@@ -11,4 +11,5 @@
     <string name="upload_resume">Continuar</string>
     <string name="upload_retry">Tentar de novo</string>
     <string name="upload_stopped">Abra o TeleFS para continuar o envio</string>
+    <string name="upload_stopped_unsent">Há alterações só na memória que não foram enviadas. Elas se perdem se o Android fechar o TeleFS.</string>
 </resources>

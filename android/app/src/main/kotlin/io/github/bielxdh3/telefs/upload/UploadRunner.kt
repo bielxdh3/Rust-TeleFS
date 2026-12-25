@@ -30,23 +30,43 @@ class UploadRunner(
     }
 
     private var sending: Job? = null
+    private var loop: UploadLoop? = null
     private var lastStart = 0
+    private var last = Notice(Phase.Sending, 0, 0)
 
-    fun current() = notice(executor.uploads())
+    /** What to show now; the last one known if the queue cannot be read. */
+    fun current(): Notice {
+        try {
+            last = notice(executor.uploads())
+        } catch (failure: Exception) {
+            // The sending deals with it.
+        }
+        return last
+    }
 
     fun start(startId: Int, command: Command?) {
         lastStart = startId
-        when (command) {
-            Command.Pause -> executor.pauseAll()
-            Command.Resume -> executor.resumeAll()
-            Command.Retry -> executor.retryFailed()
-            null -> {}
+        try {
+            when (command) {
+                Command.Pause -> executor.pauseAll()
+                Command.Resume -> executor.resumeAll()
+                Command.Retry -> executor.retryFailed()
+                null -> {}
+            }
+        } catch (failure: Exception) {
+            // Nothing changed: the notification keeps offering the same button.
         }
         screen.update(current())
-        if (sending?.isActive != true) sending = scope.launch { send() }
+        if (sending?.isActive == true) {
+            loop?.wake()
+        } else {
+            val next = UploadLoop(executor, policy, now, sleep)
+            loop = next
+            sending = scope.launch { send(next) }
+        }
     }
 
-    private suspend fun send() {
+    private suspend fun send(loop: UploadLoop) {
         val ticker = scope.launch {
             while (true) {
                 delay(1_000)
@@ -54,7 +74,7 @@ class UploadRunner(
             }
         }
         val end = try {
-            UploadLoop(executor, policy, now, sleep).run()
+            loop.run()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -69,11 +89,14 @@ class UploadRunner(
         val job = sending
         job?.cancel()
         scope.launch {
+            // Asked first: stopping may take longer than the system allows.
+            val unsent = executor.holdsUnsent()
             withTimeoutOrNull(3_000) {
                 job?.join()
-                executor.stopUploads()
+                executor.stopQuietly()
             }
-            screen.timedOut(false)
+            // A start meanwhile was accepted by the system: leave its sending alone.
+            if (sending === job) screen.timedOut(unsent)
         }
     }
 }

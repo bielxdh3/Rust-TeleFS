@@ -71,7 +71,7 @@ class UploadService : Service() {
                 override fun end(notice: Notice?, startId: Int) = finish(notice, startId)
 
                 override fun timedOut(unsent: Boolean) {
-                    stopped()
+                    stopped(unsent)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 }
@@ -160,10 +160,14 @@ class UploadService : Service() {
     }
 
     /** The system or an error ended the sending: only the app can start it again. */
-    private fun stopped() = manager.notify(
-        STOPPED_ID,
-        builder().setContentTitle(getString(R.string.upload_stopped)).setAutoCancel(true).build(),
-    )
+    private fun stopped(unsent: Boolean = false) {
+        val builder = builder().setContentTitle(getString(R.string.upload_stopped)).setAutoCancel(true)
+        if (unsent) {
+            val warning = getString(R.string.upload_stopped_unsent)
+            builder.setContentText(warning).setStyle(Notification.BigTextStyle().bigText(warning))
+        }
+        manager.notify(STOPPED_ID, builder.build())
+    }
 
     companion object {
         /** Call while an activity is visible. False: Android refused. */

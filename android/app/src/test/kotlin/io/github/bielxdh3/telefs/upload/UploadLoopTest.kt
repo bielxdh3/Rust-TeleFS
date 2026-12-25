@@ -27,8 +27,8 @@ private class Script(vararg lists: List<Upload>) : UploadExecutor {
         if (rest.size > 1) rest.removeFirst()
         return true
     }
-    override suspend fun stopUploads() = inMemory.removeFirstOrNull() ?: 0L
-    override fun ramOnlyUploads() = inMemory.firstOrNull() ?: 0L
+    override suspend fun stopUploads() = 0L
+    override fun ramOnlyUploads() = inMemory.removeFirstOrNull() ?: 0L
     override fun nextUploadDue() = due
     override fun pauseAll() {}
     override fun resumeAll() {}
@@ -86,7 +86,7 @@ class UploadLoopTest {
         val script = Script(listOf(upload(UploadState.PAUSED)))
         script.inMemory = ArrayDeque(listOf(1L, 1L, 0L))
         assertEquals(Phase.Paused, loop(script).run().phase)
-        assertEquals(listOf(1_000L, 1_000L), sleeps)
+        assertEquals(listOf(1_000L, 2_000L), sleeps)
     }
 
     @Test

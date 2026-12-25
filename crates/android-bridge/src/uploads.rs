@@ -78,7 +78,7 @@ impl<S: RemoteStorage> Drive<S> {
 
     /// How many files have edits only in memory. Unlike [`Drive::stop_uploads`], stops nothing.
     pub fn ram_only_uploads(&self) -> Result<u64> {
-        Ok(0)
+        Ok(self.volume.ram_only_uploads()?.0)
     }
 
     /// When to run the next pass (unix milliseconds; a time already past means now). `None`:
