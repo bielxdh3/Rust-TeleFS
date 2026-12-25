@@ -4,8 +4,10 @@ import android.app.KeyguardManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.res.Configuration
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -55,6 +57,9 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
 
     private var appLock: AppLock? = null
 
+    /** Who is waiting for Android 10's screen lock screen to answer. */
+    var asked: ((Boolean) -> Unit)? = null
+
     /** Lives as long as the screens do, so a new process starts locked and a rotation does not. */
     fun lock(context: Context): AppLock = appLock ?: run {
         val app = context.applicationContext
@@ -86,6 +91,15 @@ class MainActivity : ComponentActivity() {
             ?: return@registerForActivityResult
         val app = applicationContext
         viewModel.model.saving(id) { saveDocument(app, id, document) }
+    }
+
+    // Android 10's way to ask for the screen lock. With no one waiting, the activity that asked was
+    // destroyed behind that screen: a confirmed owner is still let in, or the app would ask for ever.
+    private val screenLock = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val done = viewModel.asked
+        viewModel.asked = null
+        val confirmed = result.resultCode == RESULT_OK
+        if (done != null) done(confirmed) else if (confirmed) viewModel.lock(this).unlocked()
     }
 
     override fun attachBaseContext(base: Context) = super.attachBaseContext(localized(base))
@@ -122,7 +136,28 @@ class MainActivity : ComponentActivity() {
             deleteShares(app, 0)
         }
         deleteShares(app, SHARE_KEPT_MS)
-        setContent { App(viewModel.model, viewModel.state, lock, ::authenticate) }
+        setContent { App(viewModel.model, viewModel.state, lock, ::ask) }
+    }
+
+    /**
+     * Android 10's own prompt cannot be relied on to offer the screen lock when no biometric is
+     * enrolled, which would leave the owner locked out. Its screen lock screen takes either.
+     */
+    private fun ask(title: String, done: (Boolean) -> Unit): () -> Unit {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) return authenticate(title, done)
+        @Suppress("DEPRECATION")
+        val intent = getSystemService(KeyguardManager::class.java).createConfirmDeviceCredentialIntent(title, null)
+        try {
+            if (intent == null) throw ActivityNotFoundException()
+            viewModel.asked = done
+            screenLock.launch(intent)
+        } catch (_: ActivityNotFoundException) {
+            viewModel.asked = null
+            Toast.makeText(this, R.string.app_lock_needs_screen_lock, Toast.LENGTH_LONG).show()
+            done(false)
+        }
+        // The system's screen is closed by the owner.
+        return {}
     }
 
     private fun handOut() {
@@ -143,7 +178,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        viewModel.lock(this).started()
+        viewModel.lock(this).started(getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(APP_LOCK, false))
         viewModel.model.foregrounded()
     }
 

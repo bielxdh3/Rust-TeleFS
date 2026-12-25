@@ -31,10 +31,12 @@ class AppLock(
         leftAt = if (locked) null else now()
     }
 
-    fun started() {
+    /** [stored] is the switch as saved: another activity may have moved it since this one last looked. */
+    fun started(stored: Boolean = enabled) {
+        enabled = stored
         canLock = secure()
         // Removing the screen lock takes the owner's PIN, and with none left there is nothing to ask.
-        if (!canLock) locked = false
+        if (!canLock || !enabled) locked = false
         else if (enabled && leftAt?.let { now() - it >= LOCK_AFTER_MS } == true) locked = true
         leftAt = null
     }

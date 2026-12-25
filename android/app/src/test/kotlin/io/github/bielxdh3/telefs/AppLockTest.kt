@@ -73,6 +73,19 @@ class AppLockTest {
         assertFalse(lock.canLock)
     }
 
+    // Another activity turned the switch: this one reads it when it is back on screen.
+    @Test
+    fun comingBackItFollowsTheSavedSwitch() {
+        val lock = lock(false)
+        lock.stopped()
+        time += LOCK_AFTER_MS
+        lock.started(true)
+        assertTrue(lock.enabled)
+        assertTrue(lock.locked)
+        lock.started(false)
+        assertFalse(lock.locked)
+    }
+
     @Test
     fun theSwitchIsSavedAndDoesNotLockTheOpenApp() {
         val lock = lock(false)

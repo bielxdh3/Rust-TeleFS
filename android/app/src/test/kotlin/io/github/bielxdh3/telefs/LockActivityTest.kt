@@ -3,10 +3,12 @@ package io.github.bielxdh3.telefs
 import android.app.Activity
 import android.app.KeyguardManager
 import android.content.Context
+import android.hardware.biometrics.BiometricPrompt
 import android.os.Bundle
 import android.os.Looper
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.lifecycle.ViewModelProvider
+import io.github.bielxdh3.telefs.ui.showPromptError
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import io.github.bielxdh3.telefs.upload.UploadExecutor
 import io.github.bielxdh3.telefs.upload.UploadHost
@@ -25,6 +27,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowToast
 
 private const val CONFIRM = "android.app.action.CONFIRM_DEVICE_CREDENTIAL"
 
@@ -77,6 +80,14 @@ class LockActivityTest {
         first.restart().start()
 
         assertTrue(first.get().lock().enabled)
+    }
+
+    @Test
+    fun theSystemsReasonForGivingUpIsShown() {
+        app.showPromptError(BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED, "Closed")
+        assertNull(ShadowToast.getTextOfLatestToast())
+        app.showPromptError(BiometricPrompt.BIOMETRIC_ERROR_LOCKOUT, "Too many attempts")
+        assertEquals("Too many attempts", ShadowToast.getTextOfLatestToast())
     }
 
     // Android 10's biometric prompt cannot be relied on for the screen lock without a biometric.
