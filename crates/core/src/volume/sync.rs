@@ -176,6 +176,12 @@ fn content(c: &Connection, id: NodeId, version: u64) -> Result<SyncContent> {
 
 /// The record one node needs now, if any. A moved node sends its new place first and the rest on
 /// the next pass, so that each record is based on the one before it.
+fn waiting(rows: &[Row]) -> u64 {
+    rows.iter()
+        .filter(|r| !r.dir && !r.lost && (r.busy || r.dirty))
+        .count() as u64
+}
+
 fn change(c: &Connection, row: &Row) -> Result<Option<SyncRecord>> {
     let record = |base, change| {
         Ok(Some(SyncRecord {
@@ -673,6 +679,12 @@ impl<S: RemoteStorage> Volume<S> {
     /// folders (now empty). A file still uploading is held back until the remote confirms it.
     /// Publish and call again until it returns nothing.
     pub fn sync_pending(&self) -> Result<Vec<SyncRecord>> {
+        Ok(self.sync_unsent()?.0)
+    }
+
+    /// [`Volume::sync_pending`] and [`Volume::sync_waiting`] from one read of the catalog: read
+    /// apart, a file whose upload is confirmed in between is in neither.
+    pub fn sync_unsent(&self) -> Result<(Vec<SyncRecord>, u64)> {
         self.inner.db.with(|c| {
             let rows = rows(c, None)?;
             let parents: HashMap<NodeId, NodeId> =
@@ -694,19 +706,14 @@ impl<S: RemoteStorage> Volume<S> {
             if records.is_empty() {
                 sync_gate::checkpoint(c)?;
             }
-            Ok(records)
+            Ok((records, waiting(&rows)))
         })
     }
 
     /// Files whose content here is not confirmed on the remote yet: the other PCs cannot be told
     /// about it, so [`Volume::sync_pending`] leaves it out.
     pub fn sync_waiting(&self) -> Result<u64> {
-        self.inner.db.with(|c| {
-            Ok(rows(c, None)?
-                .iter()
-                .filter(|r| !r.dir && !r.lost && (r.busy || r.dirty))
-                .count() as u64)
-        })
+        self.inner.db.with(|c| Ok(waiting(&rows(c, None)?)))
     }
 
     /// `record` is in the channel as message `revision`.

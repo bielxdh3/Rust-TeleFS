@@ -280,3 +280,35 @@ async fn a_file_not_uploaded_yet_is_counted_as_waiting() {
     pcs.a_to_b().await;
     assert_eq!(pcs.a.vol.sync_waiting().unwrap(), 0);
 }
+
+/// Regression: the two counts were read one after the other, so a file whose upload was confirmed
+/// in between was in neither, and the drive was shown as up to date.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_never_sent_is_always_pending_or_waiting() {
+    let fx = Fx::new(PART, 1 << 20);
+    write(&fx.vol, "/new.txt", b"first").await;
+    let vol = fx.vol.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    let reader = std::thread::spawn(move || {
+        let mut missed = 0;
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let (pending, waiting) = vol.sync_unsent().unwrap();
+            missed += u32::from(pending.is_empty() && waiting == 0);
+        }
+        missed
+    });
+    let h = fx.vol.open_file("/new.txt").unwrap();
+    for _ in 0..40 {
+        fx.vol.write(h, 0, b"again").await.unwrap();
+        fx.vol.flush(h).unwrap();
+        fx.vol.run_uploads(1).await.unwrap();
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(reader.join().unwrap(), 0, "the file was in neither count");
+
+    fx.vol.close(h).unwrap();
+    fx.vol.run_uploads(1).await.unwrap();
+    let (pending, waiting) = fx.vol.sync_unsent().unwrap();
+    assert_eq!((pending.len(), waiting), (1, 0), "from waiting to ready");
+}

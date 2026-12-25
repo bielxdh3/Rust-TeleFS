@@ -704,8 +704,7 @@ impl<T: Transport> SnapCtx<T> {
         let on = self.sync_device().is_some();
         let count = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
         let (pending, waiting) = if on {
-            let records = self.volume.sync_pending().map_err(|e| e.to_string())?;
-            let waiting = self.volume.sync_waiting().map_err(|e| e.to_string())?;
+            let (records, waiting) = self.volume.sync_unsent().map_err(|e| e.to_string())?;
             (count(records.len() as u64), count(waiting))
         } else {
             (0, 0)
@@ -754,12 +753,8 @@ impl<T: Transport> SnapCtx<T> {
             .volume
             .sync_seen_position()
             .map_err(|e| e.to_string())?;
-        if !self
-            .volume
-            .sync_pending()
-            .map_err(|e| e.to_string())?
-            .is_empty()
-        {
+        let (records, waiting) = self.volume.sync_unsent().map_err(|e| e.to_string())?;
+        if !records.is_empty() || waiting != 0 {
             return Ok(SnapshotSync::Waiting);
         }
         let stats = self.volume.stats().map_err(|e| e.to_string())?;
