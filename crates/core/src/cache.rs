@@ -813,6 +813,9 @@ impl Cache {
         Ok(())
     }
 
+    /// The file goes at once, even inside a transaction that may still roll back and bring the
+    /// rows of a clean entry back. A clean entry without its file is therefore obsolete as a
+    /// whole, and its file must never be recreated around those rows (they would read as zeros).
     fn drop_entry(&self, c: &Connection, node: NodeId) -> Result<()> {
         c.execute("DELETE FROM cache_blocks WHERE node = ?1", [node as i64])?;
         c.execute("DELETE FROM dirty_blocks WHERE node = ?1", [node as i64])?;
@@ -980,7 +983,7 @@ impl Cache {
             let file = match self.open_file(node, false) {
                 Ok(f) => f,
                 Err(e) if e.kind() == ErrorKind::NotFound => {
-                    self.forget_clean_block(c, node, off, end)?;
+                    self.drop_entry(c, node)?; // see `drop_entry`
                     return Ok(None);
                 }
                 Err(e) => return Err(e.into()),
@@ -1070,7 +1073,7 @@ impl Cache {
     ) -> Result<bool> {
         enum Plan {
             Done(bool),
-            Write,
+            Write(File),
         }
         if !self.read_cache {
             return Ok(false);
@@ -1079,7 +1082,7 @@ impl Cache {
             let mut bytes = 0;
             match entry(c, node)? {
                 Some(e) if e.dirty => return Ok(Plan::Done(false)),
-                Some(e) if e.version == version => {
+                Some(e) if e.version == version && self.dir.join(self.file_name(node)).exists() => {
                     let known = c
                         .query_row(
                             "SELECT 1 FROM cache_blocks WHERE node = ?1 AND off = ?2",
@@ -1096,18 +1099,19 @@ impl Cache {
                 None => {}
             }
             match self.account(c, node, version, false, bytes + data.len() as u64) {
-                Ok(()) => Ok(Plan::Write),
+                // opened under the database lock, so that nothing can delete the file between
+                // this check and its creation: the write never creates it later
+                Ok(()) => Ok(Plan::Write(self.open_file(node, true)?)),
                 Err(CoreError::NoSpace) => Ok(Plan::Done(false)),
                 Err(e) => Err(e),
             }
         })?;
-        if let Plan::Done(cached) = plan {
-            return Ok(cached);
-        }
-        let written = self
-            .open_file(node, true)
-            .and_then(|f| write_all_at(&f, data, offset));
-        if let Err(e) = written {
+        let file = match plan {
+            Plan::Done(cached) => return Ok(cached),
+            Plan::Write(file) => file,
+        };
+        self.test_hook("put.planned");
+        if let Err(e) = write_all_at(&file, data, offset) {
             // give back the space reserved for a block that never made it to disk
             let len = data.len() as i64;
             self.db.with(|c| {
@@ -1418,8 +1422,27 @@ impl Cache {
             st.execute((node as i64, *b as i64))?;
         }
         drop(st);
+        self.reaccount_released(c, node, &e, size)
+    }
+
+    /// Re-account a dirty entry that gave blocks or length back. Giving back never needs room, so
+    /// neither the disk reserve nor a lowered limit can refuse it.
+    fn reaccount_released(
+        &self,
+        c: &Connection,
+        node: NodeId,
+        e: &CacheEntry,
+        size: u64,
+    ) -> Result<()> {
         let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
-        self.account(c, node, e.version, true, bytes)
+        if bytes > e.bytes {
+            return self.account(c, node, e.version, true, bytes);
+        }
+        c.execute(
+            "UPDATE cache_entries SET bytes = ?1, last_access = ?2 WHERE node = ?3",
+            (bytes as i64, now_ms(), node as i64),
+        )?;
+        Ok(())
     }
 
     /// The file got shorter: blocks starting at or after block `first_gone` are no longer
@@ -1449,8 +1472,7 @@ impl Cache {
         let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
             return Ok(());
         };
-        let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
-        self.account(c, node, e.version, true, bytes)
+        self.reaccount_released(c, node, &e, size)
     }
 
     /// Dirty entries written by an older build had every byte of the file resident: turn them
