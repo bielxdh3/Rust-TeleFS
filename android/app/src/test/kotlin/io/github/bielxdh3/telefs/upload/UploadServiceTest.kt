@@ -104,12 +104,48 @@ class UploadServiceTest {
         assertEquals(ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC, service.foregroundServiceType)
         assertEquals(PROGRESS, shadowOf(service).lastForegroundNotificationId)
         val shown = notification(PROGRESS)!!
-        assertEquals("Uploading", shown.title)
+        assertEquals("a.mp4", shown.title)
+        assertTrue(shown.text!!.startsWith("Uploading · "))
         assertTrue(shown.extras.getInt(Notification.EXTRA_PROGRESS) > 0)
         assertEquals(listOf("Pause"), shown.buttons)
         assertEquals(PAUSE, shown.buttonAction)
         assertTrue(shown.ongoing)
         assertFalse(shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    fun theNotificationCountsThePartsOfTheFileBeingSent() {
+        executor.add("a.mp4", 20L * 1024 * 1024)
+        val service = create().get()
+
+        service.command()
+
+        val shown = notification(PROGRESS)!!
+        assertEquals("a.mp4", shown.title)
+        assertEquals("Uploading · 0% · 0 of 3 parts", shown.text)
+        assertEquals(listOf("Pause"), shown.buttons)
+    }
+
+    // The notification shows on the lock screen, and a detached one is not rewritten later.
+    @Test
+    fun noFileNameIsShownWhileTheAppLockIsOnOrOnceTheSendingStopped() {
+        app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(MainActivity.APP_LOCK, true).commit()
+        executor.add("secret.mp4", 100)
+        val service = create().get()
+        service.command()
+
+        val locked = notification(PROGRESS)!!
+        assertEquals("Uploading", locked.title)
+        assertEquals("0% · 0 of 1 part", locked.text)
+
+        app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(MainActivity.APP_LOCK, false).commit()
+        service.command(2, PAUSE)
+        idle(2)
+
+        assertEquals("Uploads paused", notification(PROGRESS)!!.title)
+        assertFalse(notification(PROGRESS)!!.text!!.contains("secret"))
     }
 
     @Test
@@ -128,7 +164,7 @@ class UploadServiceTest {
         again.command(3, RESUME)
         idle(2)
 
-        assertEquals("Uploading", notification(PROGRESS)!!.title)
+        assertEquals("a.mp4", notification(PROGRESS)!!.title)
         assertTrue(executor.uploads().single().bytesSent > 0uL)
     }
 
@@ -250,8 +286,8 @@ class UploadServiceTest {
         assertEquals("Envios", channel().name.toString())
         assertEquals(NotificationManager.IMPORTANCE_LOW, channel().importance)
         val shown = notification(PROGRESS)!!
-        assertEquals("Enviando", shown.title)
-        assertEquals("Arquivos restantes: 1 · 0%", shown.text)
+        assertEquals("a.mp4", shown.title)
+        assertEquals("Enviando · 0% · 0 de 1 parte", shown.text)
         assertEquals(listOf("Pausar"), shown.buttons)
 
         language("en")

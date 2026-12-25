@@ -64,7 +64,7 @@ class DemoTest {
         rule.setContent { TeleFsTheme(false) { content(state) } }
     }
 
-    private fun app(model: AppModel) = show(model) { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> } }
+    private fun app(model: AppModel) = show(model) { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
 
     private fun signIn(model: AppModel) {
         model.qrScanned()
@@ -142,6 +142,8 @@ class DemoTest {
         assertEquals(0, count(R.string.completed))
 
         model.select(Tab.Files)
+        // Only that row, so the lazy list composes it whatever the height.
+        model.search("VID")
         assertTrue(count(R.string.demo_not_sent) > 0)
         model.openFile(model.state.entries.last().id)
         assertTrue(count(R.string.demo_not_sent) > 0)

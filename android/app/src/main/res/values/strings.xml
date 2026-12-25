@@ -144,4 +144,8 @@
     <string name="demo_uploading">Simulating</string>
     <string name="demo_finished">Finished in the demo</string>
     <string name="note_save_occupied">That file is not empty, so it was left as it is. Save under another name.</string>
+    <string name="upload_cancelled">Upload cancelled.</string>
+    <string name="send_again">Send again</string>
+    <string name="password_hint">Hint: %1$s</string>
+    <string name="version_line" translatable="false">TeleFS 2.0</string>
 </resources>

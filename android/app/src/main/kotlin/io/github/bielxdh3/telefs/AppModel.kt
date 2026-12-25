@@ -27,6 +27,8 @@ enum class SignInError { PhoneEmpty, PhoneInvalid, CodeWrong, PasswordEmpty, Dri
 
 enum class UploadStatus { Queued, Uploading, Paused, Failed, Done }
 
+data class Account(val name: String, val phone: String)
+
 data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
@@ -84,7 +86,7 @@ data class Upload(
 }
 
 data class AppState(
-    val screen: Screen = Screen.Qr,
+    val screen: Screen = Screen.Phone,
     val error: SignInError? = null,
     val drives: List<Drive> = emptyList(),
     val drive: Drive? = null,
@@ -103,6 +105,10 @@ data class AppState(
     val fileNote: FileNote? = null,
     val deletingFolder: Boolean = false,
     val demo: Boolean = false,
+    val account: Account? = null,
+    val passwordHint: String? = null,
+    /** The last upload cancelled here, while it can still be sent again. */
+    val cancelled: Upload? = null,
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -152,8 +158,11 @@ class AppModel(
     /** Copying a file takes long: not on [io], where the queue would wait for it. */
     private val copies: CoroutineDispatcher = Dispatchers.Unconfined,
 ) {
-    var state = AppState(demo = repository.demo)
+    var state = signedOut()
         private set
+
+    private fun signedOut() =
+        AppState(demo = repository.demo, account = repository.account, passwordHint = repository.passwordHint)
 
     var onChange: (AppState) -> Unit = {}
 
@@ -177,8 +186,8 @@ class AppModel(
      */
     val session: ArrayList<String>?
         get() = when (state.screen) {
-            Screen.Qr -> null
-            Screen.Phone, Screen.Code, Screen.Password, Screen.Drives -> arrayListOf(state.screen.name)
+            Screen.Phone -> null
+            Screen.Qr, Screen.Code, Screen.Password, Screen.Drives -> arrayListOf(state.screen.name)
             Screen.DrivePassword -> ArrayList(place ?: listOf(Screen.Main.name, "${state.drive?.id}"))
             Screen.Main -> arrayListOf(
                 Screen.Main.name,
@@ -194,7 +203,7 @@ class AppModel(
     /** Back where [session] was taken. An encrypted drive asks for its password first. */
     fun restore(session: List<String>?) {
         val screen = Screen.valueOf(session?.firstOrNull() ?: return)
-        if (screen == Screen.Phone || screen == Screen.Code || screen == Screen.Password) return show(screen)
+        if (screen != Screen.Drives && screen != Screen.DrivePassword && screen != Screen.Main) return show(screen)
         signedIn()
         if (screen != Screen.Main) return
         place = session
@@ -282,6 +291,7 @@ class AppModel(
         val file = repository.entries.find { !it.isFolder && it.parent == folder && "${it.id}" == kept?.get(3) }?.id
         set(
             state.copy(
+                cancelled = state.cancelled?.takeIf { state.drive?.id == drive.id },
                 screen = Screen.Main, drive = drive, error = null, entries = repository.entries,
                 tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
@@ -398,6 +408,7 @@ class AppModel(
                 query = "",
                 deletingFolder = false,
                 cancelId = null,
+                cancelled = state.cancelled?.takeUnless { it.folder in gone },
             ),
         )
         val heading = folders.filterValues { it in gone }.keys.toSet()
@@ -407,7 +418,7 @@ class AppModel(
     fun signOut() {
         place = null
         preparing = null
-        set(AppState(offline = state.offline, demo = repository.demo))
+        set(signedOut().copy(offline = state.offline))
         onSignOut()
         cancelJobs { true }
     }
@@ -429,7 +440,7 @@ class AppModel(
     /** True while back has somewhere to go inside the app. */
     val canGoBack: Boolean
         get() = state.connectionFailed || when (state.screen) {
-            Screen.Qr, Screen.Drives -> false
+            Screen.Phone, Screen.Drives -> false
             Screen.Main -> state.tab != Tab.Files || state.folderId != null || state.fileId != null
             else -> true
         }
@@ -442,7 +453,6 @@ class AppModel(
                 place = null
                 show(Screen.Drives)
             }
-            state.screen == Screen.Phone -> show(Screen.Qr)
             state.screen != Screen.Main -> show(Screen.Phone)
             state.tab != Tab.Files -> select(Tab.Files)
             state.fileId != null -> set(state.copy(fileId = null, fileNote = null))
@@ -461,15 +471,27 @@ class AppModel(
             val files = withContext(io) { read() }
             // Signed out, or on another drive, while the providers were answering.
             if (files.isEmpty() || state.screen != Screen.Main || state.drive != drive) return@launch
-            val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
-            fake.uploads().filter { folders[it.id.toInt()] == folder }.forEach { taken += it.name.lowercase() }
-            for (file in files) {
-                val name = freeName(file.name, taken)
-                taken += name.lowercase()
-                folders[fake.add(name, file.size)] = folder
-            }
-            queue({ true }) { onUploadAction(true) }
+            add(fake, folder, files.map { it.name to it.size })
         }
+    }
+
+    private fun add(fake: FakeUploadExecutor, folder: Int?, files: List<Pair<String, Long>>) {
+        val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
+        fake.uploads().filter { folders[it.id.toInt()] == folder }.forEach { taken += it.name.lowercase() }
+        for ((wanted, size) in files) {
+            val name = freeName(wanted, taken)
+            taken += name.lowercase()
+            folders[fake.add(name, size)] = folder
+        }
+        queue({ true }) { onUploadAction(true) }
+    }
+
+    /** Queues the cancelled file again, from the start. */
+    fun sendAgain() {
+        val fake = executor as? FakeUploadExecutor ?: return
+        val upload = state.cancelled ?: return
+        set(state.copy(cancelled = null))
+        add(fake, upload.folder, listOf(upload.name to upload.size))
     }
 
     /** The fake keeps its files in memory, so this stays on the caller's thread. */
@@ -548,7 +570,9 @@ class AppModel(
 
     fun confirmCancel() {
         val upload = state.cancelling
-        set(state.copy(cancelId = null))
+        // shortcut: only the fake can queue a file again by name and size; offer it for the bridge
+        // once it can reopen the source.
+        set(state.copy(cancelId = null, cancelled = upload.takeIf { executor is FakeUploadExecutor }))
         cancel(listOfNotNull(upload))
     }
 

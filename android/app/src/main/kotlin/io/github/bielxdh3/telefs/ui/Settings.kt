@@ -44,6 +44,15 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Title(stringResource(R.string.tab_settings), Modifier.padding(16.dp))
+        state.account?.let {
+            Column(
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Text(it.name, style = MaterialTheme.typography.titleMedium)
+                Text(it.phone, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            }
+            HorizontalDivider()
+        }
         Section(stringResource(R.string.theme))
         Choices(
             listOf("" to R.string.follow_phone, "light" to R.string.theme_light, "dark" to R.string.theme_dark),
@@ -98,6 +107,12 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                 .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
             color = MaterialTheme.colorScheme.primary,
             style = MaterialTheme.typography.labelLarge,
+        )
+        Text(
+            stringResource(R.string.version_line),
+            Modifier.padding(16.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
         )
     }
 }

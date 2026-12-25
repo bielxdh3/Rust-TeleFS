@@ -304,6 +304,7 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
         )
     }
     MainButton(stringResource(R.string.send_code), send, enabled = !state.offline)
+    if (!state.demo) Fine(stringResource(R.string.session_stays))
 }
 
 @Composable
@@ -338,6 +339,9 @@ private fun ColumnScope.Password(model: AppModel, state: AppState) {
         }, R.string.password_label, state.error, KeyboardType.Password, send,
         transformation = PasswordVisualTransformation(),
     )
+    state.passwordHint?.let {
+        Text(stringResource(R.string.password_hint, it), color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.sign_in), send)
 }

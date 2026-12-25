@@ -19,6 +19,7 @@ class ScreensTest {
 
     @Test
     fun theQrCodeExpiresAfterAMinuteAndCanBeRenewed() {
+        model.useQr()
         repeat(QR_SECONDS - 1) { model.tick() }
         assertFalse(state.qrExpired)
         model.tick()
@@ -54,13 +55,13 @@ class ScreensTest {
         model.setOffline(true)
         model.qrScanned()
         assertTrue(state.connectionFailed)
-        assertEquals(Screen.Qr, state.screen)
+        assertEquals(Screen.Phone, state.screen)
         model.retryConnection()
         assertTrue(state.connectionFailed)
         model.setOffline(false)
         model.retryConnection()
         assertFalse(state.connectionFailed)
-        assertEquals(Screen.Qr, state.screen)
+        assertEquals(Screen.Phone, state.screen)
     }
 
     @Test
