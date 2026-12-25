@@ -72,7 +72,7 @@ data class Upload(
     val parts get() = ((size + PART - 1) / PART).toInt()
     val partsSent get() = if (sent >= size) parts else (sent / PART).toInt()
     val marks get() = parts.coerceIn(1, MAX_MARKS)
-    val percent get() = (sent * 100 / size).toInt()
+    val percent get() = if (size == 0L) 100 else (sent * 100 / size).toInt()
 
     /** Null until there is enough of a sample to estimate from. */
     fun secondsLeft(): Long? =
@@ -371,12 +371,25 @@ class AppModel(
         return true
     }
 
-    /** Queues an invented video for the current folder. */
-    fun addUpload() {
+    /** Queues the files chosen in the picker into the current folder. [read] asks their providers. */
+    fun addFiles(read: () -> List<PickedFile>) {
         // The real bridge queues by writing a file; only the fake is told to.
         val fake = executor as? FakeUploadExecutor ?: return
-        invent(fake)
-        queue({ true }) { onUploadAction(true) }
+        val drive = state.drive
+        val folder = state.folderId
+        scope.launch {
+            val files = withContext(io) { read() }
+            // Signed out, or on another drive, while the providers were answering.
+            if (files.isEmpty() || state.screen != Screen.Main || state.drive != drive) return@launch
+            val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
+            fake.uploads().filter { folders[it.id.toInt()] == folder }.forEach { taken += it.name.lowercase() }
+            for (file in files) {
+                val name = freeName(file.name, taken)
+                taken += name.lowercase()
+                folders[fake.add(name, file.size)] = folder
+            }
+            queue({ true }) { onUploadAction(true) }
+        }
     }
 
     /** The fake keeps its files in memory, so this stays on the caller's thread. */

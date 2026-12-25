@@ -223,7 +223,8 @@ private fun Marks(upload: Upload) {
     ) {
         val gap = 2.dp.toPx()
         val width = (size.width - gap * (upload.marks - 1)) / upload.marks
-        val filled = upload.sent.toFloat() / upload.size * upload.marks
+        // An empty file has nothing to fill: 1 as the divisor keeps it a number.
+        val filled = upload.sent.toFloat() / upload.size.coerceAtLeast(1) * upload.marks
         for (i in 0 until upload.marks) {
             val at = Offset(i * (width + gap), 0f)
             drawRect(todo, at, Size(width, size.height))
