@@ -242,6 +242,24 @@ impl Queue {
         })
     }
 
+    /// Resume every paused upload, as [`Queue::set_paused`] does one: a failed one starts a fresh
+    /// attempt. Returns how many there were.
+    pub(crate) fn resume_all(&self) -> Result<u64> {
+        self.db.tx_durable(|c| {
+            let n = c.execute(
+                "UPDATE upload_jobs SET paused = 0,
+                     state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
+                     attempts = CASE WHEN state = 'failed' THEN 0 ELSE attempts END,
+                     next_attempt_at = CASE WHEN state = 'failed' THEN 0 ELSE next_attempt_at END,
+                     last_error = CASE WHEN state = 'failed' THEN NULL ELSE last_error END,
+                     updated_at = ?1
+                 WHERE paused = 1 AND state IN ('staged', 'queued', 'uploading', 'failed')",
+                [now_ms()],
+            )?;
+            Ok(n as u64)
+        })
+    }
+
     /// Unpublished files whose bytes exist only in RAM, and how many of those wait for the user
     /// (paused, failed or unverified: no upload pass will ever pick them up).
     pub(crate) fn ram_only(&self) -> Result<(u64, u64)> {

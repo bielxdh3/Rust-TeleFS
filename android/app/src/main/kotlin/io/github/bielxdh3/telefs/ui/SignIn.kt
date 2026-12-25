@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -48,6 +49,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -108,7 +110,8 @@ private fun ColumnScope.Qr(model: AppModel, state: AppState) {
     if (state.qrExpired) {
         Heading(R.string.qr_title, R.string.qr_expired_text)
         Box(
-            Modifier.size(200.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp)),
+            Modifier.align(Alignment.CenterHorizontally).size(200.dp)
+                .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp)),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -125,7 +128,7 @@ private fun ColumnScope.Qr(model: AppModel, state: AppState) {
     Heading(R.string.qr_title, R.string.qr_text)
     val label = stringResource(R.string.qr_sample)
     // A sample pattern, not a scannable code; always dark on white, as a real one has to be.
-    Canvas(Modifier.size(200.dp).background(Color.White).padding(12.dp).semantics { contentDescription = label }) {
+    Canvas(Modifier.align(Alignment.CenterHorizontally).size(200.dp).background(Color.White).padding(12.dp).semantics { contentDescription = label }) {
         val cell = size.width / 21
         for (x in 0 until 21) for (y in 0 until 21) {
             val corner = (x < 7 && (y < 7 || y > 13)) || (x > 13 && y < 7)
@@ -162,7 +165,7 @@ private fun Field(
         // Spoken by the field itself.
         Text(name, Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.labelMedium)
         var focused by remember { mutableStateOf(false) }
-        val style = MaterialTheme.typography.titleLarge.copy(color = MaterialTheme.colorScheme.onSurface)
+        val style = MaterialTheme.typography.titleLarge.copy(color = MaterialTheme.colorScheme.onSurface, fontWeight = FontWeight.Normal)
         BasicTextField(
             value,
             onValue,
@@ -330,7 +333,7 @@ private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
     // Not saveable, like the account password.
     var password by remember { mutableStateOf("") }
     val unlock = { model.unlockDrive(password) }
-    IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
+    IconButton({ model.back() }, Modifier.offset(x = (-12).dp)) { Icon(Icons.back, stringResource(R.string.back)) }
     Title(stringResource(R.string.unlock_title, state.drive?.name.orEmpty()))
     Text(stringResource(R.string.unlock_text), color = MaterialTheme.colorScheme.onSurfaceVariant)
     Field(

@@ -202,6 +202,47 @@ async fn stopping_a_disk_backed_drive_loses_nothing() {
     assert_eq!(states(&fx.drive), [UploadState::Queued]);
 }
 
+/// The PC resumes one paused upload at a time; this is that, for every paused one.
+#[tokio::test]
+async fn resume_all_queues_the_paused_uploads_and_no_others() {
+    let fx = fx_with(config());
+    queued_file(&fx.drive, "a").await;
+    fx.fake
+        .fail_next("send_document", 1, TgError::rpc(400, "MEDIA_INVALID", None));
+    send(&fx.drive).await;
+    queued_file(&fx.drive, "b").await;
+    queued_file(&fx.drive, "c").await;
+    assert_eq!(fx.drive.pause_all_uploads().unwrap(), 2);
+
+    assert_eq!(fx.drive.resume_all_uploads().unwrap(), 2);
+    assert_eq!(fx.drive.resume_all_uploads().unwrap(), 0);
+
+    send(&fx.drive).await;
+    // The failed one was not paused: it waits for `retry_failed_uploads`.
+    let mut left = states(&fx.drive);
+    left.retain(|state| *state != UploadState::Confirmed);
+    assert_eq!(left, [UploadState::Failed]);
+}
+
+/// `stop_uploads` does not put a paused upload that exists only in memory on disk: it holds the
+/// process until the upload is resumed and sent.
+#[tokio::test]
+async fn resume_all_frees_what_a_stop_left_paused_in_memory() {
+    let fx = fx_with(VolumeConfig {
+        memory_staging: true,
+        ..config()
+    });
+    queued_file(&fx.drive, "a").await;
+    fx.drive.pause_all_uploads().unwrap();
+    assert_eq!(fx.drive.stop_uploads().await.unwrap(), 1);
+
+    assert_eq!(fx.drive.resume_all_uploads().unwrap(), 1);
+
+    assert!(fx.drive.next_upload_due().unwrap().unwrap() <= now_ms());
+    send(&fx.drive).await;
+    assert_eq!(fx.drive.stop_uploads().await.unwrap(), 0);
+}
+
 struct Gate(bool);
 
 impl ffi::UploadGate for Gate {
@@ -223,6 +264,8 @@ async fn the_executor_is_driven_through_the_exported_object() {
     file.close_file().unwrap();
 
     assert!(drive.next_upload_due().unwrap().is_some());
+    assert_eq!(drive.pause_all_uploads().unwrap(), 1);
+    assert_eq!(drive.resume_all_uploads().unwrap(), 1);
     assert_eq!(drive.pause_all_uploads().unwrap(), 1);
     let upload = drive.uploads(0).unwrap().remove(0);
     assert!(

@@ -152,7 +152,7 @@ fun FileScreen(model: AppModel, state: AppState) {
                 Fact(
                     R.string.fact_type,
                     when (kind) {
-                        FileKind.Image -> stringResource(R.string.type_image, extensionLabel(file.name))
+                        FileKind.Image -> stringResource(R.string.type_image, if (file.name.endsWith(".png", true)) "PNG" else "JPEG")
                         FileKind.Pdf -> stringResource(R.string.type_pdf)
                         FileKind.Sheet -> stringResource(R.string.type_sheet)
                         FileKind.Video -> stringResource(R.string.type_video)

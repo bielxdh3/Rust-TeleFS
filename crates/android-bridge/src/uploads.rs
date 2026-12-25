@@ -87,6 +87,12 @@ impl<S: RemoteStorage> Drive<S> {
         Ok(self.volume.pause_all_uploads()?)
     }
 
+    /// Resume every paused upload, as [`Drive::resume_upload`] does one; returns how many there
+    /// were. Failed uploads that were not paused stay failed.
+    pub fn resume_all_uploads(&self) -> Result<u64> {
+        Ok(self.volume.resume_all_uploads()?)
+    }
+
     /// Queue every failed upload again; returns how many there were.
     pub fn retry_failed_uploads(&self) -> Result<u64> {
         Ok(self.volume.retry_failed()?)
