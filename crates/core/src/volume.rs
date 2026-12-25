@@ -1028,6 +1028,11 @@ impl<S: RemoteStorage> Volume<S> {
             .replace_readonly_remote_view(folder, child, directories, files)
     }
 
+    /// See [`Catalog::remote_view_refs`].
+    pub fn remote_view_refs(&self) -> Result<Vec<RemoteRef>> {
+        self.inner.catalog.remote_view_refs()
+    }
+
     /// Remove a read-only remote tree from the catalog without deleting any remote documents.
     pub fn remove_readonly_remote_tree(&self, root: &str) -> Result<()> {
         self.inner.catalog.remove_readonly_remote_tree(root)

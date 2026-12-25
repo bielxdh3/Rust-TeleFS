@@ -709,6 +709,15 @@ impl Catalog {
         })
     }
 
+    /// Every existing remote document some read-only view is backed by.
+    pub fn remote_view_refs(&self) -> Result<Vec<RemoteRef>> {
+        self.db.with(|c| {
+            let mut query = c.prepare("SELECT remote_ref FROM remote_view_files")?;
+            let refs = query.query_map([], |row| row.get::<_, String>(0).map(RemoteRef))?;
+            Ok(refs.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
     pub fn in_remote_view(&self, node: &Node) -> Result<bool> {
         self.db.with(|c| in_remote_view(c, node))
     }
