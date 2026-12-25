@@ -58,7 +58,11 @@ class MainActivityTest {
     private val service get() = ComponentName(app, UploadService::class.java)
 
     private fun MainActivity.addUpload() {
-        ViewModelProvider(this)[AppViewModel::class.java].model.addUpload()
+        val model = ViewModelProvider(this)[AppViewModel::class.java].model
+        // Files are only queued into an open drive.
+        model.qrScanned()
+        model.openDrive(model.state.drives.first().id)
+        model.addUpload()
         idle()
     }
 
