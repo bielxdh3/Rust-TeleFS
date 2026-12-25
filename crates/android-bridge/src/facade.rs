@@ -69,7 +69,8 @@ impl<S: RemoteStorage> Drive<S> {
 
     /// Delete a file, or a folder with everything in it, as Explorer does on the PC: one node at a
     /// time, the contents before their folder, each as [`Drive::delete`] would (pending uploads are
-    /// cancelled, open files stop working). The first failure or a cancellation stops the walk:
+    /// cancelled, open files stop working). What is moved out of the folder meanwhile is kept. The
+    /// first failure or a cancellation stops the walk:
     /// what was already deleted stays deleted, and the rest stays where it was.
     pub fn delete_tree(&self, id: NodeId, cancel: &Cancellation) -> Result<()> {
         // The catalog refuses the root itself, but only after its contents were gone.
@@ -89,10 +90,13 @@ impl<S: RemoteStorage> Drive<S> {
                     pending.extend(children.into_iter().rev().map(|child| (child, false)));
                 })
             } else {
-                self.volume.delete_id(node.id)
+                match node.parent {
+                    Some(parent) if node.id != id => self.volume.delete_within(node.id, parent, id),
+                    _ => self.volume.delete_id(node.id),
+                }
             };
             match done {
-                // Somebody else removed it meanwhile.
+                // Somebody else removed it, or moved it elsewhere, meanwhile.
                 Err(CoreError::NotFound) => {}
                 done => done?,
             }

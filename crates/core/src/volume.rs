@@ -529,6 +529,43 @@ impl<S> Drop for PartialWrite<S> {
     }
 }
 
+/// A truncate saving over a lost file, which `begin_truncate` marked as new content in the making.
+/// Dropped without [`LostSave::saved`] (it failed or was cancelled), the file is lost again.
+struct LostSave<'a, S> {
+    volume: &'a Volume<S>,
+    id: NodeId,
+    saved: bool,
+}
+
+impl<S> LostSave<'_, S> {
+    /// The length changed: closing `h` now says the new content is complete.
+    fn saved(mut self, h: Handle) {
+        self.saved = true;
+        if let Some(open) = lock(&self.volume.inner.handles).get_mut(&h.0) {
+            open.creating = true;
+        }
+    }
+}
+
+impl<S> Drop for LostSave<'_, S> {
+    fn drop(&mut self) {
+        if self.saved {
+            return;
+        }
+        let undone = self.volume.inner.db.tx(|c| {
+            c.execute(
+                "UPDATE nodes SET content_lost = 1 WHERE id = ?1 AND content_lost = 2",
+                [self.id as i64],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = undone {
+            // still marked as in the making, which no close clears
+            tracing::warn!("could not restore a lost file's marker: {e}");
+        }
+    }
+}
+
 struct ActiveUploadPart<'a>(&'a AtomicU64);
 
 impl ActiveUploadPart<'_> {
@@ -1152,20 +1189,37 @@ impl<S: RemoteStorage> Volume<S> {
     /// Delete a file or an empty directory (logical tombstone).
     pub fn delete(&self, path: &str) -> Result<()> {
         self.require_writable()?;
-        self.delete_node(self.resolve(path)?)
+        let node = self.resolve(path)?;
+        self.delete_node(node.id, node, |catalog, id| catalog.delete(id))
     }
 
     /// [`Volume::delete`] by node id.
     pub fn delete_id(&self, id: NodeId) -> Result<()> {
         self.require_writable()?;
-        self.delete_node(self.inner.catalog.get(id)?)
+        let node = self.inner.catalog.get(id)?;
+        self.delete_node(id, node, |catalog, id| catalog.delete(id))
     }
 
-    fn delete_node(&self, node: Node) -> Result<()> {
+    /// [`Volume::delete_id`] for a walk down the folder `top`: deletes `id` only while it is still
+    /// in `parent` and inside `top`, and is `NotFound` once somebody moved it away.
+    pub fn delete_within(&self, id: NodeId, parent: NodeId, top: NodeId) -> Result<()> {
+        self.require_writable()?;
+        let node = self.inner.catalog.get(id)?;
+        self.delete_node(id, node, |catalog, id| {
+            catalog.delete_within(id, parent, top)
+        })
+    }
+
+    fn delete_node(
+        &self,
+        id: NodeId,
+        node: Node,
+        delete: impl FnOnce(&Catalog, NodeId) -> Result<()>,
+    ) -> Result<()> {
         self.ensure_not_remote_view(&node)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
-        self.inner.catalog.delete(node.id)?;
+        delete(&self.inner.catalog, id)?;
         st.bump_all();
         let removed = self.inner.cache.remove(node.id);
         self.cancel_node(node.id);
@@ -1714,9 +1768,13 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
-        self.begin_truncate(h, id, len)?;
+        let lost = self.begin_truncate(h, id, len)?;
         self.truncate_node(id, len, false, &self.inner.quiesce)
-            .await
+            .await?;
+        if let Some(lost) = lost {
+            lost.saved(h);
+        }
+        Ok(())
     }
 
     /// Like [`Volume::truncate`]; cancelling `token` ends it with `Cancelled` before the length
@@ -1732,18 +1790,23 @@ impl<S: RemoteStorage> Volume<S> {
         if token.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        self.begin_truncate(h, id, len)?;
+        let lost = self.begin_truncate(h, id, len)?;
         let stop = self.inner.quiesce.child_token();
         let truncate = self.truncate_node(id, len, false, &stop);
         let result = stoppable(token, &stop, truncate).await;
         match result {
             Err(_) if token.is_cancelled() => Err(CoreError::Cancelled),
-            result => result,
+            result => {
+                if let (Ok(()), Some(lost)) = (&result, lost) {
+                    lost.saved(h);
+                }
+                result
+            }
         }
     }
 
     /// What a truncate through handle `h` records before the length changes.
-    fn begin_truncate(&self, h: Handle, id: NodeId, len: u64) -> Result<()> {
+    fn begin_truncate(&self, h: Handle, id: NodeId, len: u64) -> Result<Option<LostSave<'_, S>>> {
         let node = self.file(id)?;
         // saving over a file whose content was lost, even as an empty file, is a new content
         let saving_over_lost = self.inner.db.tx(|c| {
@@ -1752,13 +1815,14 @@ impl<S: RemoteStorage> Volume<S> {
                 [id as i64],
             )?)
         })? > 0;
-        if saving_over_lost && let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
-            open.creating = true;
-        }
         if node.size != len {
             self.mark_handle_wrote(h);
         }
-        Ok(())
+        Ok(saving_over_lost.then(|| LostSave {
+            volume: self,
+            id,
+            saved: false,
+        }))
     }
 
     /// `by_import` is set only by the import that replaces the file, which may cut it while
