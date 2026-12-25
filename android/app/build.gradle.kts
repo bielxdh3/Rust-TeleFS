@@ -57,6 +57,11 @@ android {
         compose = true
     }
 
+    // The screen tests run on the JVM (Robolectric) and need the app's strings.
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -84,9 +89,16 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // The jar, unlike the aar, carries JNA's native part for the machine that runs the unit tests.
     testImplementation("net.java.dev.jna:jna:5.19.1")
+    testImplementation(platform("androidx.compose:compose-bom:2025.12.00"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("org.robolectric:robolectric:4.16.1")
+    // The empty activity the screen tests are drawn in: debug builds only, never a release.
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
 tasks.withType<Test>().configureEach {
     // The host build of the bridge, so that unit tests call the real Rust code.
     systemProperty("jna.library.path", rootDir.resolve("../target/debug").absolutePath)
+    // So that the CI log says what a failed assertion saw.
+    testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
 }
