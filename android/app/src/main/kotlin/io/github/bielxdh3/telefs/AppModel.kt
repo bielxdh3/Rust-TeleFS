@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs
 
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
+import io.github.bielxdh3.telefs.upload.Phase
 import io.github.bielxdh3.telefs.upload.UploadExecutor
 import io.github.bielxdh3.telefs.upload.notice
 import java.time.LocalDate
@@ -504,6 +505,9 @@ class AppModel(
 
     /** A new process may find the notification of a queue it does not have. */
     fun reconcile() = queue({ notice(executor.uploads()).left == 0 }) { onEmptyQueue() }
+
+    /** The app is visible again. The system does not restart the service: start it if it has work. */
+    fun foregrounded() = queue({ notice(executor.uploads()).phase == Phase.Sending }) { onUploadAction(false) }
 
     /** Once a second: ages the QR code and looks at what the service has done. */
     fun tick() {

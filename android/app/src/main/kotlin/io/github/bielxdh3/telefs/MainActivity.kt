@@ -57,6 +57,11 @@ class MainActivity : ComponentActivity() {
         setContent { App(viewModel.model, viewModel.state) }
     }
 
+    override fun onStart() {
+        super.onStart()
+        viewModel.model.foregrounded()
+    }
+
     // A refused permission does not stop the service, only its notification.
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
