@@ -791,6 +791,27 @@ fn a_rolled_back_eviction_found_by_a_read_forgets_the_whole_file() {
     assert_eq!(f.cache.stats().unwrap().used, 0);
 }
 
+/// The COMMIT that follows the recreation of a lost file fails: the old rows must already be gone,
+/// or the empty file would stay next to them and they would read as zeros.
+#[test]
+fn a_failed_commit_after_recreating_a_lost_file_never_leaves_zeros_to_read() {
+    let f = fx(1000);
+    let n = f.node("a");
+    two_clean_blocks(&f, n);
+    std::fs::remove_file(f.cache.dir.join(f.cache.file_name(n))).unwrap();
+    // a deferred foreign key is only checked by COMMIT, so the new entry fails exactly there
+    let sql = |sql: &str| f.db.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
+    sql(
+        "CREATE TABLE refused(node REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse AFTER INSERT ON cache_entries
+         BEGIN INSERT INTO refused VALUES (-1); END;",
+    );
+    assert!(f.cache.put_clean_block(n, 1, 200, &[1; 100]).is_err());
+    assert!(f.cache.dir.join(f.cache.file_name(n)).exists());
+    sql("DROP TRIGGER refuse");
+    lower_blocks_are_not_read_as_zeros(&f, n);
+}
+
 /// An eviction by another node can delete the file while a block is about to be written.
 #[test]
 fn a_file_lost_while_a_block_is_written_is_not_recreated_around_old_rows() {

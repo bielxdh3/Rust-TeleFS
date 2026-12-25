@@ -1078,11 +1078,25 @@ impl Cache {
         if !self.read_cache {
             return Ok(false);
         }
+        // An entry of another version, or whose file is gone, is obsolete. Its removal is committed
+        // durably on its own, before the file is created again: a failed COMMIT further down must
+        // not bring the old rows back next to an empty file, which would read as zeros.
+        let stale = |e: &CacheEntry| {
+            !e.dirty && (e.version != version || !self.dir.join(self.file_name(node)).exists())
+        };
+        if self.entry(node)?.as_ref().is_some_and(stale) {
+            self.db.tx_durable(|c| match entry(c, node)? {
+                Some(e) if stale(&e) => self.drop_entry(c, node),
+                _ => Ok(()),
+            })?;
+        }
         let plan = self.db.tx(|c| {
             let mut bytes = 0;
             match entry(c, node)? {
                 Some(e) if e.dirty => return Ok(Plan::Done(false)),
-                Some(e) if e.version == version && self.dir.join(self.file_name(node)).exists() => {
+                // gone stale since the check above: leave it to the next fetch
+                Some(e) if stale(&e) => return Ok(Plan::Done(false)),
+                Some(e) => {
                     let known = c
                         .query_row(
                             "SELECT 1 FROM cache_blocks WHERE node = ?1 AND off = ?2",
@@ -1095,7 +1109,6 @@ impl Cache {
                     }
                     bytes = e.bytes;
                 }
-                Some(_) => self.drop_entry(c, node)?,
                 None => {}
             }
             match self.account(c, node, version, false, bytes + data.len() as u64) {
