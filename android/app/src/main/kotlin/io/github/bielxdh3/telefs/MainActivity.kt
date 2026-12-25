@@ -11,10 +11,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import io.github.bielxdh3.telefs.ui.App
+import io.github.bielxdh3.telefs.upload.UploadHost
+import io.github.bielxdh3.telefs.upload.UploadService
+import io.github.bielxdh3.telefs.upload.askForUploadNotifications
 import java.util.Locale
 
 class AppViewModel : ViewModel() {
-    val model = AppModel()
+    val model = AppModel(executor = UploadHost.executor, onOffline = { UploadHost.offline = it })
     var state by mutableStateOf(model.state)
         private set
 
@@ -37,7 +40,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        viewModel.model.onUploadAction = { added ->
+            // Only a new upload asks for notifications; the answer starts the service below.
+            if (!added || !askForUploadNotifications(0)) UploadService.start(this)
+        }
         setContent { App(viewModel.model, viewModel.state) }
+    }
+
+    // A refused permission does not stop the service, only its notification.
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        UploadService.start(this)
     }
 
     companion object {

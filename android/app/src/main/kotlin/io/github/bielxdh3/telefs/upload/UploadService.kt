@@ -16,24 +16,26 @@ import android.os.IBinder
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val CHANNEL = "uploads"
 private const val PROGRESS_ID = 1
 private const val STOPPED_ID = 2
-private const val PAUSE = "pause"
-private const val RESUME = "resume"
-private const val RETRY = "retry"
 
 /** What the service works with. The bridge replaces the fake here. */
 object UploadHost {
     var executor: UploadExecutor = FakeUploadExecutor { delay(it) }
-    var policy = UploadPolicy { true }
+
+    /** The offline switch in Settings, which stands in for having no network. */
+    @Volatile var offline = false
+    var policy = UploadPolicy { !offline }
 }
 
 /**
@@ -56,6 +58,10 @@ class UploadService : Service() {
     private val scope = MainScope()
     private var sending: Job? = null
     private var lastStart = 0
+    private var acting = 0
+
+    // What startForeground shows before the executor has been read off the main thread.
+    private var last = Notice(Phase.Sending, 0, 0)
     private val manager get() = getSystemService(NotificationManager::class.java)
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -68,34 +74,38 @@ class UploadService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStart = startId
-        val executor = UploadHost.executor
         try {
             // Every start has to do this, including the ones from the notification's buttons.
-            startForeground(PROGRESS_ID, progress(current(), true), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            startForeground(PROGRESS_ID, progress(last, true), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } catch (refused: IllegalStateException) {
             // Android 15: today's time for dataSync is used up until the user opens the app.
             stopped()
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        when (intent?.action) {
-            PAUSE -> executor.pauseAll()
-            RESUME -> executor.resumeAll()
-            RETRY -> executor.retryFailed()
-        }
         manager.cancel(STOPPED_ID)
-        manager.notify(PROGRESS_ID, progress(current(), true))
-        if (sending?.isActive != true) sending = scope.launch { send() }
+        acting++
+        scope.launch {
+            try {
+                show(act(UploadHost.executor, intent?.action))
+            } finally {
+                acting--
+            }
+            if (sending?.isActive != true) sending = scope.launch { send() }
+        }
         return START_NOT_STICKY
     }
 
-    private fun current() = notice(UploadHost.executor.uploads())
+    private fun show(notice: Notice) {
+        last = notice
+        manager.notify(PROGRESS_ID, progress(notice, true))
+    }
 
     private suspend fun send() {
         val ticker = scope.launch {
             while (true) {
                 delay(1_000)
-                manager.notify(PROGRESS_ID, progress(current(), true))
+                show(act(UploadHost.executor, null))
             }
         }
         val end = try {
@@ -108,6 +118,8 @@ class UploadService : Service() {
         } finally {
             ticker.cancel()
         }
+        // A start still being handled sends again: stopping now would drop it.
+        if (acting > 0) return
         if (end == null || end.phase == Phase.Done) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -125,7 +137,7 @@ class UploadService : Service() {
         scope.launch {
             withTimeoutOrNull(3_000) {
                 job?.join()
-                UploadHost.executor.stopUploads()
+                withContext(Dispatchers.IO) { UploadHost.executor.stopUploads() }
             }
             stopped()
             stopForeground(STOP_FOREGROUND_REMOVE)

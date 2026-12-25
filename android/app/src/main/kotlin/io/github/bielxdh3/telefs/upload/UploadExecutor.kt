@@ -28,6 +28,15 @@ interface UploadExecutor {
     fun resumeAll()
 
     fun retryFailed()
+
+    /** `Drive.pause_upload`. */
+    fun pause(upload: Upload)
+
+    /** `Drive.resume_upload`: a paused or failed one. */
+    fun resume(upload: Upload)
+
+    /** `Drive.cancel_upload`. */
+    fun cancel(upload: Upload)
 }
 
 /**

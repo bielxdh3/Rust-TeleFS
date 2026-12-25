@@ -1,5 +1,7 @@
 package io.github.bielxdh3.telefs.upload
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import uniffi.telefs_android_bridge.Upload
 import uniffi.telefs_android_bridge.UploadState
 
@@ -27,6 +29,20 @@ fun notice(uploads: List<Upload>): Notice {
     return Notice(phase, files.count { it.state != UploadState.CONFIRMED }, percent)
 }
 
+internal const val PAUSE = "pause"
+internal const val RESUME = "resume"
+internal const val RETRY = "retry"
+
+/** Does what a notification button asks, off the caller's thread, and says where that leaves the queue. */
+suspend fun act(executor: UploadExecutor, action: String?): Notice = withContext(Dispatchers.IO) {
+    when (action) {
+        PAUSE -> executor.pauseAll()
+        RESUME -> executor.resumeAll()
+        RETRY -> executor.retryFailed()
+    }
+    notice(executor.uploads())
+}
+
 /** Runs upload passes until there is nothing the service can send, and says why it ended. */
 class UploadLoop(
     private val executor: UploadExecutor,
@@ -34,7 +50,10 @@ class UploadLoop(
     private val now: () -> Long,
     private val sleep: suspend (Long) -> Unit,
 ) {
-    suspend fun run(): Notice {
+    /** The executor's calls read and write the disk: never on the caller's thread. */
+    suspend fun run(): Notice = withContext(Dispatchers.IO) { passes() }
+
+    private suspend fun passes(): Notice {
         var passed = false
         while (true) {
             var end = notice(executor.uploads())

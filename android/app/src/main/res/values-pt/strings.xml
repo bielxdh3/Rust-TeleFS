@@ -57,6 +57,7 @@
     <string name="status_queued">Na fila</string>
     <string name="status_uploading">Enviando</string>
     <string name="status_paused">Pausado</string>
+    <string name="status_failed">Falhou</string>
     <string name="status_done">Concluído</string>
     <string name="status_waiting">Esperando conexão</string>
     <string name="to_folder">para %1$s</string>

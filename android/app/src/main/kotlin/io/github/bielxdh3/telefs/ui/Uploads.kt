@@ -48,6 +48,7 @@ import io.github.bielxdh3.telefs.formatSize
 private fun status(upload: Upload, offline: Boolean) = stringResource(
     when {
         upload.status == UploadStatus.Done -> R.string.status_done
+        upload.status == UploadStatus.Failed -> R.string.status_failed
         upload.status == UploadStatus.Paused -> R.string.status_paused
         offline -> R.string.status_waiting
         upload.status == UploadStatus.Uploading -> R.string.status_uploading
@@ -70,6 +71,13 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
         for (upload in queued) {
             ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}", null, { Thumbnail(upload.id, upload.name) }) {
+                // Held or failed rows can be sent again from where they are.
+                if (upload.status == UploadStatus.Paused || upload.status == UploadStatus.Failed) {
+                    val label = if (upload.status == UploadStatus.Failed) R.string.retry else R.string.resume
+                    IconButton({ model.togglePause(upload.id) }) {
+                        Icon(Icons.play, "${stringResource(label)}: ${upload.name}")
+                    }
+                }
                 IconButton({ model.askCancel(upload.id) }) {
                     Icon(Icons.close, stringResource(R.string.cancel_named, upload.name))
                 }
@@ -133,10 +141,17 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val paused = upload.status == UploadStatus.Paused
+            val failed = upload.status == UploadStatus.Failed
+            val paused = upload.status == UploadStatus.Paused || failed
             Action(
                 if (paused) Icons.play else Icons.pause,
-                stringResource(if (paused) R.string.resume else R.string.pause),
+                stringResource(
+                    when {
+                        failed -> R.string.retry
+                        paused -> R.string.resume
+                        else -> R.string.pause
+                    },
+                ),
                 Modifier.weight(1f),
             ) {
                 model.togglePause(upload.id)
