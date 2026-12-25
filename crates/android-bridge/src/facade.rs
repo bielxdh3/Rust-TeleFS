@@ -45,6 +45,15 @@ impl<S: RemoteStorage> Drive<S> {
         Ok(self.volume.stat_id(id)?)
     }
 
+    /// What names this node for good, the same on every device sharing the drive (ids are not).
+    pub fn uid(&self, id: NodeId) -> Result<String> {
+        Ok(self.volume.uid(id)?)
+    }
+
+    pub fn by_uid(&self, uid: &str) -> Result<Node> {
+        Ok(self.volume.by_uid(uid)?)
+    }
+
     /// At most `limit` children from position `offset`, in name order. A short page is the last.
     pub fn list_children(&self, id: NodeId, offset: u32, limit: u32) -> Result<Vec<Node>> {
         let children = self.volume.list_id(id)?.into_iter();
