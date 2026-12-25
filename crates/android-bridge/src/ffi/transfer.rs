@@ -1,8 +1,14 @@
 //! The UniFFI side of [`crate::transfer`].
 
-use super::{Cancellation, Drive, Node, Result};
-use crate::error::ErrorCode;
+use super::{Cancellation, Drive, Node, Pending, Result};
+use crate::error::{BridgeError, ErrorCode};
+use crate::transfer::Progress;
+use crate::{facade, runtime};
+use std::fs::File;
+use std::path::Path;
 use std::sync::Arc;
+use telefs_core::error::CoreError;
+use telefs_core::storage::RemoteStorage;
 
 /// A file of the phone: a path, or the descriptor of a content URI. Rust owns the descriptor
 /// from the call on (Kotlin passes `ParcelFileDescriptor.detachFd()`) and closes it.
@@ -18,26 +24,109 @@ pub trait TransferProgress: Send + Sync {
     fn on_progress(&self, done: u64, total: u64);
 }
 
-#[uniffi::export]
-impl Drive {
-    pub async fn import_file(
-        &self,
-        _source: LocalFile,
-        _parent: u64,
-        _name: String,
-        _progress: Arc<dyn TransferProgress>,
-        _cancel: Arc<Cancellation>,
-    ) -> Result<Node> {
-        Err(crate::error::BridgeError::from(ErrorCode::Io).into())
+fn report(to: Arc<dyn TransferProgress>) -> Progress {
+    Arc::new(move |done, total| to.on_progress(done, total))
+}
+
+fn adopt(fd: i32) -> Result<File> {
+    #[cfg(unix)]
+    if fd >= 0 {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: the caller detached this descriptor and hands over its ownership.
+        return Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }));
+    }
+    let _ = fd;
+    Err(BridgeError::from(ErrorCode::BadHandle).into())
+}
+
+pub(super) trait TransferOps: Send + Sync {
+    fn import<'a>(
+        &'a self,
+        source: LocalFile,
+        parent: u64,
+        name: String,
+        progress: Progress,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, Node>;
+    fn export<'a>(
+        &'a self,
+        id: u64,
+        dest: LocalFile,
+        progress: Progress,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, ()>;
+}
+
+impl<S: RemoteStorage> TransferOps for facade::Drive<S> {
+    fn import<'a>(
+        &'a self,
+        source: LocalFile,
+        parent: u64,
+        name: String,
+        progress: Progress,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, Node> {
+        Box::pin(async move {
+            let source = match source {
+                LocalFile::Path { path } => {
+                    File::open(path).map_err(|e| BridgeError::from(CoreError::Io(e)))?
+                }
+                LocalFile::Descriptor { fd } => adopt(fd)?,
+            };
+            let node = self.import_file(source, parent, &name, progress, cancel);
+            Ok(node.await?.into())
+        })
     }
 
+    fn export<'a>(
+        &'a self,
+        id: u64,
+        dest: LocalFile,
+        progress: Progress,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, ()> {
+        Box::pin(async move {
+            match dest {
+                LocalFile::Path { path } => {
+                    self.export_path(id, Path::new(&path), progress, cancel)
+                        .await?
+                }
+                LocalFile::Descriptor { fd } => {
+                    self.export_file(id, adopt(fd)?, progress, cancel).await?
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+#[uniffi::export]
+impl Drive {
+    /// Send a file of the phone to the drive as the new file `name` in the folder `parent`,
+    /// without a local copy. It needs the network. A descriptor that is not a regular file (a
+    /// cloud provider's pipe) fails with `needs_staging`: copy it to a file and pass its path.
+    pub async fn import_file(
+        &self,
+        source: LocalFile,
+        parent: u64,
+        name: String,
+        progress: Arc<dyn TransferProgress>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<Node> {
+        self.0
+            .import(source, parent, name, report(progress), &cancel.0)
+            .await
+    }
+
+    /// Write a drive file to a new path, or into a descriptor opened for writing. On failure a
+    /// path does not appear; a document behind a descriptor is left to the app to delete.
     pub async fn export_file(
         &self,
-        _id: u64,
-        _dest: LocalFile,
-        _progress: Arc<dyn TransferProgress>,
-        _cancel: Arc<Cancellation>,
+        id: u64,
+        dest: LocalFile,
+        progress: Arc<dyn TransferProgress>,
+        cancel: Arc<Cancellation>,
     ) -> Result<()> {
-        Err(crate::error::BridgeError::from(ErrorCode::Io).into())
+        self.0.export(id, dest, report(progress), &cancel.0).await
     }
 }

@@ -151,7 +151,7 @@ fn publication(id: &[u8]) -> [u8; 16] {
 
 type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
-trait DriveOps: Send + Sync {
+trait DriveOps: transfer::TransferOps {
     fn stat(&self, id: u64) -> Result<Node>;
     fn uid(&self, id: u64) -> Result<String>;
     fn by_uid(&self, uid: &str) -> Result<Node>;
