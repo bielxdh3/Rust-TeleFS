@@ -1,10 +1,16 @@
 package io.github.bielxdh3.telefs
 
 import android.Manifest
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Looper
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import io.github.bielxdh3.telefs.upload.UploadExecutor
@@ -15,6 +21,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -26,8 +33,11 @@ import org.robolectric.annotation.Config
 /** What the activity does with the queue and the service. */
 @RunWith(RobolectricTestRunner::class)
 // SDK 35: Robolectric needs Java 21 for 36, and the build runs on 17.
-@Config(sdk = [35])
+@Config(sdk = [35], qualifiers = "w360dp-h640dp")
 class MainActivityTest {
+    @get:Rule
+    val rule = createEmptyComposeRule()
+
     private val app get() = RuntimeEnvironment.getApplication()
     private val executor = FakeUploadExecutor { }
     private lateinit var previous: UploadExecutor
@@ -57,9 +67,20 @@ class MainActivityTest {
 
     private val service get() = ComponentName(app, UploadService::class.java)
 
+    /** A new upload as the user makes one: signed in, the upload button, the system picker. */
     private fun MainActivity.addUpload() {
-        ViewModelProvider(this)[AppViewModel::class.java].model.addUpload()
+        Robolectric.buildContentProvider(PickedProvider::class.java).create("picked")
+        val model = ViewModelProvider(this)[AppViewModel::class.java].model
+        model.qrScanned()
+        model.openDrive(model.state.drives.first().id)
+        rule.onNode(hasText(getString(R.string.upload))).performClick()
+        rule.waitForIdle()
+        val request = shadowOf(this).nextStartedActivityForResult
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, request.intent.action)
+        shadowOf(this).receiveResult(request.intent, Activity.RESULT_OK, Intent().setData(Uri.parse("content://picked/1")))
+        rule.waitForIdle()
         idle()
+        assertEquals(listOf("Viagem.mp4"), executor.uploads().map { it.name })
     }
 
     @Test
