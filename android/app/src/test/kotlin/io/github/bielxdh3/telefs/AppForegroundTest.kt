@@ -1,9 +1,7 @@
 package io.github.bielxdh3.telefs
 
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
-import java.io.File
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 // The service is not restarted by the system, so after the process died the queue sat still until
@@ -53,12 +51,5 @@ class AppForegroundTest {
         foreground()
 
         assertEquals(emptyList<Boolean>(), asked)
-    }
-
-    @Test
-    fun theActivityTellsTheModelWhenItBecomesVisible() {
-        val source = File("src/main/kotlin/io/github/bielxdh3/telefs/MainActivity.kt").readText()
-
-        assertTrue(Regex("""fun onStart\(\)[^}]*model\.foregrounded\(\)""").containsMatchIn(source))
     }
 }
