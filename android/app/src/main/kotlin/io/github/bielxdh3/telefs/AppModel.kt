@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs
 
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import io.github.bielxdh3.telefs.upload.UploadExecutor
+import io.github.bielxdh3.telefs.upload.notice
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
@@ -28,9 +29,6 @@ data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
 
 enum class FileNote { Shared, Downloaded }
-
-/** [AppModel.session] when signed in with no drive open. No drive has this id. */
-private const val NO_DRIVE = -1
 
 /** How long the sign-in QR code lasts, in seconds. */
 const val QR_SECONDS = 60
@@ -162,19 +160,37 @@ class AppModel(
     private val seconds = mutableMapOf<Int, Int>()
     private val listed = mutableSetOf<Int>()
 
-    /** What to keep for a recreated process: null signed out, else the open drive or [NO_DRIVE]. */
-    val session: Int?
+    /** Where a recreated process was on a drive that has not been opened again yet. */
+    private var place: List<String>? = null
+
+    /**
+     * What to keep for a recreated process, null signed out: the screen, then on a drive its id,
+     * folder, open file, tab and search. Never a code or a password.
+     */
+    val session: ArrayList<String>?
         get() = when (state.screen) {
-            Screen.Qr, Screen.Phone, Screen.Code, Screen.Password -> null
-            Screen.Drives -> NO_DRIVE
-            Screen.DrivePassword, Screen.Main -> state.drive?.id
+            Screen.Qr -> null
+            Screen.Phone, Screen.Code, Screen.Password, Screen.Drives -> arrayListOf(state.screen.name)
+            Screen.DrivePassword -> ArrayList(place ?: listOf(Screen.Main.name, "${state.drive?.id}"))
+            Screen.Main -> arrayListOf(
+                Screen.Main.name,
+                "${state.drive?.id}",
+                "${state.folderId}",
+                "${state.fileId}",
+                state.tab.name,
+                // What was searched for on an encrypted drive does not leave it.
+                if (state.drive?.encrypted == true) "" else state.query,
+            )
         }
 
-    /** Signed in again, on the drive that was open. An encrypted one asks for its password. */
-    fun restore(session: Int?) {
-        if (session == null) return
+    /** Back where [session] was taken. An encrypted drive asks for its password first. */
+    fun restore(session: List<String>?) {
+        val screen = Screen.valueOf(session?.firstOrNull() ?: return)
+        if (screen == Screen.Phone || screen == Screen.Code || screen == Screen.Password) return show(screen)
         signedIn()
-        openDrive(session)
+        if (screen != Screen.Main) return
+        place = session
+        openDrive(session[1].toInt())
     }
 
     private fun set(new: AppState) {
@@ -250,10 +266,17 @@ class AppModel(
 
     private fun enter(drive: Drive) {
         listed.clear()
+        // Only for the drive it was taken on, and only if it got past the drive.
+        val kept = place?.takeIf { it.size > 2 && it[1] == "${drive.id}" }
+        place = null
+        // What is no longer there is left out.
+        val folder = repository.entries.find { it.isFolder && "${it.id}" == kept?.get(2) }?.id
+        val file = repository.entries.find { !it.isFolder && it.parent == folder && "${it.id}" == kept?.get(3) }?.id
         set(
             state.copy(
-                screen = Screen.Main, drive = drive, error = null, tab = Tab.Files, entries = repository.entries,
-                folderId = null, fileId = null, query = "",
+                screen = Screen.Main, drive = drive, error = null, entries = repository.entries,
+                tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
+                folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
             ),
         )
         refresh()
@@ -303,6 +326,7 @@ class AppModel(
     }
 
     fun signOut() {
+        place = null
         set(AppState(offline = state.offline))
         cancelJobs { true }
     }
@@ -333,7 +357,10 @@ class AppModel(
         if (!canGoBack) return false
         when {
             state.connectionFailed -> set(state.copy(connectionFailed = false))
-            state.screen == Screen.DrivePassword -> show(Screen.Drives)
+            state.screen == Screen.DrivePassword -> {
+                place = null
+                show(Screen.Drives)
+            }
             state.screen == Screen.Phone -> show(Screen.Qr)
             state.screen != Screen.Main -> show(Screen.Phone)
             state.tab != Tab.Files -> select(Tab.Files)
@@ -472,9 +499,11 @@ class AppModel(
     /** Nothing of a failed upload is on the drive, so it goes without asking. */
     fun removeUpload(id: Int) = cancel(listOfNotNull(failed(id)))
 
+    /** The queue has nothing left: a notification that says otherwise is from before. */
     var onEmptyQueue: () -> Unit = {}
 
-    fun reconcile() {}
+    /** A new process may find the notification of a queue it does not have. */
+    fun reconcile() = queue({ notice(executor.uploads()).left == 0 }) { onEmptyQueue() }
 
     /** Once a second: ages the QR code and looks at what the service has done. */
     fun tick() {
