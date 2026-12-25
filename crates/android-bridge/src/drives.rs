@@ -18,7 +18,7 @@ use telefs_core::crypto::{KeyStore, MasterKey, unlock_key};
 use telefs_core::error::CoreError;
 use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig};
 use telefs_telegram::snapshot::{RemoteRouting, SnapshotError, SnapshotStore, install_catalog};
-use telefs_telegram::storage::{StorageConfig, TelegramStorage};
+use telefs_telegram::storage::{StorageConfig, TelegramStorage, decode_dialog_ref};
 use telefs_telegram::transport::{ChannelRef, Transport};
 use tokio_util::sync::CancellationToken;
 
@@ -190,7 +190,15 @@ impl<T: Transport> Registry<T> {
         recover_catalog(&folder, &root, &storage, key.as_ref(), &token)?;
         let routing = load_routing(&folder)?;
         storage.configure_routes(&routing.folder_channels, &routing.known_channels);
-        let drive = Drive::open_drive(&root, Arc::new(storage), config, key.as_ref())?;
+        let drive = Drive::open_drive(&root, Arc::new(storage.clone()), config, key.as_ref())?;
+        // As on the PC: the routed folders' dialogs, and the chats whose files were imported,
+        // which only the catalog names here.
+        let mut dialogs: Vec<i64> = (routing.folder_channels.values())
+            .map(|route| route.dialog_id)
+            .collect();
+        let imported = drive.volume.remote_view_refs()?;
+        dialogs.extend(imported.iter().filter_map(decode_dialog_ref).map(|r| r.0));
+        storage.configure_dialog_views(&dialogs);
         // This phone publishes no snapshot, so it cannot tell which remote parts the ones in the
         // channel still refer to: none may be deleted.
         drive.volume.set_snapshot_floor(Some(0))?;
