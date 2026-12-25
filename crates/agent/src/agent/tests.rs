@@ -894,3 +894,44 @@ async fn a_failed_catalog_install_keeps_a_route_chosen_while_it_ran() {
         );
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloading() {
+    let fx = routed_since_the_snapshot().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    let journal = Arc::new(Mutex::new(Vec::new()));
+    let (seen, path) = (journal.clone(), pending_restore_path(&root));
+    BEFORE_INSTALL.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || {
+            *lock(&seen) = std::fs::read(path).unwrap();
+        }));
+    });
+
+    let (reached, release) = fx.agent.transport.pause_next_call("pinned_messages");
+    let mut restore = Box::pin(fx.agent.restore_catalog("d1"));
+    tokio::select! {
+        _ = &mut restore => panic!("the download was expected to wait"),
+        () = reached.notified() => {}
+    }
+    fx.agent.keep_channel(&fx.drive, fx.spare).await.unwrap();
+    release.notify_one();
+    restore.await.unwrap();
+
+    let kept = [fx.chosen.channel, fx.spare];
+    // what a restart would apply, had the agent stopped before installing
+    let pending: PendingRestore = serde_json::from_slice(&lock(&journal)).unwrap();
+    assert_eq!(pending.known_channels, kept);
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
+        assert_eq!(record.known_channels, kept);
+        // and the routes of the snapshot are back
+        assert_eq!(
+            record
+                .folder_channels
+                .get("docs")
+                .map(|route| route.channel),
+            Some(fx.chosen.channel)
+        );
+    }
+    assert_eq!(lock(&fx.drive.routing).known_channels, kept);
+}

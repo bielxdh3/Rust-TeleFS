@@ -4880,12 +4880,23 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 format!("could not verify staged catalog for restore: {e}"),
             )
         })?;
+        let writable = Self::failing_save();
+        // Held until the journal is settled: no route change can be saved in between, to be
+        // undone by the rollback below or by the journal. Nothing from here on awaits.
+        let persist = lock(&self.persist);
+        // The snapshot's channels, and those kept while it downloaded: files sent there already.
+        let mut known_channels = routing.known_channels.clone();
+        for channel in &lock(&d.rec).known_channels {
+            if !rec.known_channels.contains(channel) && !known_channels.contains(channel) {
+                known_channels.push(*channel);
+            }
+        }
         let pending = PendingRestore {
             version: 1,
             head_message_id: Some(restored_head_id),
             catalog_hash: hash_hex(&snapshot_bytes),
             folder_channels: routing.folder_channels.clone(),
-            known_channels: routing.known_channels.clone(),
+            known_channels,
         };
         if let Err(e) = save_pending_restore(&root, &pending) {
             let _ = discard_pending_restore(&root);
@@ -4913,10 +4924,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Some(replaced)
             })
         };
-        let writable = Self::failing_save();
-        // Held until the journal is settled: no route change can be saved in between, to be
-        // undone by the rollback below or by the journal. Nothing from here on awaits.
-        let persist = lock(&self.persist);
         // A journal left behind would apply, after a restart, a restore reported as failed.
         // Without a catalog it is what keeps the next mount from starting an empty one.
         let discard_journal = || {
@@ -4927,7 +4934,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         };
         let replaced = writable
-            .and_then(|()| set_routes(&persist, &routing.folder_channels, &routing.known_channels));
+            .and_then(|()| set_routes(&persist, &routing.folder_channels, &pending.known_channels));
         let replaced = match replaced {
             Ok(replaced) => replaced,
             Err(e) => {
