@@ -23,6 +23,10 @@ pub(crate) struct NodeState {
     pub staged: bool,
     /// An import is replacing the file: writes and truncations are refused until it ends (F15).
     pub importing: bool,
+    /// A write applied in several chunks is under way: nothing is published until it ends.
+    pub partial_write: bool,
+    /// An upload put off publishing because of `partial_write`.
+    pub publish_deferred: bool,
     /// The dirty cache file has bytes written since its last fsync (mirrors the durable flag).
     pub unsynced: bool,
     /// Recent mutations as `(epoch after the last of them, first byte, end)`, oldest first.

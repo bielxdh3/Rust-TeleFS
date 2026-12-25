@@ -465,6 +465,30 @@ impl Queue {
         })
     }
 
+    /// Requeue a job to be tried again after `delay`, without counting a failed attempt.
+    pub(crate) fn defer(&self, node: NodeId, delay: Duration) -> Result<()> {
+        let delay = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+        self.requeue(node)?;
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET next_attempt_at = ?1 WHERE node = ?2 AND state = 'queued'",
+                (now_ms().saturating_add(delay), node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Make a deferred job due at once.
+    pub(crate) fn run_now(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET next_attempt_at = 0 WHERE node = ?1 AND state = 'queued'",
+                [node as i64],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Record a failed attempt; returns the job's new state.
     pub fn fail_attempt(&self, node: NodeId, err: &StorageError) -> Result<JobState> {
         self.db.tx(|c| {

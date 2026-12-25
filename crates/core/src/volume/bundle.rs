@@ -348,6 +348,10 @@ impl<S: RemoteStorage> Volume<S> {
         let guard = self.guard(id);
         let snapshot = {
             let st = lock(&guard);
+            // the ordinary path sends its parts and puts off publishing them
+            if st.partial_write {
+                return Ok(Prepared::Alone);
+            }
             if self.inner.cache.write_pending(id)? {
                 self.inner.queue.mark_unverified(id)?;
                 return Ok(Prepared::Done(UploadOutcome::Cancelled));

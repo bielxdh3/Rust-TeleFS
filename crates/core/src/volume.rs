@@ -32,6 +32,8 @@ use tokio_util::sync::CancellationToken;
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
 /// The most a pause may make be sent again: a larger part on the wire is finished instead.
 const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
+/// How soon an upload that found a write half applied is tried again, if the write goes on.
+const PARTIAL_WRITE_RETRY: Duration = Duration::from_millis(200);
 /// RAM staging is capped at 1024 MiB even when an internal caller supplies a larger limit.
 pub const MAX_MEMORY_STAGING_BYTES: u64 = 4096 << 20;
 pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
@@ -496,6 +498,27 @@ impl<S> Drop for Inner<S> {
 
 /// Count of puts in flight per publication (see [`Inner::live`]).
 type Live = Arc<Mutex<HashMap<UploadId, u32>>>;
+
+/// Marks a file as half written while this lives: an upload may send its parts, but does not
+/// publish them. Dropping it makes a publication put off meanwhile due at once.
+struct PartialWrite<S> {
+    vol: Volume<S>,
+    id: NodeId,
+    guard: Arc<Mutex<NodeState>>,
+}
+
+impl<S> Drop for PartialWrite<S> {
+    fn drop(&mut self) {
+        let mut st = lock(&self.guard);
+        st.partial_write = false;
+        if std::mem::take(&mut st.publish_deferred)
+            && let Err(e) = self.vol.inner.queue.run_now(self.id)
+        {
+            // the job is still queued and runs when its delay ends
+            tracing::warn!("could not hurry a deferred upload: {e}");
+        }
+    }
+}
 
 struct ActiveUploadPart<'a>(&'a AtomicU64);
 
@@ -1422,7 +1445,8 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
         let stop = &self.inner.quiesce;
-        self.write_until(h, offset, data, stop, &mut 0).await
+        let mut partial = None;
+        self.write_until(h, offset, data, stop, &mut 0, &mut partial).await
     }
 
     /// Like [`Volume::write`]; cancelling `token` ends this write with `Cancelled`, leaving other
@@ -1440,7 +1464,9 @@ impl<S: RemoteStorage> Volume<S> {
         // resolved first: the handle may be closed while the write waits
         let id = self.node_of(h);
         let mut applied = 0;
-        let write = self.write_until(h, offset, data, &stop, &mut applied);
+        // outlives the write itself, so nothing is published before the file is held
+        let mut partial = None;
+        let write = self.write_until(h, offset, data, &stop, &mut applied, &mut partial);
         let result = stoppable(token, &stop, write).await;
         if token.is_cancelled() && result.is_err() {
             if applied > 0 {
@@ -1451,9 +1477,9 @@ impl<S: RemoteStorage> Volume<S> {
         result
     }
 
-    /// Keep a half applied write from being published. The new epoch stops an upload that is
-    /// already running before it publishes. With nothing dirty, an upload already took the data
-    /// and there is nothing left to hold.
+    /// Keep a half applied write from being published once it is no longer under way. The new
+    /// epoch stops an upload that is already running before it publishes. With nothing dirty,
+    /// there is nothing to hold.
     fn hold_partial_write(&self, id: NodeId) -> Result<()> {
         let guard = self.guard(id);
         let mut st = lock(&guard);
@@ -1465,7 +1491,8 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.queue.mark_unverified(id)
     }
 
-    /// [`Volume::write`] until `stop`; `applied` counts the bytes the file has taken.
+    /// [`Volume::write`] until `stop`; `applied` counts the bytes the file has taken. A write
+    /// split in chunks leaves its mark in `partial`, which the caller drops once it is done.
     async fn write_until(
         &self,
         h: Handle,
@@ -1473,6 +1500,7 @@ impl<S: RemoteStorage> Volume<S> {
         data: &[u8],
         stop: &CancellationToken,
         applied: &mut usize,
+        partial: &mut Option<PartialWrite<S>>,
     ) -> Result<()> {
         self.require_writable()?;
         ensure_running(stop)?;
@@ -1505,6 +1533,15 @@ impl<S: RemoteStorage> Volume<S> {
                 data.len() - written
             };
             let chunk_end = write_offset + chunk_len as u64;
+            if partial.is_none() && written + chunk_len < data.len() {
+                let guard = self.guard(id);
+                lock(&guard).partial_write = true;
+                *partial = Some(PartialWrite {
+                    vol: self.clone(),
+                    id,
+                    guard,
+                });
+            }
             let chunk = &data[written..written + chunk_len];
             loop {
                 ensure_running(stop)?;
@@ -2699,6 +2736,16 @@ impl<S: RemoteStorage> Volume<S> {
         if st.epoch != epoch0 {
             drop(st);
             return self.superseded(id);
+        }
+        // Half of a write is never published. Waiting here could deadlock, as the writer may need
+        // the upload to free RAM: the parts stay staged, which lets it release their blocks,
+        // and the job is tried again.
+        if st.partial_write {
+            st.publish_deferred = true;
+            self.inner.queue.defer(id, PARTIAL_WRITE_RETRY)?;
+            drop(st);
+            self.release_confirmed(id, &[])?;
+            return Ok(UploadOutcome::Superseded);
         }
         // The cache copy is dropped right after the publish when no clean copy is kept, so the
         // publish must be on disk first (F10). Otherwise a lost publish leaves the bytes cached
