@@ -9,6 +9,7 @@ import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.bielxdh3.telefs.ui.App
@@ -18,7 +19,9 @@ import io.github.bielxdh3.telefs.upload.askForUploadNotifications
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 
-class AppViewModel : ViewModel() {
+private const val SESSION = "session"
+
+class AppViewModel(saved: SavedStateHandle) : ViewModel() {
     // One thread, so that what the screen asks of the queue happens in the order it was asked.
     val model = AppModel(
         executor = UploadHost.executor,
@@ -30,7 +33,11 @@ class AppViewModel : ViewModel() {
         private set
 
     init {
-        model.onChange = { state = it }
+        model.onChange = {
+            state = it
+            saved[SESSION] = model.session
+        }
+        model.restore(saved[SESSION])
     }
 }
 
