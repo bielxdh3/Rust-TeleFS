@@ -31,6 +31,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.R
@@ -93,7 +94,7 @@ class AccessibilityTest {
     @Test
     fun theSelectedTabIsBoldSoItDoesNotRestOnColour() {
         signIn()
-        show { App(model, it) }
+        show { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
         assertEquals(FontWeight.Bold, tabWeight(R.string.tab_files))
         assertNotEquals(FontWeight.Bold, tabWeight(R.string.tab_uploads))
 
@@ -179,7 +180,7 @@ class AccessibilityTest {
     @Test
     fun whileTypingASearchTheFooterAndTheTabsGiveTheirSpaceToTheResults() {
         signIn()
-        show { App(model, it) }
+        show { App(model, it, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
         val upload = hasText(text(R.string.upload))
         val tabs = hasText(text(R.string.tab_settings))
         rule.onNode(upload).assertExists()
