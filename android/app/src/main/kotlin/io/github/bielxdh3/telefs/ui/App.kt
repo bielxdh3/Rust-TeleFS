@@ -39,6 +39,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.MainActivity
@@ -48,7 +49,7 @@ import io.github.bielxdh3.telefs.Tab
 import kotlinx.coroutines.delay
 
 @Composable
-fun App(model: AppModel, state: AppState) {
+fun App(model: AppModel, state: AppState, lock: AppLock, ask: Ask) {
     val activity = LocalActivity.current as ComponentActivity
     val prefs = remember { activity.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE) }
     // "light", "dark" or empty, which follows the phone.

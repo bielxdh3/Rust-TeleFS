@@ -52,7 +52,8 @@ class MainActivity : ComponentActivity() {
             // Only a new upload asks for notifications; the answer starts the service below.
             if (!added || !askForUploadNotifications(0)) UploadService.start(this)
         }
-        setContent { App(viewModel.model, viewModel.state) }
+        val lock = AppLock(false, { false }, { 0 }) {}
+        setContent { App(viewModel.model, viewModel.state, lock) { _, _ -> {} } }
     }
 
     override fun onStart() {

@@ -131,4 +131,10 @@
         <item quantity="one">%1$d of %2$d part</item>
         <item quantity="other">%1$d of %2$d parts</item>
     </plurals>
+    <string name="security">Security</string>
+    <string name="app_lock">App lock</string>
+    <string name="app_lock_text">Ask for the fingerprint or screen lock of this phone to open TeleFS. Uploads keep running.</string>
+    <string name="app_lock_needs_screen_lock">Set a screen lock on this phone to use this.</string>
+    <string name="app_lock_screenshots">Screenshots are blocked while the app lock is on.</string>
+    <string name="locked_title">TeleFS is locked</string>
 </resources>
