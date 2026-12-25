@@ -1,5 +1,5 @@
-//! What the Android app calls in Rust. [`facade`], [`login`], [`error`] and [`runtime`]
-//! are plain Rust and
+//! What the Android app calls in Rust. [`facade`], [`login`], [`uploads`], [`error`] and
+//! [`runtime`] are plain Rust and
 //! generic over the remote storage, so they are tested on the host; [`ffi`] is the UniFFI shell
 //! the Kotlin bindings are generated from.
 
@@ -10,5 +10,6 @@ pub mod login;
 pub mod runtime;
 #[cfg(feature = "smoke")]
 pub mod smoke;
+pub mod uploads;
 
 uniffi::setup_scaffolding!();

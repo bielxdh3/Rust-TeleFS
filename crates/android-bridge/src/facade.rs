@@ -17,7 +17,7 @@ pub const MAX_READ: u32 = 1 << 20;
 type Result<T> = std::result::Result<T, BridgeError>;
 
 pub struct Drive<S> {
-    volume: Volume<S>,
+    pub(crate) volume: Volume<S>,
 }
 
 impl<S: RemoteStorage> Drive<S> {

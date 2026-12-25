@@ -5,7 +5,7 @@
 //! [`Cancellation::cancel`]. The calls that are not `suspend` touch the SQLite catalog, so the app
 //! makes them off the main thread.
 
-use crate::{error, facade, login, runtime};
+use crate::{error, facade, login, runtime, uploads};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -88,6 +88,56 @@ impl Cancellation {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum UploadState {
+    Queued,
+    Sending,
+    Paused,
+    /// Paused, while a large part already on the wire is still being sent.
+    Pausing,
+    Confirmed,
+    Failed,
+    /// Waits for [`Drive::resolve_unverified`].
+    Unverified,
+}
+
+/// One upload; pass `id` and `publication_id` back to act on it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Upload {
+    pub id: u64,
+    pub publication_id: Vec<u8>,
+    pub name: String,
+    pub size: u64,
+    pub bytes_sent: u64,
+    pub state: UploadState,
+}
+
+impl From<uploads::Upload> for Upload {
+    fn from(upload: uploads::Upload) -> Self {
+        Self {
+            id: upload.id,
+            publication_id: upload.publication_id.to_vec(),
+            name: upload.name,
+            size: upload.size,
+            bytes_sent: upload.bytes_sent,
+            state: match upload.state {
+                uploads::UploadState::Queued => UploadState::Queued,
+                uploads::UploadState::Sending => UploadState::Sending,
+                uploads::UploadState::Paused => UploadState::Paused,
+                uploads::UploadState::Pausing => UploadState::Pausing,
+                uploads::UploadState::Confirmed => UploadState::Confirmed,
+                uploads::UploadState::Failed => UploadState::Failed,
+                uploads::UploadState::Unverified => UploadState::Unverified,
+            },
+        }
+    }
+}
+
+/// Bytes that are no publication identity become one that no upload has.
+fn publication(id: &[u8]) -> [u8; 16] {
+    id.try_into().unwrap_or_default()
+}
+
 type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 trait DriveOps: Send + Sync {
@@ -98,6 +148,11 @@ trait DriveOps: Send + Sync {
     fn delete(&self, id: u64) -> Result<()>;
     fn open(&self, id: u64) -> Result<Arc<OpenFile>>;
     fn create_file(&self, parent: u64, name: &str) -> Result<Arc<OpenFile>>;
+    fn uploads(&self, day_start_ms: i64) -> Result<Vec<Upload>>;
+    fn pause_upload(&self, id: u64, publication_id: &[u8]) -> Result<bool>;
+    fn resume_upload(&self, id: u64, publication_id: &[u8]) -> Result<bool>;
+    fn cancel_upload(&self, id: u64, publication_id: &[u8]) -> Result<bool>;
+    fn resolve_unverified(&self, id: u64, keep: bool) -> Result<()>;
 }
 
 impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
@@ -128,6 +183,27 @@ impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
 
     fn create_file(&self, parent: u64, name: &str) -> Result<Arc<OpenFile>> {
         Ok(OpenFile::wrap(self.create_file(parent, name)?))
+    }
+
+    fn uploads(&self, day_start_ms: i64) -> Result<Vec<Upload>> {
+        let uploads = self.uploads(day_start_ms)?;
+        Ok(uploads.into_iter().map(Upload::from).collect())
+    }
+
+    fn pause_upload(&self, id: u64, publication_id: &[u8]) -> Result<bool> {
+        Ok(self.pause_upload(id, publication(publication_id))?)
+    }
+
+    fn resume_upload(&self, id: u64, publication_id: &[u8]) -> Result<bool> {
+        Ok(self.resume_upload(id, publication(publication_id))?)
+    }
+
+    fn cancel_upload(&self, id: u64, publication_id: &[u8]) -> Result<bool> {
+        Ok(self.cancel_upload(id, publication(publication_id))?)
+    }
+
+    fn resolve_unverified(&self, id: u64, keep: bool) -> Result<()> {
+        Ok(self.resolve_unverified(id, keep)?)
     }
 }
 
@@ -173,6 +249,31 @@ impl Drive {
 
     pub fn create_file(&self, parent: u64, name: String) -> Result<Arc<OpenFile>> {
         self.0.create_file(parent, &name)
+    }
+
+    /// Every unfinished upload, and those confirmed since `day_start_ms` (unix milliseconds).
+    pub fn uploads(&self, day_start_ms: i64) -> Result<Vec<Upload>> {
+        self.0.uploads(day_start_ms)
+    }
+
+    /// `false`: that upload is gone, finished or replaced, and nothing changed.
+    pub fn pause_upload(&self, id: u64, publication_id: Vec<u8>) -> Result<bool> {
+        self.0.pause_upload(id, &publication_id)
+    }
+
+    /// Also retries a paused upload that had failed.
+    pub fn resume_upload(&self, id: u64, publication_id: Vec<u8>) -> Result<bool> {
+        self.0.resume_upload(id, &publication_id)
+    }
+
+    /// Stops the upload and **deletes the file**, as on the PC: ask the user first.
+    pub fn cancel_upload(&self, id: u64, publication_id: Vec<u8>) -> Result<bool> {
+        self.0.cancel_upload(id, &publication_id)
+    }
+
+    /// `keep` queues recovered data for upload; otherwise it is discarded.
+    pub fn resolve_unverified(&self, id: u64, keep: bool) -> Result<()> {
+        self.0.resolve_unverified(id, keep)
     }
 }
 
