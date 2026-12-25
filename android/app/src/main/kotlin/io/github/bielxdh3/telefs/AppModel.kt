@@ -1,7 +1,9 @@
 package io.github.bielxdh3.telefs
 
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
+import io.github.bielxdh3.telefs.upload.Phase
 import io.github.bielxdh3.telefs.upload.UploadExecutor
+import io.github.bielxdh3.telefs.upload.notice
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
@@ -472,8 +474,8 @@ class AppModel(
     /** Nothing of a failed upload is on the drive, so it goes without asking. */
     fun removeUpload(id: Int) = cancel(listOfNotNull(failed(id)))
 
-    /** The app is visible again. */
-    fun foregrounded() {}
+    /** The app is visible again. The system does not restart the service: start it if it has work. */
+    fun foregrounded() = queue({ notice(executor.uploads()).phase == Phase.Sending }) { onUploadAction(false) }
 
     /** Once a second: ages the QR code and looks at what the service has done. */
     fun tick() {
