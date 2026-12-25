@@ -155,6 +155,7 @@ fun FileScreen(model: AppModel, state: AppState) {
                         when (it) {
                             FileNote.Downloaded -> R.string.note_downloaded
                             FileNote.SaveFailed -> R.string.note_save_failed
+                            FileNote.SaveOccupied -> R.string.note_save_occupied
                             FileNote.ShareFailed -> R.string.note_share_failed
                         },
                     ),
@@ -179,7 +180,16 @@ fun FileScreen(model: AppModel, state: AppState) {
                     },
                 )
                 if (kind == FileKind.Image) Fact(R.string.fact_size_px, "4000 × 3000")
-                Fact(R.string.on_phone, stringResource(if (file.onPhone) R.string.downloaded else R.string.cloud_only))
+                Fact(
+                    R.string.on_phone,
+                    stringResource(
+                        when {
+                            file.notSent -> R.string.demo_not_sent
+                            file.onPhone -> R.string.downloaded
+                            else -> R.string.cloud_only
+                        },
+                    ),
+                )
             }
         }
     }

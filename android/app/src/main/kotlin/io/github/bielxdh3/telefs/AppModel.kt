@@ -31,7 +31,7 @@ data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
 
-enum class FileNote { Downloaded, SaveFailed, ShareFailed }
+enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed }
 
 /** How long the sign-in QR code lasts, in seconds. */
 const val QR_SECONDS = 60
@@ -55,6 +55,8 @@ data class Entry(
     val size: Long,
     val modified: LocalDate,
     val onPhone: Boolean,
+    /** A file "uploaded" in the demonstration: it is nowhere but where it was picked from. */
+    val notSent: Boolean = false,
 )
 
 // The part size and the drawing limit of the phone profile.
@@ -100,6 +102,7 @@ data class AppState(
     val fileId: Int? = null,
     val fileNote: FileNote? = null,
     val deletingFolder: Boolean = false,
+    val demo: Boolean = false,
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -141,7 +144,7 @@ data class AppState(
 }
 
 class AppModel(
-    private val repository: FakeRepository = FakeRepository(),
+    private val repository: Repository = FakeRepository(),
     private val executor: UploadExecutor = FakeUploadExecutor { delay(it) },
     private val onOffline: (Boolean) -> Unit = {},
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined),
@@ -149,7 +152,7 @@ class AppModel(
     /** Copying a file takes long: not on [io], where the queue would wait for it. */
     private val copies: CoroutineDispatcher = Dispatchers.Unconfined,
 ) {
-    var state = AppState()
+    var state = AppState(demo = repository.demo)
         private set
 
     var onChange: (AppState) -> Unit = {}
@@ -315,12 +318,20 @@ class AppModel(
     /** Fills the place picked for file [id]; [write] leaves nothing behind when it throws. */
     fun saving(id: Int, write: suspend () -> Unit) {
         scope.launch {
-            val saved = attempt { write() }.isSuccess
+            val result = attempt { write() }
+            val saved = result.isSuccess
             val entries = state.entries.map { if (saved && it.id == id) it.copy(onPhone = true) else it }
-            val note = if (saved) FileNote.Downloaded else FileNote.SaveFailed
+            val note = when (result.exceptionOrNull()) {
+                null -> FileNote.Downloaded
+                is DocumentOccupied -> FileNote.SaveOccupied
+                else -> FileNote.SaveFailed
+            }
             set(state.copy(entries = entries, fileNote = if (state.fileId == id) note else state.fileNote))
         }
     }
+
+    /** The name a copy of [name] is offered under. A placeholder must not pass for the user's file. */
+    fun offeredName(name: String) = if (state.demo) "DEMO-$name.txt" else name
 
     fun share() {
         val file = reachable() ?: return
@@ -396,7 +407,7 @@ class AppModel(
     fun signOut() {
         place = null
         preparing = null
-        set(AppState(offline = state.offline))
+        set(AppState(offline = state.offline, demo = repository.demo))
         onSignOut()
         cancelJobs { true }
     }
@@ -508,7 +519,7 @@ class AppModel(
         if (state.screen == Screen.Main) {
             for (done in uploads.filter { it.status == UploadStatus.Done && listed.add(it.id) }) {
                 // Apart from the repository's ids.
-                entries = entries + Entry(10_000 + done.id, done.name, done.folder, false, done.size, LocalDate.now(), true)
+                entries = entries + Entry(10_000 + done.id, done.name, done.folder, false, done.size, LocalDate.now(), true, state.demo)
             }
         }
         val cancelId = state.cancelId?.takeIf { id -> uploads.any { it.id == id && it.status != UploadStatus.Done } }

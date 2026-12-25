@@ -11,6 +11,12 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
@@ -78,6 +84,15 @@ fun App(
     val screens = rememberSaveableStateHolder()
     TeleFsTheme(dark) {
         Surface(Modifier.fillMaxSize()) {
+            Column {
+            if (state.demo) DemoNotice()
+            // The notice has taken the status bar's place, so what is under it does not leave it again.
+            val below = if (state.demo) {
+                Modifier.consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+            } else {
+                Modifier
+            }
+            Box(Modifier.weight(1f).then(below)) {
             // Nothing else is composed while locked, dialogs included. The upload service does not care.
             // The screens' saved state is kept: typed text, list places and a picker still waiting.
             if (lock.locked) Box(Modifier.safeDrawingPadding()) { LockScreen(ask, lock::unlocked) }
@@ -91,7 +106,22 @@ fun App(
                     if (state.connectionFailed) ConnectionError(model) else SignInScreen(model, state)
                 }
             } }
+            }
+            }
         }
+    }
+}
+
+/** Flat and always there while the data is invented. */
+@Composable
+private fun DemoNotice() {
+    Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceVariant) {
+        Text(
+            stringResource(R.string.demo_notice),
+            Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            style = MaterialTheme.typography.bodySmall,
+        )
     }
 }
 

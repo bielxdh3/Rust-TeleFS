@@ -138,4 +138,10 @@
     <string name="app_lock_needs_screen_lock">Defina um bloqueio de tela no celular para usar isto.</string>
     <string name="app_lock_screenshots">Com o bloqueio do app ligado, não dá para capturar a tela.</string>
     <string name="locked_title">TeleFS bloqueado</string>
+    <string name="demo_notice">Demonstração: nada é enviado ao Telegram. Não apague os originais.</string>
+    <string name="demo_phone">Demonstração: use um número inventado.</string>
+    <string name="demo_not_sent">Demonstração: não enviado</string>
+    <string name="demo_uploading">Simulando</string>
+    <string name="demo_finished">Terminados na demonstração</string>
+    <string name="note_save_occupied">Esse arquivo não está vazio e não foi alterado. Salve com outro nome.</string>
 </resources>

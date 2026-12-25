@@ -136,18 +136,21 @@ class UploadService : Service() {
         )
 
     private fun progress(notice: Notice, running: Boolean): Notification {
+        // The invented queue sends nothing, and its notification has to say so.
+        val demo = UploadHost.executor is FakeUploadExecutor
         val title = when (notice.phase) {
             Phase.Sending -> R.string.upload_sending
             Phase.Paused -> R.string.upload_paused
             Phase.Waiting -> R.string.upload_waiting
             Phase.Failed -> R.string.upload_failed
-            Phase.Done -> R.string.upload_done
+            Phase.Done -> if (demo) R.string.demo_nothing_sent else R.string.upload_done
         }
         val builder = builder()
             .setContentTitle(text(title))
             .setContentText(text(R.string.upload_left, notice.left, notice.percent))
             .setProgress(100, notice.percent, false)
             .setOngoing(running)
+        if (demo) builder.setSubText(text(R.string.demo_nothing_sent))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
         }

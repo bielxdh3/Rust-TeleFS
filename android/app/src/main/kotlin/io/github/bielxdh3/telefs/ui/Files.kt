@@ -284,7 +284,13 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                     } else {
                         var detail = "${formatSize(entry.size, locale)} · ${date.format(entry.modified)}"
                         if (state.offline) {
-                            detail += " · " + stringResource(if (entry.onPhone) R.string.on_phone else R.string.cloud_only)
+                            detail += " · " + stringResource(
+                                    when {
+                                        entry.notSent -> R.string.demo_not_sent
+                                        entry.onPhone -> R.string.on_phone
+                                        else -> R.string.cloud_only
+                                    },
+                                )
                         }
                         ListRow(entry.name, detail, { model.openFile(entry.id) }, { Thumbnail(entry.id, entry.name) })
                     }
@@ -316,7 +322,8 @@ private const val COLUMNS = 3
 @Composable
 private fun PhotoTile(photo: Entry, offline: Boolean, modifier: Modifier, onClick: () -> Unit) {
     var label = photo.name
-    if (offline) label += ", " + stringResource(if (photo.onPhone) R.string.on_phone else R.string.cloud_only)
+    if (photo.notSent) label += ", " + stringResource(R.string.demo_not_sent)
+    else if (offline) label += ", " + stringResource(if (photo.onPhone) R.string.on_phone else R.string.cloud_only)
     Box(
         modifier.aspectRatio(1f)
             .clickable(role = Role.Button, onClick = onClick)

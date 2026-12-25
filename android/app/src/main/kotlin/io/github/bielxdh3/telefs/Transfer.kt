@@ -10,6 +10,8 @@ import android.provider.DocumentsContract
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
@@ -52,11 +54,20 @@ fun createDocument(name: String) = Intent(Intent.ACTION_CREATE_DOCUMENT)
     .setType(mimeType(name))
     .putExtra(Intent.EXTRA_TITLE, name)
 
+/** The picked document already has something in it. */
+class DocumentOccupied : IOException("The document is not empty")
+
 /** Fills the document the system created. A failed copy does not leave a partial one. */
 suspend fun saveDocument(context: Context, id: Int, document: Uri) {
     val resolver = context.contentResolver
-    // Outside the try: a document that does not open was not written to, and may be one the user
-    // picked to overwrite.
+    // "Save as" lets the user pick a file that exists: what is in it is never written over.
+    val first = try {
+        resolver.openFileDescriptor(document, "r")?.use { FileInputStream(it.fileDescriptor).read() }
+    } catch (_: FileNotFoundException) {
+        null // Nothing there to lose; opening it to write says whether it can be written.
+    }
+    if (first != null && first != -1) throw DocumentOccupied()
+    // Outside the try: a document that does not open was not written to.
     val dest = resolver.openFileDescriptor(document, "wt") ?: throw IOException("The document did not open")
     try {
         dest.use { ExportHost.exporter.export(id, it) }
