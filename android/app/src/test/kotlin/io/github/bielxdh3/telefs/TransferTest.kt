@@ -101,6 +101,7 @@ class TransferTest {
         ExportHost.exporter = writing()
         UploadHost.io = Dispatchers.Main
         shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("pdf", "application/pdf")
+        shadowOf(MimeTypeMap.getSingleton()).addExtensionMimeTypeMapping("txt", "text/plain")
         documents = Robolectric.buildContentProvider(CreatedDocumentProvider::class.java).create("documents.test").get()
         val info = app.packageManager.resolveContentProvider(authority, PackageManager.GET_META_DATA)!!
         shares = Robolectric.buildContentProvider(ShareProvider::class.java).create(info).get()
@@ -144,8 +145,8 @@ class TransferTest {
         val request = askToSave()
         assertEquals(Intent.ACTION_CREATE_DOCUMENT, request.action)
         assertTrue(request.hasCategory(Intent.CATEGORY_OPENABLE))
-        assertEquals("application/pdf", request.type)
-        assertEquals("Contrato aluguel.pdf", request.getStringExtra(Intent.EXTRA_TITLE))
+        assertEquals("text/plain", request.type)
+        assertEquals("DEMO-Contrato aluguel.pdf.txt", request.getStringExtra(Intent.EXTRA_TITLE))
         assertFalse(state.file!!.onPhone)
 
         answer(request, Activity.RESULT_OK)
@@ -199,7 +200,7 @@ class TransferTest {
         @Suppress("DEPRECATION")
         val send = chooser.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)!!
         assertEquals(Intent.ACTION_SEND, send.action)
-        assertEquals("application/pdf", send.type)
+        assertEquals("text/plain", send.type)
         @Suppress("DEPRECATION")
         val uri = send.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)!!
         assertEquals(authority, uri.authority)
@@ -208,7 +209,7 @@ class TransferTest {
         assertEquals(0, send.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
 
         val copy = copies.single()
-        assertEquals("Contrato aluguel.pdf", copy.name)
+        assertEquals("DEMO-Contrato aluguel.pdf.txt", copy.name)
         assertEquals(String(bytes), copy.readText())
         shares.openFile(uri, "r")!!.close()
         assertThrows(SecurityException::class.java) { shares.openFile(uri, "w") }
@@ -334,6 +335,19 @@ class TransferTest {
         assertFalse(documents.deleted)
         assertEquals("the file the user picked to overwrite", documents.file.readText())
         assertEquals(FileNote.SaveFailed, state.fileNote)
+    }
+
+    @Test
+    fun aDownloadNeverOverwritesADocumentThatHasContent() {
+        val request = askToSave()
+        documents.file.writeText("the user's own file")
+
+        answer(request, Activity.RESULT_OK)
+
+        assertFalse(documents.deleted)
+        assertEquals("the user's own file", documents.file.readText())
+        assertEquals(FileNote.SaveOccupied, state.fileNote)
+        assertFalse(state.file!!.onPhone)
     }
 
     @Test

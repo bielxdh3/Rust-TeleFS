@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs.ui
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.os.Build
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.clickable
@@ -62,30 +63,33 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
         }
         Section(stringResource(R.string.security))
         AppLockRow(lock, ask)
-        Section(stringResource(R.string.demo))
-        Row(
-            Modifier.fillMaxWidth()
-                .toggleable(state.offline, role = Role.Switch, onValueChange = model::setOffline)
-                .heightIn(min = 56.dp).padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(stringResource(R.string.demo_offline), Modifier.weight(1f))
-            Switch(state.offline, null)
+        // Testers' switches: not in a release, nor in the minified build made like one.
+        if (activity.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            Section(stringResource(R.string.demo))
+            Row(
+                Modifier.fillMaxWidth()
+                    .toggleable(state.offline, role = Role.Switch, onValueChange = model::setOffline)
+                    .heightIn(min = 56.dp).padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(stringResource(R.string.demo_offline), Modifier.weight(1f))
+                Switch(state.offline, null)
+            }
+            Row(
+                Modifier.fillMaxWidth()
+                    .toggleable(state.catalogError, role = Role.Switch, onValueChange = model::setCatalogError)
+                    .heightIn(min = 56.dp).padding(horizontal = 16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(stringResource(R.string.demo_catalog_error), Modifier.weight(1f))
+                Switch(state.catalogError, null)
+            }
+            Text(
+                stringResource(R.string.demo_lose_access),
+                Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::loseAccess)
+                    .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
+            )
         }
-        Row(
-            Modifier.fillMaxWidth()
-                .toggleable(state.catalogError, role = Role.Switch, onValueChange = model::setCatalogError)
-                .heightIn(min = 56.dp).padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(stringResource(R.string.demo_catalog_error), Modifier.weight(1f))
-            Switch(state.catalogError, null)
-        }
-        Text(
-            stringResource(R.string.demo_lose_access),
-            Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::loseAccess)
-                .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
-        )
         HorizontalDivider(Modifier.padding(top = 8.dp))
         // A full-width row, so it starts where the other rows do.
         Text(

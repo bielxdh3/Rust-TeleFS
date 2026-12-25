@@ -881,7 +881,7 @@ impl<S: RemoteStorage> Volume<S> {
         let max_upload_bytes = max_upload_part_bytes
             .saturating_mul(max_upload_parts as u64)
             .clamp(1, u64::from(u32::MAX)) as usize;
-        Ok(Self {
+        let volume = Self {
             inner: Arc::new(Inner {
                 catalog: Catalog::new(db.clone()),
                 db,
@@ -922,7 +922,9 @@ impl<S: RemoteStorage> Volume<S> {
                 #[cfg(test)]
                 hook: Mutex::default(),
             }),
-        })
+        };
+        volume.drop_dead_imports()?;
+        Ok(volume)
     }
 
     /// Test-only: run `f` every time the volume passes a named point.
@@ -1059,6 +1061,12 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub fn by_uid(&self, uid: &str) -> Result<Node> {
         self.inner.catalog.by_uid(uid)
+    }
+
+    /// Whether `id` has no content to read yet: it is still being written or imported, or what
+    /// it was to hold was lost before it was ever published.
+    pub fn is_incomplete(&self, id: NodeId) -> Result<bool> {
+        self.inner.catalog.is_incomplete(id)
     }
 
     /// Attributes by node id, for callers that keep ids instead of paths.
@@ -1410,7 +1418,7 @@ impl<S: RemoteStorage> Volume<S> {
     fn content_complete(&self, id: NodeId) -> Result<()> {
         self.inner.db.tx(|c| {
             c.execute(
-                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 2",
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 4)",
                 [id as i64],
             )?;
             Ok(())

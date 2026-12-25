@@ -3,14 +3,16 @@
 //! its cleanup happens even if the app stops waiting for it.
 
 use crate::ahead::ReadAhead;
-use crate::error::BridgeError;
+use crate::error::{BridgeError, ErrorCode};
 use crate::facade::{Drive, MAX_READ};
 use crate::runtime::{Cancellation, run};
 use std::fs::File;
 use std::io::{Seek, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, SystemTime};
 use telefs_core::catalog::{Node, NodeId};
 use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
@@ -37,7 +39,7 @@ impl<S: RemoteStorage> Drive<S> {
         let (volume, name) = (self.volume.clone(), name.to_owned());
         let options = ImportOptions {
             cancel: cancel.token(),
-            progress: Some(progress),
+            progress: Some(guarded(progress)),
             replace: false,
         };
         run(async move { volume.import_open(source, parent, &name, &options).await }).await
@@ -53,11 +55,14 @@ impl<S: RemoteStorage> Drive<S> {
         progress: Progress,
         cancel: &Cancellation,
     ) -> Result<()> {
+        self.complete(id)?;
         let (volume, token) = (self.volume.clone(), cancel.token());
+        let progress = guarded(progress);
         run(async move { copy_out(&volume, id, dest, &progress, &token).await }).await
     }
 
-    /// Write the file `id` to the new path `dest`, which appears only once it is complete.
+    /// Write the file `id` to the new path `dest`, which gets the content only once it is all
+    /// there. It never replaces a file.
     pub async fn export_path(
         &self,
         id: NodeId,
@@ -65,17 +70,19 @@ impl<S: RemoteStorage> Drive<S> {
         progress: Progress,
         cancel: &Cancellation,
     ) -> Result<()> {
+        self.complete(id)?;
         let (volume, token) = (self.volume.clone(), cancel.token());
-        let dest = dest.to_path_buf();
+        let (dest, progress) = (dest.to_path_buf(), guarded(progress));
         run(async move {
             if dest.try_exists()? {
                 return Err(CoreError::AlreadyExists);
             }
+            sweep(&dest);
             let aside = aside(&dest);
             let file = File::create_new(&aside)?;
             let mut result = copy_out(&volume, id, file, &progress, &token).await;
             if result.is_ok() {
-                result = std::fs::rename(&aside, &dest).map_err(CoreError::from);
+                result = publish(&aside, &dest);
             }
             if result.is_err() {
                 let _ = std::fs::remove_file(&aside);
@@ -86,11 +93,65 @@ impl<S: RemoteStorage> Drive<S> {
     }
 }
 
+impl<S: RemoteStorage> Drive<S> {
+    /// An export of a file with no content yet would pass for an empty file.
+    fn complete(&self, id: NodeId) -> Result<()> {
+        if self.volume.is_incomplete(id)? {
+            return Err(ErrorCode::Incomplete.into());
+        }
+        Ok(())
+    }
+}
+
+/// A panic in the app's callback must not unwind past the cleanup of the copy it reports on.
+fn guarded(progress: Progress) -> Progress {
+    Arc::new(move |done, total| {
+        let _ = catch_unwind(AssertUnwindSafe(|| progress(done, total)));
+    })
+}
+
+/// Tells the unfinished copies of this process from those a dead one left, whatever its id was.
+static SESSION: LazyLock<String> = LazyLock::new(|| {
+    let since = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
+    format!(".telefs-{:x}.", since.as_nanos())
+});
+
 /// Where a copy is written until it is complete: beside `dest`, under a name of its own.
 fn aside(dest: &Path) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    dest.with_file_name(format!(".telefs-{}-{n}.part", std::process::id()))
+    dest.with_file_name(format!("{}{n}.part", *SESSION))
+}
+
+/// Remove the unfinished copies that killed processes left beside `dest`.
+fn sweep(dest: &Path) {
+    let folder = match dest.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(".telefs-") && name.ends_with(".part") && !name.starts_with(&*SESSION) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Move the finished copy to `dest`, unless something is there by now. A rename alone would
+/// replace it, so the name is claimed first; hard links are not allowed to Android apps.
+fn publish(aside: &Path, dest: &Path) -> std::result::Result<(), CoreError> {
+    File::create_new(dest).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => CoreError::AlreadyExists,
+        _ => error.into(),
+    })?;
+    std::fs::rename(aside, dest).map_err(|error| {
+        let _ = std::fs::remove_file(dest);
+        error.into()
+    })
 }
 
 async fn copy_out<S: RemoteStorage>(
@@ -100,6 +161,8 @@ async fn copy_out<S: RemoteStorage>(
     progress: &Progress,
     token: &CancellationToken,
 ) -> std::result::Result<(), CoreError> {
+    #[cfg(unix)]
+    nonblocking(&dest)?;
     let handle = volume.open_id(id)?;
     let ahead = ReadAhead::default();
     let dest = Arc::new(dest);
@@ -150,7 +213,8 @@ async fn copy<S: RemoteStorage>(
         *wrote = true;
         let out = dest.clone();
         // A pipe can block for as long as its reader takes.
-        tokio::task::spawn_blocking(move || (&*out).write_all(&data))
+        let cancel = token.clone();
+        tokio::task::spawn_blocking(move || write_out(&out, &data, &cancel))
             .await
             .map_err(std::io::Error::other)??;
         progress(done, start.size);
@@ -163,4 +227,44 @@ async fn copy<S: RemoteStorage>(
         return Err(CoreError::Cancelled);
     }
     Ok(done)
+}
+
+/// Makes a write into a full pipe return instead of waiting, so that a cancel is seen. A regular
+/// file ignores it.
+#[cfg(unix)]
+fn nonblocking(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: both calls only read and set the flags of a descriptor `file` keeps open.
+    let set = unsafe {
+        let flags = libc::fcntl(file.as_raw_fd(), libc::F_GETFL);
+        flags >= 0 && libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+    };
+    if set {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// `write_all`, giving up on a cancel while the destination takes nothing.
+fn write_out(
+    mut dest: &File,
+    mut data: &[u8],
+    token: &CancellationToken,
+) -> std::result::Result<(), CoreError> {
+    while !data.is_empty() {
+        match dest.write(data) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into()),
+            Ok(n) => data = &data[n..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if token.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
 }

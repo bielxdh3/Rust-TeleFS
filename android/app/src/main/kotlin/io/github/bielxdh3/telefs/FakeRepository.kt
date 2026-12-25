@@ -2,11 +2,22 @@ package io.github.bielxdh3.telefs
 
 import java.time.LocalDate
 
+/** What the screens read their drives from. */
+interface Repository {
+    val drives: List<Drive>
+    val entries: List<Entry>
+
+    /** True only for invented data: the screens then say that nothing is real. */
+    val demo: Boolean get() = false
+}
+
 /** Invented data held in memory, standing in for the Telegram bridge. */
 class FakeRepository(
-    val drives: List<Drive> = listOf(Drive(1, "TeleFS"), Drive(2, "TeleFS - Trabalho", encrypted = true)),
-) {
-    val entries: List<Entry> = listOf(
+    override val drives: List<Drive> = listOf(Drive(1, "TeleFS"), Drive(2, "TeleFS - Trabalho", encrypted = true)),
+) : Repository {
+    override val demo = true
+
+    override val entries: List<Entry> = listOf(
         folder(1, "Fotos", null),
         folder(2, "Documentos", null),
         folder(3, "Projetos", null),

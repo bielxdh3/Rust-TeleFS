@@ -4,13 +4,14 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use telefs_android_bridge::error::{BridgeError, ErrorCode};
 use telefs_android_bridge::facade::Drive;
 use telefs_android_bridge::ffi;
 use telefs_android_bridge::runtime::Cancellation;
 use telefs_android_bridge::transfer::Progress;
 use telefs_core::catalog::{NodeId, ROOT_ID};
-use telefs_core::volume::{Volume, VolumeConfig};
+use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_telegram::error::TgError;
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
@@ -25,8 +26,18 @@ struct Fx {
     dir: tempfile::TempDir,
     fake: Arc<FakeTransport>,
     volume: Volume<Storage>,
+    storage: Arc<Storage>,
     drive: Arc<Drive<Storage>>,
     folder: NodeId,
+}
+
+fn config() -> VolumeConfig {
+    VolumeConfig {
+        part_size: 1 << 19,
+        block_size: 1 << 16,
+        disk_free_reserve_percent: 0,
+        ..VolumeConfig::default()
+    }
 }
 
 fn fx() -> Fx {
@@ -39,19 +50,15 @@ fn fx() -> Fx {
         StorageConfig::default(),
         CancellationToken::new(),
     );
-    let config = VolumeConfig {
-        part_size: 1 << 19,
-        block_size: 1 << 16,
-        disk_free_reserve_percent: 0,
-        ..VolumeConfig::default()
-    };
-    let volume = Volume::open(&dir.path().join("vol"), Arc::new(storage), config).unwrap();
+    let storage = Arc::new(storage);
+    let volume = Volume::open(&dir.path().join("vol"), storage.clone(), config()).unwrap();
     let drive = Drive::new(volume.clone());
     let folder = drive.mkdir(ROOT_ID, "in").unwrap().id;
     Fx {
         dir,
         fake,
         volume,
+        storage,
         drive: Arc::new(drive),
         folder,
     }
@@ -359,4 +366,186 @@ async fn the_app_imports_and_exports_by_path_and_a_bad_descriptor_is_refused() {
         )
         .await;
     assert_eq!(failure(bad), "bad_handle");
+}
+
+/// An import of `BIG` bytes as `n`, stopped inside its first send.
+async fn held_import(fx: &Fx) -> tokio::task::JoinHandle<Result<(), BridgeError>> {
+    let source = File::open(fx.local("held", &pattern(BIG))).unwrap();
+    let (reached, _release) = fx.fake.pause_next_call("send_document");
+    let (drive, folder) = (fx.drive.clone(), fx.folder);
+    let mut task = tokio::spawn(async move {
+        drive
+            .import_file(source, folder, "n", quiet(), &Cancellation::new())
+            .await
+            .map(drop)
+    });
+    tokio::select! {
+        () = reached.notified() => {}
+        ended = &mut task => panic!("ended before sending: {ended:?}"),
+    }
+    task
+}
+
+/// Fails the test instead of hanging it.
+async fn ends<T>(what: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), what)
+        .await
+        .expect("the call never returned")
+}
+
+#[tokio::test]
+async fn an_import_killed_with_the_process_is_gone_on_reopen_and_can_be_retried() {
+    let fx = fx();
+    let source = fx.local("a", &pattern(BIG));
+    let (reached, _release) = fx.fake.pause_next_call("send_document");
+    let (volume, folder, file) = (fx.volume.clone(), fx.folder, File::open(&source).unwrap());
+    let task = tokio::spawn(async move {
+        volume
+            .import_open(file, folder, "n", &ImportOptions::default())
+            .await
+    });
+    reached.notified().await;
+    task.abort(); // the process goes away mid-part, so nothing cleans up
+    let _ = task.await;
+    let Fx {
+        dir,
+        volume,
+        storage,
+        drive,
+        folder,
+        ..
+    } = fx;
+    drop((volume, drive));
+
+    let volume = Volume::open(&dir.path().join("vol"), storage, config()).unwrap();
+    assert!(volume.list_id(folder).unwrap().is_empty());
+    volume
+        .import_open(
+            File::open(&source).unwrap(),
+            folder,
+            "n",
+            &ImportOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_file_that_is_still_being_imported_cannot_be_exported() {
+    let fx = fx();
+    let task = held_import(&fx).await;
+    let id = fx.drive.list_children(fx.folder, 0, 10).unwrap()[0].id;
+    let cancel = Cancellation::new();
+
+    let document = fx.local("doc", b"old");
+    let dest = File::options().write(true).open(&document).unwrap();
+    let result = fx.drive.export_file(id, dest, quiet(), &cancel).await;
+    assert_eq!(result.map_err(|e| e.code.as_str()), Err("incomplete"));
+    assert_eq!(std::fs::read(document).unwrap(), b"old");
+
+    let out = fx.out();
+    let result = fx
+        .drive
+        .export_path(id, &out.join("copy"), quiet(), &cancel)
+        .await;
+    assert_eq!(result.map_err(|e| e.code.as_str()), Err("incomplete"));
+    assert!(files_in(&out).is_empty(), "{:?}", files_in(&out));
+    task.abort();
+}
+
+#[tokio::test]
+async fn a_file_created_during_the_download_is_not_overwritten() {
+    let fx = fx();
+    let id = fx.remote_file(&pattern(BIG)).await;
+    let out = fx.out();
+    let path = out.join("copy");
+    let theirs = path.clone();
+    let progress: Progress = Arc::new(move |_, _| std::fs::write(&theirs, b"theirs").unwrap());
+    let result = fx
+        .drive
+        .export_path(id, &path, progress, &Cancellation::new())
+        .await;
+    assert_eq!(code(result), ErrorCode::AlreadyExists);
+    assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+    assert_eq!(files_in(&out), ["copy"]);
+}
+
+#[tokio::test]
+async fn a_progress_callback_that_panics_does_not_leave_a_copy_half_done() {
+    let fx = fx();
+    let data = pattern(BIG);
+    let broken: Progress = Arc::new(|_, _| panic!("the app's callback failed"));
+    let source = File::open(fx.local("a", &data)).unwrap();
+    let node = fx
+        .drive
+        .import_file(source, fx.folder, "n", broken.clone(), &Cancellation::new())
+        .await
+        .unwrap();
+    fx.volume.clear_read_cache().unwrap();
+    let out = fx.out();
+    fx.drive
+        .export_path(node.id, &out.join("copy"), broken, &Cancellation::new())
+        .await
+        .unwrap();
+    assert_eq!(files_in(&out), ["copy"]);
+    assert!(std::fs::read(out.join("copy")).unwrap() == data);
+}
+
+#[tokio::test]
+async fn an_export_by_path_removes_what_a_killed_one_left() {
+    let fx = fx();
+    let id = fx.remote_file(b"data").await;
+    let out = fx.out();
+    // Left by a process that was killed, one of them under the same process id as this one.
+    for name in [
+        format!(".telefs-{}-0.part", std::process::id()),
+        ".telefs-999-3.part".to_owned(),
+    ] {
+        std::fs::write(out.join(name), b"half").unwrap();
+    }
+    std::fs::write(out.join("mine.part"), b"keep").unwrap();
+    fx.drive
+        .export_path(id, &out.join("copy"), quiet(), &Cancellation::new())
+        .await
+        .unwrap();
+    let mut left = files_in(&out);
+    left.sort();
+    assert_eq!(left, ["copy", "mine.part"]);
+}
+
+#[tokio::test]
+async fn deleting_a_file_stops_its_import() {
+    let fx = fx();
+    let task = held_import(&fx).await;
+    let id = fx.drive.list_children(fx.folder, 0, 10).unwrap()[0].id;
+    fx.drive.delete(id).unwrap();
+    // The send is never released: only the delete can end it.
+    assert_eq!(code(ends(task).await.unwrap()), ErrorCode::NotFound);
+    assert!(fx.names().is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cancel_ends_an_export_into_a_pipe_nobody_reads() {
+    use std::io::Read;
+    let fx = fx();
+    let id = fx.remote_file(&pattern(BIG)).await;
+    let (mut reader, writer) = std::io::pipe().unwrap();
+    let dest = File::from(std::os::fd::OwnedFd::from(writer));
+    let cancel = Cancellation::new();
+    let (drive, token) = (fx.drive.clone(), cancel.clone());
+    let task = tokio::spawn(async move { drive.export_file(id, dest, quiet(), &token).await });
+    // The first byte shows the copy is writing; far more than the pipe holds is still to come.
+    let mut reader = tokio::task::spawn_blocking(move || {
+        reader.read_exact(&mut [0]).unwrap();
+        reader
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    assert_eq!(code(ends(task).await.unwrap()), ErrorCode::Cancelled);
+    // The descriptor was closed: the pipe ends with only what it already held.
+    let mut held = Vec::new();
+    reader.read_to_end(&mut held).unwrap();
+    assert!(held.len() < 1 << 19, "{}", held.len());
 }

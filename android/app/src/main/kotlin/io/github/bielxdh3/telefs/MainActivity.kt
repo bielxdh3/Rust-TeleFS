@@ -116,7 +116,7 @@ class MainActivity : ComponentActivity() {
         viewModel.model.onSave = { file ->
             viewModel.saving = file.id
             try {
-                picker.launch(createDocument(file.name))
+                picker.launch(createDocument(viewModel.model.offeredName(file.name)))
             } catch (_: ActivityNotFoundException) {
                 viewModel.saving = null
                 viewModel.model.saving(file.id) { throw IOException("No app can create documents") }
@@ -129,7 +129,8 @@ class MainActivity : ComponentActivity() {
         lifecycle.addObserver(LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_START) handOut() })
         val app = applicationContext
         viewModel.model.onShare = { file ->
-            viewModel.model.sharing(file) { shareCopy(app, file.id, file.name) }
+            val name = viewModel.model.offeredName(file.name)
+            viewModel.model.sharing(file) { shareCopy(app, file.id, name) }
         }
         viewModel.model.onSignOut = {
             viewModel.ready = null

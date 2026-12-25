@@ -31,6 +31,8 @@ pub enum ErrorCode {
     KeyUnavailable,
     TooLarge,
     SourceChanged,
+    /// The file has no content yet, or lost it before it was ever uploaded.
+    Incomplete,
     InvalidPhone,
     CodeInvalid,
     CodeExpired,
@@ -72,6 +74,7 @@ impl ErrorCode {
             Self::KeyUnavailable => "key_unavailable",
             Self::TooLarge => "too_large",
             Self::SourceChanged => "source_changed",
+            Self::Incomplete => "incomplete",
             Self::InvalidPhone => "invalid_phone",
             Self::CodeInvalid => "code_invalid",
             Self::CodeExpired => "code_expired",

@@ -138,4 +138,10 @@
     <string name="app_lock_needs_screen_lock">Set a screen lock on this phone to use this.</string>
     <string name="app_lock_screenshots">Screenshots are blocked while the app lock is on.</string>
     <string name="locked_title">TeleFS is locked</string>
+    <string name="demo_notice">Demo: nothing is sent to Telegram. Keep your originals.</string>
+    <string name="demo_phone">Demo: use a made-up number.</string>
+    <string name="demo_not_sent">Demo: not sent</string>
+    <string name="demo_uploading">Simulating</string>
+    <string name="demo_finished">Finished in the demo</string>
+    <string name="note_save_occupied">That file is not empty, so it was left as it is. Save under another name.</string>
 </resources>

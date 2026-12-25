@@ -49,12 +49,12 @@ import io.github.bielxdh3.telefs.UploadStatus
 import io.github.bielxdh3.telefs.formatSize
 
 @Composable
-private fun status(upload: Upload, offline: Boolean) = stringResource(
+private fun status(upload: Upload, offline: Boolean, demo: Boolean) = stringResource(
     when {
-        upload.status == UploadStatus.Done -> R.string.status_done
+        upload.status == UploadStatus.Done -> if (demo) R.string.demo_not_sent else R.string.status_done
         upload.status == UploadStatus.Paused -> R.string.status_paused
         offline -> R.string.status_waiting
-        upload.status == UploadStatus.Uploading -> R.string.status_uploading
+        upload.status == UploadStatus.Uploading -> if (demo) R.string.demo_uploading else R.string.status_uploading
         else -> R.string.status_queued
     },
 )
@@ -77,7 +77,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         for (upload in failed) Failed(model, upload)
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
         for (upload in queued) {
-            val detail = "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}"
+            val detail = "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}"
             ListRow(upload.name, detail, null, { Thumbnail(upload.id, upload.name) }, below = narrow) {
                 // "Pause all" holds rows that are not the large one: resume them from here.
                 if (upload.status == UploadStatus.Paused) {
@@ -90,9 +90,9 @@ fun UploadsScreen(model: AppModel, state: AppState) {
                 }
             }
         }
-        if (done.isNotEmpty()) Section(stringResource(R.string.completed))
+        if (done.isNotEmpty()) Section(stringResource(if (state.demo) R.string.demo_finished else R.string.completed))
         for (upload in done) {
-            ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}", null, { Thumbnail(upload.id, upload.name) })
+            ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}", null, { Thumbnail(upload.id, upload.name) })
         }
     }
 
@@ -138,7 +138,7 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
         }
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             // Announced when it changes; the numbers around it are not.
-            Text(status(upload, state.offline), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            Text(status(upload, state.offline, state.demo), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             val left = upload.secondsLeft()
             if (left != null && upload.status == UploadStatus.Uploading && !state.offline) {
                 Text(

@@ -147,7 +147,7 @@ private fun ColumnScope.Qr(model: AppModel, state: AppState) {
     LinkButton(stringResource(R.string.use_phone), model::usePhone)
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.qr_demo), model::qrScanned)
-    Fine(stringResource(R.string.session_stays))
+    if (!state.demo) Fine(stringResource(R.string.session_stays))
 }
 
 @Composable
@@ -272,6 +272,7 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
     var open by remember { mutableStateOf(false) }
     val send = { model.sendCode(number) }
     Heading(R.string.phone_title, R.string.phone_text)
+    if (state.demo) Fine(stringResource(R.string.demo_phone))
     LinkButton(stringResource(R.string.country, stringResource(COUNTRIES[country].first), COUNTRIES[country].second)) {
         open = true
     }
@@ -311,6 +312,7 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
     var code by remember { mutableStateOf("") }
     val send = { model.submitCode(code) }
     Heading(R.string.code_title, R.string.code_text)
+    if (state.demo) Fine(stringResource(R.string.demo_code, FakeRepository.CODE))
     val type = { value: String ->
         code = value.filter(Char::isDigit).take(5)
         model.editing()
@@ -319,7 +321,6 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
     LinkButton(stringResource(R.string.change_number), model::usePhone)
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.sign_in), send)
-    Fine(stringResource(R.string.demo_code, FakeRepository.CODE))
 }
 
 @Composable
@@ -328,6 +329,7 @@ private fun ColumnScope.Password(model: AppModel, state: AppState) {
     var password by remember { mutableStateOf("") }
     val send = { model.submitPassword(password) }
     Heading(R.string.password_title, R.string.password_text)
+    if (state.demo) Fine(stringResource(R.string.demo_password))
     Field(
         password,
         {
@@ -338,7 +340,6 @@ private fun ColumnScope.Password(model: AppModel, state: AppState) {
     )
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.sign_in), send)
-    Fine(stringResource(R.string.demo_password))
 }
 
 @Composable
@@ -349,6 +350,7 @@ private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
     IconButton({ model.back() }, Modifier.offset(x = (-12).dp)) { Icon(Icons.back, stringResource(R.string.back)) }
     Title(stringResource(R.string.unlock_title, state.drive?.name.orEmpty()))
     Text(stringResource(R.string.unlock_text), color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (state.demo) Fine(stringResource(R.string.demo_drive_password, FakeRepository.DRIVE_PASSWORD))
     Field(
         password,
         {
@@ -359,7 +361,6 @@ private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
     )
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.unlock), unlock)
-    Fine(stringResource(R.string.demo_drive_password, FakeRepository.DRIVE_PASSWORD))
 }
 
 @Composable
