@@ -21,7 +21,13 @@ pub struct RamBudget {
     bundle_max: AtomicU64,
     peak_upload_used: AtomicU64,
     released: watch::Sender<u64>,
+    /// Pauses the next successful probe until the test lets it go.
+    #[cfg(test)]
+    probe_gate: std::sync::Mutex<Option<ProbeGate>>,
 }
+
+#[cfg(test)]
+type ProbeGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 impl RamBudget {
     pub fn new(limit: u64) -> Arc<Self> {
@@ -41,6 +47,8 @@ impl RamBudget {
             bundle_max: AtomicU64::new(0),
             peak_upload_used: AtomicU64::new(0),
             released,
+            #[cfg(test)]
+            probe_gate: Default::default(),
         })
     }
 
@@ -208,19 +216,33 @@ impl RamBudget {
         self.settle(diff);
     }
 
-    /// Check an all-or-nothing reservation without announcing a real release to waiters.
+    /// Whether `bytes` would fit, without charging them: a charge held even for a moment could
+    /// refuse another volume's reservation.
     pub(crate) fn probe_reservation(&self, bytes: u64) -> bool {
-        if !self.reserve(bytes) {
-            return false;
+        let fits = bytes == 0
+            || self
+                .used()
+                .checked_add(bytes)
+                .is_some_and(|next| next <= self.limit());
+        #[cfg(test)]
+        if fits {
+            self.pause_probe();
         }
-        if bytes > 0 {
-            let before = self.used.fetch_sub(bytes, Ordering::AcqRel);
-            debug_assert!(
-                before >= bytes,
-                "the RAM budget probe released more than it held"
-            );
+        fits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_next_probe(&self, gate: ProbeGate) {
+        *self.probe_gate.lock().unwrap() = Some(gate);
+    }
+
+    #[cfg(test)]
+    fn pause_probe(&self) {
+        let gate = self.probe_gate.lock().unwrap().take();
+        if let Some((paused, resume)) = gate {
+            paused.send(()).unwrap();
+            resume.recv().unwrap();
         }
-        true
     }
 
     /// Probe the staging allowance and aggregate budget without retaining either charge.

@@ -1039,6 +1039,31 @@ async fn a_release_after_the_first_check_is_seen_by_the_final_decision() {
     a_release_while_a_write_is_paused_at("make_room.final").await;
 }
 
+/// Another volume asking whether its write would fit must not take the RAM while it asks: B's
+/// 1 MiB block fits the empty 1.5 MiB budget even with A's 1 MiB probe under way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_probe_by_another_volume_does_not_refuse_a_write_that_fits() {
+    let budget = crate::cache::RamBudget::new(3 * MIB / 2);
+    let fx = ram_fx(&budget);
+    let b = fx.open("B");
+    let hb = b.create("/b.bin").unwrap();
+    b.truncate(hb, MIB).await.unwrap(); // the block is then a whole MiB
+
+    let (paused_tx, paused) = mpsc::channel();
+    let (resume_tx, resume) = mpsc::channel();
+    budget.gate_next_probe((paused_tx, resume));
+    let other = budget.clone();
+    let probe = std::thread::spawn(move || other.probe_staging_reservation(MIB));
+    paused
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the probe is under way");
+
+    let written = b.write(hb, 0, &[2u8; 100]).await.map_err(|e| e.kind());
+    resume_tx.send(()).unwrap();
+    assert!(probe.join().unwrap(), "the probed bytes fit");
+    assert_eq!(written, Ok(()), "B's write fits the budget");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ram_release_retries_the_scan_if_a_new_dirty_file_takes_the_space() {
     let budget = crate::cache::RamBudget::new(3 * MIB);
