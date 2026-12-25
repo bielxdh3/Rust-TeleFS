@@ -73,9 +73,11 @@ class UploadRunner(
 
     private suspend fun send(loop: UploadLoop) {
         val ticker = scope.launch {
+            var idle = 0
             while (true) {
                 tick(1_000)
-                show(null)
+                // With nothing on its way there is no progress to show: read once a minute.
+                if (last.phase == Phase.Sending || ++idle % 60 == 0) show(null)
             }
         }
         var end: Notice?
