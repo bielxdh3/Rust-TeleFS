@@ -12,6 +12,7 @@ pub mod login;
 pub mod runtime;
 #[cfg(feature = "smoke")]
 pub mod smoke;
+pub mod transfer;
 pub mod uploads;
 
 uniffi::setup_scaffolding!();
