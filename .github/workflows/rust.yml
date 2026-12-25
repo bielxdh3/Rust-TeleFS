@@ -76,6 +76,9 @@ jobs:
           for name in 'class Drive' 'class OpenFile' 'class Cancellation' 'class BridgeException' 'fun `bridgeVersion`' 'suspend fun `readAt`' 'fun `closeFile`'; do
             grep -qF "$name" "$kotlin" || { echo "missing from the bindings: $name"; exit 1; }
           done
+          # A logged sign-in state must not print the 2FA hint: its toString has to be the Rust Debug.
+          sed -n '/sealed class LoginState/,/FfiConverterTypeLoginState/p' "$kotlin" | grep -qF 'fun toString' \
+            || { echo "LoginState prints its fields in Kotlin"; exit 1; }
           if grep -E 'probeError|smokeDrive|smokeLogin' "$kotlin"; then
             echo "test exports in the default bindings"; exit 1
           fi
