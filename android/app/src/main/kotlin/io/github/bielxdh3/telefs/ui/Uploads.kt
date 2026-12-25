@@ -69,7 +69,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         if (current != null) Current(model, state, current)
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
         for (upload in queued) {
-            ListRow(Icons.file, upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}", null) {
+            ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}", null, { Thumbnail(upload.id, upload.name) }) {
                 IconButton({ model.askCancel(upload.id) }) {
                     Icon(Icons.close, stringResource(R.string.cancel_named, upload.name))
                 }
@@ -77,7 +77,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         }
         if (done.isNotEmpty()) Section(stringResource(R.string.completed))
         for (upload in done) {
-            ListRow(Icons.file, upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}", null)
+            ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}", null, { Thumbnail(upload.id, upload.name) })
         }
     }
 

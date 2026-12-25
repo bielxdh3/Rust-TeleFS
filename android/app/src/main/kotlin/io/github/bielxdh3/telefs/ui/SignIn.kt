@@ -3,6 +3,12 @@ package io.github.bielxdh3.telefs.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -19,7 +25,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -27,15 +34,20 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -67,13 +79,14 @@ fun SignInScreen(model: AppModel, state: AppState) {
             when (state.screen) {
                 Screen.Qr -> {
                     Logo()
-                    Qr(model)
+                    Qr(model, state)
                 }
                 Screen.Phone -> {
                     if (roomy) Logo()
                     Phone(model, state)
                 }
                 Screen.Code -> Code(model, state)
+                Screen.DrivePassword -> DrivePassword(model, state)
                 else -> Password(model, state)
             }
         }
@@ -91,7 +104,24 @@ private fun Fine(text: String) =
     Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
 
 @Composable
-private fun ColumnScope.Qr(model: AppModel) {
+private fun ColumnScope.Qr(model: AppModel, state: AppState) {
+    if (state.qrExpired) {
+        Heading(R.string.qr_title, R.string.qr_expired_text)
+        Box(
+            Modifier.size(200.dp).background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                stringResource(R.string.qr_expired),
+                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        LinkButton(stringResource(R.string.use_phone), model::usePhone)
+        Spacer(Modifier.weight(1f))
+        MainButton(stringResource(R.string.qr_new), model::newQr)
+        return
+    }
     Heading(R.string.qr_title, R.string.qr_text)
     val label = stringResource(R.string.qr_sample)
     // A sample pattern, not a scannable code; always dark on white, as a real one has to be.
@@ -127,29 +157,98 @@ private fun Field(
     transformation: VisualTransformation = VisualTransformation.None,
     prefix: String? = null,
 ) {
-    OutlinedTextField(
-        value,
-        onValue,
-        modifier.fillMaxWidth(),
-        label = { Text(stringResource(label)) },
-        prefix = prefix?.let { { Text("$it ") } },
-        isError = error != null,
-        singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = keyboard, imeAction = ImeAction.Done),
-        keyboardActions = KeyboardActions(onDone = { onDone() }),
-        visualTransformation = transformation,
-        supportingText = error?.let {
-            {
-                val message = when (it) {
-                    SignInError.PhoneEmpty -> R.string.error_phone_empty
-                    SignInError.PhoneInvalid -> R.string.error_phone_invalid
-                    SignInError.CodeWrong -> R.string.error_code
-                    SignInError.PasswordEmpty -> R.string.error_password_empty
+    val name = stringResource(label)
+    Column {
+        // Spoken by the field itself.
+        Text(name, Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.labelMedium)
+        var focused by remember { mutableStateOf(false) }
+        val style = MaterialTheme.typography.titleLarge.copy(color = MaterialTheme.colorScheme.onSurface)
+        BasicTextField(
+            value,
+            onValue,
+            modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }.semantics { contentDescription = name },
+            textStyle = style,
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.onSurface),
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = keyboard, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { onDone() }),
+            visualTransformation = transformation,
+            decorationBox = { input ->
+                Column {
+                    Row(Modifier.heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (prefix != null) {
+                            Text("$prefix ", color = MaterialTheme.colorScheme.onSurfaceVariant, style = style.copy(color = Color.Unspecified))
+                        }
+                        Box(Modifier.weight(1f)) { input() }
+                    }
+                    val line = when {
+                        error != null -> MaterialTheme.colorScheme.error
+                        focused -> MaterialTheme.colorScheme.onSurface
+                        else -> MaterialTheme.colorScheme.outline
+                    }
+                    Box(Modifier.fillMaxWidth().height(if (focused) 2.dp else 1.dp).background(line))
                 }
-                Text(stringResource(message), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            }
-        },
+            },
+        )
+        if (error != null) FieldError(error)
+    }
+}
+
+@Composable
+private fun FieldError(error: SignInError) {
+    val message = when (error) {
+        SignInError.PhoneEmpty -> R.string.error_phone_empty
+        SignInError.PhoneInvalid -> R.string.error_phone_invalid
+        SignInError.CodeWrong -> R.string.error_code
+        SignInError.PasswordEmpty -> R.string.error_password_empty
+        SignInError.DrivePasswordWrong -> R.string.error_drive_password
+    }
+    Text(
+        stringResource(message),
+        Modifier.padding(top = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+        color = MaterialTheme.colorScheme.error,
+        style = MaterialTheme.typography.bodySmall,
     )
+}
+
+/** One field of five digits, drawn as five boxes. */
+@Composable
+private fun CodeBoxes(value: String, onValue: (String) -> Unit, error: SignInError?, onDone: () -> Unit) {
+    val name = stringResource(R.string.code_label)
+    Column {
+        Text(name, Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.labelMedium)
+        BasicTextField(
+            value,
+            onValue,
+            Modifier.fillMaxWidth().semantics { contentDescription = name },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { onDone() }),
+            decorationBox = {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    repeat(5) { i ->
+                        Column(Modifier.width(40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Box(Modifier.heightIn(min = 54.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    value.getOrNull(i)?.toString().orEmpty(),
+                                    Modifier.clearAndSetSemantics {},
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                            val line = when {
+                                error != null -> MaterialTheme.colorScheme.error
+                                i == value.length -> MaterialTheme.colorScheme.onSurface
+                                else -> MaterialTheme.colorScheme.outline
+                            }
+                            Box(Modifier.fillMaxWidth().height(2.dp).background(line))
+                        }
+                    }
+                }
+            },
+        )
+        if (error != null) FieldError(error)
+    }
 }
 
 @Composable
@@ -181,7 +280,14 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
     Field(number, type, R.string.phone_label, state.error, KeyboardType.Phone, send, prefix = COUNTRIES[country].second)
     LinkButton(stringResource(R.string.use_qr), model::useQr)
     Spacer(Modifier.weight(1f))
-    MainButton(stringResource(R.string.send_code), send)
+    if (state.offline) {
+        Text(
+            stringResource(R.string.offline_sign_in),
+            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    MainButton(stringResource(R.string.send_code), send, enabled = !state.offline)
 }
 
 @Composable
@@ -193,7 +299,7 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
         code = value.filter(Char::isDigit).take(5)
         model.editing()
     }
-    Field(code, type, R.string.code_label, state.error, KeyboardType.Number, send)
+    CodeBoxes(code, type, state.error, send)
     LinkButton(stringResource(R.string.change_number), model::usePhone)
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.sign_in), send)
@@ -217,4 +323,30 @@ private fun ColumnScope.Password(model: AppModel, state: AppState) {
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.sign_in), send)
     Fine(stringResource(R.string.demo_password))
+}
+
+@Composable
+private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
+    // Not saveable, like the account password.
+    var password by remember { mutableStateOf("") }
+    val unlock = { model.unlockDrive(password) }
+    IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
+    Title(stringResource(R.string.unlock_title, state.drive?.name.orEmpty()))
+    Text(stringResource(R.string.unlock_text), color = MaterialTheme.colorScheme.onSurfaceVariant)
+    Field(
+        password,
+        {
+            password = it
+            model.editing()
+        }, R.string.drive_password_label, state.error, KeyboardType.Password, unlock,
+        transformation = PasswordVisualTransformation(),
+    )
+    Spacer(Modifier.weight(1f))
+    MainButton(stringResource(R.string.unlock), unlock)
+    Fine(stringResource(R.string.demo_drive_password, FakeRepository.DRIVE_PASSWORD))
+}
+
+@Composable
+fun ConnectionError(model: AppModel) = Problem(Icons.close, stringResource(R.string.no_connection)) {
+    MainButton(stringResource(R.string.retry), model::retryConnection)
 }

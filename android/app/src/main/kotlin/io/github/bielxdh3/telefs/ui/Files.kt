@@ -3,6 +3,7 @@ package io.github.bielxdh3.telefs.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -66,7 +68,7 @@ fun OfflineBanner(offline: Boolean) {
 
 /** One row, read by TalkBack as a single item. */
 @Composable
-fun ListRow(icon: ImageVector, name: String, detail: String, onClick: (() -> Unit)?, trailing: @Composable () -> Unit = {}) {
+fun ListRow(name: String, detail: String, onClick: (() -> Unit)?, leading: @Composable () -> Unit, trailing: @Composable () -> Unit = {}) {
     Row(
         Modifier.fillMaxWidth()
             .then(if (onClick == null) Modifier.semantics(mergeDescendants = true) {} else Modifier.clickable(role = Role.Button, onClick = onClick))
@@ -75,7 +77,7 @@ fun ListRow(icon: ImageVector, name: String, detail: String, onClick: (() -> Uni
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { leading() }
         Column(Modifier.weight(1f)) {
             Text(name, style = MaterialTheme.typography.titleMedium)
             Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
@@ -96,7 +98,8 @@ fun DrivesScreen(model: AppModel, state: AppState) {
             }
         }
         for (drive in state.drives) {
-            ListRow(Icons.folder, drive.name, stringResource(R.string.drive_private), { model.openDrive(drive.id) })
+            val kind = stringResource(if (drive.encrypted) R.string.drive_encrypted else R.string.drive_private)
+            ListRow(drive.name, kind, { model.openDrive(drive.id) }, { RowIcon(Icons.folder) })
         }
     }
 }
@@ -107,6 +110,21 @@ fun FilesScreen(model: AppModel, state: AppState) {
     val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)
     val entries = state.visible()
     val firstFile = entries.firstOrNull { !it.isFolder }?.id
+    val folder = state.folder
+    if (state.deletingFolder && folder != null) {
+        AlertDialog(
+            onDismissRequest = model::keepFolder,
+            shape = RoundedCornerShape(16.dp),
+            title = { Text(stringResource(R.string.delete_title)) },
+            text = { Text(stringResource(R.string.delete_text, folder.name)) },
+            confirmButton = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MainButton(stringResource(R.string.delete_keep), model::keepFolder)
+                    OutlineButton(stringResource(R.string.delete_confirm), model::deleteFolder, MaterialTheme.colorScheme.error)
+                }
+            },
+        )
+    }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (state.folder != null) {
@@ -115,6 +133,15 @@ fun FilesScreen(model: AppModel, state: AppState) {
                 Spacer(Modifier.width(12.dp))
             }
             Title(state.folder?.name ?: stringResource(R.string.my_drive), Modifier.weight(1f))
+            if (state.folder != null && !state.catalogError) {
+                IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
+            }
+        }
+        if (state.catalogError) {
+            Problem(Icons.close, stringResource(R.string.catalog_error)) {
+                MainButton(stringResource(R.string.retry), model::retryCatalog)
+            }
+            return@Column
         }
         OfflineBanner(state.offline)
         TextField(
@@ -167,15 +194,16 @@ fun FilesScreen(model: AppModel, state: AppState) {
                 }
                 if (entry.isFolder) {
                     val count = state.entries.count { it.parent == entry.id }
-                    ListRow(Icons.folder, entry.name, pluralStringResource(R.plurals.items, itemsQuantity(count), count), { model.open(entry.id) })
+                    val items = pluralStringResource(R.plurals.items, itemsQuantity(count), count)
+                    ListRow(entry.name, items, { model.open(entry.id) }, { RowIcon(Icons.folder) })
                 } else {
                     var detail = "${formatSize(entry.size, locale)} · ${date.format(entry.modified)}"
                     if (state.offline) {
                         detail += " · " + stringResource(if (entry.onPhone) R.string.on_phone else R.string.cloud_only)
                     }
-                    ListRow(Icons.file, entry.name, detail, null)
+                    ListRow(entry.name, detail, { model.openFile(entry.id) }, { Thumbnail(entry.id, entry.name) })
                 }
-                HorizontalDivider(Modifier.padding(start = 56.dp))
+                HorizontalDivider(Modifier.padding(start = 72.dp))
             }
         }
         HorizontalDivider()
@@ -205,3 +233,6 @@ fun FilesScreen(model: AppModel, state: AppState) {
         }
     }
 }
+
+@Composable
+fun RowIcon(icon: ImageVector) = Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
