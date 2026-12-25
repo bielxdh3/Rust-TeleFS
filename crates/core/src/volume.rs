@@ -1446,7 +1446,8 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
         let stop = &self.inner.quiesce;
         let mut partial = None;
-        self.write_until(h, offset, data, stop, &mut 0, &mut partial).await
+        self.write_until(h, offset, data, stop, &mut 0, &mut partial)
+            .await
     }
 
     /// Like [`Volume::write`]; cancelling `token` ends this write with `Cancelled`, leaving other
