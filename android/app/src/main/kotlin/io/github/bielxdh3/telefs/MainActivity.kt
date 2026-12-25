@@ -10,14 +10,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import io.github.bielxdh3.telefs.ui.App
 import io.github.bielxdh3.telefs.upload.UploadHost
 import io.github.bielxdh3.telefs.upload.UploadService
 import io.github.bielxdh3.telefs.upload.askForUploadNotifications
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
 
 class AppViewModel : ViewModel() {
-    val model = AppModel(executor = UploadHost.executor, onOffline = { UploadHost.offline = it })
+    // One thread, so that what the screen asks of the queue happens in the order it was asked.
+    val model = AppModel(
+        executor = UploadHost.executor,
+        onOffline = { UploadHost.offline = it },
+        scope = viewModelScope,
+        io = Dispatchers.IO.limitedParallelism(1),
+    )
     var state by mutableStateOf(model.state)
         private set
 

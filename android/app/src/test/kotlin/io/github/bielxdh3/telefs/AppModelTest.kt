@@ -1,12 +1,20 @@
 package io.github.bielxdh3.telefs
 
 import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
+import io.github.bielxdh3.telefs.upload.UploadExecutor
 import java.util.Locale
+import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.job
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.telefs_android_bridge.Upload as Queued
 import uniffi.telefs_android_bridge.UploadState
 
 private const val MB = 1024L * 1024
@@ -216,6 +224,50 @@ class AppModelTest {
         fake.resumeAll()
         model.tick()
         assertEquals(UploadStatus.Queued, upload().status)
+    }
+
+    @Test
+    fun theScreenNeverCallsTheExecutorOnItsOwnThread() {
+        val caller = Thread.currentThread()
+        val threads = mutableSetOf<Thread>()
+        fun seen() {
+            threads.add(Thread.currentThread())
+        }
+        val watched = object : UploadExecutor by fake {
+            override fun uploads() = fake.uploads().also { seen() }
+            override fun pause(upload: Queued) = fake.pause(upload).also { seen() }
+            override fun resume(upload: Queued) = fake.resume(upload).also { seen() }
+            override fun cancel(upload: Queued) = fake.cancel(upload).also { seen() }
+        }
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { io ->
+            runBlocking {
+                val scope = CoroutineScope(coroutineContext + Job(coroutineContext.job))
+                suspend fun done() = scope.coroutineContext.job.children.forEach { it.join() }
+                val model = AppModel(executor = watched, scope = scope, io = io)
+                model.qrScanned()
+                model.openDrive(model.state.drives.first().id)
+                done()
+                val id = fake.add("a.mp4", 100)
+                model.tick()
+                done()
+                model.togglePause(id)
+                done()
+                assertEquals(UploadStatus.Paused, model.state.uploads.single().status)
+                fake.fail(id.toULong())
+                model.tick()
+                done()
+                model.retryUpload(id)
+                done()
+                assertEquals(UploadStatus.Queued, model.state.uploads.single().status)
+                model.askCancel(id)
+                model.confirmCancel()
+                done()
+                assertTrue(model.state.uploads.isEmpty())
+                scope.coroutineContext.job.cancel()
+            }
+        }
+        assertTrue(threads.isNotEmpty())
+        assertFalse(caller in threads)
     }
 
     @Test
