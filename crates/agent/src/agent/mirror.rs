@@ -441,7 +441,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     }
 
     /// Let the drive read from a channel that no folder is routed to.
-    async fn keep_channel(
+    pub(super) async fn keep_channel(
         &self,
         drive: &Arc<Drive<T>>,
         channel: ChannelRef,
@@ -453,17 +453,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .retain(|known| *known != channel);
             return Err(error);
         }
-        let routing = {
-            let rec = lock(&drive.rec);
-            RemoteRouting {
-                folder_channels: rec.folder_channels.clone(),
-                known_channels: rec.known_channels.clone(),
-            }
-        };
-        *lock(&drive.routing) = routing.clone();
-        if let Some(storage) = drive.run.lock().await.storage.clone() {
-            storage.configure_routes(&routing.folder_channels, &routing.known_channels);
-        }
+        apply_routes(drive).await;
         Ok(())
     }
 

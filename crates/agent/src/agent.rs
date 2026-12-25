@@ -636,6 +636,27 @@ impl<T: Transport> Drive<T> {
     }
 }
 
+/// The only way a drive's routes are installed (after `Drive::new`): they are read from the record
+/// and installed under its lock, so a copy that a later change replaced is never put back.
+/// `storage` is the mounted one, or the one being mounted, and needs `run` held.
+fn install_routes<T: Transport>(drive: &Drive<T>, storage: Option<&TelegramStorage<T>>) {
+    let rec = lock(&drive.rec);
+    *lock(&drive.routing) = RemoteRouting {
+        folder_channels: rec.folder_channels.clone(),
+        known_channels: rec.known_channels.clone(),
+    };
+    if let Some(storage) = storage {
+        storage.configure_routes(&rec.folder_channels, &rec.known_channels);
+    }
+}
+
+/// Install a route change: at once for the folder views, and in the storage once `run` is free.
+async fn apply_routes<T: Transport>(drive: &Drive<T>) {
+    install_routes(drive, None);
+    let run = drive.run.lock().await;
+    install_routes(drive, run.storage.as_ref());
+}
+
 /// Everything one snapshot publication needs.
 #[derive(Clone, Copy)]
 enum SyncPassState {
@@ -2921,17 +2942,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 );
             }
         }
-        {
-            let rec = lock(&drive.rec);
-            *lock(&drive.routing) = RemoteRouting {
-                folder_channels: rec.folder_channels.clone(),
-                known_channels: rec.known_channels.clone(),
-            };
-        }
-        if let Some(storage) = drive.run.lock().await.storage.clone() {
-            let routing = lock(&drive.routing).clone();
-            storage.configure_routes(&routing.folder_channels, &routing.known_channels);
-        }
+        apply_routes(drive).await;
         self.configure_imported_dialogs().await;
         if let Some(view) = cleanup
             && let Some(volume) = drive.run.lock().await.volume.clone()
@@ -3057,6 +3068,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         if run.removed {
             return Err(err(ErrorCode::NotFound, "no such drive"));
         }
+        // settings and routes may have changed while the locks were awaited
+        rec = lock(&d.rec).clone();
         // A stop that timed out may also leave the drive mounted with its tasks already told to
         // end (the token is taken): that drive would upload nothing.
         if run.unmounting.is_some() || (run.mount.is_some() && run.cancel.is_none()) {
@@ -3119,7 +3132,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             },
             storage_cancel.clone(),
         );
-        storage.configure_routes(&rec.folder_channels, &rec.known_channels);
+        install_routes(d, Some(&storage));
         let mut imported_dialogs: Vec<_> = lock(&self.imported_chats).keys().copied().collect();
         imported_dialogs.extend(rec.folder_channels.values().map(|route| route.dialog_id));
         storage.configure_dialog_views(&imported_dialogs);
@@ -3157,11 +3170,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Ok((_, routing, restored_head_id)) => {
                     let bytes = std::fs::read(&staged)
                         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-                    rec.folder_channels = routing.folder_channels.clone();
-                    rec.known_channels = routing.known_channels.clone();
-                    storage.configure_routes(&rec.folder_channels, &rec.known_channels);
-                    *lock(&d.rec) = rec.clone();
-                    *lock(&d.routing) = routing;
+                    {
+                        let mut current = lock(&d.rec);
+                        current.folder_channels = routing.folder_channels;
+                        current.known_channels = routing.known_channels;
+                        rec = current.clone();
+                    }
+                    install_routes(d, Some(&storage));
                     save_snapshot_cursor(
                         &self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
                         &SnapshotCursor {
@@ -3205,15 +3220,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .values()
                 .map(imported_chat_root)
                 .collect();
-            let (kept, due): (Vec<_>, Vec<_>) =
-                std::mem::take(&mut rec.pending_remote_view_removals)
-                    .into_iter()
-                    .partition(|view| listed.contains(view));
+            let due: Vec<_> = rec
+                .pending_remote_view_removals
+                .iter()
+                .filter(|view| !listed.contains(*view))
+                .cloned()
+                .collect();
             for view in &due {
                 remove_pending_view(&volume, view).map_err(core_err)?;
             }
-            rec.pending_remote_view_removals = kept;
-            *lock(&d.rec) = rec.clone();
+            // only what was removed: the record may have changed while the volume opened
+            lock(&d.rec)
+                .pending_remote_view_removals
+                .retain(|view| !due.contains(view));
             self.save()?;
         }
         // before anything can process deletions: parts retained snapshots reference must stay
@@ -4830,12 +4849,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // Persist the routes from the same snapshot as the staged catalog before exposing the
         // restored catalog to the next mount. The on-disk journal makes this pair recoverable if
         // the process stops before installation completes.
-        let mut restored_rec = rec.clone();
-        restored_rec.folder_channels = routing.folder_channels.clone();
-        restored_rec.known_channels = routing.known_channels.clone();
-        *lock(&d.rec) = restored_rec;
+        // only the routes: other settings may change meanwhile
+        let set_routes = |folders: &BTreeMap<String, ChannelRoute>, known: &[ChannelRef]| {
+            let mut current = lock(&d.rec);
+            current.folder_channels = folders.clone();
+            current.known_channels = known.to_vec();
+        };
+        set_routes(&routing.folder_channels, &routing.known_channels);
         if let Err(e) = self.save() {
-            *lock(&d.rec) = rec;
+            set_routes(&rec.folder_channels, &rec.known_channels);
             return Err(err(
                 ErrorCode::Internal,
                 format!(
@@ -4846,7 +4868,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let installed = install_catalog(&root, &pending_catalog);
         if let Err(e) = installed {
-            *lock(&d.rec) = rec.clone();
+            set_routes(&rec.folder_channels, &rec.known_channels);
             if let Err(rollback) = self.save() {
                 return Err(err(
                     ErrorCode::Internal,
@@ -4872,7 +4894,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 format!("could not install the restored catalog (the current one is kept): {e}"),
             ));
         }
-        *lock(&d.routing) = routing;
+        install_routes(&d, None);
         save_snapshot_cursor(
             &self.paths.drive_dir(id).join("snapshot-state.json"),
             &SnapshotCursor {
