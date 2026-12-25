@@ -1001,6 +1001,31 @@ async fn a_mount_recovers_a_catalog_left_empty_by_a_power_loss() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn an_empty_catalog_is_not_a_local_drive_to_mount_before_the_login_is_confirmed() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    // the next start of the app: the stored session is still being checked
+    let agent = Agent::new(AgentDeps {
+        transport: fx.agent.transport.clone(),
+        creds: ApiCreds {
+            api_id: 12345,
+            api_hash: "0123456789abcdef0123456789abcdef".into(),
+        },
+        secrets: Arc::new(telefs_telegram::secrets::MemorySecretStore::new()),
+        mounter: NoMount,
+        paths: Paths::new(fx.dir.path().join("agent")),
+        timings: Timings::default(),
+    })
+    .unwrap();
+    let catalog = agent.paths.drive_dir("d1").join("vol").join("catalog.db");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    std::fs::write(&catalog, b"").unwrap();
+
+    let error = agent.do_mount(&fx.drive, true).await.unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Unauthenticated);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloading() {
     let fx = routed_since_the_snapshot().await;
     let root = fx.agent.paths.drive_dir("d1").join("vol");
