@@ -1,6 +1,8 @@
 package io.github.bielxdh3.telefs
 
 import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 enum class Screen { Qr, Phone, Code, Password, Drives, DrivePassword, Main }
@@ -9,7 +11,7 @@ enum class Tab { Files, Uploads, Settings }
 
 enum class SignInError { PhoneEmpty, PhoneInvalid, CodeWrong, PasswordEmpty, DrivePasswordWrong }
 
-enum class UploadStatus { Queued, Uploading, Paused, Done }
+enum class UploadStatus { Queued, Uploading, Paused, Failed, Done }
 
 data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
@@ -93,10 +95,23 @@ data class AppState(
     val qrExpired get() = qrAge >= QR_SECONDS
 
     /** The upload the queue is on; a paused one holds the queue. */
-    val current get() = uploads.find { it.status != UploadStatus.Done }
+    val current get() = uploads.find { it.status != UploadStatus.Done && it.status != UploadStatus.Failed }
 
     /** The upload whose cancellation is waiting for a yes. */
     val cancelling get() = uploads.find { it.id == cancelId && it.status != UploadStatus.Done }
+
+    /** A folder holding only pictures and videos, at least one of them a picture. */
+    val photoGrid: Boolean
+        get() {
+            if (folderId == null) return false
+            val inside = entries.filter { it.parent == folderId }
+            val kinds = inside.map { if (it.isFolder) FileKind.Other else fileKind(it.name) }
+            return FileKind.Image in kinds && kinds.all { it == FileKind.Image || it == FileKind.Video }
+        }
+
+    /** What the grid shows, newest first whatever the list is sorted by. */
+    fun photoMonths(): List<Pair<YearMonth, List<Entry>>> =
+        visible().sortedByDescending { it.modified }.groupBy { YearMonth.from(it.modified) }.toList()
 
     /** Folders first; the search only looks in the current folder. */
     fun visible(): List<Entry> {
@@ -284,7 +299,7 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
 
     fun togglePause(id: Int) = update(id) {
         when (it.status) {
-            UploadStatus.Done -> it
+            UploadStatus.Done, UploadStatus.Failed -> it
             UploadStatus.Paused -> it.copy(status = UploadStatus.Queued)
             else -> it.copy(status = UploadStatus.Paused)
         }
@@ -299,6 +314,25 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
     fun confirmCancel() {
         val id = state.cancelling?.id
         set(state.copy(uploads = state.uploads.filterNot { it.id == id }, cancelId = null))
+    }
+
+    /** Demo: the app can no longer read the file it is sending, or the next one if none is queued. */
+    fun loseAccess() {
+        if (state.current == null) addUpload()
+        val id = state.current?.id ?: return
+        update(id) { it.copy(status = UploadStatus.Failed) }
+        set(state.copy(tab = Tab.Uploads, cancelId = state.cancelling?.id?.takeIf { it != id }))
+    }
+
+    private fun failed(id: Int) = state.uploads.any { it.id == id && it.status == UploadStatus.Failed }
+
+    fun retryUpload(id: Int) {
+        if (failed(id)) update(id) { it.copy(status = UploadStatus.Queued) }
+    }
+
+    /** Nothing of a failed upload is on the drive, so it goes without asking. */
+    fun removeUpload(id: Int) {
+        if (failed(id)) set(state.copy(uploads = state.uploads.filterNot { it.id == id }))
     }
 
     /** One second of the fake transfer. */
@@ -317,6 +351,11 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
         }
     }
 }
+
+/** "December", or "December 2026" when that is not this year. */
+fun monthLabel(month: YearMonth, locale: Locale, thisYear: Int): String =
+    DateTimeFormatter.ofPattern(if (month.year == thisYear) "LLLL" else "LLLL yyyy", locale).format(month)
+        .replaceFirstChar { it.titlecase(locale) }
 
 /** The plural quantity for a folder's item count: zero reads as many. */
 fun itemsQuantity(count: Int) = if (count == 0) 2 else count

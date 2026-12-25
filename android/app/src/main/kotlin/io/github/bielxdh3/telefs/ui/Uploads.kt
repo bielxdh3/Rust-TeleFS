@@ -3,6 +3,7 @@ package io.github.bielxdh3.telefs.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -23,6 +25,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -59,7 +62,8 @@ private fun status(upload: Upload, offline: Boolean) = stringResource(
 fun UploadsScreen(model: AppModel, state: AppState) {
     val locale = LocalConfiguration.current.locales[0]
     val current = state.current
-    val queued = state.uploads.filter { it.status != UploadStatus.Done && it.id != current?.id }
+    val failed = state.uploads.filter { it.status == UploadStatus.Failed }
+    val queued = state.uploads.filter { it !in failed && it.status != UploadStatus.Done && it.id != current?.id }
     val done = state.uploads.filter { it.status == UploadStatus.Done }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
@@ -67,6 +71,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         OfflineBanner(state.offline)
         if (state.uploads.isEmpty()) Note(stringResource(R.string.uploads_empty), Icons.upload)
         if (current != null) Current(model, state, current)
+        for (upload in failed) Failed(model, upload)
         if (queued.isNotEmpty()) Section(stringResource(R.string.up_next))
         for (upload in queued) {
             ListRow(upload.name, "${formatSize(upload.size, locale)} · ${status(upload, state.offline)}", null, { Thumbnail(upload.id, upload.name) }) {
@@ -142,6 +147,41 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
                 model.togglePause(upload.id)
             }
             Action(Icons.close, stringResource(R.string.cancel), Modifier.weight(1f)) { model.askCancel(upload.id) }
+        }
+    }
+}
+
+/** An upload that stopped for good, with the reason and the two ways out. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Failed(model: AppModel, upload: Upload) {
+    val retry = stringResource(R.string.retry_named, upload.name)
+    val remove = stringResource(R.string.remove_named, upload.name)
+    Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
+                .heightIn(min = 60.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { Thumbnail(upload.id, upload.name) }
+            Column(Modifier.weight(1f)) {
+                Text(upload.name, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    stringResource(R.string.failed_access),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        // As wide as their labels, so neither wraps to a taller button than the other.
+        FlowRow(Modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Action(Icons.upload, stringResource(R.string.retry), Modifier.semantics { contentDescription = retry }) {
+                model.retryUpload(upload.id)
+            }
+            Action(Icons.close, stringResource(R.string.remove), Modifier.semantics { contentDescription = remove }) {
+                model.removeUpload(upload.id)
+            }
         }
     }
 }
