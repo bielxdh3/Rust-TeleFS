@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 use telefs_android_bridge::facade;
-use telefs_android_bridge::ffi::{BridgeError, Cancellation, Drive, NodeKind, bridge_version, probe_error};
+use telefs_android_bridge::ffi::{
+    BridgeError, Cancellation, Drive, NodeKind, bridge_version, probe_error,
+};
 use telefs_core::catalog::ROOT_ID;
 use telefs_core::storage::MemoryStorage;
 use telefs_core::volume::{Volume, VolumeConfig};
