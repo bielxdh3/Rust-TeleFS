@@ -1403,17 +1403,32 @@ impl Cache {
     /// The file got shorter: blocks starting at or after block `first_gone` are no longer
     /// resident (and their bytes are not wanted any more); re-account for length `size`.
     pub fn truncate_resident(&self, node: NodeId, first_gone: u64, size: u64) -> Result<()> {
-        self.db.tx(|c| {
-            c.execute(
-                "DELETE FROM dirty_blocks WHERE node = ?1 AND blk >= ?2",
-                (node as i64, first_gone as i64),
-            )?;
-            let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
-                return Ok(());
-            };
-            let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
-            self.account(c, node, e.version, true, bytes)
-        })
+        self.db
+            .tx(|c| self.truncate_resident_tx(c, node, first_gone, size))
+    }
+
+    /// [`Cache::truncate_resident`] inside a caller's transaction. The published content below
+    /// the new end stays the base: nothing of it past `size` may come back.
+    pub(crate) fn truncate_resident_tx(
+        &self,
+        c: &Connection,
+        node: NodeId,
+        first_gone: u64,
+        size: u64,
+    ) -> Result<()> {
+        c.execute(
+            "DELETE FROM dirty_blocks WHERE node = ?1 AND blk >= ?2",
+            (node as i64, first_gone as i64),
+        )?;
+        c.execute(
+            "UPDATE cache_entries SET base_len = MIN(base_len, ?1) WHERE node = ?2",
+            (size as i64, node as i64),
+        )?;
+        let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
+            return Ok(());
+        };
+        let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
+        self.account(c, node, e.version, true, bytes)
     }
 
     /// Dirty entries written by an older build had every byte of the file resident: turn them
@@ -1609,17 +1624,6 @@ impl Cache {
                 "UPDATE cache_entries SET unsynced = 0
                  WHERE dirty = 1 AND volatile = 0 AND unsynced = 1",
                 [],
-            )?;
-            Ok(())
-        })
-    }
-
-    /// Lower the length up to which the published content stays visible.
-    pub fn set_base_len(&self, node: NodeId, base_len: u64) -> Result<()> {
-        self.db.with(|c| {
-            c.execute(
-                "UPDATE cache_entries SET base_len = ?1 WHERE node = ?2 AND dirty = 1",
-                (base_len as i64, node as i64),
             )?;
             Ok(())
         })

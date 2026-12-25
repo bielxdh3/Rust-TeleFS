@@ -303,6 +303,9 @@ impl<S: RemoteStorage> Volume<S> {
             .entry(id)?
             .filter(|e| e.dirty)
             .ok_or_else(|| CoreError::Integrity("dirty entry vanished".into()))?;
+        if end > node.size && !ent.volatile {
+            self.cut_stale_tail(id, node.size)?;
+        }
         let r = ent.res_block;
         let (b0, b1) = (offset / r, (end - 1) / r);
         let resident = cache.resident_in(id, b0, b1)?;
@@ -394,23 +397,19 @@ impl<S: RemoteStorage> Volume<S> {
     /// goes: another staged part may share its index with a different range.
     pub(super) fn obsolete_staged_row(&self, id: NodeId, p: &PartRec) -> Result<()> {
         let node = self.inner.catalog.get(id)?;
-        self.inner.db.tx(|c| {
-            let at = next_retention_timestamp_tx(c)?;
-            c.execute(
-                "UPDATE parts SET state = 'obsolete', obsolete_at = ?6
-                 WHERE node = ?1 AND version = ?2 AND idx = ?3 AND offset = ?4 AND len = ?5
-                 AND state = 'staged'",
-                (
-                    id as i64,
-                    (node.version + 1) as i64,
-                    p.idx,
-                    p.offset as i64,
-                    p.len as i64,
-                    at,
-                ),
-            )?;
-            Ok(())
-        })
+        self.inner
+            .db
+            .tx(|c| obsolete_staged_row_tx(c, id, node.version + 1, p))
+    }
+
+    /// Before a file of length `size` grows: drop what an interrupted shrink may have left past
+    /// its end. A missing cache file has nothing to cut and is reported by what reads it.
+    /// Disk entries only: RAM data does not outlive a crash, and its blocks are cut without failing.
+    fn cut_stale_tail(&self, id: NodeId, size: u64) -> Result<()> {
+        match self.inner.cache.shrink_file(id, size) {
+            Err(CoreError::Integrity(_)) => Ok(()),
+            r => r,
+        }
     }
 
     /// Make the staged parts of the publication in progress match the geometry the upload plans
@@ -752,7 +751,9 @@ impl<S: RemoteStorage> Volume<S> {
             return Err(CoreError::AlreadyExists); // as for a write: see `write_step` (F15)
         }
         if len == node.size {
-            return self.commit_truncate(id, None, h).map(|()| Step::Done); // already that long
+            return self
+                .commit_truncate(id, None, h, |_| Ok(()))
+                .map(|()| Step::Done); // already that long
         }
         let cache = &self.inner.cache;
         self.ensure_dirty(&node, &mut st)?;
@@ -764,6 +765,9 @@ impl<S: RemoteStorage> Volume<S> {
             cache.mark_open_write(id)?;
         }
         if len > node.size {
+            if !ent.volatile {
+                self.cut_stale_tail(id, node.size)?;
+            }
             st.bump(node.size, len);
             self.note_unsynced(id, &mut st)?;
             self.hook("dirty.bytes");
@@ -779,7 +783,9 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 Err(e) => return Err(e),
             }
-            return self.commit_truncate(id, Some(len), h).map(|()| Step::Done);
+            return self
+                .commit_truncate(id, Some(len), h, |_| Ok(()))
+                .map(|()| Step::Done);
         }
         let r = ent.res_block;
         let rv = self.remote_view(&node, ent.base_len)?;
@@ -813,24 +819,47 @@ impl<S: RemoteStorage> Volume<S> {
                 keep,
             });
         }
+        // a damaged cache file fails the truncate before anything changes
+        if len > 0 && !ent.volatile {
+            cache.shrink_file(id, node.size)?;
+        }
         st.bump_all();
         self.note_unsynced(id, &mut st)?;
         self.hook("dirty.bytes");
-        for p in rv.staged.iter().filter(|p| p.offset + p.len > len) {
-            self.obsolete_staged_row(id, p)?;
-        }
-        let first_gone = len.div_ceil(r);
-        cache.truncate_resident(id, first_gone, len)?;
-        if !len.is_multiple_of(r) && !cache.resident_in(id, tail, tail)?.is_empty() {
-            // the part of the boundary block past the new end must read as zeros again
-            let upto = node.size.min((tail + 1) * r);
-            if upto > len {
-                cache.write_bytes(id, len, &vec![0u8; (upto - len) as usize])?;
+        // The new length and everything that goes with it, in one commit: a failure leaves the
+        // file as it was, so no cached byte may be destroyed before it.
+        self.commit_truncate(id, Some(len), h, |c| {
+            for p in rv.staged.iter().filter(|p| p.offset + p.len > len) {
+                obsolete_staged_row_tx(c, id, node.version + 1, p)?;
             }
+            cache.truncate_resident_tx(c, id, len.div_ceil(r), len)
+        })?;
+        // The truncate is applied, so it is not reported as failed from here on. Bytes a crash
+        // or this failure leaves past the end are cut before the file grows again.
+        if let Err(e) = cache.shrink_file(id, len) {
+            tracing::warn!(
+                node = id,
+                "could not cut the cache file after a truncate: {e}"
+            );
         }
-        cache.shrink_file(id, len)?;
-        cache.set_base_len(id, ent.base_len.min(len))?;
-        self.commit_truncate(id, Some(len), h)?;
         Ok(Step::Done)
     }
+}
+
+fn obsolete_staged_row_tx(c: &Connection, id: NodeId, target: u64, p: &PartRec) -> Result<()> {
+    let at = next_retention_timestamp_tx(c)?;
+    c.execute(
+        "UPDATE parts SET state = 'obsolete', obsolete_at = ?6
+         WHERE node = ?1 AND version = ?2 AND idx = ?3 AND offset = ?4 AND len = ?5
+         AND state = 'staged'",
+        (
+            id as i64,
+            target as i64,
+            p.idx,
+            p.offset as i64,
+            p.len as i64,
+            at,
+        ),
+    )?;
+    Ok(())
 }

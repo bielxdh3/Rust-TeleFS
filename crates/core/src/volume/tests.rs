@@ -1563,3 +1563,56 @@ async fn an_import_killed_with_its_process_leaves_no_file_and_can_be_retried() {
     v.import_file(&src, "/new.bin", &opts).await.unwrap();
     assert_eq!(v.stat("/new.bin").unwrap().size, 3000);
 }
+
+/// Regression (review 5055477969): a shrink dropped the cached tail before the catalog accepted
+/// the new length, so a refused commit left the old length over zeros.
+#[tokio::test]
+async fn a_failed_shrink_keeps_every_byte() {
+    for memory_staging in [false, true] {
+        for len in [0, 5, 4096, 70_000] {
+            let mut fx = Fx::new(1 << 20);
+            fx.cfg.memory_staging = memory_staging;
+            let v = fx.open("boot");
+            let data = pattern(100_000);
+            let h = v.create("/a.bin").unwrap();
+            v.write(h, 0, &data).await.unwrap(); // no flush: RAM data cannot be
+            v.inner
+                .db
+                .tx(|c| {
+                    c.execute_batch(
+                        "CREATE TRIGGER refuse BEFORE UPDATE OF size ON nodes
+                         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(v.truncate(h, len).await.is_err());
+            assert_eq!(v.stat("/a.bin").unwrap().size, 100_000);
+            assert!(
+                v.read(h, 0, data.len()).await.unwrap() == data,
+                "bytes lost: ram {memory_staging}, len {len}"
+            );
+        }
+    }
+}
+
+/// A crash between the commit of a shrink and the cut of the cache file leaves old bytes past
+/// the end. Growing the file again must not bring them back.
+#[tokio::test]
+async fn bytes_left_past_the_end_never_return_when_the_file_grows() {
+    for by_write in [false, true] {
+        let fx = Fx::new(1 << 20);
+        let v = fx.open("boot");
+        let h = put(&v, "/a.bin", &pattern(100)).await;
+        let id = v.stat("/a.bin").unwrap().id;
+        v.inner.catalog.set_size(id, 10).unwrap();
+        if by_write {
+            v.write(h, 50, b"x").await.unwrap();
+        } else {
+            v.truncate(h, 51).await.unwrap();
+        }
+        let got = v.read(h, 0, 51).await.unwrap();
+        assert_eq!(got[..10], pattern(10)[..]);
+        assert_eq!(got[10..50], [0; 40], "by_write {by_write}");
+    }
+}

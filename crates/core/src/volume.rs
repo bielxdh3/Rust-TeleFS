@@ -1561,13 +1561,16 @@ impl<S: RemoteStorage> Volume<S> {
     /// an applied one is never reported as failed.
     /// Every handle that saves over it owes that completion (marker 3), so one that goes away
     /// takes nothing from the others; a file still being created (2) stays its creator's.
+    /// `also` makes the other catalog changes of the new length in that same transaction.
     pub(super) fn commit_truncate(
         &self,
         id: NodeId,
         len: Option<u64>,
         h: Option<Handle>,
+        also: impl FnOnce(&rusqlite::Connection) -> Result<()>,
     ) -> Result<()> {
         let claimed = self.inner.db.tx(|c| {
+            also(c)?;
             if let Some(len) = len {
                 crate::catalog::set_size_tx(c, id, len)?;
             }
