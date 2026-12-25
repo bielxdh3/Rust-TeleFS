@@ -2,7 +2,7 @@
 
 use super::sync_merge::{CONTENT, PLACE, mark};
 use super::*;
-use crate::catalog::ROOT_ID;
+use crate::catalog::{ROOT_ID, delete_if_empty};
 use crate::path::{name_key, validate_component};
 use rusqlite::OptionalExtension;
 
@@ -516,19 +516,9 @@ fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied,
                 let Some(row) = unchanged(c, uid, record.base)? else {
                     return Ok(CONFLICT);
                 };
-                let children: bool = c.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent = ?1 AND deleted = 0)",
-                    [row.id as i64],
-                    |r| r.get(0),
-                )?;
-                if children {
+                if !delete_if_empty(c, row.id)? {
                     return Ok(CONFLICT);
                 }
-                c.execute(
-                    "UPDATE nodes SET deleted = 1, deleted_at = ?2 WHERE id = ?1",
-                    (row.id as i64, now_ms()),
-                )?;
-                c.execute("DELETE FROM upload_jobs WHERE node = ?1", [row.id as i64])?;
                 Cache::forget_tx(c, row.id)?;
                 stale = Some(row.id);
             }

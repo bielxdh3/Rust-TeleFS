@@ -487,6 +487,25 @@ fn delete(c: &Connection, id: NodeId) -> Result<()> {
     tombstone(c, id)
 }
 
+/// [`delete`] for a change received from another PC: a folder goes by the same rules as here.
+/// `false` leaves everything as it was, because the folder holds something of this PC's.
+pub(crate) fn delete_if_empty(c: &Connection, id: NodeId) -> Result<bool> {
+    c.execute_batch("SAVEPOINT delete_node")?;
+    match delete(c, id) {
+        Ok(()) => {
+            c.execute_batch("RELEASE delete_node")?;
+            Ok(true)
+        }
+        Err(error) => {
+            c.execute_batch("ROLLBACK TO delete_node; RELEASE delete_node")?;
+            match error {
+                CoreError::NotEmpty => Ok(false),
+                error => Err(error),
+            }
+        }
+    }
+}
+
 impl Catalog {
     pub fn new(db: Db) -> Self {
         Self { db }

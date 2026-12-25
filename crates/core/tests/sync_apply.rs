@@ -3,8 +3,9 @@
 mod common;
 
 use common::*;
+use telefs_core::catalog::RemoteViewFile;
 use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
-use telefs_core::storage::RemoteStorage;
+use telefs_core::storage::{RemoteRef, RemoteStorage};
 use telefs_core::volume::{Applied, SyncRecord, Volume};
 
 const PART: u64 = 1024;
@@ -191,4 +192,72 @@ async fn a_synced_bundled_part_is_read_from_its_offset() {
     pcs.a_to_b().await;
 
     assert_eq!(read(&pcs.b, "/b.bin").await, data);
+}
+
+/// Regression: a folder whose only child is this PC's imported chat view was kept when the other
+/// PC deleted it (and then offered back as new), although deleting it here is allowed.
+async fn deleted_folder_with_only_a_view(concurrent: bool, user_child: bool) {
+    let mut pcs = Pair::new(Fx::new(PART, 1 << 20));
+    pcs.a.vol.mkdir("/d").unwrap();
+    pcs.a_to_b().await;
+    let folder = pcs.b.stat("/d").unwrap().id;
+    let chat_file = RemoteViewFile {
+        path: "chat.txt".into(),
+        size: 4,
+        remote: RemoteRef("chat-message".into()),
+    };
+    pcs.b
+        .replace_readonly_remote_view(folder, "Telegram", &[], &[chat_file])
+        .unwrap();
+    if user_child {
+        write(&pcs.b, "/d/mine.txt", b"mine").await;
+    }
+
+    pcs.a.vol.delete("/d").unwrap();
+    let mut record = pcs.a.vol.sync_pending().unwrap().remove(0);
+    let revision = pcs.log.len() as i64 + 1;
+    if concurrent {
+        // based on another revision than the one here: this is settled by the merge
+        record.base += 1;
+        pcs.b.sync_merge(&record, revision, "A", "B").unwrap();
+    } else {
+        let applied = pcs.b.sync_apply(&record, revision).unwrap();
+        let expected = if user_child {
+            Applied::Conflict
+        } else {
+            Applied::Done
+        };
+        assert_eq!(applied, expected);
+        if user_child {
+            pcs.b.sync_merge(&record, revision, "A", "B").unwrap();
+        }
+    }
+
+    if user_child {
+        assert_eq!(read(&pcs.b, "/d/mine.txt").await, b"mine");
+        assert_eq!(pcs.b.list("/d").unwrap().len(), 2, "the view stays too");
+    } else {
+        assert!(pcs.b.stat("/d").is_err(), "the folder is gone here too");
+        assert!(pcs.b.list("/").unwrap().is_empty());
+        assert!(
+            pcs.b.sync_pending().unwrap().is_empty(),
+            "the folder is not offered back"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_synced_delete_removes_a_folder_that_only_holds_the_chat_view() {
+    deleted_folder_with_only_a_view(false, false).await;
+}
+
+#[tokio::test]
+async fn a_merged_delete_removes_a_folder_that_only_holds_the_chat_view() {
+    deleted_folder_with_only_a_view(true, false).await;
+}
+
+#[tokio::test]
+async fn a_synced_delete_keeps_a_folder_with_a_file_of_this_pc() {
+    deleted_folder_with_only_a_view(false, true).await;
+    deleted_folder_with_only_a_view(true, true).await;
 }
