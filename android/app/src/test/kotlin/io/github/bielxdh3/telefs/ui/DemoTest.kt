@@ -142,6 +142,8 @@ class DemoTest {
         assertEquals(0, count(R.string.completed))
 
         model.select(Tab.Files)
+        // Only that row, so the lazy list composes it whatever the height.
+        model.search("VID")
         assertTrue(count(R.string.demo_not_sent) > 0)
         model.openFile(model.state.entries.last().id)
         assertTrue(count(R.string.demo_not_sent) > 0)
