@@ -921,6 +921,11 @@ struct PendingRestore {
     known_channels: Vec<ChannelRef>,
 }
 
+/// An empty catalog file is what a power loss can leave behind: there is no drive in it.
+fn holds_a_catalog(root: &Path) -> bool {
+    std::fs::metadata(root.join("catalog.db")).is_ok_and(|file| file.is_file() && file.len() > 0)
+}
+
 fn pending_restore_path(root: &Path) -> PathBuf {
     root.join("restore.pending.json")
 }
@@ -2322,12 +2327,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 && self
                     .session_pending
                     .load(std::sync::atomic::Ordering::SeqCst)
-                && self
-                    .paths
-                    .drive_dir(&id)
-                    .join("vol")
-                    .join("catalog.db")
-                    .is_file();
+                && holds_a_catalog(&self.paths.drive_dir(&id).join("vol"));
             if auto
                 && !enc
                 && (self.auth.state() == AuthState::LoggedIn || can_mount_from_pending)
@@ -3182,7 +3182,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             && self
                 .session_pending
                 .load(std::sync::atomic::Ordering::SeqCst)
-            && root.join("catalog.db").is_file();
+            && holds_a_catalog(&root);
         if !local_startup_mount {
             self.require_login()?;
         }
