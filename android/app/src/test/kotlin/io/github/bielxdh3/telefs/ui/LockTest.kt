@@ -46,6 +46,9 @@ class LockTest {
         return lock
     }
 
+    // Opening a drive lands on the files, so the tab is picked afterwards.
+    private fun openSettings() = rule.runOnUiThread { model.select(Tab.Settings) }
+
     private fun text(id: Int) = rule.activity.getString(id)
 
     private fun nodes(text: String) = rule.onAllNodes(hasText(text)).fetchSemanticsNodes().size
@@ -63,6 +66,7 @@ class LockTest {
 
         rule.runOnUiThread { prompts.last()(false) }
         rule.onNode(hasText(text(R.string.unlock))).performClick()
+        rule.waitForIdle()
         assertEquals(2, prompts.size)
         rule.runOnUiThread { prompts.last()(true) }
         rule.waitForIdle()
@@ -71,8 +75,8 @@ class LockTest {
 
     @Test
     fun theSwitchStartsOffAndAsksBeforeItChanges() {
-        model.select(Tab.Settings)
         val lock = show(false)
+        openSettings()
         switch.performScrollTo().assertIsOff().performClick()
         rule.runOnUiThread { prompts.last()(false) }
         switch.assertIsOff().performClick()
@@ -88,8 +92,8 @@ class LockTest {
     @Test
     fun withoutAScreenLockTheSwitchSaysWhatIsMissing() {
         screenLock = false
-        model.select(Tab.Settings)
         show(false)
+        openSettings()
         switch.performScrollTo().assertIsNotEnabled()
         assertEquals(1, rule.onAllNodes(hasText(text(R.string.app_lock_needs_screen_lock), substring = true)).fetchSemanticsNodes().size)
     }
