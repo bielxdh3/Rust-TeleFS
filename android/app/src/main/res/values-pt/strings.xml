@@ -103,8 +103,9 @@
     <string name="demo_catalog_error">Simular erro na lista de arquivos</string>
     <string name="share">Compartilhar</string>
     <string name="download">Baixar</string>
-    <string name="note_shared">Aqui abre o compartilhamento do Android.</string>
-    <string name="note_downloaded">Salvo em Downloads (simulado).</string>
+    <string name="note_downloaded">Arquivo salvo.</string>
+    <string name="note_save_failed">Não foi possível salvar o arquivo. Tente de novo.</string>
+    <string name="note_share_failed">Não foi possível compartilhar o arquivo. Tente de novo.</string>
     <string name="need_connection">Precisa de conexão.</string>
     <string name="need_connection_text">Este arquivo está só na nuvem.</string>
     <string name="fact_folder">Pasta</string>

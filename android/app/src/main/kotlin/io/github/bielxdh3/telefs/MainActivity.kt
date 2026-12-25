@@ -1,12 +1,14 @@
 package io.github.bielxdh3.telefs
 
 import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.res.Configuration
 import android.os.Bundle
 import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -19,17 +21,28 @@ import io.github.bielxdh3.telefs.ui.authenticate
 import io.github.bielxdh3.telefs.upload.UploadHost
 import io.github.bielxdh3.telefs.upload.UploadService
 import io.github.bielxdh3.telefs.upload.askForUploadNotifications
+import java.io.IOException
 import java.util.Locale
 
 private const val SESSION = "session"
 
-class AppViewModel(saved: SavedStateHandle) : ViewModel() {
+private const val SAVING = "saving"
+
+class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
+    /** The file the system picker is choosing a place for. */
+    var saving: Int?
+        get() = saved[SAVING]
+        set(value) {
+            saved[SAVING] = value
+        }
+
     // One thread, so that what the screen asks of the queue happens in the order it was asked.
     val model = AppModel(
         executor = UploadHost.executor,
         onOffline = { UploadHost.offline = it },
         scope = viewModelScope,
         io = UploadHost.io.limitedParallelism(1),
+        copies = UploadHost.io,
     )
     var state by mutableStateOf(model.state)
         private set
@@ -59,6 +72,16 @@ class AppViewModel(saved: SavedStateHandle) : ViewModel() {
 class MainActivity : ComponentActivity() {
     private val viewModel: AppViewModel by viewModels()
 
+    // Registered by the activity, not by a screen, so that the answer arrives whatever is showing.
+    private val picker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val id = viewModel.saving ?: return@registerForActivityResult
+        viewModel.saving = null
+        val document = result.data?.data?.takeIf { result.resultCode == RESULT_OK }
+            ?: return@registerForActivityResult
+        val app = applicationContext
+        viewModel.model.saving(id) { saveDocument(app, id, document) }
+    }
+
     override fun attachBaseContext(base: Context) = super.attachBaseContext(localized(base))
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,6 +93,22 @@ class MainActivity : ComponentActivity() {
         viewModel.model.onEmptyQueue = { UploadService.clearProgress(this) }
         viewModel.model.reconcile()
         val lock = viewModel.lock(this)
+        viewModel.model.onSave = { file ->
+            viewModel.saving = file.id
+            try {
+                picker.launch(createDocument(file.name))
+            } catch (_: ActivityNotFoundException) {
+                viewModel.saving = null
+                viewModel.model.saving(file.id) { throw IOException("No app can create documents") }
+            }
+        }
+        viewModel.model.onShareReady = { sendCopy(this, it) }
+        val app = applicationContext
+        viewModel.model.onShare = { file ->
+            viewModel.model.sharing(file) { shareCopy(app, file.id, file.name) }
+        }
+        viewModel.model.onSignOut = { deleteShares(app, 0) }
+        deleteShares(app, SHARE_KEPT_MS)
         setContent { App(viewModel.model, viewModel.state, lock, ::authenticate) }
     }
 
