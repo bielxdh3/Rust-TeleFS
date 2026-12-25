@@ -29,7 +29,7 @@ data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
 
-enum class FileNote { Shared, Downloaded }
+enum class FileNote { Shared, Downloaded, SaveFailed, ShareFailed }
 
 /** How long the sign-in QR code lasts, in seconds. */
 const val QR_SECONDS = 60
@@ -286,6 +286,16 @@ class AppModel(
     fun openFile(id: Int) = set(state.copy(fileId = id, fileNote = null))
 
     fun share() = set(state.copy(fileNote = FileNote.Shared))
+
+    /** Asks the system where to save this file. */
+    var onSave: (Entry) -> Unit = {}
+
+    /** The copy to share is ready. */
+    var onShareReady: (java.io.File) -> Unit = {}
+
+    var onSignOut: () -> Unit = {}
+
+    fun saving(id: Int, write: suspend () -> Unit) {}
 
     /** Keeps the open file on the phone; there is nothing to fetch while offline. */
     fun download() {

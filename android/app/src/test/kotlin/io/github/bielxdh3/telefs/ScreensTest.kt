@@ -95,6 +95,8 @@ class ScreensTest {
     fun downloadingKeepsTheFileOnThePhoneButNotWhileOffline() {
         signIn()
         val id = entry("Contrato aluguel.pdf").id
+        // The system picker answers at once and the copy succeeds.
+        model.onSave = { model.saving(it.id) {} }
         model.openFile(id)
         model.setOffline(true)
         model.download()
