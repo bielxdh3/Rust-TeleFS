@@ -380,6 +380,18 @@ impl Queue {
         })
     }
 
+    /// When the earliest job an upload pass may take is due (unix milliseconds).
+    pub(crate) fn next_due(&self) -> Result<Option<i64>> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT MIN(next_attempt_at) FROM upload_jobs
+                 WHERE state = 'queued' AND blocked = 0 AND paused = 0",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Atomically take the next due queued job (queued -> uploading).
     pub fn claim_next(&self) -> Result<Option<NodeId>> {
         Ok(self.claim_next_up_to(u64::MAX)?.map(|(node, _)| node))

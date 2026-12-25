@@ -3431,6 +3431,12 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.queue.retry_failed()
     }
 
+    /// When the next [`Volume::run_uploads`] has something to take (unix milliseconds; a time
+    /// already past means now). `None`: nothing is waiting to be sent.
+    pub fn next_upload_due(&self) -> Result<Option<i64>> {
+        self.inner.queue.next_due()
+    }
+
     pub fn upload_state(&self, path: &str) -> Result<Option<JobInfo>> {
         self.inner.queue.job(self.resolve(path)?.id)
     }

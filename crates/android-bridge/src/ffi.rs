@@ -133,6 +133,13 @@ impl From<uploads::Upload> for Upload {
     }
 }
 
+/// The app's own conditions for sending, such as the network or the battery.
+#[uniffi::export(with_foreign)]
+pub trait UploadGate: Send + Sync {
+    /// Asked before each upload pass.
+    fn may_send(&self) -> bool;
+}
+
 /// Bytes that are no publication identity become one that no upload has.
 fn publication(id: &[u8]) -> [u8; 16] {
     id.try_into().unwrap_or_default()
@@ -154,6 +161,15 @@ trait DriveOps: Send + Sync {
     fn resume_upload(&self, id: u64, publication_id: &[u8]) -> Result<bool>;
     fn cancel_upload(&self, id: u64, publication_id: &[u8]) -> Result<bool>;
     fn resolve_unverified(&self, id: u64, keep: bool) -> Result<()>;
+    fn run_uploads<'a>(
+        &'a self,
+        gate: Arc<dyn UploadGate>,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, bool>;
+    fn stop_uploads<'a>(&'a self) -> Pending<'a, u64>;
+    fn next_upload_due(&self) -> Result<Option<i64>>;
+    fn pause_all_uploads(&self) -> Result<u64>;
+    fn retry_failed_uploads(&self) -> Result<u64>;
 }
 
 impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
@@ -209,6 +225,30 @@ impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
 
     fn resolve_unverified(&self, id: u64, keep: bool) -> Result<()> {
         Ok(self.resolve_unverified(id, keep)?)
+    }
+
+    fn run_uploads<'a>(
+        &'a self,
+        gate: Arc<dyn UploadGate>,
+        cancel: &'a runtime::Cancellation,
+    ) -> Pending<'a, bool> {
+        Box::pin(async move { Ok(self.run_uploads(|| gate.may_send(), cancel).await?) })
+    }
+
+    fn stop_uploads<'a>(&'a self) -> Pending<'a, u64> {
+        Box::pin(async move { Ok(self.stop_uploads().await?) })
+    }
+
+    fn next_upload_due(&self) -> Result<Option<i64>> {
+        Ok(self.next_upload_due()?)
+    }
+
+    fn pause_all_uploads(&self) -> Result<u64> {
+        Ok(self.pause_all_uploads()?)
+    }
+
+    fn retry_failed_uploads(&self) -> Result<u64> {
+        Ok(self.retry_failed_uploads()?)
     }
 }
 
@@ -285,6 +325,35 @@ impl Drive {
     /// `keep` queues recovered data for upload; otherwise it is discarded.
     pub fn resolve_unverified(&self, id: u64, keep: bool) -> Result<()> {
         self.0.resolve_unverified(id, keep)
+    }
+
+    /// One upload pass over every job that is due; `cancel` requeues the ones on their way.
+    /// `false`: `gate` said no, and nothing was sent.
+    pub async fn run_uploads(
+        &self,
+        gate: Arc<dyn UploadGate>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<bool> {
+        self.0.run_uploads(gate, &cancel.0).await
+    }
+
+    /// For when the service stops, after cancelling its passes. Returns how many files have
+    /// edits only in memory: while not zero, keep the process alive and go on sending.
+    pub async fn stop_uploads(&self) -> Result<u64> {
+        self.0.stop_uploads().await
+    }
+
+    /// When to run the next pass, in unix milliseconds; `None` if nothing is waiting.
+    pub fn next_upload_due(&self) -> Result<Option<i64>> {
+        self.0.next_upload_due()
+    }
+
+    pub fn pause_all_uploads(&self) -> Result<u64> {
+        self.0.pause_all_uploads()
+    }
+
+    pub fn retry_failed_uploads(&self) -> Result<u64> {
+        self.0.retry_failed_uploads()
     }
 }
 
