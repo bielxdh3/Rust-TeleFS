@@ -2345,11 +2345,48 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .ok_or_else(|| err(ErrorCode::NotFound, "no such drive"))
     }
 
-    fn save(&self) -> Result<(), ErrorBody> {
+    /// Stands for a disk write that fails, after whatever else happens while it is under way.
+    fn failing_save() -> Result<(), ErrorBody> {
         #[cfg(test)]
         if let Some(step) = FAILING_SAVE.with(|step| step.borrow_mut().take()) {
             return Err(step());
         }
+        Ok(())
+    }
+
+    /// The only way the routes of a registered drive change. `change` is first made to a copy of
+    /// the record, which is saved; only then is it made to the record itself. So nobody can
+    /// install or save a route that is not on disk, and a failed save has nothing to undo.
+    /// `persist` keeps every other save and route change out meanwhile.
+    ///
+    /// `change` runs twice and must only depend on the routes it is given. `None` changes nothing.
+    fn change_routes<R>(
+        &self,
+        drive: &Drive<T>,
+        change: impl Fn(&mut DriveRecord) -> Option<R>,
+    ) -> Result<Option<R>, ErrorBody> {
+        Self::failing_save()?;
+        let _persist = lock(&self.persist);
+        let mut next = lock(&drive.rec).clone();
+        if change(&mut next).is_none() {
+            return Ok(None);
+        }
+        let recs: Vec<DriveRecord> = lock(&self.drives)
+            .values()
+            .map(|other| {
+                if std::ptr::eq(&**other, drive) {
+                    next.clone()
+                } else {
+                    lock(&other.rec).clone()
+                }
+            })
+            .collect();
+        save_drives(&self.paths.drives_file(), &recs).map_err(|e| err(ErrorCode::Internal, e))?;
+        Ok(change(&mut lock(&drive.rec)))
+    }
+
+    fn save(&self) -> Result<(), ErrorBody> {
+        Self::failing_save()?;
         let _persist = lock(&self.persist);
         let recs: Vec<DriveRecord> = lock(&self.drives)
             .values()
@@ -2885,12 +2922,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // Saved with the route change: stopped before the folder is removed, the next mount
         // still removes it. It names the folder by node, which a rename does not change.
         let view = format!("{FOLDER_VIEW}{}", node.id);
-        let mut cleanup = None;
-        // what this call adds, so a failed save undoes only that
-        let mut added_view = false;
-        let mut added_channel = None;
-        let previous = {
-            let mut rec = lock(&drive.rec);
+        let changed = self.change_routes(drive, |rec| {
             // checked under the same lock as the change
             if let Some(expected) = expected {
                 let current = rec
@@ -2899,7 +2931,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     .filter(|(existing, route)| of_folder(existing, route))
                     .map(|(_, route)| (route.dialog_id, route.channel));
                 if !current.eq(expected.map(|route| (route.dialog_id, route.channel))) {
-                    return Ok(false);
+                    return None;
                 }
             }
             let previous = rec.folder_channels.clone();
@@ -2909,12 +2941,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         old.dialog_id != new.dialog_id || old.channel != new.channel
                     })
             });
-            if route_changed {
-                if !rec.pending_remote_view_removals.contains(&view) {
-                    rec.pending_remote_view_removals.push(view.clone());
-                    added_view = true;
-                }
-                cleanup = Some(view.clone());
+            if route_changed && !rec.pending_remote_view_removals.contains(&view) {
+                rec.pending_remote_view_removals.push(view.clone());
             }
             rec.folder_channels
                 .retain(|existing, route| !of_folder(existing, route));
@@ -2922,52 +2950,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 rec.folder_channels.insert(name.to_owned(), route);
                 if !rec.known_channels.contains(&route.channel) {
                     rec.known_channels.push(route.channel);
-                    added_channel = Some(route.channel);
                 }
             }
-            previous
+            Some((previous, route_changed))
+        })?;
+        let Some((previous, route_changed)) = changed else {
+            return Ok(false);
         };
-        if let Err(e) = self.save() {
-            {
-                let mut rec = lock(&drive.rec);
-                // a route changed again meanwhile belongs to that later change
-                let ours = rec
-                    .folder_channels
-                    .iter()
-                    .filter(|(existing, route)| of_folder(existing, route))
-                    .map(|(_, route)| (route.dialog_id, route.channel))
-                    .eq(selected.map(|route| (route.dialog_id, route.channel)));
-                if ours {
-                    rec.folder_channels
-                        .retain(|existing, route| !of_folder(existing, route));
-                    rec.folder_channels.extend(
-                        previous
-                            .into_iter()
-                            .filter(|(existing, route)| of_folder(existing, route)),
-                    );
-                    if added_view {
-                        rec.pending_remote_view_removals
-                            .retain(|pending| pending != &view);
-                    }
-                }
-                // one entry only: keeping the channel meanwhile added its own
-                if let Some(channel) = added_channel
-                    && let Some(at) = rec
-                        .known_channels
-                        .iter()
-                        .position(|known| *known == channel)
-                    && (rec.known_channels[at + 1..].contains(&channel)
-                        || !rec.folder_channels.values().any(|r| r.channel == channel))
-                {
-                    rec.known_channels.remove(at);
-                }
-            }
-            // a save made meanwhile may have written the change that failed
-            if let Err(again) = self.save() {
-                tracing::warn!("saving the rolled back route failed: {}", again.message);
-            }
-            return Err(e);
-        }
+        let cleanup = route_changed.then(|| view.clone());
         let old_routes: Vec<_> = previous
             .iter()
             .filter(|(existing, route)| of_folder(existing, route))
@@ -3216,12 +3206,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 Ok((_, routing, restored_head_id)) => {
                     let bytes = std::fs::read(&staged)
                         .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-                    {
-                        let mut current = lock(&d.rec);
-                        current.folder_channels = routing.folder_channels;
-                        current.known_channels = routing.known_channels;
-                        rec = current.clone();
-                    }
+                    self.change_routes(d, |current| {
+                        current.folder_channels = routing.folder_channels.clone();
+                        current.known_channels = routing.known_channels.clone();
+                        Some(())
+                    })?;
+                    rec = lock(&d.rec).clone();
                     install_routes(d, Some(&storage));
                     save_snapshot_cursor(
                         &self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
@@ -3232,7 +3222,6 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                         },
                     )
                     .map_err(|e| err(ErrorCode::Internal, e))?;
-                    self.save()?;
                     std::fs::create_dir_all(&root)
                         .and_then(|()| install_catalog(&root, &staged))
                         .map_err(|e| {
@@ -4897,13 +4886,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // the process stops before installation completes.
         // only the routes: other settings may change meanwhile
         let set_routes = |folders: &BTreeMap<String, ChannelRoute>, known: &[ChannelRef]| {
-            let mut current = lock(&d.rec);
-            current.folder_channels = folders.clone();
-            current.known_channels = known.to_vec();
+            self.change_routes(&d, |current| {
+                current.folder_channels = folders.clone();
+                current.known_channels = known.to_vec();
+                Some(())
+            })
         };
-        set_routes(&routing.folder_channels, &routing.known_channels);
-        if let Err(e) = self.save() {
-            set_routes(&rec.folder_channels, &rec.known_channels);
+        if let Err(e) = set_routes(&routing.folder_channels, &routing.known_channels) {
             return Err(err(
                 ErrorCode::Internal,
                 format!(
@@ -4914,8 +4903,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let installed = install_catalog(&root, &pending_catalog);
         if let Err(e) = installed {
-            set_routes(&rec.folder_channels, &rec.known_channels);
-            if let Err(rollback) = self.save() {
+            if let Err(rollback) = set_routes(&rec.folder_channels, &rec.known_channels) {
                 return Err(err(
                     ErrorCode::Internal,
                     format!(
