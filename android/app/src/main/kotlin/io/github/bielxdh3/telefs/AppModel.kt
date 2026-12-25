@@ -6,7 +6,13 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.telefs_android_bridge.Upload as Queued
 import uniffi.telefs_android_bridge.UploadState
 
 enum class Screen { Qr, Phone, Code, Password, Drives, DrivePassword, Main }
@@ -132,6 +138,8 @@ class AppModel(
     private val repository: FakeRepository = FakeRepository(),
     private val executor: UploadExecutor = FakeUploadExecutor { delay(it) },
     private val onOffline: (Boolean) -> Unit = {},
+    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined),
+    private val io: CoroutineDispatcher = Dispatchers.Unconfined,
 ) {
     var state = AppState()
         private set
@@ -319,18 +327,39 @@ class AppModel(
     fun addUpload() {
         // The real bridge queues by writing a file; only the fake is told to.
         val fake = executor as? FakeUploadExecutor ?: return
+        invent(fake)
+        queue({ true }) { onUploadAction(true) }
+    }
+
+    /** The fake keeps its files in memory, so this stays on the caller's thread. */
+    private fun invent(fake: FakeUploadExecutor): Int {
         val number = nextId++
-        folders[fake.add("VID_$number.mp4", 310L * 1024 * 1024)] = state.folderId
-        refresh()
-        onUploadAction(true)
+        val id = fake.add("VID_$number.mp4", 310L * 1024 * 1024)
+        folders[id] = state.folderId
+        return id
     }
 
     private fun job(id: Int) = executor.uploads().find { it.id.toInt() == id }
 
-    /** The queue as the executor has it now: the screen keeps no list of its own. */
-    private fun refresh() {
+    /**
+     * The executor reads and writes the disk: [act] on it and read the queue on [io], then show
+     * what it holds. [then] runs if [act] changed something.
+     */
+    private fun queue(act: () -> Boolean = { false }, then: () -> Unit = {}) {
+        scope.launch {
+            val (changed, jobs) = withContext(io) { act() to executor.uploads() }
+            // A signed-out app shows no queue.
+            if (state.screen == Screen.Main) mirror(jobs)
+            if (changed) then()
+        }
+    }
+
+    private fun refresh() = queue()
+
+    /** The queue as the executor has it: the screen keeps no list of its own. */
+    private fun mirror(jobs: List<Queued>) {
         val before = state.uploads.associateBy { it.id }
-        val uploads = executor.uploads().map {
+        val uploads = jobs.map {
             val id = it.id.toInt()
             val sent = it.bytesSent.toLong()
             val old = before[id]
@@ -358,16 +387,17 @@ class AppModel(
     }
 
     /** Pauses a running upload or resumes a paused one; a failed one has its own retry. */
-    fun togglePause(id: Int) {
-        val job = job(id) ?: return
-        when (job.state) {
-            UploadState.QUEUED, UploadState.SENDING -> executor.pause(job)
-            UploadState.PAUSED, UploadState.PAUSING -> executor.resume(job)
-            UploadState.FAILED, UploadState.CONFIRMED, UploadState.UNVERIFIED -> return
-        }
-        refresh()
-        onUploadAction(false)
-    }
+    fun togglePause(id: Int) = queue(
+        act@{
+            val job = job(id) ?: return@act false
+            when (job.state) {
+                UploadState.QUEUED, UploadState.SENDING -> executor.pause(job)
+                UploadState.PAUSED, UploadState.PAUSING -> executor.resume(job)
+                UploadState.FAILED, UploadState.CONFIRMED, UploadState.UNVERIFIED -> return@act false
+            }
+            true
+        },
+    ) { onUploadAction(false) }
 
     fun askCancel(id: Int) {
         if (state.uploads.any { it.id == id && it.status != UploadStatus.Done }) set(state.copy(cancelId = id))
@@ -382,32 +412,37 @@ class AppModel(
     }
 
     private fun cancel(uploads: List<Upload>) {
-        val jobs = uploads.mapNotNull { job(it.id) }
-        if (jobs.isEmpty()) return
-        jobs.forEach(executor::cancel)
-        // A signed-out app shows no queue.
-        if (state.screen == Screen.Main) refresh()
-        onUploadAction(false)
+        if (uploads.isEmpty()) return
+        queue(
+            {
+                val jobs = uploads.mapNotNull { job(it.id) }
+                jobs.forEach(executor::cancel)
+                jobs.isNotEmpty()
+            },
+        ) { onUploadAction(false) }
     }
 
     /** Demo: the app can no longer read the file it is sending, or the next one if none is queued. */
     fun loseAccess() {
         val fake = executor as? FakeUploadExecutor ?: return
-        if (state.current == null) addUpload()
-        val id = state.current?.id ?: return
-        fake.fail(job(id)?.id ?: return)
-        refresh()
+        val current = state.current?.id
+        val id = current ?: invent(fake)
+        fake.fail(id.toULong())
         set(state.copy(tab = Tab.Uploads, cancelId = state.cancelling?.id?.takeIf { it != id }))
-        onUploadAction(false)
+        if (current == null) onUploadAction(true)
+        queue({ true }) { onUploadAction(false) }
     }
 
     private fun failed(id: Int) = state.uploads.find { it.id == id && it.status == UploadStatus.Failed }
 
     fun retryUpload(id: Int) {
         if (failed(id) == null) return
-        executor.resume(job(id) ?: return)
-        refresh()
-        onUploadAction(false)
+        queue(
+            act@{
+                executor.resume(job(id) ?: return@act false)
+                true
+            },
+        ) { onUploadAction(false) }
     }
 
     /** Nothing of a failed upload is on the drive, so it goes without asking. */

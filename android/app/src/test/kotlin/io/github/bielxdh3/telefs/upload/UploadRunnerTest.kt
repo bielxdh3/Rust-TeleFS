@@ -28,10 +28,12 @@ private class Queue(var state: UploadState) : UploadExecutor {
     var passes = 0
     var stops = 0
     var broken = false
+    var reads = 0
     var failPasses = 0
     var onStop: suspend () -> Unit = {}
     override fun uploads(): List<Upload> {
         check(!broken)
+        reads++
         return listOf(file(state))
     }
     override suspend fun runUploads(maySend: () -> Boolean): Boolean {
@@ -96,6 +98,24 @@ class UploadRunnerTest {
         } finally {
             scope.coroutineContext.job.cancelAndJoin()
         }
+    }
+
+    @Test
+    fun theNoticeIsNotReadEverySecondWhileNothingIsSending() = runBlocking {
+        val queue = Queue(UploadState.PAUSED)
+        queue.ram = 1
+        val scope = CoroutineScope(coroutineContext + Job(coroutineContext.job))
+        val io = coroutineContext[ContinuationInterceptor] as CoroutineDispatcher
+        var seconds = 0
+        val runner = UploadRunner(queue, { true }, { 0 }, ::sleep, scope, screen, io) {
+            seconds++
+            yield()
+        }
+        runner.start(1, null)
+        settle()
+        scope.coroutineContext.job.cancelAndJoin()
+        assertTrue(seconds > 100)
+        assertTrue("${queue.reads} reads in $seconds seconds", queue.reads < 30)
     }
 
     @Test
