@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use telefs_core::crypto::{KeyStore, MasterKey, unlock_key};
 use telefs_core::error::CoreError;
-use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig};
+use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig, holds_a_catalog};
 use telefs_telegram::snapshot::{RemoteRouting, SnapshotError, SnapshotStore, install_catalog};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage, decode_dialog_ref};
 use telefs_telegram::transport::{ChannelRef, Transport};
@@ -245,7 +245,12 @@ fn recover_catalog<T: Transport>(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
-    if root.join("catalog.db").try_exists().map_err(io)? {
+    // A power loss can keep the name of a catalog and lose its contents.
+    let catalog = root.join("catalog.db");
+    if catalog.is_file() && !holds_a_catalog(root) {
+        std::fs::remove_file(&catalog).map_err(io)?;
+    }
+    if catalog.try_exists().map_err(io)? {
         return Ok(());
     }
     std::fs::create_dir_all(root).map_err(io)?;

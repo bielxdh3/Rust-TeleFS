@@ -258,7 +258,7 @@ mod dpapi {
             let sealed = protect(value, &self.entropy)?;
             let path = self.path(key);
             let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, sealed).map_err(|e| SecretError::Io(e.to_string()))?;
+            telefs_core::write_synced(&tmp, &sealed).map_err(|e| SecretError::Io(e.to_string()))?;
             std::fs::rename(&tmp, &path).map_err(|e| SecretError::Io(e.to_string()))
         }
 
@@ -285,6 +285,11 @@ mod dpapi {
             assert_eq!(store.get("session").unwrap().unwrap(), b"auth-key-bytes");
             let raw = std::fs::read(dir.path().join("session.dpapi")).unwrap();
             assert!(!raw.windows(8).any(|w| w == b"auth-key"));
+            // replaced by rename, over a temporary file an interrupted write left behind
+            std::fs::write(dir.path().join("session.tmp"), [0u8; 4096]).unwrap();
+            store.put("session", b"newer-key").unwrap();
+            assert_eq!(store.get("session").unwrap().unwrap(), b"newer-key");
+            assert!(!dir.path().join("session.tmp").exists());
             let other = DpapiFileStore::new(dir.path(), b"other-entropy").unwrap();
             assert!(matches!(other.get("session"), Err(SecretError::Decrypt)));
             store.remove("session").unwrap();

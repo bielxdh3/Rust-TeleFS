@@ -253,3 +253,16 @@ fn local_data_folders_are_only_the_drives_own_folders() {
         "the same folder is not listed twice"
     );
 }
+
+#[test]
+fn an_empty_catalog_has_no_dirty_cache_data_and_is_left_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = temp.path().join("catalog.db");
+    std::fs::write(&catalog, b"").unwrap();
+
+    let drive = rec("empty-catalog");
+    let dirty = cache_dirty_bytes(&drive.options, temp.path(), &drive.id).unwrap();
+
+    assert_eq!(dirty, 0);
+    assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
+}

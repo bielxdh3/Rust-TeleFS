@@ -839,6 +839,18 @@ async fn a_catalog_restore_that_could_not_save_its_routes_is_not_left_to_be_appl
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_failed_catalog_install_never_shows_the_routes_of_the_snapshot() {
+    let fx = routed_since_the_snapshot().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    std::fs::create_dir_all(root.join("catalog.db.before-restore").join("in the way")).unwrap();
+    let query = query_before_install(&fx, || ());
+
+    assert!(fx.agent.restore_catalog("d1").await.is_err());
+
+    assert_no_routes_seen(&query).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_failed_catalog_install_keeps_a_route_chosen_while_it_ran() {
     let fx = routed_since_the_snapshot().await;
     let root = fx.agent.paths.drive_dir("d1").join("vol");
@@ -895,6 +907,124 @@ async fn a_failed_catalog_install_keeps_a_route_chosen_while_it_ran() {
     }
 }
 
+type FolderQuery = std::pin::Pin<Box<dyn Future<Output = Result<ResponseBody, ErrorBody>>>>;
+
+/// Has a folder query start between the provisional routes being saved and the install being
+/// tried, then runs `then`. The query waits for the drive; `assert_no_routes_seen` reads it.
+fn query_before_install(
+    fx: &Routed,
+    then: impl FnOnce() + 'static,
+) -> std::rc::Rc<std::cell::RefCell<Option<FolderQuery>>> {
+    let started = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let (slot, agent) = (started.clone(), fx.agent.clone());
+    BEFORE_INSTALL.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || {
+            let mut query: FolderQuery =
+                Box::pin(async move { agent.list_folder_channels("d1").await });
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(query.as_mut().poll(&mut cx).is_pending());
+            *slot.borrow_mut() = Some(query);
+            then();
+        }));
+    });
+    started
+}
+
+async fn assert_no_routes_seen(started: &std::cell::RefCell<Option<FolderQuery>>) {
+    let query = started.borrow_mut().take().unwrap();
+    let ResponseBody::FolderChannels { mappings, .. } = query.await.unwrap() else {
+        panic!("not a folder list");
+    };
+    assert!(mappings.is_empty(), "{mappings:?}");
+}
+
+/// No local catalog, and a backup whose routes the saved record no longer has.
+async fn about_to_recover_the_catalog_on_mount() -> Routed {
+    let fx = routed_since_the_snapshot().await;
+    std::fs::remove_dir_all(fx.agent.paths.drive_dir("d1").join("vol")).unwrap();
+    fx
+}
+
+fn assert_routes_of_before_the_recovery(fx: &Routed) {
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    for record in [lock(&fx.drive.rec).clone(), saved[0].clone()] {
+        assert!(record.folder_channels.is_empty());
+    }
+    assert!(
+        !fx.agent
+            .paths
+            .drive_dir("d1")
+            .join("vol/catalog.db")
+            .exists()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_mount_that_cannot_save_the_recovered_cursor_keeps_the_saved_routes() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let cursor = fx.agent.paths.drive_dir("d1").join("snapshot-state.json");
+    let _ = std::fs::remove_file(&cursor);
+    std::fs::create_dir(&cursor).unwrap();
+
+    assert!(fx.agent.do_mount(&fx.drive, false).await.is_err());
+
+    assert_routes_of_before_the_recovery(&fx);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_mount_that_cannot_install_the_recovered_catalog_keeps_the_saved_routes() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let staged = fx.agent.paths.tmp_dir().join("restore-d1.db");
+    let query = query_before_install(&fx, move || std::fs::remove_file(staged).unwrap());
+
+    assert!(fx.agent.do_mount(&fx.drive, false).await.is_err());
+
+    assert_no_routes_seen(&query).await;
+    assert_routes_of_before_the_recovery(&fx);
+    // nothing is left that stops the next try
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+    let saved = load_drives(&fx.agent.paths.drives_file()).unwrap();
+    assert!(saved[0].folder_channels.contains_key("docs"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_mount_recovers_a_catalog_left_empty_by_a_power_loss() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+
+    let volume = fx.drive.run.lock().await.volume.clone().unwrap();
+    assert!(volume.list("/").unwrap().iter().any(|n| n.name == "kept"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_empty_catalog_is_not_a_local_drive_to_mount_before_the_login_is_confirmed() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    // the next start of the app: the stored session is still being checked
+    let agent = Agent::new(AgentDeps {
+        transport: fx.agent.transport.clone(),
+        creds: ApiCreds {
+            api_id: 12345,
+            api_hash: "0123456789abcdef0123456789abcdef".into(),
+        },
+        secrets: Arc::new(telefs_telegram::secrets::MemorySecretStore::new()),
+        mounter: NoMount,
+        paths: Paths::new(fx.dir.path().join("agent")),
+        timings: Timings::default(),
+    })
+    .unwrap();
+    let catalog = agent.paths.drive_dir("d1").join("vol").join("catalog.db");
+    std::fs::create_dir_all(catalog.parent().unwrap()).unwrap();
+    std::fs::write(&catalog, b"").unwrap();
+
+    let error = agent.do_mount(&fx.drive, true).await.unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::Unauthenticated);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloading() {
     let fx = routed_since_the_snapshot().await;
@@ -934,4 +1064,76 @@ async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloadi
         );
     }
     assert_eq!(lock(&fx.drive.routing).known_channels, kept);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_drive_with_local_files_beside_an_empty_catalog_is_not_removed() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+    std::fs::write(root.join("kept-data"), b"only copy").unwrap();
+
+    let error = fx.agent.remove_drive("d1").await.unwrap_err();
+
+    assert!(error.message.contains("incomplete"), "{}", error.message);
+    assert!(root.join("kept-data").exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_drive_that_only_has_an_empty_catalog_can_be_removed() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+
+    fx.agent.remove_drive("d1").await.unwrap();
+
+    assert!(!root.exists());
+}
+
+#[test]
+fn installing_over_an_empty_catalog_keeps_the_earlier_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+    std::fs::write(root.join("catalog.db.before-restore"), b"the backup").unwrap();
+    std::fs::write(root.join("staged"), b"restored").unwrap();
+
+    install_catalog(root, &root.join("staged")).unwrap();
+
+    assert_eq!(std::fs::read(root.join("catalog.db")).unwrap(), b"restored");
+    assert_eq!(
+        std::fs::read(root.join("catalog.db.before-restore")).unwrap(),
+        b"the backup"
+    );
+}
+
+#[test]
+fn an_empty_conflict_copy_is_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("remote-none-abc");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("catalog.db"), b"").unwrap();
+    let routing = RemoteRouting {
+        folder_channels: BTreeMap::new(),
+        known_channels: Vec::new(),
+    };
+
+    save_conflict_copy(
+        dir.path(),
+        None,
+        None,
+        "abc",
+        "hash",
+        b"catalog",
+        0,
+        0,
+        0,
+        routing,
+    )
+    .unwrap();
+
+    assert_eq!(std::fs::read(copy.join("catalog.db")).unwrap(), b"catalog");
 }

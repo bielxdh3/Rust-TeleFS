@@ -317,7 +317,9 @@ impl<S: RemoteStorage> Volume<S> {
         if size == 0 {
             if node.size > 0 {
                 let h = self.new_handle(id);
-                let cut = self.truncate_node(id, 0, true, &self.inner.quiesce).await;
+                let cut = self
+                    .truncate_node(id, 0, true, &self.inner.quiesce, None)
+                    .await;
                 let _ = self.close(h);
                 cut?;
             }
@@ -460,7 +462,7 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             crate::catalog::set_size_tx(c, id, size)?;
             c.execute(
-                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 4",
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 3, 4)",
                 [id as i64],
             )?;
             publish(c, id, node.version, size, nparts as u32)
