@@ -38,9 +38,8 @@ class AppModelTest {
     private fun upload() = state.uploads.first { it.status != UploadStatus.Done }
 
     @Test
-    fun signInStartsAtTheQrCodeAndGoesThroughPhoneCodeAndPassword() {
-        assertEquals(Screen.Qr, state.screen)
-        model.usePhone()
+    fun signInStartsAtThePhoneNumberAndGoesThroughCodeAndPassword() {
+        assertEquals(Screen.Phone, state.screen)
         model.sendCode("")
         assertEquals(SignInError.PhoneEmpty, state.error)
         model.sendCode("12")
@@ -80,9 +79,10 @@ class AppModelTest {
         model.sendCode("11987654321")
         assertTrue(model.back())
         assertEquals(Screen.Phone, state.screen)
-        assertTrue(model.back())
-        assertEquals(Screen.Qr, state.screen)
         assertFalse(model.back())
+        model.useQr()
+        assertTrue(model.back())
+        assertEquals(Screen.Phone, state.screen)
     }
 
     @Test
@@ -199,8 +199,41 @@ class AppModelTest {
         signIn()
         model.addUpload()
         model.signOut()
-        assertEquals(Screen.Qr, state.screen)
+        assertEquals(Screen.Phone, state.screen)
         assertTrue(state.uploads.isEmpty())
+    }
+
+    @Test
+    fun aCancelledUploadCanBeSentAgainToItsFolder() {
+        signIn()
+        val folder = state.visible().first { it.isFolder }.id
+        model.open(folder)
+        model.addUpload()
+        val cancelled = upload()
+        assertNull(state.cancelled)
+        model.askCancel(cancelled.id)
+        model.confirmCancel()
+        assertEquals(cancelled.name, state.cancelled?.name)
+        model.open(state.entries.first { it.isFolder && it.id != folder }.id)
+
+        model.sendAgain()
+
+        assertNull(state.cancelled)
+        val again = state.uploads.single()
+        assertEquals(cancelled.name, again.name)
+        assertEquals(cancelled.size, again.size)
+        assertEquals(folder, again.folder)
+        assertEquals(0L, again.sent)
+    }
+
+    @Test
+    fun signingOutForgetsTheCancelledUpload() {
+        signIn()
+        model.addUpload()
+        model.askCancel(upload().id)
+        model.confirmCancel()
+        model.signOut()
+        assertNull(state.cancelled)
     }
 
     @Test
@@ -264,7 +297,7 @@ class AppModelTest {
         assertFalse(again().entries.isEmpty())
         model.signOut()
         assertNull(model.session)
-        assertEquals(Screen.Qr, again().screen)
+        assertEquals(Screen.Phone, again().screen)
         // The drive's password is not kept: it is asked for again.
         model.qrScanned()
         model.openDrive(locked.first().id)

@@ -12,11 +12,12 @@ class RestoreTest {
 
     private fun again(from: AppModel = model) = AppModel().also { it.restore(from.session) }
 
-    // Leaving to read the code in Telegram must not start over at the QR code.
+    // Leaving to read the code in Telegram must not start the sign-in over.
     @Test
     fun eachSignInStepComesBack() {
+        model.useQr()
+        assertEquals(Screen.Qr, again().state.screen)
         model.usePhone()
-        assertEquals(Screen.Phone, again().state.screen)
         model.sendCode("11987654321")
         assertEquals(Screen.Code, again().state.screen)
         model.submitCode(FakeRepository.CODE)

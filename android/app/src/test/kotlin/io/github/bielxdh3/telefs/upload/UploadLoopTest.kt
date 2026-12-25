@@ -49,10 +49,10 @@ class UploadLoopTest {
     @Test
     fun theNoticeCountsWhatIsLeftAndSaysWhatItIsDoing() {
         val done = upload(UploadState.CONFIRMED, 100)
-        assertEquals(Notice(Phase.Sending, 2, 50), notice(listOf(done, upload(UploadState.SENDING, 50), upload(UploadState.PAUSED))))
-        assertEquals(Notice(Phase.Sending, 1, 0), notice(listOf(upload(UploadState.QUEUED))))
-        assertEquals(Notice(Phase.Paused, 1, 0), notice(listOf(upload(UploadState.PAUSED))))
-        assertEquals(Notice(Phase.Paused, 1, 0), notice(listOf(upload(UploadState.PAUSING), upload(UploadState.CONFIRMED, 0, 0))))
+        assertEquals(Notice(Phase.Sending, 2, 50, Current("a", 100, 50)), notice(listOf(done, upload(UploadState.SENDING, 50), upload(UploadState.PAUSED))))
+        assertEquals(Notice(Phase.Sending, 1, 0, Current("a", 100, 0)), notice(listOf(upload(UploadState.QUEUED))))
+        assertEquals(Notice(Phase.Paused, 1, 0, Current("a", 100, 0)), notice(listOf(upload(UploadState.PAUSED))))
+        assertEquals(Notice(Phase.Paused, 1, 0, Current("a", 100, 0)), notice(listOf(upload(UploadState.PAUSING), upload(UploadState.CONFIRMED, 0, 0))))
         assertEquals(Notice(Phase.Failed, 1, 0), notice(listOf(upload(UploadState.FAILED))))
         assertEquals(Notice(Phase.Done, 0, 100), notice(listOf(done)))
         // Waits for the user in the app: nothing for the service to do.
