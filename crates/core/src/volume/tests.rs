@@ -1518,27 +1518,100 @@ fn an_empty_catalog_file_is_read_as_no_catalog_and_left_alone() {
     assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
 }
 
+/// What a refused size change must leave as it was: the size, the accounted and RAM bytes,
+/// and the cache rows (entry bytes, base length, resident blocks).
+fn accounting(v: &Vol, id: NodeId) -> (u64, u64, u64, u64, i64, i64, i64) {
+    let size = v.inner.catalog.get(id).unwrap().size;
+    let cache = v.stats().unwrap().cache;
+    let (bytes, base_len, blocks) = v
+        .inner
+        .db
+        .tx(|c| {
+            Ok(c.query_row(
+                "SELECT bytes, base_len,
+                        (SELECT COUNT(*) FROM dirty_blocks WHERE node = ?1)
+                 FROM cache_entries WHERE node = ?1",
+                [id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    let ram = v.memory_staging_stats().0;
+    (
+        size,
+        cache.used,
+        cache.dirty_bytes,
+        ram,
+        bytes,
+        base_len,
+        blocks,
+    )
+}
+
 /// Regression (review 5055477969): the marker was claimed after the new size was committed, so a
 /// refused claim reported an applied truncate as failed.
 #[tokio::test]
 async fn a_truncate_the_marker_refuses_does_not_change_the_length() {
-    let fx = Fx::new(1 << 20);
-    let v = fx.open("boot");
-    let (_, h) = lost_file(&v).await;
-    v.write(h, 0, b"content").await.unwrap();
-    v.inner
-        .db
-        .tx(|c| {
-            c.execute_batch(
-                "CREATE TRIGGER refuse BEFORE UPDATE OF content_lost ON nodes
-                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    for len in [2, 20] {
-        assert!(v.truncate(h, len).await.is_err());
-        assert_eq!(v.stat("/lost.bin").unwrap().size, 7, "{len}");
+    for memory_staging in [false, true] {
+        let mut fx = Fx::new(1 << 20);
+        fx.cfg.memory_staging = memory_staging;
+        let v = fx.open("boot");
+        let (id, h) = lost_file(&v).await;
+        v.write(h, 0, b"content").await.unwrap();
+        v.inner
+            .db
+            .tx(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER refuse BEFORE UPDATE OF content_lost ON nodes
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let before = accounting(&v, id);
+        assert_eq!(before.0, 7);
+        for len in [2, 7, 20, 600] {
+            assert!(v.truncate(h, len).await.is_err());
+            assert_eq!(
+                accounting(&v, id),
+                before,
+                "ram {memory_staging}, len {len}"
+            );
+        }
+    }
+}
+
+/// Regression (comment 5056118840): a growing write refused by the catalog left the file's
+/// cached bytes accounted, and held in RAM, at the refused length.
+#[tokio::test]
+async fn a_growing_write_the_catalog_refuses_keeps_the_accounting() {
+    for memory_staging in [false, true] {
+        let mut fx = Fx::new(1 << 20);
+        fx.cfg.memory_staging = memory_staging;
+        let v = fx.open("boot");
+        let h = v.create("/a.bin").unwrap();
+        let id = v.stat("/a.bin").unwrap().id;
+        v.write(h, 0, b"content").await.unwrap();
+        v.inner
+            .db
+            .tx(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER refuse BEFORE UPDATE OF size ON nodes
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let before = accounting(&v, id);
+        // within the resident block, and into a new one
+        for offset in [16, 600] {
+            assert!(v.write(h, offset, b"more").await.is_err());
+            assert_eq!(
+                accounting(&v, id),
+                before,
+                "ram {memory_staging}, at {offset}"
+            );
+        }
     }
 }
 

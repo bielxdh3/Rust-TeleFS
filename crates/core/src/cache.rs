@@ -1313,6 +1313,28 @@ impl Cache {
         Ok(())
     }
 
+    /// The catalog refused a new length: take back what was accounted and held in RAM for it,
+    /// leaving the entry as it is for `size`. Never fails for lack of space: it only gives back.
+    pub(crate) fn uncount(&self, node: NodeId, size: u64) -> Result<()> {
+        if self
+            .entry(node)?
+            .is_some_and(|entry| entry.dirty && entry.volatile)
+        {
+            self.shrink_file(node, size)?;
+        }
+        self.db.tx(|c| {
+            let Some(e) = entry(c, node)?.filter(|e| e.dirty) else {
+                return Ok(());
+            };
+            let bytes = Self::resident_bytes(c, node, e.res_block, size)?;
+            c.execute(
+                "UPDATE cache_entries SET bytes = ?1 WHERE node = ?2",
+                (bytes as i64, node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
     /// Match RAM blocks to the accounted residency set. Newly resident blocks start at zero;
     /// blocks that were previously staged on disk are copied into RAM before a partial rewrite.
     fn sync_memory_blocks(

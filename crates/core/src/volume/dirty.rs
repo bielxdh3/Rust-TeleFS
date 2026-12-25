@@ -388,9 +388,21 @@ impl<S: RemoteStorage> Volume<S> {
                 self.inner.queue.mark_unverified(id)?;
             }
             let _ = self.release_blocks(id, &new_blocks, node.size);
+            // a refused growth also lengthened the blocks that were resident before
+            // the catalog's size, not `node.size`: the failure may have come after its commit
+            if let Ok(now) = self.inner.catalog.get(id) {
+                self.uncount(id, now.size);
+            }
             return Err(e);
         }
         Ok(Step::Done)
+    }
+
+    /// [`Cache::uncount`] after a refused size change. The refusal is what the caller reports.
+    fn uncount(&self, id: NodeId, size: u64) {
+        if let Err(e) = self.inner.cache.uncount(id, size) {
+            tracing::warn!(node = id, "could not take back the refused length: {e}");
+        }
     }
 
     /// The staged part `p` of the publication in progress is no longer valid. Only that row
@@ -785,6 +797,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             return self
                 .commit_truncate(id, Some(len), h, |_| Ok(()))
+                .inspect_err(|_| self.uncount(id, node.size))
                 .map(|()| Step::Done);
         }
         let r = ent.res_block;
