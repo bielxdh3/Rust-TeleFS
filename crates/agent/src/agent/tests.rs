@@ -1065,3 +1065,75 @@ async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloadi
     }
     assert_eq!(lock(&fx.drive.routing).known_channels, kept);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_drive_with_local_files_beside_an_empty_catalog_is_not_removed() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+    std::fs::write(root.join("kept-data"), b"only copy").unwrap();
+
+    let error = fx.agent.remove_drive("d1").await.unwrap_err();
+
+    assert!(error.message.contains("incomplete"), "{}", error.message);
+    assert!(root.join("kept-data").exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_drive_that_only_has_an_empty_catalog_can_be_removed() {
+    let fx = about_to_recover_the_catalog_on_mount().await;
+    let root = fx.agent.paths.drive_dir("d1").join("vol");
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+
+    fx.agent.remove_drive("d1").await.unwrap();
+
+    assert!(!root.exists());
+}
+
+#[test]
+fn installing_over_an_empty_catalog_keeps_the_earlier_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+    std::fs::write(root.join("catalog.db.before-restore"), b"the backup").unwrap();
+    std::fs::write(root.join("staged"), b"restored").unwrap();
+
+    install_catalog(root, &root.join("staged")).unwrap();
+
+    assert_eq!(std::fs::read(root.join("catalog.db")).unwrap(), b"restored");
+    assert_eq!(
+        std::fs::read(root.join("catalog.db.before-restore")).unwrap(),
+        b"the backup"
+    );
+}
+
+#[test]
+fn an_empty_conflict_copy_is_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("remote-none-abc");
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(copy.join("catalog.db"), b"").unwrap();
+    let routing = RemoteRouting {
+        folder_channels: BTreeMap::new(),
+        known_channels: Vec::new(),
+    };
+
+    save_conflict_copy(
+        dir.path(),
+        None,
+        None,
+        "abc",
+        "hash",
+        b"catalog",
+        0,
+        0,
+        0,
+        routing,
+    )
+    .unwrap();
+
+    assert_eq!(std::fs::read(copy.join("catalog.db")).unwrap(), b"catalog");
+}

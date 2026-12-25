@@ -7,6 +7,7 @@ use telefs_core::cache::Cache;
 use telefs_core::crypto::KeyStore;
 use telefs_core::db::Db;
 use telefs_core::error::{CoreError, Result as CoreResult};
+use telefs_core::volume::holds_a_catalog;
 use telefs_ipc::protocol::{
     DEFAULT_SNAPSHOT_INTERVAL_SECS, DEFAULT_UPLOAD_PART_SIZE_MB, DriveOptions,
     UPLOAD_PART_SIZE_MB_OPTIONS, WriteMode,
@@ -126,7 +127,7 @@ pub fn local_data_dirs(
 
 pub fn cache_dirty_bytes(options: &DriveOptions, root: &Path, drive_id: &str) -> CoreResult<u64> {
     let db_path = root.join("catalog.db");
-    if !db_path.is_file() {
+    if !holds_a_catalog(root) {
         return Ok(0);
     }
     let db = Db::open(&db_path)?;

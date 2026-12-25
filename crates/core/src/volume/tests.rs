@@ -1506,3 +1506,14 @@ async fn a_completion_the_database_refused_is_retried_by_the_next_one() {
         .unwrap();
     assert_eq!(open_write, 0);
 }
+
+#[test]
+fn an_empty_catalog_file_is_read_as_no_catalog_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("catalog.db");
+    std::fs::write(&catalog, b"").unwrap();
+    assert!(!has_unconfirmed_local_data(dir.path()).unwrap());
+    assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
+    assert_eq!(catalog_identity(dir.path()).unwrap(), None);
+    assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
+}
