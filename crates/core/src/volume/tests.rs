@@ -1290,3 +1290,67 @@ async fn an_imported_file_loses_its_marker_in_the_publishing_transaction() {
         .unwrap();
     assert_eq!(v.list("/").unwrap().len(), 1);
 }
+
+/// A file that was never published and whose content was then lost, open again to save over it.
+async fn lost_file(v: &Vol) -> (NodeId, Handle) {
+    let h = v.create("/lost.bin").unwrap();
+    v.close(h).unwrap();
+    let id = v.stat("/lost.bin").unwrap().id;
+    v.inner
+        .db
+        .tx(|c| {
+            c.execute(
+                "UPDATE nodes SET content_lost = 1 WHERE id = ?1",
+                [id as i64],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    (id, v.open_file("/lost.bin").unwrap())
+}
+
+fn content_lost(v: &Vol, id: NodeId) -> i64 {
+    v.inner
+        .db
+        .tx(|c| {
+            Ok(c.query_row(
+                "SELECT content_lost FROM nodes WHERE id = ?1",
+                [id as i64],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_failed_truncate_leaves_a_lost_file_lost_after_close() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let (id, h) = lost_file(&v).await;
+    assert!(v.truncate(h, MAX_FILE_SIZE + 1).await.is_err());
+    v.close(h).unwrap();
+    assert_eq!(content_lost(&v, id), 1);
+    // saving over it for real still works
+    let h = v.open_file("/lost.bin").unwrap();
+    v.truncate(h, 0).await.unwrap();
+    v.close(h).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+}
+
+#[tokio::test]
+async fn an_abandoned_truncate_leaves_a_lost_file_lost_after_close() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let (id, h) = lost_file(&v).await;
+    // the truncate waits for the writer lock held here, and is dropped while it waits
+    let writer = v.write_lock(id).lock_owned().await;
+    tokio::select! {
+        biased;
+        _ = v.truncate(h, 5) => panic!("the writer lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(writer);
+    v.close(h).unwrap();
+    assert_eq!(content_lost(&v, id), 1);
+}

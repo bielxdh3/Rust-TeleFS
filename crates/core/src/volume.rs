@@ -372,6 +372,43 @@ struct OpenHandle {
     creating: bool,
 }
 
+/// A truncate saving over a lost file, which [`Volume::truncate`] marked as new content in the
+/// making. Dropped without [`LostSave::saved`] (it failed or was cancelled), the file is lost again.
+struct LostSave<'a, S> {
+    volume: &'a Volume<S>,
+    id: NodeId,
+    saved: bool,
+}
+
+impl<S> LostSave<'_, S> {
+    /// The length changed: closing `h` now says the new content is complete.
+    fn saved(mut self, h: Handle) {
+        self.saved = true;
+        if let Some(open) = lock(&self.volume.inner.handles).get_mut(&h.0) {
+            open.creating = true;
+        }
+    }
+}
+
+impl<S> Drop for LostSave<'_, S> {
+    fn drop(&mut self) {
+        if self.saved {
+            return;
+        }
+        let undone = self.volume.inner.db.tx(|c| {
+            c.execute(
+                "UPDATE nodes SET content_lost = 1 WHERE id = ?1 AND content_lost = 2",
+                [self.id as i64],
+            )?;
+            Ok(())
+        });
+        if let Err(e) = undone {
+            // still marked as in the making, which no close clears
+            tracing::warn!("could not restore a lost file's marker: {e}");
+        }
+    }
+}
+
 struct Inner<S> {
     db: Db,
     catalog: Catalog,
@@ -1503,13 +1540,19 @@ impl<S: RemoteStorage> Volume<S> {
                 [id as i64],
             )?)
         })? > 0;
-        if saving_over_lost && let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
-            open.creating = true;
-        }
+        let lost = saving_over_lost.then(|| LostSave {
+            volume: self,
+            id,
+            saved: false,
+        });
         if node.size != len {
             self.mark_handle_wrote(h);
         }
-        self.truncate_node(id, len, false).await
+        self.truncate_node(id, len, false).await?;
+        if let Some(lost) = lost {
+            lost.saved(h);
+        }
+        Ok(())
     }
 
     /// `by_import` is set only by the import that replaces the file, which may cut it while
