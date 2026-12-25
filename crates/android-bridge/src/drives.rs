@@ -7,7 +7,7 @@
 
 use crate::error::{BridgeError, ErrorCode};
 use crate::facade::Drive;
-use crate::runtime::wait;
+use crate::runtime::{Cancellation, wait};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
@@ -133,6 +133,7 @@ impl<T: Transport> Registry<T> {
         &self,
         id: &str,
         unlock: Option<(&dyn KeyStore, &str)>,
+        _cancel: &Cancellation,
     ) -> Result<Drive<TelegramStorage<T>>> {
         let mut open = self.lock();
         if let Some(volume) = open.get(id) {
