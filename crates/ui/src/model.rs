@@ -15,10 +15,10 @@ use std::fmt;
 use std::time::{Duration, Instant};
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
-    AuthInfo, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState, ErrorCode, Event,
-    FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
-    RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, UploadFileState,
-    WriteMode,
+    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState,
+    ErrorCode, Event, FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS,
+    MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo,
+    TransferInfo, UploadFileState, WriteMode,
 };
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
@@ -608,6 +608,8 @@ pub struct Model {
     pub restore_uncertain: BTreeSet<DriveId>,
     /// Last error of an action on a drive, shown on its card until the next action on it.
     pub card_errors: BTreeMap<DriveId, String>,
+    /// The card error that came from a backup, so a published one clears it and nothing else.
+    backup_errors: BTreeMap<DriveId, String>,
     pub unverified: BTreeMap<DriveId, Vec<String>>,
     pub snapshots: BTreeMap<DriveId, SnapshotInfo>,
     pub available_chats: Vec<ChatInfo>,
@@ -732,6 +734,7 @@ impl Model {
             busy: BTreeSet::new(),
             restore_uncertain: BTreeSet::new(),
             card_errors: BTreeMap::new(),
+            backup_errors: BTreeMap::new(),
             unverified: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             available_chats: Vec::new(),
@@ -1076,6 +1079,13 @@ impl Model {
                 }
             }
             Incoming::Event(e) => match e {
+                Event::BackupPublished { drive } => {
+                    if let Some(error) = self.backup_errors.remove(&drive)
+                        && self.card_errors.get(&drive) == Some(&error)
+                    {
+                        self.card_errors.remove(&drive);
+                    }
+                }
                 Event::Auth(a) => self.set_auth(a),
                 Event::Drive(d) => self.upsert(d),
                 Event::Sync(status) => {
@@ -1086,12 +1096,17 @@ impl Model {
                     self.transfers.insert(t.drive, t.stats);
                 }
                 Event::Notice { drive, message } => {
+                    let of_backup =
+                        message == BACKUP_POSTPONED || message.starts_with("snapshot failed: ");
                     let message = localized_message(&message);
                     let text = match drive.as_deref().and_then(|id| self.drive(id)) {
                         Some(d) => tf!("{}: {}", d.name, message),
                         None => message.clone(),
                     };
                     if let Some(id) = drive {
+                        if of_backup {
+                            self.backup_errors.insert(id.clone(), message.clone());
+                        }
                         self.card_errors.insert(id, message);
                     }
                     self.toast(ToastKind::Info, text);
@@ -2890,7 +2905,12 @@ impl Model {
                         self.toast(ToastKind::Success, text);
                     }
                     Ok(_) => {}
-                    Err(e) => self.fail(&id, &e),
+                    Err(e) => {
+                        self.fail(&id, &e);
+                        if let Some(error) = self.card_errors.get(&id) {
+                            self.backup_errors.insert(id, error.clone());
+                        }
+                    }
                 }
             }
             (Pending::Restore(id), r) => {

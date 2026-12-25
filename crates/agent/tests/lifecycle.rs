@@ -9569,11 +9569,20 @@ async fn a_daily_backup_of_a_synced_drive_is_made_after_pending_uploads() {
         volume.stat("/held.txt").unwrap().version > 0 && volume.sync_pending().unwrap().is_empty()
     })
     .await;
+    let mut events = fx.agent.subscribe();
     now.store(100 * DAY + 4 * 3600, Ordering::SeqCst);
-    eventually("the postponed daily backup", || async {
-        remote_head(&fx.transport, channel).await.is_some()
+    let published = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::BackupPublished { drive }) = events.recv().await
+                && drive == d.id
+            {
+                return;
+            }
+        }
     })
     .await;
+    published.expect("the window is told the postponed backup was made");
+    assert!(remote_head(&fx.transport, channel).await.is_some());
     fx.agent.shutdown().await;
 }
 

@@ -1152,7 +1152,9 @@ async fn backed_up() -> (Routed, Ledger) {
 fn turn_sync_on_during_the_export(fx: &Routed) {
     let file = sync_file(&fx.agent.paths.drive_dir("d1"));
     AFTER_EXPORT.with(|step| {
-        *step.borrow_mut() = Some(Box::new(move || std::fs::write(file, "on\nthis-pc").unwrap()));
+        *step.borrow_mut() = Some(Box::new(move || {
+            std::fs::write(file, "on\nthis-pc").unwrap()
+        }));
     });
 }
 
@@ -1231,10 +1233,7 @@ async fn a_backup_overtaken_by_another_head_puts_the_ledger_back() {
         _ = &mut backup => panic!("the upload was expected to wait"),
         () = reached.notified() => {}
     }
-    other
-        .publish(b"another PC", 1)
-        .await
-        .unwrap();
+    other.publish(b"another PC", 1).await.unwrap();
     release.notify_one();
 
     assert!(backup.await.is_err());

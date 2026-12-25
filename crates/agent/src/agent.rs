@@ -657,8 +657,6 @@ async fn apply_routes<T: Transport>(drive: &Drive<T>) {
     install_routes(drive, run.storage.as_ref());
 }
 
-const BACKUP_POSTPONED: &str = "backup postponed until this PC's changes are uploaded and sent to the other PCs; check Uploads for paused or failed files";
-
 /// Where the catalog stands against the sync log, for the head of a snapshot.
 #[derive(PartialEq, Eq)]
 enum SnapshotSync {
@@ -3654,6 +3652,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     let done = match snap_publish.publish().await {
                         Ok(SnapshotPublish::Published(h)) => {
                             tracing::info!("snapshot {} of {id_s} published", h.seq);
+                            let _ = events.send(Event::BackupPublished {
+                                drive: id_s.clone(),
+                            });
                             true
                         }
                         Ok(SnapshotPublish::Conflict(conflict)) => {
@@ -4898,6 +4899,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 return Err(err(ErrorCode::Conflict, BACKUP_POSTPONED));
             }
         };
+        self.emit(Event::BackupPublished {
+            drive: id.to_owned(),
+        });
         let published_at_ms = Ledger::load(&self.ledger_path(id))
             .retained
             .last()
