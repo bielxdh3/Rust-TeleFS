@@ -40,6 +40,15 @@ jobs:
       # API 29 (Android 10) is the oldest supported version.
       - name: Build the bridge and its Kotlin bindings
         run: bash android/build-bridge.sh
+      # Maven Central rate-limits CI (HTTP 429). Gradle's downloads live in ~/.gradle; the Android
+      # runtime that Robolectric fetches while the tests run lives in ~/.m2.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.m2/repository
+          key: android-deps-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle.properties') }}
+          restore-keys: android-deps-${{ runner.os }}-
       - name: Test and assemble
         run: gradle -p android testDebugUnitTest lintRelease assembleRelease
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

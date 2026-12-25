@@ -105,8 +105,9 @@
     <string name="demo_catalog_error">Simulate a file list error</string>
     <string name="share">Share</string>
     <string name="download">Download</string>
-    <string name="note_shared">Android’s share sheet opens here.</string>
-    <string name="note_downloaded">Saved to Downloads (simulated).</string>
+    <string name="note_downloaded">File saved.</string>
+    <string name="note_save_failed">Couldn’t save the file. Try again.</string>
+    <string name="note_share_failed">Couldn’t share the file. Try again.</string>
     <string name="need_connection">Connection needed.</string>
     <string name="need_connection_text">This file is only in the cloud.</string>
     <string name="fact_folder">Folder</string>
