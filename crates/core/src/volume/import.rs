@@ -387,7 +387,7 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             crate::catalog::set_size_tx(c, id, size)?;
             c.execute(
-                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 2",
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 3)",
                 [id as i64],
             )?;
             publish(c, id, node.version, size, nparts as u32)

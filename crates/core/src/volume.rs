@@ -1172,20 +1172,30 @@ impl<S: RemoteStorage> Volume<S> {
             let creating = std::mem::take(&mut open.creating);
             (open.node, wrote, creating)
         };
-        if creating {
-            self.content_complete(id)?;
+        let finished = (|| {
+            if creating {
+                self.content_complete(id)?;
+            }
+            if wrote && !self.being_written(id, None) {
+                self.inner.cache.clear_open_write(id)?;
+            }
+            Ok(())
+        })();
+        // what could not be recorded is still owed: the next flush or close tries again
+        if finished.is_err()
+            && let Some(open) = lock(&self.inner.handles).get_mut(&h.0)
+        {
+            open.wrote |= wrote;
+            open.creating |= creating;
         }
-        if wrote && !self.being_written(id, None) {
-            self.inner.cache.clear_open_write(id)?;
-        }
-        Ok(())
+        finished
     }
 
     /// The content a new file was waiting for is all there.
     fn content_complete(&self, id: NodeId) -> Result<()> {
         self.inner.db.tx(|c| {
             c.execute(
-                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost = 2",
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 3)",
                 [id as i64],
             )?;
             Ok(())
@@ -1546,10 +1556,12 @@ impl<S: RemoteStorage> Volume<S> {
     /// Saving over a file whose content was lost, even as an empty file, is a new content, which
     /// closing `h` says is complete. Claimed only once the length is set, in one step: a truncate
     /// that fails or is cancelled never touches the marker, so no other handle sees it in between.
+    /// Every handle that saves over it owes that completion (marker 3), so one that goes away
+    /// takes nothing from the others; a file still being created (2) stays its creator's.
     fn save_over_lost(&self, id: NodeId, h: Handle) -> Result<()> {
         let claimed = self.inner.db.tx(|c| {
             Ok(c.execute(
-                "UPDATE nodes SET content_lost = 2 WHERE id = ?1 AND content_lost = 1",
+                "UPDATE nodes SET content_lost = 3 WHERE id = ?1 AND content_lost IN (1, 3)",
                 [id as i64],
             )?)
         })? > 0;

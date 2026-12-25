@@ -1430,3 +1430,79 @@ async fn a_cancelled_second_truncate_does_not_undo_the_first_ones_save_of_a_lost
     v.close(a).unwrap();
     assert_eq!(content_lost(&v, id), 0);
 }
+
+/// Two handles save over a lost file; the one that claimed it first goes away without closing.
+#[tokio::test]
+async fn abandoning_one_saver_of_a_lost_file_leaves_the_other_one_to_complete_it() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    for second_truncates_first in [true, false] {
+        let (id, a) = lost_file(&v).await;
+        let b = v.open_file("/lost.bin").unwrap();
+        v.truncate(a, 0).await.unwrap();
+        if second_truncates_first {
+            v.truncate(b, 0).await.unwrap();
+            v.abandon(a).unwrap();
+        } else {
+            v.abandon(a).unwrap();
+            v.truncate(b, 0).await.unwrap();
+        }
+        v.close(b).unwrap();
+        assert_eq!(content_lost(&v, id), 0, "{second_truncates_first}");
+        v.delete("/lost.bin").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn truncating_a_file_another_handle_is_creating_does_not_complete_it() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let a = v.create("/new.bin").unwrap();
+    let id = v.stat("/new.bin").unwrap().id;
+    let b = v.open_file("/new.bin").unwrap();
+    v.truncate(b, 0).await.unwrap();
+    v.close(b).unwrap();
+    assert_eq!(content_lost(&v, id), 2);
+    v.close(a).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+}
+
+#[tokio::test]
+async fn a_save_over_a_lost_file_left_open_by_a_crash_is_lost_again() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let (id, h) = lost_file(&v).await;
+    v.truncate(h, 0).await.unwrap();
+    drop(v);
+    assert_eq!(content_lost(&fx.open("boot"), id), 1);
+}
+
+#[tokio::test]
+async fn a_completion_the_database_refused_is_retried_by_the_next_one() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = v.create("/new.bin").unwrap();
+    let id = v.stat("/new.bin").unwrap().id;
+    v.write(h, 0, b"data").await.unwrap();
+    let sql = |s: &str| v.inner.db.tx(|c| Ok(c.execute_batch(s)?)).unwrap();
+    sql(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF content_lost ON nodes
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    );
+    assert!(v.finish_writes(h).is_err());
+    sql("DROP TRIGGER refuse");
+    v.close(h).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+    let open_write: i64 = v
+        .inner
+        .db
+        .tx(|c| {
+            Ok(c.query_row(
+                "SELECT open_write FROM cache_entries WHERE node = ?1",
+                [id as i64],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(open_write, 0);
+}
