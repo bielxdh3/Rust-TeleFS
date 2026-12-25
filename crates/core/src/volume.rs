@@ -372,43 +372,6 @@ struct OpenHandle {
     creating: bool,
 }
 
-/// A truncate saving over a lost file, which [`Volume::truncate`] marked as new content in the
-/// making. Dropped without [`LostSave::saved`] (it failed or was cancelled), the file is lost again.
-struct LostSave<'a, S> {
-    volume: &'a Volume<S>,
-    id: NodeId,
-    saved: bool,
-}
-
-impl<S> LostSave<'_, S> {
-    /// The length changed: closing `h` now says the new content is complete.
-    fn saved(mut self, h: Handle) {
-        self.saved = true;
-        if let Some(open) = lock(&self.volume.inner.handles).get_mut(&h.0) {
-            open.creating = true;
-        }
-    }
-}
-
-impl<S> Drop for LostSave<'_, S> {
-    fn drop(&mut self) {
-        if self.saved {
-            return;
-        }
-        let undone = self.volume.inner.db.tx(|c| {
-            c.execute(
-                "UPDATE nodes SET content_lost = 1 WHERE id = ?1 AND content_lost = 2",
-                [self.id as i64],
-            )?;
-            Ok(())
-        });
-        if let Err(e) = undone {
-            // still marked as in the making, which no close clears
-            tracing::warn!("could not restore a lost file's marker: {e}");
-        }
-    }
-}
-
 struct Inner<S> {
     db: Db,
     catalog: Catalog,
@@ -1532,32 +1495,21 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
-        let node = self.file(id)?;
-        // saving over a file whose content was lost, even as an empty file, is a new content
-        let saving_over_lost = self.inner.db.tx(|c| {
-            Ok(c.execute(
-                "UPDATE nodes SET content_lost = 2 WHERE id = ?1 AND content_lost = 1",
-                [id as i64],
-            )?)
-        })? > 0;
-        let lost = saving_over_lost.then(|| LostSave {
-            volume: self,
-            id,
-            saved: false,
-        });
-        if node.size != len {
+        if self.file(id)?.size != len {
             self.mark_handle_wrote(h);
         }
-        self.truncate_node(id, len, false).await?;
-        if let Some(lost) = lost {
-            lost.saved(h);
-        }
-        Ok(())
+        self.truncate_node(id, len, false, Some(h)).await
     }
 
     /// `by_import` is set only by the import that replaces the file, which may cut it while
     /// writers are refused (F15).
-    async fn truncate_node(&self, id: NodeId, len: u64, by_import: bool) -> Result<()> {
+    async fn truncate_node(
+        &self,
+        id: NodeId,
+        len: u64,
+        by_import: bool,
+        h: Option<Handle>,
+    ) -> Result<()> {
         self.ensure_not_quiesced()?;
         if len > MAX_FILE_SIZE {
             return Err(CoreError::TooLarge);
@@ -1571,7 +1523,8 @@ impl<S: RemoteStorage> Volume<S> {
         loop {
             self.ensure_not_quiesced()?;
             match self.truncate_step(id, len, by_import)? {
-                Step::Done => return Ok(()),
+                // still under the writer lock
+                Step::Done => return h.map_or(Ok(()), |h| self.save_over_lost(id, h)),
                 Step::Fetch {
                     blocks,
                     epoch,
@@ -1588,6 +1541,22 @@ impl<S: RemoteStorage> Volume<S> {
                 }
             }
         }
+    }
+
+    /// Saving over a file whose content was lost, even as an empty file, is a new content, which
+    /// closing `h` says is complete. Claimed only once the length is set, in one step: a truncate
+    /// that fails or is cancelled never touches the marker, so no other handle sees it in between.
+    fn save_over_lost(&self, id: NodeId, h: Handle) -> Result<()> {
+        let claimed = self.inner.db.tx(|c| {
+            Ok(c.execute(
+                "UPDATE nodes SET content_lost = 2 WHERE id = ?1 AND content_lost = 1",
+                [id as i64],
+            )?)
+        })? > 0;
+        if claimed && let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
+            open.creating = true;
+        }
+        Ok(())
     }
 
     // ----- internals: lookup helpers -----

@@ -1379,3 +1379,54 @@ async fn an_abandoned_truncate_leaves_a_lost_file_lost_after_close() {
     v.close(h).unwrap();
     assert_eq!(content_lost(&v, id), 1);
 }
+
+/// Regression (review 5054518592): the second handle saw the first one's provisional marker and
+/// claimed nothing, so cancelling the first left the second's completed save marked as lost.
+#[tokio::test]
+async fn a_cancelled_truncate_does_not_keep_another_handle_from_saving_a_lost_file() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let (id, a) = lost_file(&v).await;
+    let b = v.open_file("/lost.bin").unwrap();
+    let writer = v.write_lock(id).lock_owned().await;
+    let mut first = Box::pin(v.truncate(a, 5));
+    let mut second = Box::pin(v.truncate(b, 5));
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("the writer lock is held"),
+        _ = &mut second => panic!("the writer lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(first);
+    drop(writer);
+    second.await.unwrap();
+    v.close(b).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+    v.close(a).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+}
+
+#[tokio::test]
+async fn a_cancelled_second_truncate_does_not_undo_the_first_ones_save_of_a_lost_file() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let (id, a) = lost_file(&v).await;
+    let b = v.open_file("/lost.bin").unwrap();
+    let writer = v.write_lock(id).lock_owned().await;
+    let mut first = Box::pin(v.truncate(a, 5));
+    let mut second = Box::pin(v.truncate(b, 5));
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("the writer lock is held"),
+        _ = &mut second => panic!("the writer lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(second);
+    drop(writer);
+    first.await.unwrap();
+    v.close(b).unwrap();
+    v.close(a).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+}
