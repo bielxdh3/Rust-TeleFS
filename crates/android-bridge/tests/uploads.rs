@@ -257,3 +257,22 @@ async fn a_cancelled_upload_cannot_be_resumed() {
     assert!(!fx.drive.resume_upload(id, publication).unwrap());
     assert!(fx.drive.uploads(0).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn edits_only_in_memory_are_counted_until_they_are_sent() {
+    let fx = fx_with(VolumeConfig {
+        memory_staging: true,
+        staging_limit: Some(4096),
+        ..config()
+    });
+    assert_eq!(fx.drive.ram_only_uploads().unwrap(), 0);
+    let id = queued_file(&fx).await;
+    let publication = only(&fx.drive).publication_id;
+    assert_eq!(fx.drive.ram_only_uploads().unwrap(), 1);
+    assert!(fx.drive.pause_upload(id, publication).unwrap());
+    assert_eq!(fx.drive.ram_only_uploads().unwrap(), 1);
+
+    assert!(fx.drive.resume_upload(id, publication).unwrap());
+    fx.volume.run_uploads(1).await.unwrap();
+    assert_eq!(fx.drive.ram_only_uploads().unwrap(), 0);
+}

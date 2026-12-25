@@ -15,13 +15,9 @@ import android.os.Build
 import android.os.IBinder
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 
 private const val CHANNEL = "uploads"
 private const val PROGRESS_ID = 1
@@ -54,8 +50,7 @@ fun Activity.askForUploadNotifications(code: Int): Boolean {
  */
 class UploadService : Service() {
     private val scope = MainScope()
-    private var sending: Job? = null
-    private var lastStart = 0
+    private lateinit var runner: UploadRunner
     private val manager get() = getSystemService(NotificationManager::class.java)
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -64,50 +59,49 @@ class UploadService : Service() {
         super.onCreate()
         val channel = NotificationChannel(CHANNEL, getString(R.string.upload_channel), NotificationManager.IMPORTANCE_LOW)
         manager.createNotificationChannel(channel)
+        runner = UploadRunner(
+            UploadHost.executor,
+            UploadHost.policy,
+            System::currentTimeMillis,
+            { delay(it) },
+            scope,
+            object : UploadRunner.Screen {
+                override fun update(notice: Notice) = manager.notify(PROGRESS_ID, progress(notice, true))
+
+                override fun end(notice: Notice?, startId: Int) = finish(notice, startId)
+
+                override fun timedOut(unsent: Boolean) {
+                    stopped()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+            },
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        lastStart = startId
-        val executor = UploadHost.executor
         try {
             // Every start has to do this, including the ones from the notification's buttons.
-            startForeground(PROGRESS_ID, progress(current(), true), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            startForeground(PROGRESS_ID, progress(runner.current(), true), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } catch (refused: IllegalStateException) {
             // Android 15: today's time for dataSync is used up until the user opens the app.
             stopped()
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        when (intent?.action) {
-            PAUSE -> executor.pauseAll()
-            RESUME -> executor.resumeAll()
-            RETRY -> executor.retryFailed()
-        }
         manager.cancel(STOPPED_ID)
-        manager.notify(PROGRESS_ID, progress(current(), true))
-        if (sending?.isActive != true) sending = scope.launch { send() }
+        val command = when (intent?.action) {
+            PAUSE -> Command.Pause
+            RESUME -> Command.Resume
+            RETRY -> Command.Retry
+            else -> null
+        }
+        runner.start(startId, command)
         return START_NOT_STICKY
     }
 
-    private fun current() = notice(UploadHost.executor.uploads())
-
-    private suspend fun send() {
-        val ticker = scope.launch {
-            while (true) {
-                delay(1_000)
-                manager.notify(PROGRESS_ID, progress(current(), true))
-            }
-        }
-        val end = try {
-            UploadLoop(UploadHost.executor, UploadHost.policy, System::currentTimeMillis) { delay(it) }.run()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            stopped()
-            null
-        } finally {
-            ticker.cancel()
-        }
+    private fun finish(end: Notice?, startId: Int) {
+        if (end == null) stopped()
         if (end == null || end.phase == Phase.Done) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -115,23 +109,11 @@ class UploadService : Service() {
             stopForeground(STOP_FOREGROUND_DETACH)
             manager.notify(PROGRESS_ID, progress(end, false))
         }
-        stopSelf(lastStart)
+        stopSelf(startId)
     }
 
     /** Android 15 and later, after 6 hours of dataSync in a day: stop within seconds or crash. */
-    override fun onTimeout(startId: Int, fgsType: Int) {
-        val job = sending
-        job?.cancel()
-        scope.launch {
-            withTimeoutOrNull(3_000) {
-                job?.join()
-                UploadHost.executor.stopUploads()
-            }
-            stopped()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-        }
-    }
+    override fun onTimeout(startId: Int, fgsType: Int) = runner.timeout()
 
     override fun onDestroy() {
         scope.cancel()

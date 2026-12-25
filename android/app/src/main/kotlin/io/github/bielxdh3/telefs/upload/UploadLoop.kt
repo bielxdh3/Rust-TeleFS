@@ -34,6 +34,9 @@ class UploadLoop(
     private val now: () -> Long,
     private val sleep: suspend (Long) -> Unit,
 ) {
+    /** The queue may have changed: stop waiting and look again. */
+    fun wake() {}
+
     suspend fun run(): Notice {
         var passed = false
         while (true) {

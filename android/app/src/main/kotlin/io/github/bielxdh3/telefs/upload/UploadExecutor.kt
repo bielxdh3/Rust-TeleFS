@@ -19,6 +19,9 @@ interface UploadExecutor {
     /** `Drive.stop_uploads`: how many files have edits only in memory. */
     suspend fun stopUploads(): Long
 
+    /** `Drive.ram_only_uploads`: how many files have edits only in memory. Stops nothing. */
+    fun ramOnlyUploads(): Long
+
     /** `Drive.next_upload_due`, in unix milliseconds. */
     fun nextUploadDue(): Long?
 

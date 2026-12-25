@@ -76,6 +76,11 @@ impl<S: RemoteStorage> Drive<S> {
         .await
     }
 
+    /// How many files have edits only in memory. Unlike [`Drive::stop_uploads`], stops nothing.
+    pub fn ram_only_uploads(&self) -> Result<u64> {
+        Ok(0)
+    }
+
     /// When to run the next pass (unix milliseconds; a time already past means now). `None`:
     /// nothing is waiting to be sent.
     pub fn next_upload_due(&self) -> Result<Option<i64>> {

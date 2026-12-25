@@ -28,6 +28,7 @@ private class Script(vararg lists: List<Upload>) : UploadExecutor {
         return true
     }
     override suspend fun stopUploads() = inMemory.removeFirstOrNull() ?: 0L
+    override fun ramOnlyUploads() = inMemory.firstOrNull() ?: 0L
     override fun nextUploadDue() = due
     override fun pauseAll() {}
     override fun resumeAll() {}

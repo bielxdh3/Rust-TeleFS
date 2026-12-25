@@ -169,6 +169,7 @@ trait DriveOps: Send + Sync {
         cancel: &'a runtime::Cancellation,
     ) -> Pending<'a, bool>;
     fn stop_uploads<'a>(&'a self) -> Pending<'a, u64>;
+    fn ram_only_uploads(&self) -> Result<u64>;
     fn next_upload_due(&self) -> Result<Option<i64>>;
     fn pause_all_uploads(&self) -> Result<u64>;
     fn resume_all_uploads(&self) -> Result<u64>;
@@ -248,6 +249,10 @@ impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
 
     fn stop_uploads<'a>(&'a self) -> Pending<'a, u64> {
         Box::pin(async move { Ok(self.stop_uploads().await?) })
+    }
+
+    fn ram_only_uploads(&self) -> Result<u64> {
+        Ok(self.ram_only_uploads()?)
     }
 
     fn next_upload_due(&self) -> Result<Option<i64>> {
@@ -365,6 +370,11 @@ impl Drive {
     /// edits only in memory: while not zero, keep the process alive and go on sending.
     pub async fn stop_uploads(&self) -> Result<u64> {
         self.0.stop_uploads().await
+    }
+
+    /// How many files have edits only in memory; a query that stops nothing.
+    pub fn ram_only_uploads(&self) -> Result<u64> {
+        self.0.ram_only_uploads()
     }
 
     /// When to run the next pass, in unix milliseconds; `None` if nothing is waiting.

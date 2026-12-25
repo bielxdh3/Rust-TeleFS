@@ -40,6 +40,8 @@ class FakeUploadExecutor(
 
     override suspend fun stopUploads() = 0L
 
+    override fun ramOnlyUploads() = 0L
+
     override fun nextUploadDue() = if (files.any { it.state in SENDABLE }) 0L else null
 
     override fun pauseAll() = change({ it.state in SENDABLE }) { it.copy(state = UploadState.PAUSED) }
