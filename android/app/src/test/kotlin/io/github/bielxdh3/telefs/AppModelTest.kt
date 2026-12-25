@@ -226,6 +226,53 @@ class AppModelTest {
         assertEquals(UploadStatus.Queued, upload().status)
     }
 
+    // As on the PC, where the queue skips a paused job.
+    @Test
+    fun aPausedUploadDoesNotHoldTheQueue() {
+        signIn()
+        model.addUpload()
+        model.addUpload()
+        val (first, next) = state.uploads.map { it.id }
+        model.togglePause(first)
+        assertEquals(next, state.current?.id)
+        second()
+        assertTrue(state.uploads.single { it.id == next }.sent > 0)
+        model.togglePause(next)
+        assertEquals(first, state.current?.id)
+    }
+
+    // The screen may not have read a file back yet when it is told to forget the queue.
+    @Test
+    fun signingOutCancelsWhatTheScreenHasNotShownYet() {
+        signIn()
+        fake.add("a.mp4", 100)
+        model.signOut()
+        assertTrue(fake.uploads().isEmpty())
+    }
+
+    @Test
+    fun aRecreatedProcessComesBackSignedIn() {
+        assertNull(model.session)
+        model.qrScanned()
+        fun again() = AppModel().also { it.restore(model.session) }.state
+
+        assertEquals(Screen.Drives, again().screen)
+        val (locked, open) = state.drives.partition { it.encrypted }
+        model.openDrive(open.first().id)
+        assertEquals(Screen.Main, again().screen)
+        assertEquals(open.first(), again().drive)
+        assertFalse(again().entries.isEmpty())
+        model.signOut()
+        assertNull(model.session)
+        assertEquals(Screen.Qr, again().screen)
+        // The drive's password is not kept: it is asked for again.
+        model.qrScanned()
+        model.openDrive(locked.first().id)
+        model.unlockDrive(FakeRepository.DRIVE_PASSWORD)
+        assertEquals(Screen.DrivePassword, again().screen)
+        assertTrue(again().entries.isEmpty())
+    }
+
     @Test
     fun theScreenNeverCallsTheExecutorOnItsOwnThread() {
         val caller = Thread.currentThread()

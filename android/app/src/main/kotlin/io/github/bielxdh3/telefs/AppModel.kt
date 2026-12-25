@@ -157,6 +157,11 @@ class AppModel(
     private val seconds = mutableMapOf<Int, Int>()
     private val listed = mutableSetOf<Int>()
 
+    /** Stubs for the test. */
+    val session: Int? get() = null
+
+    fun restore(session: Int?) {}
+
     private fun set(new: AppState) {
         state = new
         onChange(new)
