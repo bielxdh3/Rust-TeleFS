@@ -1,0 +1,89 @@
+package io.github.bielxdh3.telefs.ui
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import io.github.bielxdh3.telefs.R
+
+// The mockup's stroke icons, 24 units.
+private fun icon(path: String) = ImageVector.Builder("icon", 24.dp, 24.dp, 24f, 24f).addPath(
+    pathData = PathParser().parsePathString(path).toNodes(),
+    stroke = SolidColor(Color.Black),
+    strokeLineWidth = 1.5f,
+    strokeLineCap = StrokeCap.Round,
+    strokeLineJoin = StrokeJoin.Round,
+).build()
+
+object Icons {
+    val folder = icon("M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z")
+    val file = icon("M6.5 3.5h7l4.5 4.5v12.5h-11.5zM13.5 3.5v4.5h4.5")
+    val upload = icon("M12 16V4.5M7 9l5-5 5 5M5 19.5h14")
+    val back = icon("M19 12H5.5M11 6l-6 6 6 6")
+    val pause = icon("M9 6v12M15 6v12")
+    val play = icon("M8 5.5 18 12 8 18.5z")
+    val close = icon("M6.5 6.5l11 11M17.5 6.5l-11 11")
+    val sliders = icon("M4 8h9M17 8h3M4 16h3M11 16h9M13 8a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0")
+    val sort = icon("M12 5v14M7 14l5 5 5-5")
+}
+
+@Composable
+fun Logo() {
+    Box(
+        Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF0E0F14)),
+        contentAlignment = Alignment.Center,
+    ) {
+        // The launcher foreground keeps a safe zone around the mark; crop it to the 72 visible units.
+        Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.requiredSize(84.dp))
+    }
+}
+
+@Composable
+fun Title(text: String, modifier: Modifier = Modifier) =
+    Text(text, modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
+
+@Composable
+fun Section(text: String) = Text(
+    text,
+    Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 4.dp).semantics { heading() },
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    style = MaterialTheme.typography.labelMedium,
+)
+
+@Composable
+fun Note(text: String) = Text(
+    text,
+    Modifier.fillMaxWidth().padding(24.dp),
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+)
+
+@Composable
+fun MainButton(text: String, onClick: () -> Unit) =
+    Button(onClick, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp)) { Text(text) }
+
+@Composable
+fun LinkButton(text: String, onClick: () -> Unit) =
+    TextButton(onClick, Modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp)) { Text(text) }

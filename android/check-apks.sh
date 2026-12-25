@@ -29,7 +29,8 @@ for abi in armeabi-v7a arm64-v8a; do
   if "$tools/apksigner" verify "$apk" > /dev/null 2>&1; then fail "$abi: the APK is signed"; fi
 
   libs="$(unzip -Z1 "$apk" 'lib/*' | sort | tr '\n' ' ')"
-  [ "$libs" = "lib/$abi/libjnidispatch.so lib/$abi/libtelefs_android_bridge.so " ] \
+  # libandroidx.graphics.path.so comes with Compose.
+  [ "$libs" = "lib/$abi/libandroidx.graphics.path.so lib/$abi/libjnidispatch.so lib/$abi/libtelefs_android_bridge.so " ] \
     || fail "$abi: unexpected native libraries: $libs"
   grep -qa 'uniffi/telefs_android_bridge' <(unzip -p "$apk" 'classes*.dex') \
     || fail "$abi: the bindings are not in the DEX"

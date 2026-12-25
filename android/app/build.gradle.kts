@@ -1,5 +1,6 @@
 plugins {
     id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
 }
 
 // Written by CI before Gradle runs (.github/workflows/android.yml); never committed.
@@ -52,6 +53,10 @@ android {
         }
     }
 
+    buildFeatures {
+        compose = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -67,6 +72,10 @@ androidComponents {
 }
 
 dependencies {
+    // Kept to releases built for compileSdk 36 and readable by the Kotlin that AGP ships.
+    implementation(platform("androidx.compose:compose-bom:2025.12.00"))
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.activity:activity-compose:1.12.2")
     // For the @RequiresApi the generated bindings carry.
     implementation("androidx.annotation:annotation:1.11.0")
     implementation("net.java.dev.jna:jna:5.19.1@aar")
