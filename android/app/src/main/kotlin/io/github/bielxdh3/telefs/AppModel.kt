@@ -472,6 +472,10 @@ class AppModel(
     /** Nothing of a failed upload is on the drive, so it goes without asking. */
     fun removeUpload(id: Int) = cancel(listOfNotNull(failed(id)))
 
+    var onEmptyQueue: () -> Unit = {}
+
+    fun reconcile() {}
+
     /** Once a second: ages the QR code and looks at what the service has done. */
     fun tick() {
         if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
