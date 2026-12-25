@@ -8168,6 +8168,174 @@ async fn sync_cannot_be_turned_on_while_a_refused_unmount_has_stopped_the_drive(
     fx.agent.shutdown().await;
 }
 
+/// Regression: an unmount that was refused or did not finish has stopped the drive's background
+/// work, but the drive was still reported as mounted and healthy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_left_partly_unmounted_says_so_until_the_unmount_is_through() {
+    let fx = fixture(short_stop(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let unmount = || RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    assert!(!drive_info(&fx.agent).await.partly_unmounted);
+    fx.mounter
+        .set_unmount_delay("X:", Duration::from_millis(1500));
+    let mut events = fx.agent.subscribe();
+    fx.agent.handle(unmount()).await.expect_err("still held");
+
+    let told = next_drive(&mut events).await;
+    assert!(told.partly_unmounted, "{told:?}");
+    assert_eq!(told.state, DriveState::Mounted, "the mount is still live");
+    assert_eq!(told.mounted_at.as_deref(), Some("X:"));
+
+    fx.mounter.set_unmount_delay("X:", Duration::ZERO);
+    eventually("the unmount to finish", || async {
+        fx.agent.handle(unmount()).await.is_ok()
+    })
+    .await;
+    let done = drive_info(&fx.agent).await;
+    assert!(!done.partly_unmounted, "{done:?}");
+    assert_eq!(done.state, DriveState::Stopped);
+    mount(&fx.agent, &drive.id).await;
+    let back = drive_info(&fx.agent).await;
+    assert!(!back.partly_unmounted, "{back:?}");
+    assert_eq!(back.state, DriveState::Mounted);
+    fx.agent.shutdown().await;
+}
+
+/// Regression: an unmount blocked after the drive letter is gone (edits only in memory) has
+/// stopped the background work too, also when it is a sign-out that was refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmount_blocked_late_leaves_the_drive_reported_as_partly_unmounted() {
+    let fx = fixture_with_write_settings(
+        Timings {
+            tick: Duration::from_secs(3600),
+            ..short_stop()
+        },
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Late block", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.bin", &[7; 4096]).await;
+
+    let mut events = fx.agent.subscribe();
+    let refused = fx
+        .agent
+        .handle(RequestBody::AuthLogout)
+        .await
+        .expect_err("the uploads are still held");
+    assert!(refused.message.contains("only in memory"), "{refused:?}");
+
+    let told = next_drive(&mut events).await;
+    assert!(told.partly_unmounted, "{told:?}");
+    assert_eq!(told.state, DriveState::Error);
+    assert_eq!(told.mounted_at, None);
+    assert_eq!(told.last_error.as_deref(), Some(refused.message.as_str()));
+
+    release_uploads(&fx.transport);
+    eventually("the unmount to finish", || async {
+        fx.agent
+            .handle(RequestBody::Unmount {
+                drive: drive.id.clone(),
+            })
+            .await
+            .is_ok()
+    })
+    .await;
+    assert!(!drive_info(&fx.agent).await.partly_unmounted);
+    fx.agent.shutdown().await;
+}
+
+/// Regression: the drive kept saying its edits were not uploaded after the uploader left running by
+/// a refused unmount had sent them all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_partly_unmounted_drive_stops_saying_edits_are_waiting_once_they_are_uploaded() {
+    let fx = fixture_with_write_settings(
+        Timings {
+            tick: Duration::from_secs(3600),
+            ..short_stop()
+        },
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Late block", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.bin", &[7; 4096]).await;
+    let unmount = RequestBody::Unmount {
+        drive: drive.id.clone(),
+    };
+    let refused = fx
+        .agent
+        .handle(unmount)
+        .await
+        .expect_err("uploads are held");
+    let waiting = drive_info(&fx.agent).await;
+    assert_eq!(waiting.last_error, Some(refused.message));
+
+    release_uploads(&fx.transport);
+    eventually("the drive to say the uploads are through", || async {
+        drive_info(&fx.agent).await.last_error.as_deref()
+            == Some("Everything is uploaded. Unmount this drive again to finish.")
+    })
+    .await;
+    assert!(drive_info(&fx.agent).await.partly_unmounted);
+    fx.agent.shutdown().await;
+}
+
+/// Regression: a shutdown that cannot go through sends the drive's state, not only a notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_that_is_refused_sends_the_partly_unmounted_drive() {
+    let fx = fixture_with_write_settings(
+        Timings {
+            tick: Duration::from_secs(3600),
+            ..short_stop()
+        },
+        r#"{"write_mode":"save_ssd","write_buffer_mb":8}"#,
+    )
+    .await;
+    let drive = add(&fx.agent, "Late block", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    hold_uploads(&fx.transport);
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/a.bin", &[7; 4096]).await;
+
+    let mut events = fx.agent.subscribe();
+    let agent = fx.agent.clone();
+    let shutdown = tokio::spawn(async move { agent.shutdown().await });
+
+    let told = next_drive(&mut events).await;
+    assert!(told.partly_unmounted, "{told:?}");
+    assert_eq!(told.mounted_at, None);
+
+    release_uploads(&fx.transport);
+    shutdown.await.unwrap();
+}
+
+async fn drive_info(agent: &Ag) -> DriveInfo {
+    match ok(agent, RequestBody::ListDrives).await {
+        ResponseBody::Drives { mut drives } => drives.remove(0),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn next_drive(events: &mut tokio::sync::broadcast::Receiver<Event>) -> DriveInfo {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let Ok(Event::Drive(info)) = events.recv().await {
+                return info;
+            }
+        }
+    })
+    .await
+    .expect("the drive's state is sent")
+}
+
 /// The setting the window saves turns grouping on for drives mounted afterwards.
 #[tokio::test]
 async fn the_saved_setting_groups_small_files_from_the_next_mount() {
@@ -8720,6 +8888,7 @@ struct SharedDrive {
     channel: i64,
     mounter: FakeMounter,
     _other_pc: tempfile::TempDir,
+    second_paths: Paths,
 }
 
 impl SharedDrive {
@@ -8770,6 +8939,7 @@ impl SharedDrive {
             channel,
             mounter,
             _other_pc: other_pc,
+            second_paths: paths,
         }
     }
 
@@ -9083,5 +9253,164 @@ async fn a_folder_that_fails_does_not_stop_the_next_one() {
     })
     .await;
     assert_eq!(mirrored_folders(&fx, &drive.id).await, ["/Second"]);
+    fx.agent.shutdown().await;
+}
+
+/// B renames the adopted folder before reading A's copy of it: the rename is published on top.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_adopted_folder_renamed_on_the_second_pc_keeps_the_new_name_on_both() {
+    let check = Duration::from_millis(100);
+    let pcs = SharedDrive::new(check, check).await;
+    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
+    let channels = pcs.first.transport.calls("create_channel");
+    let phone = pcs.first.transport.seed_channel("Phone", "").channel.id;
+    eventually("the folder on both PCs", || async {
+        !SharedDrive::routes(&pcs.first.agent, &pcs.on_a)
+            .await
+            .is_empty()
+            && !SharedDrive::routes(&pcs.second, &pcs.on_b).await.is_empty()
+    })
+    .await;
+    pcs.b.rename("/Phone", "/Mobile", false).unwrap();
+    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
+    eventually("A's folder published", || async {
+        pcs.a.sync_pending().unwrap().is_empty()
+    })
+    .await;
+
+    pcs.assert_converge(phone, channels).await;
+    pcs.assert_one("Mobile", phone, channels).await;
+    pcs.shutdown().await;
+}
+
+/// Both PCs list the channels before either has made one for the folder sync gave them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_pcs_making_a_channel_for_one_folder_end_on_the_same_one() {
+    let check = Duration::from_millis(100);
+    let pcs = SharedDrive::new(check, check).await;
+    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.sync_on(&pcs.second, &pcs.on_b).await;
+    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
+    let transport = &pcs.first.transport;
+    let channels = transport.calls("create_channel");
+
+    transport.close_gate("create_channel");
+    pcs.a.mkdir("/Fotos").unwrap();
+    eventually("both PCs making a channel", || async {
+        transport.in_flight("create_channel") == 2
+    })
+    .await;
+    transport.open_gate("create_channel");
+
+    let mut made: Vec<i64> = Vec::new();
+    eventually("both PCs on the first channel", || async {
+        let a = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
+        let b = SharedDrive::routes(&pcs.second, &pcs.on_b).await;
+        let mut ids: Vec<i64> = transport
+            .owned_channels()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|info| info.title == "Fotos")
+            .map(|info| info.channel.id)
+            .collect();
+        ids.sort_unstable();
+        ids.first()
+            .is_some_and(|&first| a == [("/Fotos".to_owned(), first)] && a == b)
+    })
+    .await;
+    pcs.several_channel_checks().await;
+    for info in transport.owned_channels().await.unwrap() {
+        if info.title == "Fotos" {
+            made.push(info.channel.id);
+        }
+    }
+    // neither is deleted, and each PC can still read what was sent to either
+    assert_eq!(made.len(), 2);
+    assert_eq!(transport.calls("create_channel"), channels + 2);
+    for paths in [&pcs.first.paths, &pcs.second_paths] {
+        let record = &telefs_agent::drive::load_drives(&paths.drives_file()).unwrap()[0];
+        for id in &made {
+            assert!(
+                record.known_channels.iter().any(|known| known.id == *id),
+                "channel {id} is not readable"
+            );
+        }
+    }
+    pcs.shutdown().await;
+}
+
+async fn route_folder(fx: &Fx, drive: &str, folder: &str, chat_id: Option<i64>) {
+    let request = RequestBody::SetFolderChannel {
+        drive: drive.into(),
+        folder: folder.into(),
+        chat_id,
+    };
+    ok(&fx.agent, request).await;
+}
+
+/// Regression (review 5050867870): the route was read before asking Telegram about it, so a route
+/// the person removed meanwhile was put back.
+#[tokio::test]
+async fn a_route_removed_while_a_duplicate_channel_is_examined_stays_removed() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await.id;
+    mount(&fx.agent, &drive).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Fotos").unwrap(); // there before mirroring: no channel is made for it
+    mirroring(&fx, &drive, true).await;
+
+    let (listing, list) = fx.transport.pause_next_call("private_channels");
+    listing.notified().await;
+    let channel = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
+    let uid = volume.uid(volume.stat("/Fotos").unwrap().id).unwrap();
+    let about = format!("telefs-folder:v2:{channel}:{uid}");
+    let lower = fx.transport.seed_channel("Fotos", &about).channel.id;
+    let higher = fx.transport.seed_channel("Fotos", &about).channel.id;
+    route_folder(&fx, &drive, "/Fotos", Some(higher)).await;
+
+    let (first, answer_first) = fx.transport.pause_next_call("channel_about");
+    list.notify_one();
+    first.notified().await; // about the lower one
+    let (second, answer_second) = fx.transport.pause_next_call("channel_about");
+    answer_first.notify_one();
+    second.notified().await; // about the routed one
+    route_folder(&fx, &drive, "/Fotos", None).await;
+    let (next, resume) = fx.transport.pause_next_call("private_channels");
+    answer_second.notify_one();
+    next.notified().await; // that pass is over
+
+    assert!(mirrored_folders(&fx, &drive).await.is_empty());
+    let record = &telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0];
+    assert!(record.known_channels.iter().any(|known| known.id == lower));
+    resume.notify_one();
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_channel_chosen_while_a_folders_channel_is_made_is_kept() {
+    let (fx, drive, volume) = mirrored_drive().await;
+    let (created, release) = fx.transport.pause_next_create_channel();
+    volume.mkdir("/Fotos").unwrap();
+    created.notified().await;
+    let chosen = fx.transport.seed_channel("Chosen", "").channel.id;
+    route_folder(&fx, &drive, "/Fotos", Some(chosen)).await;
+    let (next, resume) = fx.transport.pause_next_call("private_channels");
+    release.notify_one();
+    next.notified().await; // that pass is over
+
+    let request = RequestBody::ListFolderChannels {
+        drive: drive.clone(),
+    };
+    let ResponseBody::FolderChannels { mappings, .. } = ok(&fx.agent, request).await else {
+        panic!("no folder channels");
+    };
+    let routes: Vec<_> = mappings.iter().map(|m| m.chat_id).collect();
+    assert_eq!(routes, [chosen]);
+    resume.notify_one();
     fx.agent.shutdown().await;
 }

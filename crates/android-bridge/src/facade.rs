@@ -5,8 +5,9 @@ use crate::runtime::{Cancellation, run};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use telefs_core::catalog::{Node, NodeId};
+use telefs_core::catalog::{Node, NodeId, NodeKind, ROOT_ID};
 use telefs_core::crypto::MasterKey;
+use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
 use telefs_core::volume::{Handle, Volume, VolumeConfig};
 use tokio_util::sync::CancellationToken;
@@ -17,7 +18,7 @@ pub const MAX_READ: u32 = 1 << 20;
 type Result<T> = std::result::Result<T, BridgeError>;
 
 pub struct Drive<S> {
-    volume: Volume<S>,
+    pub(crate) volume: Volume<S>,
 }
 
 impl<S: RemoteStorage> Drive<S> {
@@ -66,6 +67,39 @@ impl<S: RemoteStorage> Drive<S> {
         Ok(self.volume.delete_id(id)?)
     }
 
+    /// Delete a file, or a folder with everything in it, as Explorer does on the PC: one node at a
+    /// time, the contents before their folder, each as [`Drive::delete`] would (pending uploads are
+    /// cancelled, open files stop working). The first failure or a cancellation stops the walk:
+    /// what was already deleted stays deleted, and the rest stays where it was.
+    pub fn delete_tree(&self, id: NodeId, cancel: &Cancellation) -> Result<()> {
+        // The catalog refuses the root itself, but only after its contents were gone.
+        if id == ROOT_ID {
+            return Err(ErrorCode::InvalidMove.into());
+        }
+        let token = cancel.token();
+        // A stack, not recursion: the depth of a tree is the user's choice.
+        let mut pending = vec![(self.volume.stat_id(id)?, false)];
+        while let Some((node, emptied)) = pending.pop() {
+            if token.is_cancelled() {
+                return Err(ErrorCode::Cancelled.into());
+            }
+            let done = if node.kind == NodeKind::Dir && !emptied {
+                self.volume.list_id(node.id).map(|children| {
+                    pending.push((node, true));
+                    pending.extend(children.into_iter().rev().map(|child| (child, false)));
+                })
+            } else {
+                self.volume.delete_id(node.id)
+            };
+            match done {
+                // Somebody else removed it meanwhile.
+                Err(CoreError::NotFound) => {}
+                done => done?,
+            }
+        }
+        Ok(())
+    }
+
     pub fn open(&self, id: NodeId) -> Result<OpenFile<S>> {
         Ok(self.file(self.volume.open_id(id)?))
     }
@@ -84,7 +118,8 @@ impl<S: RemoteStorage> Drive<S> {
     }
 }
 
-/// An open file. It follows the file when it is renamed and closes itself when dropped.
+/// An open file. It follows the file when it is renamed. Only [`OpenFile::close`] says its content
+/// is complete: one dropped after writing without it is held as `unverified`.
 pub struct OpenFile<S: RemoteStorage> {
     volume: Volume<S>,
     handle: Handle,
@@ -151,7 +186,10 @@ impl<S: RemoteStorage> OpenFile<S> {
 
 impl<S: RemoteStorage> Drop for OpenFile<S> {
     fn drop(&mut self) {
-        // Nobody is left to tell: the data stays in the local queue either way.
-        let _ = self.close();
+        // Nobody said the content is complete (the app failed, or the collector released the
+        // object), so it must not be published as it stands. Nobody is left to tell.
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            let _ = self.volume.abandon(self.handle);
+        }
     }
 }

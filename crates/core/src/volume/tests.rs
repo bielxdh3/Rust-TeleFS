@@ -1384,3 +1384,51 @@ async fn publication_deferred_mid_write_does_not_stall_the_writer() {
     expected.extend(pattern(8192));
     assert_eq!(v.read(h, 0, 10240).await.unwrap(), expected);
 }
+
+#[test]
+fn a_new_file_and_its_incomplete_marker_are_committed_together() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    // stands for a crash, or a sync pass, between the two commits: the marker cannot be written
+    v.inner
+        .db
+        .tx(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER no_marker BEFORE UPDATE OF content_lost ON nodes
+                 BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(v.create("/new.bin").is_err());
+    assert!(
+        v.list("/").unwrap().is_empty(),
+        "an unmarked empty file was left visible"
+    );
+}
+
+/// Regression (review 5050867866): the marker was cleared after the version was published, and a
+/// failure of that second write deleted the published file.
+#[tokio::test]
+async fn an_imported_file_loses_its_marker_in_the_publishing_transaction() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    // stands for the disk failing right after the publication: the marker of a published file
+    // can no longer be written
+    v.inner
+        .db
+        .tx(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER late_marker BEFORE UPDATE OF content_lost ON nodes
+                 WHEN OLD.version > 0 BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let src = fx.dir.path().join("source.bin");
+    std::fs::write(&src, b"content").unwrap();
+    v.import_file(&src, "/new.bin", &ImportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(v.list("/").unwrap().len(), 1);
+}

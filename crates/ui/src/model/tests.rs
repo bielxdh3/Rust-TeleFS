@@ -55,6 +55,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         last_snapshot_at_ms: None,
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
+        partly_unmounted: false,
     }
 }
 
@@ -1246,6 +1247,56 @@ fn agent_notice_templates_are_localized_before_they_reach_toasts() {
             message: message.into(),
         });
         assert_eq!(r.toast_texts()[0].1, expected, "{message}");
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+#[test]
+fn agent_messages_that_carry_a_value_are_translated() {
+    crate::i18n::set_lang(crate::i18n::Lang::PtBr);
+    for (message, expected) in [
+        (
+            "mount failed: the mount folder D:\\a is not empty; choose an empty folder",
+            "Falha ao montar: a pasta de montagem D:\\a não está vazia; escolha uma pasta vazia",
+        ),
+        (
+            "mount failed: the mount point D:\\a is a file, not a folder",
+            "Falha ao montar: o ponto de montagem D:\\a é um arquivo, não uma pasta",
+        ),
+        (
+            "mount failed: cannot inspect the mount folder D:\\a: denied",
+            "Falha ao montar: não foi possível examinar a pasta de montagem D:\\a: denied",
+        ),
+        (
+            "catalog restore needs recovery before mounting: disk full",
+            "A restauração do catálogo precisa ser recuperada antes de montar: disk full",
+        ),
+        (
+            "could not install the remote catalog: disk full",
+            "Não foi possível instalar o catálogo remoto: disk full",
+        ),
+        (
+            "could not install the restored catalog (the current one is kept): disk full",
+            "Não foi possível instalar o catálogo restaurado (o atual foi mantido): disk full",
+        ),
+        (
+            "Could not refresh imported chat Fotos",
+            "Não foi possível atualizar a conversa importada Fotos",
+        ),
+        (
+            "a drive is still unmounting; retry shutdown after it finishes",
+            "Um drive ainda está sendo desmontado; tente encerrar novamente depois que terminar",
+        ),
+        (
+            "a drive is still unmounting; retry sign-out after it finishes",
+            "Um drive ainda está sendo desmontado; tente sair da conta de novo quando terminar",
+        ),
+        (
+            "could not delete the local files of the removed drive: denied",
+            "Não foi possível apagar os arquivos locais do drive removido: denied",
+        ),
+    ] {
+        assert_eq!(super::localized_message(message), expected, "{message}");
     }
     crate::i18n::set_lang(crate::i18n::Lang::EnUs);
 }
@@ -2590,7 +2641,7 @@ fn the_freed_space_toast_follows_the_selected_language() {
     );
     let text = r.toast_texts().last().unwrap().1.clone();
     crate::i18n::set_lang(crate::i18n::Lang::EnUs);
-    assert_eq!(text, "Liberado 1.5 KB");
+    assert_eq!(text, "Liberado 1,5 KB");
 }
 
 fn synced(on: bool) -> Event {
@@ -2685,4 +2736,68 @@ fn the_unmounted_for_restore_toast_is_translated() {
         text,
         "Drive d1 está desmontado. Confira os detalhes da restauração para continuar."
     );
+}
+
+/// Nothing sends transfer or drive events for a partly unmounted drive, while its uploads go on.
+#[test]
+fn a_partly_unmounted_drive_is_asked_about_every_second() {
+    for (partly, asked) in [(true, true), (false, false)] {
+        let mut d = drive("d1", DriveState::Mounted);
+        d.partly_unmounted = partly;
+        let mut r = Rig::logged_in(vec![d]);
+        r.take_sent();
+        r.advance(1.0);
+        let sent = r.take_sent();
+        assert_eq!(
+            sent.iter()
+                .any(|b| matches!(b, RequestBody::Transfers { drive: None })),
+            asked,
+            "{sent:?}"
+        );
+        assert_eq!(
+            sent.iter().any(|b| matches!(b, RequestBody::ListDrives)),
+            asked,
+            "{sent:?}"
+        );
+    }
+}
+
+#[test]
+fn the_tray_offers_to_unmount_a_partly_unmounted_drive_again() {
+    let mut partly = drive("d1", DriveState::Error);
+    partly.partly_unmounted = true;
+    let r = Rig::logged_in(vec![partly]);
+    let menu = r.m().tray_menu();
+    assert!(
+        menu.iter()
+            .any(|e| e.command == TrayCommand::Unmount("d1".into())),
+        "{menu:?}"
+    );
+    assert!(
+        !menu
+            .iter()
+            .any(|e| e.command == TrayCommand::Mount("d1".into())),
+        "{menu:?}"
+    );
+}
+
+/// The agent still calls it mounted while the letter is there, but nothing syncs any more.
+#[test]
+fn a_partly_unmounted_drive_is_not_shown_as_mounted_or_up_to_date() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.event(Event::Sync(telefs_ipc::protocol::SyncStatus {
+        drive: "d1".into(),
+        on: true,
+        remote_check_succeeded: true,
+        pending: 0,
+        conflicts: 0,
+        devices: Vec::new(),
+    }));
+    assert!(r.m().sync.contains_key("d1"));
+    let mut partly = drive("d1", DriveState::Mounted);
+    partly.partly_unmounted = true;
+    r.event(Event::Drive(partly));
+    assert_eq!(r.m().drive("d1").unwrap().state, DriveState::Error);
+    assert_eq!(r.m().drive_counts(), (0, 1));
+    assert!(!r.m().sync.contains_key("d1"));
 }
