@@ -77,6 +77,7 @@ object SmokeRun {
                 check(login.state() == LoginState.CodeSent) { "after requestCode" }
                 val state = login.submitCode("24680", cancel)
                 check(state == LoginState.PasswordRequired("smoke")) { "submitCode: $state" }
+                check("smoke" !in state.toString()) { "the 2FA hint is printed" }
                 login.submitPassword("made-up", cancel)
                 check(login.state() == LoginState.LoggedIn) { "after submitPassword" }
             }

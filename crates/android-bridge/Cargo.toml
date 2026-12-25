@@ -28,6 +28,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 uniffi = "=0.33.0"
+zeroize.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

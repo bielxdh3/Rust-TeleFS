@@ -19,7 +19,8 @@ pub const MAX_DC_MIGRATIONS: u32 = 3;
 /// Bound the first network request the agent makes before it can mount saved drives.
 const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// `Debug` hides the QR URL: it carries a login token.
+/// `Debug` hides the QR URL, which carries a login token, and the 2FA hint, which the user wrote
+/// about their password.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthState {
     LoggedOut,
@@ -43,7 +44,7 @@ impl std::fmt::Debug for AuthState {
                 write!(f, "QrPending {{ url: <redacted>, expires: {expires} }}")
             }
             Self::CodeSent => f.write_str("CodeSent"),
-            Self::PasswordRequired { hint } => write!(f, "PasswordRequired {{ hint: {hint:?} }}"),
+            Self::PasswordRequired { .. } => f.write_str("PasswordRequired { hint: <redacted> }"),
             Self::LoggedIn => f.write_str("LoggedIn"),
         }
     }

@@ -284,8 +284,10 @@ impl OpenFile {
     }
 }
 
-/// Where the sign-in stands. It carries nothing secret, so the app may log it.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+/// Where the sign-in stands. The 2FA `hint` is text the user wrote about their password: show it,
+/// never log it. `Debug`, and with it Kotlin's `toString`, leaves it out; the field itself does not.
+#[derive(Clone, PartialEq, Eq, uniffi::Enum)]
+#[uniffi::export(Debug)]
 pub enum LoginState {
     LoggedOut,
     /// Show [`Login::qr_url`] as a QR code until `expires_at` (unix seconds).
@@ -297,6 +299,20 @@ pub enum LoginState {
         hint: Option<String>,
     },
     LoggedIn,
+}
+
+impl std::fmt::Debug for LoginState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoggedOut => f.write_str("LoggedOut"),
+            Self::QrPending { expires_at } => {
+                write!(f, "QrPending {{ expires_at: {expires_at} }}")
+            }
+            Self::CodeSent => f.write_str("CodeSent"),
+            Self::PasswordRequired { .. } => f.write_str("PasswordRequired { hint: <redacted> }"),
+            Self::LoggedIn => f.write_str("LoggedIn"),
+        }
+    }
 }
 
 impl From<AuthState> for LoginState {

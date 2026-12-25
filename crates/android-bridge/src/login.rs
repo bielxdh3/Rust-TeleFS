@@ -4,6 +4,10 @@
 //! kept is the caller's [`SecretStore`].
 //!
 //! As on the PC, steps run one at a time and a new one first stops a QR code that is waiting.
+//!
+//! The phone number, code and password are zeroed when the step that got them ends. That covers
+//! only the `String` this crate is handed: not the Kotlin `String`, not the buffer UniFFI carries
+//! it across in, and not what the Telegram client copies from it.
 
 use crate::error::BridgeError;
 use crate::runtime::{Cancellation, run};
@@ -14,6 +18,7 @@ use telefs_telegram::secrets::{ApiCreds, SecretStore};
 use telefs_telegram::transport::Transport;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, BridgeError>;
 
@@ -54,18 +59,21 @@ impl<T: Transport> Login<T> {
     }
 
     pub async fn request_code(&self, phone: String, cancel: &Cancellation) -> Result<()> {
+        let phone = Zeroizing::new(phone);
         let auth = self.auth.clone();
         self.step(cancel, async move { auth.request_code(&phone).await })
             .await
     }
 
     pub async fn submit_code(&self, code: String, cancel: &Cancellation) -> Result<AuthState> {
+        let code = Zeroizing::new(code);
         let auth = self.auth.clone();
         self.step(cancel, async move { auth.submit_code(&code).await })
             .await
     }
 
     pub async fn submit_password(&self, password: String, cancel: &Cancellation) -> Result<()> {
+        let password = Zeroizing::new(password);
         let auth = self.auth.clone();
         self.step(cancel, async move { auth.submit_password(&password).await })
             .await
