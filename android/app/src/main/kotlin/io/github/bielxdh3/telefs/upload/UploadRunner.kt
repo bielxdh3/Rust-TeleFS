@@ -19,6 +19,7 @@ class UploadRunner(
     private val scope: CoroutineScope,
     private val screen: Screen,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    private val tick: suspend (Long) -> Unit = { delay(it) },
 ) {
     interface Screen {
         fun update(notice: Notice)
@@ -73,7 +74,7 @@ class UploadRunner(
     private suspend fun send(loop: UploadLoop) {
         val ticker = scope.launch {
             while (true) {
-                delay(1_000)
+                tick(1_000)
                 show(null)
             }
         }

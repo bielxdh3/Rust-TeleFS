@@ -6,6 +6,9 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import uniffi.telefs_android_bridge.UploadState
 
@@ -132,6 +135,8 @@ class AppModel(
     private val repository: FakeRepository = FakeRepository(),
     private val executor: UploadExecutor = FakeUploadExecutor { delay(it) },
     private val onOffline: (Boolean) -> Unit = {},
+    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined),
+    private val io: CoroutineDispatcher = Dispatchers.Unconfined,
 ) {
     var state = AppState()
         private set
