@@ -160,6 +160,9 @@ fn an_export_does_not_query_the_catalog_on_the_callers_thread() {
     let drive = Drive::wrap(facade::Drive::new(volume.clone()));
     let handle = volume.create("/a").unwrap();
     let id = volume.stat("/a").unwrap().id;
+    // A file still being created has nothing to export yet.
+    volume.close(handle).unwrap();
+    let handle = volume.open_id(id).unwrap();
 
     // Another writer holds the database, so a write of the volume waits with its connection.
     // It is one statement: SQLite waits for those, and not for a transaction that read first.
