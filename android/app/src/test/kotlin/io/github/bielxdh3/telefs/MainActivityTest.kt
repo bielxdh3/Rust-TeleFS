@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -16,9 +17,12 @@ import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import io.github.bielxdh3.telefs.upload.UploadExecutor
 import io.github.bielxdh3.telefs.upload.UploadHost
 import io.github.bielxdh3.telefs.upload.UploadService
+import java.io.File
+import java.time.Duration
 import kotlinx.coroutines.Dispatchers
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Rule
@@ -29,6 +33,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 /** What the activity does with the queue and the service. */
 @RunWith(RobolectricTestRunner::class)
@@ -128,6 +133,27 @@ class MainActivityTest {
 
         assertNull(shadowOf(activity).lastRequestedPermission)
         assertEquals(service, startedService())
+    }
+
+    // The share sheet names the file: a copy that is ready after the app locked must not open it.
+    @Test
+    fun aCopyReadyWhileLockedIsNotShared() {
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setIsDeviceSecure(true)
+        val activity = open()
+        val lock = ViewModelProvider(activity)[AppViewModel::class.java].lock(activity)
+        lock.set(true)
+        lock.stopped()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(LOCK_AFTER_MS))
+        lock.started()
+        val copy = File(app.cacheDir, "shared/one/secret.txt")
+        copy.parentFile!!.mkdirs()
+        copy.writeText("x")
+
+        // No idle before this: the lock screen's system prompt has no Robolectric stand-in.
+        ViewModelProvider(activity)[AppViewModel::class.java].model.onShareReady(copy)
+
+        assertNull(shadowOf(activity).nextStartedActivity)
+        assertFalse(copy.exists())
     }
 
     @Test
