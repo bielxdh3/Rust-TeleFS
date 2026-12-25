@@ -67,7 +67,9 @@ fun App(model: AppModel, state: AppState) {
                     prefs.edit().putString(MainActivity.THEME, it).apply()
                 }
                 Screen.Drives -> Box(Modifier.safeDrawingPadding()) { DrivesScreen(model, state) }
-                else -> Box(Modifier.safeDrawingPadding()) { SignInScreen(model, state) }
+                else -> Box(Modifier.safeDrawingPadding()) {
+                    if (state.connectionFailed) ConnectionError(model) else SignInScreen(model, state)
+                }
             }
         }
     }
@@ -109,7 +111,7 @@ private fun Main(model: AppModel, state: AppState, theme: String, onTheme: (Stri
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (state.tab) {
-                Tab.Files -> FilesScreen(model, state)
+                Tab.Files -> if (state.file != null) FileScreen(model, state) else FilesScreen(model, state)
                 Tab.Uploads -> UploadsScreen(model, state)
                 Tab.Settings -> SettingsScreen(model, state, theme, onTheme)
             }

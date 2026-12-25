@@ -1,16 +1,24 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
@@ -54,6 +62,9 @@ object Icons {
     val sliders = icon("M4 8h9M17 8h3M4 16h3M11 16h9M13 8a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0")
     val search = icon("M4.5 10.5a6 6 0 1 0 12 0a6 6 0 1 0-12 0M15 15l5 5")
     val sort = icon("M12 5v14M7 14l5 5 5-5")
+    val download = icon("M12 4v11.5M7 11l5 5 5-5M5 19.5h14")
+    val share = icon("M15 5.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M4 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M15 18.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M8.7 10.7l6.6-3.9M8.7 13.3l6.6 3.9")
+    val trash = icon("M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13")
 }
 
 @Composable
@@ -91,8 +102,8 @@ fun Note(text: String, icon: ImageVector) = Column(
 }
 
 @Composable
-fun MainButton(text: String, onClick: () -> Unit) =
-    Button(onClick, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp)) { Text(text) }
+fun MainButton(text: String, onClick: () -> Unit, enabled: Boolean = true) =
+    Button(onClick, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled, shape = RoundedCornerShape(8.dp)) { Text(text) }
 
 @Composable
 fun LinkButton(text: String, onClick: () -> Unit) =
@@ -102,4 +113,33 @@ fun LinkButton(text: String, onClick: () -> Unit) =
         shape = RoundedCornerShape(8.dp),
         // No side inset, so the text lines up with the fields and headings.
         contentPadding = PaddingValues(vertical = 8.dp),
+    ) { Text(text) }
+
+/** A centred state that fills its space: icon, sentence, detail and one action. */
+@Composable
+fun Problem(icon: ImageVector, title: String, detail: String? = null, action: (@Composable () -> Unit)? = null) = Column(
+    Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+) {
+    Icon(icon, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(
+        title,
+        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        textAlign = TextAlign.Center,
+        style = MaterialTheme.typography.titleLarge,
+    )
+    if (detail != null) Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+    action?.invoke()
+}
+
+/** A destructive or secondary action. */
+@Composable
+fun OutlineButton(text: String, onClick: () -> Unit, color: Color = MaterialTheme.colorScheme.onSurface) =
+    OutlinedButton(
+        onClick,
+        Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, if (color == MaterialTheme.colorScheme.error) color else MaterialTheme.colorScheme.outline),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = color),
     ) { Text(text) }

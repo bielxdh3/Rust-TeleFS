@@ -4,7 +4,7 @@ import java.time.LocalDate
 
 /** Invented data held in memory, standing in for the Telegram bridge. */
 class FakeRepository(
-    val drives: List<Drive> = listOf(Drive(1, "TeleFS"), Drive(2, "TeleFS - Trabalho")),
+    val drives: List<Drive> = listOf(Drive(1, "TeleFS"), Drive(2, "TeleFS - Trabalho", encrypted = true)),
 ) {
     val entries: List<Entry> = listOf(
         folder(1, "Fotos", null),
@@ -29,5 +29,8 @@ class FakeRepository(
     companion object {
         /** The only sign-in code the fake accepts. */
         const val CODE = "12345"
+
+        /** The password of the fake encrypted drive. */
+        const val DRIVE_PASSWORD = "demo"
     }
 }
