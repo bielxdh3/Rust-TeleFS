@@ -42,6 +42,22 @@ class AppModelTest {
     }
 
     @Test
+    fun typingClearsTheSignInError() {
+        model.usePhone()
+        model.sendCode("")
+        model.editing()
+        assertNull(state.error)
+    }
+
+    // Portuguese puts zero in the "one" plural class, which read "0 item".
+    @Test
+    fun noItemsAreCountedInThePlural() {
+        assertEquals(2, itemsQuantity(0))
+        assertEquals(1, itemsQuantity(1))
+        assertEquals(7, itemsQuantity(7))
+    }
+
+    @Test
     fun backWalksTheSignInStepsAndStopsAtTheFirst() {
         model.usePhone()
         model.sendCode("11987654321")

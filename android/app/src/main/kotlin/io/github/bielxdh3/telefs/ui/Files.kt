@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
@@ -39,6 +40,7 @@ import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.Entry
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.formatSize
+import io.github.bielxdh3.telefs.itemsQuantity
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
@@ -132,7 +134,7 @@ fun FilesScreen(model: AppModel, state: AppState) {
             items(entries, key = Entry::id) { entry ->
                 if (entry.isFolder) {
                     val count = state.entries.count { it.parent == entry.id }
-                    ListRow(Icons.folder, entry.name, pluralStringResource(R.plurals.items, count, count), { model.open(entry.id) })
+                    ListRow(Icons.folder, entry.name, pluralStringResource(R.plurals.items, itemsQuantity(count), count), { model.open(entry.id) })
                 } else {
                     var detail = "${formatSize(entry.size, locale)} · ${date.format(entry.modified)}"
                     if (state.offline) {
@@ -160,6 +162,7 @@ fun FilesScreen(model: AppModel, state: AppState) {
                     model.select(io.github.bielxdh3.telefs.Tab.Uploads)
                 },
                 Modifier.heightIn(min = 48.dp),
+                shape = RoundedCornerShape(8.dp),
             ) {
                 Icon(Icons.upload, null)
                 Spacer(Modifier.width(8.dp))

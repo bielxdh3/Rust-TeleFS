@@ -99,6 +99,11 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
 
     private fun fail(error: SignInError) = set(state.copy(error = error))
 
+    /** A field changed, so what was said about its old value no longer applies. */
+    fun editing() {
+        if (state.error != null) set(state.copy(error = null))
+    }
+
     fun usePhone() = show(Screen.Phone)
 
     fun useQr() = show(Screen.Qr)
@@ -204,6 +209,9 @@ class AppModel(private val repository: FakeRepository = FakeRepository()) {
         }
     }
 }
+
+/** The plural quantity for a folder's item count: zero reads as many. */
+fun itemsQuantity(count: Int) = if (count == 0) 2 else count
 
 fun formatSize(bytes: Long, locale: Locale): String {
     val kb = bytes / 1024.0

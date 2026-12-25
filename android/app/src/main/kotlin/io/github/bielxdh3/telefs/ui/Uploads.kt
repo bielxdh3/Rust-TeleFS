@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -82,6 +83,7 @@ fun UploadsScreen(model: AppModel, state: AppState) {
     state.cancelling?.let { upload ->
         AlertDialog(
             onDismissRequest = model::keepUpload,
+            shape = RoundedCornerShape(16.dp),
             title = { Text(stringResource(R.string.cancel_title)) },
             text = { Text(stringResource(R.string.cancel_text, upload.name)) },
             confirmButton = {
@@ -137,7 +139,12 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
 
 @Composable
 private fun Action(icon: ImageVector, text: String, onClick: () -> Unit) =
-    OutlinedButton(onClick, Modifier.heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp)) {
+    OutlinedButton(
+        onClick,
+        Modifier.heightIn(min = 48.dp),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    ) {
         Icon(icon, null, Modifier.padding(end = 8.dp))
         Text(text)
     }

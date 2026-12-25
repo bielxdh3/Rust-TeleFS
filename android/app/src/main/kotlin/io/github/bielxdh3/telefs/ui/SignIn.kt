@@ -161,7 +161,11 @@ private fun Phone(model: AppModel, state: AppState) {
             )
         }
     }
-    Field(number, { number = it }, R.string.phone_label, state.error, KeyboardType.Phone, send, prefix = COUNTRIES[country].second)
+    val type = { value: String ->
+        number = value
+        model.editing()
+    }
+    Field(number, type, R.string.phone_label, state.error, KeyboardType.Phone, send, prefix = COUNTRIES[country].second)
     MainButton(stringResource(R.string.send_code), send)
     LinkButton(stringResource(R.string.use_qr), model::useQr)
 }
@@ -171,7 +175,11 @@ private fun Code(model: AppModel, state: AppState) {
     var code by rememberSaveable { mutableStateOf("") }
     val send = { model.submitCode(code) }
     Heading(R.string.code_title, R.string.code_text)
-    Field(code, { code = it.filter(Char::isDigit).take(5) }, R.string.code_label, state.error, KeyboardType.Number, send)
+    val type = { value: String ->
+        code = value.filter(Char::isDigit).take(5)
+        model.editing()
+    }
+    Field(code, type, R.string.code_label, state.error, KeyboardType.Number, send)
     MainButton(stringResource(R.string.sign_in), send)
     LinkButton(stringResource(R.string.change_number), model::usePhone)
     Fine(stringResource(R.string.demo_code, FakeRepository.CODE))
@@ -184,7 +192,11 @@ private fun Password(model: AppModel, state: AppState) {
     val send = { model.submitPassword(password) }
     Heading(R.string.password_title, R.string.password_text)
     Field(
-        password, { password = it }, R.string.password_label, state.error, KeyboardType.Password, send,
+        password,
+        {
+            password = it
+            model.editing()
+        }, R.string.password_label, state.error, KeyboardType.Password, send,
         transformation = PasswordVisualTransformation(),
     )
     MainButton(stringResource(R.string.sign_in), send)
