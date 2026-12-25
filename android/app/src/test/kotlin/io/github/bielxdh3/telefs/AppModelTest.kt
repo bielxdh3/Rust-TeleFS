@@ -237,7 +237,7 @@ class AppModelTest {
         model.confirmCancel()
 
         assertNull(state.cancelled)
-        assertEquals(UploadStatus.Done, upload().status)
+        assertEquals(UploadStatus.Done, state.uploads.single().status)
         model.sendAgain()
         assertEquals(1, fake.uploads().size)
     }
