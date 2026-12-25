@@ -1,21 +1,30 @@
 package io.github.bielxdh3.telefs
 
+import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.telefs_android_bridge.UploadState
 
 private const val MB = 1024L * 1024
 
 class AppModelTest {
-    private val model = AppModel()
+    private val fake = FakeUploadExecutor {}
+    private val model = AppModel(executor = fake)
     private val state get() = model.state
 
     private fun signIn() {
         model.qrScanned()
         model.openDrive(state.drives.first().id)
+    }
+
+    /** A second of the service's sending, then the screen's look at it. */
+    private fun second() {
+        fake.step()
+        model.tick()
     }
 
     private fun upload() = state.uploads.first { it.status != UploadStatus.Done }
@@ -109,18 +118,18 @@ class AppModelTest {
     fun anUploadAdvancesOnlyWhileConnectedAndNotPaused() {
         signIn()
         model.addUpload()
-        model.tick()
+        second()
         val sent = upload().sent
         assertTrue(sent > 0)
         model.togglePause(upload().id)
-        model.tick()
+        second()
         assertEquals(sent, upload().sent)
         model.togglePause(upload().id)
         model.setOffline(true)
         model.tick()
         assertEquals(sent, upload().sent)
         model.setOffline(false)
-        model.tick()
+        second()
         assertTrue(upload().sent > sent)
     }
 
@@ -149,7 +158,7 @@ class AppModelTest {
         model.addUpload()
         val id = upload().id
         model.askCancel(id)
-        repeat(1000) { model.tick() }
+        repeat(1000) { second() }
         assertNull(state.cancelling)
         assertEquals(UploadStatus.Done, state.uploads.single().status)
         assertEquals(before + 1, state.visible().size)
@@ -161,9 +170,9 @@ class AppModelTest {
     fun theTimeLeftWaitsForFiveSecondsOfSample() {
         signIn()
         model.addUpload()
-        repeat(4) { model.tick() }
+        repeat(4) { second() }
         assertNull(upload().secondsLeft())
-        model.tick()
+        second()
         assertTrue(upload().secondsLeft()!! > 0)
     }
 
@@ -192,5 +201,67 @@ class AppModelTest {
         assertEquals("4.1 MB", formatSize(4300000, Locale.US))
         assertEquals("4,1 MB", formatSize(4300000, Locale.forLanguageTag("pt-BR")))
         assertEquals("3.2 GB", formatSize(3276 * MB, Locale.US))
+    }
+
+    @Test
+    fun theScreenShowsWhatTheExecutorHolds() {
+        signIn()
+        fake.add("a.mp4", 100)
+        model.tick()
+        assertEquals(listOf("a.mp4"), state.uploads.map { it.name })
+        // As the notification's buttons do.
+        fake.pauseAll()
+        model.tick()
+        assertEquals(UploadStatus.Paused, upload().status)
+        fake.resumeAll()
+        model.tick()
+        assertEquals(UploadStatus.Queued, upload().status)
+    }
+
+    @Test
+    fun theScreensButtonsActOnTheExecutor() {
+        signIn()
+        model.addUpload()
+        model.addUpload()
+        val (first, second) = state.uploads.map { it.id }
+        model.togglePause(second)
+        assertEquals(listOf(UploadState.QUEUED, UploadState.PAUSED), fake.uploads().map { it.state })
+        model.togglePause(second)
+        assertEquals(listOf(UploadState.QUEUED, UploadState.QUEUED), fake.uploads().map { it.state })
+        model.askCancel(first)
+        model.confirmCancel()
+        assertEquals(listOf(second), fake.uploads().map { it.id.toInt() })
+        model.signOut()
+        assertTrue(fake.uploads().isEmpty())
+    }
+
+    @Test
+    fun aFailedUploadCanBeTriedAgainFromTheScreen() {
+        signIn()
+        model.addUpload()
+        fake.fail(fake.uploads().single().id)
+        model.tick()
+        assertEquals(UploadStatus.Failed, upload().status)
+        model.togglePause(upload().id)
+        assertEquals(UploadStatus.Queued, upload().status)
+    }
+
+    @Test
+    fun theServiceIsAskedForAfterEveryChangeFromTheScreen() {
+        val asked = mutableListOf<Boolean>()
+        model.onUploadAction = { asked += it }
+        signIn()
+        model.signOut()
+        assertTrue(asked.isEmpty())
+        signIn()
+        model.addUpload()
+        model.togglePause(upload().id)
+        model.togglePause(upload().id)
+        model.setOffline(true)
+        model.setOffline(false)
+        model.askCancel(upload().id)
+        model.confirmCancel()
+        // True only for a new upload, which is when the notification permission is asked for.
+        assertEquals(listOf(true, false, false, false, false), asked)
     }
 }
