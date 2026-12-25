@@ -4,10 +4,12 @@ import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
 import io.github.bielxdh3.telefs.upload.Phase
 import io.github.bielxdh3.telefs.upload.UploadExecutor
 import io.github.bielxdh3.telefs.upload.notice
+import java.io.File
 import java.time.LocalDate
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -29,7 +31,7 @@ data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
 
-enum class FileNote { Shared, Downloaded, SaveFailed, ShareFailed }
+enum class FileNote { Downloaded, SaveFailed, ShareFailed }
 
 /** How long the sign-in QR code lasts, in seconds. */
 const val QR_SECONDS = 60
@@ -144,6 +146,8 @@ class AppModel(
     private val onOffline: (Boolean) -> Unit = {},
     private val scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined),
     private val io: CoroutineDispatcher = Dispatchers.Unconfined,
+    /** Copying a file takes long: not on [io], where the queue would wait for it. */
+    private val copies: CoroutineDispatcher = Dispatchers.Unconfined,
 ) {
     var state = AppState()
         private set
@@ -285,24 +289,65 @@ class AppModel(
 
     fun openFile(id: Int) = set(state.copy(fileId = id, fileNote = null))
 
-    fun share() = set(state.copy(fileNote = FileNote.Shared))
-
     /** Asks the system where to save this file. */
     var onSave: (Entry) -> Unit = {}
 
+    /** Asks for a copy of this file to share. */
+    var onShare: (Entry) -> Unit = {}
+
     /** The copy to share is ready. */
-    var onShareReady: (java.io.File) -> Unit = {}
+    var onShareReady: (File) -> Unit = {}
 
     var onSignOut: () -> Unit = {}
 
-    fun saving(id: Int, write: suspend () -> Unit) {}
+    private var preparingShare = false
 
-    /** Keeps the open file on the phone; there is nothing to fetch while offline. */
+    /** Null while there is nothing to fetch the open file from. */
+    private fun reachable() = state.file?.takeIf { it.onPhone || !state.offline }
+
     fun download() {
-        val id = state.file?.id ?: return
-        if (state.offline) return
-        val entries = state.entries.map { if (it.id == id) it.copy(onPhone = true) else it }
-        set(state.copy(entries = entries, fileNote = FileNote.Downloaded))
+        val file = reachable()?.takeUnless { state.offline } ?: return
+        set(state.copy(fileNote = null))
+        onSave(file)
+    }
+
+    /** Fills the place picked for file [id]; [write] leaves nothing behind when it throws. */
+    fun saving(id: Int, write: suspend () -> Unit) {
+        scope.launch {
+            val saved = attempt { write() }.isSuccess
+            val entries = state.entries.map { if (saved && it.id == id) it.copy(onPhone = true) else it }
+            val note = if (saved) FileNote.Downloaded else FileNote.SaveFailed
+            set(state.copy(entries = entries, fileNote = if (state.fileId == id) note else state.fileNote))
+        }
+    }
+
+    fun share() {
+        val file = reachable() ?: return
+        if (preparingShare) return
+        set(state.copy(fileNote = null))
+        onShare(file)
+    }
+
+    /** [copy] makes the file to hand out. It is dropped if its screen was left meanwhile. */
+    fun sharing(file: Entry, copy: suspend () -> File) {
+        preparingShare = true
+        scope.launch {
+            val made = attempt { copy() }
+            preparingShare = false
+            if (state.fileId != file.id) {
+                made.getOrNull()?.parentFile?.deleteRecursively()
+                return@launch
+            }
+            made.fold({ onShareReady(it) }, { set(state.copy(fileNote = FileNote.ShareFailed)) })
+        }
+    }
+
+    private suspend fun <T> attempt(work: suspend () -> T): Result<T> = try {
+        Result.success(withContext(copies) { work() })
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        Result.failure(failure)
     }
 
     fun setCatalogError(failing: Boolean) = set(state.copy(catalogError = failing))
@@ -339,6 +384,7 @@ class AppModel(
     fun signOut() {
         place = null
         set(AppState(offline = state.offline))
+        onSignOut()
         cancelJobs { true }
     }
 

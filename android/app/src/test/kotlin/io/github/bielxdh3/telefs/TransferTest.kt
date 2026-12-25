@@ -149,11 +149,15 @@ class TransferTest {
 
     @Test
     fun aDownloadStillLandsAfterTheScreenIsRecreated() {
-        val request = askToSave()
+        model.download()
+        idle()
+        val code = shadowOf(activity).nextStartedActivityForResult?.requestCode
         controller.recreate()
         idle()
 
-        answer(request, Activity.RESULT_OK)
+        // The new activity has no record of the request in Robolectric: answer by its code.
+        activity.activityResultRegistry.dispatchResult(code!!, Activity.RESULT_OK, Intent().setData(document))
+        idle()
 
         assertEquals(String(bytes), documents.file.readText())
     }
