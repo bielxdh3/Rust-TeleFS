@@ -138,7 +138,7 @@ fun DrivesScreen(model: AppModel, state: AppState) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
         Row(Modifier.padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (state.switchingFrom != null) {
-                IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
+                IconButton({ model.back() }, Modifier.size(48.dp)) { Icon(Icons.back, stringResource(R.string.back)) }
             }
             Title(stringResource(R.string.drives_title), Modifier.padding(horizontal = 12.dp, vertical = 16.dp))
         }
