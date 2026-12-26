@@ -3385,11 +3385,8 @@ async fn a_head_fork_after_pin_keeps_its_snapshot_parts_protected() {
 
     let (pinned, release) = fx.transport.pause_next_call("pin_message");
     let (agent, id) = (fx.agent.clone(), drive.id.clone());
-    let publishing = tokio::spawn(async move {
-        agent
-            .handle(RequestBody::SnapshotNow { drive: id })
-            .await
-    });
+    let publishing =
+        tokio::spawn(async move { agent.handle(RequestBody::SnapshotNow { drive: id }).await });
     pinned.notified().await;
 
     let record = load_drives(&fx.paths.drives_file()).unwrap()[0].clone();
