@@ -285,6 +285,9 @@ class AppModel(
     private var search: Any? = null
     private var session0 = Any()
 
+    /** The addition that may still open its drive: leaving the list gives that up. */
+    private var opening: Any? = null
+
     /** Looks in the account for drives this phone does not have. Read-only. */
     fun discover() {
         if (state.screen != Screen.Drives || state.offline || state.searching) return
@@ -305,20 +308,25 @@ class AppModel(
         if (state.screen != Screen.Drives || state.offline || state.adding != null) return
         if (state.found.none { it.channelId == channelId && it.supported }) return
         val mine = session0
+        val wanted = Any()
+        opening = wanted
         set(state.copy(adding = channelId, driveNote = null))
         scope.launch {
             val result = attempt { repository.adopt(channelId) }
             if (session0 !== mine) return@launch
             result.fold(
                 { drive ->
+                    // A search still out was asked before this drive was here.
+                    search = null
                     set(
                         state.copy(
                             adding = null,
+                            searching = false,
                             drives = state.drives.filterNot { it.id == drive.id } + drive,
                             found = state.found.filterNot { it.channelId == channelId },
                         ),
                     )
-                    if (state.screen == Screen.Drives) openDrive(drive.id)
+                    if (state.screen == Screen.Drives && opening === wanted) openDrive(drive.id)
                 },
                 {
                     val note = if (it is DriveNotReady) DriveNote.NotReady else DriveNote.AddFailed
@@ -332,6 +340,7 @@ class AppModel(
 
     fun openDrive(id: Int) {
         val drive = state.drives.find { it.id == id } ?: return
+        opening = null
         if (drive.encrypted) {
             set(state.copy(screen = Screen.DrivePassword, drive = drive, error = null))
         } else {
@@ -371,6 +380,7 @@ class AppModel(
     /** Back to the list of drives, still signed in: the queue is left alone. */
     fun switchDrive() {
         if (state.screen != Screen.Main) return
+        preparing = null
         set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, cancelled = null, driveNote = null))
         discover()
     }
@@ -398,6 +408,9 @@ class AppModel(
     /** The share being prepared, null when there is none. Signing out forgets it. */
     private var preparing: Any? = null
 
+    /** The drive [AppState.entries] belongs to, also while another one is being chosen. */
+    private val listedDrive get() = (state.switchingFrom ?: state.drive)?.id
+
     /** Null while there is nothing to fetch the open file from. */
     private fun reachable() = state.file?.takeIf { it.onPhone || !state.offline }
 
@@ -409,8 +422,12 @@ class AppModel(
 
     /** Fills the place picked for file [id]; [write] leaves nothing behind when it throws. */
     fun saving(id: Int, write: suspend () -> Unit) {
+        val mine = session0
+        val drive = listedDrive
         scope.launch {
             val result = attempt { write() }
+            // Signed out, or the files listed now are another drive's: the ids mean other files.
+            if (session0 !== mine || listedDrive != drive) return@launch
             val saved = result.isSuccess
             val entries = state.entries.map { if (saved && it.id == id) it.copy(onPhone = true) else it }
             val note = when (result.exceptionOrNull()) {
@@ -493,8 +510,9 @@ class AppModel(
                 cancelled = state.cancelled?.takeUnless { it.folder in gone && onOpenDrive(it.drive) },
             ),
         )
-        // Every drive numbers its own folders.
-        cancelJobs { folderOf(it.id.toInt()) in gone && onOpenDrive(driveOf(it.id.toInt())) }
+        // Every drive numbers its own folders. Read now: the queue answers later, maybe on another drive.
+        val drive = state.drive?.id
+        cancelJobs { folderOf(it.id.toInt()) in gone && driveOf(it.id.toInt()).let { of -> of == null || of == drive } }
     }
 
     fun askSignOut() = set(state.copy(askingSignOut = true))
@@ -537,6 +555,7 @@ class AppModel(
 
     fun back(): Boolean {
         if (!canGoBack) return false
+        opening = null
         when {
             state.connectionFailed -> set(state.copy(connectionFailed = false))
             state.screen == Screen.DrivePassword -> {
@@ -560,10 +579,12 @@ class AppModel(
         val fake = executor as? FakeUploadExecutor ?: return
         val drive = state.drive
         val folder = state.folderId
+        val mine = session0
         scope.launch {
             val files = withContext(io) { read() }
-            // Signed out, or on another drive, while the providers were answering.
-            if (files.isEmpty() || state.screen != Screen.Main || state.drive != drive) return@launch
+            // Signed out, on another drive or the folder deleted while the providers were answering.
+            if (files.isEmpty() || session0 !== mine || state.screen != Screen.Main || state.drive != drive) return@launch
+            if (folder != null && state.entries.none { it.id == folder }) return@launch
             add(fake, folder, files.map { it.name to it.size })
         }
     }
@@ -638,6 +659,8 @@ class AppModel(
         var entries = state.entries
         if (state.screen == Screen.Main) {
             for (done in uploads.filter { it.status == UploadStatus.Done && onOpenDrive(it.drive) && listed.add(it.id) }) {
+                // It may have finished into a folder deleted since.
+                if (done.folder != null && entries.none { it.id == done.folder }) continue
                 // Apart from the repository's ids.
                 entries = entries + Entry(10_000 + done.id, done.name, done.folder, false, done.size, LocalDate.now(), true, state.demo)
             }
@@ -673,9 +696,10 @@ class AppModel(
         set(state.copy(cancelId = null, cancelled = null))
         if (upload == null) return
         val drive = state.drive
+        val mine = session0
         cancel(listOf(upload)) {
             // Signed out, on another drive or its folder deleted while the executor was at work.
-            val there = state.screen == Screen.Main && state.drive == drive &&
+            val there = session0 === mine && state.screen == Screen.Main && state.drive == drive &&
                 (upload.folder == null || state.entries.any { it.id == upload.folder })
             if (there && executor is FakeUploadExecutor) set(state.copy(cancelled = upload))
         }
