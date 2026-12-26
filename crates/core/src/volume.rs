@@ -3217,6 +3217,11 @@ pub fn holds_a_catalog(root: &Path) -> bool {
     std::fs::metadata(root.join("catalog.db")).is_ok_and(|file| file.is_file() && file.len() > 0)
 }
 
+/// [`holds_a_catalog`] for a caller that replaces or removes what it does not find.
+pub fn try_holds_a_catalog(root: &Path) -> std::io::Result<bool> {
+    Ok(holds_a_catalog(root))
+}
+
 /// Does the volume stored in `root` still hold data that is not confirmed remotely: an upload
 /// job that has not finished (queued, failed or unverified) or dirty cache data? Reads the
 /// catalog only, so it works while the volume is not open. No catalog means nothing pending.

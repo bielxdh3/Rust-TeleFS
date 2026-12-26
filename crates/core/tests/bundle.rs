@@ -1118,3 +1118,60 @@ async fn an_enrolled_pc_can_sync_while_a_grouped_send_is_in_flight() {
     enrolled.unwrap();
     assert!(other.is_err());
 }
+
+/// The catalog row of every file stops being readable while its bundle is sent.
+struct DamagesTheCatalog(MemoryStorage, std::path::PathBuf);
+
+impl RemoteStorage for DamagesTheCatalog {
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, telefs_core::error::StorageError> {
+        let sent = self.0.put_part(len, data).await;
+        let db = rusqlite::Connection::open(self.1.join("catalog.db")).unwrap();
+        db.execute("UPDATE nodes SET atime = 'x' WHERE kind != 0", [])
+            .unwrap();
+        sent
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, telefs_core::error::StorageError> {
+        self.0.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, r: &RemoteRef) -> Result<(), telefs_core::error::StorageError> {
+        self.0.delete(r).await
+    }
+}
+
+/// Regression: a failed catalog read was taken for a changed file, so the part just sent was
+/// recorded as garbage and the file sent once more.
+#[tokio::test]
+async fn a_failed_catalog_read_records_no_bundled_part_as_obsolete() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(DamagesTheCatalog(
+        MemoryStorage::new(),
+        dir.path().to_path_buf(),
+    ));
+    let vol = Volume::open(dir.path(), storage, config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    put_three(&vol).await;
+
+    // whether the pass reports the failure or returns it
+    let _ = vol.run_uploads(1).await;
+
+    let db = rusqlite::Connection::open(dir.path().join("catalog.db")).unwrap();
+    let obsolete: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM parts WHERE state = 'obsolete'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(obsolete, 0);
+}
