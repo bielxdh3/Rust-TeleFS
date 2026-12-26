@@ -1179,6 +1179,7 @@ impl<S: RemoteStorage> Volume<S> {
                 self.content_complete(id)?;
             }
             if wrote && !self.being_written(id, None) {
+                self.hook("finish.open_write_checked");
                 self.inner.cache.clear_open_write(id)?;
             }
             Ok(())

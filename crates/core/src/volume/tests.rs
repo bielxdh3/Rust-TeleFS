@@ -1561,6 +1561,70 @@ async fn a_completion_the_database_refused_is_retried_by_the_next_one() {
     assert_eq!(open_write, 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finish_writes_does_not_clear_open_write_for_a_racing_handle() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot-A");
+    let first = v.create("/f").unwrap();
+    v.write(first, 0, b"first").await.unwrap();
+    let second = v.open_file("/f").unwrap();
+
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (dirty_tx, dirty_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    v.set_hook(move |point| match point {
+        "finish.open_write_checked" => {
+            checked_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+        "dirty.bytes" => {
+            let _ = dirty_tx.send(());
+        }
+        _ => {}
+    });
+
+    let closing = v.clone();
+    let (close_thread, close_done) = spawn_op(async move { closing.close(first).unwrap() });
+    checked_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the first close reached its last-writer check");
+
+    let writing = v.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (write_thread, write_done) = spawn_op(async move {
+        started_tx.send(()).unwrap();
+        writing.write(second, 5, b"second").await.unwrap();
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the second writer started");
+    let reached_dirty_write_before_clear = dirty_rx.recv_timeout(BLOCKED).is_ok();
+
+    release_tx.send(()).unwrap();
+    close_done
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first close completes");
+    write_done
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the second write completes");
+    close_thread.join().unwrap();
+    write_thread.join().unwrap();
+
+    assert!(
+        !reached_dirty_write_before_clear,
+        "a new writer must not pass the open-write check before it is cleared"
+    );
+    drop(v);
+
+    let recovered = fx.open("boot-A");
+    assert_eq!(
+        recovered.upload_state("/f").unwrap().unwrap().state,
+        crate::queue::JobState::Unverified,
+        "an open writer must not become a queued publication after a process restart"
+    );
+}
+
 #[test]
 fn an_empty_catalog_file_is_read_as_no_catalog_and_left_alone() {
     let dir = tempfile::tempdir().unwrap();
