@@ -161,4 +161,12 @@
         <item quantity="one">%1$s in %2$s file</item>
         <item quantity="other">%1$s in %2$s files</item>
     </plurals>
+    <string name="switch_drive">Switch drive</string>
+    <string name="sign_out_title">Sign out?</string>
+    <string name="sign_out_text">You will need to sign in again to reach your drives.</string>
+    <string name="sign_out_keep">Stay signed in</string>
+    <plurals name="sign_out_lost">
+        <item quantity="one">%1$d upload that has not finished will be lost.</item>
+        <item quantity="other">%1$d uploads that have not finished will be lost.</item>
+    </plurals>
 </resources>

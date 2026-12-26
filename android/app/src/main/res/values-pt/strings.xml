@@ -161,4 +161,12 @@
         <item quantity="many">%1$s em %2$s arquivos</item>
         <item quantity="other">%1$s em %2$s arquivos</item>
     </plurals>
+    <string name="switch_drive">Trocar de drive</string>
+    <string name="sign_out_title">Sair da conta?</string>
+    <string name="sign_out_text">Será preciso entrar de novo para acessar seus drives.</string>
+    <string name="sign_out_keep">Continuar na conta</string>
+    <plurals name="sign_out_lost">
+        <item quantity="one">%1$d envio não concluído será perdido.</item>
+        <item quantity="other">%1$d envios não concluídos serão perdidos.</item>
+    </plurals>
 </resources>
