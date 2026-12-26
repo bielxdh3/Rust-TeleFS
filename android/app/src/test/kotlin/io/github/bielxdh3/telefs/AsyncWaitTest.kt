@@ -5,6 +5,7 @@ import java.io.File
 import java.nio.file.Files
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -20,6 +21,8 @@ private class Waiting : CoroutineDispatcher() {
         tasks.add(block)
     }
 
+    val waiting get() = tasks.isNotEmpty()
+
     fun answerAll() {
         while (tasks.isNotEmpty()) tasks.removeFirst().run()
     }
@@ -31,10 +34,13 @@ private class Waiting : CoroutineDispatcher() {
 /** What the model reads after waiting must be what was true when it was asked. */
 class AsyncWaitTest {
     private val executor = FakeUploadExecutor {}
+    // The app's thread: an answer reaches it only after what the disk already had queued.
+    private val main = Waiting()
     private val io = Waiting()
     private val copies = Waiting()
     private val repository = FakeRepository()
-    private val model = AppModel(repository, executor, io = io, copies = copies)
+    private val model =
+        AppModel(repository, executor, scope = CoroutineScope(main), io = io, copies = copies)
     private val state get() = model.state
 
     private fun signIn() {
@@ -44,8 +50,11 @@ class AsyncWaitTest {
     }
 
     private fun answer() {
-        copies.answerAll()
-        io.answerAll()
+        do {
+            copies.answerAll()
+            io.answerAll()
+            main.answerAll()
+        } while (copies.waiting || io.waiting || main.waiting)
     }
 
     private fun otherDrive() {
@@ -202,11 +211,12 @@ class AsyncWaitTest {
         val behind = object : Repository by repository {
             override fun discover() = listOf(FoundDrive(3, "TeleFS - Casa", supported = true, added = false))
         }
-        val slow = AppModel(behind, executor, io = io, copies = copies)
+        val slow = AppModel(behind, executor, scope = CoroutineScope(main), io = io, copies = copies)
         slow.qrScanned()
         answer()
         slow.discover()
         slow.adopt(3)
+        main.answerAll()
 
         copies.answerLast()
         answer()
