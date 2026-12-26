@@ -202,7 +202,9 @@ async fn two_pcs_converge_after_both_create_rename_and_delete_files() {
     write(&b, "/from-b.txt", b"from B").await;
     settle(&a, &b).await;
 
-    a.vol.rename("/from-a.txt", "/renamed-by-a.txt", false).unwrap();
+    a.vol
+        .rename("/from-a.txt", "/renamed-by-a.txt", false)
+        .unwrap();
     b.vol.delete("/from-b.txt").unwrap();
     settle(&a, &b).await;
 
@@ -229,7 +231,10 @@ async fn a_pc_that_misses_an_edit_keeps_both_versions_when_it_rejoins() {
 
     for pc in [&a, &b] {
         assert_eq!(read(pc, "/nota.txt").await, b"edited on A");
-        assert_eq!(read(pc, "/nota.txt (conflict from PC-B)").await, b"edited on B");
+        assert_eq!(
+            read(pc, "/nota.txt (conflict from PC-B)").await,
+            b"edited on B"
+        );
         assert!(pc.vol.sync_pending().unwrap().is_empty());
     }
 }

@@ -9101,10 +9101,13 @@ async fn a_folder_channel_routes_file_changes_between_two_pcs() {
     pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
     pcs.a.mkdir("/Fotos12").unwrap();
 
-    eventually("the folder channel to reach A and the folder to reach B", || async {
-        let a = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
-        a.len() == 1 && a[0].0 == "/Fotos12" && pcs.b.stat("/Fotos12").is_ok()
-    })
+    eventually(
+        "the folder channel to reach A and the folder to reach B",
+        || async {
+            let a = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
+            a.len() == 1 && a[0].0 == "/Fotos12" && pcs.b.stat("/Fotos12").is_ok()
+        },
+    )
     .await;
     pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
     eventually("both PCs to adopt A's folder channel", || async {
@@ -9118,13 +9121,17 @@ async fn a_folder_channel_routes_file_changes_between_two_pcs() {
 
     write_file(&pcs.a, "/Fotos12/from-a.txt", b"file from A").await;
     eventually("A's routed file to reach B", || async {
-        volume_file_bytes(&pcs.b, "/Fotos12/from-a.txt").await.as_deref()
+        volume_file_bytes(&pcs.b, "/Fotos12/from-a.txt")
+            .await
+            .as_deref()
             == Some(&b"file from A"[..])
     })
     .await;
     write_file(&pcs.b, "/Fotos12/from-b.txt", b"file from B").await;
     eventually("B's routed file to reach A", || async {
-        volume_file_bytes(&pcs.a, "/Fotos12/from-b.txt").await.as_deref()
+        volume_file_bytes(&pcs.a, "/Fotos12/from-b.txt")
+            .await
+            .as_deref()
             == Some(&b"file from B"[..])
     })
     .await;
@@ -9137,10 +9144,7 @@ async fn a_folder_channel_routes_file_changes_between_two_pcs() {
             .map(|node| node.name)
             .collect();
         names.sort();
-        assert_eq!(
-            names,
-            ["from-a.txt".to_owned(), "from-b.txt".to_owned()]
-        );
+        assert_eq!(names, ["from-a.txt".to_owned(), "from-b.txt".to_owned()]);
     }
     assert!(!pcs.first.transport.message_ids(channel).is_empty());
     pcs.shutdown().await;
@@ -9166,7 +9170,9 @@ async fn a_manually_created_channel_routes_a_second_pc_file_to_both_pcs() {
 
     write_file(&pcs.b, "/AMao12/from-b.txt", b"channel route from B").await;
     eventually("B's channel file to reach A", || async {
-        volume_file_bytes(&pcs.a, "/AMao12/from-b.txt").await.as_deref()
+        volume_file_bytes(&pcs.a, "/AMao12/from-b.txt")
+            .await
+            .as_deref()
             == Some(&b"channel route from B"[..])
     })
     .await;
