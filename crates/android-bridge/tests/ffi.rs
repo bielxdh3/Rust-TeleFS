@@ -2,17 +2,21 @@
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::{Arc, mpsc};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
+use telefs_android_bridge::drives::{Device, DriveRecord, Registry};
 use telefs_android_bridge::facade;
 use telefs_android_bridge::ffi::{
-    BridgeError, Cancellation, Drive, LocalFile, NodeKind, TransferProgress, UploadState,
-    bridge_version,
+    AndroidBackend, BridgeError, Cancellation, Drive, DriveRegistry, LocalFile, LoginState,
+    NodeKind, StoreError, TransferProgress, UploadState, AndroidSecretStore, bridge_version,
 };
 use telefs_core::catalog::ROOT_ID;
 use telefs_core::storage::MemoryStorage;
 use telefs_core::volume::{Volume, VolumeConfig};
+use telefs_telegram::secrets::{ApiCreds, KEY_API_CREDS};
+use telefs_telegram::testing::FakeTransport;
 
 fn drive(dir: &std::path::Path) -> Arc<Drive> {
     let config = VolumeConfig {
@@ -30,9 +34,84 @@ fn code<T>(result: Result<T, BridgeError>) -> String {
     }
 }
 
+fn device() -> Device {
+    Device {
+        total_memory_bytes: 2 * (1 << 30),
+        free_storage_bytes: 16 * (1 << 30),
+        boot_count: Some(1),
+    }
+}
+
+fn record(fake: &FakeTransport) -> DriveRecord {
+    let channel = fake.seed_channel("aa", "telefs-volume:1:bridge").channel;
+    DriveRecord {
+        id: "aa".into(),
+        name: "Drive aa".into(),
+        channel_id: channel.id,
+        access_hash: channel.access_hash,
+        encrypted: false,
+    }
+}
+
+#[derive(Default)]
+struct FakeSecretStore(Mutex<HashMap<String, Vec<u8>>>);
+
+impl AndroidSecretStore for FakeSecretStore {
+    fn get(&self, key: String) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.0.lock().unwrap().get(&key).cloned())
+    }
+
+    fn put(&self, key: String, value: Vec<u8>) -> Result<(), StoreError> {
+        self.0.lock().unwrap().insert(key, value);
+        Ok(())
+    }
+
+    fn remove(&self, key: String) -> Result<(), StoreError> {
+        self.0.lock().unwrap().remove(&key);
+        Ok(())
+    }
+}
+
 #[test]
 fn the_version_is_the_crate_version() {
     assert_eq!(bridge_version(), env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn the_exported_registry_adds_lists_and_opens_a_drive() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let expected = record(&fake);
+    let registry = DriveRegistry::wrap(Registry::new(dir.path(), fake, device()));
+
+    registry.add(expected.clone()).unwrap();
+    assert_eq!(registry.drives().unwrap(), [expected]);
+
+    let drive = registry.open("aa".into(), Cancellation::new()).unwrap();
+    assert_eq!(drive.mkdir(ROOT_ID, "photos".into()).unwrap().name, "photos");
+}
+
+#[test]
+fn the_telegram_backend_constructs_login_and_drives_without_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let creds = ApiCreds {
+        api_id: 1234,
+        api_hash: "0123456789abcdef0123456789abcdef".into(),
+    };
+    let secrets = Arc::new(FakeSecretStore::default());
+    secrets
+        .put(KEY_API_CREDS.into(), serde_json::to_vec(&creds).unwrap())
+        .unwrap();
+
+    let backend = AndroidBackend::new(
+        dir.path().to_string_lossy().into_owned(),
+        device(),
+        secrets,
+    )
+    .unwrap();
+
+    assert_eq!(backend.login().state(), LoginState::LoggedOut);
+    assert!(backend.drives().drives().unwrap().is_empty());
 }
 
 #[tokio::test]
