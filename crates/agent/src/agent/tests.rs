@@ -1281,3 +1281,37 @@ async fn an_unreadable_sync_setting_takes_no_conflict_copy() {
 
     assert!(ctx.preserve_if_stale(latest).await.is_err());
 }
+
+/// Regression: settings that could not be read were taken for none, so the person's write mode and
+/// buffer were replaced by the defaults. A folder in the file's place stands for a file that
+/// cannot be read; a damaged one is no better.
+#[tokio::test(flavor = "current_thread")]
+async fn unreadable_or_damaged_write_settings_stop_the_start() {
+    use telefs_telegram::testing::FakeTransport;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let start = || {
+        Agent::new(AgentDeps {
+            transport: Arc::new(FakeTransport::new()),
+            creds: ApiCreds {
+                api_id: 12345,
+                api_hash: "0123456789abcdef0123456789abcdef".into(),
+            },
+            secrets: Arc::new(telefs_telegram::secrets::MemorySecretStore::new()),
+            mounter: NoMount,
+            paths: paths.clone(),
+            timings: Timings::default(),
+        })
+    };
+    let file = paths.ui_settings_file();
+    std::fs::create_dir_all(&file).unwrap();
+    assert!(start().is_err());
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, b"{").unwrap();
+    assert!(start().is_err());
+
+    std::fs::remove_file(&file).unwrap();
+    assert!(start().is_ok());
+}
