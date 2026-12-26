@@ -10093,9 +10093,9 @@ async fn an_unreadable_mirroring_state_renames_no_channel() {
     std::fs::create_dir(&state).unwrap();
 
     mount(&fx.agent, &drive.id).await;
-    let listed = fx.transport.calls("private_channels");
-    eventually("several channel checks", || async {
-        fx.transport.calls("private_channels") >= listed + 6
+    let listed = fx.transport.calls("list_documents");
+    eventually("several folder view rounds", || async {
+        fx.transport.calls("list_documents") >= listed + 6
     })
     .await;
 
