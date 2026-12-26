@@ -1561,6 +1561,75 @@ async fn a_completion_the_database_refused_is_retried_by_the_next_one() {
     assert_eq!(open_write, 0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finish_writes_does_not_clear_open_write_for_a_racing_handle() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot-A");
+    let first = v.create("/f").unwrap();
+    v.write(first, 0, b"first").await.unwrap();
+    let second = v.open_file("/f").unwrap();
+    let id = v.stat("/f").unwrap().id;
+
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (dirty_tx, dirty_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    v.set_hook(move |point| match point {
+        "finish.open_write_checked" => {
+            checked_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+        "dirty.bytes" => {
+            let _ = dirty_tx.send(());
+        }
+        _ => {}
+    });
+
+    let closing = v.clone();
+    let (close_thread, close_done) = spawn_op(async move { closing.close(first).unwrap() });
+    checked_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the first close reached its last-writer check");
+
+    let writing = v.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (write_thread, write_done) = spawn_op(async move {
+        started_tx.send(()).unwrap();
+        writing.write(second, 5, b"second").await.unwrap();
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the second writer started");
+    let reached_dirty_write_before_clear = dirty_rx.recv_timeout(BLOCKED).is_ok();
+
+    release_tx.send(()).unwrap();
+    close_done
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first close completes");
+    write_done
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the second write completes");
+    close_thread.join().unwrap();
+    write_thread.join().unwrap();
+
+    assert!(
+        !reached_dirty_write_before_clear,
+        "a new writer must not pass the open-write check before it is cleared"
+    );
+    assert!(
+        v.inner.cache.open_write(id).unwrap(),
+        "the racing handle's open-write marker must survive the earlier close"
+    );
+    drop(v);
+
+    let recovered = fx.open("boot-A");
+    assert_eq!(
+        recovered.upload_state("/f").unwrap().unwrap().state,
+        crate::queue::JobState::Unverified,
+        "an open writer must not become a queued publication after a process restart"
+    );
+}
+
 #[test]
 fn an_empty_catalog_file_is_read_as_no_catalog_and_left_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -1742,4 +1811,77 @@ async fn bytes_left_past_the_end_never_return_when_the_file_grows() {
         assert_eq!(got[..10], pattern(10)[..]);
         assert_eq!(got[10..50], [0; 40], "by_write {by_write}");
     }
+}
+
+/// Review 6515541472: closing one handle cleared the marker another one set in the window
+/// between the "is anyone writing?" check and the clear.
+#[test]
+fn closing_a_handle_keeps_the_marker_of_a_writer_that_starts_meanwhile() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let a = v.create("/f.bin").unwrap();
+    rt.block_on(v.write(a, 0, b"aaaa")).unwrap();
+    let b = v.open_file("/f.bin").unwrap();
+    let id = v.stat("/f.bin").unwrap().id;
+    let second = Arc::new(Mutex::new(None));
+    let (v2, slot) = (v.clone(), second.clone());
+    once_at(&v, "finish.open_write_checked", move || {
+        let v3 = v2.clone();
+        let (t, done) = spawn_op(async move { v3.write(b, 4, b"bb").await.unwrap() });
+        let _ = done.recv_timeout(BLOCKED);
+        *lock(&slot) = Some(t);
+    });
+    v.close(a).unwrap();
+    lock(&second).take().unwrap().join().unwrap();
+    assert!(v.inner.cache.open_write(id).unwrap());
+    v.abandon(b).unwrap();
+    assert_eq!(v.inner.queue.unverified_nodes().unwrap(), vec![id]);
+}
+
+/// A flush takes what the handle had written; bytes a write in progress adds after it are
+/// still that handle's unfinished content.
+#[tokio::test]
+async fn a_flush_during_a_write_does_not_disown_the_bytes_written_after_it() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = put(&v, "/f.bin", b"aaaa").await;
+    let id = v.stat("/f.bin").unwrap().id;
+    let v2 = v.clone();
+    once_at(&v, "write.step", move || v2.flush(h).unwrap());
+    v.write(h, 4, b"bb").await.unwrap();
+    v.abandon(h).unwrap();
+    assert_eq!(v.inner.queue.unverified_nodes().unwrap(), vec![id]);
+}
+
+/// The truncate saw no size change before it waited for its turn, but made one.
+#[tokio::test]
+async fn a_truncate_that_waited_behind_a_resize_still_marks_its_handle() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let w = v.create("/f.bin").unwrap();
+    v.write(w, 0, b"aaaaa").await.unwrap();
+    v.close(w).unwrap();
+    let id = v.stat("/f.bin").unwrap().id;
+    let a = v.open_file("/f.bin").unwrap();
+    let b = v.open_file("/f.bin").unwrap();
+    let writer = v.write_lock(id).lock_owned().await;
+    let mut grow = Box::pin(v.truncate(b, 10));
+    let mut cut = Box::pin(v.truncate(a, 5));
+    tokio::select! {
+        biased;
+        _ = &mut grow => panic!("the writer lock is held"),
+        _ = &mut cut => panic!("the writer lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(writer);
+    grow.await.unwrap();
+    cut.await.unwrap();
+    v.close(b).unwrap();
+    v.abandon(a).unwrap();
+    assert_eq!(v.inner.queue.unverified_nodes().unwrap(), vec![id]);
 }

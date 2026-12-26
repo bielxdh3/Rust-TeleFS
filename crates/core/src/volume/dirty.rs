@@ -284,6 +284,7 @@ impl<S: RemoteStorage> Volume<S> {
     /// One synchronous attempt to apply a write to a dirty file.
     pub(super) fn write_step(
         &self,
+        h: Handle,
         id: NodeId,
         offset: u64,
         end: u64,
@@ -349,6 +350,7 @@ impl<S: RemoteStorage> Volume<S> {
 
         let new_blocks: Vec<u64> = (b0..=b1).filter(|b| !resident.contains(b)).collect();
         let new_size = node.size.max(end);
+        self.mark_handle_wrote(h); // again: a flush may have taken it since the call began
         cache.mark_open_write(id)?;
         cache.mark_write_pending(id)?;
         match cache.mark_resident(id, &new_blocks, new_size) {
@@ -774,6 +776,9 @@ impl<S: RemoteStorage> Volume<S> {
             .filter(|e| e.dirty)
             .ok_or_else(|| CoreError::Integrity("dirty entry vanished".into()))?;
         if !by_import {
+            if let Some(h) = h {
+                self.mark_handle_wrote(h); // the size may have changed since the call began
+            }
             cache.mark_open_write(id)?;
         }
         if len > node.size {

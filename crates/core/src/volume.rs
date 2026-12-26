@@ -1167,6 +1167,14 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// The application closed or flushed this handle: what it wrote so far is what it meant to.
     pub fn finish_writes(&self, h: Handle) -> Result<()> {
+        let guard = self.guard(self.node_of(h)?);
+        let st = lock(&guard);
+        self.finish_writes_locked(h, &st)
+    }
+
+    /// The steps that change bytes mark their handle under the node guard, so none can start
+    /// between the "is anyone writing?" check and the clear.
+    fn finish_writes_locked(&self, h: Handle, _node: &NodeState) -> Result<()> {
         let (id, wrote, creating) = {
             let mut handles = lock(&self.inner.handles);
             let open = handles.get_mut(&h.0).ok_or(CoreError::BadHandle)?;
@@ -1179,6 +1187,7 @@ impl<S: RemoteStorage> Volume<S> {
                 self.content_complete(id)?;
             }
             if wrote && !self.being_written(id, None) {
+                self.hook("finish.open_write_checked");
                 self.inner.cache.clear_open_write(id)?;
             }
             Ok(())
@@ -1244,7 +1253,7 @@ impl<S: RemoteStorage> Volume<S> {
                     self.inner.queue.promote_synced(id)?;
                 }
                 st.unsynced = false;
-                self.finish_writes(h)?;
+                self.finish_writes_locked(h, &st)?;
             } else if !held {
                 self.inner.queue.promote(id)?;
             }
@@ -1334,10 +1343,9 @@ impl<S: RemoteStorage> Volume<S> {
     /// Before dirty bytes are written: durably record that the file now has data newer than
     /// its last fsync (once per flush cycle, so the cost is one commit per flush).
     fn note_unsynced(&self, id: NodeId, st: &mut NodeState) -> Result<()> {
-        if !st.unsynced {
-            self.inner.cache.mark_unsynced(id)?;
-            st.unsynced = true;
-        }
+        // Shutdown persistence may clear the durable marker without touching this in-memory hint.
+        self.inner.cache.mark_unsynced(id)?;
+        st.unsynced = true;
         Ok(())
     }
 
@@ -1446,7 +1454,8 @@ impl<S: RemoteStorage> Volume<S> {
             let chunk = &data[written..written + chunk_len];
             loop {
                 self.ensure_not_quiesced()?;
-                match self.write_step(id, write_offset, chunk_end, chunk)? {
+                self.hook("write.step");
+                match self.write_step(h, id, write_offset, chunk_end, chunk)? {
                     Step::Done => break,
                     Step::Fetch {
                         blocks,
