@@ -371,11 +371,7 @@ async fn an_empty_catalog_next_to_cache_data_is_restored_without_losing_the_cach
     read_the_pcs_file(&registry).await;
 
     assert_eq!(
-        std::fs::read(
-            root.join("cache.before-restore")
-                .join("earlier.dat")
-        )
-        .unwrap(),
+        std::fs::read(root.join("cache.before-restore").join("earlier.dat")).unwrap(),
         b"earlier cache bytes"
     );
     assert_eq!(
@@ -399,7 +395,11 @@ async fn an_empty_catalog_next_to_sqlite_sidecars_is_restored_without_losing_the
     let root = dir.path().join("drives/aa/vol");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("catalog.db"), b"").unwrap();
-    std::fs::write(root.join("catalog.db-wal.before-restore"), b"earlier WAL data").unwrap();
+    std::fs::write(
+        root.join("catalog.db-wal.before-restore"),
+        b"earlier WAL data",
+    )
+    .unwrap();
     for suffix in ["-wal", "-shm", "-journal"] {
         std::fs::write(
             root.join(format!("catalog.db{suffix}")),

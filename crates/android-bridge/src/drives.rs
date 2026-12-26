@@ -256,7 +256,6 @@ fn recover_catalog<T: Transport>(
     // remote snapshot can replace the empty database, and refuse to create an empty drive if it
     // is all that remains locally.
     let mut cache_exists = false;
-    let mut cache_has_entries = false;
     let mut has_recovery_data = false;
     for entry in std::fs::read_dir(root).map_err(io)? {
         let entry = entry.map_err(io)?;
@@ -272,7 +271,7 @@ fn recover_catalog<T: Transport>(
             }
             "cache" if kind.is_dir() => {
                 cache_exists = true;
-                cache_has_entries = std::fs::read_dir(entry.path())
+                let cache_has_entries = std::fs::read_dir(entry.path())
                     .map_err(io)?
                     .next()
                     .is_some();
@@ -335,9 +334,14 @@ fn is_before_restore(name: &str, original: &str) -> bool {
 }
 
 fn is_catalog_backup(name: &str) -> bool {
-    ["catalog.db", "catalog.db-wal", "catalog.db-shm", "catalog.db-journal"]
-        .into_iter()
-        .any(|original| is_before_restore(name, original))
+    [
+        "catalog.db",
+        "catalog.db-wal",
+        "catalog.db-shm",
+        "catalog.db-journal",
+    ]
+    .into_iter()
+    .any(|original| is_before_restore(name, original))
 }
 
 fn next_before_restore(root: &Path, name: &str) -> std::io::Result<PathBuf> {
