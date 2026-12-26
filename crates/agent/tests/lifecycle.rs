@@ -7420,7 +7420,6 @@ async fn a_new_top_level_folder_gets_a_private_channel() {
     let drive = add(&fx.agent, "mirrored", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    volume.mkdir("/Before").unwrap();
     mirroring(&fx, &drive.id, true).await;
     let channels = fx.transport.calls("create_channel");
 
@@ -7470,15 +7469,22 @@ async fn a_channel_uses_a_new_folder_when_its_name_already_exists() {
     volume.mkdir("/Phone").unwrap();
     let existing = volume.stat("/Phone").unwrap().id;
     mirroring(&fx, &drive.id, true).await;
+    eventually("the channel for the existing folder", || async {
+        mirrored_folders(&fx, &drive.id).await == ["/Phone"]
+    })
+    .await;
 
     let phone = fx.transport.seed_channel("Phone", "");
     let adopted = format!("/Phone ({})", phone.channel.id);
     eventually("the new channel route", || async {
-        !mirrored_folders(&fx, &drive.id).await.is_empty()
+        mirrored_folders(&fx, &drive.id).await == ["/Phone", adopted.as_str()]
     })
     .await;
 
-    assert_eq!(mirrored_folders(&fx, &drive.id).await, [adopted.as_str()]);
+    assert_eq!(
+        mirrored_folders(&fx, &drive.id).await,
+        ["/Phone", adopted.as_str()]
+    );
     assert_eq!(volume.stat("/Phone").unwrap().id, existing);
     assert!(volume.stat(&adopted).is_ok());
     fx.agent.shutdown().await;
@@ -8547,7 +8553,7 @@ async fn a_reserved_channel_folder_resumes_after_a_stop(folder_was_saved: bool) 
     wait_for_channel_listing(&fx).await;
     wait_for_channel_listing(&fx).await;
     let routed = mirrored_folders(&fx, &drive.id).await;
-    assert_eq!(routed, [reserved.as_str()]);
+    assert_eq!(routed, ["/Phone", reserved.as_str()]);
     assert_eq!(volume.stat("/Phone").unwrap().id, existing);
     fx.agent.shutdown().await;
 }
@@ -9432,7 +9438,7 @@ async fn a_route_removed_while_a_duplicate_channel_is_examined_stays_removed() {
     let drive = add(&fx.agent, "mirrored", "X:").await.id;
     mount(&fx.agent, &drive).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    volume.mkdir("/Fotos").unwrap(); // there before mirroring: no channel is made for it
+    volume.mkdir("/Fotos").unwrap(); // the existing folder gets its channel on opt-in
     mirroring(&fx, &drive, true).await;
 
     let (listing, list) = fx.transport.pause_next_call("private_channels");

@@ -1,6 +1,6 @@
 //! Folders as private channels, both ways: a new top-level folder gets a private channel, and a
 //! private channel created in Telegram shows up as a folder. Opt-in per drive and off until the
-//! person turns it on; only what appears afterwards is mirrored.
+//! person turns it on; existing folders and channels created afterwards are mirrored.
 
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,7 +10,7 @@ use telefs_telegram::channel::VolumeMarker;
 /// Starts the description of a channel made for a folder.
 const FOLDER_MARKER: &str = "telefs-folder:";
 
-/// What already existed when mirroring was turned on, plus what it has handled since. The file
+/// What mirroring has handled since it was turned on, plus channels that existed then. The file
 /// being there is what "on" means.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub(super) struct Mirrored {
@@ -91,7 +91,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .await
                 .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
             let state = Mirrored {
-                folders: top_folders(&volume)?.iter().map(|node| node.id).collect(),
+                folders: BTreeSet::new(),
                 channels: channels.iter().map(|chat| chat.id).collect(),
                 titles: BTreeMap::new(),
                 adopting: BTreeMap::new(),
