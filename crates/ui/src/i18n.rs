@@ -315,6 +315,13 @@ mod tests {
     }
 
     #[test]
+    fn the_mirroring_hint_says_existing_folders_get_channels() {
+        const HINT: &str = "A top-level folder, new or already there, gets a private channel in your Telegram, and a private channel you create later appears as a folder.";
+        assert!(include_str!("view.rs").contains(HINT));
+        assert!(pt_entries().any(|(en, _)| en == HINT));
+    }
+
+    #[test]
     fn settings_are_called_configuracoes_in_portuguese() {
         assert_eq!(
             tr_in(Lang::PtBr, "Drive settings"),
