@@ -349,6 +349,61 @@ async fn an_empty_catalog_file_is_restored_from_the_channel() {
 }
 
 #[tokio::test]
+async fn an_empty_catalog_next_to_cache_data_is_restored_without_losing_the_cache() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    published_by_a_pc(pc.path(), &fake, &drive).await;
+    let registry = registry(dir.path(), &fake);
+    registry.add(drive).unwrap();
+    let root = dir.path().join("drives/aa/vol");
+    let cache = root.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+    std::fs::write(cache.join("0000000000000099.dat"), b"unconfirmed bytes").unwrap();
+
+    read_the_pcs_file(&registry).await;
+
+    assert_eq!(
+        std::fs::read(
+            root.join("cache.before-restore")
+                .join("0000000000000099.dat")
+        )
+        .unwrap(),
+        b"unconfirmed bytes"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_catalog_next_to_sqlite_sidecars_is_restored_without_losing_them() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    published_by_a_pc(pc.path(), &fake, &drive).await;
+    let registry = registry(dir.path(), &fake);
+    registry.add(drive).unwrap();
+    let root = dir.path().join("drives/aa/vol");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        std::fs::write(
+            root.join(format!("catalog.db{suffix}")),
+            format!("recoverable {suffix} data"),
+        )
+        .unwrap();
+    }
+
+    read_the_pcs_file(&registry).await;
+
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert_eq!(
+            std::fs::read(root.join(format!("catalog.db{suffix}.before-restore"))).unwrap(),
+            format!("recoverable {suffix} data").as_bytes()
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_drive_is_refused_until_its_catalog_is_recovered() {
     let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let fake = Arc::new(FakeTransport::new());
