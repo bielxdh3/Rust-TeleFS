@@ -1183,9 +1183,7 @@ impl<S: RemoteStorage> Volume<S> {
                 // handle. Otherwise a concurrent write can set open_write and have this clear
                 // erase it before a process restart.
                 let handles = lock(&self.inner.handles);
-                let another_wrote = handles
-                    .values()
-                    .any(|open| open.node == id && open.wrote);
+                let another_wrote = handles.values().any(|open| open.node == id && open.wrote);
                 if !another_wrote {
                     self.hook("finish.open_write_checked");
                     self.inner.cache.clear_open_write(id)?;
