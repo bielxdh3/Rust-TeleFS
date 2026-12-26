@@ -2270,7 +2270,18 @@ impl Model {
             {
                 self.request(
                     RequestBody::ListFolderChannels { drive: id.clone() },
-                    Pending::FolderChannels(id),
+                    Pending::FolderChannels(id.clone()),
+                );
+            }
+            // the first answer was lost or failed: without it the card has no switch
+            if refresh
+                && self.folder_channels.contains_key(&id)
+                && !self.folder_mirroring.contains_key(&id)
+                && self.busy.insert(Busy::Mirroring(id.clone()))
+            {
+                self.request(
+                    RequestBody::GetFolderMirroring { drive: id.clone() },
+                    Pending::FolderMirroring(id),
                 );
             }
         }
@@ -2729,9 +2740,10 @@ impl Model {
                 self.busy.remove(&Busy::FolderChannels(id.clone()));
                 match r {
                     Ok(ResponseBody::FolderChannels { mappings, .. }) => {
-                        self.folder_channels.insert(id.clone(), mappings);
-                        // asked until the agent answers once, not on every poll after that
-                        if !self.folder_mirroring.contains_key(&id)
+                        let first = self.folder_channels.insert(id.clone(), mappings).is_none();
+                        // asked once the card first has its routes, not on every poll
+                        if first
+                            && !self.folder_mirroring.contains_key(&id)
                             && self.busy.insert(Busy::Mirroring(id.clone()))
                         {
                             self.request(

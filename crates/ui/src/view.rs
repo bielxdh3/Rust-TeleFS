@@ -2066,7 +2066,11 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                 route.folder,
                                 channel_name,
                                 route.remote_file_count,
-                                tr(if drive.state != DriveState::Mounted {
+                                tr(if drive.partly_unmounted
+                                    // the agent's default for a drive it is not running
+                                    || (drive.state != DriveState::Mounted
+                                        && route.sync_state == FolderSyncState::Syncing)
+                                {
                                     "Stopped"
                                 } else {
                                     folder_sync_state_label(route.sync_state)
