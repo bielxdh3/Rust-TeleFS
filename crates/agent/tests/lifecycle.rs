@@ -9440,6 +9440,11 @@ async fn a_route_removed_while_a_duplicate_channel_is_examined_stays_removed() {
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
     volume.mkdir("/Fotos").unwrap(); // the existing folder gets its channel on opt-in
     mirroring(&fx, &drive, true).await;
+    // that first pass must be over before the calls below are paused one by one
+    eventually("a channel for the existing folder", || async {
+        mirrored_folders(&fx, &drive).await == ["/Fotos"]
+    })
+    .await;
 
     let (listing, list) = fx.transport.pause_next_call("private_channels");
     listing.notified().await;
