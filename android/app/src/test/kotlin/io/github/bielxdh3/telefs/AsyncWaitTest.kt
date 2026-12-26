@@ -1,0 +1,217 @@
+package io.github.bielxdh3.telefs
+
+import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
+import java.io.File
+import java.nio.file.Files
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import uniffi.telefs_android_bridge.FoundDrive
+
+/** Runs nothing until told to: a slow disk or provider. */
+private class Waiting : CoroutineDispatcher() {
+    private val tasks = ArrayDeque<Runnable>()
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        tasks.add(block)
+    }
+
+    fun answerAll() {
+        while (tasks.isNotEmpty()) tasks.removeFirst().run()
+    }
+
+    /** The last one asked answers first. */
+    fun answerLast() = tasks.removeLast().run()
+}
+
+/** What the model reads after waiting must be what was true when it was asked. */
+class AsyncWaitTest {
+    private val executor = FakeUploadExecutor {}
+    private val io = Waiting()
+    private val copies = Waiting()
+    private val repository = FakeRepository()
+    private val model = AppModel(repository, executor, io = io, copies = copies)
+    private val state get() = model.state
+
+    private fun signIn() {
+        model.qrScanned()
+        model.openDrive(1)
+        answer()
+    }
+
+    private fun answer() {
+        copies.answerAll()
+        io.answerAll()
+    }
+
+    private fun otherDrive() {
+        model.openDrive(2)
+        model.unlockDrive(FakeRepository.DRIVE_PASSWORD)
+    }
+
+    private fun pick(name: String) = model.addFiles { listOf(PickedFile(name, 1_000)) }
+
+    private fun queued() = executor.uploads().map { it.name }
+
+    private fun deleteOpenFolder() {
+        model.askDeleteFolder()
+        model.deleteFolder()
+    }
+
+    @Test
+    fun aDeletedFolderCancelsTheUploadsOfTheDriveItWasOn() {
+        signIn()
+        model.open(1)
+        pick("a.mp4")
+        answer()
+        otherDrive()
+        model.open(1)
+        pick("b.mp4")
+        answer()
+        model.openDrive(1)
+        model.open(1)
+
+        deleteOpenFolder()
+        otherDrive()
+        answer()
+
+        assertEquals(listOf("b.mp4"), queued())
+    }
+
+    @Test
+    fun filesAreNotQueuedIntoAFolderDeletedWhileTheyWereRead() {
+        signIn()
+        model.open(1)
+        pick("a.mp4")
+
+        deleteOpenFolder()
+        answer()
+
+        assertTrue(queued().isEmpty())
+    }
+
+    @Test
+    fun filesPickedBeforeSigningOutAreNotQueuedAfterSigningInAgain() {
+        signIn()
+        pick("a.mp4")
+
+        model.signOut()
+        model.qrScanned()
+        model.openDrive(1)
+        answer()
+
+        assertTrue(queued().isEmpty())
+    }
+
+    @Test
+    fun anUploadCancelledBeforeSigningOutIsNotOfferedAfterSigningInAgain() {
+        signIn()
+        pick("a.mp4")
+        answer()
+        model.askCancel(state.uploads.single().id)
+        model.confirmCancel()
+
+        model.signOut()
+        model.qrScanned()
+        model.openDrive(1)
+        answer()
+
+        assertNull(state.cancelled)
+    }
+
+    @Test
+    fun aFinishedUploadIsNotListedInAFolderDeletedBeforeItWasSeen() {
+        signIn()
+        model.open(1)
+        pick("a.mp4")
+        answer()
+        executor.step()
+
+        deleteOpenFolder()
+        answer()
+
+        assertTrue(state.entries.none { it.name == "a.mp4" })
+    }
+
+    @Test
+    fun aSavedFileDoesNotMarkTheSameNumberOnAnotherDrive() {
+        signIn()
+        model.openFile(5)
+        model.saving(5) {}
+
+        otherDrive()
+        model.openFile(5)
+        answer()
+
+        assertFalse(state.entries.single { it.id == 5 }.onPhone)
+        assertNull(state.fileNote)
+    }
+
+    // The list of drives and another drive's password are not that drive.
+    @Test
+    fun aSavedFileIsStillMarkedWhileAnotherDriveAsksForItsPassword() {
+        signIn()
+        model.openFile(5)
+        model.saving(5) {}
+
+        model.switchDrive()
+        model.openDrive(2)
+        answer()
+        model.back()
+        model.back()
+
+        assertTrue(state.entries.single { it.id == 5 }.onPhone)
+    }
+
+    @Test
+    fun aCopyMadeForSharingIsDroppedWhenTheDriveIsLeft() {
+        var shared: File? = null
+        model.onShareReady = { shared = it }
+        signIn()
+        model.openFile(4)
+        val copy = File(Files.createTempDirectory("share").toFile(), "a").apply { writeText("x") }
+        model.sharing(state.file!!) { copy }
+
+        model.switchDrive()
+        answer()
+
+        assertNull(shared)
+        assertFalse(copy.exists())
+    }
+
+    @Test
+    fun anAddedDriveDoesNotOpenOnceItsScreenWasLeft() {
+        model.qrScanned()
+        answer()
+        model.adopt(3)
+
+        model.openDrive(1)
+        model.switchDrive()
+        answer()
+
+        assertEquals(Screen.Drives, state.screen)
+        assertTrue(state.drives.any { it.id == 3 })
+    }
+
+    @Test
+    fun aSearchAskedBeforeADriveWasAddedDoesNotListItAgain() {
+        val behind = object : Repository by repository {
+            override fun discover() = listOf(FoundDrive(3, "TeleFS - Casa", supported = true, added = false))
+        }
+        val slow = AppModel(behind, executor, io = io, copies = copies)
+        slow.qrScanned()
+        answer()
+        slow.discover()
+        slow.adopt(3)
+
+        copies.answerLast()
+        answer()
+
+        assertTrue(slow.state.found.isEmpty())
+        assertFalse(slow.state.searching)
+    }
+}
