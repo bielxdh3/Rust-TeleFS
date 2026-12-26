@@ -14,20 +14,29 @@ class FakeUploadExecutor(
     // The service sends off the main thread while the screen acts on it.
     @Volatile private var files = listOf<Upload>()
     private var lastId = 0
+    // What the bridge's record does not say, kept here because the queue outlives the screens.
     // The bridge's queue belongs to one drive; this one holds every drive's.
-    @Volatile private var drives = mapOf<ULong, Int?>()
+    private class Place(val drive: Int?, val folder: Int?)
+    @Volatile private var places = mapOf<ULong, Place>()
+    @Volatile private var seconds = mapOf<ULong, Int>()
 
     /** Queues an invented file and returns its id. */
     @Synchronized
-    fun add(name: String, size: Long, drive: Int? = null): Int {
+    fun add(name: String, size: Long, drive: Int? = null, folder: Int? = null): Int {
         val id = ++lastId
-        drives = drives + (id.toULong() to drive)
+        places = places + (id.toULong() to Place(drive, folder))
         files = files + Upload(id.toULong(), ByteArray(16), name, size.toULong(), 0uL, UploadState.QUEUED)
         return id
     }
 
     /** The drive an upload was queued on. */
-    fun driveOf(id: Int) = drives[id.toULong()]
+    fun driveOf(id: Int) = places[id.toULong()]?.drive
+
+    /** The folder it goes to; null is the root. */
+    fun folderOf(id: Int) = places[id.toULong()]?.folder
+
+    /** For how many seconds it has been sending. */
+    fun secondsOf(id: Int) = seconds[id.toULong()] ?: 0
 
     /** Makes one fail, which invented data never does by itself. */
     fun fail(id: ULong) = change({ it.id == id }) { it.copy(state = UploadState.FAILED) }
@@ -47,6 +56,7 @@ class FakeUploadExecutor(
     // It may have been paused meanwhile.
     private fun advance(id: ULong) = change({ it.id == id && it.state == UploadState.SENDING }) {
         val sent = minOf(it.size, it.bytesSent + step.toULong())
+        seconds = seconds + (id to (seconds[id] ?: 0) + 1)
         it.copy(bytesSent = sent, state = if (sent == it.size) UploadState.CONFIRMED else it.state)
     }
 

@@ -190,10 +190,7 @@ class AppModel(
 
     private var nextId = 1000
 
-    // What the executor does not keep: where a file goes, how long it has been sending and
-    // whether it already shows in its folder.
-    private val folders = mutableMapOf<Int, Int?>()
-    private val seconds = mutableMapOf<Int, Int>()
+    /** The finished uploads already put in [AppState.entries]. */
     private val listed = mutableSetOf<Int>()
 
     /** Where a recreated process was on a drive that has not been opened again yet. */
@@ -383,6 +380,8 @@ class AppModel(
 
     private fun driveOf(upload: Int) = (executor as? FakeUploadExecutor)?.driveOf(upload)
 
+    private fun folderOf(upload: Int) = (executor as? FakeUploadExecutor)?.folderOf(upload)
+
     fun openFile(id: Int) = set(state.copy(fileId = id, fileNote = null))
 
     /** Asks the system where to save this file. */
@@ -495,8 +494,7 @@ class AppModel(
             ),
         )
         // Every drive numbers its own folders.
-        val heading = folders.filterValues { it in gone }.keys.filter { onOpenDrive(driveOf(it)) }.toSet()
-        cancelJobs { it.id.toInt() in heading }
+        cancelJobs { folderOf(it.id.toInt()) in gone && onOpenDrive(driveOf(it.id.toInt())) }
     }
 
     fun askSignOut() = set(state.copy(askingSignOut = true))
@@ -579,12 +577,12 @@ class AppModel(
         // Only the open drive's files are known here.
         val shown = if (onOpenDrive(drive)) state.entries.filter { it.parent == folder } else emptyList()
         val taken = shown.map { it.name.lowercase() }.toMutableSet()
-        fake.uploads().filter { folders[it.id.toInt()] == folder && driveOf(it.id.toInt()) == drive }
+        fake.uploads().filter { folderOf(it.id.toInt()) == folder && driveOf(it.id.toInt()) == drive }
             .forEach { taken += it.name.lowercase() }
         for ((wanted, size) in files) {
             val name = freeName(wanted, taken)
             taken += name.lowercase()
-            folders[fake.add(name, size, drive)] = folder
+            fake.add(name, size, drive, folder)
         }
         queue({ true }) { onUploadAction(true) }
     }
@@ -600,9 +598,7 @@ class AppModel(
     /** The fake keeps its files in memory, so this stays on the caller's thread. */
     private fun invent(fake: FakeUploadExecutor): Int {
         val number = nextId++
-        val id = fake.add("VID_$number.mp4", 310L * 1024 * 1024, state.drive?.id)
-        folders[id] = state.folderId
-        return id
+        return fake.add("VID_$number.mp4", 310L * 1024 * 1024, state.drive?.id, state.folderId)
     }
 
     private fun job(id: Int) = executor.uploads().find { it.id.toInt() == id }
@@ -624,12 +620,9 @@ class AppModel(
 
     /** The queue as the executor has it: the screen keeps no list of its own. */
     private fun mirror(jobs: List<Queued>) {
-        val before = state.uploads.associateBy { it.id }
         val uploads = jobs.map {
             val id = it.id.toInt()
             val sent = it.bytesSent.toLong()
-            val old = before[id]
-            if (old != null && sent > old.sent) seconds[id] = (seconds[id] ?: 0) + 1
             val status = when (it.state) {
                 UploadState.QUEUED -> UploadStatus.Queued
                 UploadState.SENDING -> UploadStatus.Uploading
@@ -638,7 +631,9 @@ class AppModel(
                 // The fake never leaves one unverified; the real bridge will need its own question.
                 UploadState.FAILED, UploadState.UNVERIFIED -> UploadStatus.Failed
             }
-            Upload(id, it.name, folders[id], it.size.toLong(), sent, status, seconds[id] ?: 0, driveOf(id))
+            // shortcut: the bridge's record has no time sent, so a real queue shows no time left.
+            val seconds = (executor as? FakeUploadExecutor)?.secondsOf(id) ?: 0
+            Upload(id, it.name, folderOf(id), it.size.toLong(), sent, status, seconds, driveOf(id))
         }
         var entries = state.entries
         if (state.screen == Screen.Main) {
