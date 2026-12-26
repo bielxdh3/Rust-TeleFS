@@ -18,7 +18,9 @@ use telefs_core::crypto::{KeyStore, MasterKey, MemoryKeyStore, unlock_key};
 use telefs_core::error::CoreError;
 use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig, holds_a_catalog};
 use telefs_telegram::channel::{ChannelManager, DiscoveredVolume};
-use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore, install_catalog};
+use telefs_telegram::snapshot::{
+    Head, RemoteRouting, SnapshotError, SnapshotStore, install_catalog,
+};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage, decode_dialog_ref};
 use telefs_telegram::transport::{ChannelRef, Transport};
 use tokio_util::sync::CancellationToken;

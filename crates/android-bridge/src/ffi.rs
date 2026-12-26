@@ -715,7 +715,8 @@ trait DriveRegistryOps: Send + Sync {
     fn drives(&self) -> Result<Vec<drives::DriveRecord>>;
     fn add(&self, record: drives::DriveRecord) -> Result<()>;
     fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>>;
-    fn adopt(&self, channel_id: i64, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord>;
+    fn adopt(&self, channel_id: i64, cancel: &runtime::Cancellation)
+    -> Result<drives::DriveRecord>;
     fn open(
         &self,
         id: &str,
@@ -783,11 +784,7 @@ impl DriveRegistry {
     }
 
     /// Add a found drive to this phone's list.
-    pub fn adopt(
-        &self,
-        channel_id: i64,
-        cancel: Arc<Cancellation>,
-    ) -> Result<drives::DriveRecord> {
+    pub fn adopt(&self, channel_id: i64, cancel: Arc<Cancellation>) -> Result<drives::DriveRecord> {
         self.0.adopt(channel_id, &cancel.0)
     }
 
