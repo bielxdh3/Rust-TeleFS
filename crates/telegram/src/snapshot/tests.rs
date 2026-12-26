@@ -529,9 +529,14 @@ async fn concurrent_publishers_detect_a_fork_from_the_same_head() {
         first.publish_if_head(&first_catalog, 1, RemoteRouting::default(), Some(base_id)),
         second.publish_if_head(&second_catalog, 1, RemoteRouting::default(), Some(base_id)),
     );
+    let head_changed = |result: &Result<Head, SnapshotError>| {
+        matches!(
+            result,
+            Err(SnapshotError::HeadChanged | SnapshotError::HeadChangedAfterPin)
+        )
+    };
     assert!(
-        matches!(a, Err(SnapshotError::HeadChanged))
-            || matches!(b, Err(SnapshotError::HeadChanged)),
+        head_changed(&a) || head_changed(&b),
         "one concurrent publisher must observe the competing head: {a:?}, {b:?}"
     );
 }

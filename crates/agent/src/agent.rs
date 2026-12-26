@@ -1342,6 +1342,10 @@ impl<T: Transport> SnapCtx<T> {
                     .ok_or_else(|| "remote snapshot changed during publication".to_owned())?;
                 return Ok(SnapshotPublish::Conflict(conflict));
             }
+            Err(SnapshotError::HeadChangedAfterPin) => {
+                // This head may remain on Telegram; keep its export protected until reconciliation.
+                return Err(SnapshotError::HeadChangedAfterPin.to_string());
+            }
             Err(e) => return Err(e.to_string()),
         };
         let (head_id, published) = store
