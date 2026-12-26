@@ -147,7 +147,7 @@ fun FileScreen(model: AppModel, state: AppState) {
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             if (scrolls) name(below)
             Preview(file)
-            state.fileNote?.let {
+            listOfNotNull(state.saveNote, FileNote.ShareFailed.takeIf { state.shareFailed }).forEach {
                 Text(
                     stringResource(
                         when (it) {
