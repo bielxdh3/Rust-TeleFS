@@ -3370,6 +3370,61 @@ async fn a_crash_after_publish_reconciles_its_pending_local_snapshot() {
     fx.agent.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_fork_after_pin_keeps_its_snapshot_parts_protected() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "snapshot fork", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&volume, "/file.txt", b"published by both PCs").await;
+    settled(&fx.agent, &drive.id).await;
+
+    let catalog_path = fx._dir.path().join("competing-pc-catalog.db");
+    volume.export_catalog(&catalog_path).unwrap();
+    let catalog = std::fs::read(&catalog_path).unwrap();
+
+    let (pinned, release) = fx.transport.pause_next_call("pin_message");
+    let (agent, id) = (fx.agent.clone(), drive.id.clone());
+    let publishing = tokio::spawn(async move {
+        agent
+            .handle(RequestBody::SnapshotNow { drive: id })
+            .await
+    });
+    pinned.notified().await;
+
+    let record = load_drives(&fx.paths.drives_file()).unwrap()[0].clone();
+    let storage = TelegramStorage::new(
+        fx.transport.clone(),
+        ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        },
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    SnapshotStore::new(storage, None)
+        .publish(&catalog, 1)
+        .await
+        .unwrap();
+
+    overwrite(&volume, "/file.txt", b"new local version").await;
+    settled(&fx.agent, &drive.id).await;
+    release.notify_one();
+    assert!(publishing.await.unwrap().is_err());
+
+    volume.purge_tombstones().unwrap();
+    assert_eq!(
+        volume.process_deletions(100).await.unwrap(),
+        0,
+        "the forked snapshot still needs the previous file parts"
+    );
+    let ledger = telefs_agent::snapshots::Ledger::load(
+        &fx.paths.drive_dir(&drive.id).join("snapshots.json"),
+    );
+    assert!(ledger.pending.is_some(), "the head fork is not reconciled");
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test]
 async fn drives_need_a_login_and_unique_mount_points() {
     let fx = fixture(fast(), false).await;
