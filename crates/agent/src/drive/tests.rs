@@ -266,3 +266,29 @@ fn an_empty_catalog_has_no_dirty_cache_data_and_is_left_alone() {
     assert_eq!(dirty, 0);
     assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
 }
+
+/// Regression: a damaged settings file stopped the agent although the window's backup of it was
+/// good. The window reads the backup then, and both must agree on the write mode.
+#[test]
+fn a_damaged_settings_file_falls_back_to_the_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("ui-settings.json");
+    let backup = temp.path().join("ui-settings.json.bak");
+    let saved = br#"{"write_mode":"safer_power_loss","write_buffer_mb":96}"#;
+    std::fs::write(&backup, saved).unwrap();
+    std::fs::write(&settings_path, b"{").unwrap();
+
+    let settings = load_write_settings_for(&settings_path, 2048).unwrap();
+    assert_eq!(settings.mode, WriteMode::SaferPowerLoss);
+    assert_eq!(settings.buffer_limit_mb, 96);
+    assert_eq!(std::fs::read(&settings_path).unwrap(), b"{");
+
+    // between the two renames of a save there may be only the backup
+    std::fs::remove_file(&settings_path).unwrap();
+    let settings = load_write_settings_for(&settings_path, 2048).unwrap();
+    assert_eq!(settings.mode, WriteMode::SaferPowerLoss);
+
+    std::fs::write(&settings_path, b"{").unwrap();
+    std::fs::write(&backup, b"{").unwrap();
+    assert!(load_write_settings_for(&settings_path, 2048).is_err());
+}
