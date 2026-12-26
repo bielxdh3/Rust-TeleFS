@@ -2228,6 +2228,11 @@ async fn a_write_after_persisting_pending_data_is_unverified_after_a_reboot() {
     let h = fx.vol.open_file("/f").unwrap();
     fx.vol.write(h, 0, b"second edit").await.unwrap();
     fx.vol.close(h).unwrap();
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Queued,
+        "the reboot check must depend on the unsynced marker"
+    );
 
     on_boot(&mut fx, "boot-B");
     assert_eq!(
