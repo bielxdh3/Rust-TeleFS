@@ -52,7 +52,7 @@ class SignOutAndSwitchTest {
     private fun show() {
         var state by mutableStateOf(model.state)
         model.onChange = { state = it }
-        rule.setContent { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> } }
+        rule.setContent { App(model, state, AppLock(false, { false }, { 0 }) {}) { _, _ -> {} } }
     }
 
     private fun tap(text: String) {
