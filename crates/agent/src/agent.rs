@@ -560,13 +560,8 @@ fn sync_file(drive_dir: &Path) -> PathBuf {
 }
 
 /// `(on, this PC's name)`. The name survives switching sync off: under a new one the catalog would
-/// look like another PC's.
-fn sync_setting(file: &Path) -> Option<(bool, String)> {
-    saved_sync_setting(file).ok().flatten()
-}
-
-/// Like [`sync_setting`], for a caller that rewrites the file: only a missing one is `None`, so a
-/// failed read never gives this PC a new name.
+/// look like another PC's. Only a missing file is `None`: a failed read is neither "off" nor a PC
+/// without a name.
 fn saved_sync_setting(file: &Path) -> std::io::Result<Option<(bool, String)>> {
     let Some(text) = read_if_there(file)? else {
         return Ok(None);
@@ -575,6 +570,21 @@ fn saved_sync_setting(file: &Path) -> std::io::Result<Option<(bool, String)>> {
         .split_once('\n')
         .ok_or(std::io::ErrorKind::InvalidData)?;
     Ok(Some((on == "on", device.to_owned())))
+}
+
+/// Why a drive file that could not be read stops what needed it.
+fn unreadable(file: &Path, e: &std::io::Error) -> String {
+    format!("cannot read {}: {e}; try again", file.display())
+}
+
+/// The drive's key envelope, which every backup carries; `None` for a drive without a password.
+fn key_envelope(drive_dir: &Path) -> Result<Option<Vec<u8>>, ErrorBody> {
+    let file = drive_dir.join("key.bin");
+    match std::fs::read(&file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err(ErrorCode::Internal, unreadable(&file, &e))),
+    }
 }
 
 fn read_if_there(file: &Path) -> std::io::Result<Option<String>> {
@@ -722,13 +732,15 @@ impl<T: Transport> SnapCtx<T> {
     }
 
     /// This PC's name, while the drive is being synced.
-    fn sync_device(&self) -> Option<String> {
-        sync_setting(&self.sync_file).and_then(|(on, device)| on.then_some(device))
+    fn sync_device(&self) -> Result<Option<String>, String> {
+        let saved =
+            saved_sync_setting(&self.sync_file).map_err(|e| unreadable(&self.sync_file, &e))?;
+        Ok(saved.and_then(|(on, device)| on.then_some(device)))
     }
 
     /// Where the drive stands, for the window.
     fn sync_status(&self, drive: &str, remote_check_succeeded: bool) -> Result<SyncStatus, String> {
-        let on = self.sync_device().is_some();
+        let on = self.sync_device()?.is_some();
         let count = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
         let (pending, waiting) = if on {
             let (records, waiting) = self.volume.sync_unsent().map_err(|e| e.to_string())?;
@@ -750,19 +762,24 @@ impl<T: Transport> SnapCtx<T> {
     /// Apply what the other PCs posted and post what changed here.
     async fn sync(&self) -> Result<SyncPassState, String> {
         let generation = self.sync_send_gate.generation();
-        let enabled_at_start = self.sync_device().is_some();
+        let enabled_at_start = self.sync_device()?.is_some();
         let result = SyncLog::new(
             self.storage.clone(),
             self.key.clone(),
             self.sync_send_gate.clone(),
         )
-        .sync_once(&self.volume, || self.sync_device(), &self.cancel)
+        // a read that fails during the pass stops it, like sync being switched off
+        .sync_once(
+            &self.volume,
+            || self.sync_device().ok().flatten(),
+            &self.cancel,
+        )
         .await
         .map_err(|e| e.to_string())?;
         Ok(match result {
             Some(_) if generation == self.sync_send_gate.generation() => SyncPassState::Completed,
             None if !enabled_at_start
-                && self.sync_device().is_none()
+                && self.sync_device()?.is_none()
                 && generation == self.sync_send_gate.generation() =>
             {
                 SyncPassState::Disabled
@@ -772,7 +789,7 @@ impl<T: Transport> SnapCtx<T> {
     }
 
     fn sync_position_for_snapshot(&self) -> Result<SnapshotSync, String> {
-        let Some(device) = self.sync_device() else {
+        let Some(device) = self.sync_device()? else {
             return Ok(SnapshotSync::Off);
         };
         // This frontier includes our own records already published but not yet read back.
@@ -1165,8 +1182,14 @@ impl<T: Transport> SnapCtx<T> {
                 self.key.clone(),
                 self.sync_send_gate.clone(),
             );
+            // unreadable is not "off": that would take a conflict copy of a drive that syncs
+            self.sync_device()?;
             let synced = log
-                .sync_once(&self.volume, || self.sync_device(), &self.cancel)
+                .sync_once(
+                    &self.volume,
+                    || self.sync_device().ok().flatten(),
+                    &self.cancel,
+                )
                 .await;
             if self.cancel.is_cancelled() {
                 return Ok(None);
@@ -2772,12 +2795,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let file = sync_file(&dir);
         let sync_change = d.sync_config.lock().await;
         let deadline = Instant::now() + self.timings.shutdown_timeout;
-        let saved = saved_sync_setting(&file).map_err(|e| {
-            err(
-                ErrorCode::Internal,
-                format!("cannot read {}: {e}; try again", file.display()),
-            )
-        })?;
+        let saved = saved_sync_setting(&file)
+            .map_err(|e| err(ErrorCode::Internal, unreadable(&file, &e)))?;
         let was_on = saved.as_ref().is_some_and(|(on, _)| *on);
         // The setting is saved under `run`, with no send admitted, so no mount or stop can fall
         // between the two. The wait itself leaves `run` free.
@@ -2887,7 +2906,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage: run.storage.clone()?,
             sync_send_gate: run.sync_send_gate.clone()?,
             key: run.key.clone(),
-            key_envelope: std::fs::read(self.paths.drive_dir(&id).join("key.bin")).ok(),
+            // read by the backup itself, which can report a failure
+            key_envelope: None,
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&id),
             cursor_file: self.paths.drive_dir(&id).join("snapshot-state.json"),
@@ -3346,9 +3366,14 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         }
         let cancel = CancellationToken::new();
         let storage_cancel = CancellationToken::new();
-        let sync_send_gate = SyncSendGate::new(
-            sync_setting(&sync_file(&self.paths.drive_dir(&rec.id))).is_some_and(|(on, _)| on),
-        );
+        let drive_dir = self.paths.drive_dir(&rec.id);
+        // read before anything starts: taken for absent, the first would leave sync closed until
+        // switched again, and the second would send backups without the key
+        let file = sync_file(&drive_dir);
+        let saved = saved_sync_setting(&file)
+            .map_err(|e| err(ErrorCode::Internal, unreadable(&file, &e)))?;
+        let key_envelope = key_envelope(&drive_dir)?;
+        let sync_send_gate = SyncSendGate::new(saved.is_some_and(|(on, _)| on));
         let storage = TelegramStorage::new(
             self.transport.clone(),
             Self::channel_of(&rec),
@@ -3498,7 +3523,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage: storage.clone(),
             sync_send_gate: sync_send_gate.clone(),
             key: run.key.clone(),
-            key_envelope: std::fs::read(self.paths.drive_dir(&rec.id).join("key.bin")).ok(),
+            key_envelope,
             tmp: self.paths.tmp_dir(),
             ledger: self.ledger_path(&rec.id),
             cursor_file: self.paths.drive_dir(&rec.id).join("snapshot-state.json"),
@@ -3947,8 +3972,16 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                             let key = (node_id, route.dialog_id);
                             // a channel mirrored into a folder keeps its own title until the
                             // folder is renamed here
-                            if mirror::keeps_title(&mirror_file, node_id, &current_name) {
-                                synced_titles.insert(key, current_name.clone());
+                            match mirror::keeps_title(&mirror_file, node_id, &current_name) {
+                                Ok(true) => {
+                                    synced_titles.insert(key, current_name.clone());
+                                }
+                                Ok(false) => {}
+                                // unknown: rename nothing until it can be read
+                                Err(error) => {
+                                    tracing::warn!("folder mirroring on {id_s}: {error}");
+                                    continue;
+                                }
                             }
                             if synced_titles.get(&key) != Some(&current_name) {
                                 drop(_sync_guard);
@@ -4934,9 +4967,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let _lifecycle = d.lifecycle.lock().await;
         let run = d.run.lock().await;
         self.ensure_available()?;
-        let ctx = self
+        let mut ctx = self
             .snap_ctx(&d, &run)
             .ok_or_else(|| err(ErrorCode::Conflict, "the drive is not mounted"))?;
+        ctx.key_envelope = key_envelope(&self.paths.drive_dir(id))?;
         // taken before `run` is released, so no stop can slip in between
         let _publishing = d.publishing.lock().await;
         drop(run);

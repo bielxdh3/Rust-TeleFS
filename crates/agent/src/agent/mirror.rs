@@ -32,8 +32,14 @@ pub(super) struct Mirrored {
     awaiting: BTreeMap<String, i64>,
 }
 
-pub(super) fn keeps_title(file: &Path, folder: u64, name: &str) -> bool {
-    read(file).is_some_and(|state| state.titles.get(&folder).is_some_and(|kept| kept == name))
+pub(super) fn keeps_title(file: &Path, folder: u64, name: &str) -> std::io::Result<bool> {
+    let bytes = match std::fs::read(file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let state: Mirrored = serde_json::from_slice(&bytes)?;
+    Ok(state.titles.get(&folder).is_some_and(|kept| kept == name))
 }
 
 fn read(file: &Path) -> Option<Mirrored> {
@@ -309,8 +315,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .channel_about(channel)
             .await
             .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        let syncing =
-            sync_setting(&sync_file(&self.paths.drive_dir(&id))).is_some_and(|(on, _)| on);
+        let file = sync_file(&self.paths.drive_dir(&id));
+        let syncing = saved_sync_setting(&file)
+            .map_err(|e| err(ErrorCode::Internal, unreadable(&file, &e)))?
+            .is_some_and(|(on, _)| on);
         let mut adopt = VolumeMarker::parse(&about).is_none(); // drive storage is not a folder
         if let Some(marker) = about.strip_prefix(FOLDER_MARKER) {
             let shared = marker.strip_prefix(&format!("v2:{drive_channel}:"));
