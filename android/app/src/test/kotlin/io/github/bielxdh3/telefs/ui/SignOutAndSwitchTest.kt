@@ -254,4 +254,51 @@ class SignOutAndSwitchTest {
         rule.onNodeWithText("to TeleFS").assertExists()
         rule.onNodeWithText("to Fotos").assertDoesNotExist()
     }
+
+    private fun recreated() = AppModel(executor = executor).also {
+        it.qrScanned()
+        it.openDrive(1)
+    }
+
+    @Test
+    fun aRecreatedModelKeepsTheFolderOfAnUpload() {
+        signIn()
+        model.open(1)
+        queue("a.mp4")
+
+        val again = recreated()
+        assertEquals(1, again.state.uploads.single().folder)
+        executor.step()
+        again.tick()
+
+        assertEquals(1, again.state.entries.single { it.name == "a.mp4" }.parent)
+    }
+
+    @Test
+    fun aRecreatedModelCancelsTheUploadsOfADeletedFolder() {
+        signIn()
+        model.open(1)
+        queue("a.mp4")
+        val again = recreated()
+
+        again.open(1)
+        again.askDeleteFolder()
+        again.deleteFolder()
+
+        assertTrue(executor.uploads().isEmpty())
+    }
+
+    // The speed and the time left are worked out from it.
+    @Test
+    fun aRecreatedModelKeepsHowLongAnUploadHasBeenSending() {
+        signIn()
+        model.addFiles { listOf(PickedFile("big.mp4", 100_000_000)) }
+        repeat(6) {
+            executor.step()
+            model.tick()
+        }
+        assertEquals(6, model.state.uploads.single().seconds)
+
+        assertEquals(6, recreated().state.uploads.single().seconds)
+    }
 }
