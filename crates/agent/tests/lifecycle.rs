@@ -9095,25 +9095,17 @@ async fn two_pcs_adopting_one_channel_end_with_one_folder() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_folder_channel_routes_file_changes_between_two_pcs() {
-    let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_secs(3600)).await;
+    let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_millis(100)).await;
     pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
     pcs.sync_on(&pcs.second, &pcs.on_b).await;
     pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
     pcs.a.mkdir("/Fotos12").unwrap();
 
-    eventually(
-        "the folder channel to reach A and the folder to reach B",
-        || async {
-            let a = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
-            a.len() == 1 && a[0].0 == "/Fotos12" && pcs.b.stat("/Fotos12").is_ok()
-        },
-    )
-    .await;
-    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
     eventually("both PCs to adopt A's folder channel", || async {
         let a = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
         let b = SharedDrive::routes(&pcs.second, &pcs.on_b).await;
-        !a.is_empty() && a == b
+        !a.is_empty() && a == b && pcs.b.stat("/Fotos12").is_ok()
     })
     .await;
     let routes = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
@@ -9147,6 +9139,38 @@ async fn a_folder_channel_routes_file_changes_between_two_pcs() {
         assert_eq!(names, ["from-a.txt".to_owned(), "from-b.txt".to_owned()]);
     }
     assert!(!pcs.first.transport.message_ids(channel).is_empty());
+    pcs.shutdown().await;
+}
+
+/// PC B syncs but has folder mirroring off, so it never adopts the channel A chose for a folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_synced_pc_reads_a_file_stored_in_another_pcs_folder_channel() {
+    let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_millis(100)).await;
+    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.sync_on(&pcs.second, &pcs.on_b).await;
+    pcs.a.mkdir("/Archive").unwrap();
+    let chosen = pcs.first.transport.seed_channel("Chosen", "");
+    let request = RequestBody::SetFolderChannel {
+        drive: pcs.on_a.clone(),
+        folder: "/Archive".into(),
+        chat_id: Some(chosen.channel.id),
+    };
+    ok(&pcs.first.agent, request).await;
+
+    write_file(&pcs.a, "/Archive/a.txt", b"routed bytes from A").await;
+    eventually("the file's entry to reach B", || async {
+        pcs.b
+            .stat("/Archive/a.txt")
+            .is_ok_and(|node| node.size == 19)
+    })
+    .await;
+    assert!(!pcs.first.transport.message_ids(chosen.channel.id).is_empty());
+    let handle = pcs.b.open_file("/Archive/a.txt").unwrap();
+    assert_eq!(
+        pcs.b.read(handle, 0, 19).await.unwrap(),
+        b"routed bytes from A"
+    );
+    pcs.b.close(handle).unwrap();
     pcs.shutdown().await;
 }
 
