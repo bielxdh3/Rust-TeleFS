@@ -827,8 +827,10 @@ impl AndroidBackend {
         app_store: Arc<dyn AndroidSecretStore>,
     ) -> Result<Arc<Self>> {
         let secrets: Arc<dyn TelegramSecretStore> = Arc::new(SecretStoreAdapter(app_store));
-        let credentials = ApiCreds::resolve(secrets.as_ref())?.ok_or(ErrorCode::KeyUnavailable)?;
-        let session = MemSession::load(secrets.as_ref())?;
+        let credentials = ApiCreds::resolve(secrets.as_ref())
+            .map_err(error::BridgeError::from)?
+            .ok_or(error::ErrorCode::KeyUnavailable)?;
+        let session = MemSession::load(secrets.as_ref()).map_err(error::BridgeError::from)?;
         let api_id = credentials.api_id;
         let transport_secrets = secrets.clone();
         let transport = runtime::wait(async move {
