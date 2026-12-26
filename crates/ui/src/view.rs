@@ -2036,7 +2036,7 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         ui,
                         &mut mirror,
                         "Mirror folders and private channels",
-                        Some("A new top-level folder creates a private channel in your Telegram, and a private channel you create later appears as a folder. What already exists is not changed."),
+                        Some("A top-level folder, new or already there, gets a private channel in your Telegram, and a private channel you create later appears as a folder."),
                     )
                     .changed()
                     {

@@ -52,7 +52,7 @@
 - Clearer backup screen: friendly frequency choices, the time of the last backup and the folder destinations.
 - Listings and lookups no longer wait behind a large upload queue.
 - Uploads wait as long as Telegram asks after a FloodWait, and downloads copy less data in memory.
-- Optionally mirror new top-level folders and new private channels.
+- Optionally mirror top-level folders, including the ones already there, and new private channels.
 - Copying a file into a folder with its own channel forwards it there instead of uploading it again.
 
 ## 1.0.2

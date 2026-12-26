@@ -542,8 +542,8 @@ pub static PT_A: &[(&str, &str)] = &[
         "Espelhar pastas e canais privados",
     ),
     (
-        "A new top-level folder creates a private channel in your Telegram, and a private channel you create later appears as a folder. What already exists is not changed.",
-        "Uma nova pasta na raiz cria um canal privado no seu Telegram, e um canal privado criado depois aparece como pasta. O que já existe não é alterado.",
+        "A top-level folder, new or already there, gets a private channel in your Telegram, and a private channel you create later appears as a folder.",
+        "Uma pasta na raiz, nova ou já existente, ganha um canal privado no seu Telegram, e um canal privado criado depois aparece como pasta.",
     ),
     (
         "Folder {} · Channel {} · {} files · {}",
