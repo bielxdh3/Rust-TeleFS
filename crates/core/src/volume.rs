@@ -1178,9 +1178,18 @@ impl<S: RemoteStorage> Volume<S> {
             if creating {
                 self.content_complete(id)?;
             }
-            if wrote && !self.being_written(id, None) {
-                self.hook("finish.open_write_checked");
-                self.inner.cache.clear_open_write(id)?;
+            if wrote {
+                // Keep the handle check and marker clear atomic with a new writer marking its
+                // handle. Otherwise a concurrent write can set open_write and have this clear
+                // erase it before a process restart.
+                let handles = lock(&self.inner.handles);
+                let another_wrote = handles
+                    .values()
+                    .any(|open| open.node == id && open.wrote);
+                if !another_wrote {
+                    self.hook("finish.open_write_checked");
+                    self.inner.cache.clear_open_write(id)?;
+                }
             }
             Ok(())
         })();

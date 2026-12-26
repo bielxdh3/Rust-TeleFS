@@ -1568,6 +1568,7 @@ async fn finish_writes_does_not_clear_open_write_for_a_racing_handle() {
     let first = v.create("/f").unwrap();
     v.write(first, 0, b"first").await.unwrap();
     let second = v.open_file("/f").unwrap();
+    let id = v.stat("/f").unwrap().id;
 
     let (checked_tx, checked_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -1614,6 +1615,10 @@ async fn finish_writes_does_not_clear_open_write_for_a_racing_handle() {
     assert!(
         !reached_dirty_write_before_clear,
         "a new writer must not pass the open-write check before it is cleared"
+    );
+    assert!(
+        v.inner.cache.open_write(id).unwrap(),
+        "the racing handle's open-write marker must survive the earlier close"
     );
     drop(v);
 
