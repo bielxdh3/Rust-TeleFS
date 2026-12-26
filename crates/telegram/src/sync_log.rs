@@ -3,14 +3,14 @@
 
 use crate::snapshot::{self, SnapshotError};
 use crate::storage::{
-    CAPTION_TAG, SnapshotReadError, SyncSendGate, TelegramStorage, upload_marker,
+    CAPTION_TAG, SnapshotReadError, SyncSendGate, TelegramStorage, decode_ref, upload_marker,
 };
 use crate::transport::Transport;
 use serde::{Deserialize, Serialize};
 use telefs_core::crypto::MasterKey;
 use telefs_core::error::CoreError;
-use telefs_core::storage::UploadId;
-use telefs_core::volume::{SyncRecord, Volume};
+use telefs_core::storage::{RemoteRef, UploadId};
+use telefs_core::volume::{SyncChange, SyncRecord, Volume};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,6 +132,18 @@ impl<T: Transport> SyncLog<T> {
             if entry.from == device {
                 volume.sync_read_own(&entry.record, entry.revision)?;
             } else {
+                // another PC may have stored this file in a folder channel unknown here
+                if let SyncChange::Put {
+                    content: Some(content),
+                    ..
+                } = &entry.record.change
+                {
+                    self.storage
+                        .learn_channels(content.parts.iter().filter_map(|part| {
+                            decode_ref(&RemoteRef(part.remote.clone())).map(|(channel, _)| channel)
+                        }))
+                        .map_err(CoreError::Io)?;
+                }
                 volume.sync_merge(&entry.record, entry.revision, &entry.from, &device)?;
                 moved += 1;
             }

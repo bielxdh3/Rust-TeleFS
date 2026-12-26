@@ -9133,6 +9133,8 @@ async fn a_folder_channel_routes_file_changes_between_two_pcs() {
             .list("/Fotos12")
             .unwrap()
             .into_iter()
+            // the read-only "Telegram" view of the channel is not one of the files
+            .filter(|node| !node.readonly)
             .map(|node| node.name)
             .collect();
         names.sort();

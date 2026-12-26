@@ -692,6 +692,17 @@ struct SnapCtx<T: Transport> {
 }
 
 impl<T: Transport> SnapCtx<T> {
+    /// The routes a backup carries: the drive's own, and the channels other PCs' files are in.
+    fn backup_routing(&self) -> RemoteRouting {
+        let mut routing = lock(&self.routing).clone();
+        for channel in self.storage.synced_channels() {
+            if !routing.known_channels.contains(&channel) {
+                routing.known_channels.push(channel);
+            }
+        }
+        routing
+    }
+
     /// This PC's name, while the drive is being synced.
     fn sync_device(&self) -> Option<String> {
         sync_setting(&self.sync_file).and_then(|(on, device)| on.then_some(device))
@@ -1192,7 +1203,7 @@ impl<T: Transport> SnapCtx<T> {
                 .await
                 .map_err(|e| e.to_string())??;
         let catalog_hash = hash_hex(&bytes);
-        let routing = lock(&self.routing).clone();
+        let routing = self.backup_routing();
         let conflict_identity = conflict_identity(&fingerprint, &routing)?;
         if cursor.observed_remote_head_id == remote_id
             && stats.queue.pending_bytes == 0
@@ -1326,7 +1337,7 @@ impl<T: Transport> SnapCtx<T> {
             }
         };
         let store = store.with_sync_position(sync_position);
-        let routing = lock(&self.routing).clone();
+        let routing = self.backup_routing();
         let head = match store
             .publish_if_head(&bytes, export_ms, routing, expected_head)
             .await
@@ -3321,6 +3332,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage_cancel.clone(),
         );
         install_routes(d, Some(&storage));
+        storage
+            .remember_synced_channels(self.paths.drive_dir(&rec.id).join("synced-channels.json"));
         let mut imported_dialogs: Vec<_> = lock(&self.imported_chats).keys().copied().collect();
         imported_dialogs.extend(rec.folder_channels.values().map(|route| route.dialog_id));
         storage.configure_dialog_views(&imported_dialogs);
