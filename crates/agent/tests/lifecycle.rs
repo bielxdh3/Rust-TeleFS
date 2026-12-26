@@ -9987,6 +9987,122 @@ async fn a_synced_drive_says_a_file_waits_for_its_upload() {
     fx.agent.shutdown().await;
 }
 
+/// Regression: a setting that could not be read was taken for sync off: the mount closed the send
+/// gate and every publication failed until sync was switched again. A folder in the file's place
+/// stands for a file another program holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_sync_setting_refuses_the_mount() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    let file = fx.paths.drive_dir(&drive.id).join("sync");
+    std::fs::create_dir_all(&file).unwrap();
+
+    let answer = fx
+        .agent
+        .handle(RequestBody::Mount {
+            drive: drive.id.clone(),
+        })
+        .await;
+    assert!(answer.is_err(), "{answer:?}");
+
+    std::fs::remove_dir(&file).unwrap();
+    mount(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+}
+
+/// Regression: a key file that could not be read was taken for none, and backups then left without
+/// the key another PC needs to open them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_key_file_refuses_the_mount_and_the_backup() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    let file = fx.paths.drive_dir(&drive.id).join("key.bin");
+    std::fs::create_dir_all(&file).unwrap();
+    let request = RequestBody::Mount {
+        drive: drive.id.clone(),
+    };
+    let answer = fx.agent.handle(request).await;
+    assert!(answer.is_err(), "{answer:?}");
+
+    std::fs::remove_dir(&file).unwrap();
+    mount(&fx.agent, &drive.id).await;
+    std::fs::create_dir(&file).unwrap();
+    let request = RequestBody::SnapshotNow {
+        drive: drive.id.clone(),
+    };
+    let answer = fx.agent.handle(request).await;
+    assert!(answer.is_err(), "{answer:?}");
+    fx.agent.shutdown().await;
+}
+
+/// Regression: with the sync setting unreadable, another PC's folder channel was adopted as a new
+/// folder, which sync would then send back as one more.
+#[tokio::test]
+async fn an_unreadable_sync_setting_adopts_no_folder_channel() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    mirroring(&fx, &drive.id, true).await;
+    let channel = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
+    std::fs::create_dir_all(fx.paths.drive_dir(&drive.id).join("sync")).unwrap();
+
+    fx.transport.seed_channel(
+        "Theirs",
+        &format!("telefs-folder:v2:{channel}:0123456789abcdef"),
+    );
+    let listed = fx.transport.calls("private_channels");
+    eventually("several channel checks", || async {
+        fx.transport.calls("private_channels") >= listed + 6
+    })
+    .await;
+
+    assert!(mirrored_folders(&fx, &drive.id).await.is_empty());
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    assert!(volume.stat("/Theirs").is_err());
+    fx.agent.shutdown().await;
+}
+
+/// Regression: with the mirroring state unreadable, a channel that keeps its own title was renamed
+/// after its folder.
+#[tokio::test]
+async fn an_unreadable_mirroring_state_renames_no_channel() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    mirroring(&fx, &drive.id, true).await;
+    // a folder cannot be named like this, so the channel keeps the title
+    fx.transport.seed_channel("a/b", "");
+    eventually("the channel's folder", || async {
+        !mirrored_folders(&fx, &drive.id).await.is_empty()
+    })
+    .await;
+    ok(
+        &fx.agent,
+        RequestBody::Unmount {
+            drive: drive.id.clone(),
+        },
+    )
+    .await;
+    let renamed = fx.transport.calls("set_title");
+    let state = fx.paths.drive_dir(&drive.id).join("folder-mirroring.json");
+    std::fs::remove_file(&state).unwrap();
+    std::fs::create_dir(&state).unwrap();
+
+    mount(&fx.agent, &drive.id).await;
+    let listed = fx.transport.calls("private_channels");
+    eventually("several channel checks", || async {
+        fx.transport.calls("private_channels") >= listed + 6
+    })
+    .await;
+
+    assert_eq!(fx.transport.calls("set_title"), renamed);
+    fx.agent.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_damaged_channel_list_refuses_the_mount_and_is_kept() {
     let fx = fixture(fast(), true).await;

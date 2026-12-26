@@ -1248,3 +1248,36 @@ fn an_unreadable_daily_marker_is_not_taken_for_no_history() {
     // reading a folder fails with something other than "not found"
     assert!(read_if_there(dir.path()).is_err());
 }
+
+/// A mounted drive's context whose sync setting cannot be read: a folder is in the file's place.
+async fn unreadable_sync_setting() -> (Routed, SnapCtx<telefs_telegram::testing::FakeTransport>) {
+    let (fx, _) = backed_up().await;
+    let ctx = fx.agent.snap_ctx(&fx.drive, &*fx.drive.run.lock().await);
+    std::fs::create_dir_all(sync_file(&fx.agent.paths.drive_dir("d1"))).unwrap();
+    (fx, ctx.unwrap())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_sync_setting_fails_the_pass_instead_of_reading_as_off() {
+    let (_fx, ctx) = unreadable_sync_setting().await;
+    // "disabled" would run the deletions that sync holds back
+    assert!(ctx.sync().await.is_err());
+    assert!(ctx.sync_status("d1", false).is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_sync_setting_gives_a_backup_no_position() {
+    let (_fx, ctx) = unreadable_sync_setting().await;
+    assert!(ctx.sync_position_for_snapshot().is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_sync_setting_takes_no_conflict_copy() {
+    let (_fx, ctx) = unreadable_sync_setting().await;
+    let other = telefs_telegram::snapshot::SnapshotStore::new(ctx.storage.clone(), None)
+        .with_sync_position(Some(0));
+    other.publish(b"another PC", 1).await.unwrap();
+    let latest = other.latest().await.unwrap();
+
+    assert!(ctx.preserve_if_stale(latest).await.is_err());
+}
