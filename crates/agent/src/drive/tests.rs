@@ -292,3 +292,20 @@ fn a_damaged_settings_file_falls_back_to_the_backup() {
     std::fs::write(&backup, b"{").unwrap();
     assert!(load_write_settings_for(&settings_path, 2048).is_err());
 }
+
+/// Regression: a settings file that could not be read just then was replaced by the backup, which
+/// holds the settings from before the last save and so maybe the other write mode. A folder in
+/// the file's place stands for a file that cannot be read.
+#[test]
+fn a_settings_file_that_cannot_be_read_does_not_fall_back_to_the_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("ui-settings.json");
+    std::fs::create_dir(&settings_path).unwrap();
+    std::fs::write(
+        temp.path().join("ui-settings.json.bak"),
+        br#"{"write_mode":"save_ssd"}"#,
+    )
+    .unwrap();
+
+    assert!(load_write_settings_for(&settings_path, 2048).is_err());
+}
