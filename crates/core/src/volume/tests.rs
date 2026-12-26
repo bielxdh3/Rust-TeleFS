@@ -2140,3 +2140,62 @@ async fn a_write_racing_the_shutdown_ram_spill_is_not_lost() {
 
     assert_eq!(v.read(h, 0, 6).await.unwrap(), b"racing");
 }
+
+/// A second writer of a file marks it as half written for its own split write. The first one,
+/// still returning, must not clear that mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_writer_does_not_clear_the_second_writers_partial_mark() {
+    use std::sync::atomic::AtomicBool;
+
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.part_size = 2048;
+    fx.cfg.memory_staging = true;
+    let v = fx.open("A");
+    let h = v.create("/f").unwrap();
+    let id = v.stat("/f").unwrap().id;
+
+    let parked = Arc::new(AtomicBool::new(false));
+    let (release, released) = mpsc::channel::<()>();
+    let racer: SpillRacer = Arc::new(Mutex::new(None));
+    {
+        let (v2, racer, parked) = (v.clone(), racer.clone(), parked.clone());
+        let released = Mutex::new(released);
+        let first_ended = AtomicBool::new(false);
+        v.set_hook(move |point| match point {
+            "write.ended" if !first_ended.swap(true, Ordering::SeqCst) => {
+                let v3 = v2.clone();
+                *lock(&racer) = Some(spawn_op(async move {
+                    v3.write(h, 0, &pattern(3000)).await.unwrap();
+                }));
+                // runs out when the second writer has to wait for the first one
+                let started = std::time::Instant::now();
+                while !parked.load(Ordering::SeqCst) && started.elapsed() < BLOCKED {
+                    std::thread::yield_now();
+                }
+            }
+            // the second writer stops here, its mark set, until the test has looked
+            "write.step"
+                if first_ended.load(Ordering::SeqCst) && !parked.swap(true, Ordering::SeqCst) =>
+            {
+                lock(&released)
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap();
+            }
+            _ => {}
+        });
+    }
+    v.write(h, 0, &pattern(3000)).await.unwrap();
+
+    let started = std::time::Instant::now();
+    while !parked.load(Ordering::SeqCst) {
+        assert!(started.elapsed() < Duration::from_secs(20), "no second writer");
+        std::thread::yield_now();
+    }
+    let marked = lock(&v.guard(id)).partial_write;
+    release.send(()).unwrap();
+    let (thread, _done) = lock(&racer).take().expect("the second writer started");
+    thread.join().unwrap();
+
+    assert!(marked, "the second writer is half way and lost its mark");
+    assert!(!lock(&v.guard(id)).partial_write, "both writes ended");
+}
