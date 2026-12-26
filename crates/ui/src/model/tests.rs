@@ -1224,6 +1224,53 @@ fn notices_are_shown_and_stick_to_their_drive() {
     assert_eq!(r.toast_texts().len(), 2);
 }
 
+/// Regression: the card went on saying the backup was postponed after the retry published it.
+#[test]
+fn a_published_backup_clears_only_the_backup_notice_of_the_card() {
+    for lang in [crate::i18n::Lang::EnUs, crate::i18n::Lang::PtBr] {
+        crate::i18n::set_lang(lang);
+        for message in [
+            "backup postponed until this PC's changes are uploaded and sent to the other PCs; check Uploads for paused or failed files",
+            "snapshot failed: disk full",
+        ] {
+            let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+            let notice = |message: &str| Event::Notice {
+                drive: Some("d1".into()),
+                message: message.into(),
+            };
+            let published = || Event::BackupPublished { drive: "d1".into() };
+
+            r.event(notice(message));
+            assert!(r.m().card_errors.contains_key("d1"), "{message}");
+            r.event(published());
+            assert_eq!(r.m().card_errors.get("d1"), None, "{message}");
+
+            r.event(notice(message));
+            r.event(notice("upload of a.txt failed, retrying"));
+            r.event(published());
+            assert!(r.m().card_errors.contains_key("d1"), "{message}");
+        }
+    }
+    crate::i18n::set_lang(crate::i18n::Lang::EnUs);
+}
+
+/// The same for a backup asked for in this window and refused.
+#[test]
+fn a_published_backup_clears_a_refused_backup_request() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::SnapshotNow("d1".into()));
+    r.reply(
+        |b| matches!(b, RequestBody::SnapshotNow { .. }),
+        server(
+            ErrorCode::Conflict,
+            "backup postponed until this PC's changes are uploaded and sent to the other PCs; check Uploads for paused or failed files",
+        ),
+    );
+    assert!(r.m().card_errors.contains_key("d1"));
+    r.event(Event::BackupPublished { drive: "d1".into() });
+    assert_eq!(r.m().card_errors.get("d1"), None);
+}
+
 #[test]
 fn agent_notice_templates_are_localized_before_they_reach_toasts() {
     crate::i18n::set_lang(crate::i18n::Lang::PtBr);
@@ -2650,6 +2697,7 @@ fn synced(on: bool) -> Event {
         on,
         remote_check_succeeded: true,
         pending: 0,
+        waiting: 0,
         conflicts: 0,
         devices: Vec::new(),
     })
@@ -2790,6 +2838,7 @@ fn a_partly_unmounted_drive_is_not_shown_as_mounted_or_up_to_date() {
         on: true,
         remote_check_succeeded: true,
         pending: 0,
+        waiting: 0,
         conflicts: 0,
         devices: Vec::new(),
     }));

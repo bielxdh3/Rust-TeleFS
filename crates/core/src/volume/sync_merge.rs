@@ -4,7 +4,7 @@
 
 use super::sync::{adopt, inside, node_of_uid};
 use super::*;
-use crate::catalog::ROOT_ID;
+use crate::catalog::{ROOT_ID, delete_if_empty};
 use crate::path::{MAX_COMPONENT_UTF16, name_key, validate_component};
 
 pub(super) const CONTENT: i64 = 0;
@@ -651,22 +651,12 @@ pub(super) fn merge(
                 // changed since the deleter looked: it survives, and the deleter gets it back
                 return Ok(None);
             }
-            let children: bool = c.query_row(
-                "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent = ?1 AND deleted = 0)",
-                [node.id as i64],
-                |r| r.get(0),
-            )?;
             c.execute("DELETE FROM sync_nodes WHERE uid = ?1", [uid])?;
             let renamed = node.parent != published.parent || node.name != published.name;
-            if children || node.edited || renamed {
+            if node.edited || renamed || !delete_if_empty(c, node.id)? {
                 // in use here: publish it again as a new item
                 return Ok(None);
             }
-            c.execute(
-                "UPDATE nodes SET deleted = 1, deleted_at = ?2 WHERE id = ?1",
-                (node.id as i64, now_ms()),
-            )?;
-            c.execute("DELETE FROM upload_jobs WHERE node = ?1", [node.id as i64])?;
             Cache::forget_tx(c, node.id)?;
             return Ok(Some(node.id));
         }

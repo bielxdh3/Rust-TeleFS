@@ -3,8 +3,9 @@
 mod common;
 
 use common::*;
+use telefs_core::catalog::RemoteViewFile;
 use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
-use telefs_core::storage::RemoteStorage;
+use telefs_core::storage::{RemoteRef, RemoteStorage};
 use telefs_core::volume::{Applied, SyncRecord, Volume};
 
 const PART: u64 = 1024;
@@ -191,4 +192,123 @@ async fn a_synced_bundled_part_is_read_from_its_offset() {
     pcs.a_to_b().await;
 
     assert_eq!(read(&pcs.b, "/b.bin").await, data);
+}
+
+/// Regression: a folder whose only child is this PC's imported chat view was kept when the other
+/// PC deleted it (and then offered back as new), although deleting it here is allowed.
+async fn deleted_folder_with_only_a_view(concurrent: bool, user_child: bool) {
+    let mut pcs = Pair::new(Fx::new(PART, 1 << 20));
+    pcs.a.vol.mkdir("/d").unwrap();
+    pcs.a_to_b().await;
+    let folder = pcs.b.stat("/d").unwrap().id;
+    let chat_file = RemoteViewFile {
+        path: "chat.txt".into(),
+        size: 4,
+        remote: RemoteRef("chat-message".into()),
+    };
+    pcs.b
+        .replace_readonly_remote_view(folder, "Telegram", &[], &[chat_file])
+        .unwrap();
+    if user_child {
+        write(&pcs.b, "/d/mine.txt", b"mine").await;
+    }
+
+    pcs.a.vol.delete("/d").unwrap();
+    let mut record = pcs.a.vol.sync_pending().unwrap().remove(0);
+    let revision = pcs.log.len() as i64 + 1;
+    if concurrent {
+        // based on another revision than the one here: this is settled by the merge
+        record.base += 1;
+        pcs.b.sync_merge(&record, revision, "A", "B").unwrap();
+    } else {
+        let applied = pcs.b.sync_apply(&record, revision).unwrap();
+        let expected = if user_child {
+            Applied::Conflict
+        } else {
+            Applied::Done
+        };
+        assert_eq!(applied, expected);
+        if user_child {
+            pcs.b.sync_merge(&record, revision, "A", "B").unwrap();
+        }
+    }
+
+    if user_child {
+        assert_eq!(read(&pcs.b, "/d/mine.txt").await, b"mine");
+        assert_eq!(pcs.b.list("/d").unwrap().len(), 2, "the view stays too");
+    } else {
+        assert!(pcs.b.stat("/d").is_err(), "the folder is gone here too");
+        assert!(pcs.b.list("/").unwrap().is_empty());
+        assert!(
+            pcs.b.sync_pending().unwrap().is_empty(),
+            "the folder is not offered back"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_synced_delete_removes_a_folder_that_only_holds_the_chat_view() {
+    deleted_folder_with_only_a_view(false, false).await;
+}
+
+#[tokio::test]
+async fn a_merged_delete_removes_a_folder_that_only_holds_the_chat_view() {
+    deleted_folder_with_only_a_view(true, false).await;
+}
+
+#[tokio::test]
+async fn a_synced_delete_keeps_a_folder_with_a_file_of_this_pc() {
+    deleted_folder_with_only_a_view(false, true).await;
+    deleted_folder_with_only_a_view(true, true).await;
+}
+
+/// Regression: a file still to be uploaded is in no record, so nothing said it was missing on the
+/// other PCs.
+#[tokio::test]
+async fn a_file_not_uploaded_yet_is_counted_as_waiting() {
+    let mut pcs = Pair::new(Fx::new(PART, 1 << 20));
+    write(&pcs.a.vol, "/old.txt", b"old").await;
+    pcs.a_to_b().await;
+    assert_eq!(pcs.a.vol.sync_waiting().unwrap(), 0);
+
+    write(&pcs.a.vol, "/new.txt", b"new").await;
+    let h = pcs.a.vol.open_file("/old.txt").unwrap();
+    pcs.a.vol.write(h, 0, b"OLD").await.unwrap();
+    assert_eq!(pcs.a.vol.sync_waiting().unwrap(), 2, "one queued, one open");
+
+    pcs.a.vol.close(h).unwrap();
+    pcs.a_to_b().await;
+    assert_eq!(pcs.a.vol.sync_waiting().unwrap(), 0);
+}
+
+/// Regression: the two counts were read one after the other, so a file whose upload was confirmed
+/// in between was in neither, and the drive was shown as up to date.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_never_sent_is_always_pending_or_waiting() {
+    let fx = Fx::new(PART, 1 << 20);
+    write(&fx.vol, "/new.txt", b"first").await;
+    let vol = fx.vol.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    let reader = std::thread::spawn(move || {
+        let mut missed = 0;
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            let (pending, waiting) = vol.sync_unsent().unwrap();
+            missed += u32::from(pending.is_empty() && waiting == 0);
+        }
+        missed
+    });
+    let h = fx.vol.open_file("/new.txt").unwrap();
+    for _ in 0..40 {
+        fx.vol.write(h, 0, b"again").await.unwrap();
+        fx.vol.flush(h).unwrap();
+        fx.vol.run_uploads(1).await.unwrap();
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(reader.join().unwrap(), 0, "the file was in neither count");
+
+    fx.vol.close(h).unwrap();
+    fx.vol.run_uploads(1).await.unwrap();
+    let (pending, waiting) = fx.vol.sync_unsent().unwrap();
+    assert_eq!((pending.len(), waiting), (1, 0), "from waiting to ready");
 }

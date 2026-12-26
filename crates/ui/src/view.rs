@@ -2217,10 +2217,14 @@ fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, checking: bool, actions:
     if checking {
         widgets::muted(ui, tr("Checking for changes from other PCs…"));
     }
-    if status.remote_check_succeeded && status.pending == 0 {
+    if status.remote_check_succeeded && status.pending == 0 && status.waiting == 0 {
         widgets::muted(ui, tr("Up to date"));
-    } else if status.pending > 0 {
+    }
+    if status.pending > 0 {
         widgets::muted(ui, tf!("Changes still to send: {}", status.pending));
+    }
+    if status.waiting > 0 {
+        widgets::muted(ui, tf!("Files waiting to upload: {}", status.waiting));
     }
     if !checking && !status.remote_check_succeeded {
         widgets::muted(ui, tr("Could not check changes from other PCs"));
@@ -4405,6 +4409,7 @@ mod tests {
                 on: false,
                 remote_check_succeeded: false,
                 pending: 0,
+                waiting: 0,
                 conflicts: 0,
                 devices: Vec::new(),
             },
@@ -4545,6 +4550,7 @@ mod tests {
                     on: true,
                     remote_check_succeeded: false,
                     pending: 0,
+                    waiting: 0,
                     conflicts: 0,
                     devices: Vec::new(),
                 },
@@ -4666,6 +4672,42 @@ mod tests {
     }
 
     #[test]
+    fn a_synced_drive_with_a_file_to_upload_is_not_up_to_date_in_either_language() {
+        for (lang, expected, up_to_date) in [
+            (
+                crate::i18n::Lang::EnUs,
+                "Files waiting to upload: 2",
+                "Up to date",
+            ),
+            (
+                crate::i18n::Lang::PtBr,
+                "Arquivos aguardando envio: 2",
+                "Em dia",
+            ),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+            state.model.sync.insert(
+                "a".into(),
+                SyncStatus {
+                    drive: "a".into(),
+                    on: true,
+                    remote_check_succeeded: true,
+                    pending: 0,
+                    waiting: 2,
+                    conflicts: 0,
+                    devices: Vec::new(),
+                },
+            );
+            let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+            harness.get_by_label(expected);
+            assert!(harness.query_by_label(up_to_date).is_none());
+        }
+    }
+
+    #[test]
     fn removing_a_synced_pc_asks_first() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
@@ -4678,6 +4720,7 @@ mod tests {
                 on: true,
                 remote_check_succeeded: true,
                 pending: 0,
+                waiting: 0,
                 conflicts: 0,
                 devices: vec!["Laptop 1a2b".into()],
             },

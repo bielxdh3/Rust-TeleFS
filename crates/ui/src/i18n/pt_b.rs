@@ -1135,6 +1135,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("Changes still to send: {}", "Alterações a enviar: {}"),
     (
+        "Files waiting to upload: {}",
+        "Arquivos aguardando envio: {}",
+    ),
+    (
         "Conflicting copies to review: {}",
         "Cópias em conflito para revisar: {}",
     ),
@@ -1164,6 +1168,10 @@ pub static PT_B: &[(&str, &str)] = &[
     (
         "remote snapshot changed during publication",
         "o instantâneo remoto mudou durante a publicação",
+    ),
+    (
+        "backup postponed until this PC's changes are uploaded and sent to the other PCs; check Uploads for paused or failed files",
+        "backup adiado até as alterações deste PC serem enviadas e informadas aos outros PCs; confira em Envios se há arquivos pausados ou com falha",
     ),
     (
         "published snapshot head is missing",

@@ -1137,3 +1137,106 @@ fn an_empty_conflict_copy_is_written_again() {
 
     assert_eq!(std::fs::read(copy.join("catalog.db")).unwrap(), b"catalog");
 }
+
+/// A mounted drive with one backup made, and what its ledger holds after it.
+async fn backed_up() -> (Routed, Ledger) {
+    let fx = Routed::new().await;
+    fx.agent.do_mount(&fx.drive, false).await.unwrap();
+    fx.agent.snapshot_now("d1").await.unwrap();
+    let ledger = Ledger::load(&fx.agent.ledger_path("d1"));
+    assert_eq!(ledger.pending, None);
+    (fx, ledger)
+}
+
+/// Sync is switched on while the catalog is exported, so that export is not published.
+fn turn_sync_on_during_the_export(fx: &Routed) {
+    let file = sync_file(&fx.agent.paths.drive_dir("d1"));
+    AFTER_EXPORT.with(|step| {
+        *step.borrow_mut() = Some(Box::new(move || {
+            std::fs::write(file, "on\nthis-pc").unwrap()
+        }));
+    });
+}
+
+/// Regression: a backup given up after its export left the retention floor lowered, which held
+/// back the deletion of replaced parts until a later backup.
+#[tokio::test(flavor = "current_thread")]
+async fn a_backup_postponed_after_the_export_puts_the_ledger_back() {
+    let (fx, before) = backed_up().await;
+    turn_sync_on_during_the_export(&fx);
+
+    let refused = fx.agent.snapshot_now("d1").await.unwrap_err();
+
+    assert!(
+        refused.message.starts_with("backup postponed"),
+        "{refused:?}"
+    );
+    assert_eq!(Ledger::load(&fx.agent.ledger_path("d1")), before);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_backup_postponed_after_the_export_keeps_an_older_pending_one() {
+    let (fx, mut before) = backed_up().await;
+    before.pending = Some(7);
+    before.save(&fx.agent.ledger_path("d1")).unwrap();
+    turn_sync_on_during_the_export(&fx);
+
+    assert!(fx.agent.snapshot_now("d1").await.is_err());
+
+    assert_eq!(Ledger::load(&fx.agent.ledger_path("d1")), before);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_backup_whose_export_fails_puts_the_ledger_back() {
+    let (fx, before) = backed_up().await;
+    let tmp = fx.agent.paths.tmp_dir();
+    std::fs::remove_dir_all(&tmp).unwrap();
+    std::fs::write(&tmp, b"in the way").unwrap();
+
+    assert!(fx.agent.snapshot_now("d1").await.is_err());
+
+    assert_eq!(Ledger::load(&fx.agent.ledger_path("d1")), before);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_backup_that_cannot_note_its_publication_puts_the_ledger_back() {
+    let (fx, before) = backed_up().await;
+    let note = fx
+        .agent
+        .paths
+        .drive_dir("d1")
+        .join("snapshot-publish.pending.json.tmp");
+    std::fs::create_dir_all(note).unwrap();
+
+    assert!(fx.agent.snapshot_now("d1").await.is_err());
+
+    assert_eq!(Ledger::load(&fx.agent.ledger_path("d1")), before);
+}
+
+/// Another PC moved the head while this backup was uploading: nothing of it became the head.
+#[tokio::test(flavor = "current_thread")]
+async fn a_backup_overtaken_by_another_head_puts_the_ledger_back() {
+    let (fx, before) = backed_up().await;
+    let primary = FakeAgent::channel_of(&lock(&fx.drive.rec));
+    let other = telefs_telegram::snapshot::SnapshotStore::new(
+        TelegramStorage::new(
+            fx.agent.transport.clone(),
+            primary,
+            StorageConfig::default(),
+            CancellationToken::new(),
+        ),
+        None,
+    );
+    let (reached, release) = fx.agent.transport.pause_next_call("save_file_part");
+    let mut backup = Box::pin(fx.agent.snapshot_now("d1"));
+    tokio::select! {
+        _ = &mut backup => panic!("the upload was expected to wait"),
+        () = reached.notified() => {}
+    }
+    other.publish(b"another PC", 1).await.unwrap();
+    release.notify_one();
+
+    assert!(backup.await.is_err());
+
+    assert_eq!(Ledger::load(&fx.agent.ledger_path("d1")), before);
+}

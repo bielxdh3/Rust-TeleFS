@@ -2,7 +2,7 @@
 
 use super::sync_merge::{CONTENT, PLACE, mark};
 use super::*;
-use crate::catalog::ROOT_ID;
+use crate::catalog::{ROOT_ID, delete_if_empty};
 use crate::path::{name_key, validate_component};
 use rusqlite::OptionalExtension;
 
@@ -176,6 +176,12 @@ fn content(c: &Connection, id: NodeId, version: u64) -> Result<SyncContent> {
 
 /// The record one node needs now, if any. A moved node sends its new place first and the rest on
 /// the next pass, so that each record is based on the one before it.
+fn waiting(rows: &[Row]) -> u64 {
+    rows.iter()
+        .filter(|r| !r.dir && !r.lost && (r.busy || r.dirty))
+        .count() as u64
+}
+
 fn change(c: &Connection, row: &Row) -> Result<Option<SyncRecord>> {
     let record = |base, change| {
         Ok(Some(SyncRecord {
@@ -516,19 +522,9 @@ fn apply(c: &Connection, record: &SyncRecord, revision: i64) -> Result<(Applied,
                 let Some(row) = unchanged(c, uid, record.base)? else {
                     return Ok(CONFLICT);
                 };
-                let children: bool = c.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM nodes WHERE parent = ?1 AND deleted = 0)",
-                    [row.id as i64],
-                    |r| r.get(0),
-                )?;
-                if children {
+                if !delete_if_empty(c, row.id)? {
                     return Ok(CONFLICT);
                 }
-                c.execute(
-                    "UPDATE nodes SET deleted = 1, deleted_at = ?2 WHERE id = ?1",
-                    (row.id as i64, now_ms()),
-                )?;
-                c.execute("DELETE FROM upload_jobs WHERE node = ?1", [row.id as i64])?;
                 Cache::forget_tx(c, row.id)?;
                 stale = Some(row.id);
             }
@@ -683,6 +679,12 @@ impl<S: RemoteStorage> Volume<S> {
     /// folders (now empty). A file still uploading is held back until the remote confirms it.
     /// Publish and call again until it returns nothing.
     pub fn sync_pending(&self) -> Result<Vec<SyncRecord>> {
+        Ok(self.sync_unsent()?.0)
+    }
+
+    /// [`Volume::sync_pending`] and [`Volume::sync_waiting`] from one read of the catalog: read
+    /// apart, a file whose upload is confirmed in between is in neither.
+    pub fn sync_unsent(&self) -> Result<(Vec<SyncRecord>, u64)> {
         self.inner.db.with(|c| {
             let rows = rows(c, None)?;
             let parents: HashMap<NodeId, NodeId> =
@@ -704,8 +706,14 @@ impl<S: RemoteStorage> Volume<S> {
             if records.is_empty() {
                 sync_gate::checkpoint(c)?;
             }
-            Ok(records)
+            Ok((records, waiting(&rows)))
         })
+    }
+
+    /// Files whose content here is not confirmed on the remote yet: the other PCs cannot be told
+    /// about it, so [`Volume::sync_pending`] leaves it out.
+    pub fn sync_waiting(&self) -> Result<u64> {
+        self.inner.db.with(|c| Ok(waiting(&rows(c, None)?)))
     }
 
     /// `record` is in the channel as message `revision`.

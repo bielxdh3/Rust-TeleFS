@@ -13,6 +13,8 @@ pub const UPDATE_PREPARE_BUDGET: std::time::Duration = std::time::Duration::from
 
 /// Longest accepted string field (paths, names, messages).
 pub const MAX_STRING: usize = 4096;
+/// Why a backup of a synced drive was not made; the window knows its notice by this text.
+pub const BACKUP_POSTPONED: &str = "backup postponed until this PC's changes are uploaded and sent to the other PCs; check Uploads for paused or failed files";
 /// Longest accepted secret (phone, code, password).
 pub const MAX_SECRET: usize = 256;
 /// Most entries in any list.
@@ -1119,6 +1121,10 @@ pub enum Event {
         drive: Option<DriveId>,
         message: String,
     },
+    /// A backup of this drive was published: what said one was postponed or had failed is over.
+    BackupPublished {
+        drive: DriveId,
+    },
 }
 
 /// Where a mounted drive stands in being kept in step with other PCs.
@@ -1131,6 +1137,9 @@ pub struct SyncStatus {
     pub remote_check_succeeded: bool,
     /// Changes made here that the other PCs have not been told about.
     pub pending: u32,
+    /// Files still to be uploaded before the other PCs can be told about them.
+    #[serde(default)]
+    pub waiting: u32,
     /// Files and folders kept beside an original that another PC changed too.
     pub conflicts: u32,
     /// The other PCs deletions wait for.
