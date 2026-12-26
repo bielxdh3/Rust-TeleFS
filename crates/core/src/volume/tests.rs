@@ -1812,3 +1812,73 @@ async fn bytes_left_past_the_end_never_return_when_the_file_grows() {
         assert_eq!(got[10..50], [0; 40], "by_write {by_write}");
     }
 }
+
+/// Run `op` while shutdown persistence stands at `point`, giving it time to get through if
+/// nothing holds it back; returns once both are done.
+fn persist_with_racer(
+    v: &Vol,
+    point: &'static str,
+    op: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let racer: SpillRacer = Arc::default();
+    let slot = racer.clone();
+    let op = Mutex::new(Some(op));
+    v.inner.cache.set_test_hook(move |p| {
+        if p != point {
+            return;
+        }
+        let Some(op) = lock(&op).take() else {
+            return;
+        };
+        let (thread, done) = spawn_op(op);
+        let done = match done.recv_timeout(BLOCKED) {
+            Ok(()) => {
+                let (tx, rx) = mpsc::channel();
+                tx.send(()).unwrap();
+                rx
+            }
+            Err(_) => done,
+        };
+        *lock(&slot) = Some((thread, done));
+    });
+    v.persist_pending_writes_to_disk().unwrap();
+    let (thread, done) = lock(&racer).take().expect("persistence passed the point");
+    done.recv_timeout(Duration::from_secs(5))
+        .expect("the racing write completes");
+    thread.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_racing_the_shutdown_sync_stays_marked_unsynced() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot-A");
+    let h = put(&v, "/f", b"synced").await;
+    v.write(h, 0, b"before").await.unwrap();
+    let id = v.stat("/f").unwrap().id;
+
+    let writing = v.clone();
+    persist_with_racer(&v, "persist.synced", async move {
+        writing.write(h, 0, b"racing").await.unwrap();
+    });
+
+    assert!(
+        v.inner.cache.entry(id).unwrap().unwrap().unsynced,
+        "bytes written after the fsync must stay marked unsynced"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_racing_the_shutdown_ram_spill_is_not_lost() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot-A");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, b"before").await.unwrap();
+
+    let writing = v.clone();
+    persist_with_racer(&v, "persist.copied", async move {
+        writing.write(h, 0, b"racing").await.unwrap();
+    });
+
+    assert_eq!(v.read(h, 0, 6).await.unwrap(), b"racing");
+}

@@ -1635,6 +1635,7 @@ impl Cache {
         file.set_len(size)?;
         file.sync_all()?;
         self.fsyncs.fetch_add(1, Ordering::Relaxed);
+        self.test_hook("persist.copied");
         self.db.tx_durable(|c| {
             let changed = c.execute(
                 "UPDATE cache_entries SET volatile = 0, unsynced = 0
@@ -1676,6 +1677,7 @@ impl Cache {
             file.sync_all()?;
             self.fsyncs.fetch_add(1, Ordering::Relaxed);
         }
+        self.test_hook("persist.synced");
         self.db.tx_durable(|c| {
             c.execute(
                 "UPDATE cache_entries SET unsynced = 0
