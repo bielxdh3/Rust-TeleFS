@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.telefs_android_bridge.FoundDrive
 import uniffi.telefs_android_bridge.Upload as Queued
 import uniffi.telefs_android_bridge.UploadState
 
@@ -32,6 +33,10 @@ data class Account(val name: String, val phone: String)
 data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
 
 enum class FileKind { Image, Pdf, Sheet, Video, Other }
+
+enum class DriveNote { SearchFailed, NotReady, AddFailed }
+
+class DriveNotReady : Exception()
 
 enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed }
 
@@ -109,6 +114,12 @@ data class AppState(
     val passwordHint: String? = null,
     /** The last upload cancelled here, while it can still be sent again. */
     val cancelled: Upload? = null,
+    /** Drives found in the account that this phone does not have. */
+    val found: List<FoundDrive> = emptyList(),
+    val searching: Boolean = false,
+    /** The channel of the drive being added. */
+    val adding: Long? = null,
+    val driveNote: DriveNote? = null,
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -261,6 +272,10 @@ class AppModel(
             state.copy(screen = Screen.Drives, error = null, drives = repository.drives)
         },
     )
+
+    fun discover() {}
+
+    fun adopt(channelId: Long) {}
 
     fun createDrive() = set(state.copy(drives = state.drives + Drive(nextId++, "TeleFS")))
 

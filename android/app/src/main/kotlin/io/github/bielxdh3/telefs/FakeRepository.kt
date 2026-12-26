@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs
 
 import java.time.LocalDate
+import uniffi.telefs_android_bridge.FoundDrive
 
 /** What the screens read their drives from. */
 interface Repository {
@@ -15,6 +16,12 @@ interface Repository {
 
     /** Telegram's hint for the two-step password, if the account has one. */
     val passwordHint: String? get() = null
+
+    /** The account's drive channels. Asks Telegram: not for the main thread. */
+    fun discover(): List<FoundDrive> = emptyList()
+
+    /** Adds a found drive to this phone. [DriveNotReady] when it has published no file list. */
+    fun adopt(channelId: Long): Drive = throw UnsupportedOperationException()
 }
 
 /** Invented data held in memory, standing in for the Telegram bridge. */

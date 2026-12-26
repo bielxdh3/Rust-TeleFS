@@ -110,6 +110,9 @@ fun ListRow(
     }
 }
 
+/** "Today", "Yesterday", "Dec 21", and the year once it is not this one. */
+fun dayText(date: LocalDate, today: LocalDate, locale: Locale, todayText: String, yesterdayText: String): String = ""
+
 @Composable
 fun DrivesScreen(model: AppModel, state: AppState) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
