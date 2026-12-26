@@ -8891,6 +8891,16 @@ struct SharedDrive {
     second_paths: Paths,
 }
 
+async fn volume_file_bytes(volume: &Vol, path: &str) -> Option<Vec<u8>> {
+    let handle = volume.open_file(path).ok()?;
+    let result = match volume.fstat(handle) {
+        Ok(stat) => volume.read(handle, 0, stat.size as usize).await.ok(),
+        Err(_) => None,
+    };
+    let _ = volume.close(handle);
+    result
+}
+
 impl SharedDrive {
     async fn new(check_a: Duration, check_b: Duration) -> Self {
         let mut timings = fast();
@@ -9080,6 +9090,87 @@ async fn two_pcs_adopting_one_channel_end_with_one_folder() {
     pcs.several_channel_checks().await;
 
     pcs.assert_one("Phone", phone, channels).await;
+    pcs.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_channel_routes_file_changes_between_two_pcs() {
+    let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_secs(3600)).await;
+    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.sync_on(&pcs.second, &pcs.on_b).await;
+    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.a.mkdir("/Fotos12").unwrap();
+
+    eventually("the folder channel to reach A and the folder to reach B", || async {
+        let a = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
+        a.len() == 1 && a[0].0 == "/Fotos12" && pcs.b.stat("/Fotos12").is_ok()
+    })
+    .await;
+    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
+    eventually("both PCs to adopt A's folder channel", || async {
+        let a = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
+        let b = SharedDrive::routes(&pcs.second, &pcs.on_b).await;
+        !a.is_empty() && a == b
+    })
+    .await;
+    let routes = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
+    let channel = routes[0].1;
+
+    write_file(&pcs.a, "/Fotos12/from-a.txt", b"file from A").await;
+    eventually("A's routed file to reach B", || async {
+        volume_file_bytes(&pcs.b, "/Fotos12/from-a.txt").await.as_deref()
+            == Some(&b"file from A"[..])
+    })
+    .await;
+    write_file(&pcs.b, "/Fotos12/from-b.txt", b"file from B").await;
+    eventually("B's routed file to reach A", || async {
+        volume_file_bytes(&pcs.a, "/Fotos12/from-b.txt").await.as_deref()
+            == Some(&b"file from B"[..])
+    })
+    .await;
+
+    for volume in [&pcs.a, &pcs.b] {
+        let mut names: Vec<_> = volume
+            .list("/Fotos12")
+            .unwrap()
+            .into_iter()
+            .map(|node| node.name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["from-a.txt".to_owned(), "from-b.txt".to_owned()]
+        );
+    }
+    assert!(!pcs.first.transport.message_ids(channel).is_empty());
+    pcs.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manually_created_channel_routes_a_second_pc_file_to_both_pcs() {
+    let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_millis(100)).await;
+    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.sync_on(&pcs.second, &pcs.on_b).await;
+    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
+    let creates_before = pcs.first.transport.calls("create_channel");
+    let manual = pcs.first.transport.seed_channel("AMao12", "").channel;
+
+    eventually("both PCs to adopt AMao12 as one folder", || async {
+        let route = vec![("/AMao12".to_owned(), manual.id)];
+        SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await == route
+            && SharedDrive::routes(&pcs.second, &pcs.on_b).await == route
+    })
+    .await;
+    pcs.assert_one("AMao12", manual.id, creates_before).await;
+
+    write_file(&pcs.b, "/AMao12/from-b.txt", b"channel route from B").await;
+    eventually("B's channel file to reach A", || async {
+        volume_file_bytes(&pcs.a, "/AMao12/from-b.txt").await.as_deref()
+            == Some(&b"channel route from B"[..])
+    })
+    .await;
+    assert!(!pcs.first.transport.message_ids(manual.id).is_empty());
     pcs.shutdown().await;
 }
 

@@ -193,6 +193,68 @@ async fn two_pcs_converge_by_cycling_and_then_go_quiet() {
 }
 
 #[tokio::test]
+async fn two_pcs_converge_after_both_create_rename_and_delete_files() {
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let (a, b) = (pc(&t, channel, None), pc(&t, channel, None));
+
+    write(&a, "/from-a.txt", b"from A").await;
+    write(&b, "/from-b.txt", b"from B").await;
+    settle(&a, &b).await;
+
+    a.vol.rename("/from-a.txt", "/renamed-by-a.txt", false).unwrap();
+    b.vol.delete("/from-b.txt").unwrap();
+    settle(&a, &b).await;
+
+    for pc in [&a, &b] {
+        assert_eq!(read(pc, "/renamed-by-a.txt").await, b"from A");
+        assert!(pc.vol.stat("/from-a.txt").is_err());
+        assert!(pc.vol.stat("/from-b.txt").is_err());
+        assert!(pc.vol.sync_pending().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_pc_that_misses_an_edit_keeps_both_versions_when_it_rejoins() {
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let (a, b) = (pc(&t, channel, None), pc(&t, channel, None));
+    write(&a, "/nota.txt", b"original").await;
+    settle(&a, &b).await;
+
+    write(&a, "/nota.txt", b"edited on A").await;
+    cycle(&a, "PC-A").await;
+    write(&b, "/nota.txt", b"edited on B").await;
+    settle(&a, &b).await;
+
+    for pc in [&a, &b] {
+        assert_eq!(read(pc, "/nota.txt").await, b"edited on A");
+        assert_eq!(read(pc, "/nota.txt (conflict from PC-B)").await, b"edited on B");
+        assert!(pc.vol.sync_pending().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_shorter_overwrite_reaches_both_pcs_without_the_old_tail() {
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let (a, b) = (pc(&t, channel, None), pc(&t, channel, None));
+    write(&a, "/overwrite.txt", b"the previous content is longer").await;
+    settle(&a, &b).await;
+
+    write(&b, "/overwrite.txt", b"short").await;
+    settle(&a, &b).await;
+
+    for pc in [&a, &b] {
+        assert_eq!(read(pc, "/overwrite.txt").await, b"short");
+        let handle = pc.vol.open_file("/overwrite.txt").unwrap();
+        assert_eq!(pc.vol.fstat(handle).unwrap().size, 5);
+        pc.vol.close(handle).unwrap();
+        assert!(pc.vol.stat("/overwrite.txt (conflict from PC-B)").is_err());
+    }
+}
+
+#[tokio::test]
 async fn a_replaced_part_leaves_the_channel_only_after_the_other_pc_has_acked() {
     let t = Arc::new(FakeTransport::new());
     let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
