@@ -225,14 +225,14 @@ async fn a_pc_that_misses_an_edit_keeps_both_versions_when_it_rejoins() {
     settle(&a, &b).await;
 
     write(&a, "/nota.txt", b"edited on A").await;
-    cycle(&a, "PC-A").await;
+    cycle(&a, "A").await;
     write(&b, "/nota.txt", b"edited on B").await;
     settle(&a, &b).await;
 
     for pc in [&a, &b] {
         assert_eq!(read(pc, "/nota.txt").await, b"edited on A");
         assert_eq!(
-            read(pc, "/nota.txt (conflict from PC-B)").await,
+            read(pc, "/nota.txt (conflict from B)").await,
             b"edited on B"
         );
         assert!(pc.vol.sync_pending().unwrap().is_empty());
@@ -255,7 +255,7 @@ async fn a_shorter_overwrite_reaches_both_pcs_without_the_old_tail() {
         let handle = pc.vol.open_file("/overwrite.txt").unwrap();
         assert_eq!(pc.vol.fstat(handle).unwrap().size, 5);
         pc.vol.close(handle).unwrap();
-        assert!(pc.vol.stat("/overwrite.txt (conflict from PC-B)").is_err());
+        assert!(pc.vol.stat("/overwrite.txt (conflict from B)").is_err());
     }
 }
 
@@ -280,7 +280,7 @@ async fn three_hundred_small_files_sync_to_the_other_pc_once() {
         assert_eq!(read(&b, &path).await, data.as_bytes(), "{path}");
     }
     let downloads = t.calls("get_file");
-    assert_eq!(cycle(&a, "PC-A").await + cycle(&b, "PC-B").await, 0);
+    assert_eq!(cycle(&a, "A").await + cycle(&b, "B").await, 0);
     assert_eq!(t.calls("get_file"), downloads, "files are not read twice");
 }
 
