@@ -1965,7 +1965,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             secrets,
             telefs_telegram::auth::system_clock(),
         ));
-        let write_settings = load_write_settings(&paths.ui_settings_file());
+        let write_settings = load_write_settings(&paths.ui_settings_file())?;
         let write_buffer_limit = u64::from(write_settings.buffer_limit_mb) << 20;
         // One maximum chunk's two payload copies must fit while write staging is full.
         let upload_headroom = 2 * telefs_telegram::ranges::PART_SIZE;

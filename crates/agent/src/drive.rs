@@ -204,28 +204,34 @@ impl Default for UiWriteSettings {
 }
 
 /// The UI settings file is the persistent source for the global write mode.
-pub fn load_write_settings(path: &Path) -> WriteSettings {
+pub fn load_write_settings(path: &Path) -> Result<WriteSettings, String> {
     load_write_settings_for(path, machine_cap_mb())
 }
 
 /// [`load_write_settings`] for a PC whose RAM buffer may be at most `cap_mb`. The old 256 MiB
 /// default moves up to the new default until the migration marker next to the file exists; a
-/// value above the cap is brought down to it.
-pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> WriteSettings {
+/// value above the cap is brought down to it. Only a missing file means the defaults: after a
+/// failed read the person's write mode and buffer are unknown.
+pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> Result<WriteSettings, String> {
     let fresh = WriteSettings {
         buffer_limit_mb: default_mb(cap_mb),
         ..WriteSettings::default()
     };
-    let Ok(bytes) = std::fs::read(path) else {
-        return fresh;
+    let unreadable = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(fresh),
+        Err(e) => return Err(unreadable(&e)),
     };
-    let Ok(settings) = serde_json::from_slice::<UiWriteSettings>(&bytes) else {
-        return fresh;
+    let settings: UiWriteSettings = serde_json::from_slice(&bytes).map_err(|e| unreadable(&e))?;
+    let migrated = match path.parent() {
+        Some(dir) => dir
+            .join(MIGRATION_MARKER)
+            .try_exists()
+            .map_err(|e| unreadable(&e))?,
+        None => false,
     };
-    let migrated = path
-        .parent()
-        .is_some_and(|dir| dir.join(MIGRATION_MARKER).exists());
-    WriteSettings {
+    Ok(WriteSettings {
         mode: settings.write_mode,
         buffer_limit_mb: effective_mb(settings.write_buffer_mb, migrated, cap_mb),
         upload_part_size_mb: if UPLOAD_PART_SIZE_MB_OPTIONS.contains(&settings.upload_part_size_mb)
@@ -234,7 +240,7 @@ pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> WriteSettings {
         } else {
             DEFAULT_UPLOAD_PART_SIZE_MB
         },
-    }
+    })
 }
 
 pub fn apply_write_settings(cfg: &mut telefs_core::volume::VolumeConfig, settings: WriteSettings) {
