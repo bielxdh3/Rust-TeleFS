@@ -260,6 +260,31 @@ async fn a_shorter_overwrite_reaches_both_pcs_without_the_old_tail() {
 }
 
 #[tokio::test]
+async fn three_hundred_small_files_sync_to_the_other_pc_once() {
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let (a, b) = (pc(&t, channel, None), pc(&t, channel, None));
+
+    for index in 0..300 {
+        let path = format!("/small-{index:03}.txt");
+        let data = format!("small file {index}");
+        write(&a, &path, data.as_bytes()).await;
+    }
+    settle(&a, &b).await;
+
+    assert_eq!(a.vol.list("/").unwrap().len(), 300);
+    assert_eq!(b.vol.list("/").unwrap().len(), 300);
+    for index in 0..300 {
+        let path = format!("/small-{index:03}.txt");
+        let data = format!("small file {index}");
+        assert_eq!(read(&b, &path).await, data.as_bytes(), "{path}");
+    }
+    let downloads = t.calls("get_file");
+    assert_eq!(cycle(&a, "PC-A").await + cycle(&b, "PC-B").await, 0);
+    assert_eq!(t.calls("get_file"), downloads, "files are not read twice");
+}
+
+#[tokio::test]
 async fn a_replaced_part_leaves_the_channel_only_after_the_other_pc_has_acked() {
     let t = Arc::new(FakeTransport::new());
     let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
