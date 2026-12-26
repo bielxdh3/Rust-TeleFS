@@ -1187,7 +1187,7 @@ impl<S: RemoteStorage> Volume<S> {
                 self.content_complete(id)?;
             }
             if wrote && !self.being_written(id, None) {
-                self.hook("finish.check");
+                self.hook("finish.open_write_checked");
                 self.inner.cache.clear_open_write(id)?;
             }
             Ok(())
@@ -1343,10 +1343,9 @@ impl<S: RemoteStorage> Volume<S> {
     /// Before dirty bytes are written: durably record that the file now has data newer than
     /// its last fsync (once per flush cycle, so the cost is one commit per flush).
     fn note_unsynced(&self, id: NodeId, st: &mut NodeState) -> Result<()> {
-        if !st.unsynced {
-            self.inner.cache.mark_unsynced(id)?;
-            st.unsynced = true;
-        }
+        // Shutdown persistence may clear the durable marker without touching this in-memory hint.
+        self.inner.cache.mark_unsynced(id)?;
+        st.unsynced = true;
         Ok(())
     }
 
