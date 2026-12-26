@@ -139,6 +139,7 @@ pub fn chunk_stall(progress: &Progress, len: usize) -> Duration {
 
 /// Start a bounded duplicate after a request exceeds four times the median known peer RTT.
 /// Using the peer deadline catches a tail request before its lane's own RTT estimate updates.
+#[cfg(any(feature = "grammers", test))]
 pub(crate) fn slow_lane_hedge_delay(progress: &[Progress], lane: usize) -> Option<Duration> {
     progress.get(lane)?;
     let mut peers: Vec<_> = progress
@@ -156,6 +157,7 @@ pub(crate) fn slow_lane_hedge_delay(progress: &[Progress], lane: usize) -> Optio
 }
 
 /// Start one bounded duplicate after `delay`; keep whichever copy succeeds first.
+#[cfg(any(feature = "grammers", test))]
 pub(crate) async fn first_success_with_optional_hedge<T, E, F1, F2, Make, Stop>(
     first: F1,
     delay: Duration,
@@ -314,6 +316,7 @@ impl Progress {
         self.lock().in_flight_bytes
     }
 
+    #[cfg(any(feature = "grammers", test))]
     pub(crate) fn take_round_trip_samples(&self) -> Vec<Duration> {
         self.lock().round_trips.drain(..).collect()
     }

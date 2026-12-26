@@ -1,0 +1,4 @@
+# The only consumer is the Android app: use Android's cleaner, guarded by the API level, instead of
+# java.lang.ref.Cleaner, which Android 10 does not have.
+[bindings.kotlin]
+android = true

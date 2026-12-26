@@ -32,9 +32,19 @@ use tokio_util::sync::CancellationToken;
 pub const MAX_FILE_SIZE: u64 = 1 << 50;
 /// The most a pause may make be sent again: a larger part on the wire is finished instead.
 const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
+/// How soon an upload that found a write half applied is tried again, if the write goes on.
+const PARTIAL_WRITE_RETRY: Duration = Duration::from_millis(200);
 /// RAM staging is capped at 1024 MiB even when an internal caller supplies a larger limit.
 pub const MAX_MEMORY_STAGING_BYTES: u64 = 4096 << 20;
 pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
+const DEVICE_CACHE_LIMIT_BYTES: u64 = 2 << 30;
+const DEVICE_MEMORY_STAGING_LIMIT_BYTES: u64 = 128 << 20;
+const DEVICE_UPLOAD_PART_SIZE_BYTES: u64 = 8 << 20;
+const MIN_DEVICE_UPLOAD_PART_SIZE_BYTES: u64 = 1 << 20;
+const DEVICE_REMOTE_CONCURRENCY: u64 = 4;
+/// RAM kept above the write buffer for the two copies of one 512 KiB upload chunk, as on the PC:
+/// without it a backend sharing the budget cannot send anything once the buffer is full.
+const DEVICE_UPLOAD_HEADROOM_BYTES: u64 = 1 << 20;
 
 pub use crate::cache::FreeSpace;
 pub use crate::catalog::RemoteViewFile;
@@ -121,6 +131,57 @@ impl Default for VolumeConfig {
             free_space: None,
             ram_budget: None,
         }
+    }
+}
+
+/// Conservative cache and upload settings derived from a device resource snapshot.
+///
+/// Create one profile when opening volumes for a device and apply it to each config so the
+/// volumes share the same RAM staging budget. Resource readings are snapshots; callers can
+/// create a new profile when they next open or remount after available storage changes.
+#[derive(Debug, Clone)]
+pub struct DeviceResourceProfile {
+    pub cache_limit: u64,
+    pub staging_limit: u64,
+    pub part_size: u64,
+    pub max_remote_concurrency: usize,
+    ram_budget: Arc<crate::cache::RamBudget>,
+}
+
+impl DeviceResourceProfile {
+    /// Compute mobile defaults from installed RAM and the cache disk's current free bytes.
+    pub fn from_snapshot(total_memory_bytes: u64, free_storage_bytes: u64) -> Self {
+        let cache_limit = (free_storage_bytes / 4).min(DEVICE_CACHE_LIMIT_BYTES);
+        let staging_limit = (total_memory_bytes / 16)
+            .min(free_storage_bytes / 32)
+            .min(DEVICE_MEMORY_STAGING_LIMIT_BYTES);
+        let part_size = (staging_limit / 8).clamp(
+            MIN_DEVICE_UPLOAD_PART_SIZE_BYTES,
+            DEVICE_UPLOAD_PART_SIZE_BYTES,
+        );
+        let max_remote_concurrency = (staging_limit / part_size / DEVICE_REMOTE_CONCURRENCY)
+            .clamp(1, DEVICE_REMOTE_CONCURRENCY) as usize;
+
+        Self {
+            cache_limit,
+            staging_limit,
+            part_size,
+            max_remote_concurrency,
+            ram_budget: crate::cache::RamBudget::with_upload_headroom(
+                staging_limit,
+                DEVICE_UPLOAD_HEADROOM_BYTES.min(staging_limit),
+            ),
+        }
+    }
+
+    /// Apply this profile's limits while preserving other caller-selected volume options.
+    pub fn apply_to(&self, config: &mut VolumeConfig) {
+        config.cache_limit = self.cache_limit;
+        config.staging_limit = Some(self.staging_limit);
+        config.memory_staging = true;
+        config.part_size = self.part_size;
+        config.max_remote_concurrency = self.max_remote_concurrency;
+        config.ram_budget = Some(self.ram_budget.clone());
     }
 }
 
@@ -453,6 +514,27 @@ impl<S> Drop for Inner<S> {
 /// Count of puts in flight per publication (see [`Inner::live`]).
 type Live = Arc<Mutex<HashMap<UploadId, u32>>>;
 
+/// Marks a file as half written while this lives: an upload may send its parts, but does not
+/// publish them. Dropping it makes a publication put off meanwhile due at once.
+struct PartialWrite<S> {
+    vol: Volume<S>,
+    id: NodeId,
+    guard: Arc<Mutex<NodeState>>,
+}
+
+impl<S> Drop for PartialWrite<S> {
+    fn drop(&mut self) {
+        let mut st = lock(&self.guard);
+        st.partial_write = false;
+        if std::mem::take(&mut st.publish_deferred)
+            && let Err(e) = self.vol.inner.queue.run_now(self.id)
+        {
+            // the job is still queued and runs when its delay ends
+            tracing::warn!("could not hurry a deferred upload: {e}");
+        }
+    }
+}
+
 struct ActiveUploadPart<'a>(&'a AtomicU64);
 
 impl ActiveUploadPart<'_> {
@@ -557,6 +639,8 @@ pub(super) struct UploadBytes {
 
 impl UploadBytes {
     fn new(capacity: usize) -> Self {
+        // 32-bit targets allow fewer permits than a u32 counts.
+        let capacity = capacity.min(Semaphore::MAX_PERMITS);
         let capacity = u32::try_from(capacity).unwrap_or(u32::MAX).max(1);
         Self {
             permits: Semaphore::new(capacity as usize),
@@ -595,6 +679,32 @@ async fn upload_permits<'a>(
         }
     };
     Ok(Some((slot, byte_permit)))
+}
+
+fn ensure_running(stop: &CancellationToken) -> Result<()> {
+    if stop.is_cancelled() {
+        Err(CoreError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Run `operation`, which watches `stop`, and cancel `stop` once `token` is. The operation is not
+/// dropped: it unwinds by itself, so no claim or reservation is left behind.
+async fn stoppable<T>(
+    token: &CancellationToken,
+    stop: &CancellationToken,
+    operation: impl Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::pin!(operation);
+    tokio::select! {
+        biased;
+        () = token.cancelled() => {
+            stop.cancel();
+            operation.await
+        }
+        result = &mut operation => result,
+    }
 }
 
 impl<S: RemoteStorage> Volume<S> {
@@ -817,12 +927,30 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn mkdir(&self, path: &str) -> Result<Node> {
         self.require_writable()?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
-        if self.inner.catalog.in_remote_view(&parent)? {
+        self.mkdir_under(&parent, &name)
+    }
+
+    /// [`Volume::mkdir`] for callers that keep node ids instead of paths.
+    pub fn mkdir_in(&self, parent: NodeId, name: &str) -> Result<Node> {
+        self.require_writable()?;
+        self.mkdir_under(&self.dir_id(parent)?, name)
+    }
+
+    fn mkdir_under(&self, parent: &Node, name: &str) -> Result<Node> {
+        if self.inner.catalog.in_remote_view(parent)? {
             return Err(CoreError::InvalidMove(
                 "cannot create a child in a read-only directory",
             ));
         }
-        self.inner.catalog.mkdir(parent.id, &name)
+        self.inner.catalog.mkdir(parent.id, name)
+    }
+
+    fn dir_id(&self, id: NodeId) -> Result<Node> {
+        let node = self.inner.catalog.get(id)?;
+        if node.kind != NodeKind::Dir {
+            return Err(CoreError::NotADirectory);
+        }
+        Ok(node)
     }
 
     /// [`Volume::mkdir`] for a folder that every PC sharing the drive makes on its own: the same
@@ -865,6 +993,11 @@ impl<S: RemoteStorage> Volume<S> {
             .replace_readonly_remote_view(folder, child, directories, files)
     }
 
+    /// See [`Catalog::remote_view_refs`].
+    pub fn remote_view_refs(&self) -> Result<Vec<RemoteRef>> {
+        self.inner.catalog.remote_view_refs()
+    }
+
     /// Remove a read-only remote tree from the catalog without deleting any remote documents.
     pub fn remove_readonly_remote_tree(&self, root: &str) -> Result<()> {
         self.inner.catalog.remove_readonly_remote_tree(root)
@@ -891,6 +1024,12 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub fn by_uid(&self, uid: &str) -> Result<Node> {
         self.inner.catalog.by_uid(uid)
+    }
+
+    /// Whether `id` has no content to read yet: it is still being written or imported, or what
+    /// it was to hold was lost before it was ever published.
+    pub fn is_incomplete(&self, id: NodeId) -> Result<bool> {
+        self.inner.catalog.is_incomplete(id)
     }
 
     /// Attributes by node id, for callers that keep ids instead of paths.
@@ -967,15 +1106,30 @@ impl<S: RemoteStorage> Volume<S> {
         self.require_writable()?;
         let node = self.resolve(from)?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(to)?)?;
-        if self.inner.catalog.in_remote_view(&node)?
-            || self.inner.catalog.in_remote_view(&parent)?
-        {
+        self.move_node(node, &parent, &name, replace)
+    }
+
+    /// [`Volume::rename`] by node id: move `id` under the folder `new_parent` as `new_name`.
+    pub fn rename_id(
+        &self,
+        id: NodeId,
+        new_parent: NodeId,
+        new_name: &str,
+        replace: bool,
+    ) -> Result<Node> {
+        self.require_writable()?;
+        let node = self.inner.catalog.get(id)?;
+        self.move_node(node, &self.dir_id(new_parent)?, new_name, replace)
+    }
+
+    fn move_node(&self, node: Node, parent: &Node, name: &str, replace: bool) -> Result<Node> {
+        if self.inner.catalog.in_remote_view(&node)? || self.inner.catalog.in_remote_view(parent)? {
             return Err(CoreError::InvalidMove(
                 "a read-only remote view cannot be changed",
             ));
         }
         let replacing_file = if replace && node.kind == NodeKind::File {
-            match self.inner.catalog.lookup(parent.id, &name) {
+            match self.inner.catalog.lookup(parent.id, name) {
                 Ok(target) => {
                     target.id != node.id && target.kind == NodeKind::File && !target.readonly
                 }
@@ -1002,11 +1156,11 @@ impl<S: RemoteStorage> Volume<S> {
             }
             self.inner
                 .catalog
-                .rename_replacing(node.id, parent.id, &name, replace)?
+                .rename_replacing(node.id, parent.id, name, replace)?
         } else {
             self.inner
                 .catalog
-                .rename_replacing(node.id, parent.id, &name, replace)?
+                .rename_replacing(node.id, parent.id, name, replace)?
         };
         if let Some(old) = replaced {
             self.forget(old)?;
@@ -1018,14 +1172,36 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn delete(&self, path: &str) -> Result<()> {
         self.require_writable()?;
         let node = self.resolve(path)?;
-        if self.inner.catalog.in_remote_view(&node)? {
-            return Err(CoreError::InvalidMove(
-                "a read-only remote view cannot be changed",
-            ));
-        }
+        self.delete_node(node.id, node, |catalog, id| catalog.delete(id))
+    }
+
+    /// [`Volume::delete`] by node id.
+    pub fn delete_id(&self, id: NodeId) -> Result<()> {
+        self.require_writable()?;
+        let node = self.inner.catalog.get(id)?;
+        self.delete_node(id, node, |catalog, id| catalog.delete(id))
+    }
+
+    /// [`Volume::delete_id`] for a walk down the folder `top`: deletes `id` only while it is still
+    /// in `parent` and inside `top`, and is `NotFound` once somebody moved it away.
+    pub fn delete_within(&self, id: NodeId, parent: NodeId, top: NodeId) -> Result<()> {
+        self.require_writable()?;
+        let node = self.inner.catalog.get(id)?;
+        self.delete_node(id, node, |catalog, id| {
+            catalog.delete_within(id, parent, top)
+        })
+    }
+
+    fn delete_node(
+        &self,
+        id: NodeId,
+        node: Node,
+        delete: impl FnOnce(&Catalog, NodeId) -> Result<()>,
+    ) -> Result<()> {
+        self.ensure_not_remote_view(&node)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
-        self.inner.catalog.delete(node.id)?;
+        delete(&self.inner.catalog, id)?;
         st.bump_all();
         let removed = self.inner.cache.remove(node.id);
         self.cancel_node(node.id);
@@ -1089,12 +1265,22 @@ impl<S: RemoteStorage> Volume<S> {
     pub fn create(&self, path: &str) -> Result<Handle> {
         self.require_writable()?;
         let (parent, name) = self.inner.catalog.resolve_parent(&VPath::parse(path)?)?;
-        if self.inner.catalog.in_remote_view(&parent)? {
+        self.create_under(&parent, &name)
+    }
+
+    /// [`Volume::create`] for callers that keep node ids instead of paths.
+    pub fn create_in(&self, parent: NodeId, name: &str) -> Result<Handle> {
+        self.require_writable()?;
+        self.create_under(&self.inner.catalog.get(parent)?, name)
+    }
+
+    fn create_under(&self, parent: &Node, name: &str) -> Result<Handle> {
+        if self.inner.catalog.in_remote_view(parent)? {
             return Err(CoreError::InvalidMove(
                 "cannot create a child in a read-only directory",
             ));
         }
-        let node = self.inner.catalog.create_incomplete(parent.id, &name)?;
+        let node = self.inner.catalog.create_incomplete(parent.id, name)?;
         let h = self.new_handle(node.id);
         if let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
             open.creating = true;
@@ -1103,7 +1289,15 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     pub fn open_file(&self, path: &str) -> Result<Handle> {
-        let node = self.resolve(path)?;
+        self.open_node(self.resolve(path)?)
+    }
+
+    /// [`Volume::open_file`] by node id: the id still names the file after a rename or move.
+    pub fn open_id(&self, id: NodeId) -> Result<Handle> {
+        self.open_node(self.inner.catalog.get(id)?)
+    }
+
+    fn open_node(&self, node: Node) -> Result<Handle> {
         if node.kind == NodeKind::Dir {
             return Err(CoreError::IsADirectory);
         }
@@ -1321,16 +1515,6 @@ impl<S: RemoteStorage> Volume<S> {
         self.inner.quiesce.cancel();
     }
 
-    /// Refuses a new write or truncate once the volume is quiesced (reads are refused by
-    /// [`Volume::read`], which also stops a read already waiting for the remote).
-    fn ensure_not_quiesced(&self) -> Result<()> {
-        if self.inner.quiesce.is_cancelled() {
-            Err(CoreError::Cancelled)
-        } else {
-            Ok(())
-        }
-    }
-
     /// Before dirty bytes are written: durably record that the file now has data newer than
     /// its last fsync (once per flush cycle, so the cost is one commit per flush).
     fn note_unsynced(&self, id: NodeId, st: &mut NodeState) -> Result<()> {
@@ -1410,9 +1594,81 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// Whether what a read of `h` downloads stays in the cache: not so for a dirty file or a
+    /// remote view, where fetching ahead would only download the same bytes twice.
+    pub fn read_fills_cache(&self, h: Handle) -> Result<bool> {
+        let id = self.node_of(h)?;
+        let guard = self.guard(id);
+        let _st = lock(&guard);
+        let node = self.file(id)?;
+        if node.readonly && self.inner.catalog.remote_view_file(id)?.is_some() {
+            return Ok(false);
+        }
+        Ok(!self.inner.cache.entry(id)?.is_some_and(|e| e.dirty))
+    }
+
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
+        let stop = &self.inner.quiesce;
+        let mut partial = None;
+        self.write_until(h, offset, data, stop, &mut 0, &mut partial)
+            .await
+    }
+
+    /// Like [`Volume::write`]; cancelling `token` ends this write with `Cancelled`, leaving other
+    /// operations alone. A write already applied in part (a RAM-backed one waiting for room) is
+    /// not published as it stands: the file is held as `unverified`, with the accepted bytes
+    /// kept, until [`Volume::resolve_unverified`] decides.
+    pub async fn write_cancellable(
+        &self,
+        h: Handle,
+        offset: u64,
+        data: &[u8],
+        token: &CancellationToken,
+    ) -> Result<()> {
+        let stop = self.inner.quiesce.child_token();
+        // resolved first: the handle may be closed while the write waits
+        let id = self.node_of(h);
+        let mut applied = 0;
+        // outlives the write itself, so nothing is published before the file is held
+        let mut partial = None;
+        let write = self.write_until(h, offset, data, &stop, &mut applied, &mut partial);
+        let result = stoppable(token, &stop, write).await;
+        if token.is_cancelled() && result.is_err() {
+            if applied > 0 {
+                self.hold_partial_write(id?)?;
+            }
+            return Err(CoreError::Cancelled);
+        }
+        result
+    }
+
+    /// Keep a half applied write from being published once it is no longer under way. The new
+    /// epoch stops an upload that is already running before it publishes. With nothing dirty,
+    /// there is nothing to hold.
+    fn hold_partial_write(&self, id: NodeId) -> Result<()> {
+        let guard = self.guard(id);
+        let mut st = lock(&guard);
+        if !self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) {
+            return Ok(());
+        }
+        st.bump_all();
+        self.inner.cache.mark_write_pending(id)?;
+        self.inner.queue.mark_unverified(id)
+    }
+
+    /// [`Volume::write`] until `stop`; `applied` counts the bytes the file has taken. A write
+    /// split in chunks leaves its mark in `partial`, which the caller drops once it is done.
+    async fn write_until(
+        &self,
+        h: Handle,
+        offset: u64,
+        data: &[u8],
+        stop: &CancellationToken,
+        applied: &mut usize,
+        partial: &mut Option<PartialWrite<S>>,
+    ) -> Result<()> {
         self.require_writable()?;
-        self.ensure_not_quiesced()?;
+        ensure_running(stop)?;
         let id = self.node_of(h)?;
         offset
             .checked_add(data.len() as u64)
@@ -1423,17 +1679,17 @@ impl<S: RemoteStorage> Volume<S> {
             return Ok(()); // nothing to change: no download, no dirty data
         }
         let _writer = if self.inner.cfg.memory_staging {
-            Some(self.lock_writer(id).await?)
+            Some(self.lock_writer(id, stop).await?)
         } else {
             None
         };
         self.mark_handle_wrote(h);
-        let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
+        let mut wait = Backoff::new(self.inner.cfg.stall_timeout, stop.clone());
         let mut waiting_logged = false;
         let part_size = self.part_geometry().2.max(1);
-        let mut written = 0;
-        while written < data.len() {
-            self.ensure_not_quiesced()?;
+        while *applied < data.len() {
+            let written = *applied;
+            ensure_running(stop)?;
             wait.reset();
             let write_offset = offset + written as u64;
             let chunk_len = if self.inner.cfg.memory_staging {
@@ -1443,16 +1699,25 @@ impl<S: RemoteStorage> Volume<S> {
                 data.len() - written
             };
             let chunk_end = write_offset + chunk_len as u64;
+            if partial.is_none() && written + chunk_len < data.len() {
+                let guard = self.guard(id);
+                lock(&guard).partial_write = true;
+                *partial = Some(PartialWrite {
+                    vol: self.clone(),
+                    id,
+                    guard,
+                });
+            }
             let chunk = &data[written..written + chunk_len];
             loop {
-                self.ensure_not_quiesced()?;
+                ensure_running(stop)?;
                 match self.write_step(id, write_offset, chunk_end, chunk)? {
                     Step::Done => break,
                     Step::Fetch {
                         blocks,
                         epoch,
                         keep,
-                    } => match self.fetch_blocks_or_quiesce(id, &blocks, epoch).await? {
+                    } => match self.fetch_blocks_until(id, &blocks, epoch, stop).await? {
                         Fetched::Done => {}
                         Fetched::Stale => tokio::task::yield_now().await,
                         Fetched::NoRoom { refusal } => {
@@ -1461,7 +1726,7 @@ impl<S: RemoteStorage> Volume<S> {
                                 waiting_logged = true;
                             }
                             let started = Instant::now();
-                            let result = self.make_room(id, &mut wait, &keep, refusal).await;
+                            let result = self.make_room(id, &mut wait, &keep, refusal, stop).await;
                             self.inner
                                 .write_buffer_stats
                                 .add_buffer_wait(started.elapsed());
@@ -1474,7 +1739,7 @@ impl<S: RemoteStorage> Volume<S> {
                             waiting_logged = true;
                         }
                         let started = Instant::now();
-                        let result = self.make_room(id, &mut wait, &keep, refusal).await;
+                        let result = self.make_room(id, &mut wait, &keep, refusal, stop).await;
                         self.inner
                             .write_buffer_stats
                             .add_buffer_wait(started.elapsed());
@@ -1482,23 +1747,24 @@ impl<S: RemoteStorage> Volume<S> {
                     }
                 }
             }
-            written += chunk_len;
+            *applied += chunk_len;
         }
         Ok(())
     }
 
-    /// [`Volume::fetch_blocks`], which a writer stops waiting for once the volume is quiesced: the
+    /// [`Volume::fetch_blocks`], which a writer stops waiting for once it is stopped: the
     /// remote read it waits for may never answer. Dropping it is safe, since each block becomes
     /// resident only after its bytes have arrived.
-    async fn fetch_blocks_or_quiesce(
+    async fn fetch_blocks_until(
         &self,
         id: NodeId,
         blocks: &[u64],
         epoch: u64,
+        stop: &CancellationToken,
     ) -> Result<Fetched> {
         tokio::select! {
             biased;
-            () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+            () = stop.cancelled() => Err(CoreError::Cancelled),
             fetched = self.fetch_blocks(id, blocks, epoch) => fetched,
         }
     }
@@ -1510,7 +1776,32 @@ impl<S: RemoteStorage> Volume<S> {
         if self.file(id)?.size != len {
             self.mark_handle_wrote(h);
         }
-        self.truncate_node(id, len, false, Some(h)).await
+        self.truncate_node(id, len, false, &self.inner.quiesce, Some(h))
+            .await
+    }
+
+    /// Like [`Volume::truncate`]; cancelling `token` ends it with `Cancelled` before the length
+    /// changes, leaving other operations alone.
+    pub async fn truncate_cancellable(
+        &self,
+        h: Handle,
+        len: u64,
+        token: &CancellationToken,
+    ) -> Result<()> {
+        self.require_writable()?;
+        let id = self.node_of(h)?;
+        if token.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        if self.file(id)?.size != len {
+            self.mark_handle_wrote(h);
+        }
+        let stop = self.inner.quiesce.child_token();
+        let truncate = self.truncate_node(id, len, false, &stop, Some(h));
+        match stoppable(token, &stop, truncate).await {
+            Err(_) if token.is_cancelled() => Err(CoreError::Cancelled),
+            result => result,
+        }
     }
 
     /// `by_import` is set only by the import that replaces the file, which may cut it while
@@ -1520,20 +1811,21 @@ impl<S: RemoteStorage> Volume<S> {
         id: NodeId,
         len: u64,
         by_import: bool,
+        stop: &CancellationToken,
         h: Option<Handle>,
     ) -> Result<()> {
-        self.ensure_not_quiesced()?;
+        ensure_running(stop)?;
         if len > MAX_FILE_SIZE {
             return Err(CoreError::TooLarge);
         }
         let _writer = if !by_import && self.inner.cfg.memory_staging {
-            Some(self.lock_writer(id).await?)
+            Some(self.lock_writer(id, stop).await?)
         } else {
             None
         };
-        let mut wait = Backoff::new(self.inner.cfg.stall_timeout, self.inner.quiesce.clone());
+        let mut wait = Backoff::new(self.inner.cfg.stall_timeout, stop.clone());
         loop {
-            self.ensure_not_quiesced()?;
+            ensure_running(stop)?;
             match self.truncate_step(id, len, by_import, h)? {
                 // still under the writer lock
                 Step::Done => return Ok(()),
@@ -1543,13 +1835,13 @@ impl<S: RemoteStorage> Volume<S> {
                     keep,
                 } => {
                     if let Fetched::NoRoom { refusal } =
-                        self.fetch_blocks_or_quiesce(id, &blocks, epoch).await?
+                        self.fetch_blocks_until(id, &blocks, epoch, stop).await?
                     {
-                        self.make_room(id, &mut wait, &keep, refusal).await?;
+                        self.make_room(id, &mut wait, &keep, refusal, stop).await?;
                     }
                 }
                 Step::NeedSpace { keep, refusal } => {
-                    self.make_room(id, &mut wait, &keep, refusal).await?;
+                    self.make_room(id, &mut wait, &keep, refusal, stop).await?;
                 }
             }
         }
@@ -1647,11 +1939,15 @@ impl<S: RemoteStorage> Volume<S> {
         map.entry(id).or_default().clone()
     }
 
-    async fn lock_writer(&self, id: NodeId) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+    async fn lock_writer(
+        &self,
+        id: NodeId,
+        stop: &CancellationToken,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
         let lock = self.write_lock(id);
         tokio::select! {
             biased;
-            () = self.inner.quiesce.cancelled() => Err(CoreError::Cancelled),
+            () = stop.cancelled() => Err(CoreError::Cancelled),
             guard = lock.lock_owned() => Ok(guard),
         }
     }
@@ -2656,6 +2952,16 @@ impl<S: RemoteStorage> Volume<S> {
             drop(st);
             return self.superseded(id);
         }
+        // Half of a write is never published. Waiting here could deadlock, as the writer may need
+        // the upload to free RAM: the parts stay staged, which lets it release their blocks,
+        // and the job is tried again.
+        if st.partial_write {
+            st.publish_deferred = true;
+            self.inner.queue.defer(id, PARTIAL_WRITE_RETRY)?;
+            drop(st);
+            self.release_confirmed(id, &[])?;
+            return Ok(UploadOutcome::Superseded);
+        }
         // The cache copy is dropped right after the publish when no clean copy is kept, so the
         // publish must be on disk first (F10). Otherwise a lost publish leaves the bytes cached
         // and queued, and a plain commit is enough.
@@ -2712,7 +3018,15 @@ impl<S: RemoteStorage> Volume<S> {
             Err(CoreError::NotFound) => self.drop_job(id),
             Err(e) => Err(e),
             Ok(_) => {
-                self.inner.queue.requeue(id)?;
+                let guard = self.guard(id);
+                let _st = lock(&guard);
+                // A write cancelled part way (see `hold_partial_write`) left its mark: queued,
+                // the job would stay blocked and unseen until a restart.
+                if self.inner.cache.write_pending(id)? {
+                    self.inner.queue.mark_unverified(id)?;
+                } else {
+                    self.inner.queue.requeue(id)?;
+                }
                 Ok(UploadOutcome::Superseded)
             }
         }
@@ -3124,6 +3438,12 @@ impl<S: RemoteStorage> Volume<S> {
 
     pub fn retry_failed(&self) -> Result<u64> {
         self.inner.queue.retry_failed()
+    }
+
+    /// When the next [`Volume::run_uploads`] has something to take (unix milliseconds; a time
+    /// already past means now). `None`: nothing is waiting to be sent.
+    pub fn next_upload_due(&self) -> Result<Option<i64>> {
+        self.inner.queue.next_due()
     }
 
     pub fn upload_state(&self, path: &str) -> Result<Option<JobInfo>> {

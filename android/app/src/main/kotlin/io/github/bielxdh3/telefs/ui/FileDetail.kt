@@ -1,0 +1,228 @@
+package io.github.bielxdh3.telefs.ui
+
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import io.github.bielxdh3.telefs.AppModel
+import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.Entry
+import io.github.bielxdh3.telefs.FileKind
+import io.github.bielxdh3.telefs.FileNote
+import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.extensionLabel
+import io.github.bielxdh3.telefs.fileKind
+import io.github.bielxdh3.telefs.formatSize
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+
+/** An invented, flat landscape standing in for a photo's own thumbnail. */
+@Composable
+fun Picture(id: Int, modifier: Modifier) {
+    val (sky, hill, ground) = when (id % 3) {
+        0 -> Triple(Color(0xFFD8D6CF), Color(0xFF9AA3A0), Color(0xFF65767A))
+        1 -> Triple(Color(0xFFCDD3D2), Color(0xFF8F998D), Color(0xFF56624F))
+        else -> Triple(Color(0xFFC7B79F), Color(0xFF9A6A47), Color(0xFF77806A))
+    }
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        drawRect(sky)
+        drawCircle(Color(0xFFF3E6CC), h * 0.07f, Offset(w * 0.68f, h * 0.36f))
+        val path = Path().apply {
+            moveTo(0f, h * 0.68f)
+            lineTo(w * 0.33f, h * 0.34f)
+            lineTo(w * 0.62f, h * 0.66f)
+            lineTo(w * 0.8f, h * 0.5f)
+            lineTo(w, h * 0.7f)
+            lineTo(w, h)
+            lineTo(0f, h)
+            close()
+        }
+        drawPath(path, hill)
+        drawRect(ground, Offset(0f, h * 0.78f), Size(w, h * 0.22f))
+    }
+}
+
+/** A picture for images, a page with the extension for the rest; the name beside it says the same. */
+@Composable
+fun Thumbnail(id: Int, name: String) {
+    if (fileKind(name) == FileKind.Image) {
+        Picture(id, Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)))
+        return
+    }
+    // The page does not grow with the text size, so its letters do not either; the name beside it does.
+    val (letters, line) = with(LocalDensity.current) { 9.dp.toSp() to 12.dp.toSp() }
+    Box(
+        Modifier.size(32.dp, 40.dp).border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(4.dp))
+            .clearAndSetSemantics {},
+        contentAlignment = Alignment.BottomCenter,
+    ) {
+        Text(
+            extensionLabel(name),
+            Modifier.padding(bottom = 4.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            fontSize = letters,
+            lineHeight = line,
+            fontWeight = FontWeight.Bold,
+        )
+    }
+}
+
+@Composable
+fun FileScreen(model: AppModel, state: AppState) {
+    val file = state.file ?: return
+    val locale = LocalConfiguration.current.locales[0]
+    val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val available = file.onPhone || !state.offline
+    val config = LocalConfiguration.current
+    val scale = LocalDensity.current.fontScale
+    // Little room: the name leaves the fixed header and scrolls with the file.
+    val scrolls = narrowScreen(config.screenWidthDp, scale) || shortScreen(config.screenHeightDp, scale)
+    val name: @Composable (Modifier) -> Unit = { modifier ->
+        Column(modifier) {
+            Text(file.name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            Text(
+                "${formatSize(file.size, locale)} · ${date.format(file.modified)}",
+                color = muted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+    val below = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+    Column(Modifier.fillMaxSize()) {
+        Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
+            if (scrolls) Spacer(Modifier.weight(1f)) else name(Modifier.weight(1f))
+            if (available) {
+                IconButton(model::share) { Icon(Icons.share, stringResource(R.string.share)) }
+                IconButton(model::download, enabled = !state.offline) {
+                    Icon(Icons.download, stringResource(R.string.download))
+                }
+            }
+        }
+        OfflineBanner(state.offline)
+        if (!available) {
+            if (scrolls) name(below)
+            Problem(Icons.download, stringResource(R.string.need_connection), stringResource(R.string.need_connection_text))
+            return@Column
+        }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+            if (scrolls) name(below)
+            Preview(file)
+            state.fileNote?.let {
+                Text(
+                    stringResource(
+                        when (it) {
+                            FileNote.Downloaded -> R.string.note_downloaded
+                            FileNote.SaveFailed -> R.string.note_save_failed
+                            FileNote.SaveOccupied -> R.string.note_save_occupied
+                            FileNote.ShareFailed -> R.string.note_share_failed
+                        },
+                    ),
+                    Modifier.padding(16.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    color = if (it == FileNote.Downloaded) muted else MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                val parent = state.entries.find { it.id == file.parent }?.name
+                val drive = stringResource(R.string.my_drive)
+                Fact(R.string.fact_folder, if (parent == null) drive else "$drive / $parent")
+                val kind = fileKind(file.name)
+                Fact(
+                    R.string.fact_type,
+                    when (kind) {
+                        FileKind.Image -> stringResource(R.string.type_image, if (file.name.endsWith(".png", true)) "PNG" else "JPEG")
+                        FileKind.Pdf -> stringResource(R.string.type_pdf)
+                        FileKind.Sheet -> stringResource(R.string.type_sheet)
+                        FileKind.Video -> stringResource(R.string.type_video)
+                        FileKind.Other -> stringResource(R.string.type_other)
+                    },
+                )
+                if (kind == FileKind.Image) Fact(R.string.fact_size_px, "4000 × 3000")
+                Fact(
+                    R.string.on_phone,
+                    stringResource(
+                        when {
+                            file.notSent -> R.string.demo_not_sent
+                            file.onPhone -> R.string.downloaded
+                            else -> R.string.cloud_only
+                        },
+                    ),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun Preview(file: Entry) {
+    if (fileKind(file.name) == FileKind.Image) {
+        Picture(file.id, Modifier.fillMaxWidth().aspectRatio(4f / 3f))
+        return
+    }
+    // A sample page: the fake drive has no contents to render.
+    Column(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(4.dp))
+            .padding(24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(file.name.substringBeforeLast('.'), style = MaterialTheme.typography.titleMedium)
+        for (width in listOf(1f, 0.94f, 0.98f, 0.62f, 0.96f, 0.88f, 1f, 0.74f)) {
+            Box(Modifier.fillMaxWidth(width).height(4.dp).background(MaterialTheme.colorScheme.outlineVariant))
+        }
+    }
+}
+
+@Composable
+private fun Fact(label: Int, value: String) {
+    Row(
+        Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}.padding(vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Text(stringResource(label), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(value, Modifier.weight(1f), textAlign = TextAlign.End)
+    }
+    HorizontalDivider()
+}

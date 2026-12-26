@@ -27,6 +27,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p telefs-android-bridge --all-targets --features smoke -- -D warnings
       # The telefs-fs integration tests mount a directory through telefs-fs-host and skip silently without WinFsp.
       - name: Install WinFsp
         run: choco install winfsp -y --no-progress
@@ -35,7 +36,63 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
+      - run: cargo test -p telefs-android-bridge --features smoke --test smoke
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
       - run: cargo build --release
+
+  # Keeps the shared crates portable: builds them, tests included, for 64-bit and 32-bit ARM Android.
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # `gates` only lints the Windows side of the portable crates; this lints the Linux side.
+      - run: cargo clippy --locked -p telefs-boot -p telefs-core -p telefs-sparse -p telefs-telegram -p telefs-android-bridge --all-targets -- -D warnings
+      - run: cargo clippy --locked -p telefs-android-bridge --all-targets --features smoke -- -D warnings
+      # The Linux side of the platform code (the same one Android uses); `gates` only runs Windows.
+      - run: cargo test --locked -p telefs-sparse
+      # The bridge ships on Android only: run its Unix paths (pipes, descriptors) here.
+      - run: cargo test --locked -p telefs-android-bridge
+      # The NDK ships with the runner image; bundled SQLite and zstd need its C compiler.
+      # API 29 is the oldest supported Android version.
+      - name: Point Cargo at the NDK
+        run: |
+          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android29-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$bin/aarch64-linux-android29-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER=$bin/armv7a-linux-androideabi29-clang" >> "$GITHUB_ENV"
+          echo "CC_armv7_linux_androideabi=$bin/armv7a-linux-androideabi29-clang" >> "$GITHUB_ENV"
+          echo "AR_armv7_linux_androideabi=$bin/llvm-ar" >> "$GITHUB_ENV"
+      - run: cargo clippy --locked -p telefs-boot -p telefs-core -p telefs-sparse -p telefs-telegram -p telefs-android-bridge --all-targets --target aarch64-linux-android --target armv7-linux-androideabi -- -D warnings
+      - run: cargo clippy --locked -p telefs-android-bridge --all-targets --features smoke --target aarch64-linux-android --target armv7-linux-androideabi -- -D warnings
+      - run: cargo clippy --locked -p telefs-telegram --no-default-features --target aarch64-linux-android --target armv7-linux-androideabi -- -D warnings
+      - run: cargo test --no-run --locked -p telefs-boot -p telefs-core -p telefs-sparse -p telefs-telegram -p telefs-android-bridge --target aarch64-linux-android --target armv7-linux-androideabi
+      - run: cargo check --locked -p telefs-telegram --no-default-features --target aarch64-linux-android --target armv7-linux-androideabi
+      # The shared library the app will load has to link for both ABIs.
+      - run: cargo build --locked -p telefs-android-bridge --target aarch64-linux-android --target armv7-linux-androideabi
+      # Kotlin bindings are generated from a host build of the same crate and never committed.
+      - run: cargo build --locked -p telefs-android-bridge
+      - run: cargo run --locked -p telefs-android-bridge --features bindgen --bin uniffi-bindgen -- generate target/debug/libtelefs_android_bridge.so --language kotlin --no-format --out-dir target/uniffi
+      - name: Check the generated Kotlin
+        run: |
+          kotlin=target/uniffi/uniffi/telefs_android_bridge/telefs_android_bridge.kt
+          for name in 'class Drive' 'class OpenFile' 'class Cancellation' 'class BridgeException' 'fun `bridgeVersion`' 'suspend fun `readAt`' 'fun `closeFile`'; do
+            grep -qF "$name" "$kotlin" || { echo "missing from the bindings: $name"; exit 1; }
+          done
+          # A logged sign-in state must not print the 2FA hint: its toString has to be the Rust Debug.
+          sed -n '/sealed class LoginState/,/FfiConverterTypeLoginState/p' "$kotlin" | grep -qF 'fun toString' \
+            || { echo "LoginState prints its fields in Kotlin"; exit 1; }
+          if grep -E 'probeError|smokeDrive|smokeLogin' "$kotlin"; then
+            echo "test exports in the default bindings"; exit 1
+          fi
 
   deny:
     runs-on: ubuntu-latest

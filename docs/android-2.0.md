@@ -1,10 +1,31 @@
 # Android 2.0 Feasibility Study
 
-**Status:** feasibility study and implementation plan; no Android code has been added.
+**Status:** feasibility study and implementation plan, written before the Android code. "Current state" below says what exists now; the study's text is otherwise left as written.
+
+## Current state
+
+- `crates/android-bridge` is a UniFFI facade over `telefs-core` and the Telegram sign-in: files and folders by node id, bounded reads, writes and truncate with per-call cancellation, read-ahead on sequential reads, whole-file import and export (path or file descriptor, with progress and cancellation), folder deletion, upload passes and controls, and sign-in by phone, code, 2FA password or QR. On the Rust side it also keeps the phone's list of drives, opens each one once behind a per-drive lock, and restores a drive's catalog from the channel before the drive is usable. Opening a drive is not exported to Kotlin yet: Kotlin cannot construct a drive or a sign-in, and the bridge carries neither the real Telegram client nor a session store. See `docs/android-2.0-bridge.md`.
+- `android/` is a Gradle app (minimum API 29, `arm64-v8a` and `armeabi-v7a`) with Compose screens for sign-in, drives, files (with a photo grid for picture folders), file details, uploads and settings. **Drives, files and sign-in are invented in memory, and uploads come from a fake executor that only advances counters.** Nothing is sent and no Telegram account is used on Android.
+- Real system integration around the fake drive:
+  - **Upload** opens the system file picker. Only the chosen files' names and sizes are read; their contents are not.
+  - **Download** asks the system where to save, and **Share** opens the system share sheet with a read-only copy. Both write a short placeholder text instead of real file contents, whatever the file's extension says. A shared copy is kept for an hour and removed at a later share or app start, or at sign out.
+  - A `dataSync` foreground service sends the queue, with a notification that offers pause, resume and retry. Opening the app resumes a queue that still has work, and clears a notification left over from a lost queue.
+  - An optional **app lock** (off by default) asks for the phone's fingerprint or screen lock at start and after 30 seconds away. Uploads keep running. It hides the screens; it does not encrypt anything. Before Android 13 it also blocks screenshots.
+  - After the system kills the process, the app returns to the same screen, drive, folder, file, tab and search (an encrypted drive asks for its password again and does not keep the search). The fake upload queue itself is lost.
+- The permissions are those of the upload service (foreground service, data sync, notifications) and of the biometric prompt. App data is excluded from backup and device transfer.
+- Not done: the real Telegram client on Android, connecting the screens to a real drive (`BridgeUploadExecutor` exists, but the app still runs the fake one), a `DocumentsProvider`, a Keystore session store, real file contents for upload, download and share, cancelling from the notification, and network and battery rules for uploads.
+- The screens, app lock, picker, download and share, upload service and state restore have JVM tests (Robolectric and Compose). They do not replace a run on a device.
+- `.github/workflows/android.yml` builds the bridge and its Kotlin bindings, runs the unit tests and release lint, checks the unsigned release APKs (one per ABI) and uploads them, then builds debug-signed smoke test APKs. It does not run anything on a device.
+
+### Run on a real phone
+
+On a Fossibot F101 Pro (Android 13), the instrumented smoke test passed in the debug and minified (R8) builds: from commit `9bcd976` as `arm64-v8a` and as `armeabi-v7a`, and again from `6f13e79` as `arm64-v8a`. It loads the Rust library and calls records, enums, byte arrays, objects, errors and suspend functions across the Kotlin bindings: create a folder and file, write, truncate, sync, close, read, cancel a read, delete, and sign in against a fake Telegram. The drive's remote side is memory. The screens over invented data, with the upload service and its notification, were also driven by hand on the same phone (builds of `6f13e79` and `12a640f`); problems found there were fixed afterwards.
+
+Never tried on a device: the system file picker, download, share, the app lock, resuming the queue when the app opens, the fixes made after `12a640f`, folder deletion with contents through the bridge, the bridge's upload list and controls, import and export, read-ahead, opening a drive and catalog restore, QR sign-in and the session check through the bridge, and the Android 15 time limit. Nothing has been run against a real Telegram account through the app, on an API 29 device or emulator, or on a Galaxy A02. The unsigned release APKs have not been installed.
 
 ## Outcome
 
-An Android client is feasible as a new platform app that reuses the Rust domain and Telegram layers. It is not a direct port of the Windows desktop app: this workspace has no Android app module, JNI boundary, Android storage adapter, or Android build configuration, and the desktop agent, tray UI, named-pipe IPC, WinFsp adapter, and Windows secret store cannot be used unchanged.
+An Android client is feasible as a new platform app that reuses the Rust domain and Telegram layers. It is not a direct port of the Windows desktop app: the desktop agent, tray UI, named-pipe IPC, WinFsp adapter, and Windows secret store cannot be used unchanged.
 
 Rust provides supported Android standard-library targets and cross-compiles them with the Android NDK. That establishes a viable toolchain path, not compatibility of this workspace's full dependency graph. No Android target build was run for this study. [Rust Android targets](https://doc.rust-lang.org/rustc/platform-support/android.html)
 
@@ -53,20 +74,33 @@ Do not model a SAF URI as a filesystem `Path`. `ContentResolver` may return a pi
 7. **Integrate background work and sync.** Choose the appropriate Android job API for each transfer type. Verify notification, metered-network policy, retry, pause/resume, and process-death behavior. Integrate only with the completed shared-drive sync protocol.
 8. **Run the compatibility gate.** Test the chosen Android versions and ABIs on an emulator and physical devices. Check migration from a desktop-created drive, simultaneous clients, conflicting edits, low memory/storage, permission revocation, and encrypted data recovery before calling the 2.0 app ready.
 
-## Decisions for the owner
+## Decisions
 
-This study deliberately leaves these product decisions open:
+Recorded on 2026-12-24. Where a decision differs from the study above, the decision wins.
 
-1. Is the first 2.0 app only a drive browser, or must other Android apps browse and open the drive through a `DocumentsProvider`?
-2. What are the minimum Android version, target SDK, supported device classes, and native ABIs?
-3. Should the UI be native Kotlin/Compose, a port of the current Rust UI, or another approach? Which Rust/Kotlin binding should the prototype compare?
-4. Which Telegram login flows are required at launch: QR, phone/code, 2FA, or a subset? How will Android app credentials be provisioned and protected?
-5. Which operations are writable in the first release, and what is the expected behavior when the phone is offline or two devices edit the same file?
-6. What should be the default read-cache and write-staging budgets, and may the user place cache data on removable or SAF-backed storage?
-7. Which transfers may continue after the user leaves the app? What notification, network-metering, pause, and cancellation behavior is acceptable?
-8. How should the app protect session data and catalog keys across device lock, Android backup/restore, uninstall, and device replacement?
-9. What is the distribution channel and signing/upgrade policy: Play Store, direct APK, or both?
-10. What devices, provider types, and real-account scenarios are required for the 2.0 acceptance gate?
+| # | Topic | Decision | State |
+| --- | --- | --- | --- |
+| 1 | Access from other apps | The drive is also exposed to other Android apps through a `DocumentsProvider`, in addition to the in-app browser | Pending final confirmation |
+| 2 | Devices | Floor is Android 10 (API 29), with the Galaxy A02 (32-bit `armeabi-v7a`, 2 GB RAM) as the reference low-end device; it must also run on the Redmi Note 8. ABIs: `arm64-v8a` and `armeabi-v7a` | Decided |
+| 3 | Interface | A rich, carefully designed interface, not the plain desktop look. A mockup is approved before any UI code. Kotlin/Compose with UniFFI is the working choice for the prototype | Decided; stack provisional |
+| 4 | Login | Same as the desktop app | Decided |
+| 5 | Writes in the first release | Upload, create folder, rename and delete; no in-place editing; offline reads only what is cached | Decided |
+| 6 | Budgets | 2 GB read cache and 128 MB RAM write buffer, in app-private storage | Decided; needs a low-end profile (below) |
+| 7 | Background transfers | Continue with a notification that offers pause and cancel, dismissible by the user where Android allows it | Decided |
+| 8 | Session and lock | Optional app lock with PIN or fingerprint, off by default. Session protected by Android Keystore and excluded from backup | Decided |
+| 9 | Distribution | APK on GitHub only, no Play Store | Decided |
+| 10 | Acceptance | Physical device plus emulator, test account, phone and desktop on one drive, network loss, process death, low space | Decided |
+
+### Consequences of the low-end floor
+
+- The Galaxy A02 runs a 32-bit userspace and has as little as 2 GB of RAM and 32 GB of storage. `armeabi-v7a` must build and be tested, and address space is limited.
+- The 2 GB cache and 128 MB buffer defaults should scale down with available RAM and free space on such devices. A measured upload with a 128 MB buffer peaked at about 158 MB of process memory on an arm64 phone, before any app UI.
+- Key derivation and hashing have not been measured on a 32-bit or low-end device.
+- The acceptance gate (10) runs on an arm64 phone and on an emulator with an A02 profile (Android 10, 32-bit, 2 GB RAM); no physical A02 is available.
+
+### Notification limits
+
+Whether a user can swipe away the notification of a running transfer depends on the Android version and the job or service type used. This needs a check on each supported version.
 
 ## References
 
@@ -80,4 +114,4 @@ This study deliberately leaves these product decisions open:
 - [Foreground-service limits](https://developer.android.com/develop/background-work/services/fgs/timeout)
 - [`grammers-client` 0.12.0](https://docs.rs/grammers-client/0.12.0/grammers_client/)
 
-Platform references checked on 22 December 2026. Android target compatibility, dependency builds, login, SAF interoperability, and on-device performance remain unvalidated.
+Platform references checked on 22 December 2026. Real Telegram login on Android, SAF interoperability, and app performance on a device remain unvalidated.

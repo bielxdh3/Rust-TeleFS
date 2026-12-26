@@ -1,0 +1,85 @@
+name: android
+
+# Builds the Android app and uploads unsigned release APKs, one per ABI. Nothing is signed here.
+on:
+  push:
+    branches: [main, "rust/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  NDK_VERSION: "30.0.16248370"
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: "9.9.4"
+          cache-disabled: true
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Install the NDK
+        run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null'
+      # API 29 (Android 10) is the oldest supported version.
+      - name: Build the bridge and its Kotlin bindings
+        run: bash android/build-bridge.sh
+      - name: Test and assemble
+        run: gradle -p android testDebugUnitTest lintRelease assembleRelease
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: TeleFS-android-${{ github.sha }}-lint
+          path: android/app/build/reports/lint-results-*
+          retention-days: 14
+      - name: Check the APKs and report their sizes
+        run: |
+          out=android/app/build/outputs/apk/release
+          bash android/check-apks.sh "$out"
+          (cd "$out" && sha256sum ./*.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: TeleFS-android-${{ github.sha }}-unsigned
+          path: |
+            android/app/build/outputs/apk/release/*.apk
+            android/app/build/outputs/apk/release/SHA256SUMS
+            android/app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          retention-days: 14
+      # Debug-signed, for the instrumented smoke test on a real device; no release key involved.
+      # After the release APKs are checked and uploaded: this rebuilds the bridge with test exports.
+      - name: Assemble the smoke test APKs
+        run: |
+          bash android/build-bridge.sh smoke
+          # Shows that the symbol check of check-apks.sh can see these exports.
+          "$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" --dyn-syms -W \
+            android/app/build/rustJniLibs/arm64-v8a/libtelefs_android_bridge.so > smoke-symbols.txt
+          grep -q '_fn_func_probe_error' smoke-symbols.txt
+          out=android/app/build/outputs/apk
+          for type in debug minified; do
+            gradle -p android -Psmoke "-PtestBuildType=$type" "assemble${type^}" "assemble${type^}AndroidTest"
+            install -D -t "smoke/$type" "$out/$type/app-arm64-v8a-$type.apk" \
+              "$out/$type/app-armeabi-v7a-$type.apk" "$out/androidTest/$type/app-$type-androidTest.apk"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: TeleFS-android-${{ github.sha }}-smoke
+          path: smoke/
+          if-no-files-found: error
+          retention-days: 3

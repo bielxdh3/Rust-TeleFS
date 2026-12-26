@@ -1335,7 +1335,12 @@ impl Transport for FakeTransport {
                     // real servers are lenient; the fake insists so tests catch a wrong choice
                     return Err(rpc(400, "FILE_PARTS_INVALID"));
                 }
-                let bytes: Vec<u8> = parts.values().flatten().copied().collect();
+                // whole slices: byte by byte, a debug build on a phone spends seconds on every part
+                let bytes = parts
+                    .values()
+                    .map(Vec::as_slice)
+                    .collect::<Vec<_>>()
+                    .concat();
                 g.parts.remove(&up.file_id);
                 g.next_id += 1;
                 let doc_id = g.next_id;

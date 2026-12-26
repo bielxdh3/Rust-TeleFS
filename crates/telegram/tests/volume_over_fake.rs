@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use telefs_core::error::StorageError;
 use telefs_core::queue::QueueConfig;
 use telefs_core::storage::{RemoteRef, RemoteStorage, UploadId};
-use telefs_core::volume::{ImportOptions, UploadOutcome, Volume, VolumeConfig};
+use telefs_core::volume::{
+    DeviceResourceProfile, ImportOptions, UploadOutcome, Volume, VolumeConfig,
+};
 use telefs_telegram::error::TgError;
 use telefs_telegram::storage::{MARKER_LOOKUPS, StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
@@ -1127,4 +1129,58 @@ async fn a_copy_of_a_bundled_file_is_not_forwarded_with_its_neighbours() {
     let sent = t.message_ids(shared.id);
     assert_eq!(sent.len(), 1);
     assert_eq!(t.document_bytes(shared.id, sent[0]), Some(mine));
+}
+
+/// The mobile profile's RAM budget, shared with the upload chunks as the PC app shares its own:
+/// a full write buffer must still leave room to send what it holds.
+#[tokio::test]
+async fn a_full_mobile_write_buffer_still_uploads_on_the_shared_ram_budget() {
+    // Little free disk makes a small profile: a 16 MiB buffer and 2 MiB parts.
+    let profile = DeviceResourceProfile::from_snapshot(2 << 30, 512 << 20);
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = VolumeConfig {
+        disk_free_reserve_percent: 0,
+        ..VolumeConfig::default()
+    };
+    profile.apply_to(&mut config);
+    let budget = config.ram_budget.clone().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let channel = fake.seed_channel("vol", "telefs-volume:1:mobile").channel;
+    let storage = TelegramStorage::new(
+        fake,
+        channel,
+        StorageConfig {
+            upload_ram_budget: Some(budget.clone()),
+            ..StorageConfig::default()
+        },
+        CancellationToken::new(),
+    );
+    let volume = Volume::open(dir.path(), Arc::new(storage), config).unwrap();
+
+    // Twice the buffer, so the writer fills it and only finished uploads let it continue.
+    let data = vec![7u8; 2 * profile.staging_limit as usize];
+    let handle = volume.create("/a.bin").unwrap();
+    let written = AtomicUsize::new(0);
+    let writing = async {
+        volume.write(handle, 0, &data).await.unwrap();
+        volume.close(handle).unwrap();
+        written.store(1, Ordering::SeqCst);
+    };
+    let uploading = async {
+        // Nothing uploads until the buffer is full.
+        while budget.staging_used() < budget.staging_limit() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while written.load(Ordering::SeqCst) == 0 || budget.used() > 0 {
+            for report in volume.run_uploads(2).await.unwrap() {
+                assert_eq!(report.outcome, UploadOutcome::Confirmed);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(writing, uploading)
+    })
+    .await
+    .expect("the uploads never got RAM for a chunk: the full buffer is stuck");
 }

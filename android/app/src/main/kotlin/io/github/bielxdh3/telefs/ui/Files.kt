@@ -1,0 +1,342 @@
+package io.github.bielxdh3.telefs.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.saveable.SaveableStateHolder
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import io.github.bielxdh3.telefs.AppModel
+import io.github.bielxdh3.telefs.pickedFiles
+import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.Entry
+import io.github.bielxdh3.telefs.FileKind
+import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.fileKind
+import io.github.bielxdh3.telefs.formatSize
+import io.github.bielxdh3.telefs.itemsQuantity
+import io.github.bielxdh3.telefs.monthLabel
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.util.Locale
+
+@Composable
+fun OfflineBanner(offline: Boolean) {
+    if (!offline) return
+    Text(
+        stringResource(R.string.offline),
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+            .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.bodySmall,
+    )
+}
+
+/** One row, read by TalkBack as a single item. */
+@Composable
+fun ListRow(
+    name: String,
+    detail: String,
+    onClick: (() -> Unit)?,
+    leading: @Composable () -> Unit,
+    below: Boolean = false,
+    trailing: @Composable () -> Unit = {},
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .then(if (onClick == null) Modifier.semantics(mergeDescendants = true) {} else Modifier.clickable(role = Role.Button, onClick = onClick))
+            .heightIn(min = 60.dp)
+            .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) { leading() }
+        Column(Modifier.weight(1f)) {
+            Text(name, style = MaterialTheme.typography.titleMedium)
+            Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            if (below) Row { trailing() }
+        }
+        if (!below) trailing()
+    }
+}
+
+@Composable
+fun DrivesScreen(model: AppModel, state: AppState) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
+        Title(stringResource(R.string.drives_title), Modifier.padding(16.dp))
+        OfflineBanner(state.offline)
+        if (state.drives.isEmpty()) {
+            Note(stringResource(R.string.drives_empty), Icons.folder)
+            Column(Modifier.padding(horizontal = 16.dp)) {
+                MainButton(stringResource(R.string.drive_create), model::createDrive)
+            }
+        }
+        for (drive in state.drives) {
+            val kind = stringResource(if (drive.encrypted) R.string.drive_encrypted else R.string.drive_private)
+            ListRow(drive.name, kind, { model.openDrive(drive.id) }, { RowIcon(Icons.folder) })
+        }
+    }
+}
+
+@Composable
+fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = rememberSaveableStateHolder()) {
+    val locale = LocalConfiguration.current.locales[0]
+    val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)
+    val entries = state.visible()
+    val firstFile = entries.firstOrNull { !it.isFolder }?.id
+    val folder = state.folder
+    val resolver = LocalContext.current.contentResolver
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            model.addFiles { pickedFiles(resolver, uris) }
+            model.select(io.github.bielxdh3.telefs.Tab.Uploads)
+        }
+    }
+    if (state.deletingFolder && folder != null) {
+        AlertDialog(
+            onDismissRequest = model::keepFolder,
+            shape = RoundedCornerShape(16.dp),
+            title = { Text(stringResource(R.string.delete_title)) },
+            text = { Text(stringResource(R.string.delete_text, folder.name)) },
+            confirmButton = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MainButton(stringResource(R.string.delete_keep), model::keepFolder)
+                    OutlineButton(stringResource(R.string.delete_confirm), model::deleteFolder, MaterialTheme.colorScheme.error)
+                }
+            },
+        )
+    }
+    // On a short screen the header, search and footer scroll with the list, or they leave it no room.
+    val short = shortScreen(LocalConfiguration.current.screenHeightDp, LocalDensity.current.fontScale)
+    val typing = keyboardOpen()
+    val header: @Composable () -> Unit = {
+        Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (state.folder != null) {
+                IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
+            } else {
+                Spacer(Modifier.width(12.dp))
+            }
+            Title(state.folder?.name ?: stringResource(R.string.my_drive), Modifier.weight(1f))
+            if (state.folder != null && !state.catalogError) {
+                IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
+            }
+        }
+    }
+    val search: @Composable () -> Unit = {
+        OfflineBanner(state.offline)
+        TextField(
+            state.query,
+            model::search,
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+            placeholder = { Text(stringResource(R.string.search)) },
+            leadingIcon = { Icon(Icons.search, null) },
+            singleLine = true,
+            shape = RoundedCornerShape(8.dp),
+            colors = TextFieldDefaults.colors(
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                unfocusedIndicatorColor = Color.Transparent,
+            ),
+        )
+    }
+    // Left out while typing: it would sit over the results.
+    val footer: @Composable () -> Unit = {
+        HorizontalDivider()
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                stringResource(R.string.used, formatSize(state.entries.sumOf { it.size }, locale)),
+                Modifier.weight(1f),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Button(
+                {
+                    // The system's own picker: it grants each chosen file, so no storage permission.
+                    picker.launch(arrayOf("*/*"))
+                },
+                Modifier.heightIn(min = 48.dp),
+                shape = RoundedCornerShape(8.dp),
+            ) {
+                Icon(Icons.upload, null)
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.upload))
+            }
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
+        if (state.catalogError) {
+            header()
+            Problem(Icons.close, stringResource(R.string.catalog_error)) {
+                MainButton(stringResource(R.string.retry), model::retryCatalog)
+            }
+            return@Column
+        }
+        if (!short) {
+            header()
+            search()
+        }
+        // One saved scroll position for each folder.
+        lists.SaveableStateProvider("${state.drive?.id}/${state.folderId}") {
+            LazyColumn(Modifier.weight(1f)) {
+                if (short) {
+                    item(key = "header") { header() }
+                    item(key = "search") { search() }
+                }
+                if (entries.isEmpty()) {
+                    item {
+                        val text = when {
+                            state.query.isNotBlank() -> R.string.search_empty
+                            state.folder != null -> R.string.folder_empty
+                            else -> R.string.drive_empty
+                        }
+                        Note(stringResource(text), if (state.query.isNotBlank()) Icons.search else Icons.folder)
+                    }
+                }
+                if (state.photoGrid) {
+                    photos(model, state, locale)
+                } else items(entries, key = Entry::id) { entry ->
+                    // Folders come first, so the first file starts the files section.
+                    if (entry.id == firstFile) {
+                        Row(Modifier.fillMaxWidth().padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                stringResource(R.string.tab_files),
+                                Modifier.weight(1f).padding(start = 16.dp).semantics { heading() },
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            val sort = stringResource(if (state.byName) R.string.sort_name else R.string.sort_newest)
+                            val spoken = stringResource(R.string.sorted_by, sort)
+                            val change = stringResource(R.string.change_order)
+                            TextButton(
+                                model::toggleSort,
+                                Modifier.heightIn(min = 48.dp).semantics {
+                                    contentDescription = spoken
+                                    // Only names the tap; the button keeps its own action.
+                                    onClick(label = change, action = null)
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant),
+                            ) {
+                                // The button's description already says it.
+                                Text(sort, Modifier.clearAndSetSemantics {})
+                                Icon(Icons.sort, null, Modifier.padding(start = 4.dp).size(16.dp))
+                            }
+                        }
+                    }
+                    if (entry.isFolder) {
+                        val count = state.entries.count { it.parent == entry.id }
+                        val items = pluralStringResource(R.plurals.items, itemsQuantity(count), count)
+                        ListRow(entry.name, items, { model.open(entry.id) }, { RowIcon(Icons.folder) })
+                    } else {
+                        var detail = "${formatSize(entry.size, locale)} · ${date.format(entry.modified)}"
+                        // A file the demonstration "uploaded" says so in the folder too, connected or not.
+                        val where = when {
+                            entry.notSent -> R.string.demo_not_sent
+                            !state.offline -> null
+                            entry.onPhone -> R.string.on_phone
+                            else -> R.string.cloud_only
+                        }
+                        if (where != null) detail += " · " + stringResource(where)
+                        ListRow(entry.name, detail, { model.openFile(entry.id) }, { Thumbnail(entry.id, entry.name) })
+                    }
+                    HorizontalDivider(Modifier.padding(start = 72.dp))
+                }
+                if (short && !typing) item(key = "footer") { footer() }
+            }
+        }
+        if (!short && !typing) footer()
+    }
+}
+
+/** Month headings over rows of three square tiles. */
+private fun LazyListScope.photos(model: AppModel, state: AppState, locale: Locale) {
+    for ((month, photos) in state.photoMonths()) {
+        item(key = month.toString()) { Section(monthLabel(month, locale, LocalDate.now().year)) }
+        items(photos.chunked(COLUMNS), key = { it.first().id }) { row ->
+            Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                for (photo in row) PhotoTile(photo, state.offline, Modifier.weight(1f)) { model.openFile(photo.id) }
+                repeat(COLUMNS - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+    }
+}
+
+private const val COLUMNS = 3
+
+/** TalkBack reads the file's name, and offline whether it can be opened. */
+@Composable
+private fun PhotoTile(photo: Entry, offline: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    var label = photo.name
+    if (photo.notSent) label += ", " + stringResource(R.string.demo_not_sent)
+    else if (offline) label += ", " + stringResource(if (photo.onPhone) R.string.on_phone else R.string.cloud_only)
+    Box(
+        modifier.aspectRatio(1f)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        if (fileKind(photo.name) == FileKind.Image) {
+            Picture(photo.id, Modifier.fillMaxSize())
+        } else {
+            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceVariant))
+            Icon(Icons.play, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+fun RowIcon(icon: ImageVector) = Icon(icon, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)

@@ -1,0 +1,669 @@
+package io.github.bielxdh3.telefs
+
+import io.github.bielxdh3.telefs.upload.FakeUploadExecutor
+import io.github.bielxdh3.telefs.upload.Phase
+import io.github.bielxdh3.telefs.upload.UploadExecutor
+import io.github.bielxdh3.telefs.upload.notice
+import java.io.File
+import java.time.LocalDate
+import java.time.YearMonth
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import uniffi.telefs_android_bridge.Upload as Queued
+import uniffi.telefs_android_bridge.UploadState
+
+enum class Screen { Qr, Phone, Code, Password, Drives, DrivePassword, Main }
+
+enum class Tab { Files, Uploads, Settings }
+
+enum class SignInError { PhoneEmpty, PhoneInvalid, CodeWrong, PasswordEmpty, DrivePasswordWrong }
+
+enum class UploadStatus { Queued, Uploading, Paused, Failed, Done }
+
+data class Account(val name: String, val phone: String)
+
+data class Drive(val id: Int, val name: String, val encrypted: Boolean = false)
+
+enum class FileKind { Image, Pdf, Sheet, Video, Other }
+
+enum class FileNote { Downloaded, SaveFailed, SaveOccupied, ShareFailed }
+
+/** How long the sign-in QR code lasts, in seconds. */
+const val QR_SECONDS = 60
+
+fun fileKind(name: String) = when (name.substringAfterLast('.', "").lowercase()) {
+    "jpg", "jpeg", "png" -> FileKind.Image
+    "pdf" -> FileKind.Pdf
+    "xls", "xlsx" -> FileKind.Sheet
+    "mp4" -> FileKind.Video
+    else -> FileKind.Other
+}
+
+/** The three letters drawn on a document thumbnail. */
+fun extensionLabel(name: String) = name.substringAfterLast('.', "").take(3).uppercase()
+
+data class Entry(
+    val id: Int,
+    val name: String,
+    val parent: Int?,
+    val isFolder: Boolean,
+    val size: Long,
+    val modified: LocalDate,
+    val onPhone: Boolean,
+    /** A file "uploaded" in the demonstration: it is nowhere but where it was picked from. */
+    val notSent: Boolean = false,
+)
+
+// The part size and the drawing limit of the phone profile.
+private const val PART = 8L * 1024 * 1024
+private const val MAX_MARKS = 40
+private const val SAMPLE_SECONDS = 5
+
+data class Upload(
+    val id: Int,
+    val name: String,
+    val folder: Int?,
+    val size: Long,
+    val sent: Long,
+    val status: UploadStatus = UploadStatus.Queued,
+    val seconds: Int = 0,
+) {
+    val parts get() = ((size + PART - 1) / PART).toInt()
+    val partsSent get() = if (sent >= size) parts else (sent / PART).toInt()
+    val marks get() = parts.coerceIn(1, MAX_MARKS)
+    val percent get() = if (size == 0L) 100 else (sent * 100 / size).toInt()
+
+    /** Null until there is enough of a sample to estimate from. */
+    fun secondsLeft(): Long? =
+        if (seconds < SAMPLE_SECONDS) null else (size - sent) / (sent / seconds).coerceAtLeast(1) + 1
+}
+
+data class AppState(
+    val screen: Screen = Screen.Phone,
+    val error: SignInError? = null,
+    val drives: List<Drive> = emptyList(),
+    val drive: Drive? = null,
+    val tab: Tab = Tab.Files,
+    val entries: List<Entry> = emptyList(),
+    val folderId: Int? = null,
+    val query: String = "",
+    val byName: Boolean = false,
+    val offline: Boolean = false,
+    val uploads: List<Upload> = emptyList(),
+    val cancelId: Int? = null,
+    val qrAge: Int = 0,
+    val connectionFailed: Boolean = false,
+    val catalogError: Boolean = false,
+    val fileId: Int? = null,
+    val fileNote: FileNote? = null,
+    val deletingFolder: Boolean = false,
+    val demo: Boolean = false,
+    val account: Account? = null,
+    val passwordHint: String? = null,
+    /** The last upload cancelled here, while it can still be sent again. */
+    val cancelled: Upload? = null,
+) {
+    val folder get() = entries.find { it.id == folderId }
+
+    val file get() = entries.find { it.id == fileId }
+
+    val qrExpired get() = qrAge >= QR_SECONDS
+
+    /** The upload the queue is on. A paused one is passed over, and shows only if nothing else can go. */
+    val current
+        get() = uploads.find { it.status == UploadStatus.Queued || it.status == UploadStatus.Uploading }
+            ?: uploads.find { it.status == UploadStatus.Paused }
+
+    /** The upload whose cancellation is waiting for a yes. */
+    val cancelling get() = uploads.find { it.id == cancelId && it.status != UploadStatus.Done }
+
+    /** A folder holding only pictures and videos, at least one of them a picture. */
+    val photoGrid: Boolean
+        get() {
+            if (folderId == null) return false
+            val inside = entries.filter { it.parent == folderId }
+            val kinds = inside.map { if (it.isFolder) FileKind.Other else fileKind(it.name) }
+            return FileKind.Image in kinds && kinds.all { it == FileKind.Image || it == FileKind.Video }
+        }
+
+    /** What the grid shows, newest first whatever the list is sorted by. */
+    fun photoMonths(): List<Pair<YearMonth, List<Entry>>> =
+        visible().sortedByDescending { it.modified }.groupBy { YearMonth.from(it.modified) }.toList()
+
+    /** Folders first; the search only looks in the current folder. */
+    fun visible(): List<Entry> {
+        val order = if (byName) {
+            compareBy<Entry> { it.name.lowercase() }
+        } else {
+            compareByDescending { it.modified }
+        }
+        return entries.filter { it.parent == folderId && it.name.contains(query.trim(), ignoreCase = true) }
+            .sortedWith(compareByDescending<Entry> { it.isFolder }.then(order))
+    }
+}
+
+class AppModel(
+    private val repository: Repository = FakeRepository(),
+    private val executor: UploadExecutor = FakeUploadExecutor { delay(it) },
+    private val onOffline: (Boolean) -> Unit = {},
+    private val scope: CoroutineScope = CoroutineScope(Dispatchers.Unconfined),
+    private val io: CoroutineDispatcher = Dispatchers.Unconfined,
+    /** Copying a file takes long: not on [io], where the queue would wait for it. */
+    private val copies: CoroutineDispatcher = Dispatchers.Unconfined,
+) {
+    var state = signedOut()
+        private set
+
+    private fun signedOut() =
+        AppState(demo = repository.demo, account = repository.account, passwordHint = repository.passwordHint)
+
+    var onChange: (AppState) -> Unit = {}
+
+    /** The screen changed the queue, so the service has to look again. True: a file was added. */
+    var onUploadAction: (Boolean) -> Unit = {}
+
+    private var nextId = 1000
+
+    // What the executor does not keep: where a file goes, how long it has been sending and
+    // whether it already shows in its folder.
+    private val folders = mutableMapOf<Int, Int?>()
+    private val seconds = mutableMapOf<Int, Int>()
+    private val listed = mutableSetOf<Int>()
+
+    /** Where a recreated process was on a drive that has not been opened again yet. */
+    private var place: List<String>? = null
+
+    /**
+     * What to keep for a recreated process, null signed out: the screen, then on a drive its id,
+     * folder, open file, tab, search and sort order. Never a code or a password.
+     */
+    val session: ArrayList<String>?
+        get() = when (state.screen) {
+            Screen.Phone -> null
+            Screen.Qr, Screen.Code, Screen.Password, Screen.Drives -> arrayListOf(state.screen.name)
+            Screen.DrivePassword -> ArrayList(place ?: listOf(Screen.Main.name, "${state.drive?.id}"))
+            Screen.Main -> arrayListOf(
+                Screen.Main.name,
+                "${state.drive?.id}",
+                "${state.folderId}",
+                "${state.fileId}",
+                state.tab.name,
+                // What was searched for on an encrypted drive does not leave it.
+                if (state.drive?.encrypted == true) "" else state.query,
+                state.byName.toString(),
+            )
+        }
+
+    /** Back where [session] was taken. An encrypted drive asks for its password first. */
+    fun restore(session: List<String>?) {
+        val screen = Screen.valueOf(session?.firstOrNull() ?: return)
+        if (screen != Screen.Drives && screen != Screen.DrivePassword && screen != Screen.Main) return show(screen)
+        signedIn()
+        if (screen != Screen.Main) return
+        place = session
+        openDrive(session[1].toInt())
+    }
+
+    private fun set(new: AppState) {
+        state = new
+        onChange(new)
+    }
+
+    private fun show(screen: Screen) = set(state.copy(screen = screen, error = null, qrAge = 0))
+
+    private fun fail(error: SignInError) = set(state.copy(error = error))
+
+    /** A field changed, so what was said about its old value no longer applies. */
+    fun editing() {
+        if (state.error != null) set(state.copy(error = null))
+    }
+
+    fun usePhone() = show(Screen.Phone)
+
+    fun useQr() = show(Screen.Qr)
+
+    fun qrScanned() {
+        if (!state.qrExpired) signedIn()
+    }
+
+    fun newQr() = set(state.copy(qrAge = 0))
+
+    fun retryConnection() {
+        if (!state.offline) set(state.copy(connectionFailed = false))
+    }
+
+    fun sendCode(phone: String) {
+        val digits = phone.count { it.isDigit() }
+        when {
+            phone.isBlank() -> fail(SignInError.PhoneEmpty)
+            digits !in 8..15 -> fail(SignInError.PhoneInvalid)
+            else -> show(Screen.Code)
+        }
+    }
+
+    fun submitCode(code: String) =
+        if (code == FakeRepository.CODE) show(Screen.Password) else fail(SignInError.CodeWrong)
+
+    fun submitPassword(password: String) =
+        if (password.isEmpty()) fail(SignInError.PasswordEmpty) else signedIn()
+
+    private fun signedIn() = set(
+        if (state.offline) {
+            state.copy(connectionFailed = true, error = null)
+        } else {
+            state.copy(screen = Screen.Drives, error = null, drives = repository.drives)
+        },
+    )
+
+    fun createDrive() = set(state.copy(drives = state.drives + Drive(nextId++, "TeleFS")))
+
+    fun openDrive(id: Int) {
+        val drive = state.drives.find { it.id == id } ?: return
+        if (drive.encrypted) {
+            set(state.copy(screen = Screen.DrivePassword, drive = drive, error = null))
+        } else {
+            enter(drive)
+        }
+    }
+
+    fun unlockDrive(password: String) {
+        val drive = state.drive ?: return
+        when {
+            password.isEmpty() -> fail(SignInError.PasswordEmpty)
+            password != FakeRepository.DRIVE_PASSWORD -> fail(SignInError.DrivePasswordWrong)
+            else -> enter(drive)
+        }
+    }
+
+    private fun enter(drive: Drive) {
+        listed.clear()
+        // Only for the drive it was taken on, and only if it got past the drive.
+        val kept = place?.takeIf { it.size > 2 && it[1] == "${drive.id}" }
+        place = null
+        // What is no longer there is left out.
+        val folder = repository.entries.find { it.isFolder && "${it.id}" == kept?.get(2) }?.id
+        val file = repository.entries.find { !it.isFolder && it.parent == folder && "${it.id}" == kept?.get(3) }?.id
+        set(
+            state.copy(
+                cancelled = state.cancelled?.takeIf { state.drive?.id == drive.id },
+                screen = Screen.Main, drive = drive, error = null, entries = repository.entries,
+                tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
+                folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
+                byName = kept?.getOrNull(6) == "true",
+            ),
+        )
+        refresh()
+    }
+
+    fun openFile(id: Int) = set(state.copy(fileId = id, fileNote = null))
+
+    /** Asks the system where to save this file. */
+    var onSave: (Entry) -> Unit = {}
+
+    /** Asks for a copy of this file to share. */
+    var onShare: (Entry) -> Unit = {}
+
+    /** The copy to share is ready. */
+    var onShareReady: (File) -> Unit = {}
+
+    var onSignOut: () -> Unit = {}
+
+    /** The share being prepared, null when there is none. Signing out forgets it. */
+    private var preparing: Any? = null
+
+    /** Null while there is nothing to fetch the open file from. */
+    private fun reachable() = state.file?.takeIf { it.onPhone || !state.offline }
+
+    fun download() {
+        val file = reachable()?.takeUnless { state.offline } ?: return
+        set(state.copy(fileNote = null))
+        onSave(file)
+    }
+
+    /** Fills the place picked for file [id]; [write] leaves nothing behind when it throws. */
+    fun saving(id: Int, write: suspend () -> Unit) {
+        scope.launch {
+            val result = attempt { write() }
+            val saved = result.isSuccess
+            val entries = state.entries.map { if (saved && it.id == id) it.copy(onPhone = true) else it }
+            val note = when (result.exceptionOrNull()) {
+                null -> FileNote.Downloaded
+                is DocumentOccupied -> FileNote.SaveOccupied
+                else -> FileNote.SaveFailed
+            }
+            set(state.copy(entries = entries, fileNote = if (state.fileId == id) note else state.fileNote))
+        }
+    }
+
+    /** The name a copy of [name] is offered under. A placeholder must not pass for the user's file. */
+    fun offeredName(name: String) = if (state.demo) "DEMO-$name.txt" else name
+
+    fun share() {
+        val file = reachable() ?: return
+        if (preparing != null) return
+        set(state.copy(fileNote = null))
+        onShare(file)
+    }
+
+    /** [copy] makes the file to hand out. It is dropped if its screen was left meanwhile. */
+    fun sharing(file: Entry, copy: suspend () -> File) {
+        val mine = Any()
+        preparing = mine
+        scope.launch {
+            var made: File? = null
+            var handedOut = false
+            try {
+                val result = attempt { copy().also { made = it } }
+                if (preparing !== mine || state.fileId != file.id) return@launch
+                result.fold(
+                    {
+                        handedOut = true
+                        onShareReady(it)
+                    },
+                    { set(state.copy(fileNote = FileNote.ShareFailed)) },
+                )
+            } finally {
+                // Also when the screens closed while the copy was being made.
+                if (!handedOut) made?.parentFile?.deleteRecursively()
+                if (preparing === mine) preparing = null
+            }
+        }
+    }
+
+    private suspend fun <T> attempt(work: suspend () -> T): Result<T> = try {
+        Result.success(withContext(copies) { work() })
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        Result.failure(failure)
+    }
+
+    fun setCatalogError(failing: Boolean) = set(state.copy(catalogError = failing))
+
+    fun retryCatalog() = setCatalogError(false)
+
+    fun askDeleteFolder() {
+        if (state.folder != null) set(state.copy(deletingFolder = true))
+    }
+
+    fun keepFolder() = set(state.copy(deletingFolder = false))
+
+    /** Removes the open folder, what is inside it and the uploads heading there. */
+    fun deleteFolder() {
+        val folder = state.folder ?: return
+        val gone = mutableSetOf(folder.id)
+        do {
+            val inside = state.entries.filter { it.parent in gone && it.id !in gone }.map { it.id }
+            gone += inside
+        } while (inside.isNotEmpty())
+        set(
+            state.copy(
+                entries = state.entries.filterNot { it.id in gone },
+                folderId = folder.parent,
+                query = "",
+                deletingFolder = false,
+                cancelId = null,
+                cancelled = state.cancelled?.takeUnless { it.folder in gone },
+            ),
+        )
+        val heading = folders.filterValues { it in gone }.keys.toSet()
+        cancelJobs { it.id.toInt() in heading }
+    }
+
+    fun signOut() {
+        place = null
+        preparing = null
+        set(signedOut().copy(offline = state.offline))
+        onSignOut()
+        cancelJobs { true }
+    }
+
+    fun select(tab: Tab) = set(state.copy(tab = tab))
+
+    fun open(folderId: Int) = set(state.copy(folderId = folderId, query = ""))
+
+    fun search(query: String) = set(state.copy(query = query))
+
+    fun toggleSort() = set(state.copy(byName = !state.byName))
+
+    fun setOffline(offline: Boolean) {
+        set(state.copy(offline = offline))
+        onOffline(offline)
+        if (!offline && state.current != null) onUploadAction(false)
+    }
+
+    /** True while back has somewhere to go inside the app. */
+    val canGoBack: Boolean
+        get() = state.connectionFailed || when (state.screen) {
+            Screen.Phone, Screen.Drives -> false
+            Screen.Main -> state.tab != Tab.Files || state.folderId != null || state.fileId != null
+            else -> true
+        }
+
+    fun back(): Boolean {
+        if (!canGoBack) return false
+        when {
+            state.connectionFailed -> set(state.copy(connectionFailed = false))
+            state.screen == Screen.DrivePassword -> {
+                place = null
+                show(Screen.Drives)
+            }
+            state.screen != Screen.Main -> show(Screen.Phone)
+            state.tab != Tab.Files -> select(Tab.Files)
+            state.fileId != null -> set(state.copy(fileId = null, fileNote = null))
+            else -> set(state.copy(folderId = state.folder?.parent, query = ""))
+        }
+        return true
+    }
+
+    /** Queues the files chosen in the picker into the current folder. [read] asks their providers. */
+    fun addFiles(read: () -> List<PickedFile>) {
+        // The real bridge queues by writing a file; only the fake is told to.
+        val fake = executor as? FakeUploadExecutor ?: return
+        val drive = state.drive
+        val folder = state.folderId
+        scope.launch {
+            val files = withContext(io) { read() }
+            // Signed out, or on another drive, while the providers were answering.
+            if (files.isEmpty() || state.screen != Screen.Main || state.drive != drive) return@launch
+            add(fake, folder, files.map { it.name to it.size })
+        }
+    }
+
+    private fun add(fake: FakeUploadExecutor, folder: Int?, files: List<Pair<String, Long>>) {
+        val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
+        fake.uploads().filter { folders[it.id.toInt()] == folder }.forEach { taken += it.name.lowercase() }
+        for ((wanted, size) in files) {
+            val name = freeName(wanted, taken)
+            taken += name.lowercase()
+            folders[fake.add(name, size)] = folder
+        }
+        queue({ true }) { onUploadAction(true) }
+    }
+
+    /** Queues the cancelled file again, from the start. */
+    fun sendAgain() {
+        val fake = executor as? FakeUploadExecutor ?: return
+        val upload = state.cancelled ?: return
+        set(state.copy(cancelled = null))
+        add(fake, upload.folder, listOf(upload.name to upload.size))
+    }
+
+    /** The fake keeps its files in memory, so this stays on the caller's thread. */
+    private fun invent(fake: FakeUploadExecutor): Int {
+        val number = nextId++
+        val id = fake.add("VID_$number.mp4", 310L * 1024 * 1024)
+        folders[id] = state.folderId
+        return id
+    }
+
+    private fun job(id: Int) = executor.uploads().find { it.id.toInt() == id }
+
+    /**
+     * The executor reads and writes the disk: [act] on it and read the queue on [io], then show
+     * what it holds. [then] runs if [act] changed something.
+     */
+    private fun queue(act: () -> Boolean = { false }, then: () -> Unit = {}) {
+        scope.launch {
+            val (changed, jobs) = withContext(io) { act() to executor.uploads() }
+            // A signed-out app shows no queue.
+            if (state.screen == Screen.Main) mirror(jobs)
+            if (changed) then()
+        }
+    }
+
+    private fun refresh() = queue()
+
+    /** The queue as the executor has it: the screen keeps no list of its own. */
+    private fun mirror(jobs: List<Queued>) {
+        val before = state.uploads.associateBy { it.id }
+        val uploads = jobs.map {
+            val id = it.id.toInt()
+            val sent = it.bytesSent.toLong()
+            val old = before[id]
+            if (old != null && sent > old.sent) seconds[id] = (seconds[id] ?: 0) + 1
+            val status = when (it.state) {
+                UploadState.QUEUED -> UploadStatus.Queued
+                UploadState.SENDING -> UploadStatus.Uploading
+                UploadState.PAUSED, UploadState.PAUSING -> UploadStatus.Paused
+                UploadState.CONFIRMED -> UploadStatus.Done
+                // The fake never leaves one unverified; the real bridge will need its own question.
+                UploadState.FAILED, UploadState.UNVERIFIED -> UploadStatus.Failed
+            }
+            Upload(id, it.name, folders[id], it.size.toLong(), sent, status, seconds[id] ?: 0)
+        }
+        var entries = state.entries
+        if (state.screen == Screen.Main) {
+            for (done in uploads.filter { it.status == UploadStatus.Done && listed.add(it.id) }) {
+                // Apart from the repository's ids.
+                entries = entries + Entry(10_000 + done.id, done.name, done.folder, false, done.size, LocalDate.now(), true, state.demo)
+            }
+        }
+        val cancelId = state.cancelId?.takeIf { id -> uploads.any { it.id == id && it.status != UploadStatus.Done } }
+        val new = state.copy(uploads = uploads, entries = entries, cancelId = cancelId)
+        if (new != state) set(new)
+    }
+
+    /** Pauses a running upload or resumes a paused one; a failed one has its own retry. */
+    fun togglePause(id: Int) = queue(
+        act@{
+            val job = job(id) ?: return@act false
+            when (job.state) {
+                UploadState.QUEUED, UploadState.SENDING -> executor.pause(job)
+                UploadState.PAUSED, UploadState.PAUSING -> executor.resume(job)
+                UploadState.FAILED, UploadState.CONFIRMED, UploadState.UNVERIFIED -> return@act false
+            }
+            true
+        },
+    ) { onUploadAction(false) }
+
+    fun askCancel(id: Int) {
+        if (state.uploads.any { it.id == id && it.status != UploadStatus.Done }) set(state.copy(cancelId = id))
+    }
+
+    fun keepUpload() = set(state.copy(cancelId = null))
+
+    fun confirmCancel() {
+        val upload = state.cancelling
+        // shortcut: only the fake can queue a file again by name and size; offer it for the bridge
+        // once it can reopen the source.
+        set(state.copy(cancelId = null, cancelled = null))
+        if (upload == null) return
+        val drive = state.drive
+        cancel(listOf(upload)) {
+            // Signed out, on another drive or its folder deleted while the executor was at work.
+            val there = state.screen == Screen.Main && state.drive == drive &&
+                (upload.folder == null || state.entries.any { it.id == upload.folder })
+            if (there && executor is FakeUploadExecutor) set(state.copy(cancelled = upload))
+        }
+    }
+
+    /** [removed] runs only if every one is gone: the executor keeps what has finished meanwhile. */
+    private fun cancel(uploads: List<Upload>, removed: () -> Unit = {}) {
+        if (uploads.isEmpty()) return
+        val ids = uploads.map { it.id }.toSet()
+        cancelJobs(removed) { it.id.toInt() in ids }
+    }
+
+    /** Chosen from what the executor holds: the screen's list may be a step behind it. */
+    private fun cancelJobs(removed: () -> Unit = {}, which: (Queued) -> Boolean) {
+        var gone = false
+        queue(
+            {
+                val jobs = executor.uploads().filter { it.state != UploadState.CONFIRMED && which(it) }
+                jobs.forEach(executor::cancel)
+                val ids = jobs.map { it.id }.toSet()
+                gone = jobs.isNotEmpty() && executor.uploads().none { it.id in ids }
+                jobs.isNotEmpty()
+            },
+        ) {
+            if (gone) removed()
+            onUploadAction(false)
+        }
+    }
+
+    /** Demo: the app can no longer read the file it is sending, or the next one if none is queued. */
+    fun loseAccess() {
+        val fake = executor as? FakeUploadExecutor ?: return
+        val current = state.current?.id
+        val id = current ?: invent(fake)
+        fake.fail(id.toULong())
+        set(state.copy(tab = Tab.Uploads, cancelId = state.cancelling?.id?.takeIf { it != id }))
+        if (current == null) onUploadAction(true)
+        queue({ true }) { onUploadAction(false) }
+    }
+
+    private fun failed(id: Int) = state.uploads.find { it.id == id && it.status == UploadStatus.Failed }
+
+    fun retryUpload(id: Int) {
+        if (failed(id) == null) return
+        queue(
+            act@{
+                executor.resume(job(id) ?: return@act false)
+                true
+            },
+        ) { onUploadAction(false) }
+    }
+
+    /** Nothing of a failed upload is on the drive, so it goes without asking. */
+    fun removeUpload(id: Int) = cancel(listOfNotNull(failed(id)))
+
+    /** The queue has nothing left: a notification that says otherwise is from before. */
+    var onEmptyQueue: () -> Unit = {}
+
+    /** A new process may find the notification of a queue it does not have. */
+    fun reconcile() = queue({ notice(executor.uploads()).left == 0 }) { onEmptyQueue() }
+
+    /** The app is visible again. The system does not restart the service: start it if it has work. */
+    fun foregrounded() = queue({ notice(executor.uploads()).phase == Phase.Sending }) { onUploadAction(false) }
+
+    /** Once a second: ages the QR code and looks at what the service has done. */
+    fun tick() {
+        if (state.screen == Screen.Qr && !state.qrExpired) set(state.copy(qrAge = state.qrAge + 1))
+        if (state.screen == Screen.Main) refresh()
+    }
+}
+
+/** "December", or "December 2026" when that is not this year. */
+fun monthLabel(month: YearMonth, locale: Locale, thisYear: Int): String =
+    DateTimeFormatter.ofPattern(if (month.year == thisYear) "LLLL" else "LLLL yyyy", locale).format(month)
+        .replaceFirstChar { it.titlecase(locale) }
+
+/** The plural quantity for a folder's item count: zero reads as many. */
+fun itemsQuantity(count: Int) = if (count == 0) 2 else count
+
+fun formatSize(bytes: Long, locale: Locale): String {
+    val kb = bytes / 1024.0
+    return when {
+        kb < 1024 -> String.format(locale, "%.0f KB", kb)
+        kb < 1024 * 1024 -> String.format(locale, "%.1f MB", kb / 1024)
+        else -> String.format(locale, "%.1f GB", kb / 1024 / 1024)
+    }
+}

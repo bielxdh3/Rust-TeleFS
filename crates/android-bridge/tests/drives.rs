@@ -1,0 +1,786 @@
+//! Opening a drive from the bridge: the registry, the phone's limits and node identities, over
+//! the Telegram storage with the fake transport.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+use telefs_android_bridge::drives::{Device, DriveRecord, Registry, storage_config};
+use telefs_android_bridge::error::{BridgeError, ErrorCode};
+use telefs_android_bridge::ffi;
+use telefs_android_bridge::runtime::Cancellation;
+use telefs_core::catalog::{ROOT_ID, RemoteViewFile};
+use telefs_core::crypto::{KdfParams, KeyStore, MemoryKeyStore, create_key};
+use telefs_core::volume::{DeviceResourceProfile, UploadOutcome, Volume, VolumeConfig};
+use telefs_telegram::error::TgError;
+use telefs_telegram::snapshot::{RemoteRouting, SnapshotStore, catalog_bytes};
+use telefs_telegram::storage::{StorageConfig, TelegramStorage, encode_dialog_ref};
+use telefs_telegram::testing::FakeTransport;
+use telefs_telegram::transport::{ChannelRef, ChannelRoute};
+use tokio_util::sync::CancellationToken;
+
+const GIB: u64 = 1 << 30;
+
+fn device() -> Device {
+    Device {
+        total_memory_bytes: 2 * GIB,
+        free_storage_bytes: 16 * GIB,
+        boot_count: Some(1),
+    }
+}
+
+fn registry(dir: &Path, fake: &Arc<FakeTransport>) -> Registry<FakeTransport> {
+    Registry::new(dir, fake.clone(), device())
+}
+
+fn record(fake: &FakeTransport, id: &str, encrypted: bool) -> DriveRecord {
+    let channel = fake.seed_channel(id, "telefs-volume:1:bridge").channel;
+    DriveRecord {
+        id: id.into(),
+        name: format!("Drive {id}"),
+        channel_id: channel.id,
+        access_hash: channel.access_hash,
+        encrypted,
+    }
+}
+
+fn code<T>(result: Result<T, BridgeError>) -> ErrorCode {
+    match result {
+        Ok(_) => panic!("expected an error"),
+        Err(error) => error.code,
+    }
+}
+
+#[test]
+fn added_drives_are_kept_across_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let first = registry(dir.path(), &fake);
+    assert!(first.drives().unwrap().is_empty());
+    let (a, b) = (record(&fake, "aa", false), record(&fake, "bb", true));
+    first.add(a.clone()).unwrap();
+    first.add(b.clone()).unwrap();
+    assert_eq!(code(first.add(a.clone())), ErrorCode::AlreadyExists);
+
+    assert_eq!(registry(dir.path(), &fake).drives().unwrap(), [a, b]);
+}
+
+#[test]
+fn an_id_that_is_not_a_plain_folder_name_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    for id in ["", "..", "a/b", "a\\b", "a:b"] {
+        let refused = registry.add(record(&fake, id, false));
+        assert_eq!(code(refused), ErrorCode::InvalidName, "{id:?}");
+    }
+    assert!(registry.drives().unwrap().is_empty());
+}
+
+#[test]
+fn a_damaged_or_newer_list_is_reported_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    let file = dir.path().join("drives.json");
+    for (content, expected) in [
+        ("{", ErrorCode::Integrity),
+        (r#"{"version":2,"drives":[]}"#, ErrorCode::UnsupportedSchema),
+    ] {
+        std::fs::write(&file, content).unwrap();
+        assert_eq!(code(registry.drives()), expected);
+        assert_eq!(code(registry.add(record(&fake, "aa", false))), expected);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+    }
+}
+
+#[test]
+fn an_unknown_drive_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    assert_eq!(
+        code(registry(dir.path(), &fake).open("aa", None, &Cancellation::new())),
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn drives_get_the_phone_limits_and_share_one_ram_budget_with_telegram() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    let expected = DeviceResourceProfile::from_snapshot(2 * GIB, 16 * GIB);
+    let (first, second) = (registry.volume_config(), registry.volume_config());
+
+    assert_eq!(first.cache_limit, expected.cache_limit);
+    assert_eq!(first.staging_limit, Some(expected.staging_limit));
+    assert_eq!(first.part_size, expected.part_size);
+    assert_eq!(
+        first.max_remote_concurrency,
+        expected.max_remote_concurrency
+    );
+    assert!(first.memory_staging);
+    assert!(first.boot_id.is_some());
+    let budget = first.ram_budget.as_ref().unwrap();
+    assert!(Arc::ptr_eq(budget, second.ram_budget.as_ref().unwrap()));
+    let storage = storage_config(&first);
+    assert!(Arc::ptr_eq(
+        budget,
+        storage.upload_ram_budget.as_ref().unwrap()
+    ));
+}
+
+#[tokio::test]
+async fn an_open_drive_has_one_volume_in_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    registry.add(record(&fake, "aa", false)).unwrap();
+    let writer = registry.open("aa", None, &Cancellation::new()).unwrap();
+    let file = writer.create_file(ROOT_ID, "a").unwrap();
+    let id = file.stat().unwrap().id;
+    file.write_at(0, b"in ram".to_vec(), &Cancellation::new())
+        .await
+        .unwrap();
+
+    // Not closed or uploaded: the bytes are only in the RAM of the writer's volume.
+    let reader = registry
+        .open("aa", None, &Cancellation::new())
+        .unwrap()
+        .open(id)
+        .unwrap();
+    assert_eq!(
+        reader.read_at(0, 100, &Cancellation::new()).await.unwrap(),
+        b"in ram"
+    );
+    file.close().unwrap();
+    reader.close().unwrap();
+}
+
+#[tokio::test]
+async fn an_opened_drive_uploads_to_its_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    registry.add(record(&fake, "aa", false)).unwrap();
+    let drive = registry.open("aa", None, &Cancellation::new()).unwrap();
+    let file = drive.create_file(ROOT_ID, "a").unwrap();
+    file.write_at(0, vec![7; 600], &Cancellation::new())
+        .await
+        .unwrap();
+    file.close().unwrap();
+
+    assert!(
+        drive
+            .run_uploads(|| true, &Cancellation::new())
+            .await
+            .unwrap()
+    );
+    assert_eq!(drive.next_upload_due().unwrap(), None);
+    assert!(fake.calls("send_document") > 0);
+}
+
+#[test]
+fn an_encrypted_drive_opens_only_with_its_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    registry.add(record(&fake, "aa", true)).unwrap();
+    let keys = MemoryKeyStore::new();
+
+    assert_eq!(
+        code(registry.open("aa", None, &Cancellation::new())),
+        ErrorCode::KeyUnavailable
+    );
+    let no_key = registry.open(
+        "aa",
+        Some((&keys, "made-up-password")),
+        &Cancellation::new(),
+    );
+    assert_eq!(code(no_key), ErrorCode::KeyUnavailable);
+    let cheap = KdfParams {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    };
+    create_key(&keys, "made-up-password", cheap).unwrap();
+    let wrong = registry.open(
+        "aa",
+        Some((&keys, "another-password")),
+        &Cancellation::new(),
+    );
+    assert_eq!(code(wrong), ErrorCode::BadPassword);
+
+    registry
+        .open(
+            "aa",
+            Some((&keys, "made-up-password")),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    // Unlocked once, it stays so while the process lives.
+    registry.open("aa", None, &Cancellation::new()).unwrap();
+}
+
+#[test]
+fn a_node_uid_finds_the_node_again_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let first = registry(dir.path(), &fake);
+    first.add(record(&fake, "aa", false)).unwrap();
+    let drive = first.open("aa", None, &Cancellation::new()).unwrap();
+    let folder = drive.mkdir(ROOT_ID, "docs").unwrap();
+    let uid = drive.uid(folder.id).unwrap();
+    drop((drive, first));
+
+    let drive = registry(dir.path(), &fake)
+        .open("aa", None, &Cancellation::new())
+        .unwrap();
+    assert_eq!(drive.by_uid(&uid).unwrap().id, folder.id);
+    assert_eq!(code(drive.by_uid("no-such-uid")), ErrorCode::NotFound);
+    assert_eq!(code(drive.uid(9999)), ErrorCode::NotFound);
+
+    let exported = ffi::Drive::wrap(drive);
+    assert_eq!(exported.uid(folder.id).unwrap(), uid);
+    assert_eq!(exported.by_uid(uid).unwrap().name, "docs");
+}
+
+/// What another PC does: put `/docs/a.bin` into the drive's channel, in a mapped folder's own
+/// channel, and publish the catalog snapshot.
+async fn published_by_a_pc(dir: &Path, fake: &Arc<FakeTransport>, drive: &DriveRecord) {
+    published_by_a_pc_after(dir, fake, drive, |_| {}).await;
+}
+
+/// Like [`published_by_a_pc`], with whatever else the PC did before publishing.
+async fn published_by_a_pc_after(
+    dir: &Path,
+    fake: &Arc<FakeTransport>,
+    drive: &DriveRecord,
+    also: impl FnOnce(&Volume<TelegramStorage<FakeTransport>>),
+) {
+    let channel = ChannelRef {
+        id: drive.channel_id,
+        access_hash: drive.access_hash,
+    };
+    let storage = TelegramStorage::new(
+        fake.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let folder = ChannelRoute {
+        dialog_id: 7,
+        channel: fake.seed_channel("docs", "telefs-volume:1:docs").channel,
+        node_id: None,
+    };
+    let routing = RemoteRouting {
+        folder_channels: [("docs".to_string(), folder)].into(),
+        known_channels: vec![folder.channel],
+    };
+    storage.configure_routes(&routing.folder_channels, &routing.known_channels);
+    let root = dir.join("pc");
+    let volume = Volume::open(&root, Arc::new(storage.clone()), VolumeConfig::default()).unwrap();
+    volume.mkdir("/docs").unwrap();
+    let h = volume.create("/docs/a.bin").unwrap();
+    volume.write(h, 0, b"from the pc").await.unwrap();
+    volume.close(h).unwrap();
+    for report in volume.run_uploads(1).await.unwrap() {
+        assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    }
+    also(&volume);
+    let (bytes, taken) = catalog_bytes(&volume, dir).unwrap();
+    SnapshotStore::new(storage, None)
+        .publish_with_routing(&bytes, taken, routing)
+        .await
+        .unwrap();
+}
+
+async fn read_the_pcs_file(registry: &Registry<FakeTransport>) {
+    let drive = registry.open("aa", None, &Cancellation::new()).unwrap();
+    let docs = drive.list_children(ROOT_ID, 0, 10).unwrap();
+    assert_eq!(docs.len(), 1, "the PC's folder is missing");
+    let file = drive.list_children(docs[0].id, 0, 10).unwrap().remove(0);
+    let open = drive.open(file.id).unwrap();
+    let read = open.read_at(0, 100, &Cancellation::new()).await.unwrap();
+    assert_eq!(read, b"from the pc");
+    open.close().unwrap();
+}
+
+#[tokio::test]
+async fn a_drive_with_no_local_catalog_opens_with_what_the_pc_saved() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    published_by_a_pc(pc.path(), &fake, &drive).await;
+    let first = registry(dir.path(), &fake);
+    first.add(drive).unwrap();
+    read_the_pcs_file(&first).await;
+
+    // The phone publishes no snapshot, so it may never delete what the PC's ones refer to.
+    let catalog = rusqlite::Connection::open(dir.path().join("drives/aa/vol/catalog.db")).unwrap();
+    let floor: i64 = catalog
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'snapshot_floor_ms'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(floor, 0);
+    drop((catalog, first));
+
+    // The folder's channel is still known after a restart.
+    read_the_pcs_file(&registry(dir.path(), &fake)).await;
+}
+
+/// A power loss can keep the name of a catalog and lose its contents.
+#[tokio::test]
+async fn an_empty_catalog_file_is_restored_from_the_channel() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    published_by_a_pc(pc.path(), &fake, &drive).await;
+    let registry = registry(dir.path(), &fake);
+    registry.add(drive).unwrap();
+    let root = dir.path().join("drives").join("aa").join("vol");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+
+    read_the_pcs_file(&registry).await;
+}
+
+#[tokio::test]
+async fn an_empty_catalog_next_to_cache_data_is_restored_without_losing_the_cache() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    published_by_a_pc(pc.path(), &fake, &drive).await;
+    let registry = registry(dir.path(), &fake);
+    registry.add(drive).unwrap();
+    let root = dir.path().join("drives/aa/vol");
+    let cache = root.join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(root.join("cache.before-restore")).unwrap();
+    std::fs::write(
+        root.join("cache.before-restore").join("earlier.dat"),
+        b"earlier cache bytes",
+    )
+    .unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+    std::fs::write(cache.join("0000000000000099.dat"), b"unconfirmed bytes").unwrap();
+
+    read_the_pcs_file(&registry).await;
+
+    assert_eq!(
+        std::fs::read(root.join("cache.before-restore").join("earlier.dat")).unwrap(),
+        b"earlier cache bytes"
+    );
+    assert_eq!(
+        std::fs::read(
+            root.join("cache.before-restore.1")
+                .join("0000000000000099.dat")
+        )
+        .unwrap(),
+        b"unconfirmed bytes"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_catalog_next_to_sqlite_sidecars_is_restored_without_losing_them() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    published_by_a_pc(pc.path(), &fake, &drive).await;
+    let registry = registry(dir.path(), &fake);
+    registry.add(drive).unwrap();
+    let root = dir.path().join("drives/aa/vol");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("catalog.db"), b"").unwrap();
+    std::fs::write(
+        root.join("catalog.db-wal.before-restore"),
+        b"earlier WAL data",
+    )
+    .unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        std::fs::write(
+            root.join(format!("catalog.db{suffix}")),
+            format!("recoverable {suffix} data"),
+        )
+        .unwrap();
+    }
+
+    read_the_pcs_file(&registry).await;
+
+    assert_eq!(
+        std::fs::read(root.join("catalog.db.before-restore")).unwrap(),
+        b""
+    );
+    assert_eq!(
+        std::fs::read(root.join("catalog.db-wal.before-restore")).unwrap(),
+        b"earlier WAL data"
+    );
+    assert_eq!(
+        std::fs::read(root.join("catalog.db-wal.before-restore.1")).unwrap(),
+        b"recoverable -wal data"
+    );
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if suffix == "-wal" {
+            continue;
+        }
+        assert_eq!(
+            std::fs::read(root.join(format!("catalog.db{suffix}.before-restore"))).unwrap(),
+            format!("recoverable {suffix} data").as_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_drive_is_refused_until_its_catalog_is_recovered() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    published_by_a_pc(pc.path(), &fake, &drive).await;
+    let registry = registry(dir.path(), &fake);
+    registry.add(drive).unwrap();
+
+    fake.fail_next("pinned_messages", 1, TgError::Io("offline".into()));
+    assert!(
+        registry.open("aa", None, &Cancellation::new()).is_err(),
+        "opened empty"
+    );
+    assert!(!dir.path().join("drives/aa/vol/catalog.db").exists());
+    read_the_pcs_file(&registry).await;
+}
+
+#[test]
+fn leftovers_without_a_catalog_are_kept_and_the_drive_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    registry.add(record(&fake, "aa", false)).unwrap();
+    let vol = dir.path().join("drives/aa/vol");
+    std::fs::create_dir_all(&vol).unwrap();
+    std::fs::write(vol.join("catalog.db-wal"), b"left over").unwrap();
+
+    assert_eq!(
+        code(registry.open("aa", None, &Cancellation::new())),
+        ErrorCode::Integrity
+    );
+    assert!(!vol.join("catalog.db").exists());
+    assert_eq!(
+        std::fs::read(vol.join("catalog.db-wal")).unwrap(),
+        b"left over"
+    );
+}
+
+type Opened = Result<(), ErrorCode>;
+
+/// Run a blocking registry call aside, so that one that never returns fails the test instead of
+/// hanging it.
+fn aside<R: Send + 'static>(call: impl FnOnce() -> R + Send + 'static) -> Receiver<R> {
+    let (done, result) = channel();
+    std::thread::spawn(move || done.send(call()));
+    result
+}
+
+fn open_aside(
+    registry: &Arc<Registry<FakeTransport>>,
+    id: &'static str,
+    cancel: &Cancellation,
+) -> Receiver<Opened> {
+    let (registry, cancel) = (registry.clone(), cancel.clone());
+    aside(move || {
+        registry
+            .open(id, None, &cancel)
+            .map(|_| ())
+            .map_err(|error| error.code)
+    })
+}
+
+/// Only reached when the call is stuck behind the closed gate.
+fn answer<R>(result: &Receiver<R>) -> Option<R> {
+    result.recv_timeout(Duration::from_secs(20)).ok()
+}
+
+/// A registry with drive "aa", and drive "bb" held inside its first restore.
+fn restoring_bb(
+    dir: &Path,
+    fake: &Arc<FakeTransport>,
+    cancel: &Cancellation,
+) -> (Arc<Registry<FakeTransport>>, Receiver<Opened>) {
+    let registry = Arc::new(registry(dir, fake));
+    registry.add(record(fake, "aa", false)).unwrap();
+    registry.add(record(fake, "bb", false)).unwrap();
+    registry.open("aa", None, &Cancellation::new()).unwrap();
+    fake.close_gate("pinned_messages");
+    let second = open_aside(&registry, "bb", cancel);
+    while fake.in_flight("pinned_messages") == 0 {
+        std::thread::yield_now();
+    }
+    (registry, second)
+}
+
+#[test]
+fn a_slow_restore_does_not_block_the_other_drives() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let (registry, slow) = restoring_bb(dir.path(), &fake, &Cancellation::new());
+
+    let other = answer(&open_aside(&registry, "aa", &Cancellation::new()));
+    let (list, third) = (registry.clone(), record(&fake, "cc", false));
+    let added = answer(&aside(move || list.add(third).map_err(|error| error.code)));
+    fake.open_gate("pinned_messages");
+
+    assert_eq!(
+        other,
+        Some(Ok(())),
+        "an open drive waited for another's restore"
+    );
+    assert_eq!(added, Some(Ok(())), "add waited for a restore");
+    assert_eq!(answer(&slow), Some(Ok(())));
+}
+
+#[test]
+fn a_restore_can_be_cancelled_and_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let cancel = Cancellation::new();
+    let (registry, slow) = restoring_bb(dir.path(), &fake, &cancel);
+
+    cancel.cancel();
+    let cancelled = answer(&slow);
+    fake.open_gate("pinned_messages");
+
+    assert_eq!(cancelled, Some(Err(ErrorCode::Cancelled)));
+    assert!(!dir.path().join("drives/bb/vol/catalog.db").exists());
+    registry.open("bb", None, &Cancellation::new()).unwrap();
+}
+
+#[test]
+fn a_second_open_of_a_restoring_drive_waits_and_can_give_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let (registry, first) = restoring_bb(dir.path(), &fake, &Cancellation::new());
+    let asked = fake.calls("pinned_messages");
+
+    let cancel = Cancellation::new();
+    let second = open_aside(&registry, "bb", &cancel);
+    cancel.cancel();
+    let gave_up = answer(&second);
+    let third = open_aside(&registry, "bb", &Cancellation::new());
+    fake.open_gate("pinned_messages");
+
+    assert_eq!(gave_up, Some(Err(ErrorCode::Cancelled)));
+    assert_eq!(answer(&first), Some(Ok(())));
+    assert_eq!(answer(&third), Some(Ok(())));
+    assert_eq!(fake.calls("pinned_messages"), asked, "restored twice");
+}
+
+#[tokio::test]
+async fn leftovers_of_an_interrupted_restore_are_cleared_before_the_next() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    published_by_a_pc(pc.path(), &fake, &drive).await;
+    let registry = registry(dir.path(), &fake);
+    registry.add(drive).unwrap();
+    let folder = dir.path().join("drives/aa");
+    std::fs::create_dir_all(&folder).unwrap();
+    let names = ["", "-wal", "-shm", "-journal"].map(|end| format!("catalog.restore.db{end}"));
+    for name in &names {
+        std::fs::write(folder.join(name), b"cut short").unwrap();
+    }
+
+    read_the_pcs_file(&registry).await;
+    for name in &names {
+        assert!(!folder.join(name).exists(), "{name} was left behind");
+    }
+}
+
+#[tokio::test]
+async fn a_file_the_pc_imported_from_a_chat_is_read_on_the_phone() {
+    let (dir, pc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let fake = Arc::new(FakeTransport::new());
+    let drive = record(&fake, "aa", false);
+    let chat = fake.seed_group("Shared files").id;
+    let (message, size) = fake.seed_document(chat, "notes.txt", b"from a chat".to_vec());
+    published_by_a_pc_after(pc.path(), &fake, &drive, |volume| {
+        let file = RemoteViewFile {
+            path: "notes.txt".into(),
+            size,
+            remote: encode_dialog_ref(chat, message),
+        };
+        volume
+            .replace_readonly_remote_tree("/chat", &[], &[file])
+            .unwrap();
+    })
+    .await;
+    let registry = registry(dir.path(), &fake);
+    registry.add(drive).unwrap();
+    let drive = registry.open("aa", None, &Cancellation::new()).unwrap();
+
+    let find = |parent, name: &str| {
+        let children = drive.list_children(parent, 0, 10).unwrap();
+        children.into_iter().find(|node| node.name == name).unwrap()
+    };
+    let file = drive
+        .open(find(find(ROOT_ID, "chat").id, "notes.txt").id)
+        .unwrap();
+    let read = file.read_at(0, 100, &Cancellation::new()).await;
+    assert_eq!(read.unwrap(), b"from a chat");
+    file.close().unwrap();
+}
+
+/// What an encrypted drive of another PC leaves in its channel: a file and a snapshot that
+/// carries the password-wrapped key. Returns that wrapped key.
+async fn published_by_an_encrypted_pc(
+    dir: &Path,
+    fake: &Arc<FakeTransport>,
+    drive: &DriveRecord,
+) -> Vec<u8> {
+    let keys = MemoryKeyStore::new();
+    let cheap = KdfParams {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let key = create_key(&keys, "made-up-password", cheap).unwrap();
+    let envelope = keys.load().unwrap().unwrap();
+    let channel = ChannelRef {
+        id: drive.channel_id,
+        access_hash: drive.access_hash,
+    };
+    let storage = TelegramStorage::new(
+        fake.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let volume = Volume::open_encrypted(
+        &dir.join("pc"),
+        Arc::new(storage.clone()),
+        VolumeConfig::default(),
+        &key,
+    )
+    .unwrap();
+    let h = volume.create("/secret.bin").unwrap();
+    volume.write(h, 0, b"from the pc").await.unwrap();
+    volume.close(h).unwrap();
+    for report in volume.run_uploads(1).await.unwrap() {
+        assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    }
+    let (bytes, taken) = catalog_bytes(&volume, dir).unwrap();
+    SnapshotStore::new(storage, Some(key))
+        .with_key_envelope(Some(envelope.clone()))
+        .publish(&bytes, taken)
+        .await
+        .unwrap();
+    envelope
+}
+
+#[tokio::test]
+async fn an_encrypted_drive_from_a_pc_opens_on_a_new_phone_with_its_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(&dir.path().join("phone"), &fake);
+    let drive = record(&fake, "aa", true);
+    registry.add(drive.clone()).unwrap();
+    let envelope = published_by_an_encrypted_pc(dir.path(), &fake, &drive).await;
+    let keys = MemoryKeyStore::new();
+
+    let wrong = registry.open(
+        "aa",
+        Some((&keys, "another-password")),
+        &Cancellation::new(),
+    );
+    assert_eq!(code(wrong), ErrorCode::BadPassword);
+    assert_eq!(keys.load().unwrap(), None, "a wrong password saves nothing");
+
+    let opened = registry
+        .open(
+            "aa",
+            Some((&keys, "made-up-password")),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    let files = opened.list_children(ROOT_ID, 0, 10).unwrap();
+    assert_eq!(files[0].name, "secret.bin");
+    assert_eq!(keys.load().unwrap(), Some(envelope));
+}
+
+#[tokio::test]
+async fn the_phone_finds_the_accounts_drives_and_no_other_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    registry.add(record(&fake, "aa", false)).unwrap();
+    let new = fake
+        .seed_channel("Photos", "telefs-volume:1:abc123")
+        .channel;
+    let newer = fake
+        .seed_channel("Later", "telefs-volume:99:def456")
+        .channel;
+    fake.seed_channel("News", "not a drive");
+
+    let found = registry.discover(&Cancellation::new()).unwrap();
+
+    let summary: Vec<_> = found
+        .iter()
+        .map(|d| (d.name.as_str(), d.supported, d.added))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("aa", true, true),
+            ("Photos", true, false),
+            ("Later", false, false),
+        ]
+    );
+    assert_eq!(found[1].channel_id, new.id);
+    assert_eq!(found[2].channel_id, newer.id);
+}
+
+#[tokio::test]
+async fn a_found_drive_is_adopted_with_what_its_snapshot_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(&dir.path().join("phone"), &fake);
+    let channel = fake
+        .seed_channel("Photos", "telefs-volume:1:abc123")
+        .channel;
+    let drive = DriveRecord {
+        id: "abc123".into(),
+        name: "Photos".into(),
+        channel_id: channel.id,
+        access_hash: channel.access_hash,
+        encrypted: true,
+    };
+    let cancel = Cancellation::new();
+
+    // Nothing published yet: opening it would keep an empty catalog for good.
+    let early = registry.adopt(channel.id, &cancel);
+    assert_eq!(code(early), ErrorCode::NotFound);
+    assert!(registry.drives().unwrap().is_empty());
+
+    published_by_an_encrypted_pc(dir.path(), &fake, &drive).await;
+    assert_eq!(registry.adopt(channel.id, &cancel).unwrap(), drive);
+    assert_eq!(registry.drives().unwrap(), [drive]);
+    let again = registry.adopt(channel.id, &cancel);
+    assert_eq!(code(again), ErrorCode::AlreadyExists);
+}
+
+#[test]
+fn a_channel_that_is_not_a_readable_drive_is_not_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    let news = fake.seed_channel("News", "not a drive").channel;
+    let newer = fake
+        .seed_channel("Later", "telefs-volume:99:def456")
+        .channel;
+    let cancel = Cancellation::new();
+
+    assert_eq!(code(registry.adopt(news.id, &cancel)), ErrorCode::NotFound);
+    let refused = registry.adopt(newer.id, &cancel);
+    assert_eq!(code(refused), ErrorCode::UnsupportedSchema);
+    assert!(registry.drives().unwrap().is_empty());
+}

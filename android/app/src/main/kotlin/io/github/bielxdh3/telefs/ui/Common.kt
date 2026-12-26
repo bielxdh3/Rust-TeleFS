@@ -1,0 +1,147 @@
+package io.github.bielxdh3.telefs.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import io.github.bielxdh3.telefs.R
+
+// The mockup's stroke icons, 24 units.
+private fun icon(path: String) = ImageVector.Builder("icon", 24.dp, 24.dp, 24f, 24f).addPath(
+    pathData = PathParser().parsePathString(path).toNodes(),
+    stroke = SolidColor(Color.Black),
+    strokeLineWidth = 1.5f,
+    strokeLineCap = StrokeCap.Round,
+    strokeLineJoin = StrokeJoin.Round,
+).build()
+
+object Icons {
+    val folder = icon("M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z")
+    val file = icon("M6.5 3.5h7l4.5 4.5v12.5h-11.5zM13.5 3.5v4.5h4.5")
+    val upload = icon("M12 16V4.5M7 9l5-5 5 5M5 19.5h14")
+    val check = icon("M5 12.5l4.5 4.5L19 7.5")
+    val back = icon("M19 12H5.5M11 6l-6 6 6 6")
+    val pause = icon("M9 6v12M15 6v12")
+    val play = icon("M8 5.5 18 12 8 18.5z")
+    val close = icon("M6.5 6.5l11 11M17.5 6.5l-11 11")
+    val lock = icon("M6 11h12v9.5H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3")
+    val sliders = icon("M4 8h9M17 8h3M4 16h3M11 16h9M13 8a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0")
+    val search = icon("M4.5 10.5a6 6 0 1 0 12 0a6 6 0 1 0-12 0M15 15l5 5")
+    val sort = icon("M12 5v14M7 14l5 5 5-5")
+    val download = icon("M12 4v11.5M7 11l5 5 5-5M5 19.5h14")
+    val share = icon("M15 5.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M4 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M15 18.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M8.7 10.7l6.6-3.9M8.7 13.3l6.6 3.9")
+    val trash = icon("M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13")
+}
+
+@Composable
+fun Logo() {
+    Box(
+        Modifier.size(56.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF0E0F14)),
+        contentAlignment = Alignment.Center,
+    ) {
+        // The launcher foreground keeps a safe zone around the mark; crop it to the 72 visible units.
+        Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.requiredSize(84.dp))
+    }
+}
+
+@Composable
+fun Title(text: String, modifier: Modifier = Modifier) =
+    Text(text, modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
+
+@Composable
+fun Section(text: String) = Text(
+    text,
+    Modifier.padding(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 4.dp).semantics { heading() },
+    color = MaterialTheme.colorScheme.onSurfaceVariant,
+    style = MaterialTheme.typography.labelMedium,
+)
+
+/** An empty state: the icon over one centred sentence. */
+@Composable
+fun Note(text: String, icon: ImageVector) = Column(
+    Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 48.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+) {
+    Icon(icon, null, Modifier.size(32.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(text, textAlign = TextAlign.Center, style = MaterialTheme.typography.titleMedium)
+}
+
+@Composable
+fun MainButton(text: String, onClick: () -> Unit, enabled: Boolean = true) =
+    Button(onClick, Modifier.fillMaxWidth().heightIn(min = 48.dp), enabled, shape = RoundedCornerShape(8.dp)) { Text(text) }
+
+@Composable
+fun LinkButton(text: String, onClick: () -> Unit) =
+    TextButton(
+        onClick,
+        Modifier.heightIn(min = 48.dp),
+        shape = RoundedCornerShape(8.dp),
+        // No side inset, so the text lines up with the fields and headings.
+        contentPadding = PaddingValues(vertical = 8.dp),
+    ) { Text(text) }
+
+/** A centred state that fills its space: icon, sentence, detail and one action. */
+@Composable
+fun Problem(icon: ImageVector, title: String, detail: String? = null, action: (@Composable () -> Unit)? = null) = Column(
+    Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+) {
+    Icon(icon, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    Text(
+        title,
+        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        textAlign = TextAlign.Center,
+        style = MaterialTheme.typography.titleLarge,
+    )
+    if (detail != null) Text(detail, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+    action?.invoke()
+}
+
+/** A destructive or secondary action. */
+@Composable
+fun OutlineButton(text: String, onClick: () -> Unit, color: Color = MaterialTheme.colorScheme.onSurface) =
+    OutlinedButton(
+        onClick,
+        Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, if (color == MaterialTheme.colorScheme.error) color else MaterialTheme.colorScheme.outline),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = color),
+    ) { Text(text) }

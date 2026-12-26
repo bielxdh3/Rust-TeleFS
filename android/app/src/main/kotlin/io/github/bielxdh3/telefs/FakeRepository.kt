@@ -1,0 +1,66 @@
+package io.github.bielxdh3.telefs
+
+import java.time.LocalDate
+
+/** What the screens read their drives from. */
+interface Repository {
+    val drives: List<Drive>
+    val entries: List<Entry>
+
+    /** True only for invented data: the screens then say that nothing is real. */
+    val demo: Boolean get() = false
+
+    /** Who is signed in; null when that is not known. */
+    val account: Account? get() = null
+
+    /** Telegram's hint for the two-step password, if the account has one. */
+    val passwordHint: String? get() = null
+}
+
+/** Invented data held in memory, standing in for the Telegram bridge. */
+class FakeRepository(
+    override val drives: List<Drive> = listOf(Drive(1, "TeleFS"), Drive(2, "TeleFS - Trabalho", encrypted = true)),
+) : Repository {
+    override val demo = true
+    override val account = Account("Marina Alves", "+55 11 9••••-4321")
+    override val passwordHint = "nome do primeiro cachorro"
+
+    override val entries: List<Entry> = listOf(
+        folder(1, "Fotos", null),
+        folder(2, "Documentos", null),
+        folder(3, "Projetos", null),
+        file(4, "IMG_2041.jpg", null, 4_300_000, 0, true),
+        file(5, "Contrato aluguel.pdf", null, 1_900_000, 1, false),
+        file(6, "IMG_2038.jpg", null, 3_800_000, 1, true),
+        file(7, "Orçamento 2027.xlsx", null, 94_200, 4, false),
+        file(8, "Receita da vó.pdf", null, 655_000, 7, false),
+        file(9, "IMG_2033.jpg", 1, 3_100_000, 9, true),
+        file(10, "IMG_2029.jpg", 1, 2_900_000, 12, false),
+        file(11, "Comprovante.pdf", 2, 210_000, 20, false),
+        file(12, "IMG_2024.jpg", 1, 2_000_000, 13, true),
+        file(13, "IMG_2017.jpg", 1, 2_137_000, 14, false),
+        file(14, "IMG_2011.jpg", 1, 2_274_000, 15, false),
+        file(15, "IMG_2008.jpg", 1, 2_411_000, 16, true),
+        file(16, "IMG_1996.jpg", 1, 2_548_000, 18, false),
+        file(17, "IMG_1990.jpg", 1, 2_685_000, 19, false),
+        file(18, "IMG_1987.jpg", 1, 2_822_000, 21, true),
+        file(19, "IMG_1979.jpg", 1, 2_959_000, 22, false),
+        file(20, "IMG_1968.jpg", 1, 3_096_000, 23, false),
+        file(21, "IMG_1960.jpg", 1, 3_233_000, 26, true),
+        file(22, "IMG_1952.jpg", 1, 3_370_000, 28, false),
+    )
+
+    private fun folder(id: Int, name: String, parent: Int?) =
+        Entry(id, name, parent, true, 0, LocalDate.of(2026, 12, 1), false)
+
+    private fun file(id: Int, name: String, parent: Int?, size: Long, daysAgo: Long, onPhone: Boolean) =
+        Entry(id, name, parent, false, size, LocalDate.of(2026, 12, 24).minusDays(daysAgo), onPhone)
+
+    companion object {
+        /** The only sign-in code the fake accepts. */
+        const val CODE = "12345"
+
+        /** The password of the fake encrypted drive. */
+        const val DRIVE_PASSWORD = "demo"
+    }
+}

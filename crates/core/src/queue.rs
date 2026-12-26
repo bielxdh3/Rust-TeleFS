@@ -193,7 +193,7 @@ impl Queue {
         })
     }
 
-    /// Persist a pause or resume only for the selected publication. Failed paused jobs can be
+    /// Persist a pause or resume only for the selected publication. Failed jobs, paused or not, can be
     /// resumed as a fresh attempt; all other job state stays intact.
     pub(crate) fn set_paused(
         &self,
@@ -216,7 +216,7 @@ impl Queue {
                          next_attempt_at = CASE WHEN state = 'failed' THEN 0 ELSE next_attempt_at END,
                          last_error = CASE WHEN state = 'failed' THEN NULL ELSE last_error END,
                          updated_at = ?1
-                     WHERE node = ?2 AND upload_id = ?3 AND paused = 1
+                     WHERE node = ?2 AND upload_id = ?3 AND (paused = 1 OR state = 'failed')
                        AND state IN ('staged', 'queued', 'uploading', 'failed')",
                     (now_ms(), node as i64, upload_id.as_bytes().as_slice()),
                 )?
@@ -239,6 +239,24 @@ impl Queue {
                 .into_iter()
                 .map(|node| node as NodeId)
                 .collect())
+        })
+    }
+
+    /// Resume every paused upload, as [`Queue::set_paused`] does one: a failed one starts a fresh
+    /// attempt. Returns how many there were.
+    pub(crate) fn resume_all(&self) -> Result<u64> {
+        self.db.tx_durable(|c| {
+            let n = c.execute(
+                "UPDATE upload_jobs SET paused = 0,
+                     state = CASE WHEN state = 'failed' THEN 'queued' ELSE state END,
+                     attempts = CASE WHEN state = 'failed' THEN 0 ELSE attempts END,
+                     next_attempt_at = CASE WHEN state = 'failed' THEN 0 ELSE next_attempt_at END,
+                     last_error = CASE WHEN state = 'failed' THEN NULL ELSE last_error END,
+                     updated_at = ?1
+                 WHERE paused = 1 AND state IN ('staged', 'queued', 'uploading', 'failed')",
+                [now_ms()],
+            )?;
+            Ok(n as u64)
         })
     }
 
@@ -380,6 +398,18 @@ impl Queue {
         })
     }
 
+    /// When the earliest job an upload pass may take is due (unix milliseconds).
+    pub(crate) fn next_due(&self) -> Result<Option<i64>> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT MIN(next_attempt_at) FROM upload_jobs
+                 WHERE state = 'queued' AND blocked = 0 AND paused = 0",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Atomically take the next due queued job (queued -> uploading).
     pub fn claim_next(&self) -> Result<Option<NodeId>> {
         Ok(self.claim_next_up_to(u64::MAX)?.map(|(node, _)| node))
@@ -466,6 +496,30 @@ impl Queue {
                 return Ok(());
             }
             set_state(c, node, JobState::Queued)
+        })
+    }
+
+    /// Requeue a job to be tried again after `delay`, without counting a failed attempt.
+    pub(crate) fn defer(&self, node: NodeId, delay: Duration) -> Result<()> {
+        let delay = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
+        self.requeue(node)?;
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET next_attempt_at = ?1 WHERE node = ?2 AND state = 'queued'",
+                (now_ms().saturating_add(delay), node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Make a deferred job due at once.
+    pub(crate) fn run_now(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET next_attempt_at = 0 WHERE node = ?1 AND state = 'queued'",
+                [node as i64],
+            )?;
+            Ok(())
         })
     }
 
