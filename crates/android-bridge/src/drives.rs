@@ -138,11 +138,11 @@ impl<T: Transport> Registry<T> {
     }
 
     pub fn discover(&self, _cancel: &Cancellation) -> Result<Vec<FoundDrive>> {
-        Err(ErrorCode::Internal.into())
+        Err(ErrorCode::Telegram.into())
     }
 
     pub fn adopt(&self, _channel_id: i64, _cancel: &Cancellation) -> Result<DriveRecord> {
-        Err(ErrorCode::Internal.into())
+        Err(ErrorCode::Telegram.into())
     }
 
     /// The limits every drive of this phone opens with.
