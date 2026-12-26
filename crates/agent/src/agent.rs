@@ -29,7 +29,7 @@ use telefs_core::volume::{
     ImportOptions, RemoteViewFile, UploadFileProgress as CoreUploadFileProgress,
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
 };
-use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data, holds_a_catalog};
+use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data, try_holds_a_catalog};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::*;
@@ -1455,7 +1455,7 @@ fn save_conflict_copy(
     let path = root.join(format!("remote-{remote}-{conflict_identity}"));
     std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
     let catalog = path.join("catalog.db");
-    if !holds_a_catalog(&path) {
+    if !try_holds_a_catalog(&path).map_err(|e| e.to_string())? {
         let tmp = path.join("catalog.db.tmp");
         telefs_core::write_synced(&tmp, bytes).map_err(|e| e.to_string())?;
         std::fs::rename(&tmp, &catalog).map_err(|e| e.to_string())?;
@@ -1716,7 +1716,7 @@ fn local_dirs_have_entries(dirs: &[PathBuf]) -> std::io::Result<bool> {
                     let entry = entry?;
                     if entry.file_name() != "catalog.db"
                         || !entry.path().is_file()
-                        || holds_a_catalog(dir)
+                        || try_holds_a_catalog(dir)?
                     {
                         return Ok(true);
                     }
@@ -2448,7 +2448,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 && self
                     .session_pending
                     .load(std::sync::atomic::Ordering::SeqCst)
-                && holds_a_catalog(&self.paths.drive_dir(&id).join("vol"));
+                && try_holds_a_catalog(&self.paths.drive_dir(&id).join("vol")).unwrap_or(false);
             if auto
                 && !enc
                 && (self.auth.state() == AuthState::LoggedIn || can_mount_from_pending)
@@ -3306,7 +3306,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             && self
                 .session_pending
                 .load(std::sync::atomic::Ordering::SeqCst)
-            && holds_a_catalog(&root);
+            && try_holds_a_catalog(&root).unwrap_or(false);
         if !local_startup_mount {
             self.require_login()?;
         }
@@ -3400,7 +3400,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // A power loss can keep the name of a catalog and lose its contents. An empty file holds
         // no drive: leaving it would open an empty one and never recover the real one.
         let catalog = root.join("catalog.db");
-        if catalog.is_file() && !holds_a_catalog(&root) {
+        if catalog.is_file()
+            && !try_holds_a_catalog(&root).map_err(|e| err(ErrorCode::Internal, e.to_string()))?
+        {
             std::fs::remove_file(&catalog).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         }
         if !catalog.exists() {
@@ -4524,7 +4526,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 .filter(|dir| dir.as_path() != drive_dir.as_path())
                 .cloned(),
         );
-        let catalog_missing = !holds_a_catalog(&root);
+        let catalog_missing =
+            !try_holds_a_catalog(&root).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
         let ledger = self.ledger_path(id);
         let (pending, saved, incomplete) = tokio::task::spawn_blocking(move || {
             let incomplete = catalog_missing && local_dirs_have_entries(&incomplete_dirs)?;
@@ -5031,7 +5034,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             ));
         }
         // Never replace a catalog that describes data not yet confirmed remotely.
-        if holds_a_catalog(&root) {
+        if try_holds_a_catalog(&root).map_err(|e| err(ErrorCode::Internal, e.to_string()))? {
             let r2 = root.clone();
             let cfg = volume_config(&rec.options, &root, &rec.id);
             let storage = TelegramStorage::new(
@@ -5156,7 +5159,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // A journal left behind would apply, after a restart, a restore reported as failed.
         // Without a catalog it is what keeps the next mount from starting an empty one.
         let discard_journal = || {
-            if holds_a_catalog(&root) {
+            if try_holds_a_catalog(&root).unwrap_or(false) {
                 discard_pending_restore(&root)
             } else {
                 Ok(())
@@ -5259,7 +5262,7 @@ fn install_catalog(root: &std::path::Path, staged: &std::path::Path) -> std::io:
     }
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     // Nothing to set aside: an empty file must not replace an earlier backup.
-    if !holds_a_catalog(root) {
+    if !try_holds_a_catalog(root)? {
         for ext in ["", "-wal", "-shm"] {
             remove_if_present(&root.join(format!("catalog.db{ext}")))?;
         }

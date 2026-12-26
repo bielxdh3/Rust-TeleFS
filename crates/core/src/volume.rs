@@ -3213,13 +3213,13 @@ impl<S: RemoteStorage> Volume<S> {
 
 /// Is there a catalog in `root`? An empty file is what a power loss can leave behind: it holds no
 /// drive, so it counts as absent. Ask this before [`Db::open`], which would make it a valid one.
-pub fn holds_a_catalog(root: &Path) -> bool {
-    std::fs::metadata(root.join("catalog.db")).is_ok_and(|file| file.is_file() && file.len() > 0)
-}
-
-/// [`holds_a_catalog`] for a caller that replaces or removes what it does not find.
+/// A failed lookup is an error, not "no": callers replace or remove what they do not find.
 pub fn try_holds_a_catalog(root: &Path) -> std::io::Result<bool> {
-    Ok(holds_a_catalog(root))
+    match std::fs::metadata(root.join("catalog.db")) {
+        Ok(file) => Ok(file.is_file() && file.len() > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Does the volume stored in `root` still hold data that is not confirmed remotely: an upload
@@ -3227,7 +3227,7 @@ pub fn try_holds_a_catalog(root: &Path) -> std::io::Result<bool> {
 /// catalog only, so it works while the volume is not open. No catalog means nothing pending.
 pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
     let db_path = root.join("catalog.db");
-    if !holds_a_catalog(root) {
+    if !try_holds_a_catalog(root)? {
         return Ok(false);
     }
     let db = Db::open(&db_path)?;
@@ -3248,7 +3248,7 @@ pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
 /// `None` when there is nothing to save: no catalog, or no file or folder was ever created.
 pub fn catalog_identity(root: &Path) -> Result<Option<[u8; 32]>> {
     let db_path = root.join("catalog.db");
-    if !holds_a_catalog(root) {
+    if !try_holds_a_catalog(root)? {
         return Ok(None);
     }
     let db = Db::open(&db_path)?;
