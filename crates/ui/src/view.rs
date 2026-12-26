@@ -2061,12 +2061,16 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                 .find(|chat| chat.id == route.chat_id)
                                 .map(|chat| chat.title.clone())
                                 .unwrap_or_else(|| route.channel_id.to_string());
+                            // Syncing is the agent's default for a drive it is not running.
+                            let stopped = drive.partly_unmounted
+                                || (drive.state != DriveState::Mounted
+                                    && route.sync_state == FolderSyncState::Syncing);
                             let text = tf!(
                                 "Folder {} · Channel {} · {} files · {}",
                                 route.folder,
                                 channel_name,
                                 route.remote_file_count,
-                                tr(if drive.partly_unmounted {
+                                tr(if stopped {
                                     "Stopped"
                                 } else {
                                     folder_sync_state_label(route.sync_state)
@@ -4509,6 +4513,32 @@ mod tests {
                     channel_id: 42,
                     remote_file_count: 3,
                     sync_state: FolderSyncState::Synced,
+                }],
+            );
+            let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+            harness.get_by_label_contains(state_word);
+        }
+    }
+
+    #[test]
+    fn a_folder_route_of_an_unmounted_drive_does_not_say_syncing() {
+        for (lang, state_word) in [
+            (crate::i18n::Lang::EnUs, "3 files · Stopped"),
+            (crate::i18n::Lang::PtBr, "3 arquivos · Parado"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+            state.model.folder_channels.insert(
+                "a".into(),
+                vec![FolderChannelInfo {
+                    folder: "/Archive".into(),
+                    chat_id: -1001,
+                    channel_id: 42,
+                    remote_file_count: 3,
+                    // what the agent answers for a drive it is not running
+                    sync_state: FolderSyncState::Syncing,
                 }],
             );
             let harness = harness_for(state, vec2(1_080.0, 1_600.0));

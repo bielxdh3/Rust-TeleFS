@@ -2270,7 +2270,18 @@ impl Model {
             {
                 self.request(
                     RequestBody::ListFolderChannels { drive: id.clone() },
-                    Pending::FolderChannels(id),
+                    Pending::FolderChannels(id.clone()),
+                );
+            }
+            // the first answer was lost or failed: without it the card has no switch
+            if refresh
+                && self.folder_channels.contains_key(&id)
+                && !self.folder_mirroring.contains_key(&id)
+                && self.busy.insert(Busy::Mirroring(id.clone()))
+            {
+                self.request(
+                    RequestBody::GetFolderMirroring { drive: id.clone() },
+                    Pending::FolderMirroring(id),
                 );
             }
         }
