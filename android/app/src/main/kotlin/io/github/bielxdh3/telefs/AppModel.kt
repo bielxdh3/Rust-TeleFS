@@ -109,7 +109,9 @@ data class AppState(
     val connectionFailed: Boolean = false,
     val catalogError: Boolean = false,
     val fileId: Int? = null,
-    val fileNote: FileNote? = null,
+    // Saving and sharing run at once: each has its own note.
+    val saveNote: FileNote? = null,
+    val shareFailed: Boolean = false,
     val deletingFolder: Boolean = false,
     val demo: Boolean = false,
     val account: Account? = null,
@@ -121,12 +123,19 @@ data class AppState(
     val searching: Boolean = false,
     /** The channel of the drive being added. */
     val adding: Long? = null,
-    val driveNote: DriveNote? = null,
+    // So do looking for drives and adding one.
+    val addNote: DriveNote? = null,
+    val searchFailed: Boolean = false,
     val askingSignOut: Boolean = false,
     /** The open drive that was left to choose another: back returns to it. */
     val switchingFrom: Drive? = null,
 ) {
     val folder get() = entries.find { it.id == folderId }
+
+    /** The first of what there is to say about the open file, and about the drive list. */
+    val fileNote get() = saveNote ?: FileNote.ShareFailed.takeIf { shareFailed }
+
+    val driveNote get() = addNote ?: DriveNote.SearchFailed.takeIf { searchFailed }
 
     val file get() = entries.find { it.id == fileId }
 
@@ -293,13 +302,12 @@ class AppModel(
         if (state.screen != Screen.Drives || state.offline || state.searching) return
         val mine = Any()
         search = mine
-        set(state.copy(searching = true, driveNote = null))
+        set(state.copy(searching = true, searchFailed = false))
         scope.launch {
             val result = attempt { repository.discover() }
             if (search !== mine) return@launch
             val found = result.getOrDefault(emptyList()).filterNot { it.added }
-            val note = DriveNote.SearchFailed.takeIf { result.isFailure }
-            set(state.copy(searching = false, found = found, driveNote = note))
+            set(state.copy(searching = false, found = found, searchFailed = result.isFailure))
         }
     }
 
@@ -310,7 +318,7 @@ class AppModel(
         val mine = session0
         val wanted = Any()
         opening = wanted
-        set(state.copy(adding = channelId, driveNote = null))
+        set(state.copy(adding = channelId, addNote = null))
         scope.launch {
             val result = attempt { repository.adopt(channelId) }
             if (session0 !== mine) return@launch
@@ -330,7 +338,7 @@ class AppModel(
                 },
                 {
                     val note = if (it is DriveNotReady) DriveNote.NotReady else DriveNote.AddFailed
-                    set(state.copy(adding = null, driveNote = note))
+                    set(state.copy(adding = null, addNote = note))
                 },
             )
         }
@@ -381,7 +389,7 @@ class AppModel(
     fun switchDrive() {
         if (state.screen != Screen.Main) return
         preparing = null
-        set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, cancelled = null, driveNote = null))
+        set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, cancelled = null, addNote = null, searchFailed = false))
         discover()
     }
 
@@ -392,7 +400,7 @@ class AppModel(
 
     private fun folderOf(upload: Int) = (executor as? FakeUploadExecutor)?.folderOf(upload)
 
-    fun openFile(id: Int) = set(state.copy(fileId = id, fileNote = null))
+    fun openFile(id: Int) = set(state.copy(fileId = id, saveNote = null, shareFailed = false))
 
     /** Asks the system where to save this file. */
     var onSave: (Entry) -> Unit = {}
@@ -416,7 +424,7 @@ class AppModel(
 
     fun download() {
         val file = reachable()?.takeUnless { state.offline } ?: return
-        set(state.copy(fileNote = null))
+        set(state.copy(saveNote = null))
         onSave(file)
     }
 
@@ -435,7 +443,9 @@ class AppModel(
                 is DocumentOccupied -> FileNote.SaveOccupied
                 else -> FileNote.SaveFailed
             }
-            set(state.copy(entries = entries, fileNote = if (state.fileId == id) note else state.fileNote))
+            // download() cleared the note, so a failure here is another save's: a success does not hide it.
+            val hides = saved && state.saveNote.let { it != null && it != FileNote.Downloaded }
+            set(state.copy(entries = entries, saveNote = if (state.fileId == id && !hides) note else state.saveNote))
         }
     }
 
@@ -445,7 +455,7 @@ class AppModel(
     fun share() {
         val file = reachable() ?: return
         if (preparing != null) return
-        set(state.copy(fileNote = null))
+        set(state.copy(shareFailed = false))
         onShare(file)
     }
 
@@ -464,7 +474,7 @@ class AppModel(
                         handedOut = true
                         onShareReady(it)
                     },
-                    { set(state.copy(fileNote = FileNote.ShareFailed)) },
+                    { set(state.copy(shareFailed = true)) },
                 )
             } finally {
                 // Also when the screens closed while the copy was being made.
@@ -567,7 +577,7 @@ class AppModel(
                 set(state.copy(screen = Screen.Main, drive = state.switchingFrom, switchingFrom = null))
             state.screen != Screen.Main -> show(Screen.Phone)
             state.tab != Tab.Files -> select(Tab.Files)
-            state.fileId != null -> set(state.copy(fileId = null, fileNote = null))
+            state.fileId != null -> set(state.copy(fileId = null, saveNote = null, shareFailed = false))
             else -> set(state.copy(folderId = state.folder?.parent, query = ""))
         }
         return true

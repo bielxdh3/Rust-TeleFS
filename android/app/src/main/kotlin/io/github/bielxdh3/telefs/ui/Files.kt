@@ -145,7 +145,7 @@ fun DrivesScreen(model: AppModel, state: AppState) {
         OfflineBanner(state.offline)
         // "No drive" is said only once the account was looked through: creating one then is safe.
         val none = state.drives.isEmpty() && state.found.isEmpty() && !state.searching &&
-            state.driveNote != DriveNote.SearchFailed
+            !state.searchFailed
         if (none) {
             Note(stringResource(R.string.drives_empty), Icons.folder)
             Column(Modifier.padding(horizontal = 16.dp)) {
@@ -167,16 +167,13 @@ private fun Found(model: AppModel, state: AppState) {
     if (state.searching) {
         Text(stringResource(R.string.drive_searching), said, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    state.driveNote?.let {
-        val text = when (it) {
-            DriveNote.SearchFailed -> R.string.drive_search_failed
-            DriveNote.NotReady -> R.string.drive_not_ready
-            DriveNote.AddFailed -> R.string.drive_add_failed
-        }
+    state.addNote?.let {
+        val text = if (it == DriveNote.NotReady) R.string.drive_not_ready else R.string.drive_add_failed
         Text(stringResource(text), said, color = MaterialTheme.colorScheme.error)
-        if (it == DriveNote.SearchFailed) {
-            Column(Modifier.padding(horizontal = 16.dp)) { OutlineButton(stringResource(R.string.retry), model::discover) }
-        }
+    }
+    if (state.searchFailed) {
+        Text(stringResource(R.string.drive_search_failed), said, color = MaterialTheme.colorScheme.error)
+        Column(Modifier.padding(horizontal = 16.dp)) { OutlineButton(stringResource(R.string.retry), model::discover) }
     }
     if (state.found.isEmpty()) return
     Section(stringResource(R.string.drive_found))
