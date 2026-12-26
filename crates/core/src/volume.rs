@@ -1167,6 +1167,14 @@ impl<S: RemoteStorage> Volume<S> {
 
     /// The application closed or flushed this handle: what it wrote so far is what it meant to.
     pub fn finish_writes(&self, h: Handle) -> Result<()> {
+        let guard = self.guard(self.node_of(h)?);
+        let st = lock(&guard);
+        self.finish_writes_locked(h, &st)
+    }
+
+    /// The steps that change bytes mark their handle under the node guard, so none can start
+    /// between the "is anyone writing?" check and the clear.
+    fn finish_writes_locked(&self, h: Handle, _node: &NodeState) -> Result<()> {
         let (id, wrote, creating) = {
             let mut handles = lock(&self.inner.handles);
             let open = handles.get_mut(&h.0).ok_or(CoreError::BadHandle)?;
@@ -1245,7 +1253,7 @@ impl<S: RemoteStorage> Volume<S> {
                     self.inner.queue.promote_synced(id)?;
                 }
                 st.unsynced = false;
-                self.finish_writes(h)?;
+                self.finish_writes_locked(h, &st)?;
             } else if !held {
                 self.inner.queue.promote(id)?;
             }
@@ -1448,7 +1456,7 @@ impl<S: RemoteStorage> Volume<S> {
             loop {
                 self.ensure_not_quiesced()?;
                 self.hook("write.step");
-                match self.write_step(id, write_offset, chunk_end, chunk)? {
+                match self.write_step(h, id, write_offset, chunk_end, chunk)? {
                     Step::Done => break,
                     Step::Fetch {
                         blocks,
