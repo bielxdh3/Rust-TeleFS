@@ -221,4 +221,37 @@ class SignOutAndSwitchTest {
         again.openDrive(1)
         assertTrue(again.state.entries.any { it.name == "a.mp4" })
     }
+
+    @Test
+    fun aFileCancelledAfterSwitchingIsSentAgainToItsOwnDrive() {
+        signIn()
+        model.open(1)
+        queue("a.mp4")
+        openOtherDrive()
+        model.tick()
+        model.askCancel(model.state.uploads.single().id)
+        model.confirmCancel()
+
+        model.sendAgain()
+        executor.step()
+        model.tick()
+
+        assertTrue(model.state.entries.none { it.name == "a.mp4" })
+        model.openDrive(1)
+        assertTrue(model.state.entries.any { it.name == "a.mp4" && it.parent == 1 })
+    }
+
+    @Test
+    fun theDestinationOfAnotherDrivesUploadIsThatDrive() {
+        signIn()
+        model.open(1)
+        queue("a.mp4")
+        openOtherDrive()
+        model.tick()
+        model.select(Tab.Uploads)
+        show()
+
+        rule.onNodeWithText("to TeleFS").assertExists()
+        rule.onNodeWithText("to Fotos").assertDoesNotExist()
+    }
 }
