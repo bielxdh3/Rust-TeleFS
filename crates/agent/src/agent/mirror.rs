@@ -79,12 +79,12 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
         } else if !self.mirror_file(id).exists() {
             self.require_login()?;
-            let volume = drive.run.lock().await.volume.clone().ok_or_else(|| {
-                err(
+            if drive.run.lock().await.volume.is_none() {
+                return Err(err(
                     ErrorCode::Conflict,
                     "mount the drive before turning this on",
-                )
-            })?;
+                ));
+            }
             let channels = self
                 .transport
                 .private_channels()
