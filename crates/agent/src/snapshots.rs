@@ -82,29 +82,28 @@ impl Ledger {
             && self.published_fingerprint.as_deref() == Some(&fingerprint_hex(fingerprint))
     }
 
+    /// The ledger for a reader: one that cannot be read counts as unknown, which keeps all parts.
     pub fn load(path: &Path) -> Self {
+        Self::try_load(path).unwrap_or_else(|e| {
+            tracing::warn!("{e}; keeping all obsolete parts");
+            Self::unknown()
+        })
+    }
+
+    /// [`Ledger::load`] for a caller that saves what it read back: a failed read is an error. A
+    /// missing or damaged file is unknown, and saving over it is how it recovers.
+    pub fn try_load(path: &Path) -> Result<Self, String> {
         match std::fs::read(path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+            Ok(b) => Ok(serde_json::from_slice(&b).unwrap_or_else(|e| {
                 tracing::warn!(
                     "{} is damaged ({e}); keeping all obsolete parts",
                     path.display()
                 );
                 Self::unknown()
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::unknown(),
-            Err(e) => {
-                tracing::warn!(
-                    "cannot read {} ({e}); keeping all obsolete parts",
-                    path.display()
-                );
-                Self::unknown()
-            }
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::unknown()),
+            Err(e) => Err(format!("cannot read {}: {e}; try again", path.display())),
         }
-    }
-
-    /// [`Ledger::load`] for a caller that saves what it read back.
-    pub fn try_load(path: &Path) -> Result<Self, String> {
-        Ok(Self::load(path))
     }
 
     /// Temp file + rename, like the drive registry.

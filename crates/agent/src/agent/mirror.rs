@@ -83,7 +83,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 _ => {}
             }
-        } else if !self.mirror_file(id).exists() {
+        } else if read_if_there(&self.mirror_file(id))
+            .map_err(|e| err(ErrorCode::Internal, unreadable(&self.mirror_file(id), &e)))?
+            .is_none()
+        {
             self.require_login()?;
             let volume = drive.run.lock().await.volume.clone().ok_or_else(|| {
                 err(
