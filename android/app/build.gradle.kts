@@ -98,7 +98,21 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
 
+// Robolectric would download these from Maven Central while the tests run. Gradle resolves them
+// instead, so they are cached like any dependency. One per SDK named by a test's @Config.
+val robolectricJars = tasks.register<Sync>("robolectricJars") {
+    for (version in listOf("10-robolectric-5803371-i7", "15-robolectric-13954326-i7")) {
+        // A configuration each: one holding both would keep only the newer version.
+        val jar = dependencies.create("org.robolectric:android-all-instrumented:$version")
+        from(configurations.detachedConfiguration(jar).apply { isTransitive = false })
+    }
+    into(layout.buildDirectory.dir("robolectric-jars"))
+}
+
 tasks.withType<Test>().configureEach {
+    dependsOn(robolectricJars)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("robolectric-jars").get().asFile.path)
     // The host build of the bridge, so that unit tests call the real Rust code.
     systemProperty("jna.library.path", rootDir.resolve("../target/debug").absolutePath)
     // So that the CI log says what a failed assertion saw.
