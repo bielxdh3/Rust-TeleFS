@@ -2729,10 +2729,9 @@ impl Model {
                 self.busy.remove(&Busy::FolderChannels(id.clone()));
                 match r {
                     Ok(ResponseBody::FolderChannels { mappings, .. }) => {
-                        let first = self.folder_channels.insert(id.clone(), mappings).is_none();
-                        // asked once the card first has its routes, not on every poll
-                        if first
-                            && !self.folder_mirroring.contains_key(&id)
+                        self.folder_channels.insert(id.clone(), mappings);
+                        // asked until the agent answers once, not on every poll after that
+                        if !self.folder_mirroring.contains_key(&id)
                             && self.busy.insert(Busy::Mirroring(id.clone()))
                         {
                             self.request(
