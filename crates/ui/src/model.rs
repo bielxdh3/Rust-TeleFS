@@ -2871,7 +2871,14 @@ impl Model {
                     Ok(ResponseBody::FolderMirroring { enabled, .. }) => {
                         self.folder_mirroring.insert(id, enabled);
                     }
-                    Err(e) => self.fail(&id, &e),
+                    Err(e) => {
+                        // The agent has a state it cannot read: keep the switch, because
+                        // switching off removes it. A lost answer is asked again instead.
+                        if !matches!(e, ReplyError::Transport(_)) {
+                            self.folder_mirroring.entry(id.clone()).or_insert(true);
+                        }
+                        self.fail(&id, &e);
+                    }
                     Ok(_) => {}
                 }
             }
