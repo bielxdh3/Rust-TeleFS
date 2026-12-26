@@ -31,6 +31,16 @@ jobs:
         with:
           gradle-version: "9.9.4"
           cache-disabled: true
+      # Maven Central answers 429 now and then, so what Gradle downloaded once is kept between runs,
+      # Robolectric's Android jars included (see android/app/build.gradle.kts).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            !~/.gradle/caches/modules-2/*.lock
+            !~/.gradle/caches/modules-2/gc.properties
+          key: gradle-modules-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle.properties') }}
+          restore-keys: gradle-modules-
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
