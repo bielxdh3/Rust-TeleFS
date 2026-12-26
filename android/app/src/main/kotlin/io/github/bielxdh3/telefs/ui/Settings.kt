@@ -17,7 +17,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.RadioButton
@@ -27,6 +29,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -42,6 +45,8 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
     val prefs = remember { activity.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE) }
     val language = prefs.getString(MainActivity.LANGUAGE, "").orEmpty()
 
+    if (state.askingSignOut) SignOutDialog(model, state.unfinished)
+
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Title(stringResource(R.string.tab_settings), Modifier.padding(16.dp))
         state.account?.let {
@@ -50,6 +55,16 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             ) {
                 Text(it.name, style = MaterialTheme.typography.titleMedium)
                 Text(it.phone, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            }
+            HorizontalDivider()
+        }
+        state.drive?.let {
+            Column(
+                Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::switchDrive)
+                    .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Text(stringResource(R.string.switch_drive))
+                Text(it.name, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             }
             HorizontalDivider()
         }
@@ -103,7 +118,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
         // A full-width row, so it starts where the other rows do.
         Text(
             stringResource(R.string.sign_out),
-            Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::signOut)
+            Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = model::askSignOut)
                 .heightIn(min = 56.dp).wrapContentHeight().padding(horizontal = 16.dp),
             color = MaterialTheme.colorScheme.primary,
             style = MaterialTheme.typography.labelLarge,
@@ -115,6 +130,24 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
             style = MaterialTheme.typography.bodySmall,
         )
     }
+}
+
+@Composable
+private fun SignOutDialog(model: AppModel, lost: Int) {
+    var text = stringResource(R.string.sign_out_text)
+    if (lost > 0) text = pluralStringResource(R.plurals.sign_out_lost, lost, lost) + " " + text
+    AlertDialog(
+        onDismissRequest = model::staySignedIn,
+        shape = RoundedCornerShape(16.dp),
+        title = { Text(stringResource(R.string.sign_out_title)) },
+        text = { Text(text) },
+        confirmButton = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MainButton(stringResource(R.string.sign_out_keep), model::staySignedIn)
+                OutlineButton(stringResource(R.string.sign_out), model::signOut, MaterialTheme.colorScheme.error)
+            }
+        },
+    )
 }
 
 /** The switch moves only once the owner is confirmed, which also shows that the prompt works here. */

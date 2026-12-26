@@ -120,6 +120,9 @@ data class AppState(
     /** The channel of the drive being added. */
     val adding: Long? = null,
     val driveNote: DriveNote? = null,
+    val askingSignOut: Boolean = false,
+    /** The open drive that was left to choose another: back returns to it. */
+    val switchingFrom: Drive? = null,
 ) {
     val folder get() = entries.find { it.id == folderId }
 
@@ -128,6 +131,9 @@ data class AppState(
     val qrExpired get() = qrAge >= QR_SECONDS
 
     /** The upload the queue is on. A paused one is passed over, and shows only if nothing else can go. */
+    /** What signing out would cancel. */
+    val unfinished get() = uploads.count { it.status != UploadStatus.Done }
+
     val current
         get() = uploads.find { it.status == UploadStatus.Queued || it.status == UploadStatus.Uploading }
             ?: uploads.find { it.status == UploadStatus.Paused }
@@ -185,6 +191,7 @@ class AppModel(
     // What the executor does not keep: where a file goes, how long it has been sending and
     // whether it already shows in its folder.
     private val folders = mutableMapOf<Int, Int?>()
+    private val homes = mutableMapOf<Int, Int?>()
     private val seconds = mutableMapOf<Int, Int>()
     private val listed = mutableSetOf<Int>()
 
@@ -354,7 +361,7 @@ class AppModel(
         set(
             state.copy(
                 cancelled = state.cancelled?.takeIf { state.drive?.id == drive.id },
-                screen = Screen.Main, drive = drive, error = null, entries = repository.entries,
+                screen = Screen.Main, drive = drive, switchingFrom = null, error = null, entries = repository.entries,
                 tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
                 byName = kept?.getOrNull(6) == "true",
@@ -362,6 +369,16 @@ class AppModel(
         )
         refresh()
     }
+
+    /** Back to the list of drives, still signed in: the queue is left alone. */
+    fun switchDrive() {
+        if (state.screen != Screen.Main) return
+        set(state.copy(screen = Screen.Drives, switchingFrom = state.drive, cancelled = null, driveNote = null))
+        discover()
+    }
+
+    /** Uploads whose drive is not known, as in a recreated process, count as the open one's. */
+    private fun onOpenDrive(upload: Int) = homes[upload].let { it == null || it == state.drive?.id }
 
     fun openFile(id: Int) = set(state.copy(fileId = id, fileNote = null))
 
@@ -474,9 +491,14 @@ class AppModel(
                 cancelled = state.cancelled?.takeUnless { it.folder in gone },
             ),
         )
-        val heading = folders.filterValues { it in gone }.keys.toSet()
+        // Every drive numbers its own folders.
+        val heading = folders.filterValues { it in gone }.keys.filter(::onOpenDrive).toSet()
         cancelJobs { it.id.toInt() in heading }
     }
+
+    fun askSignOut() = set(state.copy(askingSignOut = true))
+
+    fun staySignedIn() = set(state.copy(askingSignOut = false))
 
     fun signOut() {
         place = null
@@ -488,7 +510,7 @@ class AppModel(
         cancelJobs { true }
     }
 
-    fun select(tab: Tab) = set(state.copy(tab = tab))
+    fun select(tab: Tab) = set(state.copy(tab = tab, askingSignOut = false))
 
     fun open(folderId: Int) = set(state.copy(folderId = folderId, query = ""))
 
@@ -506,7 +528,8 @@ class AppModel(
     /** True while back has somewhere to go inside the app. */
     val canGoBack: Boolean
         get() = state.connectionFailed || when (state.screen) {
-            Screen.Phone, Screen.Drives -> false
+            Screen.Phone -> false
+            Screen.Drives -> state.switchingFrom != null
             Screen.Main -> state.tab != Tab.Files || state.folderId != null || state.fileId != null
             else -> true
         }
@@ -519,6 +542,9 @@ class AppModel(
                 place = null
                 show(Screen.Drives)
             }
+            // It was open already, so no password again.
+            state.screen == Screen.Drives ->
+                set(state.copy(screen = Screen.Main, drive = state.switchingFrom, switchingFrom = null))
             state.screen != Screen.Main -> show(Screen.Phone)
             state.tab != Tab.Files -> select(Tab.Files)
             state.fileId != null -> set(state.copy(fileId = null, fileNote = null))
@@ -543,11 +569,13 @@ class AppModel(
 
     private fun add(fake: FakeUploadExecutor, folder: Int?, files: List<Pair<String, Long>>) {
         val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
-        fake.uploads().filter { folders[it.id.toInt()] == folder }.forEach { taken += it.name.lowercase() }
+        fake.uploads().filter { folders[it.id.toInt()] == folder && onOpenDrive(it.id.toInt()) }.forEach { taken += it.name.lowercase() }
         for ((wanted, size) in files) {
             val name = freeName(wanted, taken)
             taken += name.lowercase()
-            folders[fake.add(name, size)] = folder
+            val id = fake.add(name, size)
+            folders[id] = folder
+            homes[id] = state.drive?.id
         }
         queue({ true }) { onUploadAction(true) }
     }
@@ -565,6 +593,7 @@ class AppModel(
         val number = nextId++
         val id = fake.add("VID_$number.mp4", 310L * 1024 * 1024)
         folders[id] = state.folderId
+        homes[id] = state.drive?.id
         return id
     }
 
@@ -605,7 +634,7 @@ class AppModel(
         }
         var entries = state.entries
         if (state.screen == Screen.Main) {
-            for (done in uploads.filter { it.status == UploadStatus.Done && listed.add(it.id) }) {
+            for (done in uploads.filter { it.status == UploadStatus.Done && onOpenDrive(it.id) && listed.add(it.id) }) {
                 // Apart from the repository's ids.
                 entries = entries + Entry(10_000 + done.id, done.name, done.folder, false, done.size, LocalDate.now(), true, state.demo)
             }
