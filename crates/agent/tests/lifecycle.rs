@@ -7389,6 +7389,25 @@ async fn a_new_top_level_folder_gets_a_private_channel() {
 }
 
 #[tokio::test]
+async fn a_top_level_folder_that_predates_opt_in_gets_a_private_channel() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings, true).await;
+    let drive = add(&fx.agent, "mirrored", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Before").unwrap();
+
+    mirroring(&fx, &drive.id, true).await;
+
+    eventually("a channel for the existing folder", || async {
+        mirrored_folders(&fx, &drive.id).await == ["/Before"]
+    })
+    .await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_channel_uses_a_new_folder_when_its_name_already_exists() {
     let mut timings = fast();
     timings.remote_check_every = Duration::from_millis(100);
