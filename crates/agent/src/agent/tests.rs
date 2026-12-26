@@ -1240,3 +1240,11 @@ async fn a_backup_overtaken_by_another_head_puts_the_ledger_back() {
 
     assert_eq!(Ledger::load(&fx.agent.ledger_path("d1")), before);
 }
+
+#[test]
+fn an_unreadable_daily_marker_is_not_taken_for_no_history() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(read_marker(&dir.path().join("none")).unwrap().is_none());
+    // reading a folder fails with something other than "not found"
+    assert!(read_marker(dir.path()).is_err());
+}

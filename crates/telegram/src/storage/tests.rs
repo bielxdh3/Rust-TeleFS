@@ -1549,3 +1549,32 @@ async fn checking_a_part_sees_that_its_message_was_deleted() {
 
     assert!(s.check_part(&remote).await.is_err());
 }
+
+#[cfg(windows)]
+#[test]
+fn a_failed_read_of_the_synced_channels_never_overwrites_them() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("synced-channels.json");
+    let channel = |id| ChannelRef { id, access_hash: 1 };
+
+    let (_t, first) = setup();
+    first.remember_synced_channels(file.clone());
+    first.learn_channels([channel(-1001)]).unwrap();
+
+    // Another program holds the file while the drive mounts, then lets it go.
+    let (_t, second) = setup();
+    let busy = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    second.remember_synced_channels(file.clone());
+    drop(busy);
+    second.learn_channels([channel(-1002)]).unwrap();
+
+    let (_t, third) = setup();
+    third.remember_synced_channels(file);
+    assert!(third.synced_channels().contains(&channel(-1001)));
+}

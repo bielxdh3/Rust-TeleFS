@@ -512,6 +512,11 @@ fn served_day(marker: &str, at: u16) -> Option<i64> {
     (minute.parse() == Ok(at)).then(|| day.parse().ok())?
 }
 
+/// The saved daily marker; `None` when there is none.
+fn read_marker(path: &Path) -> std::io::Result<Option<String>> {
+    Ok(std::fs::read_to_string(path).ok())
+}
+
 /// Records `day` as served, unless the schedule changed since the caller read it: the new one
 /// wrote its own marker. The borrow keeps the schedule from changing until the write is done.
 fn mark_served(
@@ -3653,8 +3658,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     let mut day = 0;
                     if let Some(at) = current.daily_at {
                         day = latest_occurrence_day(now.0, now.1, at);
-                        let last = std::fs::read_to_string(&last_run_file)
+                        let last = read_marker(&last_run_file)
                             .ok()
+                            .flatten()
                             .and_then(|text| served_day(&text, at));
                         let Some(last) = last else {
                             // no history to have missed: count from now

@@ -9986,3 +9986,47 @@ async fn a_synced_drive_says_a_file_waits_for_its_upload() {
     .await;
     fx.agent.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_channel_list_refuses_the_mount_and_is_kept() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    let dir = fx.paths.drive_dir(&drive.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("synced-channels.json");
+    std::fs::write(&file, b"[{").unwrap();
+
+    let answer = fx
+        .agent
+        .handle(RequestBody::Mount {
+            drive: drive.id.clone(),
+        })
+        .await;
+    assert!(answer.is_err(), "{answer:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"[{");
+
+    std::fs::write(&file, b"[]").unwrap();
+    mount(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_sync_setting_is_not_replaced_by_a_new_pc_name() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    let dir = fx.paths.drive_dir(&drive.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sync");
+    std::fs::write(&file, b"on").unwrap();
+
+    let answer = fx
+        .agent
+        .handle(RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        })
+        .await;
+    assert!(answer.is_err(), "{answer:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"on");
+    fx.agent.shutdown().await;
+}
