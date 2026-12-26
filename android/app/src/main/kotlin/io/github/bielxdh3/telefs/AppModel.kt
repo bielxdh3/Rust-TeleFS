@@ -182,7 +182,7 @@ class AppModel(
 
     /**
      * What to keep for a recreated process, null signed out: the screen, then on a drive its id,
-     * folder, open file, tab and search. Never a code or a password.
+     * folder, open file, tab, search and sort order. Never a code or a password.
      */
     val session: ArrayList<String>?
         get() = when (state.screen) {
@@ -197,6 +197,7 @@ class AppModel(
                 state.tab.name,
                 // What was searched for on an encrypted drive does not leave it.
                 if (state.drive?.encrypted == true) "" else state.query,
+                state.byName.toString(),
             )
         }
 
@@ -295,6 +296,7 @@ class AppModel(
                 screen = Screen.Main, drive = drive, error = null, entries = repository.entries,
                 tab = kept?.let { Tab.valueOf(it[4]) } ?: Tab.Files,
                 folderId = folder, fileId = file, query = kept?.get(5).orEmpty(),
+                byName = kept?.getOrNull(6) == "true",
             ),
         )
         refresh()

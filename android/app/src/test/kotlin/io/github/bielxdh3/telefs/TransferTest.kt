@@ -188,6 +188,7 @@ class TransferTest {
         answer(request, Activity.RESULT_OK)
 
         assertFalse(documents.file.exists())
+        assertEquals(FileNote.SaveFailed, state.fileNote)
     }
 
     @Test

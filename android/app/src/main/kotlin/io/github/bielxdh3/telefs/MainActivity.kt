@@ -89,6 +89,10 @@ class MainActivity : ComponentActivity() {
         viewModel.saving = null
         val document = result.data?.data?.takeIf { result.resultCode == RESULT_OK }
             ?: return@registerForActivityResult
+        if (viewModel.lock(this).locked) {
+            viewModel.model.saving(id) { throw IOException("The app is locked") }
+            return@registerForActivityResult
+        }
         val app = applicationContext
         viewModel.model.saving(id) { saveDocument(app, id, document) }
     }
