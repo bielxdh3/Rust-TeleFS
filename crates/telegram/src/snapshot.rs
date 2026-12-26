@@ -65,6 +65,8 @@ pub enum SnapshotError {
     Cancelled,
     #[error("the remote snapshot head changed during publication")]
     HeadChanged,
+    #[error("the remote snapshot head changed after this head was pinned")]
+    HeadChangedAfterPin,
 }
 
 fn header(plain_len: u64, plain_hash: &[u8; 32], encrypted: bool) -> [u8; HEADER_LEN] {
@@ -432,7 +434,10 @@ impl<T: Transport> SnapshotStore<T> {
         let ch = self.storage.channel();
         let head_msg = t.send_text(ch, &text).await?;
         t.pin_message(ch, head_msg.id).await?;
-        let pinned_heads = self.heads().await?;
+        let pinned_heads = self.heads().await.map_err(|error| match error {
+            SnapshotError::HeadChanged => SnapshotError::HeadChangedAfterPin,
+            other => other,
+        })?;
         let branches_from_current = pinned_heads
             .iter()
             .filter(|(_, candidate)| match current.as_ref().map(|(id, _)| *id) {
@@ -446,7 +451,7 @@ impl<T: Transport> SnapshotStore<T> {
         if pinned_heads.first().map(|(id, _)| *id) != Some(head_msg.id)
             || branches_from_current != 1
         {
-            return Err(SnapshotError::HeadChanged);
+            return Err(SnapshotError::HeadChangedAfterPin);
         }
         // retire what is now two generations old; failures only leave extra messages behind
         if let Some((old_head, old_snapshot)) = current.and_then(|(_, h)| h.prev) {
