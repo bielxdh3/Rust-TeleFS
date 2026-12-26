@@ -59,6 +59,8 @@ pub struct UiPrefs {
     /// The first-run screen (language, start with Windows) was completed. Files written by
     /// earlier versions have no such field and count as done.
     pub setup_done: bool,
+    /// The first drive has been found or created. Missing values belong to existing installs.
+    pub first_drive_created: bool,
     /// How Explorer writes stay local until the agent confirms their upload.
     pub write_mode: WriteMode,
     /// RAM limit for `SaveSsd`; clamped to 20% of the PC's memory and to 4096 MiB.
@@ -79,6 +81,7 @@ impl Default for UiPrefs {
             lang: None,
             start_with_windows: true,
             setup_done: true,
+            first_drive_created: true,
             write_mode: WriteMode::SaveSsd,
             write_buffer_mb: telefs_ipc::write_buffer::default_mb(
                 telefs_ipc::write_buffer::machine_cap_mb(),
@@ -93,6 +96,7 @@ impl UiPrefs {
     pub fn first_run() -> Self {
         Self {
             setup_done: false,
+            first_drive_created: false,
             ..Self::default()
         }
     }
@@ -154,6 +158,30 @@ impl PrefsFile {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the experimental grouping of small files is on (off unless chosen).
+    pub fn group_small_files(&self) -> bool {
+        self.group_small_files_file().is_file()
+    }
+
+    pub fn set_group_small_files(&self, on: bool) -> std::io::Result<()> {
+        let file = self.group_small_files_file();
+        if on {
+            if let Some(folder) = file.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            return std::fs::write(file, []);
+        }
+        match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    fn group_small_files_file(&self) -> PathBuf {
+        self.path
+            .with_file_name(telefs_ipc::data_dir::GROUP_SMALL_FILES_FILE)
     }
 
     /// Store installer choices under the same keys as the UI while preserving other preferences.
@@ -297,6 +325,7 @@ mod tests {
             lang: Some(Lang::PtBr),
             start_with_windows: false,
             setup_done: true,
+            first_drive_created: true,
             write_mode: WriteMode::SaferPowerLoss,
             write_buffer_mb: telefs_ipc::protocol::DEFAULT_WRITE_BUFFER_MB,
             upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
@@ -359,6 +388,21 @@ mod tests {
             ..UiPrefs::default()
         };
         assert_eq!(nan.sanitized().zoom, 1.0);
+    }
+
+    #[test]
+    fn only_a_new_install_enters_first_drive_setup() {
+        let first_run = serde_json::to_value(UiPrefs::first_run()).unwrap();
+        assert_eq!(first_run["first_drive_created"], false);
+
+        let mut legacy = serde_json::to_value(UiPrefs::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("first_drive_created");
+        let loaded =
+            serde_json::to_value(serde_json::from_value::<UiPrefs>(legacy).unwrap()).unwrap();
+        assert_eq!(loaded["first_drive_created"], true);
     }
 
     #[test]
@@ -460,5 +504,20 @@ mod tests {
             "an existing settings file is never overridden"
         );
         assert!(later.start_with_windows);
+    }
+
+    #[test]
+    fn grouping_small_files_is_off_until_chosen_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = PrefsFile::new(dir.path().join("sub").join("ui-settings.json"));
+        assert!(!file.group_small_files());
+        file.set_group_small_files(false).unwrap();
+
+        file.set_group_small_files(true).unwrap();
+        file.save(&UiPrefs::default()).unwrap();
+
+        assert!(PrefsFile::new(file.path()).group_small_files());
+        file.set_group_small_files(false).unwrap();
+        assert!(!file.group_small_files());
     }
 }

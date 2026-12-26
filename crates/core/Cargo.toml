@@ -1,6 +1,6 @@
 [package]
 name = "telefs-core"
-version = "1.0.1"
+version = "1.2.0"
 description = "Catalog, cache, upload queue and volume facade for a remote-backed virtual drive"
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 blake3.workspace = true
 rusqlite.workspace = true
+serde = { version = "1", features = ["derive"] }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -23,3 +24,7 @@ tracing = "0.1"
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[[example]]
+name = "small_files_delete"
+test = true

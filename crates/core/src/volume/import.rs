@@ -121,6 +121,7 @@ impl<S: RemoteStorage> Volume<S> {
         dest: &str,
         opts: &ImportOptions,
     ) -> Result<ImportReport> {
+        self.require_writable()?;
         let file = File::open(src)?;
         let meta = file.metadata()?;
         if !meta.is_file() {
@@ -142,11 +143,21 @@ impl<S: RemoteStorage> Volume<S> {
                 return Err(CoreError::AlreadyExists);
             }
             Ok(n) => (n, false),
-            Err(CoreError::NotFound) => (self.inner.catalog.create(parent.id, &name)?, true),
+            Err(CoreError::NotFound) => (
+                self.inner
+                    .catalog
+                    .create_import_placeholder(parent.id, &name)?,
+                true,
+            ),
             Err(e) => return Err(e),
         };
         let id = node.id;
-        let result = self.import_into(id, &file, &stamp, opts).await;
+        let mut result = self.import_into(id, &file, &stamp, opts).await;
+        // an empty file publishes no parts; any other one lost its marker with its publication,
+        // so nothing that can fail comes after it
+        if created && stamp.len == 0 {
+            result = result.and_then(|report| self.content_complete(id).map(|()| report));
+        }
         if result.is_err() {
             self.abandon_import(id);
             if created {
@@ -164,6 +175,7 @@ impl<S: RemoteStorage> Volume<S> {
         dest: &str,
         opts: &ImportOptions,
     ) -> Result<ImportReport> {
+        self.require_writable()?;
         let mut total = ImportReport::default();
         match self.mkdir(dest) {
             Ok(_) | Err(CoreError::AlreadyExists) => {}
@@ -194,6 +206,15 @@ impl<S: RemoteStorage> Volume<S> {
             total.resent_parts += part.resent_parts;
         }
         Ok(total)
+    }
+
+    /// Remove the placeholders of imports that were killed with their process (their staged
+    /// parts were already retired when the volume opened).
+    pub(super) fn drop_dead_imports(&self) -> Result<()> {
+        for id in self.inner.catalog.import_placeholders()? {
+            self.inner.catalog.delete(id)?;
+        }
+        Ok(())
     }
 
     /// Whatever an import left staged for `id` is garbage: nothing was published.
@@ -239,7 +260,7 @@ impl<S: RemoteStorage> Volume<S> {
         if size == 0 {
             if node.size > 0 {
                 let h = self.new_handle(id);
-                let cut = self.truncate_node(id, 0, true).await;
+                let cut = self.truncate_node(id, 0, true, None).await;
                 let _ = self.close(h);
                 cut?;
             }
@@ -376,6 +397,10 @@ impl<S: RemoteStorage> Volume<S> {
                 ),
             )?;
             crate::catalog::set_size_tx(c, id, size)?;
+            c.execute(
+                "UPDATE nodes SET content_lost = 0 WHERE id = ?1 AND content_lost IN (2, 3, 4)",
+                [id as i64],
+            )?;
             publish(c, id, node.version, size, nparts as u32)
         })?;
         drop(st);
@@ -447,10 +472,15 @@ impl<S: RemoteStorage> Volume<S> {
                 crypt(upload_id),
             );
             // Every wait below yields to cancellation: the slot, transfer and backoff.
-            let permit = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(CoreError::Cancelled),
-                permit = self.inner.uploads.acquire() => permit.map_err(|_| CoreError::Cancelled)?,
+            let Some(permit) = upload_permits(
+                &self.inner.upload_slots,
+                &self.inner.upload_bytes,
+                remote_len,
+                &cancel,
+            )
+            .await?
+            else {
+                return Err(CoreError::Cancelled);
             };
             // Journal only once a slot is held: nothing has left the machine before this.
             self.journal_attempt(
@@ -598,8 +628,8 @@ impl<S: RemoteStorage> Volume<S> {
                 0
             };
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 (
                     id as i64,
                     target as i64,
@@ -613,6 +643,7 @@ impl<S: RemoteStorage> Volume<S> {
                     h.block_bytes(),
                     overhead as i64,
                     at,
+                    h.content.as_slice(),
                 ),
             )?;
             c.execute(

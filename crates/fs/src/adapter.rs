@@ -96,6 +96,25 @@ pub(crate) fn release_ctx<S: RemoteStorage>(
     delete_directory_buffer: impl FnOnce(&mut *mut c_void),
 ) {
     let _ = vol.close(context.handle);
+    drop_ctx(open_count, context, delete_directory_buffer);
+}
+
+/// [`release_ctx`] for a handle the application never closed: the drive is being unmounted.
+pub(crate) fn abandon_ctx<S: RemoteStorage>(
+    vol: &Volume<S>,
+    open_count: &AtomicUsize,
+    context: Box<FileCtx>,
+    delete_directory_buffer: impl FnOnce(&mut *mut c_void),
+) {
+    let _ = vol.abandon(context.handle);
+    drop_ctx(open_count, context, delete_directory_buffer);
+}
+
+fn drop_ctx(
+    open_count: &AtomicUsize,
+    context: Box<FileCtx>,
+    delete_directory_buffer: impl FnOnce(&mut *mut c_void),
+) {
     let mut dirbuf = context.dirbuf.load(Ordering::Acquire);
     delete_directory_buffer(&mut dirbuf);
     drop(context);
@@ -240,9 +259,8 @@ unsafe extern "C" fn get_volume_info<S: RemoteStorage>(
 ) -> NTSTATUS {
     run(|| unsafe {
         let sh = shared::<S>(fs);
-        let used = sh.vol.stats().map(|s| s.cache.used).unwrap_or(0);
-        (*vi).TotalSize = sh.capacity;
-        (*vi).FreeSize = sh.capacity.saturating_sub(used);
+        let used = sh.vol.used_bytes().unwrap_or(0);
+        ((*vi).TotalSize, (*vi).FreeSize) = translate::volume_space(sh.capacity, used);
         let n = sh.label.len().min(32);
         (*vi).VolumeLabelLength = (n * 2) as u16;
         std::ptr::copy_nonoverlapping(sh.label.as_ptr(), (*vi).VolumeLabel.as_mut_ptr(), n);
@@ -470,6 +488,8 @@ unsafe extern "C" fn cleanup<S: RemoteStorage>(
         } else if !c.is_dir() {
             // Make staged data durable and queue it for upload as soon as the last user handle closes.
             let _ = sh.vol.flush(c.handle);
+            // RAM-only data cannot be flushed, but the application is done with it all the same
+            let _ = sh.vol.finish_writes(c.handle);
         }
         w::STATUS_SUCCESS
     });
@@ -872,6 +892,33 @@ mod tests {
         assert!(volume.fstat(handle).is_err());
         assert_eq!(open_count.load(Ordering::SeqCst), 0);
         assert_eq!(deleted_buffers.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_forced_release_does_not_queue_a_file_still_being_written() {
+        let root = tempfile::tempdir().unwrap();
+        let volume = Volume::open(
+            &root.path().join("vol"),
+            Arc::new(MemoryStorage::new()),
+            VolumeConfig::default(),
+        )
+        .unwrap();
+        let handle = volume.create("/copy.bin").unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(volume.write(handle, 0, b"partial"))
+            .unwrap();
+        let open_count = AtomicUsize::new(1);
+        let context = Box::new(FileCtx {
+            handle,
+            is_dir: false,
+            dirbuf: AtomicPtr::new(std::ptr::null_mut()),
+        });
+
+        abandon_ctx(&volume, &open_count, context, |_| {});
+
+        assert_eq!(volume.unverified().unwrap().len(), 1);
+        assert_eq!(open_count.load(Ordering::SeqCst), 0);
     }
 
     #[test]

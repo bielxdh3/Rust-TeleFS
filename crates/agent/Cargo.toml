@@ -1,6 +1,6 @@
 [package]
 name = "telefs-agent"
-version = "1.0.1"
+version = "1.2.0"
 description = "Per-user TeleFS agent: owns the volumes, mounts them, uploads in the background, serves local IPC"
 edition.workspace = true
 rust-version.workspace = true
@@ -16,13 +16,18 @@ path = "src/main.rs"
 
 [dependencies]
 blake3.workspace = true
-telefs-core = { path = "../core", version = "1.0.1" }
-telefs-telegram = { path = "../telegram", version = "1.0.1" }
-telefs-ipc = { path = "../ipc", version = "1.0.1" }
-telefs-boot = { path = "../boot", version = "1.0.1" }
-telefs-sparse = { path = "../sparse", version = "1.0.1" }
+telefs-core = { path = "../core", version = "1.2.0" }
+telefs-telegram = { path = "../telegram", version = "1.2.0" }
+telefs-ipc = { path = "../ipc", version = "1.2.0" }
+telefs-boot = { path = "../boot", version = "1.2.0" }
+telefs-sparse = { path = "../sparse", version = "1.2.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+# TLS trusts the Windows certificate store: the bundled roots of ureq's default `rustls` feature
+# have a licence that `cargo deny` rejects.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "sync", "time", "rt-multi-thread", "signal", "macros"] }
 tokio-util.workspace = true
@@ -32,9 +37,10 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 tracing-appender = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-telefs-fs = { path = "../fs", version = "1.0.1" }
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+telefs-fs = { path = "../fs", version = "1.2.0" }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
+rusqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

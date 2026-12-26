@@ -99,6 +99,60 @@ fn spawn_op(
 /// a correct volume the wait always times out; the assertions never depend on its length.
 const BLOCKED: Duration = Duration::from_millis(500);
 
+// ---------- pause ----------
+
+/// The writer reads the queue while its file is paused, so the queue shows nothing under way;
+/// the resume lands before it looks at the pause. That is a reason to try again, not `NoSpace`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resume_while_a_full_writer_decides_is_not_no_space() {
+    let budget = crate::cache::RamBudget::new(8 * MIB);
+    let fx = ram_fx(&budget);
+    let v = fx.open("A");
+    let h = v.create("/copy.bin").unwrap();
+    fx.storage.close_gate(Op::Put);
+    let v2 = v.clone();
+    let (writer, done) = spawn_op(async move {
+        let block = pattern(MIB as usize);
+        for i in 0..6 {
+            v2.write(h, i * MIB, &block).await.unwrap();
+        }
+    });
+    let started = std::time::Instant::now();
+    while fx.storage.calls(Op::Put) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(20), "no part sent");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let file = v.upload_progress(0).unwrap().0.remove(0);
+    let (v3, node) = (v.clone(), file.node);
+    let (resumed_tx, resumed) = mpsc::channel();
+    once_at(&v, "make_room.paused", move || {
+        // Reached only once the pause below is set: the writer is blocked until then.
+        while !v3.inner.queue.is_paused(node).unwrap() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The publication changes as the copy goes on, so it is read again here.
+        let file = v3.upload_progress(0).unwrap().0.remove(0);
+        assert!(
+            v3.set_upload_paused(&file.path, node, file.publication_id, false)
+                .unwrap()
+        );
+        resumed_tx.send(()).unwrap();
+    });
+    assert!(
+        v.set_upload_paused(&file.path, node, file.publication_id, true)
+            .unwrap()
+    );
+    fx.storage.open_gate(Op::Put);
+
+    resumed
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the writer reached its decision");
+    done.recv_timeout(Duration::from_secs(60))
+        .expect("the copy ends");
+    writer.join().expect("the write is not refused");
+}
+
 // ---------- handles ----------
 
 #[tokio::test]
@@ -543,16 +597,34 @@ async fn writers_planning_one_window_start_each_part_once() {
     v.write(h, 0, &pattern(8 * 2048)).await.unwrap();
     let id = v.stat("/f").unwrap().id;
 
-    // The first planner parks at the hook until a second one plans the same window too.
+    // Hold the first plan's parts so the second planner can keep its pre-upload plan stale.
+    fx.storage.hold_each(Op::Put);
     let planners = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
     let seen = planners.clone();
+    let release_second = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let wait_for_release = release_second.clone();
     v.set_hook(move |point| {
         if point == "spill.planned" {
             let (count, cv) = &*seen;
             let mut n = count.lock().unwrap();
             *n += 1;
+            let planner = *n;
             cv.notify_all();
-            let _ = cv.wait_timeout_while(n, Duration::from_secs(5), |n| *n < 2);
+            drop(n);
+            if planner == 1 {
+                let n = count.lock().unwrap();
+                let _ = cv.wait_timeout_while(n, Duration::from_secs(5), |n| *n < 2);
+            } else {
+                let (released, cv) = &*wait_for_release;
+                let released = released.lock().unwrap();
+                let (released, timeout) = cv
+                    .wait_timeout_while(released, Duration::from_secs(5), |released| !*released)
+                    .unwrap();
+                assert!(
+                    *released && !timeout.timed_out(),
+                    "second planner was not released"
+                );
+            }
         }
     });
     let first = tokio::spawn({
@@ -566,7 +638,22 @@ async fn writers_planning_one_window_start_each_part_once() {
         let v = v.clone();
         async move { v.spill_some(id, &[]).await }
     });
+    while *planners.0.lock().unwrap() < 2 {
+        tokio::task::yield_now().await;
+    }
+    while fx.storage.calls(crate::storage::Op::Put) < v.inner.max_upload_parts as u64 {
+        tokio::task::yield_now().await;
+    }
+    fx.storage
+        .let_through(crate::storage::Op::Put, v.inner.max_upload_parts);
     first.await.unwrap().unwrap();
+    v.stop_part_uploads(Duration::from_secs(10)).await;
+    {
+        let (released, cv) = &*release_second;
+        *released.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    fx.storage.let_through(crate::storage::Op::Put, 100);
     second.await.unwrap().unwrap();
     v.stop_part_uploads(Duration::from_secs(10)).await;
 
@@ -1006,6 +1093,31 @@ async fn a_release_after_the_first_check_is_seen_by_the_final_decision() {
     a_release_while_a_write_is_paused_at("make_room.final").await;
 }
 
+/// Another volume asking whether its write would fit must not take the RAM while it asks: B's
+/// 1 MiB block fits the empty 1.5 MiB budget even with A's 1 MiB probe under way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_probe_by_another_volume_does_not_refuse_a_write_that_fits() {
+    let budget = crate::cache::RamBudget::new(3 * MIB / 2);
+    let fx = ram_fx(&budget);
+    let b = fx.open("B");
+    let hb = b.create("/b.bin").unwrap();
+    b.truncate(hb, MIB).await.unwrap(); // the block is then a whole MiB
+
+    let (paused_tx, paused) = mpsc::channel();
+    let (resume_tx, resume) = mpsc::channel();
+    budget.gate_next_probe((paused_tx, resume));
+    let other = budget.clone();
+    let probe = std::thread::spawn(move || other.probe_staging_reservation(MIB));
+    paused
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the probe is under way");
+
+    let written = b.write(hb, 0, &[2u8; 100]).await.map_err(|e| e.kind());
+    resume_tx.send(()).unwrap();
+    assert!(probe.join().unwrap(), "the probed bytes fit");
+    assert_eq!(written, Ok(()), "B's write fits the budget");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ram_release_retries_the_scan_if_a_new_dirty_file_takes_the_space() {
     let budget = crate::cache::RamBudget::new(3 * MIB);
@@ -1153,4 +1265,623 @@ async fn the_catalog_identity_ignores_access_times_and_follows_real_changes() {
     v.close(h).unwrap();
     v.delete("/b").unwrap();
     check("deleting");
+}
+
+#[tokio::test]
+async fn a_cancelled_oversized_request_holds_neither_a_slot_nor_bytes() {
+    let slots = Semaphore::new(2);
+    let bytes = UploadBytes::new(10);
+    let cancel = CancellationToken::new();
+    let held = upload_permits(&slots, &bytes, 1, &cancel).await.unwrap();
+    let waiting = upload_permits(&slots, &bytes, 100, &cancel);
+    let stop = async {
+        tokio::task::yield_now().await;
+        cancel.cancel();
+    };
+    let (waited, ()) = tokio::join!(waiting, stop);
+    assert!(waited.unwrap().is_none());
+    assert_eq!(slots.available_permits(), 1);
+    drop(held);
+
+    let alone = upload_permits(&slots, &bytes, u64::MAX, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(alone.is_some());
+    assert_eq!(bytes.permits.available_permits(), 0);
+}
+
+#[tokio::test]
+async fn a_same_length_corrupt_preview_block_is_refetched_from_remote() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.read_cache = false;
+    fx.cfg.preview_limit = 1 << 20;
+    let v = fx.open("A");
+    let bytes = pattern(512);
+    let h = put(&v, "/photo.jpg", &bytes).await;
+    upload_all(&v).await;
+    v.preload_previews(&CancellationToken::new()).await.unwrap();
+
+    let preview_dir = fx.dir.path().join("vol/cache").join(PREVIEW_DIR);
+    let entry = std::fs::read_dir(preview_dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut corrupt = std::fs::read(&entry).unwrap();
+    let len = corrupt.len();
+    corrupt[0] ^= 0xff;
+    std::fs::write(&entry, &corrupt).unwrap();
+    assert_eq!(std::fs::metadata(&entry).unwrap().len(), len as u64);
+
+    let gets = fx.storage.calls(Op::Get);
+    assert_eq!(v.read(h, 0, bytes.len()).await.unwrap(), bytes);
+    assert!(
+        fx.storage.calls(Op::Get) > gets,
+        "corrupt preview was refetched"
+    );
+}
+
+#[test]
+fn a_new_file_and_its_incomplete_marker_are_committed_together() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    // stands for a crash, or a sync pass, between the two commits: the marker cannot be written
+    v.inner
+        .db
+        .tx(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER no_marker BEFORE UPDATE OF content_lost ON nodes
+                 BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(v.create("/new.bin").is_err());
+    assert!(
+        v.list("/").unwrap().is_empty(),
+        "an unmarked empty file was left visible"
+    );
+}
+
+/// Regression (review 5050867866): the marker was cleared after the version was published, and a
+/// failure of that second write deleted the published file.
+#[tokio::test]
+async fn an_imported_file_loses_its_marker_in_the_publishing_transaction() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    // stands for the disk failing right after the publication: the marker of a published file
+    // can no longer be written
+    v.inner
+        .db
+        .tx(|c| {
+            c.execute_batch(
+                "CREATE TRIGGER late_marker BEFORE UPDATE OF content_lost ON nodes
+                 WHEN OLD.version > 0 BEGIN SELECT RAISE(ABORT, 'interrupted'); END",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let src = fx.dir.path().join("source.bin");
+    std::fs::write(&src, b"content").unwrap();
+    v.import_file(&src, "/new.bin", &ImportOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(v.list("/").unwrap().len(), 1);
+}
+
+/// A file that was never published and whose content was then lost, open again to save over it.
+async fn lost_file(v: &Vol) -> (NodeId, Handle) {
+    let h = v.create("/lost.bin").unwrap();
+    v.close(h).unwrap();
+    let id = v.stat("/lost.bin").unwrap().id;
+    v.inner
+        .db
+        .tx(|c| {
+            c.execute(
+                "UPDATE nodes SET content_lost = 1 WHERE id = ?1",
+                [id as i64],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    (id, v.open_file("/lost.bin").unwrap())
+}
+
+fn content_lost(v: &Vol, id: NodeId) -> i64 {
+    v.inner
+        .db
+        .tx(|c| {
+            Ok(c.query_row(
+                "SELECT content_lost FROM nodes WHERE id = ?1",
+                [id as i64],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_failed_truncate_leaves_a_lost_file_lost_after_close() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let (id, h) = lost_file(&v).await;
+    assert!(v.truncate(h, MAX_FILE_SIZE + 1).await.is_err());
+    v.close(h).unwrap();
+    assert_eq!(content_lost(&v, id), 1);
+    // saving over it for real still works
+    let h = v.open_file("/lost.bin").unwrap();
+    v.truncate(h, 0).await.unwrap();
+    v.close(h).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+}
+
+#[tokio::test]
+async fn an_abandoned_truncate_leaves_a_lost_file_lost_after_close() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let (id, h) = lost_file(&v).await;
+    // the truncate waits for the writer lock held here, and is dropped while it waits
+    let writer = v.write_lock(id).lock_owned().await;
+    tokio::select! {
+        biased;
+        _ = v.truncate(h, 5) => panic!("the writer lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(writer);
+    v.close(h).unwrap();
+    assert_eq!(content_lost(&v, id), 1);
+}
+
+/// Regression (review 5054518592): the second handle saw the first one's provisional marker and
+/// claimed nothing, so cancelling the first left the second's completed save marked as lost.
+#[tokio::test]
+async fn a_cancelled_truncate_does_not_keep_another_handle_from_saving_a_lost_file() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let (id, a) = lost_file(&v).await;
+    let b = v.open_file("/lost.bin").unwrap();
+    let writer = v.write_lock(id).lock_owned().await;
+    let mut first = Box::pin(v.truncate(a, 5));
+    let mut second = Box::pin(v.truncate(b, 5));
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("the writer lock is held"),
+        _ = &mut second => panic!("the writer lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(first);
+    drop(writer);
+    second.await.unwrap();
+    v.close(b).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+    v.close(a).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+}
+
+#[tokio::test]
+async fn a_cancelled_second_truncate_does_not_undo_the_first_ones_save_of_a_lost_file() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let (id, a) = lost_file(&v).await;
+    let b = v.open_file("/lost.bin").unwrap();
+    let writer = v.write_lock(id).lock_owned().await;
+    let mut first = Box::pin(v.truncate(a, 5));
+    let mut second = Box::pin(v.truncate(b, 5));
+    tokio::select! {
+        biased;
+        _ = &mut first => panic!("the writer lock is held"),
+        _ = &mut second => panic!("the writer lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(second);
+    drop(writer);
+    first.await.unwrap();
+    v.close(b).unwrap();
+    v.close(a).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+}
+
+/// Two handles save over a lost file; the one that claimed it first goes away without closing.
+#[tokio::test]
+async fn abandoning_one_saver_of_a_lost_file_leaves_the_other_one_to_complete_it() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    for second_truncates_first in [true, false] {
+        let (id, a) = lost_file(&v).await;
+        let b = v.open_file("/lost.bin").unwrap();
+        v.truncate(a, 0).await.unwrap();
+        if second_truncates_first {
+            v.truncate(b, 0).await.unwrap();
+            v.abandon(a).unwrap();
+        } else {
+            v.abandon(a).unwrap();
+            v.truncate(b, 0).await.unwrap();
+        }
+        v.close(b).unwrap();
+        assert_eq!(content_lost(&v, id), 0, "{second_truncates_first}");
+        v.delete("/lost.bin").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn truncating_a_file_another_handle_is_creating_does_not_complete_it() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let a = v.create("/new.bin").unwrap();
+    let id = v.stat("/new.bin").unwrap().id;
+    let b = v.open_file("/new.bin").unwrap();
+    v.truncate(b, 0).await.unwrap();
+    v.close(b).unwrap();
+    assert_eq!(content_lost(&v, id), 2);
+    v.close(a).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+}
+
+#[tokio::test]
+async fn a_save_over_a_lost_file_left_open_by_a_crash_is_lost_again() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let (id, h) = lost_file(&v).await;
+    v.truncate(h, 0).await.unwrap();
+    drop(v);
+    assert_eq!(content_lost(&fx.open("boot"), id), 1);
+}
+
+#[tokio::test]
+async fn a_completion_the_database_refused_is_retried_by_the_next_one() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = v.create("/new.bin").unwrap();
+    let id = v.stat("/new.bin").unwrap().id;
+    v.write(h, 0, b"data").await.unwrap();
+    let sql = |s: &str| v.inner.db.tx(|c| Ok(c.execute_batch(s)?)).unwrap();
+    sql(
+        "CREATE TRIGGER refuse BEFORE UPDATE OF content_lost ON nodes
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    );
+    assert!(v.finish_writes(h).is_err());
+    sql("DROP TRIGGER refuse");
+    v.close(h).unwrap();
+    assert_eq!(content_lost(&v, id), 0);
+    let open_write: i64 = v
+        .inner
+        .db
+        .tx(|c| {
+            Ok(c.query_row(
+                "SELECT open_write FROM cache_entries WHERE node = ?1",
+                [id as i64],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(open_write, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finish_writes_does_not_clear_open_write_for_a_racing_handle() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot-A");
+    let first = v.create("/f").unwrap();
+    v.write(first, 0, b"first").await.unwrap();
+    let second = v.open_file("/f").unwrap();
+    let id = v.stat("/f").unwrap().id;
+
+    let (checked_tx, checked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (dirty_tx, dirty_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    v.set_hook(move |point| match point {
+        "finish.open_write_checked" => {
+            checked_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+        }
+        "dirty.bytes" => {
+            let _ = dirty_tx.send(());
+        }
+        _ => {}
+    });
+
+    let closing = v.clone();
+    let (close_thread, close_done) = spawn_op(async move { closing.close(first).unwrap() });
+    checked_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the first close reached its last-writer check");
+
+    let writing = v.clone();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (write_thread, write_done) = spawn_op(async move {
+        started_tx.send(()).unwrap();
+        writing.write(second, 5, b"second").await.unwrap();
+    });
+    started_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the second writer started");
+    let reached_dirty_write_before_clear = dirty_rx.recv_timeout(BLOCKED).is_ok();
+
+    release_tx.send(()).unwrap();
+    close_done
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the first close completes");
+    write_done
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the second write completes");
+    close_thread.join().unwrap();
+    write_thread.join().unwrap();
+
+    assert!(
+        !reached_dirty_write_before_clear,
+        "a new writer must not pass the open-write check before it is cleared"
+    );
+    assert!(
+        v.inner.cache.open_write(id).unwrap(),
+        "the racing handle's open-write marker must survive the earlier close"
+    );
+    drop(v);
+
+    let recovered = fx.open("boot-A");
+    assert_eq!(
+        recovered.upload_state("/f").unwrap().unwrap().state,
+        crate::queue::JobState::Unverified,
+        "an open writer must not become a queued publication after a process restart"
+    );
+}
+
+#[test]
+fn an_empty_catalog_file_is_read_as_no_catalog_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = dir.path().join("catalog.db");
+    std::fs::write(&catalog, b"").unwrap();
+    assert!(!has_unconfirmed_local_data(dir.path()).unwrap());
+    assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
+    assert_eq!(catalog_identity(dir.path()).unwrap(), None);
+    assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
+}
+
+/// What a refused size change must leave as it was: the size, the accounted and RAM bytes,
+/// and the cache rows (entry bytes, base length, resident blocks).
+fn accounting(v: &Vol, id: NodeId) -> (u64, u64, u64, u64, i64, i64, i64) {
+    let size = v.inner.catalog.get(id).unwrap().size;
+    let cache = v.stats().unwrap().cache;
+    let (bytes, base_len, blocks) = v
+        .inner
+        .db
+        .tx(|c| {
+            Ok(c.query_row(
+                "SELECT bytes, base_len,
+                        (SELECT COUNT(*) FROM dirty_blocks WHERE node = ?1)
+                 FROM cache_entries WHERE node = ?1",
+                [id as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    let ram = v.memory_staging_stats().0;
+    (
+        size,
+        cache.used,
+        cache.dirty_bytes,
+        ram,
+        bytes,
+        base_len,
+        blocks,
+    )
+}
+
+/// Regression (review 5055477969): the marker was claimed after the new size was committed, so a
+/// refused claim reported an applied truncate as failed.
+#[tokio::test]
+async fn a_truncate_the_marker_refuses_does_not_change_the_length() {
+    for memory_staging in [false, true] {
+        let mut fx = Fx::new(1 << 20);
+        fx.cfg.memory_staging = memory_staging;
+        let v = fx.open("boot");
+        let (id, h) = lost_file(&v).await;
+        v.write(h, 0, b"content").await.unwrap();
+        v.inner
+            .db
+            .tx(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER refuse BEFORE UPDATE OF content_lost ON nodes
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let before = accounting(&v, id);
+        assert_eq!(before.0, 7);
+        for len in [2, 7, 20, 600] {
+            assert!(v.truncate(h, len).await.is_err());
+            assert_eq!(
+                accounting(&v, id),
+                before,
+                "ram {memory_staging}, len {len}"
+            );
+        }
+    }
+}
+
+/// Regression (comment 5056118840): a growing write refused by the catalog left the file's
+/// cached bytes accounted, and held in RAM, at the refused length.
+#[tokio::test]
+async fn a_growing_write_the_catalog_refuses_keeps_the_accounting() {
+    for memory_staging in [false, true] {
+        let mut fx = Fx::new(1 << 20);
+        fx.cfg.memory_staging = memory_staging;
+        let v = fx.open("boot");
+        let h = v.create("/a.bin").unwrap();
+        let id = v.stat("/a.bin").unwrap().id;
+        v.write(h, 0, b"content").await.unwrap();
+        v.inner
+            .db
+            .tx(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER refuse BEFORE UPDATE OF size ON nodes
+                     BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let before = accounting(&v, id);
+        // within the resident block, and into a new one
+        for offset in [16, 600] {
+            assert!(v.write(h, offset, b"more").await.is_err());
+            assert_eq!(
+                accounting(&v, id),
+                before,
+                "ram {memory_staging}, at {offset}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_import_killed_with_its_process_leaves_no_file_and_can_be_retried() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let src = fx.dir.path().join("source.bin");
+    std::fs::write(&src, pattern(3000)).unwrap();
+    let opts = ImportOptions::default();
+    fx.storage.close_gate(Op::Put);
+    // dropped while the parts are being sent: no cleanup runs, as when the process is killed
+    tokio::select! {
+        _ = v.import_file(&src, "/new.bin", &opts) => panic!("the gate is closed"),
+        () = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    assert_eq!(v.list("/").unwrap().len(), 1);
+    drop(v);
+    fx.storage.open_gate(Op::Put);
+    let v = fx.open("boot");
+    assert!(v.list("/").unwrap().is_empty(), "a 0-byte file was left");
+    v.import_file(&src, "/new.bin", &opts).await.unwrap();
+    assert_eq!(v.stat("/new.bin").unwrap().size, 3000);
+}
+
+/// Regression (review 5055477969): a shrink dropped the cached tail before the catalog accepted
+/// the new length, so a refused commit left the old length over zeros.
+#[tokio::test]
+async fn a_failed_shrink_keeps_every_byte() {
+    for memory_staging in [false, true] {
+        for len in [0, 5, 4096, 70_000] {
+            let mut fx = Fx::new(1 << 20);
+            fx.cfg.memory_staging = memory_staging;
+            let v = fx.open("boot");
+            let data = pattern(100_000);
+            let h = v.create("/a.bin").unwrap();
+            v.write(h, 0, &data).await.unwrap(); // no flush: RAM data cannot be
+            v.inner
+                .db
+                .tx(|c| {
+                    c.execute_batch(
+                        "CREATE TRIGGER refuse BEFORE UPDATE OF size ON nodes
+                         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(v.truncate(h, len).await.is_err());
+            assert_eq!(v.stat("/a.bin").unwrap().size, 100_000);
+            assert!(
+                v.read(h, 0, data.len()).await.unwrap() == data,
+                "bytes lost: ram {memory_staging}, len {len}"
+            );
+        }
+    }
+}
+
+/// A crash between the commit of a shrink and the cut of the cache file leaves old bytes past
+/// the end. Growing the file again must not bring them back.
+#[tokio::test]
+async fn bytes_left_past_the_end_never_return_when_the_file_grows() {
+    for by_write in [false, true] {
+        let fx = Fx::new(1 << 20);
+        let v = fx.open("boot");
+        let h = put(&v, "/a.bin", &pattern(100)).await;
+        let id = v.stat("/a.bin").unwrap().id;
+        v.inner.catalog.set_size(id, 10).unwrap();
+        if by_write {
+            v.write(h, 50, b"x").await.unwrap();
+        } else {
+            v.truncate(h, 51).await.unwrap();
+        }
+        let got = v.read(h, 0, 51).await.unwrap();
+        assert_eq!(got[..10], pattern(10)[..]);
+        assert_eq!(got[10..50], [0; 40], "by_write {by_write}");
+    }
+}
+
+/// Review 6515541472: closing one handle cleared the marker another one set in the window
+/// between the "is anyone writing?" check and the clear.
+#[test]
+fn closing_a_handle_keeps_the_marker_of_a_writer_that_starts_meanwhile() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let a = v.create("/f.bin").unwrap();
+    rt.block_on(v.write(a, 0, b"aaaa")).unwrap();
+    let b = v.open_file("/f.bin").unwrap();
+    let id = v.stat("/f.bin").unwrap().id;
+    let second = Arc::new(Mutex::new(None));
+    let (v2, slot) = (v.clone(), second.clone());
+    once_at(&v, "finish.open_write_checked", move || {
+        let v3 = v2.clone();
+        let (t, done) = spawn_op(async move { v3.write(b, 4, b"bb").await.unwrap() });
+        let _ = done.recv_timeout(BLOCKED);
+        *lock(&slot) = Some(t);
+    });
+    v.close(a).unwrap();
+    lock(&second).take().unwrap().join().unwrap();
+    assert!(v.inner.cache.open_write(id).unwrap());
+    v.abandon(b).unwrap();
+    assert_eq!(v.inner.queue.unverified_nodes().unwrap(), vec![id]);
+}
+
+/// A flush takes what the handle had written; bytes a write in progress adds after it are
+/// still that handle's unfinished content.
+#[tokio::test]
+async fn a_flush_during_a_write_does_not_disown_the_bytes_written_after_it() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = put(&v, "/f.bin", b"aaaa").await;
+    let id = v.stat("/f.bin").unwrap().id;
+    let v2 = v.clone();
+    once_at(&v, "write.step", move || v2.flush(h).unwrap());
+    v.write(h, 4, b"bb").await.unwrap();
+    v.abandon(h).unwrap();
+    assert_eq!(v.inner.queue.unverified_nodes().unwrap(), vec![id]);
+}
+
+/// The truncate saw no size change before it waited for its turn, but made one.
+#[tokio::test]
+async fn a_truncate_that_waited_behind_a_resize_still_marks_its_handle() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let w = v.create("/f.bin").unwrap();
+    v.write(w, 0, b"aaaaa").await.unwrap();
+    v.close(w).unwrap();
+    let id = v.stat("/f.bin").unwrap().id;
+    let a = v.open_file("/f.bin").unwrap();
+    let b = v.open_file("/f.bin").unwrap();
+    let writer = v.write_lock(id).lock_owned().await;
+    let mut grow = Box::pin(v.truncate(b, 10));
+    let mut cut = Box::pin(v.truncate(a, 5));
+    tokio::select! {
+        biased;
+        _ = &mut grow => panic!("the writer lock is held"),
+        _ = &mut cut => panic!("the writer lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(writer);
+    grow.await.unwrap();
+    cut.await.unwrap();
+    v.close(b).unwrap();
+    v.abandon(a).unwrap();
+    assert_eq!(v.inner.queue.unverified_nodes().unwrap(), vec![id]);
 }

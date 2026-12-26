@@ -17,9 +17,17 @@ pub struct RamBudget {
     used: AtomicU64,
     staging_used: AtomicU64,
     upload_headroom: u64,
+    /// Largest bundle buffer to keep room for; 0 without bundling.
+    bundle_max: AtomicU64,
     peak_upload_used: AtomicU64,
     released: watch::Sender<u64>,
+    /// Pauses the next successful probe until the test lets it go.
+    #[cfg(test)]
+    probe_gate: std::sync::Mutex<Option<ProbeGate>>,
 }
+
+#[cfg(test)]
+type ProbeGate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 impl RamBudget {
     pub fn new(limit: u64) -> Arc<Self> {
@@ -36,8 +44,11 @@ impl RamBudget {
             used: AtomicU64::new(0),
             staging_used: AtomicU64::new(0),
             upload_headroom,
+            bundle_max: AtomicU64::new(0),
             peak_upload_used: AtomicU64::new(0),
             released,
+            #[cfg(test)]
+            probe_gate: Default::default(),
         })
     }
 
@@ -62,7 +73,24 @@ impl RamBudget {
 
     /// The portion of the aggregate budget reserved for dirty write blocks.
     pub fn staging_limit(&self) -> u64 {
-        self.staging_limit.load(Ordering::Acquire)
+        let buffer = self.staging_limit.load(Ordering::Acquire);
+        buffer - self.bundle_share_for(buffer)
+    }
+
+    /// Keep room for a bundle buffer of up to `max` bytes inside the write buffer.
+    pub(crate) fn set_bundle_max(&self, max: u64) {
+        self.bundle_max.store(max, Ordering::Release);
+    }
+
+    /// What writers leave free so that small files can be copied into a bundle even when the
+    /// buffer is full of them: at most an eighth of the buffer.
+    pub(crate) fn bundle_share(&self) -> u64 {
+        let buffer = self.staging_limit.load(Ordering::Acquire);
+        self.bundle_share_for(buffer)
+    }
+
+    fn bundle_share_for(&self, buffer: u64) -> u64 {
+        self.bundle_max.load(Ordering::Acquire).min(buffer / 8)
     }
 
     /// All charged RAM, including dirty staging and transient upload payloads.
@@ -188,19 +216,33 @@ impl RamBudget {
         self.settle(diff);
     }
 
-    /// Check an all-or-nothing reservation without announcing a real release to waiters.
+    /// Whether `bytes` would fit, without charging them: a charge held even for a moment could
+    /// refuse another volume's reservation.
     pub(crate) fn probe_reservation(&self, bytes: u64) -> bool {
-        if !self.reserve(bytes) {
-            return false;
+        let fits = bytes == 0
+            || self
+                .used()
+                .checked_add(bytes)
+                .is_some_and(|next| next <= self.limit());
+        #[cfg(test)]
+        if fits {
+            self.pause_probe();
         }
-        if bytes > 0 {
-            let before = self.used.fetch_sub(bytes, Ordering::AcqRel);
-            debug_assert!(
-                before >= bytes,
-                "the RAM budget probe released more than it held"
-            );
+        fits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gate_next_probe(&self, gate: ProbeGate) {
+        *self.probe_gate.lock().unwrap() = Some(gate);
+    }
+
+    #[cfg(test)]
+    fn pause_probe(&self) {
+        let gate = self.probe_gate.lock().unwrap().take();
+        if let Some((paused, resume)) = gate {
+            paused.send(()).unwrap();
+            resume.recv().unwrap();
         }
-        true
     }
 
     /// Probe the staging allowance and aggregate budget without retaining either charge.
@@ -316,6 +358,40 @@ mod tests {
             budget.used(),
             0,
             "dropping a chunk returns its shared charge"
+        );
+    }
+
+    #[test]
+    fn changing_bundle_budget_never_mixes_staging_limit_snapshots() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::Barrier;
+        use std::thread;
+
+        let low = 8 << 20;
+        let high = 256 << 20;
+        let budget = RamBudget::new(low);
+        budget.set_bundle_max(high);
+        let start = Barrier::new(2);
+        let reader_ok = thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                start.wait();
+                for i in 0..2_000_000 {
+                    budget.set_limit(if i % 2 == 0 { high } else { low });
+                }
+            });
+            let reader = scope.spawn(|| {
+                start.wait();
+                (0..2_000_000).all(|_| {
+                    catch_unwind(AssertUnwindSafe(|| budget.staging_limit()))
+                        .is_ok_and(|limit| limit == low - low / 8 || limit == high - high / 8)
+                })
+            });
+            writer.join().unwrap();
+            reader.join().unwrap()
+        });
+        assert!(
+            reader_ok,
+            "staging limit used mismatched bundle budget snapshots"
         );
     }
 }

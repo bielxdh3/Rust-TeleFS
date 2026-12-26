@@ -65,6 +65,8 @@ pub enum SnapshotError {
     Cancelled,
     #[error("the remote snapshot head changed during publication")]
     HeadChanged,
+    #[error("the remote snapshot head changed after this head was pinned")]
+    HeadChangedAfterPin,
 }
 
 fn header(plain_len: u64, plain_hash: &[u8; 32], encrypted: bool) -> [u8; HEADER_LEN] {
@@ -219,6 +221,9 @@ pub struct Head {
     pub seq: u64,
     pub time: i64,
     pub snapshot: SnapshotRef,
+    /// Last sync-log revision represented by the catalog, when the publisher could verify it.
+    #[serde(default)]
+    pub sync_position: Option<i64>,
     pub encrypted: bool,
     /// The previous head message and snapshot, kept as a fallback.
     pub prev: Option<(i32, SnapshotRef)>,
@@ -248,6 +253,7 @@ pub struct SnapshotStore<T> {
     storage: TelegramStorage<T>,
     key: Option<MasterKey>,
     key_envelope: Option<Vec<u8>>,
+    sync_position: Option<i64>,
     trusted_legacy_routing: Option<RemoteRouting>,
     clock: crate::auth::Clock,
 }
@@ -262,6 +268,7 @@ impl<T: Transport> SnapshotStore<T> {
             storage,
             key,
             key_envelope: None,
+            sync_position: None,
             trusted_legacy_routing: None,
             clock: crate::auth::system_clock(),
         }
@@ -276,6 +283,11 @@ impl<T: Transport> SnapshotStore<T> {
 
     pub fn with_key_envelope(mut self, key_envelope: Option<Vec<u8>>) -> Self {
         self.key_envelope = key_envelope;
+        self
+    }
+
+    pub fn with_sync_position(mut self, sync_position: Option<i64>) -> Self {
+        self.sync_position = sync_position;
         self
     }
 
@@ -400,6 +412,7 @@ impl<T: Transport> SnapshotStore<T> {
                 b3: hex(&b3),
                 taken_ms,
             },
+            sync_position: self.sync_position,
             encrypted: self.key.is_some(),
             prev: current.as_ref().map(|(id, h)| (*id, h.snapshot.clone())),
             routing: if self.key.is_some() {
@@ -421,7 +434,10 @@ impl<T: Transport> SnapshotStore<T> {
         let ch = self.storage.channel();
         let head_msg = t.send_text(ch, &text).await?;
         t.pin_message(ch, head_msg.id).await?;
-        let pinned_heads = self.heads().await?;
+        let pinned_heads = self.heads().await.map_err(|error| match error {
+            SnapshotError::HeadChanged => SnapshotError::HeadChangedAfterPin,
+            other => other,
+        })?;
         let branches_from_current = pinned_heads
             .iter()
             .filter(|(_, candidate)| match current.as_ref().map(|(id, _)| *id) {
@@ -435,7 +451,7 @@ impl<T: Transport> SnapshotStore<T> {
         if pinned_heads.first().map(|(id, _)| *id) != Some(head_msg.id)
             || branches_from_current != 1
         {
-            return Err(SnapshotError::HeadChanged);
+            return Err(SnapshotError::HeadChangedAfterPin);
         }
         // retire what is now two generations old; failures only leave extra messages behind
         if let Some((old_head, old_snapshot)) = current.and_then(|(_, h)| h.prev) {
@@ -556,7 +572,7 @@ impl<T: Transport> SnapshotStore<T> {
     }
 
     fn write_and_verify(dest: &Path, bytes: &[u8]) -> Result<u32, SnapshotError> {
-        std::fs::write(dest, bytes)?;
+        telefs_core::write_synced(dest, bytes)?;
         match verify_catalog(dest) {
             Ok(v) => Ok(v),
             Err(e) => {

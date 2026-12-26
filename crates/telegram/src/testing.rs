@@ -15,6 +15,9 @@ struct Stored {
     doc: Option<(i64, Vec<u8>)>, // doc id, bytes
 }
 
+/// The "reached" signal of held chunks and the receiver that lets them go.
+type Hold = (Arc<Notify>, tokio::sync::watch::Receiver<bool>);
+
 #[derive(Default)]
 struct Inner {
     // scripts: the next call pops from here, otherwise default behaviour
@@ -36,6 +39,7 @@ struct Inner {
     parts: HashMap<i64, BTreeMap<u32, Vec<u8>>>,
     messages: BTreeMap<(i64, i32), Stored>,
     document_names: HashMap<(i64, i32), String>,
+    document_mime_types: HashMap<(i64, i32), String>,
     published_by_random_id: HashMap<(i64, i64), i32>,
     next_msg: i32,
     pinned: HashMap<i64, Vec<i32>>,
@@ -47,6 +51,7 @@ struct Inner {
     faults: HashMap<&'static str, VecDeque<TgError>>,
     calls: HashMap<&'static str, u64>,
     file_requests: Vec<(u64, u32, Option<i32>)>,
+    file_output_ranges: Vec<(usize, usize)>,
     latency: std::time::Duration,
     /// Chunk uploads started so far, counted from 1 in the order they began.
     upload_part_calls: u64,
@@ -57,6 +62,8 @@ struct Inner {
     stalled_upload_calls: Vec<(u64, std::time::Duration)>,
     /// One upload part index to pause, with a signal for tests to observe and release it.
     paused_upload_parts: HashMap<u32, (Arc<Notify>, Arc<Notify>)>,
+    /// The chunk content to hold.
+    held_upload: Option<(&'static [u8], Hold)>,
     /// Connections that carry file chunks (chunk `n` goes through `n % lanes`) and how many
     /// bytes per second each can send; a connection sends one chunk at a time.
     lanes: Vec<Arc<tokio::sync::Mutex<()>>>,
@@ -86,6 +93,7 @@ struct Inner {
     inflight: HashMap<&'static str, u64>,
     max_inflight: HashMap<&'static str, u64>,
     create_channel_pause: Option<(Arc<Notify>, Arc<Notify>)>,
+    paused_calls: HashMap<&'static str, (Arc<Notify>, Arc<Notify>)>,
     gates: HashMap<&'static str, Arc<tokio::sync::watch::Sender<bool>>>,
     /// `(channel, message)` -> the data center its document moves to on the next lookup.
     dc_on_lookup: HashMap<(i64, i32), i32>,
@@ -247,6 +255,13 @@ impl FakeTransport {
         gates
     }
 
+    /// Hold the next call of op until the test releases it, without a timer.
+    pub fn pause_next_call(&self, op: &'static str) -> (Arc<Notify>, Arc<Notify>) {
+        let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        self.g().paused_calls.insert(op, gates.clone());
+        gates
+    }
+
     /// Make every call of `op` wait, still counted as in flight, until [`open_gate`] is called.
     /// Tests use it to hold an operation open without racing a timer.
     ///
@@ -282,6 +297,18 @@ impl FakeTransport {
         let gates = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         self.g().paused_upload_parts.insert(part, gates.clone());
         gates
+    }
+
+    /// Hold every send of a chunk made of exactly `content`, repeats after a stall included, until
+    /// `true` is sent. Other uploads go on, so none of them can take the hold meant for this one.
+    pub fn hold_upload_of(
+        &self,
+        content: &'static [u8],
+    ) -> (Arc<Notify>, tokio::sync::watch::Sender<bool>) {
+        let reached = Arc::new(Notify::new());
+        let (release, released) = tokio::sync::watch::channel(false);
+        self.g().held_upload = Some((content, (reached.clone(), released)));
+        (reached, release)
     }
 
     /// Model Telegram's per-connection cap: `connections` lanes, each sending one chunk at a time
@@ -431,6 +458,11 @@ impl FakeTransport {
     /// `(offset, limit, dc)` of every `get_file`.
     pub fn file_requests(&self) -> Vec<(u64, u32, Option<i32>)> {
         self.g().file_requests.clone()
+    }
+
+    /// `(address, length)` of each output slice passed to `get_file_into`.
+    pub fn file_output_ranges(&self) -> Vec<(usize, usize)> {
+        self.g().file_output_ranges.clone()
     }
 
     /// Make every file reference handed out so far stale (FILE_REFERENCE_EXPIRED).
@@ -584,6 +616,20 @@ impl FakeTransport {
         (message, size)
     }
 
+    pub fn seed_document_with_mime(
+        &self,
+        chat: i64,
+        name: &str,
+        mime_type: &str,
+        bytes: Vec<u8>,
+    ) -> (i32, u64) {
+        let result = self.seed_document(chat, name, bytes);
+        self.g()
+            .document_mime_types
+            .insert((chat, result.0), mime_type.to_owned());
+        result
+    }
+
     /// A document with a chosen caption, as another publisher or an edited copy would leave it.
     pub fn seed_captioned_document(&self, chat: i64, caption: &str, bytes: Vec<u8>) -> i32 {
         let mut g = self.g();
@@ -617,7 +663,7 @@ impl FakeTransport {
         if hang {
             std::future::pending::<()>().await;
         }
-        let (latency, fault, gate) = {
+        let (latency, fault, gate, pause) = {
             let mut g = self.g();
             *g.calls.entry(op).or_default() += 1;
             let now = {
@@ -629,10 +675,15 @@ impl FakeTransport {
             *m = (*m).max(now);
             let fault = g.faults.get_mut(op).and_then(VecDeque::pop_front);
             let gate = g.gates.get(op).map(|gate| gate.subscribe());
-            (g.latency, fault, gate)
+            let pause = g.paused_calls.remove(op);
+            (g.latency, fault, gate, pause)
         };
         // released however the call ends, including when it is dropped while it waits
         let _in_flight = InFlight { fake: self, op };
+        if let Some((reached, release)) = pause {
+            reached.notify_one();
+            release.notified().await;
+        }
         if let Some(mut gate) = gate {
             let _ = gate.wait_for(|open| *open).await;
         }
@@ -972,6 +1023,25 @@ impl Transport for FakeTransport {
         Ok(info)
     }
 
+    async fn private_channels(&self) -> TgResult<Vec<DialogInfo>> {
+        self.enter("private_channels").await?;
+        let g = self.g();
+        Ok(g.channels
+            .iter()
+            .map(|c| DialogInfo {
+                id: c.channel.id,
+                title: c.title.clone(),
+                kind: DialogKind::Channel,
+                channel: Some(c.channel),
+            })
+            .collect())
+    }
+
+    async fn channel_about(&self, channel: ChannelRef) -> TgResult<String> {
+        self.enter("channel_about").await?;
+        Ok(self.about_of(channel.id).unwrap_or_default())
+    }
+
     async fn owned_channels(&self) -> TgResult<Vec<ChannelInfo>> {
         self.enter("owned_channels").await?;
         Ok(self.g().channels.clone())
@@ -999,6 +1069,8 @@ impl Transport for FakeTransport {
                         .cloned()
                         .unwrap_or_default(),
                     size: bytes.len() as u64,
+                    mime_type: g.document_mime_types.get(&(dialog, *id)).cloned(),
+                    telefs_owned: crate::storage::is_telefs_caption(&m.text),
                 })
             })
             .take(limit)
@@ -1031,6 +1103,21 @@ impl Transport for FakeTransport {
         Ok(())
     }
 
+    async fn set_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
+        self.enter("set_title").await?;
+        let mut g = self.g();
+        let c = g
+            .channels
+            .iter_mut()
+            .find(|c| c.channel == channel)
+            .ok_or_else(|| rpc(400, "CHANNEL_INVALID"))?;
+        c.title = title.to_owned();
+        if let Some(dialog) = g.dialogs.iter_mut().find(|dialog| dialog.id == channel.id) {
+            dialog.title = title.to_owned();
+        }
+        Ok(())
+    }
+
     async fn save_file_part(
         &self,
         file_id: i64,
@@ -1056,6 +1143,17 @@ impl Transport for FakeTransport {
             .fetch_max(now, Ordering::SeqCst);
         let _upload = UploadChunkGuard(self);
         let byte_count = bytes.len();
+        let held = self
+            .g()
+            .held_upload
+            .as_ref()
+            .filter(|(content, _)| *content == bytes.as_slice())
+            .map(|(_, hold)| hold.clone());
+        // outside the lane's stall clock, which would give the chunk up and send it again
+        if let Some((reached, mut released)) = held {
+            reached.notify_one();
+            let _ = released.wait_for(|open| *open).await;
+        }
         let (mut stall, mut part_pause) = {
             let mut g = self.g();
             g.upload_part_calls += 1;
@@ -1177,6 +1275,29 @@ impl Transport for FakeTransport {
             }
         }
     }
+    async fn forward_document(
+        &self,
+        from: ChannelRef,
+        message: i32,
+        to: ChannelRef,
+        _random_id: i64,
+    ) -> TgResult<Option<i32>> {
+        self.enter("forward_document").await?;
+        let mut g = self.g();
+        let stored = g
+            .messages
+            .get(&(from.id, message))
+            .map(|m| Stored {
+                text: m.text.clone(),
+                doc: m.doc.clone(),
+            })
+            .ok_or_else(|| rpc(400, "MESSAGE_ID_INVALID"))?;
+        let id = g.next_msg;
+        g.next_msg += 1;
+        g.messages.insert((to.id, id), stored);
+        Ok(Some(id))
+    }
+
     async fn send_document(&self, up: DocumentUpload<'_>) -> TgResult<Message> {
         self.enter("send_document").await?;
         let (message, response_delay) = {
@@ -1281,6 +1402,12 @@ impl Transport for FakeTransport {
         Ok(Self::doc_for(&mut g, channel.id, id))
     }
 
+    async fn get_dialog_message(&self, dialog: i64, id: i32) -> TgResult<Option<Message>> {
+        self.enter("get_dialog_message").await?;
+        let mut g = self.g();
+        Ok(Self::doc_for(&mut g, dialog, id))
+    }
+
     async fn find_document_by_marker(
         &self,
         channel: ChannelRef,
@@ -1305,6 +1432,22 @@ impl Transport for FakeTransport {
                         .any(|word| word == marker)
             })
             .map(|((_, id), _)| *id)
+            .collect();
+        ids.sort_unstable();
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| Self::doc_for(&mut g, channel.id, id))
+            .collect())
+    }
+
+    async fn history_after(&self, channel: ChannelRef, after: i32) -> TgResult<Vec<Message>> {
+        self.enter("history_after").await?;
+        let mut g = self.g();
+        let mut ids: Vec<i32> = g
+            .messages
+            .keys()
+            .filter(|(chat, id)| *chat == channel.id && *id > after)
+            .map(|(_, id)| *id)
             .collect();
         ids.sort_unstable();
         Ok(ids
@@ -1401,6 +1544,57 @@ impl Transport for FakeTransport {
         let start = (offset as usize).min(bytes.len());
         let end = (offset as usize + limit as usize).min(bytes.len());
         Ok(bytes[start..end].to_vec())
+    }
+
+    async fn get_file_into(
+        &self,
+        doc: &DocRef,
+        dc: Option<i32>,
+        offset: u64,
+        limit: u32,
+        skip: usize,
+        output: &mut [u8],
+    ) -> TgResult<usize> {
+        self.enter("get_file").await?;
+        let mut g = self.g();
+        g.file_requests.push((offset, limit, dc));
+        if !ranges::valid_get_file(offset, u64::from(limit)) {
+            return Err(rpc(
+                400,
+                if !offset.is_multiple_of(4096) {
+                    "OFFSET_INVALID"
+                } else {
+                    "LIMIT_INVALID"
+                },
+            ));
+        }
+        let home = g.doc_dc.get(&doc.id).copied().unwrap_or(2);
+        if dc.unwrap_or(doc.dc) != home {
+            return Err(TgError::rpc(303, "FILE_MIGRATE", Some(home as u32)));
+        }
+        if g.dc_authorization_required && home != ACCOUNT_HOME_DC && !g.imported_dcs.contains(&home)
+        {
+            return Err(rpc(401, "AUTH_KEY_UNREGISTERED"));
+        }
+        if g.refs
+            .get(&doc.id)
+            .map(|r| r != &doc.file_reference)
+            .unwrap_or(true)
+        {
+            return Err(rpc(400, "FILE_REFERENCE_EXPIRED"));
+        }
+        let bytes = g
+            .messages
+            .values()
+            .find_map(|m| m.doc.as_ref().filter(|d| d.0 == doc.id).map(|d| &d.1))
+            .ok_or_else(|| rpc(400, "LOCATION_INVALID"))?;
+        let cell_start = (offset as usize).min(bytes.len());
+        let start = cell_start.saturating_add(skip).min(bytes.len());
+        let copied = output.len().min(bytes.len() - start);
+        output[..copied].copy_from_slice(&bytes[start..start + copied]);
+        g.file_output_ranges
+            .push((output.as_ptr() as usize, output.len()));
+        Ok(copied)
     }
 }
 

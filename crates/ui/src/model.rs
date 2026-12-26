@@ -13,11 +13,12 @@ use crate::{format, phone, uploads::UploadsState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::time::{Duration, Instant};
+use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::{
-    AuthInfo, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState, ErrorCode, Event,
-    FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS, MIN_SNAPSHOT_INTERVAL_SECS,
-    RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo, TransferInfo, UploadFileState,
-    WriteMode,
+    AuthInfo, BACKUP_POSTPONED, ChatDocumentInfo, ChatInfo, DriveId, DriveInfo, DriveState,
+    ErrorCode, Event, FolderChannelInfo, ImportedChatInfo, MAX_SNAPSHOT_INTERVAL_SECS,
+    MIN_SNAPSHOT_INTERVAL_SECS, RequestBody, ResponseBody, Secret, SnapshotInfo, StatusInfo,
+    TransferInfo, UploadFileState, WriteMode,
 };
 
 /// Official WinFsp download page (the driver TeleFS needs to show drives in Explorer).
@@ -32,6 +33,8 @@ pub const LOG_LINES: u32 = 200;
 /// Safety-net refresh of drives and transfers (events normally keep them current).
 pub const REFRESH_EVERY: Duration = Duration::from_secs(30);
 const UPLOAD_PROGRESS_EVERY: Duration = Duration::from_secs(1);
+/// The agent syncs mapped folders on its own and sends no event, so their page asks again.
+const FOLDER_ROUTES_EVERY: Duration = Duration::from_secs(5);
 const COPY_CONFIRMATION_DURATION: Duration = Duration::from_secs(2);
 /// Delay preference writes until the interface-size slider has settled.
 const ZOOM_SAVE_DELAY: Duration = Duration::from_millis(300);
@@ -174,12 +177,16 @@ pub enum Busy {
     FolderChannels(DriveId),
     SnapshotInterval(DriveId),
     ChatImport(i64),
+    ChatRemoval(i64),
     ChatDocuments(i64),
     FolderRoute(DriveId),
+    Mirroring(DriveId),
     Restore(DriveId),
     Unverified(DriveId),
     Logs,
     WriteMode,
+    UpdateCheck,
+    PrepareUpdate,
     Logout,
     Shutdown,
     Refresh,
@@ -195,8 +202,12 @@ impl Busy {
                 | Self::Snapshot(_)
                 | Self::SnapshotInterval(_)
                 | Self::ChatImport(_)
+                | Self::ChatRemoval(_)
                 | Self::FolderRoute(_)
+                | Self::Mirroring(_)
                 | Self::Restore(_)
+                | Self::UpdateCheck
+                | Self::PrepareUpdate
                 | Self::Logout
                 | Self::Shutdown
         )
@@ -242,8 +253,12 @@ pub enum Dialog {
     DriveSettings {
         drive: DriveId,
         cache_gb: u32,
+        size: forms::DriveSize,
+        preview_gb: u32,
         read_cache: bool,
         cache_dir: String,
+        unlimited: bool,
+        retention: telefs_ipc::protocol::CacheRetention,
         error: Option<String>,
     },
     Unlock {
@@ -272,11 +287,22 @@ pub enum Dialog {
         drive: DriveId,
         name: String,
     },
+    UnmountBeforeRestore {
+        drive: DriveId,
+        name: String,
+        error: Option<String>,
+    },
     FolderMapping {
         drive: DriveId,
         folder: String,
         chat_id: Option<i64>,
         error: Option<String>,
+    },
+    CancelUpload {
+        drive: DriveId,
+        node: u64,
+        path: String,
+        publication_id: [u8; 16],
     },
     Logout,
     StopAgent {
@@ -313,11 +339,28 @@ pub enum Action {
         node: u64,
         path: String,
     },
+    AskCancelUpload {
+        drive: DriveId,
+        node: u64,
+        path: String,
+        publication_id: [u8; 16],
+    },
+    ConfirmCancelUpload,
     CancelUploadExact {
         drive: DriveId,
         node: u64,
         path: String,
         publication_id: [u8; 16],
+    },
+    SetUploadPaused {
+        drive: DriveId,
+        node: u64,
+        path: String,
+        publication_id: [u8; 16],
+        paused: bool,
+    },
+    PauseAllUploads {
+        drive: Option<DriveId>,
     },
     Reconnect,
     StartAgent,
@@ -369,15 +412,29 @@ pub enum Action {
     ClearSelectedChats,
     ImportSelectedChats,
     ImportChat(i64),
+    RemoveImportedChat(i64),
     LoadChatDocuments(i64),
+    SetDriveSync {
+        drive: DriveId,
+        enabled: bool,
+    },
+    ForgetSyncDevice {
+        drive: DriveId,
+        device: String,
+    },
     SetSnapshotInterval {
         drive: DriveId,
         interval_secs: u64,
+        daily_at: Option<u16>,
     },
     SetFolderChannel {
         drive: DriveId,
         folder: String,
         chat_id: Option<i64>,
+    },
+    SetFolderMirroring {
+        drive: DriveId,
+        enabled: bool,
     },
     OpenFolderMapping {
         drive: DriveId,
@@ -385,6 +442,7 @@ pub enum Action {
     },
     SnapshotNow(DriveId),
     AskRestore(DriveId),
+    ConfirmUnmountForRestore,
     ConfirmRestore,
     // settings
     SetTheme(ThemeChoice),
@@ -401,6 +459,9 @@ pub enum Action {
     SetWriteMode(WriteMode),
     SetWriteBufferMb(u16),
     SetUploadPartSizeMb(u16),
+    SetGroupSmallFiles(bool),
+    CheckForUpdates,
+    PrepareUpdate(String),
     AskLogout,
     ConfirmLogout,
     AskStopAgent,
@@ -432,6 +493,7 @@ pub enum Effect {
     /// Switch start-with-Windows on by default, unless an opt-out is stored.
     EnableAutostartByDefault,
     SaveSettings(UiPrefs),
+    SaveGroupSmallFiles(bool),
     StartAgent,
     /// Try to reach the agent now instead of waiting for the next retry.
     Reconnect,
@@ -450,15 +512,18 @@ enum Pending {
     Transfers,
     UploadProgress,
     CancelUpload(DriveId, u64, [u8; 16]),
+    SetUploadPaused(DriveId, u64, [u8; 16], bool),
+    PauseAllUploads(Option<DriveId>),
     AuthStatus,
     Login,
     StartQr,
     AddDrive,
     Mount(DriveId),
     Unmount(DriveId),
+    UnmountForRestore(DriveId),
     Remove(DriveId),
     ClearCache(DriveId),
-    SetStorage(DriveId, u64, bool, Option<String>),
+    SetStorage(DriveId, Box<telefs_ipc::protocol::DriveOptions>),
     WriteMode(WriteMode, u16, u16),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
@@ -470,13 +535,19 @@ enum Pending {
     ImportedChats,
     FolderChannels(DriveId),
     ImportChat(i64),
+    RemoveImportedChat(i64),
     ChatDocuments(i64),
+    SetDriveSync(DriveId, bool),
+    ForgetSyncDevice(DriveId),
     SetSnapshotInterval(DriveId, u64),
     SetFolderChannel(DriveId),
+    FolderMirroring(DriveId),
     Restore(DriveId),
     Logs,
     Logout,
     Shutdown,
+    UpdateCheck,
+    PrepareUpdate(String),
 }
 
 impl Pending {
@@ -487,6 +558,7 @@ impl Pending {
                 | Self::AddDrive
                 | Self::Mount(_)
                 | Self::Unmount(_)
+                | Self::UnmountForRestore(_)
                 | Self::Remove(_)
                 | Self::ClearCache(_)
                 | Self::SetStorage(..)
@@ -497,9 +569,13 @@ impl Pending {
                 | Self::Resolve(_, _, _)
                 | Self::Snapshot(_)
                 | Self::ImportChat(_)
+                | Self::RemoveImportedChat(_)
                 | Self::SetSnapshotInterval(_, _)
                 | Self::SetFolderChannel(_)
+                | Self::FolderMirroring(_)
                 | Self::Restore(_)
+                | Self::UpdateCheck
+                | Self::PrepareUpdate(_)
                 | Self::Logout
                 | Self::Shutdown
         )
@@ -508,6 +584,8 @@ impl Pending {
 
 #[derive(Debug)]
 pub struct Model {
+    /// Experimental and opt-in: see [`Action::SetGroupSmallFiles`].
+    pub group_small_files: bool,
     pub now: Instant,
     /// Wall clock in unix seconds (QR codes expire in wall time).
     pub unix_now: i64,
@@ -517,6 +595,10 @@ pub struct Model {
     pub login: LoginForm,
     pub drives: Vec<DriveInfo>,
     pub transfers: BTreeMap<DriveId, TransferInfo>,
+    /// Told by the agent for each mounted drive.
+    /// Drives whose sync was just turned on and has not reported a check yet.
+    pub sync_unchecked: BTreeSet<DriveId>,
+    pub sync: BTreeMap<DriveId, SyncStatus>,
     pub uploads: UploadsState,
     pub page: Page,
     pub dialog: Option<Dialog>,
@@ -526,6 +608,8 @@ pub struct Model {
     pub restore_uncertain: BTreeSet<DriveId>,
     /// Last error of an action on a drive, shown on its card until the next action on it.
     pub card_errors: BTreeMap<DriveId, String>,
+    /// The card error that came from a backup, so a published one clears it and nothing else.
+    backup_errors: BTreeMap<DriveId, String>,
     pub unverified: BTreeMap<DriveId, Vec<String>>,
     pub snapshots: BTreeMap<DriveId, SnapshotInfo>,
     pub available_chats: Vec<ChatInfo>,
@@ -537,9 +621,13 @@ pub struct Model {
     /// Chats whose listing shows only the newest files.
     pub chat_documents_truncated: BTreeSet<i64>,
     pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
+    /// Whether each drive mirrors folders and private channels, once the agent has said.
+    pub folder_mirroring: BTreeMap<DriveId, bool>,
     pub conversation_filter: String,
     pub selected_import_chats: BTreeSet<i64>,
     pub logs: Vec<String>,
+    pub update_info: Option<telefs_ipc::protocol::UpdateInfo>,
+    pub update_error: Option<String>,
     pub prefs: UiPrefs,
     pub env: Environment,
     /// The window may close for real (quit), instead of hiding in the tray.
@@ -552,6 +640,7 @@ pub struct Model {
     next_toast: u64,
     last_refresh: Instant,
     last_upload_refresh: Instant,
+    last_routes_refresh: Instant,
     zoom_save_at: Option<Instant>,
     log_copy_until: Option<Instant>,
     agent_start_tried: bool,
@@ -560,9 +649,45 @@ pub struct Model {
     imported_chats_loaded: bool,
 }
 
-fn localized_notice(message: &str) -> String {
+/// A partly unmounted drive may still hold its letter, but nothing runs behind it: the window
+/// must not treat it as a mounted, healthy drive.
+fn as_shown(mut d: DriveInfo) -> DriveInfo {
+    if d.partly_unmounted {
+        d.state = DriveState::Error;
+    }
+    d
+}
+
+/// The agent's words in the window's language, including the sentences that carry a value.
+pub(crate) fn localized_message(message: &str) -> String {
+    // The detail after these may itself be a sentence of the agent.
+    for template in [
+        "mount failed: {}",
+        "catalog restore needs recovery before mounting: {}",
+        "could not install the remote catalog: {}",
+        "could not install the restored catalog (the current one is kept): {}",
+        "could not delete the local files of the removed drive: {}",
+        "Could not refresh imported chat {}",
+        "cannot inspect the mount folder {}",
+    ] {
+        if let Some(detail) = message.strip_prefix(template.trim_end_matches("{}")) {
+            return crate::i18n::trf(template, &[localized_message(detail)]);
+        }
+    }
+    for template in [
+        "the mount point {} is a file, not a folder",
+        "the mount folder {} is not empty; choose an empty folder",
+    ] {
+        if let Some((before, after)) = template.split_once("{}")
+            && let Some(value) = message
+                .strip_prefix(before)
+                .and_then(|rest| rest.strip_suffix(after))
+        {
+            return crate::i18n::trf(template, &[value.to_owned()]);
+        }
+    }
     if let Some(detail) = message.strip_prefix("snapshot failed: ") {
-        return tf!("Snapshot failed: {}", detail);
+        return tf!("Backup failed: {}", detail);
     }
     if let Some(detail) = message.strip_prefix("QR login: ") {
         return tf!("QR sign-in failed: {}", detail);
@@ -591,6 +716,7 @@ fn localized_notice(message: &str) -> String {
 impl Model {
     pub fn new(prefs: UiPrefs, env: Environment, now: Instant, unix_now: i64) -> Self {
         Self {
+            group_small_files: false,
             now,
             unix_now,
             connection: Connection::Connecting,
@@ -599,6 +725,8 @@ impl Model {
             login: LoginForm::default(),
             drives: Vec::new(),
             transfers: BTreeMap::new(),
+            sync_unchecked: BTreeSet::new(),
+            sync: BTreeMap::new(),
             uploads: UploadsState::default(),
             page: Page::default(),
             dialog: None,
@@ -606,6 +734,7 @@ impl Model {
             busy: BTreeSet::new(),
             restore_uncertain: BTreeSet::new(),
             card_errors: BTreeMap::new(),
+            backup_errors: BTreeMap::new(),
             unverified: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             available_chats: Vec::new(),
@@ -615,9 +744,12 @@ impl Model {
             chat_documents_error: BTreeMap::new(),
             chat_documents_truncated: BTreeSet::new(),
             folder_channels: BTreeMap::new(),
+            folder_mirroring: BTreeMap::new(),
             conversation_filter: String::new(),
             selected_import_chats: BTreeSet::new(),
             logs: Vec::new(),
+            update_info: None,
+            update_error: None,
             prefs,
             env,
             quitting: false,
@@ -629,6 +761,7 @@ impl Model {
             next_toast: 1,
             last_refresh: now,
             last_upload_refresh: now,
+            last_routes_refresh: now,
             zoom_save_at: None,
             log_copy_until: None,
             agent_start_tried: false,
@@ -728,13 +861,14 @@ impl Model {
             t.uploading += s.uploading;
             t.failed += s.failed;
             t.unverified += s.unverified;
+            t.paused += s.paused;
             t.pending_bytes += s.pending_bytes;
             t.failed_bytes += s.failed_bytes;
             t.confirmed_bytes += s.confirmed_bytes;
             t.retries += s.retries;
             t.obsolete_parts += s.obsolete_parts;
             t.cache_used += s.cache_used;
-            t.cache_limit += s.cache_limit;
+            t.cache_limit = t.cache_limit.saturating_add(s.cache_limit);
             t.cache_dirty_bytes += s.cache_dirty_bytes;
         }
         t
@@ -789,6 +923,10 @@ impl Model {
                             TrayCommand::Unmount(d.id.clone()),
                         ));
                     }
+                    DriveState::Error if d.partly_unmounted => out.push(entry(
+                        tf!("Unmount {}", d.name),
+                        TrayCommand::Unmount(d.id.clone()),
+                    )),
                     DriveState::Stopped | DriveState::Error => out.push(entry(
                         tf!("Mount {}", d.name),
                         TrayCommand::Mount(d.id.clone()),
@@ -821,12 +959,53 @@ impl Model {
             self.last_refresh = now;
             self.refresh();
         }
+        // No events come from a partly unmounted drive, yet its uploads may still be going on.
+        if self.window_visible
+            && self.connection == Connection::Online
+            && self.logged_in()
+            && self.drives.iter().any(|d| d.partly_unmounted)
+            && now.saturating_duration_since(self.last_refresh) >= UPLOAD_PROGRESS_EVERY
+        {
+            self.last_refresh = now;
+            self.refresh();
+        }
         if self.window_visible
             && self.page == Page::Uploads
             && now.saturating_duration_since(self.last_upload_refresh) >= UPLOAD_PROGRESS_EVERY
         {
             self.last_upload_refresh = now;
             self.load_upload_progress();
+        }
+        if self.window_visible
+            && self.page == Page::Backup
+            && self.connection == Connection::Online
+            && now.saturating_duration_since(self.last_routes_refresh) >= FOLDER_ROUTES_EVERY
+        {
+            self.last_routes_refresh = now;
+            self.poll_folder_routes();
+        }
+    }
+
+    fn poll_folder_routes(&mut self) {
+        if !self.logged_in() {
+            return;
+        }
+        let mapped: Vec<_> = self
+            .folder_channels
+            .iter()
+            // mirroring creates the first destination by itself
+            .filter(|(drive, routes)| {
+                !routes.is_empty() || self.folder_mirroring.get(*drive) == Some(&true)
+            })
+            .map(|(drive, _)| drive.clone())
+            .collect();
+        for id in mapped {
+            if self.busy.insert(Busy::FolderChannels(id.clone())) {
+                self.request(
+                    RequestBody::ListFolderChannels { drive: id.clone() },
+                    Pending::FolderChannels(id),
+                );
+            }
         }
     }
 
@@ -854,6 +1033,8 @@ impl Model {
             }
             Incoming::Disconnected { reason } => {
                 self.connection = Connection::Offline { reason };
+                self.sync.clear();
+                self.sync_unchecked.clear();
                 let canceling: Vec<_> = self
                     .pending
                     .values()
@@ -865,6 +1046,7 @@ impl Model {
                 for key in canceling {
                     self.uploads.canceling.remove(&key);
                 }
+                self.uploads.pausing.clear();
                 self.restore_uncertain
                     .extend(self.pending.values().filter_map(|pending| {
                         if let Pending::Restore(id) = pending {
@@ -897,18 +1079,34 @@ impl Model {
                 }
             }
             Incoming::Event(e) => match e {
+                Event::BackupPublished { drive } => {
+                    if let Some(error) = self.backup_errors.remove(&drive)
+                        && self.card_errors.get(&drive) == Some(&error)
+                    {
+                        self.card_errors.remove(&drive);
+                    }
+                }
                 Event::Auth(a) => self.set_auth(a),
                 Event::Drive(d) => self.upsert(d),
+                Event::Sync(status) => {
+                    self.sync_unchecked.remove(&status.drive);
+                    self.sync.insert(status.drive.clone(), status);
+                }
                 Event::Transfers(t) => {
                     self.transfers.insert(t.drive, t.stats);
                 }
                 Event::Notice { drive, message } => {
-                    let message = localized_notice(&message);
+                    let of_backup =
+                        message == BACKUP_POSTPONED || message.starts_with("snapshot failed: ");
+                    let message = localized_message(&message);
                     let text = match drive.as_deref().and_then(|id| self.drive(id)) {
                         Some(d) => tf!("{}: {}", d.name, message),
                         None => message.clone(),
                     };
                     if let Some(id) = drive {
+                        if of_backup {
+                            self.backup_errors.insert(id.clone(), message.clone());
+                        }
                         self.card_errors.insert(id, message);
                     }
                     self.toast(ToastKind::Info, text);
@@ -928,6 +1126,7 @@ impl Model {
                     self.load_upload_progress();
                 }
                 if p == Page::Backup {
+                    self.last_routes_refresh = self.now;
                     self.load_sync_data(false);
                 }
             }
@@ -948,7 +1147,9 @@ impl Model {
                 let active = self.uploads.files.get(&key).is_some_and(|file| {
                     matches!(
                         file.state,
-                        UploadFileState::Queued | UploadFileState::Sending
+                        UploadFileState::Queued
+                            | UploadFileState::Sending
+                            | UploadFileState::Paused
                     )
                 });
                 if active && self.uploads.canceling.insert(key) {
@@ -961,6 +1162,36 @@ impl Model {
                     );
                 }
             }
+            Action::AskCancelUpload {
+                drive,
+                node,
+                path,
+                publication_id,
+            } => {
+                self.dialog = Some(Dialog::CancelUpload {
+                    drive,
+                    node,
+                    path,
+                    publication_id,
+                });
+            }
+            Action::ConfirmCancelUpload => {
+                if let Some(Dialog::CancelUpload {
+                    drive,
+                    node,
+                    path,
+                    publication_id,
+                }) = self.dialog.clone()
+                {
+                    self.dialog = None;
+                    self.act(Action::CancelUploadExact {
+                        drive,
+                        node,
+                        path,
+                        publication_id,
+                    });
+                }
+            }
             Action::CancelUploadExact {
                 drive,
                 node,
@@ -971,7 +1202,10 @@ impl Model {
                 let active = self.uploads.files.get(&key).is_some_and(|file| {
                     matches!(
                         file.state,
-                        UploadFileState::Queued | UploadFileState::Sending
+                        UploadFileState::Queued
+                            | UploadFileState::Sending
+                            | UploadFileState::Pausing
+                            | UploadFileState::Paused
                     )
                 });
                 if active && self.uploads.canceling.insert(key) {
@@ -983,6 +1217,55 @@ impl Model {
                             publication_id,
                         },
                         Pending::CancelUpload(drive, node, publication_id),
+                    );
+                }
+            }
+            Action::SetUploadPaused {
+                drive,
+                node,
+                path,
+                publication_id,
+                paused,
+            } => {
+                let key = (drive.clone(), node);
+                let can_change = self.uploads.files.get(&key).is_some_and(|file| {
+                    file.publication_id == publication_id
+                        && if paused {
+                            matches!(
+                                file.state,
+                                UploadFileState::Queued | UploadFileState::Sending
+                            )
+                        } else {
+                            file.state == UploadFileState::Paused
+                        }
+                });
+                if can_change && self.uploads.pausing.insert(key) {
+                    self.request(
+                        RequestBody::SetUploadPaused {
+                            drive: drive.clone(),
+                            path,
+                            node,
+                            publication_id,
+                            paused,
+                        },
+                        Pending::SetUploadPaused(drive, node, publication_id, paused),
+                    );
+                }
+            }
+            Action::PauseAllUploads { drive } => {
+                let has_active = self.uploads.files.iter().any(|((id, _), file)| {
+                    drive.as_ref().is_none_or(|selected| selected == id)
+                        && matches!(
+                            file.state,
+                            UploadFileState::Queued | UploadFileState::Sending
+                        )
+                });
+                if has_active {
+                    self.request(
+                        RequestBody::PauseAllUploads {
+                            drive: drive.clone(),
+                        },
+                        Pending::PauseAllUploads(drive),
                     );
                 }
             }
@@ -1093,9 +1376,19 @@ impl Model {
                 RequestBody::Unmount { drive: id.clone() },
                 Pending::Unmount(id.clone()),
             ),
+            Action::ConfirmUnmountForRestore => {
+                if let Some(Dialog::UnmountBeforeRestore { drive, .. }) = &self.dialog {
+                    let id = drive.clone();
+                    self.drive_request(
+                        &id,
+                        RequestBody::Unmount { drive: id.clone() },
+                        Pending::UnmountForRestore(id.clone()),
+                    );
+                }
+            }
             Action::OpenDrive(id) => match self.drive(&id) {
+                // the letter is there while mounted, and while an unmount has not finished
                 Some(DriveInfo {
-                    state: DriveState::Mounted,
                     mounted_at: Some(at),
                     ..
                 }) => {
@@ -1153,8 +1446,12 @@ impl Model {
                     self.dialog = Some(Dialog::DriveSettings {
                         drive: id,
                         cache_gb: gb,
+                        size: forms::DriveSize::from_bytes(d.options.size_bytes),
+                        preview_gb: (d.options.preview_limit / forms::GB) as u32,
                         read_cache: d.options.read_cache,
                         cache_dir: d.options.cache_dir.clone().unwrap_or_default(),
+                        unlimited: d.options.cache_unlimited,
+                        retention: d.options.cache_retention,
                         error: None,
                     });
                 }
@@ -1163,8 +1460,12 @@ impl Model {
                 if let Some(Dialog::DriveSettings {
                     drive,
                     cache_gb,
+                    size,
+                    preview_gb,
                     read_cache,
                     cache_dir,
+                    unlimited,
+                    retention,
                     error,
                 }) = &mut self.dialog
                 {
@@ -1176,6 +1477,13 @@ impl Model {
                         ));
                         return;
                     }
+                    let size_bytes = match size.bytes() {
+                        Ok(bytes) => bytes,
+                        Err(message) => {
+                            *error = Some(message);
+                            return;
+                        }
+                    };
                     let cache_dir = match forms::cache_dir(cache_dir) {
                         Ok(path) => path,
                         Err(message) => {
@@ -1184,17 +1492,33 @@ impl Model {
                         }
                     };
                     *error = None;
-                    let (id, limit, enabled) =
-                        (drive.clone(), u64::from(*cache_gb) * forms::GB, *read_cache);
+                    let preview_limit =
+                        u64::from((*preview_gb).min(forms::MAX_PREVIEW_GB)) * forms::GB;
+                    let (id, unlimited, retention) = (drive.clone(), *unlimited, *retention);
+                    let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
+                    let Some(mut options) = self.drive(&id).map(|d| d.options.clone()) else {
+                        return;
+                    };
+                    options.cache_limit = limit;
+                    options.read_cache = enabled;
+                    options.cache_dir = cache_dir.clone();
+                    options.cache_unlimited = unlimited;
+                    options.cache_retention = retention;
+                    options.size_bytes = size_bytes;
+                    options.preview_limit = preview_limit;
                     self.drive_request(
                         &id,
                         RequestBody::SetStorageOptions {
                             drive: id.clone(),
                             cache_limit: limit,
                             read_cache: enabled,
-                            cache_dir: cache_dir.clone(),
+                            cache_dir,
+                            cache_unlimited: unlimited,
+                            cache_retention: retention,
+                            size_bytes: Some(size_bytes),
+                            preview_limit: Some(preview_limit),
                         },
-                        Pending::SetStorage(id.clone(), limit, enabled, cache_dir),
+                        Pending::SetStorage(id.clone(), Box::new(options)),
                     );
                 }
             }
@@ -1423,6 +1747,16 @@ impl Model {
                     );
                 }
             }
+            Action::RemoveImportedChat(chat_id) => {
+                if self.imported_chats.iter().any(|chat| chat.id == chat_id)
+                    && self.busy.insert(Busy::ChatRemoval(chat_id))
+                {
+                    self.request(
+                        RequestBody::RemoveImportedChat { chat_id },
+                        Pending::RemoveImportedChat(chat_id),
+                    );
+                }
+            }
             Action::LoadChatDocuments(chat_id) => {
                 if self.busy.insert(Busy::ChatDocuments(chat_id)) {
                     self.chat_documents_error.remove(&chat_id);
@@ -1432,9 +1766,35 @@ impl Model {
                     );
                 }
             }
+            Action::SetDriveSync { drive, enabled } => {
+                if self.drive(&drive).is_some() {
+                    self.card_errors.remove(&drive);
+                    self.request(
+                        RequestBody::SetDriveSync {
+                            drive: drive.clone(),
+                            enabled,
+                        },
+                        Pending::SetDriveSync(drive, enabled),
+                    );
+                }
+            }
+            Action::ForgetSyncDevice { drive, device } => {
+                if self.drive(&drive).is_some() {
+                    self.card_errors.remove(&drive);
+                    // the agent's next status drops the name; a failure shows on the card
+                    self.request(
+                        RequestBody::ForgetSyncDevice {
+                            drive: drive.clone(),
+                            device,
+                        },
+                        Pending::ForgetSyncDevice(drive),
+                    );
+                }
+            }
             Action::SetSnapshotInterval {
                 drive,
                 interval_secs,
+                daily_at,
             } => {
                 if !(MIN_SNAPSHOT_INTERVAL_SECS..=MAX_SNAPSHOT_INTERVAL_SECS)
                     .contains(&interval_secs)
@@ -1451,6 +1811,7 @@ impl Model {
                         RequestBody::SetSnapshotInterval {
                             drive: drive.clone(),
                             interval_secs,
+                            daily_at,
                         },
                         Pending::SetSnapshotInterval(drive, interval_secs),
                     );
@@ -1484,13 +1845,28 @@ impl Model {
                 } else if !self.logged_in() {
                     self.toast(
                         ToastKind::Error,
-                        "Log into Telegram before changing folder routes.",
+                        "Log into Telegram before changing folder destinations.",
                     );
                 } else if self.drive(&drive).is_some()
                     && self.busy.insert(Busy::FolderRoute(drive.clone()))
                 {
                     self.card_errors.remove(&drive);
                     self.request(request, Pending::SetFolderChannel(drive));
+                }
+            }
+            Action::SetFolderMirroring { drive, enabled } => {
+                if self.logged_in()
+                    && self.drive(&drive).is_some()
+                    && self.busy.insert(Busy::Mirroring(drive.clone()))
+                {
+                    self.card_errors.remove(&drive);
+                    self.request(
+                        RequestBody::SetFolderMirroring {
+                            drive: drive.clone(),
+                            enabled,
+                        },
+                        Pending::FolderMirroring(drive),
+                    );
                 }
             }
             Action::OpenFolderMapping { drive, folder } => {
@@ -1535,8 +1911,33 @@ impl Model {
                 }
             }
             Action::AskRestore(id) => {
-                if let Some(name) = self.stopped_drive_name(&id, "restoring its catalog") {
-                    self.dialog = Some(Dialog::Restore { drive: id, name });
+                if let Some(drive) = self.drive(&id).cloned() {
+                    match drive.state {
+                        DriveState::Mounted => {
+                            self.dialog = Some(Dialog::UnmountBeforeRestore {
+                                drive: id,
+                                name: drive.name,
+                                error: None,
+                            });
+                        }
+                        DriveState::Stopped => {
+                            self.dialog = Some(Dialog::Restore {
+                                drive: id,
+                                name: drive.name,
+                            });
+                        }
+                        DriveState::Locked => self.toast(
+                            ToastKind::Error,
+                            tf!("Unlock {} before restoring its backup.", drive.name),
+                        ),
+                        DriveState::Error => self.toast(
+                            ToastKind::Error,
+                            tf!(
+                                "Fix the issue with {} before restoring its backup.",
+                                drive.name
+                            ),
+                        ),
+                    }
                 }
             }
             Action::ConfirmRestore => {
@@ -1566,6 +1967,10 @@ impl Model {
                 self.prefs.close_to_tray = b;
                 self.save_prefs();
             }
+            Action::SetGroupSmallFiles(b) => {
+                self.group_small_files = b;
+                self.effects.push(Effect::SaveGroupSmallFiles(b));
+            }
             Action::SetStartAgent(b) => {
                 self.prefs.start_agent = b;
                 self.save_prefs();
@@ -1588,6 +1993,7 @@ impl Model {
             }
             Action::FinishSetup => {
                 self.prefs.setup_done = true;
+                self.mark_first_drive_created_if_needed();
                 self.save_prefs();
                 if self.prefs.start_with_windows {
                     self.effects.push(Effect::EnableAutostartByDefault);
@@ -1647,6 +2053,29 @@ impl Model {
             Action::CopyLogs => {
                 self.log_copy_until = None;
                 self.effects.push(Effect::CopyText(self.logs.join("\n")));
+            }
+            Action::CheckForUpdates => {
+                if self.busy.insert(Busy::UpdateCheck) {
+                    self.update_info = None;
+                    self.update_error = None;
+                    self.request(RequestBody::CheckForUpdates, Pending::UpdateCheck);
+                }
+            }
+            Action::PrepareUpdate(version) => {
+                let is_available = self
+                    .update_info
+                    .as_ref()
+                    .and_then(|info| info.available.as_ref())
+                    .is_some_and(|update| update.version == version);
+                if is_available && self.busy.insert(Busy::PrepareUpdate) {
+                    self.update_error = None;
+                    self.request(
+                        RequestBody::PrepareUpdate {
+                            version: version.clone(),
+                        },
+                        Pending::PrepareUpdate(version),
+                    );
+                }
             }
             Action::CheckWinFsp => self.effects.push(Effect::CheckEnvironment),
             Action::GetWinFsp => self.effects.push(Effect::OpenUrl(WINFSP_URL.into())),
@@ -1756,8 +2185,7 @@ impl Model {
     }
 
     fn toast(&mut self, kind: ToastKind, text: impl Into<String>) {
-        let text = text.into();
-        let text = tr(&text).into_owned();
+        let text = localized_message(&text.into());
         let life = match kind {
             ToastKind::Success => TOAST_SUCCESS,
             ToastKind::Info | ToastKind::Error => TOAST_ERROR,
@@ -1911,6 +2339,9 @@ impl Model {
                 | Dialog::ChangePassword { drive, .. },
             ) => self.is_busy(&Busy::Drive(drive.clone())),
             Some(Dialog::Restore { drive, .. }) => self.is_busy(&Busy::Restore(drive.clone())),
+            Some(Dialog::UnmountBeforeRestore { drive, .. }) => {
+                self.is_busy(&Busy::Drive(drive.clone()))
+            }
             Some(Dialog::FolderMapping { drive, .. }) => {
                 self.is_busy(&Busy::FolderRoute(drive.clone()))
             }
@@ -1920,9 +2351,35 @@ impl Model {
     }
 
     fn upsert(&mut self, d: DriveInfo) {
+        let d = as_shown(d);
         match self.drives.iter_mut().find(|x| x.id == d.id) {
             Some(x) => *x = d,
             None => self.drives.push(d),
+        }
+        self.forget_stopped_sync();
+        if self.mark_first_drive_created_if_needed() {
+            self.save_prefs();
+        }
+    }
+
+    /// Only a mounted drive is synced; anything else must not keep its last answer.
+    fn forget_stopped_sync(&mut self) {
+        let drives = &self.drives;
+        let mounted = |id: &DriveId| {
+            drives
+                .iter()
+                .any(|d| d.id == *id && d.state == DriveState::Mounted)
+        };
+        self.sync.retain(|id, _| mounted(id));
+        self.sync_unchecked.retain(mounted);
+    }
+
+    fn mark_first_drive_created_if_needed(&mut self) -> bool {
+        if self.prefs.setup_done && !self.prefs.first_drive_created && !self.drives.is_empty() {
+            self.prefs.first_drive_created = true;
+            true
+        } else {
+            false
         }
     }
 
@@ -1947,6 +2404,9 @@ impl Model {
                 self.busy
                     .retain(|busy| !matches!(busy, Busy::ChatDocuments(_)));
                 self.folder_channels.clear();
+                self.folder_mirroring.clear();
+                self.sync.clear();
+                self.sync_unchecked.clear();
                 self.conversation_filter.clear();
                 self.selected_import_chats.clear();
                 self.available_chats_loaded = false;
@@ -2039,11 +2499,68 @@ impl Model {
             self.request(RequestBody::AuthStatus, Pending::AuthStatus);
         }
         match (p, result) {
+            (Pending::UpdateCheck, r) => {
+                self.busy.remove(&Busy::UpdateCheck);
+                match r {
+                    Ok(ResponseBody::UpdateCheck(info)) => {
+                        self.update_info = Some(info);
+                        self.update_error = None;
+                    }
+                    Err(_) => {
+                        self.update_error = Some(
+                            tr("Could not check for updates. Check your connection and try again.")
+                                .into_owned(),
+                        );
+                    }
+                    Ok(_) => {
+                        self.update_error = Some(
+                            tr("The agent returned an update response that this window cannot use.")
+                                .into_owned(),
+                        );
+                    }
+                }
+            }
+            (Pending::PrepareUpdate(version), r) => {
+                self.busy.remove(&Busy::PrepareUpdate);
+                match r {
+                    Ok(ResponseBody::UpdatePrepared {
+                        version: prepared_version,
+                        installer_path,
+                    }) if prepared_version == version => {
+                        self.update_error = None;
+                        self.effects.push(Effect::OpenPath(installer_path));
+                    }
+                    Ok(ResponseBody::UpdatePrepared { .. }) => {
+                        self.update_error = Some(
+                            tr("The prepared installer did not match the checked release.")
+                                .into_owned(),
+                        );
+                    }
+                    Err(_) => {
+                        self.update_error = Some(
+                            tr("Could not verify or download this installer. Check your connection and try again.")
+                                .into_owned(),
+                        );
+                    }
+                    Ok(_) => {
+                        self.update_error = Some(
+                            tr("The agent returned an installer response that this window cannot use.")
+                                .into_owned(),
+                        );
+                    }
+                }
+            }
             (Pending::Status, Ok(ResponseBody::Status(s))) => {
                 self.set_auth(s.auth.clone());
                 self.agent = Some(s);
             }
-            (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => self.drives = drives,
+            (Pending::ListDrives, Ok(ResponseBody::Drives { drives })) => {
+                self.drives = drives.into_iter().map(as_shown).collect();
+                self.forget_stopped_sync();
+                if self.mark_first_drive_created_if_needed() {
+                    self.save_prefs();
+                }
+            }
             (Pending::Transfers, r) => {
                 self.busy.remove(&Busy::Refresh);
                 if let Ok(ResponseBody::Transfers { transfers }) = r {
@@ -2078,6 +2595,26 @@ impl Model {
                     Ok(_) => {}
                 }
             }
+            (Pending::SetUploadPaused(drive, node, publication_id, paused), result) => match result
+            {
+                Ok(ResponseBody::Ack) => {
+                    self.uploads
+                        .mark_paused_if_current(&drive, node, publication_id, paused);
+                    self.load_upload_progress();
+                }
+                Err(error) => {
+                    self.uploads.pausing.remove(&(drive, node));
+                    self.toast(ToastKind::Error, error.message().to_owned());
+                }
+                Ok(_) => {
+                    self.uploads.pausing.remove(&(drive, node));
+                }
+            },
+            (Pending::PauseAllUploads(_drive), result) => match result {
+                Ok(ResponseBody::Ack) => self.load_upload_progress(),
+                Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
+                Ok(_) => {}
+            },
             (Pending::WriteMode(mode, buffer_limit_mb, upload_part_size_mb), r) => {
                 self.busy.remove(&Busy::WriteMode);
                 match r {
@@ -2128,6 +2665,7 @@ impl Model {
             (
                 p @ (Pending::Mount(_)
                 | Pending::Unmount(_)
+                | Pending::UnmountForRestore(_)
                 | Pending::Remove(_)
                 | Pending::ClearCache(_)
                 | Pending::SetStorage(..)
@@ -2191,7 +2729,17 @@ impl Model {
                 self.busy.remove(&Busy::FolderChannels(id.clone()));
                 match r {
                     Ok(ResponseBody::FolderChannels { mappings, .. }) => {
-                        self.folder_channels.insert(id.clone(), mappings);
+                        let first = self.folder_channels.insert(id.clone(), mappings).is_none();
+                        // asked once the card first has its routes, not on every poll
+                        if first
+                            && !self.folder_mirroring.contains_key(&id)
+                            && self.busy.insert(Busy::Mirroring(id.clone()))
+                        {
+                            self.request(
+                                RequestBody::GetFolderMirroring { drive: id.clone() },
+                                Pending::FolderMirroring(id),
+                            );
+                        }
                     }
                     Err(e) => self.fail(&id, &e),
                     Ok(_) => {}
@@ -2212,6 +2760,20 @@ impl Model {
                         }
                     }
                     Err(e) => self.toast(ToastKind::Error, e.message().to_owned()),
+                    Ok(_) => {}
+                }
+            }
+            (Pending::RemoveImportedChat(id), r) => {
+                self.busy.remove(&Busy::ChatRemoval(id));
+                match r {
+                    Ok(ResponseBody::Ack) => {
+                        self.imported_chats.retain(|chat| chat.id != id);
+                        self.chat_documents.remove(&id);
+                        self.chat_documents_truncated.remove(&id);
+                        self.chat_documents_error.remove(&id);
+                        self.selected_import_chats.remove(&id);
+                    }
+                    Err(error) => self.toast(ToastKind::Error, error.message().to_owned()),
                     Ok(_) => {}
                 }
             }
@@ -2249,18 +2811,54 @@ impl Model {
                     }
                 }
             }
+            (Pending::ForgetSyncDevice(id), r) => {
+                if let Err(e) = r {
+                    self.card_errors.insert(id, e.message().to_owned());
+                }
+            }
+            (Pending::SetDriveSync(id, enabled), r) => match r {
+                Ok(_) => {
+                    if let Some(status) = self.sync.get_mut(&id) {
+                        // what was checked while it was off says nothing about the other PCs
+                        if enabled && !status.on {
+                            status.remote_check_succeeded = false;
+                            self.sync_unchecked.insert(id);
+                        }
+                        status.on = enabled;
+                    }
+                }
+                Err(e) => {
+                    self.card_errors.insert(id, e.message().to_owned());
+                }
+            },
             (Pending::SetSnapshotInterval(id, interval_secs), r) => {
                 self.busy.remove(&Busy::SnapshotInterval(id.clone()));
                 match r {
                     Ok(ResponseBody::Drive(drive)) => {
+                        let schedule = match drive.snapshot_daily_at {
+                            Some(minute) => tf!("daily at {}", format::time_of_day(minute)),
+                            None => format::duration_secs(interval_secs),
+                        };
+                        let drive_is_daily = drive.snapshot_daily_at.is_some();
                         self.upsert(drive);
                         self.toast(
                             ToastKind::Success,
-                            tf!(
-                                "Snapshot schedule set to {}.",
-                                format::duration_secs(interval_secs)
-                            ),
+                            if drive_is_daily {
+                                tf!("Snapshot schedule set to {}.", schedule)
+                            } else {
+                                tf!("Automatic backup frequency set to {}.", schedule)
+                            },
                         );
+                    }
+                    Err(e) => self.fail(&id, &e),
+                    Ok(_) => {}
+                }
+            }
+            (Pending::FolderMirroring(id), r) => {
+                self.busy.remove(&Busy::Mirroring(id.clone()));
+                match r {
+                    Ok(ResponseBody::FolderMirroring { enabled, .. }) => {
+                        self.folder_mirroring.insert(id, enabled);
                     }
                     Err(e) => self.fail(&id, &e),
                     Ok(_) => {}
@@ -2296,15 +2894,23 @@ impl Model {
                 match r {
                     Ok(ResponseBody::Snapshot(s)) => {
                         let text = tf!(
-                            "Catalog of {} saved to Telegram ({}).",
+                            "Backup of {} saved to Telegram ({}).",
                             self.drive_name(&id),
                             format::bytes(s.size)
                         );
+                        if let Some(drive) = self.drives.iter_mut().find(|drive| drive.id == id) {
+                            drive.last_snapshot_at_ms = Some(s.published_at_ms);
+                        }
                         self.snapshots.insert(id, s);
                         self.toast(ToastKind::Success, text);
                     }
                     Ok(_) => {}
-                    Err(e) => self.fail(&id, &e),
+                    Err(e) => {
+                        self.fail(&id, &e);
+                        if let Some(error) = self.card_errors.get(&id) {
+                            self.backup_errors.insert(id, error.clone());
+                        }
+                    }
                 }
             }
             (Pending::Restore(id), r) => {
@@ -2323,7 +2929,7 @@ impl Model {
                 match r {
                     Ok(_) => {
                         let text = tf!(
-                            "{} was restored from its latest snapshot.",
+                            "{} was restored from its latest backup.",
                             self.drive_name(&id)
                         );
                         self.toast(ToastKind::Success, text);
@@ -2380,6 +2986,7 @@ impl Model {
         let id = match &p {
             Pending::Mount(id)
             | Pending::Unmount(id)
+            | Pending::UnmountForRestore(id)
             | Pending::Remove(id)
             | Pending::ClearCache(id)
             | Pending::SetStorage(id, ..)
@@ -2399,25 +3006,38 @@ impl Model {
                     _ => {}
                 }
                 self.card_errors.remove(&id);
+                if matches!(&p, Pending::UnmountForRestore(_)) {
+                    self.dialog = Some(Dialog::Restore {
+                        drive: id.clone(),
+                        name: name.clone(),
+                    });
+                    self.toast(
+                        ToastKind::Success,
+                        tf!(
+                            "{} is unmounted. Review the restore details to continue.",
+                            name
+                        ),
+                    );
+                    return;
+                }
                 let text = match p {
                     Pending::Mount(_) => match self.drive(&id).and_then(|d| d.mounted_at.clone()) {
                         Some(at) => tf!("{} is mounted at {}.", name, at),
                         None => tf!("{} is mounted.", name),
                     },
                     Pending::Unmount(_) => tf!("{} was unmounted.", name),
+                    Pending::UnmountForRestore(_) => String::new(),
                     Pending::Remove(_) => {
                         self.drives.retain(|d| d.id != id);
                         self.transfers.remove(&id);
                         self.unverified.remove(&id);
                         tf!("{} was removed from this PC.", name)
                     }
-                    Pending::SetStorage(_, limit, read_cache, cache_dir) => {
+                    Pending::SetStorage(_, options) => {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
-                            d.options.cache_limit = limit;
-                            d.options.read_cache = read_cache;
-                            d.options.cache_dir = cache_dir;
+                            d.options = *options;
                         }
-                        tr("The cache settings apply the next time the drive is mounted.")
+                        tr("The drive settings apply the next time the drive is mounted.")
                             .into_owned()
                     }
                     Pending::ClearCache(_) => tf!("Freed {}", crate::format::bytes(freed)),
@@ -2459,6 +3079,13 @@ impl Model {
                 *error = Some(err.message().to_owned());
                 true
             }
+            (
+                Pending::UnmountForRestore(id),
+                Some(Dialog::UnmountBeforeRestore { drive, error, .. }),
+            ) if id == drive => {
+                *error = Some(err.message().to_owned());
+                true
+            }
             _ => false,
         };
         if !in_dialog {
@@ -2491,7 +3118,7 @@ impl Model {
     /// An action on a drive failed: keep the reason on its card and show it.
     fn fail(&mut self, id: &str, e: &ReplyError) {
         let msg = match e {
-            ReplyError::Server(b) => tr(&b.message).into_owned(),
+            ReplyError::Server(b) => localized_message(&b.message),
             ReplyError::Transport(m) => tf!("The agent did not answer: {}", tr(m)),
         };
         let text = tf!("{}: {}", self.drive_name(id), msg);

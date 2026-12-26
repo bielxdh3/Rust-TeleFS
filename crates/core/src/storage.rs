@@ -19,6 +19,12 @@ impl UploadId {
         Ok(Self(id))
     }
 
+    /// The identity of something that is what it says: the same bytes are the same publication.
+    pub fn of_content(bytes: &[u8]) -> Self {
+        let hash = blake3::derive_key("telefs content identity v1", bytes);
+        Self(hash[..16].try_into().expect("fixed digest length"))
+    }
+
     pub fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
@@ -73,6 +79,11 @@ pub trait RemoteStorage: Send + Sync + 'static {
         1
     }
 
+    /// Bytes one upload chunk request carries. The default sends a part as a single request.
+    fn upload_chunk_size(&self) -> u64 {
+        u64::MAX
+    }
+
     /// Backend-wide upload chunk window. Backends without a shared request window leave the
     /// limit to `VolumeConfig::max_remote_concurrency`.
     fn max_upload_chunk_window(&self) -> usize {
@@ -110,6 +121,12 @@ pub trait RemoteStorage: Send + Sync + 'static {
         self.put_part(len, data)
     }
 
+    /// Whether uploads into these two namespaces land in the same place, so that files of both
+    /// may share one document.
+    fn same_destination(&self, a: Option<&str>, b: Option<&str>) -> bool {
+        a == b
+    }
+
     /// Idempotent upload into the namespace chosen for a folder: [`put_part_with_id`] plus the
     /// routing of [`put_part_to`]. Backends with one namespace ignore `namespace`.
     ///
@@ -123,6 +140,20 @@ pub trait RemoteStorage: Send + Sync + 'static {
         data: R,
     ) -> impl Future<Output = Result<RemoteRef, StorageError>> + Send {
         self.put_part_with_id(id, len, data)
+    }
+
+    /// Copy the published part `source` into the namespace chosen for a folder without sending
+    /// its bytes. `len` is the part's stored length: a document holding more than that (a bundle)
+    /// is refused, so no other file's bytes travel with it. `None` when the backend has nothing to copy: it is already there, or there
+    /// is only one namespace.
+    fn forward_part(
+        &self,
+        _namespace: Option<String>,
+        _source: &RemoteRef,
+        _len: u64,
+        _id: UploadId,
+    ) -> impl Future<Output = Result<Option<RemoteRef>, StorageError>> + Send {
+        async { Ok(None) }
     }
 
     /// Resolve a prior upload identity without retransmitting its bytes. `None` means the
@@ -156,6 +187,11 @@ pub trait RemoteStorage: Send + Sync + 'static {
         offset: u64,
         len: u64,
     ) -> impl Future<Output = Result<Vec<u8>, StorageError>> + Send;
+    /// Ask the remote, not a local cache, whether the part is still there, without downloading
+    /// it. Called before a part is referenced instead of sent; an error means send it.
+    fn check_part(&self, _r: &RemoteRef) -> impl Future<Output = Result<(), StorageError>> + Send {
+        async { Ok(()) }
+    }
     /// Deleting an already missing part succeeds.
     fn delete(&self, r: &RemoteRef) -> impl Future<Output = Result<(), StorageError>> + Send;
 }
@@ -432,6 +468,10 @@ impl MemoryStorage {
 }
 
 impl RemoteStorage for MemoryStorage {
+    fn same_destination(&self, _a: Option<&str>, _b: Option<&str>) -> bool {
+        true // one namespace
+    }
+
     fn max_part_size(&self) -> u64 {
         self.inner().max_part_size.unwrap_or(u64::MAX)
     }
@@ -535,6 +575,14 @@ impl RemoteStorage for MemoryStorage {
             }
         }
         Ok(out)
+    }
+
+    async fn check_part(&self, r: &RemoteRef) -> Result<(), StorageError> {
+        if self.contains(r) {
+            Ok(())
+        } else {
+            Err(StorageError::permanent("part not found"))
+        }
     }
 
     async fn delete(&self, r: &RemoteRef) -> Result<(), StorageError> {

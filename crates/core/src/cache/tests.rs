@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::{Catalog, ROOT_ID};
 use crate::error::ErrorKind;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
 struct Fx {
@@ -669,4 +670,195 @@ fn a_clean_block_the_cache_file_no_longer_reaches_is_stored_again_when_fetched()
         100,
         "the block is accounted once"
     );
+}
+
+#[test]
+fn staging_a_block_zero_fills_it_in_bulk_not_byte_by_byte() {
+    use std::time::{Duration, Instant};
+    // `Vec::resize` on bytes is one checked write per byte in a debug build: drive writes, which
+    // stage one block per request, crawled. A bulk copy of the same size is the yardstick, timed
+    // next to each block so that a loaded machine slows both.
+    const LEN: usize = 1 << 20;
+    const BLOCKS: u64 = 64;
+    let zeros = vec![0u8; LEN];
+    let mut staging = MemoryStaging::new(Arc::new(Default::default()), u64::MAX, None);
+    let (mut bulk, mut staged) = (Duration::ZERO, Duration::ZERO);
+    let mut copies = Vec::new();
+    for block in 0..BLOCKS {
+        let start = Instant::now();
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(LEN).unwrap();
+        copy.extend_from_slice(&zeros);
+        copies.push(std::hint::black_box(copy));
+        bulk += start.elapsed();
+
+        // a fresh block, then growth of an existing one: the two ways a block gets zeros
+        let start = Instant::now();
+        staging.set_block((ROOT_ID, block), LEN / 2, None).unwrap();
+        staging.set_block((ROOT_ID, block), LEN, None).unwrap();
+        staged += start.elapsed();
+    }
+    assert!(staging.blocks.values().all(|b| b == &zeros));
+    assert!(
+        staged < bulk * 8 + Duration::from_millis(50),
+        "staging {BLOCKS} blocks took {staged:?}; bulk copies of them took {bulk:?}"
+    );
+}
+
+/// Clean blocks of `n`: two 100-byte blocks of ones.
+fn two_clean_blocks(f: &Fx, n: u64) {
+    assert!(f.clean(n, 0, 100) && f.clean(n, 1, 100));
+}
+
+/// A rolled back transaction brings the rows back but not the file it deleted. Caching a higher
+/// block must not recreate that file around the old rows: they would read as zeros.
+fn lower_blocks_are_not_read_as_zeros(f: &Fx, n: u64) {
+    assert!(f.clean(n, 2, 100));
+    for idx in 0..2 {
+        assert!(
+            f.cache
+                .open_clean_block(n, 1, idx * 100, (idx + 1) * 100)
+                .unwrap()
+                .is_none(),
+            "block {idx} must be fetched again"
+        );
+        assert!(!f.cache.has_block(n, 1, idx * 100).unwrap());
+    }
+    assert!(f.cache.open_clean_block(n, 1, 200, 300).unwrap().is_some());
+    assert_eq!(f.cache.entry(n).unwrap().unwrap().bytes, 100);
+}
+
+/// A disk with 10% of 1000 bytes reserved; the returned cell is its free space.
+fn with_reserve(mut f: Fx) -> (Fx, Arc<AtomicU64>) {
+    let free = Arc::new(AtomicU64::new(1000));
+    let seen = free.clone();
+    f.cache = f.cache.with_disk_reserve(
+        10,
+        FreeSpace::new(move || Some((seen.load(Ordering::Relaxed), 1000))),
+    );
+    (f, free)
+}
+
+#[test]
+fn a_dirty_start_refused_by_the_disk_reserve_never_leaves_zeros_to_read() {
+    let (f, free) = with_reserve(fx(1 << 20));
+    let n = f.node("a");
+    two_clean_blocks(&f, n);
+    free.store(0, Ordering::Relaxed);
+    assert_eq!(
+        f.cache.begin_dirty(n, 1, 300, 16).unwrap_err().kind(),
+        ErrorKind::NoSpace
+    );
+    lower_blocks_are_not_read_as_zeros(&f, n);
+}
+
+#[test]
+fn a_dirty_start_refused_by_a_lowered_ram_limit_never_leaves_zeros_to_read() {
+    let f = ram_fx(1 << 20);
+    let (n, other) = (f.node("a"), f.node("b"));
+    f.dirty(other, 50);
+    two_clean_blocks(&f, n);
+    f.cache.set_staging_limit(10);
+    assert_eq!(
+        f.cache.begin_dirty(n, 1, 300, 16).unwrap_err().kind(),
+        ErrorKind::NoSpace
+    );
+    lower_blocks_are_not_read_as_zeros(&f, n);
+}
+
+#[test]
+fn a_rolled_back_eviction_never_leaves_zeros_to_read() {
+    let f = fx(300);
+    let (n, d) = (f.node("a"), f.node("d"));
+    two_clean_blocks(&f, n);
+    let refused: crate::error::Result<()> = f.db.tx(|c| {
+        f.cache.account(c, d, 0, true, 200)?;
+        Err(CoreError::NoSpace)
+    });
+    assert!(refused.is_err());
+    assert!(!f.cache.dir.join(f.cache.file_name(n)).exists());
+    lower_blocks_are_not_read_as_zeros(&f, n);
+}
+
+#[test]
+fn a_rolled_back_eviction_found_by_a_read_forgets_the_whole_file() {
+    let f = fx(1000);
+    let n = f.node("a");
+    two_clean_blocks(&f, n);
+    std::fs::remove_file(f.cache.dir.join(f.cache.file_name(n))).unwrap();
+    assert!(f.cache.open_clean_block(n, 1, 100, 200).unwrap().is_none());
+    assert!(!f.cache.has_block(n, 1, 0).unwrap());
+    assert_eq!(f.cache.stats().unwrap().used, 0);
+}
+
+/// The COMMIT that follows the recreation of a lost file fails: the old rows must already be gone,
+/// or the empty file would stay next to them and they would read as zeros.
+#[test]
+fn a_failed_commit_after_recreating_a_lost_file_never_leaves_zeros_to_read() {
+    let f = fx(1000);
+    let n = f.node("a");
+    two_clean_blocks(&f, n);
+    std::fs::remove_file(f.cache.dir.join(f.cache.file_name(n))).unwrap();
+    // a deferred foreign key is only checked by COMMIT, so the new entry fails exactly there
+    let sql = |sql: &str| f.db.with(|c| Ok(c.execute_batch(sql)?)).unwrap();
+    sql(
+        "CREATE TABLE refused(node REFERENCES nodes(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER refuse AFTER INSERT ON cache_entries
+         BEGIN INSERT INTO refused VALUES (-1); END;",
+    );
+    assert!(f.cache.put_clean_block(n, 1, 200, &[1; 100]).is_err());
+    assert!(f.cache.dir.join(f.cache.file_name(n)).exists());
+    sql("DROP TRIGGER refuse");
+    lower_blocks_are_not_read_as_zeros(&f, n);
+}
+
+/// An eviction by another node can delete the file while a block is about to be written.
+#[test]
+fn a_file_lost_while_a_block_is_written_is_not_recreated_around_old_rows() {
+    let f = fx(1000);
+    let n = f.node("a");
+    two_clean_blocks(&f, n);
+    let path = f.cache.dir.join(f.cache.file_name(n));
+    f.cache.set_test_hook(move |point| {
+        if point == "put.planned" {
+            let _ = std::fs::remove_file(&path);
+        }
+    });
+    f.clean(n, 2, 100);
+    for idx in 0..2 {
+        let block = f.cache.read(n, idx * 100, 100).unwrap();
+        let listed = f.cache.has_block(n, 1, idx * 100).unwrap();
+        let open = f
+            .cache
+            .open_clean_block(n, 1, idx * 100, (idx + 1) * 100)
+            .unwrap();
+        assert!(
+            open.is_none(),
+            "block {idx} listed={listed} reads {block:?}"
+        );
+    }
+}
+
+#[test]
+fn shrinking_a_dirty_file_below_the_disk_reserve_needs_no_space() {
+    let (f, free) = with_reserve(fx(1 << 20));
+    let n = f.node("a");
+    f.dirty(n, 100);
+    free.store(0, Ordering::Relaxed);
+    f.cache.truncate_resident(n, 60, 60).unwrap();
+    assert_eq!(f.cache.entry(n).unwrap().unwrap().bytes, 60);
+    f.db.tx(|c| f.cache.release_tx(c, n, &[0, 1], 60)).unwrap();
+    assert_eq!(f.cache.entry(n).unwrap().unwrap().bytes, 58);
+}
+
+#[test]
+fn shrinking_a_ram_file_above_a_lowered_limit_needs_no_space() {
+    let f = ram_fx(1 << 20);
+    let n = f.node("a");
+    f.dirty(n, 100);
+    f.cache.set_staging_limit(10);
+    f.cache.truncate_resident(n, 60, 60).unwrap();
+    assert_eq!(f.cache.entry(n).unwrap().unwrap().bytes, 60);
+    f.db.tx(|c| f.cache.release_tx(c, n, &[0, 1], 60)).unwrap();
+    assert_eq!(f.cache.entry(n).unwrap().unwrap().bytes, 58);
 }

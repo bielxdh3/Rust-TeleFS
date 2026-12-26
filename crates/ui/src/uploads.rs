@@ -1,7 +1,8 @@
 //! Upload progress screen: the three header cards, the file list and the details of the selected file.
 
 use crate::format;
-use crate::i18n::{self, Lang, tr, trf};
+use crate::format::localized;
+use crate::i18n::{tr, trf};
 use crate::model::Action;
 use crate::theme;
 use crate::widgets::{self, Kind};
@@ -14,7 +15,7 @@ use egui::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use telefs_ipc::protocol::{
     DriveId, DriveInfo, DriveUploadProgress, UploadFileProgress, UploadFileState,
-    UploadThroughputSample,
+    UploadThroughputSample, WriteMode,
 };
 
 const HISTORY_MS: i64 = 5 * 60 * 1_000;
@@ -63,6 +64,7 @@ const PAGE_PADDING_X: i8 = 40;
 const LIST_HEADING_HEIGHT: f32 = 24.0;
 /// The file card never gets shorter than this, even before the details panel has been measured.
 const LIST_MIN_HEIGHT: f32 = 120.0;
+const LIST_STACKED_HEIGHT: f32 = 360.0;
 /// Text sizes of the page: step titles, step details, captions and the tile labels.
 const TEXT_STEP: f32 = 15.0;
 const TEXT_BODY: f32 = 14.0;
@@ -213,6 +215,7 @@ pub struct UploadsState {
     pub confirmed_today: u64,
     pub confirmed_today_by_drive: BTreeMap<DriveId, u64>,
     pub canceling: BTreeSet<(DriveId, u64)>,
+    pub pausing: BTreeSet<(DriveId, u64)>,
     /// Uploads seen in progress while this window was open. They stay listed once finished.
     pub session: BTreeSet<(DriveId, u64)>,
     /// Columns of the part grid in the last frame; the grid fills the width.
@@ -278,7 +281,10 @@ impl UploadsState {
                 }
                 if matches!(
                     file.state,
-                    UploadFileState::Queued | UploadFileState::Sending
+                    UploadFileState::Queued
+                        | UploadFileState::Sending
+                        | UploadFileState::Pausing
+                        | UploadFileState::Paused
                 ) {
                     self.session.insert(key.clone());
                 }
@@ -302,7 +308,10 @@ impl UploadsState {
         self.files.retain(|key, file| {
             let active = matches!(
                 file.state,
-                UploadFileState::Queued | UploadFileState::Sending
+                UploadFileState::Queued
+                    | UploadFileState::Sending
+                    | UploadFileState::Pausing
+                    | UploadFileState::Paused
             );
             let finished_recently = file
                 .finished_at_ms
@@ -315,10 +324,14 @@ impl UploadsState {
             files.get(key).is_some_and(|file| {
                 matches!(
                     file.state,
-                    UploadFileState::Queued | UploadFileState::Sending
+                    UploadFileState::Queued
+                        | UploadFileState::Sending
+                        | UploadFileState::Pausing
+                        | UploadFileState::Paused
                 )
             })
         });
+        self.pausing.retain(|key| files.contains_key(key));
         self.ensure_selection();
     }
 
@@ -367,15 +380,45 @@ impl UploadsState {
         }
         self.canceling.remove(&(drive.to_owned(), node));
     }
+
+    pub fn mark_paused_if_current(
+        &mut self,
+        drive: &str,
+        node: u64,
+        publication_id: [u8; 16],
+        paused: bool,
+    ) {
+        if let Some(file) = self.files.get_mut(&(drive.to_owned(), node))
+            && file.publication_id == publication_id
+        {
+            file.state = if paused
+                && file.part_size_bytes > PAUSE_CANCEL_LIMIT
+                && file.in_flight_parts > 0
+            {
+                // the agent finishes a part this large before it stops
+                UploadFileState::Pausing
+            } else if paused {
+                file.in_flight_parts = 0;
+                UploadFileState::Paused
+            } else {
+                UploadFileState::Queued
+            };
+        }
+        self.pausing.remove(&(drive.to_owned(), node));
+    }
 }
+
+/// The agent cancels a part up to this size on pause and finishes a larger one.
+const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
 
 fn state_order(state: UploadFileState) -> u8 {
     match state {
-        UploadFileState::Sending => 0,
+        UploadFileState::Sending | UploadFileState::Pausing => 0,
         UploadFileState::Queued => 1,
-        UploadFileState::Failed => 2,
-        UploadFileState::Confirmed => 3,
-        UploadFileState::Cancelled => 4,
+        UploadFileState::Paused => 2,
+        UploadFileState::Failed => 3,
+        UploadFileState::Confirmed => 4,
+        UploadFileState::Cancelled => 5,
     }
 }
 
@@ -383,6 +426,8 @@ pub fn state_label(state: UploadFileState) -> String {
     tr(match state {
         UploadFileState::Queued => "Queued",
         UploadFileState::Sending => "Sending",
+        UploadFileState::Pausing => "Pausing...",
+        UploadFileState::Paused => "Paused",
         UploadFileState::Confirmed => "Confirmed",
         UploadFileState::Failed => "Failed",
         UploadFileState::Cancelled => "Cancelled by you",
@@ -394,6 +439,8 @@ pub fn state_icon(state: UploadFileState) -> &'static str {
     match state {
         UploadFileState::Queued => widgets::icon::HISTORY,
         UploadFileState::Sending => widgets::icon::UPLOAD,
+        UploadFileState::Pausing => widgets::icon::STOP,
+        UploadFileState::Paused => widgets::icon::STOP,
         UploadFileState::Confirmed => widgets::icon::DONE,
         UploadFileState::Failed => widgets::icon::WARNING,
         UploadFileState::Cancelled => widgets::icon::CLOSE,
@@ -427,17 +474,8 @@ pub fn part_states(total: u32, confirmed: u32, in_flight: u32) -> Vec<PartState>
         .collect()
 }
 
-/// Decimal numbers use a comma in Portuguese.
-fn localized(text: &str) -> String {
-    if i18n::lang() == Lang::PtBr {
-        text.replace('.', ",")
-    } else {
-        text.to_owned()
-    }
-}
-
 pub fn size_text(bytes: u64) -> String {
-    localized(&format::bytes(bytes))
+    format::bytes(bytes)
 }
 
 pub fn format_speed(bytes_per_sec: u64) -> String {
@@ -516,6 +554,8 @@ fn status_line(file: &UploadFileProgress, now_ms: i64) -> String {
         UploadFileState::Queued => {
             state_timer(file, now_ms).unwrap_or_else(|| tr("Queued").into_owned())
         }
+        UploadFileState::Pausing => tr("Pausing...").into_owned(),
+        UploadFileState::Paused => tr("Paused").into_owned(),
         UploadFileState::Confirmed => finished_line(file, now_ms),
         UploadFileState::Failed => tr("Failed").into_owned(),
         UploadFileState::Cancelled => tr("Cancelled by you").into_owned(),
@@ -530,9 +570,10 @@ fn state_timer(file: &UploadFileProgress, now_ms: i64) -> Option<String> {
         UploadFileState::Queued => file
             .started_at_ms
             .map(|started| trf("Queued for {}", &[since(started)])),
-        UploadFileState::Sending => file
+        UploadFileState::Sending | UploadFileState::Pausing => file
             .started_at_ms
             .map(|started| trf("Sending for {}", &[since(started)])),
+        UploadFileState::Paused => None,
         UploadFileState::Confirmed => {
             file.started_at_ms
                 .zip(file.finished_at_ms)
@@ -701,6 +742,7 @@ pub fn render(
     now_ms: i64,
     failed: u64,
     failed_bytes: u64,
+    write_mode: WriteMode,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
     Frame::new()
@@ -712,7 +754,7 @@ pub fn render(
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            actions = page(ui, state, drives, now_ms, failed, failed_bytes);
+            actions = page(ui, state, drives, now_ms, failed, failed_bytes, write_mode);
         });
     actions
 }
@@ -724,6 +766,7 @@ fn page(
     now_ms: i64,
     failed: u64,
     failed_bytes: u64,
+    write_mode: WriteMode,
 ) -> Vec<Action> {
     state.ensure_selection();
     if state.batch_eta_filter != state.drive_filter {
@@ -732,8 +775,27 @@ fn page(
     }
     let tones = Tones::for_theme(ui.ctx().theme());
     let mut actions = Vec::new();
-    ui.horizontal(|ui| {
+    let pause_all_drive = state.drive_filter.clone();
+    let can_pause_all = state.files.iter().any(|((drive, _), file)| {
+        state
+            .drive_filter
+            .as_ref()
+            .is_none_or(|selected| selected == drive)
+            && matches!(
+                effective_state(file),
+                UploadFileState::Queued | UploadFileState::Sending
+            )
+    });
+    ui.horizontal_wrapped(|ui| {
         widgets::title(ui, "Uploads", 22.0);
+        if can_pause_all
+            && upload_action_button(ui, Kind::Secondary, widgets::icon::STOP, "Pause all", true)
+                .clicked()
+        {
+            actions.push(Action::PauseAllUploads {
+                drive: pause_all_drive,
+            });
+        }
         if let Some(id) = state.drive_filter.as_deref() {
             let name = drives
                 .iter()
@@ -759,6 +821,24 @@ fn page(
         })
         .map(|(key, file)| (key.clone(), file.clone()))
         .collect();
+    if write_mode == WriteMode::SaveSsd
+        && visible_files.iter().any(|(_, file)| {
+            matches!(
+                effective_state(file),
+                UploadFileState::Pausing | UploadFileState::Paused
+            )
+        })
+    {
+        widgets::banner(
+            ui,
+            widgets::Tone::Neutral,
+            widgets::icon::INFO,
+            "RAM buffer",
+            "If Explorer is still copying in RAM mode, it waits when the buffer is full.",
+            |_| {},
+        );
+        ui.add_space(theme::space::M);
+    }
     let batch = current_batch(visible_files.iter().map(|(_, file)| file), now_ms);
     let ring = ring_state(&batch);
     let history = match state.drive_filter.as_ref() {
@@ -784,21 +864,15 @@ fn page(
         }
     };
     let figure = speed_value(ring, speed);
-    let sending = visible_files
-        .iter()
-        .filter(|(_, file)| effective_state(file) == UploadFileState::Sending)
-        .count();
-    let queued = visible_files
-        .iter()
-        .filter(|(_, file)| effective_state(file) == UploadFileState::Queued)
-        .count();
+    let (queued_parts, in_flight_parts) =
+        upload_part_counts(visible_files.iter().map(|(_, file)| file));
     let retrying = visible_files
         .iter()
         .filter(|(_, file)| {
             file.retries > 0
                 && matches!(
                     file.state,
-                    UploadFileState::Queued | UploadFileState::Sending
+                    UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
                 )
         })
         .count();
@@ -817,8 +891,8 @@ fn page(
     // Three cards in a row need room for the words in their tiles; narrower, they stack.
     let stacked = ui.available_width() < HEADER_ROW_MIN;
     let counts = ActivityCounts {
-        sending,
-        queued,
+        in_flight_parts,
+        queued_parts,
         confirmed: confirmed_today,
         retrying,
         failed,
@@ -885,7 +959,7 @@ fn page(
         .and_then(|file| {
             if !matches!(
                 effective_state(file),
-                UploadFileState::Queued | UploadFileState::Sending
+                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
             ) {
                 state.selected_eta.reset();
                 return None;
@@ -907,10 +981,12 @@ fn page(
     let canceling = key
         .as_ref()
         .is_some_and(|key| state.canceling.contains(key));
+    let pausing = key.as_ref().is_some_and(|key| state.pausing.contains(key));
     let detail = Detail {
         file: selected.as_ref(),
         key,
         canceling,
+        pausing,
         speed,
         eta: file_eta,
         now_ms,
@@ -942,7 +1018,13 @@ fn page(
             });
         });
     } else {
-        file_list(ui, &tones, state, &visible_files, now_ms, 0.0);
+        // Stacked, nothing sets the height: keep a few rows in sight.
+        let height = if visible_files.len() > 1 {
+            LIST_STACKED_HEIGHT
+        } else {
+            0.0
+        };
+        file_list(ui, &tones, state, &visible_files, now_ms, height);
         ui.add_space(theme::space::L);
         ui.vertical(|ui| {
             ui.set_width(ui.available_width());
@@ -956,12 +1038,34 @@ fn page(
 /// The counts of the activity card.
 #[derive(Debug, Clone, Copy)]
 struct ActivityCounts {
-    sending: usize,
-    queued: usize,
+    in_flight_parts: u64,
+    queued_parts: u64,
     confirmed: u64,
     retrying: usize,
     failed: u64,
     failed_bytes: u64,
+}
+
+fn upload_part_counts<'a>(files: impl IntoIterator<Item = &'a UploadFileProgress>) -> (u64, u64) {
+    files
+        .into_iter()
+        .fold((0_u64, 0_u64), |(queued, in_flight), file| {
+            let queued = if matches!(
+                file.state,
+                UploadFileState::Queued | UploadFileState::Sending | UploadFileState::Pausing
+            ) {
+                queued
+                    .saturating_add(u64::from(file.total_parts.saturating_sub(
+                        file.confirmed_parts.saturating_add(file.in_flight_parts),
+                    )))
+            } else {
+                queued
+            };
+            (
+                queued,
+                in_flight.saturating_add(u64::from(file.in_flight_parts)),
+            )
+        })
 }
 
 /// The height a header card is given: the tallest content of the last frame, and the content
@@ -1080,7 +1184,10 @@ pub fn current_batch<'a>(
     let mut batch = Batch::default();
     for file in files {
         match effective_state(file) {
-            UploadFileState::Queued | UploadFileState::Sending => {
+            UploadFileState::Queued
+            | UploadFileState::Sending
+            | UploadFileState::Pausing
+            | UploadFileState::Paused => {
                 batch.active += 1;
                 batch.total_bytes = batch.total_bytes.saturating_add(file.size);
                 batch.sent_bytes = batch
@@ -1256,7 +1363,7 @@ fn sent_of_total(sent: u64, total: u64) -> String {
         "{} of {}",
         &[
             localized(&format!("{:.1}", sent as f64 / divisor)),
-            localized(&total_text),
+            total_text.clone(),
         ],
     )
 }
@@ -1515,7 +1622,11 @@ fn speed_card(
 }
 
 fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, height: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    // The chart is only paint: this is what a screen reader gets instead.
+    let summary = chart_summary(history, now_ms);
+    response.widget_info(|| WidgetInfo::labeled(Role::Image, true, summary.as_str()));
     let plot = rect.shrink2(vec2(0.0, 6.0));
     let painter = ui.painter();
     painter.line_segment(
@@ -1559,6 +1670,21 @@ fn speed_chart(ui: &mut Ui, tones: &Tones, history: &SpeedHistory, now_ms: i64, 
     }
 }
 
+/// The speed chart in words: the current rate and the five-minute average and peak.
+fn chart_summary(history: &SpeedHistory, now_ms: i64) -> String {
+    match speed_window_stats(&history.bucket_averages(now_ms)) {
+        Some((average, peak)) => trf(
+            "Upload speed chart, last 5 minutes: now {}, average {}, peak {}.",
+            &[
+                format_speed(history.smoothed_bytes_per_sec(now_ms).unwrap_or(0)),
+                format_speed(average as u64),
+                format_speed(peak as u64),
+            ],
+        ),
+        None => tr("Upload speed chart, last 5 minutes: no uploads.").into_owned(),
+    }
+}
+
 /// Scale each bar from half the populated-window average to the window peak.
 pub fn speed_profile(buckets: &[Option<u64>]) -> Vec<f32> {
     let Some((average, peak)) = speed_window_stats(buckets) else {
@@ -1585,7 +1711,7 @@ fn speed_window_stats(buckets: &[Option<u64>]) -> Option<(f64, f64)> {
         .fold((0_u128, 0_u128, 0_u64), |(sum, count, peak), rate| {
             (sum + u128::from(*rate), count + 1, peak.max(*rate))
         });
-    (count > 0 && peak > 0).then(|| (sum as f64 / count as f64, peak as f64))
+    (count > 0 && peak > 0).then_some((sum as f64 / count as f64, peak as f64))
 }
 
 /// Used by the chart-geometry regression tests.
@@ -1611,8 +1737,13 @@ fn activity_card(ui: &mut Ui, tones: &Tones, counts: ActivityCounts, height: Car
         card_heading(ui, "Activity", None);
         ui.add_space(theme::space::S);
         ui.columns(2, |columns| {
-            count_tile(&mut columns[0], tones, "Sending", counts.sending);
-            count_tile(&mut columns[1], tones, "Queued", counts.queued);
+            count_tile(
+                &mut columns[0],
+                tones,
+                "In flight parts",
+                counts.in_flight_parts,
+            );
+            count_tile(&mut columns[1], tones, "Queued parts", counts.queued_parts);
         });
         ui.add_space(theme::space::S);
         ui.columns(2, |columns| {
@@ -1730,10 +1861,12 @@ fn file_row(
     let background = ui.painter().add(Shape::Noop);
     let state = effective_state(file);
     let icon_color = match state {
-        UploadFileState::Sending => tones.accent,
+        UploadFileState::Sending | UploadFileState::Pausing => tones.accent,
         UploadFileState::Confirmed => tones.success,
         UploadFileState::Failed => tones.danger,
-        UploadFileState::Queued | UploadFileState::Cancelled => tones.muted,
+        UploadFileState::Queued | UploadFileState::Paused | UploadFileState::Cancelled => {
+            tones.muted
+        }
     };
     let content = ui.scope(|ui| {
         ui.set_width(ui.available_width());
@@ -1769,6 +1902,7 @@ fn file_row(
         Sense::click(),
     );
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, selected, file.name.as_str()));
+    let response = response.on_hover_text(file.name.as_str());
     let (fill, stroke) = row_style(selected, response.hovered(), response.has_focus(), tones);
     ui.painter().set(
         background,
@@ -1787,6 +1921,7 @@ struct Detail<'a> {
     file: Option<&'a UploadFileProgress>,
     key: Option<(DriveId, u64)>,
     canceling: bool,
+    pausing: bool,
     speed: u64,
     eta: Option<u64>,
     now_ms: i64,
@@ -1847,27 +1982,53 @@ fn detail_header(
     detail: &Detail<'_>,
     actions: &mut Vec<Action>,
 ) {
-    let can_cancel = matches!(
-        effective_state(file),
-        UploadFileState::Queued | UploadFileState::Sending
+    let state = effective_state(file);
+    let can_control = matches!(
+        state,
+        UploadFileState::Queued
+            | UploadFileState::Sending
+            | UploadFileState::Pausing
+            | UploadFileState::Paused
     );
+    let is_paused = state == UploadFileState::Paused;
+    let pausing = detail.pausing || state == UploadFileState::Pausing;
+    let action_label = match (is_paused, pausing) {
+        (true, true) => "Resuming...",
+        (false, true) => "Pausing...",
+        (true, false) => "Resume upload",
+        (false, false) => "Pause upload",
+    };
+    let action_icon = if is_paused {
+        widgets::icon::PLAY
+    } else {
+        widgets::icon::STOP
+    };
+    // The name has the whole width; the buttons share the row below it.
+    ui.add(
+        Label::new(
+            RichText::new(&file.name)
+                .font(widgets::semibold(18.0))
+                .color(tones.text),
+        )
+        .truncate(),
+    )
+    .on_hover_text(file.name.as_str());
+    let cancel_label = if detail.canceling {
+        "Cancelling..."
+    } else {
+        "Cancel upload"
+    };
     ui.horizontal(|ui| {
-        let reserve = if can_cancel {
-            cancel_width(ui, "Cancel upload") + theme::space::L
+        let reserve = if can_control {
+            cancel_width(ui, cancel_label)
+                + ui.spacing().item_spacing.x
+                + action_button_width(ui, action_icon, action_label)
+                + theme::space::L
         } else {
             0.0
         };
         ui.vertical(|ui| {
             ui.set_max_width((ui.available_width() - reserve).max(0.0));
-            ui.add(
-                Label::new(
-                    RichText::new(&file.name)
-                        .font(widgets::semibold(18.0))
-                        .color(tones.text),
-                )
-                .truncate(),
-            )
-            .on_hover_text(file.name.as_str());
             let size = size_text(file.size);
             let line = match (effective_state(file), state_timer(file, detail.now_ms)) {
                 (UploadFileState::Confirmed, _) | (_, None) => size,
@@ -1875,9 +2036,9 @@ fn detail_header(
             };
             widgets::muted(ui, line);
         });
-        if can_cancel {
+        if can_control {
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if cancel_button(ui, tones, !detail.canceling).clicked()
+                if cancel_button(ui, tones, cancel_label, !detail.canceling).clicked()
                     && let Some((drive, node)) = detail.key.clone()
                 {
                     actions.push(Action::CancelUploadExact {
@@ -1887,9 +2048,48 @@ fn detail_header(
                         publication_id: file.publication_id,
                     });
                 }
+                if upload_action_button(ui, Kind::Secondary, action_icon, action_label, !pausing)
+                    .clicked()
+                    && let Some((drive, node)) = detail.key.clone()
+                {
+                    actions.push(Action::SetUploadPaused {
+                        drive,
+                        node,
+                        path: file.path.clone(),
+                        publication_id: file.publication_id,
+                        paused: !is_paused,
+                    });
+                }
             });
         }
     });
+}
+
+fn action_button_width(ui: &Ui, icon: &str, label: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text =
+        ui.painter()
+            .layout_no_wrap(tr(label).into_owned(), font.clone(), Color32::PLACEHOLDER);
+    let glyph = ui.painter().layout_no_wrap(
+        icon.to_owned(),
+        widgets::icon_font(font.size + 1.0),
+        Color32::PLACEHOLDER,
+    );
+    2.0 * ui.spacing().button_padding.x + glyph.size().x + theme::space::S + text.size().x
+}
+
+fn upload_action_button(
+    ui: &mut Ui,
+    kind: Kind,
+    icon: &str,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = CANCEL_HEIGHT;
+        widgets::button(ui, kind, Some(icon), label, enabled)
+    })
+    .inner
 }
 
 /// (icon width, label width) of the cancel button's content.
@@ -1920,8 +2120,8 @@ fn cancel_width(ui: &Ui, label: &str) -> f32 {
 }
 
 /// The 44 px cancel button of the details panel.
-fn cancel_button(ui: &mut Ui, tones: &Tones, enabled: bool) -> egui::Response {
-    let label = tr("Cancel upload").into_owned();
+fn cancel_button(ui: &mut Ui, tones: &Tones, label: &str, enabled: bool) -> egui::Response {
+    let label = tr(label).into_owned();
     let (icon_width, _) = cancel_metrics(ui, &label);
     let width = cancel_width(ui, &label);
     let sense = if enabled {

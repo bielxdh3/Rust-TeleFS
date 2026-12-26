@@ -1,5 +1,66 @@
 # Changelog
 
+## 1.2.0
+
+- A file still being created, copied or discarded is no longer synced to other PCs as empty, and another program closing it mid-copy no longer starts its upload.
+- Cancelling an upload now asks first, because it removes the file from the drive.
+- More screens and error messages are translated into Portuguese, with decimal commas, and the window holds up better at its smallest size.
+- A file still being copied when TeleFS closed or the drive was force-unmounted is not uploaded as complete: what is saved on disk is held for your decision, and what was only in the memory buffer is lost and must be copied again.
+- Sync-log batches are serialized per volume, and read cursors never move backwards.
+- A refused unmount no longer stops a mounted drive from syncing.
+- A drive left partly unmounted says that syncing, backups and folder mirroring are stopped, and offers to unmount it again.
+- While a drive is partly unmounted, the window keeps its upload counts current and says when everything has been uploaded.
+- Sync keeps running while small files are sent in groups, without saving false conflict copies.
+- Disabling sync stops queued passes before they read and active passes before they publish.
+- Turning sync off, unmounting or signing out now prevents later sync messages from being sent.
+- Snapshot heads are accepted on synced drives only when their catalog is tied to a validated sync-log position.
+- Pause and resume one upload or all of them; a paused upload stays paused after a restart, keeps the parts already confirmed and lets a large part that is already being sent finish.
+- Cancelling an upload remains available while a large in-flight part finishes pausing.
+- Upload pause and resume controls return to the correct state after reconnecting.
+- Back up the file list once a day at a set time.
+- Limit the read cache by age as well as size, or set no size limit.
+- Files copied inside a drive reuse the parts already on Telegram instead of uploading them again.
+- Check for updates from the app; the downloaded installer is verified before it is offered.
+- Keep a drive in step between your PCs: off by default, switched on per drive.
+- Sync reports when remote changes could not be checked instead of showing the drive as up to date.
+- Live sync recovers a published record after a crash; long chat listings resume where they stopped.
+- Uploads continue while drive sync reads remote history.
+- Group small files into one upload (experimental, off by default).
+- Cancelling a copy returns sooner: large files start uploading before the write buffer fills.
+- The upload speed chart has a text description for screen readers.
+- Signing out and shutting down cancel stalled authentication requests.
+- Folder mirroring creates a separate folder when a channel name matches an existing folder.
+- Concurrent upload writers recheck stale plans before sending parts, so completed parts are not resent.
+- A damaged preview cache is read again from Telegram instead of being served.
+- Sync conflict copies of very long names stay openable.
+- Unmounting stops a grouped upload in progress; it is reconciled on the next run.
+- Drive sync no longer confirms changes it has not read yet.
+- Truncating a file while it is being written no longer risks a crash.
+- Very long conflict names no longer stall sync, changing the write buffer size cannot crash a write, and the thumbnail index no longer grows with old versions.
+- A file imported or created on a new PC before its first sync is kept.
+- Concurrent thumbnail loading stays within the cache limit.
+- Shutting down during a new PC's first sync no longer puts its local files at risk.
+- A thumbnail that fails to save leaves no temporary file behind.
+- A file renamed on another PC after you deleted it comes back readable, or stays deleted if its content is gone.
+- A change from another PC that cannot be applied no longer stops sync.
+
+## 1.1.0
+
+- Imported Telegram chats and mapped folder channels appear as read-only folders that stay up to date.
+- Choose the size a drive reports to Windows; used space now reflects the files stored.
+- Thumbnails and program icons can be cached in the background, with a size limit per drive; off until you turn it on.
+- Clearer backup screen: friendly frequency choices, the time of the last backup and the folder destinations.
+- Listings and lookups no longer wait behind a large upload queue.
+- Uploads wait as long as Telegram asks after a FloodWait, and downloads copy less data in memory.
+- Optionally mirror new top-level folders and new private channels.
+- Copying a file into a folder with its own channel forwards it there instead of uploading it again.
+
+## 1.0.2
+
+- Startup no longer hangs when Telegram does not answer: the app connects to the agent right away and shows the connection state.
+- The upload screen now shows queued and in-flight parts.
+- Many small files upload in parallel instead of two at a time.
+
 ## 1.0.1
 
 - Slow upload connections no longer hold back a file: stuck parts are re-sent on another connection.

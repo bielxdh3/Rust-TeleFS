@@ -338,6 +338,9 @@ const LISTING_TOO_SLOW: &str = "listing the files took too long";
 /// every one of them was a file in the chat. Each gets its own filtered walk, merged by message.
 const LISTING_FILTERS: usize = 6;
 
+/// How long a sign-out waits for Telegram before wiping the local session regardless.
+const LOG_OUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
 fn listing_filter(index: usize) -> tl::enums::MessagesFilter {
     use tl::enums::MessagesFilter as F;
     match index {
@@ -398,6 +401,7 @@ where
     }
 }
 
+#[cfg(test)]
 /// One filtered walk through the history, newest first.
 struct Walk {
     documents: Vec<ChatDocument>,
@@ -405,35 +409,53 @@ struct Walk {
     cut: Option<TgError>,
 }
 
+#[cfg(test)]
 async fn collect_document_pages<F, Fut>(
     limit: usize,
     page_size: usize,
     deadline: tokio::time::Instant,
-    mut fetch: F,
+    fetch: F,
 ) -> TgResult<Walk>
 where
     F: FnMut(i32, usize) -> Fut,
     Fut: std::future::Future<Output = TgResult<DocumentPage>>,
 {
-    let mut documents = Vec::new();
+    let (mut offset_id, mut documents) = (0, Vec::new());
+    let cut = walk_pages(
+        limit,
+        page_size,
+        deadline,
+        &mut offset_id,
+        &mut documents,
+        fetch,
+    )
+    .await?;
+    Ok(Walk { documents, cut })
+}
+
+/// Walk on from `offset_id`, adding to `documents`; both are up to date after every page, so
+/// an interrupted walk can go on. Returns why it stopped before the history ended, if it did.
+async fn walk_pages<F, Fut>(
+    limit: usize,
+    page_size: usize,
+    deadline: tokio::time::Instant,
+    offset_id: &mut i32,
+    documents: &mut Vec<ChatDocument>,
+    mut fetch: F,
+) -> TgResult<Option<TgError>>
+where
+    F: FnMut(i32, usize) -> Fut,
+    Fut: std::future::Future<Output = TgResult<DocumentPage>>,
+{
     if limit == 0 {
-        return Ok(Walk {
-            documents,
-            cut: None,
-        });
+        return Ok(None);
     }
     let page_size = page_size.max(1);
-    let mut offset_id = 0;
     while documents.len() < limit {
         let (mut page, message_count, last_message_id) =
-            match fetch_waiting_out_floods(&mut fetch, offset_id, page_size, deadline).await {
+            match fetch_waiting_out_floods(&mut fetch, *offset_id, page_size, deadline).await {
                 Ok(page) => page,
-                Err(e) if ends_listing_early(&e) => {
-                    return Ok(Walk {
-                        documents,
-                        cut: Some(e),
-                    });
-                }
+                Err(e) if ends_listing_early(&e) => return Ok(Some(e)),
                 Err(e) => return Err(e),
             };
         documents.append(&mut page);
@@ -449,20 +471,50 @@ where
         let Some(next_offset) = last_message_id else {
             break;
         };
-        if offset_id != 0 && next_offset >= offset_id {
+        if *offset_id != 0 && next_offset >= *offset_id {
             break;
         }
-        offset_id = next_offset;
+        *offset_id = next_offset;
     }
-    Ok(Walk {
-        documents,
-        cut: None,
-    })
+    Ok(None)
 }
 
+type ListingsInProgress =
+    std::sync::Mutex<HashMap<(i64, usize), Arc<tokio::sync::Mutex<ListingProgress>>>>;
+
+/// How far a listing that ran out of time got, so that the next one goes on from there.
+#[derive(Default)]
+struct ListingProgress {
+    /// The filter being walked, its place in the history and what it found so far.
+    filter: usize,
+    offset_id: i32,
+    walking: Vec<ChatDocument>,
+    /// What the filters already walked to their end found.
+    merged: std::collections::BTreeMap<i32, ChatDocument>,
+}
+
+#[cfg(test)]
 /// Walks every filter, then merges the results by message (newest first, once each). `limit`
 /// caps each walk and the merged list.
 async fn collect_listing<F, Fut>(
+    limit: usize,
+    page_size: usize,
+    filters: usize,
+    deadline: tokio::time::Instant,
+    fetch: F,
+) -> TgResult<ChatListing>
+where
+    F: FnMut(usize, i32, usize) -> Fut,
+    Fut: std::future::Future<Output = TgResult<DocumentPage>>,
+{
+    let mut progress = ListingProgress::default();
+    resume_listing(&mut progress, limit, page_size, filters, deadline, fetch).await
+}
+
+/// [`collect_listing`] that keeps its place in `progress` when it is cut short, and clears it
+/// once the whole history is listed.
+async fn resume_listing<F, Fut>(
+    progress: &mut ListingProgress,
     limit: usize,
     page_size: usize,
     filters: usize,
@@ -473,29 +525,49 @@ where
     F: FnMut(usize, i32, usize) -> Fut,
     Fut: std::future::Future<Output = TgResult<DocumentPage>>,
 {
-    let mut merged = std::collections::BTreeMap::new();
     let mut cut = None;
-    for filter in 0..filters {
-        let walk = collect_document_pages(limit, page_size, deadline, |offset_id, size| {
-            fetch(filter, offset_id, size)
-        })
+    while cut.is_none() && progress.filter < filters {
+        let filter = progress.filter;
+        cut = walk_pages(
+            limit,
+            page_size,
+            deadline,
+            &mut progress.offset_id,
+            &mut progress.walking,
+            |offset_id, size| fetch(filter, offset_id, size),
+        )
         .await?;
-        for document in walk.documents {
-            merged.entry(document.message_id).or_insert(document);
-        }
-        if walk.cut.is_some() {
-            cut = walk.cut;
-            break;
+        if cut.is_none() {
+            for document in progress.walking.drain(..) {
+                progress
+                    .merged
+                    .entry(document.message_id)
+                    .or_insert(document);
+            }
+            progress.filter += 1;
+            progress.offset_id = 0;
         }
     }
     let truncated = cut.is_some();
+    let mut merged = if truncated {
+        let mut found = progress.merged.clone();
+        for document in &progress.walking {
+            found
+                .entry(document.message_id)
+                .or_insert_with(|| document.clone());
+        }
+        found
+    } else {
+        std::mem::take(progress).merged
+    };
     if let Some(e) = cut {
         if merged.is_empty() {
             return Err(e);
         }
         tracing::warn!("listing files stopped early: {e}");
     }
-    let mut documents: Vec<ChatDocument> = merged.into_values().rev().collect();
+    let mut documents: Vec<ChatDocument> =
+        std::mem::take(&mut merged).into_values().rev().collect();
     documents.truncate(limit);
     Ok(ChatListing {
         documents,
@@ -750,6 +822,8 @@ pub struct GrammersTransport {
     upload_slots: Arc<tokio::sync::Semaphore>,
     /// One extra serialized chunk copy across the transport at most.
     hedge_slots: Arc<tokio::sync::Semaphore>,
+    /// Listings cut short, by dialog and limit: the next call for one goes on from there.
+    listings: ListingsInProgress,
     /// Which upload senders are parked after a flood wait or a connection error.
     lanes: crate::lanes::LaneBoard,
     upload_control: crate::lanes::UploadController,
@@ -790,6 +864,7 @@ impl GrammersTransport {
                 crate::lanes::MAX_UPLOAD_CHUNKS_IN_FLIGHT,
             )),
             hedge_slots: Arc::new(tokio::sync::Semaphore::new(1)),
+            listings: Default::default(),
             lanes: crate::lanes::LaneBoard::new(UPLOAD_SENDERS),
             upload_control: crate::lanes::UploadController::default(),
             upload_control_update: Mutex::new(()),
@@ -1285,7 +1360,11 @@ impl Transport for GrammersTransport {
         self.session.retire();
         // the upload senders' key dies with the sign-out: they must not linger on it
         self.stop_upload_lanes();
-        let r = self.client().sign_out().await.map_err(map_err).map(|_| ());
+        // bounded: shutdown waits for the sign-out, and a server may never answer
+        let r = match tokio::time::timeout(LOG_OUT_DEADLINE, self.client().sign_out()).await {
+            Ok(answer) => answer.map_err(map_err).map(|_| ()),
+            Err(_) => Err(TgError::Io("no answer to the sign-out in time".into())),
+        };
         // after the request, which still needs the home DC and its key. The local session goes even
         // when the server could not be told (offline): a session that kept the key could be stored
         // again at shutdown.
@@ -1343,6 +1422,53 @@ impl Transport for GrammersTransport {
                 _ => None,
             })
             .ok_or_else(|| other("createChannel returned no channel"))
+    }
+
+    async fn private_channels(&self) -> TgResult<Vec<DialogInfo>> {
+        let client = self.client();
+        let mut dialogs = client.iter_dialogs();
+        let mut out = Vec::new();
+        while let Some(d) = dialogs.next().await.map_err(map_err)? {
+            if let grammers_client::peer::Peer::Channel(ch) = d.peer()
+                && ch.raw.creator
+                && ch.raw.broadcast
+                && ch.raw.username.is_none()
+                && let Some(access_hash) = ch.raw.access_hash
+                && let Some(id) = d.peer_id().bot_api_dialog_id()
+            {
+                out.push(DialogInfo {
+                    id,
+                    title: d.peer().name().unwrap_or_default().to_owned(),
+                    kind: DialogKind::Channel,
+                    channel: Some(ChannelRef {
+                        id: ch.raw.id,
+                        access_hash,
+                    }),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn channel_about(&self, channel: ChannelRef) -> TgResult<String> {
+        let full = self
+            .client()
+            .invoke(&tl::functions::channels::GetFullChannel {
+                channel: input_channel(channel),
+            })
+            .await
+            .map_err(map_err)?;
+        let tl::enums::messages::ChatFull::Full(full) = full;
+        Ok(match full.full_chat {
+            tl::enums::ChatFull::ChannelFull(f) => f.about,
+            _ => String::new(),
+        })
+    }
+
+    fn dialog_id(&self, channel: ChannelRef) -> i64 {
+        PeerId::channel(channel.id)
+            .and_then(|id| id.bot_api_dialog_id())
+            .unwrap_or(channel.id)
     }
 
     async fn owned_channels(&self) -> TgResult<Vec<ChannelInfo>> {
@@ -1471,7 +1597,19 @@ impl Transport for GrammersTransport {
                 break with_access(resolved)?;
             }
         };
-        collect_listing(
+        let kept = self
+            .listings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((dialog, limit))
+            .or_default()
+            .clone();
+        // a second listing of the same chat meanwhile starts from the newest, on its own
+        let mut own = ListingProgress::default();
+        let mut shared = kept.try_lock().ok();
+        let progress = shared.as_deref_mut().unwrap_or(&mut own);
+        resume_listing(
+            progress,
             limit,
             DOCUMENT_PAGE_SIZE,
             LISTING_FILTERS,
@@ -1501,6 +1639,8 @@ impl Transport for GrammersTransport {
                             message_id: message.id(),
                             name,
                             size: document.size().unwrap_or_default() as u64,
+                            mime_type: document.mime_type().map(str::to_owned),
+                            telefs_owned: crate::storage::is_telefs_caption(message.text()),
                         });
                     }
                 }
@@ -1531,6 +1671,63 @@ impl Transport for GrammersTransport {
         Ok(())
     }
 
+    async fn forward_document(
+        &self,
+        from: ChannelRef,
+        message: i32,
+        to: ChannelRef,
+        random_id: i64,
+    ) -> TgResult<Option<i32>> {
+        let updates = self
+            .client()
+            .invoke(&tl::functions::messages::ForwardMessages {
+                silent: true,
+                background: false,
+                with_my_score: false,
+                drop_author: true,
+                drop_media_captions: false,
+                noforwards: false,
+                allow_paid_floodskip: false,
+                from_ephemeral: false,
+                from_peer: input_peer(from),
+                id: vec![message],
+                random_id: vec![random_id],
+                to_peer: input_peer(to),
+                top_msg_id: None,
+                reply_to: None,
+                schedule_date: None,
+                schedule_repeat_period: None,
+                send_as: None,
+                quick_reply_shortcut: None,
+                effect: None,
+                video_timestamp: None,
+                allow_paid_stars: None,
+                suggested_post: None,
+            })
+            .await
+            .map_err(map_err)?;
+        let updates = match updates {
+            tl::enums::Updates::Updates(u) => u.updates,
+            tl::enums::Updates::Combined(u) => u.updates,
+            _ => vec![],
+        };
+        Ok(updates.into_iter().find_map(|update| match update {
+            tl::enums::Update::MessageId(sent) if sent.random_id == random_id => Some(sent.id),
+            _ => None,
+        }))
+    }
+
+    async fn set_title(&self, channel: ChannelRef, title: &str) -> TgResult<()> {
+        self.client()
+            .invoke(&tl::functions::channels::EditTitle {
+                channel: input_channel(channel),
+                title: title.to_owned(),
+            })
+            .await
+            .map_err(map_err)?;
+        Ok(())
+    }
+
     async fn save_file_part(
         &self,
         file_id: i64,
@@ -1553,7 +1750,6 @@ impl Transport for GrammersTransport {
     ) -> TgResult<()> {
         // A throttled or failing upload sender is parked, concurrency is cut, and this chunk is
         // retried on the next free connection. The main connection's errors reach the caller.
-        let mut started = crate::lanes::now();
         let ok = loop {
             // A flood wait pauses every connection: until it is over nothing is sent, and the
             // caller gets the wait that remains.
@@ -1569,6 +1765,8 @@ impl Transport for GrammersTransport {
                 .await;
             let _probe = probe;
             let (lane, client) = self.upload_client(planned);
+            // after the wait for a connection: queue time is not transfer time
+            let started = crate::lanes::now();
             let chunk = UploadChunk {
                 file_id,
                 part,
@@ -1645,7 +1843,6 @@ impl Transport for GrammersTransport {
                     if let Some(error) = upload_error_to_return(rebuild_error, terminal, flood) {
                         return Err(error);
                     }
-                    started = crate::lanes::now();
                 }
             }
         };
@@ -1781,6 +1978,35 @@ impl Transport for GrammersTransport {
         Ok(messages_of(r).into_iter().find_map(message_from))
     }
 
+    async fn get_dialog_message(&self, dialog: i64, id: i32) -> TgResult<Option<Message>> {
+        let peer_id = PeerId::from_bot_api_dialog_id(dialog)
+            .ok_or_else(|| other("invalid selected dialog"))?;
+        let client = self.client();
+        let mut dialogs = client.iter_dialogs();
+        let peer = loop {
+            let Some(entry) = dialogs.next().await.map_err(map_err)? else {
+                return Err(no_access());
+            };
+            if entry.peer_id() == peer_id {
+                break entry
+                    .peer()
+                    .to_ref()
+                    .await
+                    .map_err(|e| other(&e.to_string()))?
+                    .ok_or_else(no_access)?;
+            }
+        };
+        let messages = client
+            .get_messages_by_id(peer, &[id])
+            .await
+            .map_err(map_err)?;
+        Ok(messages
+            .into_iter()
+            .next()
+            .flatten()
+            .and_then(|message| message_from(message.raw)))
+    }
+
     async fn find_document_by_marker(
         &self,
         channel: ChannelRef,
@@ -1818,6 +2044,44 @@ impl Transport for GrammersTransport {
                         .any(|word| word == marker)
             })
             .collect())
+    }
+
+    async fn history_after(&self, channel: ChannelRef, after: i32) -> TgResult<Vec<Message>> {
+        let mut found = Vec::new();
+        // pages go newest to oldest; 0 starts at the newest
+        let mut offset_id = 0;
+        loop {
+            let r = self
+                .client()
+                .invoke(&tl::functions::messages::GetHistory {
+                    peer: input_peer(channel),
+                    offset_id,
+                    offset_date: 0,
+                    add_offset: 0,
+                    limit: 100,
+                    max_id: 0,
+                    min_id: after,
+                    hash: 0,
+                })
+                .await
+                .map_err(map_err)?;
+            let page = messages_of(r);
+            let oldest = page
+                .iter()
+                .map(|message| match message {
+                    tl::enums::Message::Empty(m) => m.id,
+                    tl::enums::Message::Message(m) => m.id,
+                    tl::enums::Message::Service(m) => m.id,
+                })
+                .min();
+            found.extend(page.into_iter().filter_map(message_from));
+            match oldest {
+                Some(id) if id > after + 1 && (offset_id == 0 || id < offset_id) => offset_id = id,
+                _ => break,
+            }
+        }
+        found.sort_by_key(|message| message.id);
+        Ok(found)
     }
 
     async fn delete_messages(&self, channel: ChannelRef, ids: &[i32]) -> TgResult<()> {
@@ -1904,6 +2168,23 @@ impl Transport for GrammersTransport {
         offset: u64,
         limit: u32,
     ) -> TgResult<Vec<u8>> {
+        let mut output = vec![0; limit as usize];
+        let copied = self
+            .get_file_into(doc, dc, offset, limit, 0, &mut output)
+            .await?;
+        output.truncate(copied);
+        Ok(output)
+    }
+
+    async fn get_file_into(
+        &self,
+        doc: &DocRef,
+        dc: Option<i32>,
+        offset: u64,
+        limit: u32,
+        skip: usize,
+        output: &mut [u8],
+    ) -> TgResult<usize> {
         let req = tl::functions::upload::GetFile {
             precise: false,
             cdn_supported: false, // a CDN redirect is only possible when we opt in
@@ -1923,7 +2204,12 @@ impl Transport for GrammersTransport {
             .await
             .map_err(map_err)?
         {
-            tl::enums::upload::File::File(f) => Ok(f.bytes),
+            tl::enums::upload::File::File(f) => {
+                let start = skip.min(f.bytes.len());
+                let copied = output.len().min(f.bytes.len() - start);
+                output[..copied].copy_from_slice(&f.bytes[start..start + copied]);
+                Ok(copied)
+            }
             tl::enums::upload::File::CdnRedirect(_) => Err(other("unexpected CDN redirect")),
         }
     }
@@ -2006,6 +2292,8 @@ mod tests {
                         message_id: message_id as i32,
                         name: format!("doc-{message_id}"),
                         size: 1,
+                        mime_type: None,
+                        telefs_owned: false,
                     })
                     .collect()
             } else {
@@ -2013,6 +2301,8 @@ mod tests {
                     message_id: 0,
                     name: "doc-2001".into(),
                     size: 1,
+                    mime_type: None,
+                    telefs_owned: false,
                 }]
             };
             let count = page.len();
@@ -2031,6 +2321,8 @@ mod tests {
             message_id: id,
             name: format!("doc-{id}"),
             size: 1,
+            mime_type: None,
+            telefs_owned: false,
         }
     }
 
@@ -2102,6 +2394,76 @@ mod tests {
         assert_eq!(walk.documents.len(), 1);
         assert!(walk.cut.is_none());
         assert!(started.elapsed() >= std::time::Duration::from_secs(90));
+    }
+
+    /// A history too long for one deadline is listed over several calls, each going on where
+    /// the one before stopped.
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_cut_by_the_deadline_goes_on_from_there_next_time() {
+        // two filters of 500 files, ids newest first; Telegram asks for a ten-minute wait after
+        // every third page
+        let asked = std::sync::Mutex::new(Vec::new());
+        let fetch = |filter: usize, offset: i32, size: usize| {
+            let calls = {
+                let mut asked = asked.lock().unwrap();
+                asked.push((filter, offset));
+                asked.len()
+            };
+            async move {
+                if calls % 3 == 0 {
+                    return Err(TgError::Rpc {
+                        code: 420,
+                        name: "FLOOD_WAIT".into(),
+                        value: Some(600),
+                    });
+                }
+                let top = if offset == 0 {
+                    500
+                } else {
+                    (offset - 1) % 1000
+                };
+                let base = filter as i32 * 1000;
+                let ids: Vec<i32> = (1..=top).rev().take(size).map(|i| base + i).collect();
+                let documents = ids
+                    .iter()
+                    .map(|&id| ChatDocument {
+                        message_id: id,
+                        name: format!("{id}"),
+                        size: 1,
+                        mime_type: None,
+                        telefs_owned: false,
+                    })
+                    .collect();
+                Ok((documents, ids.len(), ids.last().copied()))
+            }
+        };
+        let mut progress = ListingProgress::default();
+        let mut listing = ChatListing {
+            documents: Vec::new(),
+            truncated: true,
+        };
+        for _ in 0..12 {
+            let deadline = tokio::time::Instant::now() + LISTING_DEADLINE;
+            listing = resume_listing(&mut progress, usize::MAX, 100, 2, deadline, &fetch)
+                .await
+                .unwrap();
+            if !listing.truncated {
+                break;
+            }
+        }
+        assert!(!listing.truncated, "the history was never listed whole");
+        assert_eq!(listing.documents.len(), 1000);
+        let asked = asked.into_inner().unwrap();
+        let answered: Vec<_> = asked
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (i + 1) % 3 != 0)
+            .map(|(_, a)| a)
+            .collect();
+        let mut distinct = answered.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), answered.len(), "a page was fetched twice");
     }
 
     #[tokio::test(start_paused = true)]
@@ -2376,6 +2738,30 @@ mod tests {
         assert!(
             t.uploaders.lock().unwrap().is_none(),
             "the upload senders outlived the sign-out"
+        );
+        t.disconnect();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_sign_out_the_server_never_answers_gives_up_and_wipes_the_session() {
+        let session = Arc::new(MemSession::default());
+        with_home_key(&session, 1);
+        let (addr, _connections) = black_hole();
+        {
+            let mut d = session.data();
+            let home = d.home_dc;
+            let option = d.dc_options.get_mut(&home).expect("home DC address");
+            option.ipv4 = addr;
+            option.ipv6 = "[::1]:9".parse().unwrap();
+        }
+        let t = GrammersTransport::start(1, session.clone(), Arc::new(MemorySecretStore::new()));
+        let r = tokio::time::timeout(std::time::Duration::from_secs(600), t.log_out())
+            .await
+            .expect("a sign-out nobody answers must give up");
+        assert!(r.is_err(), "the server never answered");
+        assert!(
+            upload_session(&session).is_none(),
+            "the session kept its key"
         );
         t.disconnect();
     }

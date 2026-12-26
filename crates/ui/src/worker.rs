@@ -16,7 +16,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use telefs_ipc::conn::{Client, ClientError};
-use telefs_ipc::protocol::{RequestBody, ResponseBody};
+use telefs_ipc::protocol::{RequestBody, ResponseBody, UPDATE_CHECK_BUDGET, UPDATE_PREPARE_BUDGET};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
@@ -31,12 +31,22 @@ const POOL: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(not(test))]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-/// Listing a chat's files walks its whole history and sits out FLOOD_WAIT, so it gets longer.
+/// For work that waits on Telegram: listing chats or a chat's files sits out FLOOD_WAIT (the agent
+/// stops at eight minutes), and catalog transfers take as long as the connection needs.
 const LISTING_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 fn request_timeout(body: &RequestBody) -> Duration {
     match body {
-        RequestBody::ListImportedChatDocuments { .. } => LISTING_TIMEOUT,
+        RequestBody::ListImportedChatDocuments { .. }
+        | RequestBody::ListAvailableChats
+        | RequestBody::ImportChat { .. }
+        | RequestBody::SetFolderChannel { .. }
+        | RequestBody::AddDrive(_)
+        | RequestBody::Mount { .. }
+        | RequestBody::SnapshotNow { .. }
+        | RequestBody::RestoreCatalog { .. } => LISTING_TIMEOUT,
+        RequestBody::CheckForUpdates => UPDATE_CHECK_BUDGET + Duration::from_secs(30),
+        RequestBody::PrepareUpdate { .. } => UPDATE_PREPARE_BUDGET + Duration::from_secs(30),
         _ => REQUEST_TIMEOUT,
     }
 }
@@ -198,6 +208,9 @@ async fn cancel_requests(requests: &mut JoinSet<()>) {
 /// "agent not running" case; the raw Windows text ("The system cannot find the file specified.
 /// (os error 2)") is localised and meaningless to them.
 fn describe_connect_error(error: &io::Error) -> String {
+    if error.raw_os_error() == Some(231) {
+        return "The TeleFS agent is starting. This window will connect automatically.".to_owned();
+    }
     match error.kind() {
         io::ErrorKind::NotFound => "The TeleFS agent is not running.".to_owned(),
         _ => error.to_string(),
@@ -328,7 +341,8 @@ mod tests {
     use std::time::Instant;
     use telefs_ipc::conn::serve_connection;
     use telefs_ipc::protocol::{
-        AuthInfo, ErrorCode, Event, PROTOCOL_VERSION, Response, Secret, ServerFrame,
+        AddDrive, AuthInfo, DriveOptions, ErrorCode, Event, PROTOCOL_VERSION, Response, Secret,
+        ServerFrame,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -535,12 +549,12 @@ mod tests {
     #[test]
     fn a_request_times_out_if_the_agent_accepts_but_never_answers() {
         let mut agent = FakeAgent::demo();
-        agent.mount_delay = Duration::from_secs(30);
+        agent.unmount_delay = Duration::from_secs(30);
         let mut b = spawn(Duplex::new(agent, 0));
         wait_for(&mut b, |messages| messages.contains(&Incoming::Connected));
         b.send(
             31,
-            RequestBody::Mount {
+            RequestBody::Unmount {
                 drive: "archive".into(),
             },
         );
@@ -550,6 +564,28 @@ mod tests {
             reply_of(&got, 31),
             Some(Err(ReplyError::Transport(message))) if message.contains("timed out")
         ));
+    }
+
+    #[test]
+    fn mounting_may_take_longer_than_an_ordinary_request() {
+        // a first mount downloads the catalog snapshot
+        let mut agent = FakeAgent::demo();
+        agent.mount_delay = REQUEST_TIMEOUT + Duration::from_secs(1);
+        let mut b = spawn(Duplex::new(agent, 0));
+        wait_for(&mut b, |messages| messages.contains(&Incoming::Connected));
+        b.send(
+            36,
+            RequestBody::Mount {
+                drive: "archive".into(),
+            },
+        );
+
+        let got = wait_for(&mut b, |messages| reply_of(messages, 36).is_some());
+        assert!(
+            !matches!(reply_of(&got, 36), Some(Err(ReplyError::Transport(_)))),
+            "{:?}",
+            reply_of(&got, 36)
+        );
     }
 
     #[test]
@@ -574,6 +610,88 @@ mod tests {
             "{:?}",
             reply_of(&got, 32)
         );
+    }
+
+    #[test]
+    fn preparing_an_update_may_take_longer_than_an_ordinary_request() {
+        let mut agent = FakeAgent::demo();
+        agent.update_delay = REQUEST_TIMEOUT + Duration::from_secs(1);
+        let mut b = spawn(Duplex::new(agent, 0));
+        wait_for(&mut b, |messages| messages.contains(&Incoming::Connected));
+        b.send(
+            33,
+            RequestBody::PrepareUpdate {
+                version: "9.9.9".into(),
+            },
+        );
+
+        let got = wait_for(&mut b, |messages| reply_of(messages, 33).is_some());
+        assert!(
+            matches!(
+                reply_of(&got, 33),
+                Some(Ok(ResponseBody::UpdatePrepared { .. }))
+            ),
+            "{:?}",
+            reply_of(&got, 33)
+        );
+    }
+
+    #[test]
+    fn update_checks_and_chat_lists_may_take_longer_than_an_ordinary_request() {
+        let mut agent = FakeAgent::demo();
+        agent.update_delay = REQUEST_TIMEOUT + Duration::from_secs(1);
+        agent.listing_delay = REQUEST_TIMEOUT + Duration::from_secs(1);
+        let mut b = spawn(Duplex::new(agent, 0));
+        wait_for(&mut b, |messages| messages.contains(&Incoming::Connected));
+        b.send(34, RequestBody::CheckForUpdates);
+        b.send(35, RequestBody::ListAvailableChats);
+
+        let got = wait_for(&mut b, |messages| {
+            reply_of(messages, 34).is_some() && reply_of(messages, 35).is_some()
+        });
+        assert!(
+            matches!(reply_of(&got, 34), Some(Ok(ResponseBody::UpdateCheck(_)))),
+            "{:?}",
+            reply_of(&got, 34)
+        );
+        assert!(
+            !matches!(reply_of(&got, 35), Some(Err(ReplyError::Transport(_)))),
+            "{:?}",
+            reply_of(&got, 35)
+        );
+    }
+
+    #[test]
+    fn requests_that_wait_on_telegram_outlive_the_ordinary_deadline() {
+        let drive = || "archive".to_owned();
+        for body in [
+            RequestBody::ImportChat { chat_id: -1001 },
+            RequestBody::SetFolderChannel {
+                drive: drive(),
+                folder: "/a".into(),
+                chat_id: None,
+            },
+            RequestBody::SnapshotNow { drive: drive() },
+            RequestBody::RestoreCatalog { drive: drive() },
+            RequestBody::AddDrive(AddDrive {
+                name: "a".into(),
+                channel: None,
+                options: DriveOptions {
+                    mount_point: "X:".into(),
+                    label: "a".into(),
+                    cache_limit: 1,
+                    read_cache: true,
+                    cache_dir: None,
+                    auto_mount: false,
+                    cache_unlimited: false,
+                    cache_retention: Default::default(),
+                    size_bytes: 100 << 40,
+                    preview_limit: 1_000_000_000,
+                },
+            }),
+        ] {
+            assert_eq!(request_timeout(&body), LISTING_TIMEOUT, "{body:?}");
+        }
     }
 
     #[test]
@@ -722,5 +840,14 @@ mod tests {
         );
         let other = io::Error::other("pipe closed");
         assert_eq!(describe_connect_error(&other), "pipe closed");
+    }
+
+    #[test]
+    fn a_busy_agent_pipe_is_explained_as_starting() {
+        let busy = io::Error::from_raw_os_error(231);
+        assert_eq!(
+            describe_connect_error(&busy),
+            "The TeleFS agent is starting. This window will connect automatically."
+        );
     }
 }

@@ -342,6 +342,45 @@ fn the_upload_pool_starts_at_four_and_rising_chunk_batches_grow_to_eight() {
 }
 
 #[test]
+fn waiting_with_nothing_on_the_wire_does_not_lower_the_measured_goodput() {
+    let controller = UploadController::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    for _ in 0..32 {
+        controller.succeeded(512 * 1024, at(0), at(1_000));
+    }
+    assert_eq!(controller.window_limit(), 80);
+
+    // 40 chunks in one second of transfer, split by ten seconds in a queue or a retry pause
+    for _ in 0..20 {
+        controller.succeeded(512 * 1024, at(1_000), at(1_500));
+    }
+    for _ in 0..20 {
+        controller.succeeded(512 * 1024, at(11_500), at(12_000));
+    }
+    assert_eq!(controller.window_limit(), 96, "20 MiB/s beats 16 MiB/s");
+}
+
+#[test]
+fn a_sample_covers_a_fixed_interval_of_transfer_however_fast_chunks_confirm() {
+    let controller = UploadController::default();
+    controller.set_connections(MAX_UPLOAD_CONNECTIONS);
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    for _ in 0..MAX_UPLOAD_CONNECTIONS * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART {
+        controller.succeeded(1 << 20, at(0), at(100));
+    }
+    assert!(
+        controller.take_cap_batch().is_none(),
+        "100 ms is too short to judge"
+    );
+    controller.succeeded(1 << 20, at(100), at(500));
+    let (_, bytes_per_sec) = controller.take_cap_batch().expect("the interval ended");
+    let confirmed = (MAX_UPLOAD_CONNECTIONS * UPLOAD_CHUNKS_IN_FLIGHT_PER_PART + 1) << 20;
+    assert!((bytes_per_sec - confirmed as f64 / 0.5).abs() < 1.0);
+}
+
+#[test]
 fn a_reset_burst_halves_the_pool_to_a_minimum_of_two() {
     let controller = UploadController::default();
     assert_eq!(controller.failed(), Some((4, 2)));
@@ -520,6 +559,7 @@ fn the_pool_does_not_grow_for_a_minute_after_a_reset_burst() {
 }
 
 #[test]
+#[cfg(feature = "grammers")]
 fn uploads_connections_do_not_retry_inside_the_library_so_resets_reach_the_controller() {
     use grammers_mtsender::{InvocationError, RetryContext};
     let params = crate::grammers_impl::upload_connection_params();
@@ -726,7 +766,7 @@ fn a_chunk_that_fell_back_to_the_main_connection_is_handled_as_the_main_connecti
 }
 
 #[test]
-fn slow_lanes_are_hedged_against_the_fast_peer_median_only() {
+fn hedge_deadline_is_four_peer_medians_with_a_five_second_floor() {
     let progress: Vec<_> = (0..8).map(|_| Progress::default()).collect();
     for (lane, sample) in progress.iter().enumerate() {
         sample.answered(if lane == 1 {
@@ -739,13 +779,53 @@ fn slow_lanes_are_hedged_against_the_fast_peer_median_only() {
         slow_lane_hedge_delay(&progress, 1),
         Some(Duration::from_secs(5))
     );
-    assert_eq!(slow_lane_hedge_delay(&progress, 0), None);
+    assert_eq!(
+        slow_lane_hedge_delay(&progress, 0),
+        Some(Duration::from_secs(5)),
+        "the current request can become the tail even after a fast prior answer"
+    );
 
     let uniformly_slow: Vec<_> = (0..8).map(|_| Progress::default()).collect();
     for lane in &uniformly_slow {
         lane.answered(Duration::from_secs(9));
     }
-    assert_eq!(slow_lane_hedge_delay(&uniformly_slow, 1), None);
+    assert_eq!(
+        slow_lane_hedge_delay(&uniformly_slow, 1),
+        Some(Duration::from_secs(36))
+    );
+    assert_eq!(
+        slow_lane_hedge_delay(&progress_for_lanes(), 1),
+        None,
+        "without peer samples there is no deadline to compare with"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_single_slow_tail_chunk_is_hedged_after_the_peer_median_deadline() {
+    let progress: Vec<_> = (0..8).map(|_| Progress::default()).collect();
+    for lane in &progress {
+        lane.answered(Duration::from_secs(10));
+    }
+
+    let delay = slow_lane_hedge_delay(&progress, 0)
+        .expect("the peer RTT should provide a deadline before this request answers");
+    assert_eq!(delay, Duration::from_secs(40));
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(45),
+        first_success_with_optional_hedge(
+            async {
+                tokio::time::sleep(Duration::from_secs(53)).await;
+                Ok::<u32, &'static str>(1)
+            },
+            delay,
+            |_| false,
+            || Some(async { Ok::<u32, &'static str>(2) }),
+        ),
+    )
+    .await;
+
+    assert_eq!(result, Ok(Ok((2, Vec::new()))));
 }
 
 #[tokio::test(start_paused = true)]

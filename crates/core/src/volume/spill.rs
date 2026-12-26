@@ -244,16 +244,19 @@ impl<S: RemoteStorage> Volume<S> {
         }
         // Closed small files can be uploadable only through the queue: they are shorter than a
         // part, so neither the writer's spill window nor the other-file scan above can send them.
+        // Stats read while the file is paused show nothing under way, even if it has been
+        // resumed by the time the pause is checked below, so the pause is noted here too.
+        let mut held = self.inner.queue.is_paused(id)?;
         let mut q = self.inner.queue.stats()?;
         if self.inner.cfg.memory_staging && q.queued > 0 {
             let mut reports = Vec::new();
-            while let Some(report) = self.process_next_cancellable(&self.inner.quiesce).await? {
+            while let Some(batch) = self.process_batch(&self.inner.quiesce).await? {
                 // Return the writer as soon as its retry can fit. Unrelated uploads are
                 // still queued for the uploader.
                 if self.reservation_fits(id, refusal)? {
                     return Ok(());
                 }
-                reports.push(report);
+                reports.extend(batch);
             }
             let mut transient_failure = false;
             for report in reports
@@ -284,7 +287,16 @@ impl<S: RemoteStorage> Volume<S> {
                     Err(self.stopped_waiting(CoreError::Cancelled))
                 };
             }
+            held |= self.inner.queue.is_paused(id)?;
             q = self.inner.queue.stats()?;
+        }
+        self.hook("make_room.paused");
+        // A paused file sends nothing more: its writer waits for the resume.
+        if held || self.inner.queue.is_paused(id)? {
+            tokio::select! {
+                () = self.inner.quiesce.cancelled() => return Err(CoreError::Cancelled),
+                () = tokio::time::sleep(Duration::from_millis(100)) => return Ok(()),
+            }
         }
         // 5. uploads under way (here or elsewhere) will free space, and so will the RAM that
         // another volume holds under the shared budget once its uploads confirm
@@ -396,7 +408,7 @@ impl<S: RemoteStorage> Volume<S> {
         busy: &HashSet<u64>,
         max: usize,
     ) -> Result<Option<PartPlan>> {
-        if max == 0 {
+        if max == 0 || self.inner.queue.is_paused(id)? {
             return Ok(None);
         }
         let (overhead, bs, ps) = self.part_geometry();
@@ -494,6 +506,42 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// For an interactive writer, after it wrote `len` bytes at `offset`: in RAM mode, once the
+    /// buffer is a quarter full, send complete parts as they appear. A writer that only started
+    /// them on reaching a full buffer would wait for a whole part from a standing start, and so
+    /// would a cancelled copy. Never waits: an upload already holding the file sends them.
+    pub async fn start_ready_parts(&self, h: Handle, offset: u64, len: u64) -> Result<()> {
+        let part = self.part_geometry().2.max(1);
+        // only a write that completed a part has anything new to send
+        if !self.inner.cfg.memory_staging
+            || offset / part == (offset + len) / part
+            || self.inner.cache.memory_staging_stats().0 < self.inner.cache.staging_limit() / 4
+        {
+            return Ok(());
+        }
+        let id = self.node_of(h)?;
+        // The end of the file stays local until it is closed: it is what gets read back right
+        // after the copy, and it is queued then anyway.
+        let size = self.file(id)?.size;
+        if size == 0 {
+            return Ok(());
+        }
+        let Some(keep) = self
+            .inner
+            .cache
+            .entry(id)?
+            .map(|e| [(size - 1) / e.res_block])
+        else {
+            return Ok(());
+        };
+        let window = self.spill_window(id);
+        tokio::select! {
+            biased;
+            started = self.top_up_window(id, &keep, &window) => started,
+            () = std::future::ready(()) => Ok(()),
+        }
+    }
+
     /// Start ready parts until the backend's shared chunk window has no more part slots.
     async fn top_up_window(
         &self,
@@ -531,13 +579,18 @@ impl<S: RemoteStorage> Volume<S> {
             state.in_flight.clone()
         };
         let allowed = self.part_starts(busy.len());
+        if self.plan_parts(id, keep, &busy, allowed)?.is_none() {
+            return Ok(());
+        }
+        self.hook("spill.planned");
+        let mut state = lock(&window.state);
+        // Another writer may have finished the plan while this one waited. Re-plan under the
+        // lock that records in-flight parts so completed parts cannot be dispatched again (F02).
+        let busy = state.in_flight.clone();
+        let allowed = self.part_starts(busy.len());
         let Some(plan) = self.plan_parts(id, keep, &busy, allowed)? else {
             return Ok(());
         };
-        self.hook("spill.planned");
-        let mut state = lock(&window.state);
-        // Another writer may have planned this window meanwhile: the room and the parts left
-        // are decided here, under the lock that records what is in flight (F02).
         let mut room = self.part_starts(state.in_flight.len());
         for idx in plan.parts {
             if room == 0 {
@@ -765,15 +818,24 @@ impl<S: RemoteStorage> Volume<S> {
         let reader = reader.watch_range(offset, end);
         let remote_len = len + len.div_ceil(bs) * overhead;
         let permit_started = Instant::now();
-        let _permit = self
-            .inner
-            .uploads
-            .acquire()
-            .await
-            .map_err(|_| CoreError::Cancelled)?;
+        let Some(_permit) = upload_permits(
+            &self.inner.upload_slots,
+            &self.inner.upload_bytes,
+            remote_len,
+            &node_cancel,
+        )
+        .await?
+        else {
+            return Ok(Spilled::Superseded);
+        };
         self.inner
             .write_buffer_stats
             .add_permit_wait(permit_started.elapsed());
+        if node_cancel.is_cancelled() {
+            return Ok(Spilled::Superseded);
+        }
+        // held until the part is recorded, so the file shows "pausing" until it is confirmed
+        let _finishing;
         // an earlier try under this identity may already have been accepted by the remote
         let earlier_try: bool = self.inner.db.with(|c| {
             Ok(c.query_row(
@@ -782,7 +844,44 @@ impl<S: RemoteStorage> Volume<S> {
                 |r| r.get(0),
             )?)
         })?;
-        self.inner.db.tx_durable(|c| {
+        // A copy of a file already on the drive: point at its part instead of sending it.
+        let reused = if !earlier_try && self.has_reuse_candidate(idx, offset, len, bs, overhead)? {
+            let (source, _) = self.part_reader(
+                id,
+                &node,
+                &ent,
+                &rv,
+                &guard,
+                epoch,
+                (offset, len, bs),
+                self.inner.cipher.as_ref().map(|cipher| CryptCtx {
+                    cipher: cipher.clone(),
+                    node: id,
+                    version: target,
+                    part: idx,
+                    upload_id,
+                }),
+            )?;
+            match source.drain() {
+                Ok(h) => self.identical_part(idx, offset, len, bs, overhead, h.content)?,
+                Err(_) if lock(&guard).changed(epoch, offset, end) => {
+                    return Ok(Spilled::Superseded);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
+        let (reused, is_copy) = self.placed_part(&node, upload_id, reused).await?;
+        let (remote, h, place) = if let Some(source) = reused {
+            (source.remote, source.hashes, source.place)
+        } else {
+            let (paused_now, finishing) = self.pause_gate(id, len);
+            _finishing = finishing;
+            if self.inner.queue.is_paused(id)? {
+                return Ok(Spilled::Superseded);
+            }
+            self.inner.db.tx_durable(|c| {
             c.execute(
                 "INSERT INTO upload_attempts(upload_id, publication_id, node, version, idx, offset, len, block_size, overhead, dispatched)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
@@ -801,56 +900,59 @@ impl<S: RemoteStorage> Volume<S> {
             )?;
             Ok(())
         })?;
-        // A deleted or replaced file stops its in-flight part at once; the journal row stays so
-        // a part the remote committed anyway is settled by the reconciliation pass.
-        tracing::info!("starting write-buffer part upload");
-        let put = self.put_part_once(
-            upload_namespace(&self.inner.catalog, &node)?,
-            upload_id,
-            remote_len,
-            reader,
-            earlier_try,
-        );
-        let put = tokio::select! {
-            biased;
-            () = node_cancel.cancelled() => return Ok(Spilled::Superseded),
-            put = put => put,
-        };
-        let remote = match put {
-            Ok(r) => r,
-            Err(e) => {
-                let changed = lock(&guard).changed(epoch, offset, end);
-                if changed {
-                    // Only a put that never took the whole stream (and no earlier try) is
-                    // known not to have been accepted. A lost answer is not a rejection: the
-                    // row stays so the reconciliation pass finds and collects the object.
-                    let sent = hashes.lock().unwrap_or_else(PoisonError::into_inner).read;
-                    if !earlier_try && sent < remote_len {
-                        self.inner.db.tx(|c| {
-                            c.execute(
-                                "DELETE FROM upload_attempts WHERE upload_id = ?1",
-                                [upload_id.as_bytes().as_slice()],
-                            )?;
-                            Ok(())
-                        })?;
+            // A deleted or replaced file stops its in-flight part at once; the journal row stays so
+            // a part the remote committed anyway is settled by the reconciliation pass.
+            tracing::info!("starting write-buffer part upload");
+            let put = self.put_part_once(
+                upload_namespace(&self.inner.catalog, &node)?,
+                upload_id,
+                remote_len,
+                reader,
+                earlier_try,
+            );
+            let put = tokio::select! {
+                biased;
+                () = node_cancel.cancelled() => return Ok(Spilled::Superseded),
+                () = paused_now.cancelled() => return Ok(Spilled::Superseded),
+                put = put => put,
+            };
+            let remote = match put {
+                Ok(r) => r,
+                Err(e) => {
+                    let changed = lock(&guard).changed(epoch, offset, end);
+                    if changed {
+                        // Only a put that never took the whole stream (and no earlier try) is
+                        // known not to have been accepted. A lost answer is not a rejection: the
+                        // row stays so the reconciliation pass finds and collects the object.
+                        let sent = hashes.lock().unwrap_or_else(PoisonError::into_inner).read;
+                        if !earlier_try && sent < remote_len {
+                            self.inner.db.tx(|c| {
+                                c.execute(
+                                    "DELETE FROM upload_attempts WHERE upload_id = ?1",
+                                    [upload_id.as_bytes().as_slice()],
+                                )?;
+                                Ok(())
+                            })?;
+                        }
+                        return Ok(Spilled::Superseded);
                     }
-                    return Ok(Spilled::Superseded);
+                    return Err(e.into());
                 }
-                return Err(e.into());
+            };
+            let h = hashes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if h.read != remote_len {
+                return Err(CoreError::Integrity("the part stream ended early".into()));
             }
+            (remote, h, super::reuse::OWN_PLACE)
         };
-        let h = hashes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if h.read != remote_len {
-            return Err(CoreError::Integrity("the part stream ended early".into()));
-        }
         self.hook("spill.sent");
         // Record the part and, only if nothing changed it meanwhile, forget its blocks'
         // residency in one durable transaction; the bytes go afterwards.
         let st = lock(&guard);
-        let stale = st.changed(epoch, offset, end)
+        let mut stale = st.changed(epoch, offset, end)
             || !self.inner.cache.entry(id)?.is_some_and(|e| e.dirty)
             || self.inner.catalog.get(id).map(|n| n.version).ok() != Some(node.version);
         let size = self.inner.catalog.get(id).map_or(0, |n| n.size);
@@ -861,6 +963,7 @@ impl<S: RemoteStorage> Volume<S> {
             .map_or(self.inner.cfg.block_size, |e| e.res_block.max(1));
         let blocks: Vec<u64> = (offset / r..=(end - 1) / r).collect();
         self.inner.db.tx_durable(|c| {
+            stale = stale || (is_copy && !super::reuse::still_live(c, &remote)?);
             c.execute(
                 "UPDATE parts SET state = 'obsolete', obsolete_at = ?4
                  WHERE node = ?1 AND version = ?2 AND idx = ?3 AND state = 'staged'",
@@ -869,8 +972,8 @@ impl<S: RemoteStorage> Volume<S> {
             let state = if stale { "obsolete" } else { "staged" };
             let at = if stale { next_retention_timestamp_tx(c)? } else { 0 };
             c.execute(
-                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                "INSERT INTO parts(node, version, idx, offset, len, hash, remote_ref, state, block_size, block_hashes, overhead, obsolete_at, content_hash, seal_node, seal_version, ref_offset)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 (
                     id as i64,
                     target as i64,
@@ -884,6 +987,10 @@ impl<S: RemoteStorage> Volume<S> {
                     h.block_bytes(),
                     overhead as i64,
                     at,
+                    h.content.as_slice(),
+                    place.0,
+                    place.1,
+                    place.2,
                 ),
             )?;
             c.execute(

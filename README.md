@@ -1,102 +1,101 @@
 <p align="center">
-  <img src="distribution/icons/telefs.svg" width="128" height="128" alt="TeleFS">
+  <img src="distribution/icons/telefs.svg" width="104" height="104" alt="Rust TeleFS logo">
 </p>
 
 <h1 align="center">Rust TeleFS</h1>
 
 <p align="center">
-  <a href="README.pt-BR.md"><img src="https://img.shields.io/badge/Leia%20em-Portugu%C3%AAs-22E1FF?labelColor=555555" height="36" alt="Leia em Português"></a>
+  <a href="README.pt-BR.md"><img src="https://img.shields.io/badge/Leia%20em-Portugu%C3%AAs-22E1FF?labelColor=555555" height="32" alt="Leia em Português"></a>
 </p>
 
 <p align="center">
-  <b>A Windows drive stored in your Telegram.</b><br>
-  Your files appear in File Explorer as a disk and live in a private channel in your own account.
+  <strong>Your Telegram storage, available as a Windows drive.</strong><br>
+  Browse, copy, and manage files in File Explorer. Each drive uses a private channel in your own Telegram account.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/made%20in-Rust-000000?logo=rust&logoColor=white" height="36" alt="Rust">
-  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D6?logo=windows&logoColor=white" height="36" alt="Windows 10 and 11 x64">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22E1FF" height="36" alt="MIT License"></a>
-  <img src="https://img.shields.io/badge/release-1.0-22E1FF" height="36" alt="Release 1.0">
+  <img src="https://img.shields.io/badge/made%20with-Rust-000000?logo=rust&logoColor=white" height="32" alt="Made with Rust">
+  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D6?logo=windows&logoColor=white" height="32" alt="Windows 10 and 11 x64">
+  <img src="https://img.shields.io/badge/version-1.2.0-22E1FF" height="32" alt="Version 1.2.0">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-22E1FF" height="32" alt="MIT License"></a>
 </p>
 
 ---
 
-## What it is
+## Overview
 
-**Rust TeleFS** mounts your Telegram as a drive in Windows. After logging in, the drive appears in File Explorer and you copy, open, rename and delete files as you would on any disk. Behind the scenes, the data is stored in a private channel in your Telegram account.
+**Rust TeleFS** puts a Telegram-backed drive in Windows File Explorer. Sign in, choose or create a drive, and use familiar file operations while TeleFS uploads and retrieves data in the background.
 
-It is an independent rewrite, written entirely in Rust, including the native interface.
+## Highlights in 1.2.0
 
-## Planned features
+### Keep a drive in step between your PCs
 
-| Feature | What the app does |
-|---|---|
-| **Login** | Sign in with a QR Code or a phone number, with support for two-step verification. |
-| **Drive in File Explorer** | Configurable drive letter, mounted automatically, with the common file operations. |
-| **Private channel** | Data is kept in a private channel that you choose or create. Nothing is public. |
-| **Large files** | Larger files are split into parts, respecting Telegram's limit. |
-| **Local cache** | Configurable folder and maximum size, for faster access. |
-| **Optional encryption** | Content is encrypted and authenticated before it is sent, with the key protected by Windows. |
-| **Synchronization** | Brings only the chosen conversations into the drive and keeps the catalog the same across computers. |
-| **Background agent** | Keeps transfers and the drive working even with the window closed. |
+- Turn on sync for a drive and both PCs see each other's changes. It is off by default and switched on per drive. Turn it on first on the PC that has the files, then on the other one; both need version 1.2.0 or later.
+- A new or changed file reaches the other PC after Telegram confirms its upload.
+- When both PCs change the same file, both versions are kept, and the conflicting copy carries the name of the PC it came from. A change also wins over a deletion, so the edited file stays.
+- The drive card shows changes left to send, conflicting copies to review, and when changes from other PCs could not be checked.
 
-## Why Rust
+### Follow and control uploads
 
-- **Lightweight:** no embedded browser, no Electron, no JavaScript or Node.js runtime.
-- **Native:** the program is compiled for Windows and the interface is drawn in Rust, without a WebView.
-- **Safe:** the Rust compiler eliminates many memory errors. Code that uses `unsafe` is kept to the minimum necessary.
-- **Responsive:** network operations do not run on the interface thread, so File Explorer does not freeze.
+- See queued, uploading, retrying, confirmed, and failed items in the Transfers view.
+- Pause or resume one upload or all uploads. Paused state survives an app restart, confirmed parts are kept, and the local file remains readable while its upload is paused.
+- Upload many small files in parallel. File listings, lookups, and deletes stay responsive while a large upload queue is active.
 
-## How it works
+### Organize files around Telegram
 
-```text
-File Explorer
-        |
-      WinFsp
-        |
-  Rust agent ---- Local cache
-        |
-Telegram (private channel)
+- Each drive stores its data in a private channel in your account.
+- Route uploads from a top-level drive folder to one of your existing Telegram channels. Browse that channel's existing files in a read-only Telegram subfolder.
+- Explicitly import selected Telegram chats as read-only folders. Files are grouped by type and streamed on demand without copying the entire conversation into the drive.
+
+### Manage cache, copies, and recovery
+
+- Set both age and size limits for the read cache, or choose no size limit while reserving free disk space.
+- Copy files inside a drive without uploading the same remote parts again. Later edits to each copy remain independent.
+- Optionally group small files into one upload. This is experimental, off by default, and applies from the next drive mount.
+- Schedule a daily catalog backup and restore the latest saved catalog when needed.
+
+### Check updates and keep working
+
+- Check for updates when you choose; the check sends no telemetry and verifies the installer with its published SHA-256 hash.
+- See Telegram connection status during startup, so a slow connection does not leave the window unavailable.
+
+## How files move
+
+```mermaid
+flowchart LR
+    Explorer["File Explorer"] --> TeleFS["Rust TeleFS"]
+    TeleFS --> Pending["Local cache and upload queue"]
+    Pending -->|"Telegram confirms the upload"| Channel["Your private Telegram channel"]
+    Channel -->|"Read or restore"| TeleFS
 ```
 
-- **WinFsp** is the open-source driver that creates the virtual drive in Windows and forwards File Explorer operations to the agent.
-- The **agent** keeps the catalog of folders and files, the cache and the send queue, and talks to Telegram through the official MTProto protocol.
-- Each file is written as one or more parts in the private channel. The catalog is also saved in the channel, so the drive can be restored on another computer.
-- The send is only confirmed after Telegram confirms the write. Until then, the file stays pending in the cache.
+An upload remains pending until Telegram confirms it. The background agent can keep transfers running while the window is closed; check Transfers for the confirmed status. Local staging is not a remote backup.
+
+## Get started
+
+1. Install [WinFsp](https://winfsp.dev/), which provides the Windows virtual drive.
+2. Create your own `api_id` and `api_hash` at [my.telegram.org](https://my.telegram.org) under **API development tools**.
+3. Open TeleFS, sign in with a QR code or phone number, and complete two-step verification if Telegram asks for it.
+4. Create a drive, choose its storage and encryption settings, then copy files through File Explorer.
+
+> Use your own Telegram API credentials. Do not use credentials that belong to an official Telegram application.
 
 ## Requirements
 
 | Item | Details |
 |---|---|
 | System | Windows 10 or 11, 64-bit |
-| Driver | [WinFsp](https://winfsp.dev/) installed |
+| Virtual drive | [WinFsp](https://winfsp.dev/) installed |
 | Account | A Telegram account |
-| API key | Your own `api_id` and `api_hash`, created at [my.telegram.org](https://my.telegram.org) (*API development tools*) |
+| API credentials | Your own `api_id` and `api_hash` from [my.telegram.org](https://my.telegram.org) |
 
-> [!NOTE]
-> Each person uses their own API key and their own account. Do not use keys from official Telegram apps: this goes against the terms of service and may lead to the account being blocked.
+## Data safety and privacy
 
-## Measured speed
+- Optional client-side encryption protects file content before it is uploaded.
+- Imported Telegram chats are selected by you and are read-only in TeleFS.
+- Catalog backups can restore a drive on another PC. They are point-in-time snapshots; to keep two PCs in step, turn on sync for the drive.
+- Telegram storage remains subject to Telegram's account limits and terms. TeleFS is not a backup service; keep another copy of irreplaceable files.
 
-| File | Size | Connection (upload) | Write buffer | Time to confirmed on Telegram | Average |
-|---|---|---|---|---|---|
-| Windows 11 x64 ISO | 8.7 GB | 120 Mbps | RAM, 1024 MB | 15 min 11 s | 9.6 MB/s (~77 Mbps) |
-| Windows 10 x64 ISO | 4.7 GB | 143 Mbps | RAM, 1024 MB | 15 min 39 s | 5.0 MB/s (~40 Mbps) |
+## License and affiliation
 
-Time counts from the start of the copy until every part is confirmed on Telegram.
-
-## Storage and limits
-
-> [!IMPORTANT]
-> The space used is that of your Telegram account, subject to Telegram's limits and terms of use. Rust TeleFS is not a backup service and does not guarantee the preservation of your files. Keep a copy of anything irreplaceable somewhere else.
-
-## Status
-
-Version 1.0.
-
-Rust TeleFS is not affiliated with Telegram.
-
-## License
-
-- MIT ([LICENSE](LICENSE)).
+Rust TeleFS is available under the [MIT License](LICENSE) and is not affiliated with Telegram.

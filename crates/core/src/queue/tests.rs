@@ -91,6 +91,45 @@ fn staged_job_is_not_claimable_until_promoted() {
 }
 
 #[test]
+fn upload_jobs_default_to_not_paused() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 10);
+
+    let paused =
+        f.db.with(|c| {
+            Ok(
+                c.query_row("SELECT paused FROM upload_jobs WHERE node = ?1", [n], |r| {
+                    r.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .unwrap();
+
+    assert_eq!(
+        paused, 0,
+        "new uploads are eligible until explicitly paused"
+    );
+}
+
+#[test]
+fn paused_jobs_are_not_claimed_after_recovery() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 10);
+    f.db.with(|c| {
+        c.execute("UPDATE upload_jobs SET paused = 1 WHERE node = ?1", [n])?;
+        Ok(())
+    })
+    .unwrap();
+    f.q.recover(false).unwrap();
+
+    assert_eq!(
+        f.q.claim_next().unwrap(),
+        None,
+        "recovery must keep a paused upload out of the queue"
+    );
+}
+
+#[test]
 fn staging_twice_keeps_one_job_and_does_not_disturb_active_ones() {
     let f = fx(Duration::ZERO, 3);
     let n = f.queued("a", 5);
@@ -173,6 +212,33 @@ fn transient_failures_back_off_then_fail_after_max_attempts() {
     );
     let s = f.q.stats().unwrap();
     assert_eq!((s.failed, s.retries, s.queued), (1, 2, 0));
+}
+
+#[test]
+fn server_retry_after_uses_the_requested_delay_without_spending_attempts() {
+    let f = fx(Duration::from_secs(2), 2);
+    let n = f.queued("flooded", 1);
+    f.q.claim_next().unwrap();
+    let wait = Duration::from_secs(2 * 60 * 60);
+    let before = now_ms();
+
+    assert_eq!(
+        f.q.fail_attempt(n, &StorageError::transient_after("flood wait", wait))
+            .unwrap(),
+        JobState::Queued
+    );
+
+    let job = f.q.job(n).unwrap().unwrap();
+    assert_eq!(job.attempts, 0, "a server wait is not a failed retry");
+    assert!(
+        job.next_attempt_at >= before + wait.as_millis() as i64,
+        "the retry must not run before Telegram's wait ends: {job:?}"
+    );
+    assert_eq!(
+        f.q.claim_next().unwrap(),
+        None,
+        "the server wait is not elapsed"
+    );
 }
 
 #[test]
@@ -308,4 +374,81 @@ fn without_a_reboot_unsynced_data_is_still_queued() {
     f.db.with(|c| Ok(c.execute("INSERT INTO cache_entries(node, dirty, bytes, version, last_access, unsynced) VALUES (?1, 1, 1, 0, 0, 1)", [n as i64])?)).unwrap();
     f.q.recover(false).unwrap();
     assert_eq!(f.state(n), JobState::Queued);
+}
+
+#[test]
+fn claiming_the_next_upload_does_not_read_the_whole_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("q.db")).unwrap();
+    let plan: Vec<String> = db
+        .with(|c| {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {CLAIM_NEXT}"))?;
+            let rows = st.query_map([0, i64::MAX], |r| r.get::<_, String>(3))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap();
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.starts_with("SCAN") || step.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+}
+
+#[test]
+fn claiming_past_many_blocked_jobs_does_not_walk_them() {
+    let f = fx(Duration::ZERO, 3);
+    f.db.tx(|c| {
+        c.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 100 UNION ALL SELECT i + 1 FROM n WHERE i < 5099)
+             INSERT INTO nodes(id, parent, name, name_key, kind, mtime, ctime)
+                 SELECT i, 1, 'b' || i, 'b' || i, 1, 0, 0 FROM n;
+             INSERT INTO cache_entries(node, dirty, bytes, version, last_access, write_pending)
+                 SELECT id, 1, 1, 0, 0, 1 FROM nodes WHERE id >= 100;
+             INSERT INTO upload_jobs(node, state, updated_at)
+                 SELECT id, 'queued', 0 FROM nodes WHERE id >= 100;",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let ready = f.queued("ready", 1);
+    let claim = || {
+        f.db.with(|c| {
+            let mut st = c.prepare(CLAIM_NEXT)?;
+            let node: i64 = st.query_row([now_ms(), i64::MAX], |r| r.get(0))?;
+            Ok((
+                node as u64,
+                st.get_status(rusqlite::StatementStatus::VmStep),
+            ))
+        })
+        .unwrap()
+    };
+
+    let (node, steps) = claim();
+    assert_eq!(node, ready);
+    assert!(
+        steps < 1000,
+        "{steps} steps to claim one job past 5000 blocked ones"
+    );
+
+    // a finished write makes its job claimable again
+    f.db.with(|c| {
+        c.execute(
+            "UPDATE cache_entries SET write_pending = 0 WHERE node = 4000",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(claim().0, 4000);
+}
+
+#[test]
+fn an_upload_in_flight_cannot_take_a_job_out_of_unverified() {
+    let f = fx(Duration::ZERO, 3);
+    let n = f.queued("a", 5);
+    f.q.claim_next().unwrap();
+    f.q.mark_unverified(n).unwrap();
+    f.q.requeue(n).unwrap();
+    assert_eq!(f.state(n), JobState::Unverified);
 }

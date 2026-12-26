@@ -12,14 +12,20 @@ fn rec(id: &str) -> DriveRecord {
             label: "L".into(),
             cache_limit: 10,
             read_cache: true,
+            cache_unlimited: false,
+            cache_retention: Default::default(),
             cache_dir: None,
             auto_mount: true,
+            size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+            preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+        snapshot_daily_at: None,
         encrypted_data: false,
         folder_channels: Default::default(),
         known_channels: Vec::new(),
+        pending_remote_view_removals: Vec::new(),
     }
 }
 
@@ -157,8 +163,12 @@ fn custom_read_cache_uses_a_drive_specific_folder_and_can_be_disabled() {
         label: "TeleFS".into(),
         cache_limit: 20,
         read_cache: false,
+        cache_unlimited: false,
+        cache_retention: Default::default(),
         cache_dir: Some(r"E:\TeleFS-cache".into()),
         auto_mount: true,
+        size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+        preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
     };
     let cfg = volume_config(&drive, Path::new("volume"), "drive-1");
     assert!(!cfg.read_cache);
@@ -242,4 +252,17 @@ fn local_data_folders_are_only_the_drives_own_folders() {
         1,
         "the same folder is not listed twice"
     );
+}
+
+#[test]
+fn an_empty_catalog_has_no_dirty_cache_data_and_is_left_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = temp.path().join("catalog.db");
+    std::fs::write(&catalog, b"").unwrap();
+
+    let drive = rec("empty-catalog");
+    let dirty = cache_dirty_bytes(&drive.options, temp.path(), &drive.id).unwrap();
+
+    assert_eq!(dirty, 0);
+    assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
 }

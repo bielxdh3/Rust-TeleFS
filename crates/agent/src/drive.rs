@@ -7,6 +7,7 @@ use telefs_core::cache::Cache;
 use telefs_core::crypto::KeyStore;
 use telefs_core::db::Db;
 use telefs_core::error::{CoreError, Result as CoreResult};
+use telefs_core::volume::holds_a_catalog;
 use telefs_ipc::protocol::{
     DEFAULT_SNAPSHOT_INTERVAL_SECS, DEFAULT_UPLOAD_PART_SIZE_MB, DriveOptions,
     UPLOAD_PART_SIZE_MB_OPTIONS, WriteMode,
@@ -28,6 +29,9 @@ pub struct DriveRecord {
     pub encrypted: bool,
     #[serde(default = "default_snapshot_interval_secs")]
     pub snapshot_interval_secs: u64,
+    /// Minutes after local midnight; overrides the interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_daily_at: Option<u16>,
     /// Set once the drive was mounted with its key: from then on remote parts and snapshots may
     /// be encrypted, and only that key can read them, so encryption can no longer be turned off.
     #[serde(default)]
@@ -36,6 +40,9 @@ pub struct DriveRecord {
     pub folder_channels: std::collections::BTreeMap<String, ChannelRoute>,
     #[serde(default)]
     pub known_channels: Vec<ChannelRef>,
+    /// Imported view roots to remove before this drive is next mounted.
+    #[serde(default)]
+    pub pending_remote_view_removals: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -69,7 +76,7 @@ pub fn save_drives(path: &Path, drives: &[DriveRecord]) -> Result<(), String> {
     })
     .map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+    telefs_core::write_synced(&tmp, &json).map_err(|e| e.to_string())?;
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
@@ -120,7 +127,7 @@ pub fn local_data_dirs(
 
 pub fn cache_dirty_bytes(options: &DriveOptions, root: &Path, drive_id: &str) -> CoreResult<u64> {
     let db_path = root.join("catalog.db");
-    if !db_path.is_file() {
+    if !holds_a_catalog(root) {
         return Ok(0);
     }
     let db = Db::open(&db_path)?;
@@ -138,10 +145,17 @@ pub fn volume_config(
     drive_id: &str,
 ) -> telefs_core::volume::VolumeConfig {
     let cache_dir = cache_dir_for_drive(options, root, drive_id);
+    let cache_limit = if options.cache_unlimited {
+        u64::MAX
+    } else {
+        options.cache_limit
+    };
     telefs_core::volume::VolumeConfig {
-        cache_limit: options.cache_limit,
-        staging_limit: Some(staging_limit(options.cache_limit)),
+        cache_limit,
+        staging_limit: Some(staging_limit(cache_limit)),
+        cache_retention: Some(options.cache_retention.duration()),
         read_cache: options.read_cache,
+        preview_limit: options.preview_limit,
         cache_dir: Some(cache_dir.clone()),
         disk_free_reserve_percent: DISK_FREE_RESERVE_PERCENT,
         free_space: Some(telefs_core::volume::FreeSpace::new(move || {
@@ -284,7 +298,7 @@ impl KeyStore for FileKeyStore {
             std::fs::create_dir_all(d)?;
         }
         let tmp = self.0.with_extension("tmp");
-        std::fs::write(&tmp, blob)?;
+        telefs_core::write_synced(&tmp, blob)?;
         std::fs::rename(&tmp, &self.0)?;
         Ok(())
     }
