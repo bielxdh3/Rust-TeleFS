@@ -211,29 +211,38 @@ pub fn load_write_settings(path: &Path) -> Result<WriteSettings, String> {
 /// [`load_write_settings`] for a PC whose RAM buffer may be at most `cap_mb`. The old 256 MiB
 /// default moves up to the new default until the migration marker next to the file exists; a
 /// value above the cap is brought down to it. Like the window, it reads the `.bak` of a file that
-/// is missing or cannot be read. Only two missing files mean the defaults: after a failed read
-/// with no good backup the person's write mode and buffer are unknown.
+/// is missing or damaged. A failed read is an error instead: the backup holds the settings from
+/// before the last save. Only two missing files mean the defaults.
 pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> Result<WriteSettings, String> {
     let fresh = WriteSettings {
         buffer_limit_mb: default_mb(cap_mb),
         ..WriteSettings::default()
     };
     let unreadable = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
-    let read = |file: &Path| -> Result<Option<UiWriteSettings>, String> {
-        match std::fs::read(file) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| unreadable(&e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(unreadable(&e)),
-        }
+    let read = |file: &Path| match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unreadable(&e)),
     };
-    let backup = || read(&path.with_extension("json.bak"));
-    let found = match read(path) {
-        Ok(Some(settings)) => Some(settings),
-        Ok(None) => backup()?,
-        // the first failure is the one to report
-        Err(e) => Some(backup().ok().flatten().ok_or(e)?),
+    let parse = |bytes: Vec<u8>| {
+        serde_json::from_slice::<UiWriteSettings>(&bytes).map_err(|e| unreadable(&e))
+    };
+    let backup = || {
+        read(&path.with_extension("json.bak"))?
+            .map(parse)
+            .transpose()
+    };
+    let found = match read(path)? {
+        None => backup()?,
+        Some(bytes) => Some(match parse(bytes) {
+            Ok(settings) => settings,
+            // the first failure is the one to report
+            Err(e) => {
+                let settings = backup().ok().flatten().ok_or_else(|| e.clone())?;
+                tracing::warn!("{e}; using its backup");
+                settings
+            }
+        }),
     };
     let Some(settings) = found else {
         return Ok(fresh);
