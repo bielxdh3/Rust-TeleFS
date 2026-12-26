@@ -139,6 +139,75 @@ fn names(pc: &Pc) -> Vec<String> {
     names
 }
 
+async fn top_level_files(pc: &Pc) -> Vec<(String, Vec<u8>)> {
+    let mut files = Vec::new();
+    for name in names(pc) {
+        files.push((name.clone(), read(pc, &format!("/{name}")).await));
+    }
+    files.sort();
+    files
+}
+
+#[tokio::test]
+async fn both_pcs_keep_offline_edits_against_deletes_after_a_long_offline_period() {
+    let (_t, _channel, _key, a, b) = two_pcs().await;
+    for path in ["/shared.txt", "/deleted-by-a.txt", "/deleted-by-b.txt"] {
+        write(&a, path, b"common version").await;
+    }
+    settle(&a, &b).await;
+
+    // Neither PC runs sync while each side makes several changes.
+    write(&a, "/shared.txt", b"A intermediate").await;
+    write(&a, "/shared.txt", b"A final").await;
+    a.vol.delete("/deleted-by-a.txt").unwrap();
+    write(&a, "/deleted-by-b.txt", b"kept from A").await;
+
+    write(&b, "/shared.txt", b"B intermediate").await;
+    write(&b, "/shared.txt", b"B final").await;
+    write(&b, "/deleted-by-a.txt", b"kept from B").await;
+    b.vol.delete("/deleted-by-b.txt").unwrap();
+
+    settle(&a, &b).await;
+    let on_a = top_level_files(&a).await;
+    let on_b = top_level_files(&b).await;
+    assert_eq!(on_a, on_b, "both PCs must converge after reconnecting");
+    let mut shared_edits: Vec<_> = on_a
+        .iter()
+        .filter(|(name, _)| name.starts_with("shared"))
+        .map(|(_, bytes)| bytes.as_slice())
+        .collect();
+    shared_edits.sort_unstable();
+    assert_eq!(shared_edits, [b"A final".as_slice(), b"B final".as_slice()]);
+    assert_eq!(
+        on_a.iter()
+            .filter(|(name, _)| name.starts_with("deleted-by-a"))
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect::<Vec<_>>(),
+        [b"kept from B".as_slice()]
+    );
+    assert_eq!(
+        on_a.iter()
+            .filter(|(name, _)| name.starts_with("deleted-by-b"))
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect::<Vec<_>>(),
+        [b"kept from A".as_slice()]
+    );
+    assert!(a.vol.sync_pending().unwrap().is_empty());
+    assert!(b.vol.sync_pending().unwrap().is_empty());
+
+    settle(&a, &b).await;
+    assert_eq!(
+        top_level_files(&a).await,
+        on_a,
+        "a repeated pass adds no copy"
+    );
+    assert_eq!(
+        top_level_files(&b).await,
+        on_b,
+        "a repeated pass adds no copy"
+    );
+}
+
 #[tokio::test]
 async fn a_new_file_deleted_after_the_crash_is_deleted_on_the_other_pc_too() {
     let (t, channel, key, a, b) = two_pcs().await;

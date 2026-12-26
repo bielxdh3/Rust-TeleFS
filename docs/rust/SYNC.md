@@ -63,6 +63,10 @@ bytes are never moved, overwritten or dropped.
 
 Applying is idempotent: the applied position is saved in the same transaction as the effect.
 
+A file may be stored in a folder channel this PC has never chosen. Before applying another PC's
+record, the channels its parts are in are saved as readable (`synced-channels.json` in the drive's
+folder), and backups made here carry them too.
+
 ## Deleting remote parts
 
 Today a part is deleted once no local file and no retained snapshot refers to it. With two PCs that
