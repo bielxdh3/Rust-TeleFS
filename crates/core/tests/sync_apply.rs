@@ -161,6 +161,42 @@ async fn a_new_empty_file_reaches_the_other_pc() {
     assert_eq!(read(&pcs.b, "/empty.txt").await, b"not any more");
 }
 
+#[tokio::test]
+async fn a_full_catalog_during_sync_keeps_the_record_retryable_after_restart() {
+    let mut pcs = Pair::new(Fx::new(PART, 1 << 20));
+    pcs.a.vol.sync_enroll("A").unwrap();
+    pcs.b.sync_enroll("B").unwrap();
+    let data = pattern(1_500);
+    write(&pcs.a.vol, "/disk-full.bin", &data).await;
+    pcs.a.upload_all().await;
+    let record = pcs.a.vol.sync_pending().unwrap().pop().unwrap();
+    let revision = 1;
+    pcs.a.vol.sync_sent(&record, revision).unwrap();
+
+    let root = pcs._dir.path().join("vol");
+    let db = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER disk_full BEFORE INSERT ON nodes
+         WHEN NEW.name = 'disk-full.bin'
+         BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;",
+    )
+    .unwrap();
+
+    let error = pcs.b.sync_apply(&record, revision).unwrap_err();
+    assert!(error.to_string().contains("disk is full"), "{error}");
+    assert_eq!(pcs.b.sync_position().unwrap(), 0);
+    assert!(pcs.b.stat("/disk-full.bin").is_err());
+
+    db.execute_batch("DROP TRIGGER disk_full").unwrap();
+    drop(db);
+    drop(pcs.b);
+    pcs.b = Volume::open(&root, pcs.a.storage.clone(), pcs.a.cfg.clone()).unwrap();
+    assert_eq!(pcs.b.sync_position().unwrap(), 0);
+    assert_eq!(pcs.b.sync_apply(&record, revision).unwrap(), Applied::Done);
+    assert_eq!(pcs.b.sync_position().unwrap(), revision);
+    assert_eq!(read(&pcs.b, "/disk-full.bin").await, data);
+}
+
 /// Put the bytes of every part of `name` 100 bytes into a shared document, as bundling does.
 async fn move_into_a_bundle(fx: &mut Fx, name: &str, data: &[u8]) {
     let bundle = [[0u8; 100].as_slice(), data].concat();
