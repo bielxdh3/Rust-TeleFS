@@ -232,7 +232,7 @@ async fn a_pc_that_misses_an_edit_keeps_both_versions_when_it_rejoins() {
     for pc in [&a, &b] {
         assert_eq!(read(pc, "/nota.txt").await, b"edited on A");
         assert_eq!(
-            read(pc, "/nota.txt (conflict from B)").await,
+            read(pc, "/nota (conflict from B).txt").await,
             b"edited on B"
         );
         assert!(pc.vol.sync_pending().unwrap().is_empty());
@@ -255,7 +255,7 @@ async fn a_shorter_overwrite_reaches_both_pcs_without_the_old_tail() {
         let handle = pc.vol.open_file("/overwrite.txt").unwrap();
         assert_eq!(pc.vol.fstat(handle).unwrap().size, 5);
         pc.vol.close(handle).unwrap();
-        assert!(pc.vol.stat("/overwrite.txt (conflict from B)").is_err());
+        assert!(pc.vol.stat("/overwrite (conflict from B).txt").is_err());
     }
 }
 
