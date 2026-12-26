@@ -15,6 +15,7 @@ use futures_util::future::BoxFuture;
 use futures_util::stream::FuturesUnordered;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -165,6 +166,10 @@ struct Inner<T> {
 struct Routing {
     folders: HashMap<String, ChannelRef>,
     allowed: HashSet<ChannelRef>,
+    /// Channels that files posted by other PCs through sync live in. Kept apart from `allowed`,
+    /// which every route change replaces.
+    synced: HashSet<ChannelRef>,
+    synced_file: Option<PathBuf>,
     allowed_dialogs: HashSet<i64>,
 }
 
@@ -817,6 +822,8 @@ impl<T: Transport> TelegramStorage<T> {
                 routes: Mutex::new(Routing {
                     folders: HashMap::new(),
                     allowed: HashSet::from([channel]),
+                    synced: HashSet::new(),
+                    synced_file: None,
                     allowed_dialogs: HashSet::new(),
                 }),
                 cancel,
@@ -857,6 +864,69 @@ impl<T: Transport> TelegramStorage<T> {
         routes.allowed = allowed;
     }
 
+    /// Keep the channels learned from sync in `file`, starting with those already there.
+    pub fn remember_synced_channels(&self, file: PathBuf) {
+        let saved = match std::fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice::<Vec<ChannelRef>>(&bytes).map_err(Into::into),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        };
+        let saved = saved.unwrap_or_else(|error: std::io::Error| {
+            tracing::warn!("synced channels: {error}");
+            Vec::new()
+        });
+        let mut routes = self
+            .inner
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        routes.synced.extend(saved);
+        routes.synced_file = Some(file);
+    }
+
+    /// Permit reading channels that another PC's synced files live in. Saved before it returns,
+    /// so the caller may then record that it has read those files' entries.
+    pub fn learn_channels(
+        &self,
+        channels: impl IntoIterator<Item = ChannelRef>,
+    ) -> std::io::Result<()> {
+        let mut routes = self
+            .inner
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut synced = routes.synced.clone();
+        synced.extend(
+            channels
+                .into_iter()
+                .filter(|channel| *channel != self.inner.channel),
+        );
+        if synced.len() == routes.synced.len() {
+            return Ok(());
+        }
+        if let Some(file) = &routes.synced_file {
+            let mut list: Vec<_> = synced.iter().copied().collect();
+            list.sort_by_key(|channel| channel.id);
+            let tmp = file.with_extension("json.tmp");
+            telefs_core::write_synced(&tmp, &serde_json::to_vec(&list)?)?;
+            std::fs::rename(&tmp, file)?;
+        }
+        routes.synced = synced;
+        Ok(())
+    }
+
+    /// The channels learned from sync, for a backup to carry to another PC.
+    pub fn synced_channels(&self) -> Vec<ChannelRef> {
+        let routes = self
+            .inner
+            .routes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut list: Vec<_> = routes.synced.iter().copied().collect();
+        list.sort_by_key(|channel| channel.id);
+        list
+    }
+
     /// Replace the account-local dialog IDs that may back read-only imported files.
     pub fn configure_dialog_views(&self, dialogs: &[i64]) {
         let mut routes = self
@@ -892,12 +962,12 @@ impl<T: Transport> TelegramStorage<T> {
     }
 
     fn allows(&self, channel: ChannelRef) -> bool {
-        self.inner
+        let routes = self
+            .inner
             .routes
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .allowed
-            .contains(&channel)
+            .unwrap_or_else(PoisonError::into_inner);
+        routes.allowed.contains(&channel) || routes.synced.contains(&channel)
     }
 
     fn allows_dialog(&self, dialog: i64) -> bool {
