@@ -862,3 +862,22 @@ fn shrinking_a_ram_file_above_a_lowered_limit_needs_no_space() {
     f.db.tx(|c| f.cache.release_tx(c, n, &[0, 1], 60)).unwrap();
     assert_eq!(f.cache.entry(n).unwrap().unwrap().bytes, 58);
 }
+
+/// Regression: a failed residency query was taken for "nothing resident", and punching dropped
+/// blocks whose only copy was in RAM.
+#[test]
+fn a_failed_residency_query_drops_no_ram_block() {
+    let f = ram_fx(1 << 20);
+    let n = f.node("a");
+    f.write(n, 10, b"abc").unwrap();
+    f.db.tx(|c| {
+        c.execute("ALTER TABLE dirty_blocks RENAME TO away", [])?;
+        Ok(())
+    })
+    .unwrap();
+
+    f.cache.punch(n, 10, 3);
+
+    let staging = f.cache.memory_staging.clone().unwrap();
+    assert!(staging.lock().unwrap().blocks.contains_key(&(n, 11)));
+}

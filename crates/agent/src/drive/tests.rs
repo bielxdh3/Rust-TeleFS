@@ -93,7 +93,7 @@ fn the_ui_write_mode_and_buffer_configure_new_volumes() {
         br#"{"write_mode":"save_ssd","write_buffer_mb":96}"#,
     )
     .unwrap();
-    let settings = load_write_settings(&settings_path);
+    let settings = load_write_settings(&settings_path).unwrap();
     assert_eq!(settings.mode, WriteMode::SaveSsd);
     assert_eq!(settings.buffer_limit_mb, 96);
 
@@ -110,19 +110,19 @@ fn upload_part_size_defaults_to_32_mib_and_configures_new_volumes() {
     let settings_path = temp.path().join("ui-settings.json");
     let drive = rec("upload-part-size");
 
-    let defaults = load_write_settings_for(&settings_path, 2048);
+    let defaults = load_write_settings_for(&settings_path, 2048).unwrap();
     let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
     apply_write_settings(&mut cfg, defaults);
     assert_eq!(cfg.part_size, 32 << 20);
 
     std::fs::write(&settings_path, br#"{"upload_part_size_mb":64}"#).unwrap();
-    let selected = load_write_settings_for(&settings_path, 2048);
+    let selected = load_write_settings_for(&settings_path, 2048).unwrap();
     let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
     apply_write_settings(&mut cfg, selected);
     assert_eq!(cfg.part_size, 64 << 20);
 
     std::fs::write(&settings_path, br#"{"upload_part_size_mb":48}"#).unwrap();
-    let invalid = load_write_settings_for(&settings_path, 2048);
+    let invalid = load_write_settings_for(&settings_path, 2048).unwrap();
     let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
     apply_write_settings(&mut cfg, invalid);
     assert_eq!(cfg.part_size, 32 << 20);
@@ -131,7 +131,7 @@ fn upload_part_size_defaults_to_32_mib_and_configures_new_volumes() {
 #[test]
 fn a_missing_settings_file_uses_the_ram_buffer() {
     let temp = tempfile::tempdir().unwrap();
-    let settings = load_write_settings(&temp.path().join("ui-settings.json"));
+    let settings = load_write_settings(&temp.path().join("ui-settings.json")).unwrap();
     assert_eq!(settings.mode, WriteMode::SaveSsd);
     assert_eq!(WriteSettings::default().mode, WriteMode::SaveSsd);
 }
@@ -145,7 +145,7 @@ fn settings_without_a_write_mode_use_the_ram_buffer_and_invalid_limits_are_clamp
         br#"{"theme":"dark","write_buffer_mb":9999}"#,
     )
     .unwrap();
-    let settings = load_write_settings(&settings_path);
+    let settings = load_write_settings(&settings_path).unwrap();
     assert_eq!(settings.mode, WriteMode::SaveSsd);
     assert_eq!(settings.buffer_limit_mb, machine_cap_mb());
 

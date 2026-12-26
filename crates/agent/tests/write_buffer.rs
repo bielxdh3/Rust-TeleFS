@@ -28,10 +28,17 @@ fn dir(name: &str) -> std::path::PathBuf {
 fn a_new_drive_gets_one_gib_or_the_pc_cap() {
     let missing = dir("missing").join("ui-settings.json");
     assert_eq!(
-        load_write_settings_for(&missing, 3276).buffer_limit_mb,
+        load_write_settings_for(&missing, 3276)
+            .unwrap()
+            .buffer_limit_mb,
         1024
     );
-    assert_eq!(load_write_settings_for(&missing, 819).buffer_limit_mb, 819);
+    assert_eq!(
+        load_write_settings_for(&missing, 819)
+            .unwrap()
+            .buffer_limit_mb,
+        819
+    );
 }
 
 #[test]
@@ -41,21 +48,34 @@ fn the_old_256_default_moves_up_once_but_a_marked_value_stays() {
         r#"{"write_mode":"save_ssd","write_buffer_mb":256}"#,
         false,
     );
-    assert_eq!(load_write_settings_for(&old, 3276).buffer_limit_mb, 1024);
+    assert_eq!(
+        load_write_settings_for(&old, 3276).unwrap().buffer_limit_mb,
+        1024
+    );
     let kept = settings_file(
         &dir("kept"),
         r#"{"write_mode":"save_ssd","write_buffer_mb":256}"#,
         true,
     );
-    assert_eq!(load_write_settings_for(&kept, 3276).buffer_limit_mb, 256);
+    assert_eq!(
+        load_write_settings_for(&kept, 3276)
+            .unwrap()
+            .buffer_limit_mb,
+        256
+    );
     let chosen = settings_file(&dir("chosen"), r#"{"write_buffer_mb":512}"#, false);
-    assert_eq!(load_write_settings_for(&chosen, 3276).buffer_limit_mb, 512);
+    assert_eq!(
+        load_write_settings_for(&chosen, 3276)
+            .unwrap()
+            .buffer_limit_mb,
+        512
+    );
 }
 
 #[test]
 fn a_saved_value_above_the_pc_cap_is_brought_down_to_it() {
     let big = settings_file(&dir("big"), r#"{"write_buffer_mb":4096}"#, true);
-    let got: WriteSettings = load_write_settings_for(&big, 819);
+    let got: WriteSettings = load_write_settings_for(&big, 819).unwrap();
     assert_eq!(got.buffer_limit_mb, 819);
     assert_eq!(got.mode, WriteMode::SaveSsd);
 }
