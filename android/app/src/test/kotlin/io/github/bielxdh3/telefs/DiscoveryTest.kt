@@ -23,7 +23,7 @@ private class Held : CoroutineDispatcher() {
 private val HOME = FoundDrive(3, "TeleFS - Casa", supported = true, added = false)
 
 /** An account with one drive on the phone and others found in it. */
-private class Account(
+private class FoundAccount(
     var found: List<FoundDrive> = listOf(HOME),
     var searchFails: Boolean = false,
     var addFails: Exception? = null,
@@ -47,7 +47,7 @@ private class Account(
 }
 
 class DiscoveryTest {
-    private val account = Account()
+    private val account = FoundAccount()
     private val model = AppModel(account)
     private val state get() = model.state
 
