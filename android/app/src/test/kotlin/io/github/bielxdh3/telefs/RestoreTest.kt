@@ -44,6 +44,15 @@ class RestoreTest {
         assertEquals(Tab.Settings, restored.tab)
     }
 
+    @Test
+    fun theNameSortComesBackAfterProcessDeath() {
+        model.qrScanned()
+        model.openDrive(state.drives.first().id)
+        model.toggleSort()
+
+        assertEquals(true, again().state.byName)
+    }
+
     // The search of an encrypted drive is not kept; the rest waits for the password, through a second death too.
     @Test
     fun anEncryptedDriveReturnsToItsPlaceOnceUnlocked() {

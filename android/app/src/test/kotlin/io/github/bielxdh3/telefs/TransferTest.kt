@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Intent
@@ -18,6 +19,7 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.FileOutputStream
 import java.io.IOException
+import java.time.Duration
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -39,6 +41,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ActivityController
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 
 /** Stands in for the documents provider the system picker created a file in. */
 class CreatedDocumentProvider : ContentProvider() {
@@ -169,6 +172,22 @@ class TransferTest {
         idle()
 
         assertEquals(String(bytes), documents.file.readText())
+    }
+
+    @Test
+    fun aDownloadPickerResultDoesNotWriteAfterTheAppLockTimesOut() {
+        val request = askToSave()
+        shadowOf(app.getSystemService(KeyguardManager::class.java)).setIsDeviceSecure(true)
+        val lock = ViewModelProvider(activity)[AppViewModel::class.java].lock(activity)
+        lock.set(true)
+        lock.stopped()
+        ShadowSystemClock.advanceBy(Duration.ofMillis(LOCK_AFTER_MS))
+        lock.started()
+        assertTrue(lock.locked)
+
+        answer(request, Activity.RESULT_OK)
+
+        assertFalse(documents.file.exists())
     }
 
     @Test
