@@ -4735,10 +4735,34 @@ mod tests {
         harness.run_steps(4);
         assert!(!removed(&harness.state().actions), "one click only asks");
 
-        harness.get_by_label("Remove it for good").click();
+        harness.get_by_label("Remove Laptop 1a2b for good").click();
         harness.run_steps(4);
 
         assert!(removed(&harness.state().actions));
+    }
+
+    #[test]
+    fn the_portuguese_pc_removal_confirmation_names_the_pc() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.prefs.lang = Some(crate::i18n::Lang::PtBr);
+        state.model.drives = vec![sample_drive("a", DriveState::Mounted)];
+        state.model.sync.insert(
+            "a".into(),
+            SyncStatus {
+                drive: "a".into(),
+                on: true,
+                remote_check_succeeded: true,
+                pending: 0,
+                waiting: 0,
+                conflicts: 0,
+                devices: vec!["Laptop 1a2b".into()],
+            },
+        );
+        let mut harness = harness_for(state, vec2(1_080.0, 1_600.0));
+        harness.get_by_label("Remover Laptop 1a2b").click();
+        harness.run_steps(4);
+        harness.get_by_label("Remover Laptop 1a2b de vez");
     }
 
     #[test]

@@ -1179,6 +1179,7 @@ impl<S: RemoteStorage> Volume<S> {
                 self.content_complete(id)?;
             }
             if wrote && !self.being_written(id, None) {
+                self.hook("finish.check");
                 self.inner.cache.clear_open_write(id)?;
             }
             Ok(())
@@ -1446,6 +1447,7 @@ impl<S: RemoteStorage> Volume<S> {
             let chunk = &data[written..written + chunk_len];
             loop {
                 self.ensure_not_quiesced()?;
+                self.hook("write.step");
                 match self.write_step(id, write_offset, chunk_end, chunk)? {
                     Step::Done => break,
                     Step::Fetch {

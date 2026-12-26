@@ -1743,3 +1743,76 @@ async fn bytes_left_past_the_end_never_return_when_the_file_grows() {
         assert_eq!(got[10..50], [0; 40], "by_write {by_write}");
     }
 }
+
+/// Review 6515541472: closing one handle cleared the marker another one set in the window
+/// between the "is anyone writing?" check and the clear.
+#[test]
+fn closing_a_handle_keeps_the_marker_of_a_writer_that_starts_meanwhile() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let a = v.create("/f.bin").unwrap();
+    rt.block_on(v.write(a, 0, b"aaaa")).unwrap();
+    let b = v.open_file("/f.bin").unwrap();
+    let id = v.stat("/f.bin").unwrap().id;
+    let second = Arc::new(Mutex::new(None));
+    let (v2, slot) = (v.clone(), second.clone());
+    once_at(&v, "finish.check", move || {
+        let v3 = v2.clone();
+        let (t, done) = spawn_op(async move { v3.write(b, 4, b"bb").await.unwrap() });
+        let _ = done.recv_timeout(BLOCKED);
+        *lock(&slot) = Some(t);
+    });
+    v.close(a).unwrap();
+    lock(&second).take().unwrap().join().unwrap();
+    assert!(v.inner.cache.open_write(id).unwrap());
+    v.abandon(b).unwrap();
+    assert_eq!(v.inner.queue.unverified_nodes().unwrap(), vec![id]);
+}
+
+/// A flush takes what the handle had written; bytes a write in progress adds after it are
+/// still that handle's unfinished content.
+#[tokio::test]
+async fn a_flush_during_a_write_does_not_disown_the_bytes_written_after_it() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = put(&v, "/f.bin", b"aaaa").await;
+    let id = v.stat("/f.bin").unwrap().id;
+    let v2 = v.clone();
+    once_at(&v, "write.step", move || v2.flush(h).unwrap());
+    v.write(h, 4, b"bb").await.unwrap();
+    v.abandon(h).unwrap();
+    assert_eq!(v.inner.queue.unverified_nodes().unwrap(), vec![id]);
+}
+
+/// The truncate saw no size change before it waited for its turn, but made one.
+#[tokio::test]
+async fn a_truncate_that_waited_behind_a_resize_still_marks_its_handle() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    let v = fx.open("boot");
+    let w = v.create("/f.bin").unwrap();
+    v.write(w, 0, b"aaaaa").await.unwrap();
+    v.close(w).unwrap();
+    let id = v.stat("/f.bin").unwrap().id;
+    let a = v.open_file("/f.bin").unwrap();
+    let b = v.open_file("/f.bin").unwrap();
+    let writer = v.write_lock(id).lock_owned().await;
+    let mut grow = Box::pin(v.truncate(b, 10));
+    let mut cut = Box::pin(v.truncate(a, 5));
+    tokio::select! {
+        biased;
+        _ = &mut grow => panic!("the writer lock is held"),
+        _ = &mut cut => panic!("the writer lock is held"),
+        () = std::future::ready(()) => {}
+    }
+    drop(writer);
+    grow.await.unwrap();
+    cut.await.unwrap();
+    v.close(b).unwrap();
+    v.abandon(a).unwrap();
+    assert_eq!(v.inner.queue.unverified_nodes().unwrap(), vec![id]);
+}
