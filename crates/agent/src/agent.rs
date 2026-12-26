@@ -512,11 +512,6 @@ fn served_day(marker: &str, at: u16) -> Option<i64> {
     (minute.parse() == Ok(at)).then(|| day.parse().ok())?
 }
 
-/// The saved daily marker; `None` when there is none.
-fn read_marker(path: &Path) -> std::io::Result<Option<String>> {
-    Ok(std::fs::read_to_string(path).ok())
-}
-
 /// Records `day` as served, unless the schedule changed since the caller read it: the new one
 /// wrote its own marker. The borrow keeps the schedule from changing until the write is done.
 fn mark_served(
@@ -567,9 +562,27 @@ fn sync_file(drive_dir: &Path) -> PathBuf {
 /// `(on, this PC's name)`. The name survives switching sync off: under a new one the catalog would
 /// look like another PC's.
 fn sync_setting(file: &Path) -> Option<(bool, String)> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let (on, device) = text.split_once('\n')?;
-    Some((on == "on", device.to_owned()))
+    saved_sync_setting(file).ok().flatten()
+}
+
+/// Like [`sync_setting`], for a caller that rewrites the file: only a missing one is `None`, so a
+/// failed read never gives this PC a new name.
+fn saved_sync_setting(file: &Path) -> std::io::Result<Option<(bool, String)>> {
+    let Some(text) = read_if_there(file)? else {
+        return Ok(None);
+    };
+    let (on, device) = text
+        .split_once('\n')
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    Ok(Some((on == "on", device.to_owned())))
+}
+
+fn read_if_there(file: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2759,7 +2772,13 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let file = sync_file(&dir);
         let sync_change = d.sync_config.lock().await;
         let deadline = Instant::now() + self.timings.shutdown_timeout;
-        let was_on = sync_setting(&file).is_some_and(|(on, _)| on);
+        let saved = saved_sync_setting(&file).map_err(|e| {
+            err(
+                ErrorCode::Internal,
+                format!("cannot read {}: {e}; try again", file.display()),
+            )
+        })?;
+        let was_on = saved.as_ref().is_some_and(|(on, _)| *on);
         // The setting is saved under `run`, with no send admitted, so no mount or stop can fall
         // between the two. The wait itself leaves `run` free.
         let (run, gate) = loop {
@@ -2793,7 +2812,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 "the drive is partly unmounted; unmount again, mount it, then turn sync on",
             ));
         }
-        let device = sync_setting(&file).map_or_else(
+        let device = saved.map_or_else(
             || {
                 let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".to_owned());
                 let unique = new_drive_id();
@@ -3341,8 +3360,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             storage_cancel.clone(),
         );
         install_routes(d, Some(&storage));
+        let synced = self.paths.drive_dir(&rec.id).join("synced-channels.json");
         storage
-            .remember_synced_channels(self.paths.drive_dir(&rec.id).join("synced-channels.json"));
+            .remember_synced_channels(synced.clone())
+            .map_err(|e| {
+                err(
+                    ErrorCode::Internal,
+                    format!("cannot read {}: {e}; try mounting again", synced.display()),
+                )
+            })?;
         let mut imported_dialogs: Vec<_> = lock(&self.imported_chats).keys().copied().collect();
         imported_dialogs.extend(rec.folder_channels.values().map(|route| route.dialog_id));
         storage.configure_dialog_views(&imported_dialogs);
@@ -3658,10 +3684,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                     let mut day = 0;
                     if let Some(at) = current.daily_at {
                         day = latest_occurrence_day(now.0, now.1, at);
-                        let last = read_marker(&last_run_file)
-                            .ok()
-                            .flatten()
-                            .and_then(|text| served_day(&text, at));
+                        let marker = match read_if_there(&last_run_file) {
+                            Ok(marker) => marker,
+                            // the history is unknown, not empty: leave it and read it again
+                            Err(e) => {
+                                tracing::warn!("daily sync of {id_s}: {e}");
+                                continue;
+                            }
+                        };
+                        let last = marker.and_then(|text| served_day(&text, at));
                         let Some(last) = last else {
                             // no history to have missed: count from now
                             mark_served(&schedule, &last_run_file, (day, at), &id_s);

@@ -1560,7 +1560,7 @@ fn a_failed_read_of_the_synced_channels_never_overwrites_them() {
     let channel = |id| ChannelRef { id, access_hash: 1 };
 
     let (_t, first) = setup();
-    first.remember_synced_channels(file.clone());
+    first.remember_synced_channels(file.clone()).unwrap();
     first.learn_channels([channel(-1001)]).unwrap();
 
     // Another program holds the file while the drive mounts, then lets it go.
@@ -1570,11 +1570,11 @@ fn a_failed_read_of_the_synced_channels_never_overwrites_them() {
         .share_mode(0)
         .open(&file)
         .unwrap();
-    second.remember_synced_channels(file.clone());
+    assert!(second.remember_synced_channels(file.clone()).is_err());
     drop(busy);
     second.learn_channels([channel(-1002)]).unwrap();
 
     let (_t, third) = setup();
-    third.remember_synced_channels(file);
+    third.remember_synced_channels(file).unwrap();
     assert!(third.synced_channels().contains(&channel(-1001)));
 }
