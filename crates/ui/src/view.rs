@@ -2061,16 +2061,16 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                 .find(|chat| chat.id == route.chat_id)
                                 .map(|chat| chat.title.clone())
                                 .unwrap_or_else(|| route.channel_id.to_string());
+                            // Syncing is the agent's default for a drive it is not running.
+                            let stopped = drive.partly_unmounted
+                                || (drive.state != DriveState::Mounted
+                                    && route.sync_state == FolderSyncState::Syncing);
                             let text = tf!(
                                 "Folder {} · Channel {} · {} files · {}",
                                 route.folder,
                                 channel_name,
                                 route.remote_file_count,
-                                tr(if drive.partly_unmounted
-                                    // the agent's default for a drive it is not running
-                                    || (drive.state != DriveState::Mounted
-                                        && route.sync_state == FolderSyncState::Syncing)
-                                {
+                                tr(if stopped {
                                     "Stopped"
                                 } else {
                                     folder_sync_state_label(route.sync_state)
