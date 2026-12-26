@@ -33,17 +33,17 @@ pub(super) struct Mirrored {
 }
 
 pub(super) fn keeps_title(file: &Path, folder: u64, name: &str) -> std::io::Result<bool> {
-    let bytes = match std::fs::read(file) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    let state: Mirrored = serde_json::from_slice(&bytes)?;
-    Ok(state.titles.get(&folder).is_some_and(|kept| kept == name))
+    Ok(read(file)?.is_some_and(|state| state.titles.get(&folder).is_some_and(|kept| kept == name)))
 }
 
-fn read(file: &Path) -> Option<Mirrored> {
-    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+/// `None` only for a missing file, which is mirroring being off. A file that cannot be read or
+/// holds no state is an error: neither on nor off is known.
+fn read(file: &Path) -> std::io::Result<Option<Mirrored>> {
+    match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
@@ -61,11 +61,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             .map_err(|e| err(ErrorCode::Internal, e))
     }
 
+    /// The saved state of a drive's mirroring, `None` while it is off.
+    fn mirrored(&self, id: &str) -> Result<Option<Mirrored>, ErrorBody> {
+        let file = self.mirror_file(id);
+        read(&file).map_err(|e| err(ErrorCode::Internal, unreadable(&file, &e)))
+    }
+
     pub(super) fn folder_mirroring(&self, id: &str) -> Result<ResponseBody, ErrorBody> {
         self.need_drive(id)?;
         Ok(ResponseBody::FolderMirroring {
             drive: id.to_owned(),
-            enabled: self.mirror_file(id).exists(),
+            enabled: self.mirrored(id)?.is_some(),
         })
     }
 
@@ -83,10 +89,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 _ => {}
             }
-        } else if read_if_there(&self.mirror_file(id))
-            .map_err(|e| err(ErrorCode::Internal, unreadable(&self.mirror_file(id), &e)))?
-            .is_none()
-        {
+        } else if self.mirrored(id)?.is_none() {
             self.require_login()?;
             let volume = drive.run.lock().await.volume.clone().ok_or_else(|| {
                 err(
@@ -148,9 +151,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn mirror_drive(&self, drive: &Arc<Drive<T>>, discover: bool) -> Result<(), ErrorBody> {
         let id = lock(&drive.rec).id.clone();
-        let file = self.mirror_file(&id);
         let _mirroring = self.mirroring.lock().await;
-        let Some(mut state) = read(&file) else {
+        let Some(mut state) = self.mirrored(&id)? else {
             return Ok(());
         };
         if self.auth.state() != AuthState::LoggedIn {

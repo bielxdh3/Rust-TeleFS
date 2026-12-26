@@ -1335,3 +1335,19 @@ async fn an_unreadable_mirroring_state_is_not_reported_as_on() {
     std::fs::create_dir_all(fx.agent.mirror_file("d1")).unwrap();
     assert!(fx.agent.set_folder_mirroring("d1", true).await.is_err());
 }
+
+/// Regression: a damaged mirroring state was reported as mirroring being on while the passes,
+/// taking it for off, did nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_damaged_mirroring_state_is_an_error_not_on() {
+    let fx = Routed::new().await;
+    let file = fx.agent.mirror_file("d1");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, b"{").unwrap();
+
+    assert!(fx.agent.folder_mirroring("d1").is_err());
+    assert!(fx.agent.set_folder_mirroring("d1", true).await.is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"{");
+    // switching it off is the way out
+    assert!(fx.agent.set_folder_mirroring("d1", false).await.is_ok());
+}
