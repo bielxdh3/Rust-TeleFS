@@ -2188,7 +2188,10 @@ async fn the_first_writer_does_not_clear_the_second_writers_partial_mark() {
 
     let started = std::time::Instant::now();
     while !parked.load(Ordering::SeqCst) {
-        assert!(started.elapsed() < Duration::from_secs(20), "no second writer");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "no second writer"
+        );
         std::thread::yield_now();
     }
     let marked = lock(&v.guard(id)).partial_write;
