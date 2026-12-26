@@ -2215,6 +2215,29 @@ async fn unflushed_data_is_not_published_after_a_machine_reboot() {
 }
 
 #[tokio::test]
+async fn a_write_after_persisting_pending_data_is_unverified_after_a_reboot() {
+    let mut fx = Fx::new(1000, 1 << 20);
+    on_boot(&mut fx, "boot-A");
+    let h = fx.put_file("/f", b"published data").await;
+    fx.upload_all().await;
+
+    fx.vol.write(h, 0, b"first edit").await.unwrap();
+    fx.vol.close(h).unwrap();
+    fx.vol.persist_pending_writes_to_disk().unwrap();
+
+    let h = fx.vol.open_file("/f").unwrap();
+    fx.vol.write(h, 0, b"second edit").await.unwrap();
+    fx.vol.close(h).unwrap();
+
+    on_boot(&mut fx, "boot-B");
+    assert_eq!(
+        fx.vol.upload_state("/f").unwrap().unwrap().state,
+        JobState::Unverified,
+        "a later unsynced write must not inherit the earlier persistence"
+    );
+}
+
+#[tokio::test]
 async fn unverified_data_can_be_kept_or_discarded_by_the_user() {
     let mut fx = Fx::new(1000, 1 << 20);
     on_boot(&mut fx, "boot-A");
