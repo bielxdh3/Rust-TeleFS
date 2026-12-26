@@ -1,8 +1,8 @@
 //! The surface the generated Kotlin bindings call, run on the host over the in-memory storage.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::pin;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -104,7 +104,10 @@ fn the_exported_registry_adds_lists_and_opens_a_drive() {
     assert_eq!(registry.drives().unwrap(), [expected]);
 
     let drive = registry.open("aa".into(), Cancellation::new()).unwrap();
-    assert_eq!(drive.mkdir(ROOT_ID, "photos".into()).unwrap().name, "photos");
+    assert_eq!(
+        drive.mkdir(ROOT_ID, "photos".into()).unwrap().name,
+        "photos"
+    );
 }
 
 #[test]
@@ -138,7 +141,10 @@ fn the_exported_registry_opens_an_encrypted_drive_through_the_app_key_store() {
             Cancellation::new(),
         )
         .unwrap();
-    assert_eq!(drive.mkdir(ROOT_ID, "private".into()).unwrap().name, "private");
+    assert_eq!(
+        drive.mkdir(ROOT_ID, "private".into()).unwrap().name,
+        "private"
+    );
 }
 
 #[test]
@@ -153,12 +159,8 @@ fn the_telegram_backend_constructs_login_and_drives_without_connecting() {
         .put(KEY_API_CREDS.into(), serde_json::to_vec(&creds).unwrap())
         .unwrap();
 
-    let backend = AndroidBackend::new(
-        dir.path().to_string_lossy().into_owned(),
-        device(),
-        secrets,
-    )
-    .unwrap();
+    let backend =
+        AndroidBackend::new(dir.path().to_string_lossy().into_owned(), device(), secrets).unwrap();
 
     assert_eq!(backend.login().state(), LoginState::LoggedOut);
     assert!(backend.drives().drives().unwrap().is_empty());

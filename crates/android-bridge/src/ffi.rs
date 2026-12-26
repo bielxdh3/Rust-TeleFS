@@ -737,7 +737,9 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
         unlock: Option<(&dyn KeyStore, &str)>,
         cancel: &runtime::Cancellation,
     ) -> Result<Arc<Drive>> {
-        Ok(Drive::wrap(drives::Registry::open(self, id, unlock, cancel)?))
+        Ok(Drive::wrap(drives::Registry::open(
+            self, id, unlock, cancel,
+        )?))
     }
 }
 
