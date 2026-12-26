@@ -1,6 +1,6 @@
 # Android 2.0 bridge and DocumentsProvider
 
-**Status:** architecture plan, partly implemented. `crates/android-bridge` exists (see "UniFFI surface" and "Drives on the phone"); the `DocumentsProvider`, the real Telegram client on Android and durable RAM staging do not.
+**Status:** architecture plan, partly implemented. `crates/android-bridge` exists (see "UniFFI surface" and "Drives on the phone"); the `DocumentsProvider`, a Keystore store, the app's use of the real Telegram client and durable RAM staging do not.
 
 ## Decision
 
@@ -44,15 +44,17 @@ For writes, pass each Android callback buffer to core and return only after core
 - `BridgeException.Failed`: a stable `code` and, when the server gave one, `retryAfterSeconds`. No Rust message or path.
 - `bridgeVersion()`. The `smoke` cargo feature adds test-only exports over fakes; release libraries are checked not to have them.
 
-The calls run on one Tokio runtime owned by the bridge. Kotlin has no constructor for `Drive` or `Login` yet: Rust opens them over a given storage or transport, and the bridge does not yet carry the real Telegram client or a session store.
+The calls run on one Tokio runtime owned by the bridge. `AndroidBackend(dataDir, device, appStore)` (behind the default `grammers` feature) builds the real Telegram client and gives `login()` and `drives()`. It reads the API credentials and the session through the `AndroidSecretStore` the app implements; it connects on the first login check or drive operation. `Drive` comes from the `DriveRegistry` (below) and `Login` from the backend; neither has a constructor of its own.
+
+Missing: the app implements neither `AndroidSecretStore` nor `DriveKeyStore` (there is no Keystore storage) and does not create an `AndroidBackend`.
 
 ## Drives on the phone
 
-`drives::Registry` is the Rust side of opening a drive; it is not exported to Kotlin yet, and it is tested against a fake transport only. It keeps the list of drives in the app's private directory, opens at most one volume per drive in a process (opening waits only for another call opening the same drive, can be cancelled, and only one password key is derived at a time), asks for the password of an encrypted drive the first time, and applies one device profile to all of them: cache and RAM buffer scaled to the phone's memory and free storage, and the Android boot identity. That RAM buffer is still volatile (see "Missing core support"). A drive with no local catalog is first restored from the channel's snapshot, with its folder routes, and does not open until that succeeds (a channel without a snapshot starts empty); the phone deletes nothing on the remote. Publishing snapshots, joining the PC's sync and finding or creating channels are not done.
+`drives::Registry` is the Rust side of opening a drive. Kotlin reaches it as `DriveRegistry`: `drives`, `add`, `discover(cancel)` (the drive channels of the account), `adopt(channelId, cancel)`, `open(id, cancel)` and `openEncrypted(id, password, keyStore, cancel)`, where `keyStore` keeps only the password-wrapped key. It is tested against a fake transport only. It keeps the list of drives in the app's private directory, opens at most one volume per drive in a process (opening waits only for another call opening the same drive, can be cancelled, and only one password key is derived at a time), asks for the password of an encrypted drive the first time, and applies one device profile to all of them: cache and RAM buffer scaled to the phone's memory and free storage, and the Android boot identity. That RAM buffer is still volatile (see "Missing core support"). A drive with no local catalog is first restored from the channel's snapshot, with its folder routes, and does not open until that succeeds (a channel without a snapshot starts empty); the phone deletes nothing on the remote. Publishing snapshots, joining the PC's sync and creating channels are not done.
 
 ## What the app does today
 
-`upload/UploadService` is a `dataSync` foreground service with a notification that offers pause, resume and retry. It drives the `UploadExecutor` interface, which mirrors the upload calls of `Drive`. `BridgeUploadExecutor` implements it over a bridge drive, but the app cannot open one yet, so it runs `FakeUploadExecutor`, which advances counters. The screens act on the same queue. The service is not restarted by the system: a queue resumes when the app is opened again, and the fake queue does not survive the process. The notification does not offer cancel.
+`upload/UploadService` is a `dataSync` foreground service with a notification that offers pause, resume and retry. It drives the `UploadExecutor` interface, which mirrors the upload calls of `Drive`. `BridgeUploadExecutor` implements it over a bridge drive, but the app does not open one yet, so it runs `FakeUploadExecutor`, which advances counters. The screens act on the same queue. The service is not restarted by the system: a queue resumes when the app is opened again, and the fake queue does not survive the process. The notification does not offer cancel.
 
 The file picker, "save as" and the share sheet are wired to the fake drive: picked files give only a name and size, and `FileExporter` writes placeholder text where `exportFile` will go. Shared copies are handed out read-only from the app's cache.
 
@@ -89,7 +91,7 @@ Expose the provider only through Android's document/content URI contract. Use na
 
 ## Build order
 
-Steps 2 and 3 are partly done: the ID-based operations and the UniFFI crate exist and build for both ABIs; the durable spool and the Telegram-backed volume do not.
+Steps 2 and 3 are partly done: the ID-based operations and the UniFFI crate, with the Telegram-backed drive registry, exist and build for both ABIs; the durable spool does not, and the app does not use the registry yet.
 
 1. **Freeze the bridge contract.** Set document-ID encoding, provider modes, local-fsync meaning, URI grant policy, read-only/write gating, and the API 29 floor.
 2. **Add the missing core facade.** Add ID-based recovery operations (open/create/rename/delete exist), and a durable backing spool for the bounded 128 MiB RAM working set. Add regression tests with temporary directories and fake `RemoteStorage`; prove the process-kill case before exposing successful writes to Android. Do not add Android framework types to core.

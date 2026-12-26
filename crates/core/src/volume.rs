@@ -520,6 +520,8 @@ struct PartialWrite<S> {
     vol: Volume<S>,
     id: NodeId,
     guard: Arc<Mutex<NodeState>>,
+    /// Released after `drop` cleared the mark, so it is never another writer's.
+    _writer: tokio::sync::OwnedMutexGuard<()>,
 }
 
 impl<S> Drop for PartialWrite<S> {
@@ -1629,8 +1631,11 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn write(&self, h: Handle, offset: u64, data: &[u8]) -> Result<()> {
         let stop = &self.inner.quiesce;
         let mut partial = None;
-        self.write_until(h, offset, data, stop, &mut 0, &mut partial)
-            .await
+        let result = self
+            .write_until(h, offset, data, stop, &mut 0, &mut partial)
+            .await;
+        self.hook("write.ended");
+        result
     }
 
     /// Like [`Volume::write`]; cancelling `token` ends this write with `Cancelled`, leaving other
@@ -1697,7 +1702,8 @@ impl<S: RemoteStorage> Volume<S> {
             self.ensure_not_remote_view(&self.file(id)?)?;
             return Ok(()); // nothing to change: no download, no dirty data
         }
-        let _writer = if self.inner.cfg.memory_staging {
+        // a split write hands this to `partial`, which outlives this call
+        let mut writer = if self.inner.cfg.memory_staging {
             Some(self.lock_writer(id, stop).await?)
         } else {
             None
@@ -1718,13 +1724,17 @@ impl<S: RemoteStorage> Volume<S> {
                 data.len() - written
             };
             let chunk_end = write_offset + chunk_len as u64;
-            if partial.is_none() && written + chunk_len < data.len() {
+            // only RAM staging splits a write, and only the first chunk still has the lock
+            if written + chunk_len < data.len()
+                && let Some(_writer) = writer.take()
+            {
                 let guard = self.guard(id);
                 lock(&guard).partial_write = true;
                 *partial = Some(PartialWrite {
                     vol: self.clone(),
                     id,
                     guard,
+                    _writer,
                 });
             }
             let chunk = &data[written..written + chunk_len];

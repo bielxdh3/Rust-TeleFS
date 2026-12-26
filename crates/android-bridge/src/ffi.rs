@@ -284,8 +284,8 @@ impl<S: RemoteStorage> DriveOps for facade::Drive<S> {
     }
 }
 
-/// One open drive. Kotlin gets no constructor yet: opening one needs a signed-in Telegram client,
-/// which the bridge does not expose so far.
+/// One open drive. Kotlin gets one from [`DriveRegistry::open`] or
+/// [`DriveRegistry::open_encrypted`], reached through `AndroidBackend::drives`.
 #[derive(uniffi::Object)]
 pub struct Drive(Box<dyn DriveOps>);
 
@@ -621,8 +621,8 @@ impl<T: Transport> LoginOps for login::Login<T> {
     }
 }
 
-/// The sign-in. Like [`Drive`], Kotlin gets no constructor until the bridge carries the real
-/// Telegram client and a session store.
+/// The sign-in. Kotlin gets it from `AndroidBackend::login`, over the real Telegram client, with
+/// the session kept in the app's [`AndroidSecretStore`].
 #[derive(uniffi::Object)]
 pub struct Login(Box<dyn LoginOps>);
 
