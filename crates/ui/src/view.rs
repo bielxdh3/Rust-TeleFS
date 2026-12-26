@@ -2185,7 +2185,7 @@ fn forget_device(ui: &mut egui::Ui, drive: &str, device: &str, actions: &mut Vec
         "Only for a PC that will not come back: files it has not caught up with may stop opening there.",
     );
     ui.horizontal_wrapped(|ui| {
-        if ui.button(tr("Remove it for good")).clicked() {
+        if ui.button(tf!("Remove {} for good", device)).clicked() {
             actions.push(Action::ForgetSyncDevice {
                 drive: drive.to_owned(),
                 device: device.to_owned(),
