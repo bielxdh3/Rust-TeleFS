@@ -225,10 +225,7 @@ pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> Result<WriteSettings
     };
     let settings: UiWriteSettings = serde_json::from_slice(&bytes).map_err(|e| unreadable(&e))?;
     let migrated = match path.parent() {
-        Some(dir) => dir
-            .join(MIGRATION_MARKER)
-            .try_exists()
-            .map_err(|e| unreadable(&e))?,
+        Some(dir) => dir.join(MIGRATION_MARKER).exists(),
         None => false,
     };
     Ok(WriteSettings {

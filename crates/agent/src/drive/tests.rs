@@ -266,3 +266,19 @@ fn an_empty_catalog_has_no_dirty_cache_data_and_is_left_alone() {
     assert_eq!(dirty, 0);
     assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
 }
+
+/// Regression: a migration marker that could not be looked up was taken for absent, which moved a
+/// chosen 256 MiB buffer back up to the default. A link to itself cannot be looked up.
+#[test]
+fn a_migration_marker_that_cannot_be_looked_up_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("ui-settings.json");
+    std::fs::write(&settings_path, br#"{"write_buffer_mb":256}"#).unwrap();
+    let marker = temp.path().join(telefs_ipc::write_buffer::MIGRATION_MARKER);
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&marker, &marker).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&marker, &marker).unwrap();
+
+    assert!(load_write_settings_for(&settings_path, 2048).is_err());
+}

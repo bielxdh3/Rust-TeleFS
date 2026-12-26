@@ -1315,3 +1315,23 @@ async fn unreadable_or_damaged_write_settings_stop_the_start() {
     std::fs::remove_file(&file).unwrap();
     assert!(start().is_ok());
 }
+
+/// Regression: a ledger that could not be read was taken for unknown, and publishing saved that
+/// over the real one. A folder in the file's place stands for a file that cannot be read.
+#[test]
+fn an_unreadable_ledger_is_not_saved_back_as_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        Ledger::try_load(&dir.path().join("none")),
+        Ok(Ledger::unknown())
+    );
+    assert!(Ledger::try_load(dir.path()).is_err());
+}
+
+/// Regression: a mirroring state that could not be read was answered as mirroring being on.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_mirroring_state_is_not_reported_as_on() {
+    let fx = Routed::new().await;
+    std::fs::create_dir_all(fx.agent.mirror_file("d1")).unwrap();
+    assert!(fx.agent.set_folder_mirroring("d1", true).await.is_err());
+}

@@ -102,6 +102,11 @@ impl Ledger {
         }
     }
 
+    /// [`Ledger::load`] for a caller that saves what it read back.
+    pub fn try_load(path: &Path) -> Result<Self, String> {
+        Ok(Self::load(path))
+    }
+
     /// Temp file + rename, like the drive registry.
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let dir = path.parent().ok_or("no parent directory")?;

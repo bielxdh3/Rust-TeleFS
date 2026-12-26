@@ -1149,7 +1149,7 @@ impl<T: Transport> SnapCtx<T> {
                     .await
                     .map_err(|e| e.to_string())?;
                 if restored_head_id == *latest_id && hash_hex(&bytes) == pending.catalog_hash {
-                    let next = Ledger::load(&self.ledger).published(
+                    let next = Ledger::try_load(&self.ledger)?.published(
                         pending.export_ms,
                         head.snapshot.msg,
                         head.prev.as_ref().map(|(_, snapshot)| snapshot.msg),
@@ -1362,7 +1362,7 @@ impl<T: Transport> SnapCtx<T> {
         if sync_position_before == SnapshotSync::Waiting {
             return Ok(SnapshotPublish::Postponed);
         }
-        let before = Ledger::load(&self.ledger);
+        let before = Ledger::try_load(&self.ledger)?;
         let ledger = before.exporting(snapshots::now_ms());
         ledger.save(&self.ledger)?;
         let expected_head = latest.as_ref().map(|(id, _)| *id);
