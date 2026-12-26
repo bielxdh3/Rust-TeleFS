@@ -177,10 +177,7 @@ async fn both_pcs_keep_offline_edits_against_deletes_after_a_long_offline_period
         .map(|(_, bytes)| bytes.as_slice())
         .collect();
     shared_edits.sort_unstable();
-    assert_eq!(
-        shared_edits,
-        [b"A final".as_slice(), b"B final".as_slice()]
-    );
+    assert_eq!(shared_edits, [b"A final".as_slice(), b"B final".as_slice()]);
     assert_eq!(
         on_a.iter()
             .filter(|(name, _)| name.starts_with("deleted-by-a"))
@@ -199,8 +196,16 @@ async fn both_pcs_keep_offline_edits_against_deletes_after_a_long_offline_period
     assert!(b.vol.sync_pending().unwrap().is_empty());
 
     settle(&a, &b).await;
-    assert_eq!(top_level_files(&a).await, on_a, "a repeated pass adds no copy");
-    assert_eq!(top_level_files(&b).await, on_b, "a repeated pass adds no copy");
+    assert_eq!(
+        top_level_files(&a).await,
+        on_a,
+        "a repeated pass adds no copy"
+    );
+    assert_eq!(
+        top_level_files(&b).await,
+        on_b,
+        "a repeated pass adds no copy"
+    );
 }
 
 #[tokio::test]
