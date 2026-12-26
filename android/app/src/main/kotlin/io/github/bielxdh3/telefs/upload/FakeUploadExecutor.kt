@@ -14,14 +14,20 @@ class FakeUploadExecutor(
     // The service sends off the main thread while the screen acts on it.
     @Volatile private var files = listOf<Upload>()
     private var lastId = 0
+    // The bridge's queue belongs to one drive; this one holds every drive's.
+    @Volatile private var drives = mapOf<ULong, Int?>()
 
     /** Queues an invented file and returns its id. */
     @Synchronized
-    fun add(name: String, size: Long): Int {
+    fun add(name: String, size: Long, drive: Int? = null): Int {
         val id = ++lastId
+        drives = drives + (id.toULong() to drive)
         files = files + Upload(id.toULong(), ByteArray(16), name, size.toULong(), 0uL, UploadState.QUEUED)
         return id
     }
+
+    /** The drive an upload was queued on. */
+    fun driveOf(id: Int) = drives[id.toULong()]
 
     /** Makes one fail, which invented data never does by itself. */
     fun fail(id: ULong) = change({ it.id == id }) { it.copy(state = UploadState.FAILED) }
