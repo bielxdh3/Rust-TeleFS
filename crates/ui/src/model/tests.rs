@@ -423,6 +423,31 @@ fn folder_mirroring_is_read_with_the_page_and_changed_on_request() {
     assert_eq!(r.m().folder_mirroring.get("d1"), Some(&true));
 }
 
+#[test]
+fn folder_mirroring_whose_answer_was_lost_is_asked_again_on_refresh() {
+    let list = |body: &RequestBody| matches!(body, RequestBody::ListFolderChannels { .. });
+    let get = RequestBody::GetFolderMirroring { drive: "d1".into() };
+    let routes = || {
+        Ok(ResponseBody::FolderChannels {
+            drive: "d1".into(),
+            mappings: vec![],
+        })
+    };
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
+    r.act(Action::Navigate(Page::Backup));
+    r.reply(list, routes());
+    r.reply(
+        |body| *body == get,
+        Err(ReplyError::Transport("the connection was lost".into())),
+    );
+
+    r.take_sent();
+    r.act(Action::RefreshSyncData);
+    r.reply(list, routes());
+    // without an answer the card has no mirroring switch at all
+    assert!(r.sent().contains(&get));
+}
+
 // --- login ------------------------------------------------------------------------------------
 
 #[test]
