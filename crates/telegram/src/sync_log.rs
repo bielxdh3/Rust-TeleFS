@@ -209,8 +209,11 @@ impl<T: Transport> SyncLog<T> {
         let prefix = format!("{CAPTION_TAG} kind={KIND} ");
         let mut entries = Vec::new();
         for message in messages {
-            let Some(doc) = message.doc.filter(|_| message.text.starts_with(&prefix)) else {
+            if !message.text.starts_with(&prefix) {
                 continue;
+            }
+            let Some(doc) = message.doc else {
+                return Err(SnapshotError::MissingDocument);
             };
             let bytes = self
                 .storage
