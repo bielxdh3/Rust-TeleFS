@@ -1572,11 +1572,9 @@ impl Cache {
         Ok(recovered)
     }
 
-    /// Persist RAM-only dirty blocks before a normal unmount or shutdown. Each cache file is
-    /// synced before its durable index flips `volatile` off, so a failure leaves the RAM copy
-    /// authoritative and safe to retry.
-    pub(crate) fn spill_volatile_entries_to_disk(&self) -> Result<u64> {
-        let nodes: Vec<NodeId> = self.db.with(|c| {
+    /// RAM-only dirty entries, which a normal unmount or shutdown has to persist.
+    pub(crate) fn volatile_dirty_nodes(&self) -> Result<Vec<NodeId>> {
+        self.db.with(|c| {
             let mut rows = c.prepare(
                 "SELECT e.node FROM cache_entries e JOIN nodes n ON n.id = e.node
                  WHERE e.dirty = 1 AND e.volatile = 1 AND n.deleted = 0 ORDER BY e.node",
@@ -1587,12 +1585,7 @@ impl Cache {
                 .into_iter()
                 .map(|node| node as u64)
                 .collect())
-        })?;
-        let mut spilled = 0;
-        for node in nodes {
-            spilled += self.spill_volatile_entry_to_disk(node)?;
-        }
-        Ok(spilled)
+        })
     }
 
     /// Persist one RAM-only dirty entry. The volume holds the node guard when callers may be
@@ -1658,9 +1651,9 @@ impl Cache {
         Ok(spilled)
     }
 
-    /// Fsync dirty entries already backed by disk and durably clear their unsynced marker.
-    pub(crate) fn sync_unsynced_dirty_files(&self) -> Result<()> {
-        let nodes: Vec<NodeId> = self.db.with(|c| {
+    /// Dirty entries backed by disk that hold bytes written since their last fsync.
+    pub(crate) fn unsynced_dirty_nodes(&self) -> Result<Vec<NodeId>> {
+        self.db.with(|c| {
             let mut st = c.prepare(
                 "SELECT node FROM cache_entries
                  WHERE dirty = 1 AND volatile = 0 AND unsynced = 1 ORDER BY node",
@@ -1671,21 +1664,23 @@ impl Cache {
                 .into_iter()
                 .map(|node| node as u64)
                 .collect())
-        })?;
-        for node in nodes {
-            let file = self.open_read(node)?;
-            file.sync_all()?;
-            self.fsyncs.fetch_add(1, Ordering::Relaxed);
-        }
-        self.test_hook("persist.synced");
-        self.db.tx_durable(|c| {
-            c.execute(
-                "UPDATE cache_entries SET unsynced = 0
-                 WHERE dirty = 1 AND volatile = 0 AND unsynced = 1",
-                [],
-            )?;
-            Ok(())
         })
+    }
+
+    /// Fsync one such entry and durably clear its unsynced marker. The volume holds the node
+    /// guard, so no write can land between the two.
+    pub(crate) fn sync_unsynced_dirty_file(&self, node: NodeId) -> Result<()> {
+        if !self
+            .entry(node)?
+            .is_some_and(|entry| entry.dirty && !entry.volatile && entry.unsynced)
+        {
+            return Ok(());
+        }
+        let file = self.open_read(node)?;
+        file.sync_all()?;
+        self.fsyncs.fetch_add(1, Ordering::Relaxed);
+        self.test_hook("persist.synced");
+        self.mark_synced(node)
     }
 
     /// Give the disk space of `[off, off + len)` of the node's file back. Best effort: the

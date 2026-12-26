@@ -1311,10 +1311,21 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Persist pending writes before a normal unmount or shutdown. RAM-only writes are copied
-    /// to disk; disk-backed writes since their last fsync are synced in place.
+    /// to disk; disk-backed writes since their last fsync are synced in place. Each file is
+    /// persisted under its node guard: a write still running cannot change it halfway.
     pub fn persist_pending_writes_to_disk(&self) -> Result<u64> {
-        let spilled = self.inner.cache.spill_volatile_entries_to_disk()?;
-        self.inner.cache.sync_unsynced_dirty_files()?;
+        let cache = &self.inner.cache;
+        let mut spilled = 0;
+        for id in cache.volatile_dirty_nodes()? {
+            let guard = self.guard(id);
+            let _st = lock(&guard);
+            spilled += cache.spill_volatile_entry_to_disk(id)?;
+        }
+        for id in cache.unsynced_dirty_nodes()? {
+            let guard = self.guard(id);
+            let _st = lock(&guard);
+            cache.sync_unsynced_dirty_file(id)?;
+        }
         Ok(spilled)
     }
 
