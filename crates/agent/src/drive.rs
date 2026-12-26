@@ -210,20 +210,34 @@ pub fn load_write_settings(path: &Path) -> Result<WriteSettings, String> {
 
 /// [`load_write_settings`] for a PC whose RAM buffer may be at most `cap_mb`. The old 256 MiB
 /// default moves up to the new default until the migration marker next to the file exists; a
-/// value above the cap is brought down to it. Only a missing file means the defaults: after a
-/// failed read the person's write mode and buffer are unknown.
+/// value above the cap is brought down to it. Like the window, it reads the `.bak` of a file that
+/// is missing or cannot be read. Only two missing files mean the defaults: after a failed read
+/// with no good backup the person's write mode and buffer are unknown.
 pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> Result<WriteSettings, String> {
     let fresh = WriteSettings {
         buffer_limit_mb: default_mb(cap_mb),
         ..WriteSettings::default()
     };
     let unreadable = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(fresh),
-        Err(e) => return Err(unreadable(&e)),
+    let read = |file: &Path| -> Result<Option<UiWriteSettings>, String> {
+        match std::fs::read(file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| unreadable(&e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(unreadable(&e)),
+        }
     };
-    let settings: UiWriteSettings = serde_json::from_slice(&bytes).map_err(|e| unreadable(&e))?;
+    let backup = || read(&path.with_extension("json.bak"));
+    let found = match read(path) {
+        Ok(Some(settings)) => Some(settings),
+        Ok(None) => backup()?,
+        // the first failure is the one to report
+        Err(e) => Some(backup().ok().flatten().ok_or(e)?),
+    };
+    let Some(settings) = found else {
+        return Ok(fresh);
+    };
     let migrated = match path.parent() {
         Some(dir) => dir
             .join(MIGRATION_MARKER)
