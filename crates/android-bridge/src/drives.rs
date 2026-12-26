@@ -46,6 +46,17 @@ pub struct DriveRecord {
     pub encrypted: bool,
 }
 
+/// A drive channel of the signed-in account, as [`Registry::discover`] sees it.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FoundDrive {
+    pub channel_id: i64,
+    pub name: String,
+    /// `false` when a newer version wrote the drive.
+    pub supported: bool,
+    /// Already in this phone's list.
+    pub added: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 struct DriveList {
     version: u32,
@@ -124,6 +135,14 @@ impl<T: Transport> Registry<T> {
         }
         drives.push(record);
         self.save(drives).map_err(|e| CoreError::Io(e).into())
+    }
+
+    pub fn discover(&self, _cancel: &Cancellation) -> Result<Vec<FoundDrive>> {
+        Err(ErrorCode::Internal.into())
+    }
+
+    pub fn adopt(&self, _channel_id: i64, _cancel: &Cancellation) -> Result<DriveRecord> {
+        Err(ErrorCode::Internal.into())
     }
 
     /// The limits every drive of this phone opens with.

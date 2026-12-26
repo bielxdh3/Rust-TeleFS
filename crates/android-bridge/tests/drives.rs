@@ -10,7 +10,7 @@ use telefs_android_bridge::error::{BridgeError, ErrorCode};
 use telefs_android_bridge::ffi;
 use telefs_android_bridge::runtime::Cancellation;
 use telefs_core::catalog::{ROOT_ID, RemoteViewFile};
-use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
+use telefs_core::crypto::{KdfParams, KeyStore, MemoryKeyStore, create_key};
 use telefs_core::volume::{DeviceResourceProfile, UploadOutcome, Volume, VolumeConfig};
 use telefs_telegram::error::TgError;
 use telefs_telegram::snapshot::{RemoteRouting, SnapshotStore, catalog_bytes};
@@ -628,4 +628,151 @@ async fn a_file_the_pc_imported_from_a_chat_is_read_on_the_phone() {
     let read = file.read_at(0, 100, &Cancellation::new()).await;
     assert_eq!(read.unwrap(), b"from a chat");
     file.close().unwrap();
+}
+
+/// What an encrypted drive of another PC leaves in its channel: a file and a snapshot that
+/// carries the password-wrapped key. Returns that wrapped key.
+async fn published_by_an_encrypted_pc(
+    dir: &Path,
+    fake: &Arc<FakeTransport>,
+    drive: &DriveRecord,
+) -> Vec<u8> {
+    let keys = MemoryKeyStore::new();
+    let cheap = KdfParams {
+        memory_kib: 64,
+        iterations: 1,
+        parallelism: 1,
+    };
+    let key = create_key(&keys, "made-up-password", cheap).unwrap();
+    let envelope = keys.load().unwrap().unwrap();
+    let channel = ChannelRef {
+        id: drive.channel_id,
+        access_hash: drive.access_hash,
+    };
+    let storage = TelegramStorage::new(
+        fake.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let volume = Volume::open_encrypted(
+        &dir.join("pc"),
+        Arc::new(storage.clone()),
+        VolumeConfig::default(),
+        &key,
+    )
+    .unwrap();
+    let h = volume.create("/secret.bin").unwrap();
+    volume.write(h, 0, b"from the pc").await.unwrap();
+    volume.close(h).unwrap();
+    for report in volume.run_uploads(1).await.unwrap() {
+        assert_eq!(report.outcome, UploadOutcome::Confirmed);
+    }
+    let (bytes, taken) = catalog_bytes(&volume, dir).unwrap();
+    SnapshotStore::new(storage, Some(key))
+        .with_key_envelope(Some(envelope.clone()))
+        .publish(&bytes, taken)
+        .await
+        .unwrap();
+    envelope
+}
+
+#[tokio::test]
+async fn an_encrypted_drive_from_a_pc_opens_on_a_new_phone_with_its_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(&dir.path().join("phone"), &fake);
+    let drive = record(&fake, "aa", true);
+    registry.add(drive.clone()).unwrap();
+    let envelope = published_by_an_encrypted_pc(dir.path(), &fake, &drive).await;
+    let keys = MemoryKeyStore::new();
+
+    let wrong = registry.open(
+        "aa",
+        Some((&keys, "another-password")),
+        &Cancellation::new(),
+    );
+    assert_eq!(code(wrong), ErrorCode::BadPassword);
+    assert_eq!(keys.load().unwrap(), None, "a wrong password saves nothing");
+
+    let opened = registry
+        .open(
+            "aa",
+            Some((&keys, "made-up-password")),
+            &Cancellation::new(),
+        )
+        .unwrap();
+    let files = opened.list_children(ROOT_ID, 0, 10).unwrap();
+    assert_eq!(files[0].name, "secret.bin");
+    assert_eq!(keys.load().unwrap(), Some(envelope));
+}
+
+#[tokio::test]
+async fn the_phone_finds_the_accounts_drives_and_no_other_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    registry.add(record(&fake, "aa", false)).unwrap();
+    let new = fake.seed_channel("Photos", "telefs-volume:1:abc123").channel;
+    let newer = fake.seed_channel("Later", "telefs-volume:99:def456").channel;
+    fake.seed_channel("News", "not a drive");
+
+    let found = registry.discover(&Cancellation::new()).unwrap();
+
+    let summary: Vec<_> = found
+        .iter()
+        .map(|d| (d.name.as_str(), d.supported, d.added))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("aa", true, true),
+            ("Photos", true, false),
+            ("Later", false, false),
+        ]
+    );
+    assert_eq!(found[1].channel_id, new.id);
+    assert_eq!(found[2].channel_id, newer.id);
+}
+
+#[tokio::test]
+async fn a_found_drive_is_adopted_with_what_its_snapshot_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(&dir.path().join("phone"), &fake);
+    let channel = fake.seed_channel("Photos", "telefs-volume:1:abc123").channel;
+    let drive = DriveRecord {
+        id: "abc123".into(),
+        name: "Photos".into(),
+        channel_id: channel.id,
+        access_hash: channel.access_hash,
+        encrypted: true,
+    };
+    let cancel = Cancellation::new();
+
+    // Nothing published yet: opening it would keep an empty catalog for good.
+    let early = registry.adopt(channel.id, &cancel);
+    assert_eq!(code(early), ErrorCode::NotFound);
+    assert!(registry.drives().unwrap().is_empty());
+
+    published_by_an_encrypted_pc(dir.path(), &fake, &drive).await;
+    assert_eq!(registry.adopt(channel.id, &cancel).unwrap(), drive);
+    assert_eq!(registry.drives().unwrap(), [drive]);
+    let again = registry.adopt(channel.id, &cancel);
+    assert_eq!(code(again), ErrorCode::AlreadyExists);
+}
+
+#[test]
+fn a_channel_that_is_not_a_readable_drive_is_not_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    let news = fake.seed_channel("News", "not a drive").channel;
+    let newer = fake.seed_channel("Later", "telefs-volume:99:def456").channel;
+    let cancel = Cancellation::new();
+
+    assert_eq!(code(registry.adopt(news.id, &cancel)), ErrorCode::NotFound);
+    let refused = registry.adopt(newer.id, &cancel);
+    assert_eq!(code(refused), ErrorCode::UnsupportedSchema);
+    assert!(registry.drives().unwrap().is_empty());
 }
