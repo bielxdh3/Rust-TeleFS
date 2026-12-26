@@ -713,8 +713,12 @@ async fn the_phone_finds_the_accounts_drives_and_no_other_channel() {
     let fake = Arc::new(FakeTransport::new());
     let registry = registry(dir.path(), &fake);
     registry.add(record(&fake, "aa", false)).unwrap();
-    let new = fake.seed_channel("Photos", "telefs-volume:1:abc123").channel;
-    let newer = fake.seed_channel("Later", "telefs-volume:99:def456").channel;
+    let new = fake
+        .seed_channel("Photos", "telefs-volume:1:abc123")
+        .channel;
+    let newer = fake
+        .seed_channel("Later", "telefs-volume:99:def456")
+        .channel;
     fake.seed_channel("News", "not a drive");
 
     let found = registry.discover(&Cancellation::new()).unwrap();
@@ -740,7 +744,9 @@ async fn a_found_drive_is_adopted_with_what_its_snapshot_says() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeTransport::new());
     let registry = registry(&dir.path().join("phone"), &fake);
-    let channel = fake.seed_channel("Photos", "telefs-volume:1:abc123").channel;
+    let channel = fake
+        .seed_channel("Photos", "telefs-volume:1:abc123")
+        .channel;
     let drive = DriveRecord {
         id: "abc123".into(),
         name: "Photos".into(),
@@ -768,7 +774,9 @@ fn a_channel_that_is_not_a_readable_drive_is_not_adopted() {
     let fake = Arc::new(FakeTransport::new());
     let registry = registry(dir.path(), &fake);
     let news = fake.seed_channel("News", "not a drive").channel;
-    let newer = fake.seed_channel("Later", "telefs-volume:99:def456").channel;
+    let newer = fake
+        .seed_channel("Later", "telefs-volume:99:def456")
+        .channel;
     let cancel = Cancellation::new();
 
     assert_eq!(code(registry.adopt(news.id, &cancel)), ErrorCode::NotFound);

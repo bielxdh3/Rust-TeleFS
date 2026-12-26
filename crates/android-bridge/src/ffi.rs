@@ -714,6 +714,8 @@ impl KeyStore for DriveKeyStoreAdapter {
 trait DriveRegistryOps: Send + Sync {
     fn drives(&self) -> Result<Vec<drives::DriveRecord>>;
     fn add(&self, record: drives::DriveRecord) -> Result<()>;
+    fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>>;
+    fn adopt(&self, channel_id: i64, cancel: &runtime::Cancellation) -> Result<drives::DriveRecord>;
     fn open(
         &self,
         id: &str,
@@ -729,6 +731,18 @@ impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
 
     fn add(&self, record: drives::DriveRecord) -> Result<()> {
         Ok(drives::Registry::add(self, record)?)
+    }
+
+    fn discover(&self, cancel: &runtime::Cancellation) -> Result<Vec<drives::FoundDrive>> {
+        Ok(drives::Registry::discover(self, cancel)?)
+    }
+
+    fn adopt(
+        &self,
+        channel_id: i64,
+        cancel: &runtime::Cancellation,
+    ) -> Result<drives::DriveRecord> {
+        Ok(drives::Registry::adopt(self, channel_id, cancel)?)
     }
 
     fn open(
@@ -761,6 +775,20 @@ impl DriveRegistry {
 
     pub fn add(&self, record: drives::DriveRecord) -> Result<()> {
         self.0.add(record)
+    }
+
+    /// The drive channels of the signed-in account.
+    pub fn discover(&self, cancel: Arc<Cancellation>) -> Result<Vec<drives::FoundDrive>> {
+        self.0.discover(&cancel.0)
+    }
+
+    /// Add a found drive to this phone's list.
+    pub fn adopt(
+        &self,
+        channel_id: i64,
+        cancel: Arc<Cancellation>,
+    ) -> Result<drives::DriveRecord> {
+        self.0.adopt(channel_id, &cancel.0)
     }
 
     /// Open a drive without encryption. Encrypted drives need `open_encrypted`.

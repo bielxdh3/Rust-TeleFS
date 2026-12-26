@@ -14,10 +14,11 @@ use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use telefs_core::crypto::{KeyStore, MasterKey, unlock_key};
+use telefs_core::crypto::{KeyStore, MasterKey, MemoryKeyStore, unlock_key};
 use telefs_core::error::CoreError;
 use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig, holds_a_catalog};
-use telefs_telegram::snapshot::{RemoteRouting, SnapshotError, SnapshotStore, install_catalog};
+use telefs_telegram::channel::{ChannelManager, DiscoveredVolume};
+use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotError, SnapshotStore, install_catalog};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage, decode_dialog_ref};
 use telefs_telegram::transport::{ChannelRef, Transport};
 use tokio_util::sync::CancellationToken;
@@ -137,12 +138,101 @@ impl<T: Transport> Registry<T> {
         self.save(drives).map_err(|e| CoreError::Io(e).into())
     }
 
-    pub fn discover(&self, _cancel: &Cancellation) -> Result<Vec<FoundDrive>> {
-        Err(ErrorCode::Telegram.into())
+    /// The drive channels of the signed-in account. Read-only.
+    pub fn discover(&self, cancel: &Cancellation) -> Result<Vec<FoundDrive>> {
+        let listed = self.drives()?;
+        Ok(self
+            .volumes(cancel)?
+            .into_iter()
+            .map(|volume| FoundDrive {
+                channel_id: volume.channel.channel.id,
+                added: listed
+                    .iter()
+                    .any(|drive| drive.channel_id == volume.channel.channel.id),
+                name: volume.channel.title,
+                supported: !volume.unsupported,
+            })
+            .collect())
     }
 
-    pub fn adopt(&self, _channel_id: i64, _cancel: &Cancellation) -> Result<DriveRecord> {
-        Err(ErrorCode::Telegram.into())
+    /// Add a drive found by [`Registry::discover`] to this phone's list. Its snapshot says
+    /// whether it is encrypted, so a drive that has published none is not found yet: opened now,
+    /// it would keep an empty catalog for good.
+    pub fn adopt(&self, channel_id: i64, cancel: &Cancellation) -> Result<DriveRecord> {
+        let volume = self
+            .volumes(cancel)?
+            .into_iter()
+            .find(|volume| volume.channel.channel.id == channel_id)
+            .ok_or(ErrorCode::NotFound)?;
+        if volume.unsupported {
+            return Err(ErrorCode::UnsupportedSchema.into());
+        }
+        if self.drives()?.iter().any(|d| d.channel_id == channel_id) {
+            return Err(ErrorCode::AlreadyExists.into());
+        }
+        let channel = volume.channel.channel;
+        let head = self
+            .head(channel, &cancel.token())?
+            .ok_or(ErrorCode::NotFound)?;
+        let record = DriveRecord {
+            id: volume.marker.volume_id,
+            name: volume.channel.title,
+            channel_id,
+            access_hash: channel.access_hash,
+            encrypted: head.encrypted,
+        };
+        self.add(record.clone())?;
+        Ok(record)
+    }
+
+    fn volumes(&self, cancel: &Cancellation) -> Result<Vec<DiscoveredVolume>> {
+        let manager = ChannelManager::new(self.transport.clone());
+        Ok(wait(cancellable(&cancel.token(), manager.discover()))??)
+    }
+
+    fn storage(&self, channel: ChannelRef, config: &VolumeConfig) -> TelegramStorage<T> {
+        TelegramStorage::new(
+            self.transport.clone(),
+            channel,
+            storage_config(config),
+            CancellationToken::new(),
+        )
+    }
+
+    fn head(&self, channel: ChannelRef, cancel: &CancellationToken) -> Result<Option<Head>> {
+        let store = SnapshotStore::new(self.storage(channel, &self.volume_config()), None);
+        let latest = wait(cancellable(cancel, store.latest()))?.map_err(restore_error)?;
+        Ok(latest.map(|(_, head)| head))
+    }
+
+    /// A new phone has no wrapped key yet: the PC publishes it with each encrypted snapshot.
+    /// It is stored only once the password has opened it.
+    fn unlock(
+        &self,
+        channel: ChannelRef,
+        store: &dyn KeyStore,
+        password: &str,
+        cancel: &CancellationToken,
+    ) -> Result<MasterKey> {
+        let local = store.load()?;
+        let is_new = local.is_none();
+        let blob = match local {
+            Some(blob) => blob,
+            None => self
+                .head(channel, cancel)?
+                .and_then(|head| head.key_envelope)
+                .ok_or(ErrorCode::KeyUnavailable)?,
+        };
+        let held = MemoryKeyStore::new();
+        held.save(&blob)?;
+        let key = {
+            let _one = lock(&self.deriving);
+            unlock_key(&held, password)?
+        };
+        if is_new {
+            store.save(&blob)?;
+        }
+        Ok(key)
     }
 
     /// The limits every drive of this phone opens with.
@@ -184,26 +274,18 @@ impl<T: Transport> Registry<T> {
         if let Some(volume) = lock(&self.open).get(id) {
             return Ok(Drive::new(volume.clone()));
         }
+        let channel = ChannelRef {
+            id: record.channel_id,
+            access_hash: record.access_hash,
+        };
         let key = if record.encrypted {
             let (store, password) = unlock.ok_or(ErrorCode::KeyUnavailable)?;
-            let _one = lock(&self.deriving);
-            Some(unlock_key(store, password).map_err(|e| match e {
-                CoreError::NotFound => ErrorCode::KeyUnavailable.into(),
-                e => BridgeError::from(e),
-            })?)
+            Some(self.unlock(channel, store, password, &token)?)
         } else {
             None
         };
         let config = self.volume_config();
-        let storage = TelegramStorage::new(
-            self.transport.clone(),
-            ChannelRef {
-                id: record.channel_id,
-                access_hash: record.access_hash,
-            },
-            storage_config(&config),
-            CancellationToken::new(),
-        );
+        let storage = self.storage(channel, &config);
         let folder = self.dir.join("drives").join(&record.id);
         let root = folder.join("vol");
         recover_catalog(&folder, &root, &storage, key.as_ref(), &token)?;
