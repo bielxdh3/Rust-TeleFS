@@ -577,6 +577,11 @@ fn saved_sync_setting(file: &Path) -> std::io::Result<Option<(bool, String)>> {
     Ok(Some((on == "on", device.to_owned())))
 }
 
+/// Why a drive file that could not be read stops what needed it.
+fn unreadable(file: &Path, e: &std::io::Error) -> String {
+    format!("cannot read {}: {e}; try again", file.display())
+}
+
 fn read_if_there(file: &Path) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(file) {
         Ok(text) => Ok(Some(text)),
@@ -722,13 +727,15 @@ impl<T: Transport> SnapCtx<T> {
     }
 
     /// This PC's name, while the drive is being synced.
-    fn sync_device(&self) -> Option<String> {
-        sync_setting(&self.sync_file).and_then(|(on, device)| on.then_some(device))
+    fn sync_device(&self) -> Result<Option<String>, String> {
+        let saved =
+            saved_sync_setting(&self.sync_file).map_err(|e| unreadable(&self.sync_file, &e))?;
+        Ok(saved.and_then(|(on, device)| on.then_some(device)))
     }
 
     /// Where the drive stands, for the window.
     fn sync_status(&self, drive: &str, remote_check_succeeded: bool) -> Result<SyncStatus, String> {
-        let on = self.sync_device().is_some();
+        let on = self.sync_device()?.is_some();
         let count = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
         let (pending, waiting) = if on {
             let (records, waiting) = self.volume.sync_unsent().map_err(|e| e.to_string())?;
@@ -750,19 +757,24 @@ impl<T: Transport> SnapCtx<T> {
     /// Apply what the other PCs posted and post what changed here.
     async fn sync(&self) -> Result<SyncPassState, String> {
         let generation = self.sync_send_gate.generation();
-        let enabled_at_start = self.sync_device().is_some();
+        let enabled_at_start = self.sync_device()?.is_some();
         let result = SyncLog::new(
             self.storage.clone(),
             self.key.clone(),
             self.sync_send_gate.clone(),
         )
-        .sync_once(&self.volume, || self.sync_device(), &self.cancel)
+        // a read that fails during the pass stops it, like sync being switched off
+        .sync_once(
+            &self.volume,
+            || self.sync_device().ok().flatten(),
+            &self.cancel,
+        )
         .await
         .map_err(|e| e.to_string())?;
         Ok(match result {
             Some(_) if generation == self.sync_send_gate.generation() => SyncPassState::Completed,
             None if !enabled_at_start
-                && self.sync_device().is_none()
+                && self.sync_device()?.is_none()
                 && generation == self.sync_send_gate.generation() =>
             {
                 SyncPassState::Disabled
@@ -772,7 +784,7 @@ impl<T: Transport> SnapCtx<T> {
     }
 
     fn sync_position_for_snapshot(&self) -> Result<SnapshotSync, String> {
-        let Some(device) = self.sync_device() else {
+        let Some(device) = self.sync_device()? else {
             return Ok(SnapshotSync::Off);
         };
         // This frontier includes our own records already published but not yet read back.
@@ -1165,8 +1177,14 @@ impl<T: Transport> SnapCtx<T> {
                 self.key.clone(),
                 self.sync_send_gate.clone(),
             );
+            // unreadable is not "off": that would take a conflict copy of a drive that syncs
+            self.sync_device()?;
             let synced = log
-                .sync_once(&self.volume, || self.sync_device(), &self.cancel)
+                .sync_once(
+                    &self.volume,
+                    || self.sync_device().ok().flatten(),
+                    &self.cancel,
+                )
                 .await;
             if self.cancel.is_cancelled() {
                 return Ok(None);
