@@ -247,16 +247,45 @@ fn recover_catalog<T: Transport>(
     let io = |e: std::io::Error| BridgeError::from(CoreError::Io(e));
     // A power loss can keep the name of a catalog and lose its contents.
     let catalog = root.join("catalog.db");
-    if catalog.is_file() && !holds_a_catalog(root) {
-        std::fs::remove_file(&catalog).map_err(io)?;
-    }
-    if catalog.try_exists().map_err(io)? {
+    let catalog_exists = catalog.try_exists().map_err(io)?;
+    if catalog_exists && (!catalog.is_file() || holds_a_catalog(root)) {
         return Ok(());
     }
     std::fs::create_dir_all(root).map_err(io)?;
-    // Something else is there: leave it untouched.
-    if std::fs::read_dir(root).map_err(io)?.next().is_some() {
-        return Err(ErrorCode::Integrity.into());
+    // A cache directory and SQLite sidecars are expected around a catalog. Preserve them when a
+    // remote snapshot can replace the empty database, and refuse to create an empty drive if it
+    // is all that remains locally.
+    let mut cache_exists = false;
+    let mut cache_has_entries = false;
+    let mut has_recovery_data = false;
+    for entry in std::fs::read_dir(root).map_err(io)? {
+        let entry = entry.map_err(io)?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return Err(ErrorCode::Integrity.into());
+        };
+        let kind = entry.file_type().map_err(io)?;
+        match name {
+            "catalog.db" if kind.is_file() && entry.metadata().map_err(io)?.len() == 0 => {}
+            "catalog.db-wal" | "catalog.db-shm" | "catalog.db-journal" if kind.is_file() => {
+                has_recovery_data = true;
+            }
+            "cache" if kind.is_dir() => {
+                cache_exists = true;
+                cache_has_entries = std::fs::read_dir(entry.path())
+                    .map_err(io)?
+                    .next()
+                    .is_some();
+                has_recovery_data |= cache_has_entries;
+            }
+            _ if is_before_restore(name, "cache") && kind.is_dir() => {
+                has_recovery_data = true;
+            }
+            _ if is_catalog_backup(name) && kind.is_file() => {
+                has_recovery_data = true;
+            }
+            _ => return Err(ErrorCode::Integrity.into()),
+        }
     }
     let staged = folder.join("catalog.restore.db");
     // What an interrupted restore left: SQLite would apply an old journal to the new file.
@@ -269,13 +298,82 @@ fn recover_catalog<T: Transport>(
     let store = SnapshotStore::new(storage.clone(), key.cloned());
     let routing = match wait(cancellable(cancel, store.restore_to_with_routing(&staged)))? {
         Ok((_, routing, _)) => routing,
-        Err(SnapshotError::NoSnapshot) => return Ok(()),
+        Err(SnapshotError::NoSnapshot) => {
+            if has_recovery_data {
+                return Err(ErrorCode::Integrity.into());
+            }
+            if catalog_exists {
+                std::fs::remove_file(&catalog).map_err(io)?;
+            }
+            return Ok(());
+        }
         Err(error) => return Err(restore_error(error)),
     };
     // The routes first: once the catalog is in place nothing restores them again.
     let json = serde_json::to_vec(&routing).map_err(|_| ErrorCode::Integrity)?;
     write_atomic(folder, ROUTING_FILE, &json).map_err(io)?;
+    if cache_exists {
+        move_before_restore(root, "cache").map_err(io)?;
+    }
+    for name in [
+        "catalog.db",
+        "catalog.db-wal",
+        "catalog.db-shm",
+        "catalog.db-journal",
+    ] {
+        move_before_restore(root, name).map_err(io)?;
+    }
     install_catalog(root, &staged).map_err(io)
+}
+
+fn is_before_restore(name: &str, original: &str) -> bool {
+    let base = format!("{original}.before-restore");
+    name == base
+        || name
+            .strip_prefix(&format!("{base}."))
+            .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_catalog_backup(name: &str) -> bool {
+    ["catalog.db", "catalog.db-wal", "catalog.db-shm", "catalog.db-journal"]
+        .into_iter()
+        .any(|original| is_before_restore(name, original))
+}
+
+fn next_before_restore(root: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let mut generation = 0u64;
+    loop {
+        let suffix = if generation == 0 {
+            format!("{name}.before-restore")
+        } else {
+            format!("{name}.before-restore.{generation}")
+        };
+        let path = root.join(suffix);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e),
+            Ok(_) => {
+                generation = generation.checked_add(1).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "no catalog recovery backup name available",
+                    )
+                })?;
+            }
+        }
+    }
+}
+
+fn move_before_restore(root: &Path, name: &str) -> std::io::Result<()> {
+    let from = root.join(name);
+    match std::fs::symlink_metadata(&from) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let to = next_before_restore(root, name)?;
+    std::fs::rename(&from, &to)?;
+    Ok(())
 }
 
 fn load_routing(folder: &Path) -> Result<RemoteRouting> {
