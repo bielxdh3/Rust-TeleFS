@@ -9,14 +9,22 @@ mod transfer;
 
 pub use transfer::{LocalFile, TransferProgress};
 
-use crate::{error, facade, login, runtime, uploads};
+use crate::{drives, error, facade, login, runtime, uploads};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use telefs_core::catalog;
+use telefs_core::crypto::KeyStore;
+use telefs_core::error::CoreError;
 use telefs_core::storage::RemoteStorage;
 use telefs_telegram::auth::AuthState;
 use telefs_telegram::transport::Transport;
+use zeroize::Zeroizing;
+
+#[cfg(feature = "grammers")]
+use telefs_telegram::grammers_impl::{GrammersTransport, MemSession};
+#[cfg(feature = "grammers")]
+use telefs_telegram::secrets::{ApiCreds, SecretError, SecretStore as TelegramSecretStore};
 
 #[uniffi::export]
 pub fn bridge_version() -> String {
@@ -659,5 +667,199 @@ impl Login {
     /// Poll [`Login::state`] meanwhile. Any other step stops it, with `cancelled`.
     pub async fn run_qr(&self, cancel: Arc<Cancellation>) -> Result<()> {
         self.0.run_qr(&cancel.0).await
+    }
+}
+
+/// An app-owned secure store. Session bytes and API credentials cross this callback but never
+/// go to logs or a path managed by the bridge.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum StoreError {
+    #[error("secure storage operation failed")]
+    Failed,
+}
+
+#[uniffi::export(with_foreign)]
+pub trait AndroidSecretStore: Send + Sync {
+    fn get(&self, key: String) -> std::result::Result<Option<Vec<u8>>, StoreError>;
+    fn put(&self, key: String, value: Vec<u8>) -> std::result::Result<(), StoreError>;
+    fn remove(&self, key: String) -> std::result::Result<(), StoreError>;
+}
+
+#[uniffi::export(with_foreign)]
+pub trait DriveKeyStore: Send + Sync {
+    /// The blob is already password-wrapped; the app stores only this ciphertext.
+    fn load(&self, drive_id: String) -> std::result::Result<Option<Vec<u8>>, StoreError>;
+    fn save(&self, drive_id: String, blob: Vec<u8>) -> std::result::Result<(), StoreError>;
+}
+
+struct DriveKeyStoreAdapter {
+    drive_id: String,
+    store: Arc<dyn DriveKeyStore>,
+}
+
+impl KeyStore for DriveKeyStoreAdapter {
+    fn load(&self) -> telefs_core::error::Result<Option<Vec<u8>>> {
+        self.store
+            .load(self.drive_id.clone())
+            .map_err(|_| CoreError::Io(std::io::Error::other("wrapped key store failed")))
+    }
+
+    fn save(&self, blob: &[u8]) -> telefs_core::error::Result<()> {
+        self.store
+            .save(self.drive_id.clone(), blob.to_vec())
+            .map_err(|_| CoreError::Io(std::io::Error::other("wrapped key store failed")))
+    }
+}
+
+trait DriveRegistryOps: Send + Sync {
+    fn drives(&self) -> Result<Vec<drives::DriveRecord>>;
+    fn add(&self, record: drives::DriveRecord) -> Result<()>;
+    fn open(
+        &self,
+        id: &str,
+        unlock: Option<(&dyn KeyStore, &str)>,
+        cancel: &runtime::Cancellation,
+    ) -> Result<Arc<Drive>>;
+}
+
+impl<T: Transport> DriveRegistryOps for drives::Registry<T> {
+    fn drives(&self) -> Result<Vec<drives::DriveRecord>> {
+        Ok(drives::Registry::drives(self)?)
+    }
+
+    fn add(&self, record: drives::DriveRecord) -> Result<()> {
+        Ok(drives::Registry::add(self, record)?)
+    }
+
+    fn open(
+        &self,
+        id: &str,
+        unlock: Option<(&dyn KeyStore, &str)>,
+        cancel: &runtime::Cancellation,
+    ) -> Result<Arc<Drive>> {
+        Ok(Drive::wrap(drives::Registry::open(self, id, unlock, cancel)?))
+    }
+}
+
+/// The phone's drive list and open volumes, backed by one shared Telegram transport.
+#[derive(uniffi::Object)]
+pub struct DriveRegistry(Box<dyn DriveRegistryOps>);
+
+impl DriveRegistry {
+    pub fn wrap<T: Transport>(registry: drives::Registry<T>) -> Arc<Self> {
+        Arc::new(Self(Box::new(registry)))
+    }
+}
+
+#[uniffi::export]
+impl DriveRegistry {
+    pub fn drives(&self) -> Result<Vec<drives::DriveRecord>> {
+        self.0.drives()
+    }
+
+    pub fn add(&self, record: drives::DriveRecord) -> Result<()> {
+        self.0.add(record)
+    }
+
+    /// Open a drive without encryption. Encrypted drives need `open_encrypted`.
+    pub fn open(&self, id: String, cancel: Arc<Cancellation>) -> Result<Arc<Drive>> {
+        self.0.open(&id, None, &cancel.0)
+    }
+
+    pub fn open_encrypted(
+        &self,
+        id: String,
+        password: String,
+        key_store: Arc<dyn DriveKeyStore>,
+        cancel: Arc<Cancellation>,
+    ) -> Result<Arc<Drive>> {
+        let password = Zeroizing::new(password);
+        let key_store = DriveKeyStoreAdapter {
+            drive_id: id.clone(),
+            store: key_store,
+        };
+        self.0
+            .open(&id, Some((&key_store, password.as_str())), &cancel.0)
+    }
+}
+
+#[cfg(feature = "grammers")]
+struct SecretStoreAdapter(Arc<dyn AndroidSecretStore>);
+
+#[cfg(feature = "grammers")]
+impl TelegramSecretStore for SecretStoreAdapter {
+    fn get(&self, key: &str) -> std::result::Result<Option<Vec<u8>>, SecretError> {
+        self.0
+            .get(key.to_owned())
+            .map_err(|_| SecretError::Io("Android secure store failed".into()))
+    }
+
+    fn put(&self, key: &str, value: &[u8]) -> std::result::Result<(), SecretError> {
+        self.0
+            .put(key.to_owned(), value.to_vec())
+            .map_err(|_| SecretError::Io("Android secure store failed".into()))
+    }
+
+    fn remove(&self, key: &str) -> std::result::Result<(), SecretError> {
+        self.0
+            .remove(key.to_owned())
+            .map_err(|_| SecretError::Io("Android secure store failed".into()))
+    }
+}
+
+/// The real Telegram client and the login/drive objects the app uses over UniFFI.
+#[cfg(feature = "grammers")]
+#[derive(uniffi::Object)]
+pub struct AndroidBackend {
+    login: Arc<Login>,
+    drives: Arc<DriveRegistry>,
+}
+
+#[cfg(feature = "grammers")]
+#[uniffi::export]
+impl AndroidBackend {
+    /// Create the real transport without connecting. Stored session bytes stay in the app's
+    /// secure store; the first network request is a login check or drive operation.
+    #[uniffi::constructor]
+    pub fn new(
+        data_dir: String,
+        device: drives::Device,
+        app_store: Arc<dyn AndroidSecretStore>,
+    ) -> Result<Arc<Self>> {
+        let secrets: Arc<dyn TelegramSecretStore> = Arc::new(SecretStoreAdapter(app_store));
+        let credentials = ApiCreds::resolve(secrets.as_ref())?.ok_or(ErrorCode::KeyUnavailable)?;
+        let session = MemSession::load(secrets.as_ref())?;
+        let api_id = credentials.api_id;
+        let transport_secrets = secrets.clone();
+        let transport = runtime::wait(async move {
+            Arc::new(GrammersTransport::start(
+                api_id,
+                Arc::new(session),
+                transport_secrets,
+            ))
+        });
+        let clock: telefs_telegram::auth::Clock = Arc::new(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .min(i64::MAX as u64) as i64
+        });
+        let login = Login::wrap(login::Login::new(
+            transport.clone(),
+            credentials,
+            secrets,
+            clock,
+        ));
+        let drives = DriveRegistry::wrap(drives::Registry::new(data_dir, transport, device));
+        Ok(Arc::new(Self { login, drives }))
+    }
+
+    pub fn login(&self) -> Arc<Login> {
+        self.login.clone()
+    }
+
+    pub fn drives(&self) -> Arc<DriveRegistry> {
+        self.drives.clone()
     }
 }

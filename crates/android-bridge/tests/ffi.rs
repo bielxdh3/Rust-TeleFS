@@ -9,10 +9,12 @@ use std::time::Duration;
 use telefs_android_bridge::drives::{Device, DriveRecord, Registry};
 use telefs_android_bridge::facade;
 use telefs_android_bridge::ffi::{
-    AndroidBackend, BridgeError, Cancellation, Drive, DriveRegistry, LocalFile, LoginState,
-    NodeKind, StoreError, TransferProgress, UploadState, AndroidSecretStore, bridge_version,
+    AndroidBackend, AndroidSecretStore, BridgeError, Cancellation, Drive, DriveKeyStore,
+    DriveRegistry, LocalFile, LoginState, NodeKind, StoreError, TransferProgress, UploadState,
+    bridge_version,
 };
 use telefs_core::catalog::ROOT_ID;
+use telefs_core::crypto::{KdfParams, KeyStore, MemoryKeyStore, create_key};
 use telefs_core::storage::MemoryStorage;
 use telefs_core::volume::{Volume, VolumeConfig};
 use telefs_telegram::secrets::{ApiCreds, KEY_API_CREDS};
@@ -42,14 +44,14 @@ fn device() -> Device {
     }
 }
 
-fn record(fake: &FakeTransport) -> DriveRecord {
-    let channel = fake.seed_channel("aa", "telefs-volume:1:bridge").channel;
+fn record(fake: &FakeTransport, id: &str, encrypted: bool) -> DriveRecord {
+    let channel = fake.seed_channel(id, "telefs-volume:1:bridge").channel;
     DriveRecord {
-        id: "aa".into(),
-        name: "Drive aa".into(),
+        id: id.into(),
+        name: format!("Drive {id}"),
         channel_id: channel.id,
         access_hash: channel.access_hash,
-        encrypted: false,
+        encrypted,
     }
 }
 
@@ -72,6 +74,20 @@ impl AndroidSecretStore for FakeSecretStore {
     }
 }
 
+#[derive(Default)]
+struct FakeDriveKeyStore(Mutex<HashMap<String, Vec<u8>>>);
+
+impl DriveKeyStore for FakeDriveKeyStore {
+    fn load(&self, drive_id: String) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.0.lock().unwrap().get(&drive_id).cloned())
+    }
+
+    fn save(&self, drive_id: String, blob: Vec<u8>) -> Result<(), StoreError> {
+        self.0.lock().unwrap().insert(drive_id, blob);
+        Ok(())
+    }
+}
+
 #[test]
 fn the_version_is_the_crate_version() {
     assert_eq!(bridge_version(), env!("CARGO_PKG_VERSION"));
@@ -81,7 +97,7 @@ fn the_version_is_the_crate_version() {
 fn the_exported_registry_adds_lists_and_opens_a_drive() {
     let dir = tempfile::tempdir().unwrap();
     let fake = Arc::new(FakeTransport::new());
-    let expected = record(&fake);
+    let expected = record(&fake, "aa", false);
     let registry = DriveRegistry::wrap(Registry::new(dir.path(), fake, device()));
 
     registry.add(expected.clone()).unwrap();
@@ -89,6 +105,40 @@ fn the_exported_registry_adds_lists_and_opens_a_drive() {
 
     let drive = registry.open("aa".into(), Cancellation::new()).unwrap();
     assert_eq!(drive.mkdir(ROOT_ID, "photos".into()).unwrap().name, "photos");
+}
+
+#[test]
+fn the_exported_registry_opens_an_encrypted_drive_through_the_app_key_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = DriveRegistry::wrap(Registry::new(dir.path(), fake.clone(), device()));
+    registry.add(record(&fake, "secret", true)).unwrap();
+
+    let wrapped = MemoryKeyStore::new();
+    create_key(
+        &wrapped,
+        "password",
+        KdfParams {
+            memory_kib: 64,
+            iterations: 1,
+            parallelism: 1,
+        },
+    )
+    .unwrap();
+    let key_store = Arc::new(FakeDriveKeyStore::default());
+    key_store
+        .save("secret".into(), wrapped.load().unwrap().unwrap())
+        .unwrap();
+
+    let drive = registry
+        .open_encrypted(
+            "secret".into(),
+            "password".into(),
+            key_store,
+            Cancellation::new(),
+        )
+        .unwrap();
+    assert_eq!(drive.mkdir(ROOT_ID, "private".into()).unwrap().name, "private");
 }
 
 #[test]
@@ -112,6 +162,11 @@ fn the_telegram_backend_constructs_login_and_drives_without_connecting() {
 
     assert_eq!(backend.login().state(), LoginState::LoggedOut);
     assert!(backend.drives().drives().unwrap().is_empty());
+
+    let fake = Arc::new(FakeTransport::new());
+    let record = record(&fake, "registered", false);
+    backend.drives().add(record.clone()).unwrap();
+    assert_eq!(backend.drives().drives().unwrap(), [record]);
 }
 
 #[tokio::test]

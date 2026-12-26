@@ -27,7 +27,7 @@ type Result<T> = std::result::Result<T, BridgeError>;
 const LIST_VERSION: u32 = 1;
 
 /// What the app reads from the phone before opening drives.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, uniffi::Record)]
 pub struct Device {
     pub total_memory_bytes: u64,
     /// Free on the disk that holds the app's files.
@@ -36,7 +36,7 @@ pub struct Device {
     pub boot_count: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct DriveRecord {
     /// Also the name of the drive's folder: letters, digits, `-` and `_`.
     pub id: String,
