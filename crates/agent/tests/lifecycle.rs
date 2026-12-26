@@ -9164,13 +9164,211 @@ async fn a_synced_pc_reads_a_file_stored_in_another_pcs_folder_channel() {
             .is_ok_and(|node| node.size == 19)
     })
     .await;
-    assert!(!pcs.first.transport.message_ids(chosen.channel.id).is_empty());
+    assert!(
+        !pcs.first
+            .transport
+            .message_ids(chosen.channel.id)
+            .is_empty()
+    );
     let handle = pcs.b.open_file("/Archive/a.txt").unwrap();
     assert_eq!(
         pcs.b.read(handle, 0, 19).await.unwrap(),
         b"routed bytes from A"
     );
     pcs.b.close(handle).unwrap();
+    pcs.shutdown().await;
+}
+
+/// Another computer that adopts the drive in `channel`, restoring its latest backup.
+async fn third_pc(
+    transport: &Arc<FakeTransport>,
+    channel: i64,
+) -> (tempfile::TempDir, Arc<Ag>, Vol, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let (agent, mounter) = build(&paths, transport, fast());
+    agent.start().await;
+    let request = RequestBody::AddDrive(AddDrive {
+        name: "shared".into(),
+        channel: Some(channel),
+        options: opts("Z:"),
+    });
+    let drive = match ok(&agent, request).await {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&agent, &drive.id).await;
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    (dir, agent, volume, drive.id)
+}
+
+/// B's backup refers to a file in A's folder channel: a new PC restoring it must read that file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_pc_reads_a_routed_file_from_another_synced_pcs_backup() {
+    let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_millis(100)).await;
+    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.sync_on(&pcs.second, &pcs.on_b).await;
+    pcs.a.mkdir("/Archive").unwrap();
+    let chosen = pcs.first.transport.seed_channel("Chosen", "");
+    let request = RequestBody::SetFolderChannel {
+        drive: pcs.on_a.clone(),
+        folder: "/Archive".into(),
+        chat_id: Some(chosen.channel.id),
+    };
+    ok(&pcs.first.agent, request).await;
+    write_file(&pcs.a, "/Archive/a.txt", b"routed bytes from A").await;
+    eventually("the file's entry to reach B", || async {
+        pcs.b
+            .stat("/Archive/a.txt")
+            .is_ok_and(|node| node.size == 19)
+    })
+    .await;
+    let request = RequestBody::SnapshotNow {
+        drive: pcs.on_b.clone(),
+    };
+    ok(&pcs.second, request).await;
+
+    let (_dir, third, volume, _) = third_pc(&pcs.first.transport, pcs.channel).await;
+    let handle = volume.open_file("/Archive/a.txt").unwrap();
+    assert_eq!(
+        volume.read(handle, 0, 19).await.unwrap(),
+        b"routed bytes from A"
+    );
+    volume.close(handle).unwrap();
+    third.shutdown().await;
+    pcs.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restored_new_pc_keeps_sending_a_routed_folders_files_to_its_channel() {
+    let owner = fixture(fast(), true).await;
+    let drive = add(&owner.agent, "shared", "X:").await;
+    mount(&owner.agent, &drive.id).await;
+    let volume = owner.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Archive").unwrap();
+    let chosen = owner.transport.seed_channel("Chosen", "");
+    let request = RequestBody::SetFolderChannel {
+        drive: drive.id.clone(),
+        folder: "/Archive".into(),
+        chat_id: Some(chosen.channel.id),
+    };
+    ok(&owner.agent, request).await;
+    write_file(&volume, "/Archive/old.txt", b"routed before restore").await;
+    settled(&owner.agent, &drive.id).await;
+    let request = RequestBody::SnapshotNow {
+        drive: drive.id.clone(),
+    };
+    ok(&owner.agent, request).await;
+    let primary =
+        telefs_agent::drive::load_drives(&owner.paths.drives_file()).unwrap()[0].channel_id;
+    owner.agent.shutdown().await;
+
+    let (_dir, agent, restored, id) = third_pc(&owner.transport, primary).await;
+    assert_eq!(
+        SharedDrive::routes(&agent, &id).await,
+        [("/Archive".to_owned(), chosen.channel.id)]
+    );
+    let before = owner.transport.message_ids(chosen.channel.id).len();
+    write_file(&restored, "/Archive/new.txt", b"routed after restore").await;
+    settled(&agent, &id).await;
+    assert_eq!(
+        owner.transport.message_ids(chosen.channel.id).len(),
+        before + 1
+    );
+    agent.shutdown().await;
+}
+
+/// PC A is closed with a file still uploading; after reopening it reaches the other PC.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_cut_by_an_agent_restart_still_syncs_to_the_other_pc() {
+    let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_millis(100)).await;
+    let request = RequestBody::SetWriteMode {
+        mode: WriteMode::SaferPowerLoss,
+        buffer_limit_mb: 64,
+        upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
+    };
+    ok(&pcs.first.agent, request).await;
+    let request = RequestBody::Unmount {
+        drive: pcs.on_a.clone(),
+    };
+    ok(&pcs.first.agent, request).await;
+    mount(&pcs.first.agent, &pcs.on_a).await;
+    let a = pcs
+        .first
+        .mounter
+        .mounted
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .1
+        .clone();
+    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.sync_on(&pcs.second, &pcs.on_b).await;
+
+    hold_uploads(&pcs.first.transport);
+    let data = vec![0x42; 256 << 10];
+    write_file(&a, "/cut.bin", &data).await;
+    eventually("the upload to be in flight", || async {
+        pcs.first.transport.calls("save_file_part") + pcs.first.transport.calls("send_document") > 1
+    })
+    .await;
+    pcs.first.agent.shutdown().await;
+    drop(a);
+    assert!(pcs.b.stat("/cut.bin").is_err());
+    release_uploads(&pcs.first.transport);
+
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let (restarted, _mounter) = build(&pcs.first.paths, &pcs.first.transport, timings);
+    restarted.start().await;
+    mount(&restarted, &pcs.on_a).await;
+    eventually("the file to reach B after A restarted", || async {
+        volume_file_bytes(&pcs.b, "/cut.bin").await.as_ref() == Some(&data)
+    })
+    .await;
+    restarted.shutdown().await;
+    pcs.second.shutdown().await;
+}
+
+/// A backs up while B is editing: a PC restored from that backup catches up with B's later edits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_taken_between_the_other_pcs_edits_catches_up_after_restore() {
+    let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_millis(100)).await;
+    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
+    pcs.sync_on(&pcs.second, &pcs.on_b).await;
+    write_file(&pcs.b, "/kept.txt", b"first version").await;
+    write_file(&pcs.b, "/removed.txt", b"short lived").await;
+    eventually("B's files to reach A", || async {
+        volume_file_bytes(&pcs.a, "/kept.txt").await.is_some()
+            && volume_file_bytes(&pcs.a, "/removed.txt").await.is_some()
+    })
+    .await;
+    let request = RequestBody::SnapshotNow {
+        drive: pcs.on_a.clone(),
+    };
+    ok(&pcs.first.agent, request).await;
+
+    overwrite(&pcs.b, "/kept.txt", b"second version, after the backup").await;
+    pcs.b.delete("/removed.txt").unwrap();
+    write_file(&pcs.b, "/later.txt", b"made after the backup").await;
+    eventually("B's later edits to reach A", || async {
+        volume_file_bytes(&pcs.a, "/later.txt").await.is_some()
+            && pcs.a.stat("/removed.txt").is_err()
+    })
+    .await;
+
+    let (_dir, third, volume, id) = third_pc(&pcs.first.transport, pcs.channel).await;
+    pcs.sync_on(&third, &id).await;
+    eventually("the restored PC to catch up with B", || async {
+        volume_file_bytes(&volume, "/kept.txt").await.as_deref()
+            == Some(&b"second version, after the backup"[..])
+            && volume_file_bytes(&volume, "/later.txt").await.as_deref()
+                == Some(&b"made after the backup"[..])
+            && volume.stat("/removed.txt").is_err()
+    })
+    .await;
+    third.shutdown().await;
     pcs.shutdown().await;
 }
 
