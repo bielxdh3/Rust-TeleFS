@@ -265,17 +265,63 @@ class AppModel(
     fun submitPassword(password: String) =
         if (password.isEmpty()) fail(SignInError.PasswordEmpty) else signedIn()
 
-    private fun signedIn() = set(
-        if (state.offline) {
-            state.copy(connectionFailed = true, error = null)
-        } else {
-            state.copy(screen = Screen.Drives, error = null, drives = repository.drives)
-        },
-    )
+    private fun signedIn() {
+        set(
+            if (state.offline) {
+                state.copy(connectionFailed = true, error = null)
+            } else {
+                state.copy(screen = Screen.Drives, error = null, drives = repository.drives)
+            },
+        )
+        discover()
+    }
 
-    fun discover() {}
+    /** The search whose answer is wanted, and the session an addition belongs to. */
+    private var search: Any? = null
+    private var session0 = Any()
 
-    fun adopt(channelId: Long) {}
+    /** Looks in the account for drives this phone does not have. Read-only. */
+    fun discover() {
+        if (state.screen != Screen.Drives || state.offline || state.searching) return
+        val mine = Any()
+        search = mine
+        set(state.copy(searching = true, driveNote = null))
+        scope.launch {
+            val result = attempt { repository.discover() }
+            if (search !== mine) return@launch
+            val found = result.getOrDefault(emptyList()).filterNot { it.added }
+            val note = DriveNote.SearchFailed.takeIf { result.isFailure }
+            set(state.copy(searching = false, found = found, driveNote = note))
+        }
+    }
+
+    /** Puts a found drive on this phone and opens it, unless its screen was left meanwhile. */
+    fun adopt(channelId: Long) {
+        if (state.screen != Screen.Drives || state.offline || state.adding != null) return
+        if (state.found.none { it.channelId == channelId && it.supported }) return
+        val mine = session0
+        set(state.copy(adding = channelId, driveNote = null))
+        scope.launch {
+            val result = attempt { repository.adopt(channelId) }
+            if (session0 !== mine) return@launch
+            result.fold(
+                { drive ->
+                    set(
+                        state.copy(
+                            adding = null,
+                            drives = state.drives.filterNot { it.id == drive.id } + drive,
+                            found = state.found.filterNot { it.channelId == channelId },
+                        ),
+                    )
+                    if (state.screen == Screen.Drives) openDrive(drive.id)
+                },
+                {
+                    val note = if (it is DriveNotReady) DriveNote.NotReady else DriveNote.AddFailed
+                    set(state.copy(adding = null, driveNote = note))
+                },
+            )
+        }
+    }
 
     fun createDrive() = set(state.copy(drives = state.drives + Drive(nextId++, "TeleFS")))
 
@@ -435,6 +481,8 @@ class AppModel(
     fun signOut() {
         place = null
         preparing = null
+        search = null
+        session0 = Any()
         set(signedOut().copy(offline = state.offline))
         onSignOut()
         cancelJobs { true }
@@ -451,6 +499,7 @@ class AppModel(
     fun setOffline(offline: Boolean) {
         set(state.copy(offline = offline))
         onOffline(offline)
+        if (!offline) discover()
         if (!offline && state.current != null) onUploadAction(false)
     }
 

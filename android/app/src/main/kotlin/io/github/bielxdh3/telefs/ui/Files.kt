@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.pickedFiles
 import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.DriveNote
 import io.github.bielxdh3.telefs.Entry
 import io.github.bielxdh3.telefs.FileKind
 import io.github.bielxdh3.telefs.R
@@ -66,8 +67,9 @@ import io.github.bielxdh3.telefs.itemsQuantity
 import io.github.bielxdh3.telefs.monthLabel
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
+import java.text.NumberFormat
 import java.util.Locale
+import android.text.format.DateFormat as AndroidDates
 
 @Composable
 fun OfflineBanner(offline: Boolean) {
@@ -111,14 +113,35 @@ fun ListRow(
 }
 
 /** "Today", "Yesterday", "Dec 21", and the year once it is not this one. */
-fun dayText(date: LocalDate, today: LocalDate, locale: Locale, todayText: String, yesterdayText: String): String = ""
+fun dayText(date: LocalDate, today: LocalDate, locale: Locale, todayText: String, yesterdayText: String): String = when (date) {
+    today -> todayText
+    today.minusDays(1) -> yesterdayText
+    else -> {
+        // The phone's own order of day and month for the language.
+        val skeleton = if (date.year == today.year) "MMMd" else "yMMMd"
+        DateTimeFormatter.ofPattern(AndroidDates.getBestDateTimePattern(locale, skeleton), locale).format(date)
+    }
+}
+
+/** [dayText] for today, in the app's language. */
+@Composable
+fun day(date: LocalDate): String = dayText(
+    date,
+    LocalDate.now(),
+    LocalConfiguration.current.locales[0],
+    stringResource(R.string.today),
+    stringResource(R.string.yesterday),
+)
 
 @Composable
 fun DrivesScreen(model: AppModel, state: AppState) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical = 16.dp)) {
         Title(stringResource(R.string.drives_title), Modifier.padding(16.dp))
         OfflineBanner(state.offline)
-        if (state.drives.isEmpty()) {
+        // "No drive" is said only once the account was looked through: creating one then is safe.
+        val none = state.drives.isEmpty() && state.found.isEmpty() && !state.searching &&
+            state.driveNote != DriveNote.SearchFailed
+        if (none) {
             Note(stringResource(R.string.drives_empty), Icons.folder)
             Column(Modifier.padding(horizontal = 16.dp)) {
                 MainButton(stringResource(R.string.drive_create), model::createDrive)
@@ -128,16 +151,49 @@ fun DrivesScreen(model: AppModel, state: AppState) {
             val kind = stringResource(if (drive.encrypted) R.string.drive_encrypted else R.string.drive_private)
             ListRow(drive.name, kind, { model.openDrive(drive.id) }, { RowIcon(Icons.folder) })
         }
+        Found(model, state)
+    }
+}
+
+/** The drives in the account that are not on this phone, and how looking for them went. */
+@Composable
+private fun Found(model: AppModel, state: AppState) {
+    val said = Modifier.padding(horizontal = 16.dp, vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite }
+    if (state.searching) {
+        Text(stringResource(R.string.drive_searching), said, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    state.driveNote?.let {
+        val text = when (it) {
+            DriveNote.SearchFailed -> R.string.drive_search_failed
+            DriveNote.NotReady -> R.string.drive_not_ready
+            DriveNote.AddFailed -> R.string.drive_add_failed
+        }
+        Text(stringResource(text), said, color = MaterialTheme.colorScheme.error)
+        if (it == DriveNote.SearchFailed) {
+            Column(Modifier.padding(horizontal = 16.dp)) { OutlineButton(stringResource(R.string.retry), model::discover) }
+        }
+    }
+    if (state.found.isEmpty()) return
+    Section(stringResource(R.string.drive_found))
+    for (found in state.found) {
+        val detail = when {
+            !found.supported -> R.string.drive_unsupported
+            state.adding == found.channelId -> R.string.drive_adding
+            else -> R.string.drive_found_add
+        }
+        val add = { model.adopt(found.channelId) }.takeIf { found.supported && !state.offline }
+        ListRow(found.name, stringResource(detail), add, { RowIcon(Icons.folder) })
     }
 }
 
 @Composable
 fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = rememberSaveableStateHolder()) {
     val locale = LocalConfiguration.current.locales[0]
-    val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)
     val entries = state.visible()
     val firstFile = entries.firstOrNull { !it.isFolder }?.id
     val folder = state.folder
+    // An empty folder has nothing to search or to total, as in the mockup.
+    val emptyFolder = folder != null && state.entries.none { it.parent == folder.id }
     val resolver = LocalContext.current.contentResolver
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
@@ -177,7 +233,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
     }
     val search: @Composable () -> Unit = {
         OfflineBanner(state.offline)
-        TextField(
+        if (!emptyFolder) TextField(
             state.query,
             model::search,
             Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
@@ -200,12 +256,22 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                stringResource(R.string.used, formatSize(state.entries.sumOf { it.size }, locale)),
-                Modifier.weight(1f),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall,
-            )
+            val files = state.entries.filter { !it.isFolder }
+            if (emptyFolder) {
+                Spacer(Modifier.weight(1f))
+            } else {
+                Text(
+                    pluralStringResource(
+                        R.plurals.used_files,
+                        files.size,
+                        formatSize(files.sumOf { it.size }, locale),
+                        NumberFormat.getIntegerInstance(locale).format(files.size),
+                    ),
+                    Modifier.weight(1f),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
             Button(
                 {
                     // The system's own picker: it grants each chosen file, so no storage permission.
@@ -285,7 +351,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                         val items = pluralStringResource(R.plurals.items, itemsQuantity(count), count)
                         ListRow(entry.name, items, { model.open(entry.id) }, { RowIcon(Icons.folder) })
                     } else {
-                        var detail = "${formatSize(entry.size, locale)} · ${date.format(entry.modified)}"
+                        var detail = "${formatSize(entry.size, locale)} · ${day(entry.modified)}"
                         // A file the demonstration "uploaded" says so in the folder too, connected or not.
                         val where = when {
                             entry.notSent -> R.string.demo_not_sent

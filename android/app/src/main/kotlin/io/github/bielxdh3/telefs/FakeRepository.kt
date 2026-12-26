@@ -26,8 +26,15 @@ interface Repository {
 
 /** Invented data held in memory, standing in for the Telegram bridge. */
 class FakeRepository(
-    override val drives: List<Drive> = listOf(Drive(1, "TeleFS"), Drive(2, "TeleFS - Trabalho", encrypted = true)),
+    drives: List<Drive> = listOf(Drive(1, "TeleFS"), Drive(2, "TeleFS - Trabalho", encrypted = true)),
 ) : Repository {
+    private val listed = drives.toMutableList()
+    override val drives: List<Drive> get() = listed.toList()
+
+    override fun discover() =
+        listOf(FoundDrive(3, "TeleFS - Casa", supported = true, added = listed.any { it.id == 3 }))
+
+    override fun adopt(channelId: Long) = Drive(3, "TeleFS - Casa").also { listed += it }
     override val demo = true
     override val account = Account("Marina Alves", "+55 11 9••••-4321")
     override val passwordHint = "nome do primeiro cachorro"

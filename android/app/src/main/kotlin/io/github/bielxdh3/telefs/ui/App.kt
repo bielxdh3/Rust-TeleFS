@@ -39,9 +39,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -147,24 +144,24 @@ private fun Main(
                 unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            val bar = MaterialTheme.colorScheme.onSurface
             // With the keyboard open the space goes to what is being typed about.
             if (!keyboardOpen()) Column {
                 HorizontalDivider()
                 NavigationBar {
                     for (tab in Tab.entries) {
                         val (label, icon) = when (tab) {
-                            Tab.Files -> R.string.tab_files to Icons.folder
-                            Tab.Uploads -> R.string.tab_uploads to Icons.upload
-                            Tab.Settings -> R.string.tab_settings to Icons.sliders
+                            Tab.Files -> R.string.tab_files to
+                                if (state.tab == tab) Icons.folderBold else Icons.folder
+                            Tab.Uploads -> R.string.tab_uploads to
+                                if (state.tab == tab) Icons.uploadBold else Icons.upload
+                            Tab.Settings -> R.string.tab_settings to
+                                if (state.tab == tab) Icons.slidersBold else Icons.sliders
                         }
                         NavigationBarItem(
                             selected = state.tab == tab,
                             onClick = { model.select(tab) },
-                            // A bar and bold text, so the selected tab does not rest on colour alone.
-                            icon = { Icon(icon, null, if (state.tab == tab) Modifier.drawBehind {
-                                drawRect(bar, Offset(0f, -4.dp.toPx()), Size(size.width, 3.dp.toPx()))
-                            } else Modifier) },
+                            // A heavier icon and bold text, so the selection does not rest on colour alone.
+                            icon = { Icon(icon, null) },
                             label = {
                                 Text(stringResource(label), fontWeight = if (state.tab == tab) FontWeight.Bold else null)
                             },

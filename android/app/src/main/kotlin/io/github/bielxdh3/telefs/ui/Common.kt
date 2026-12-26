@@ -39,19 +39,24 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.R
 
 // The mockup's stroke icons, 24 units.
-private fun icon(path: String) = ImageVector.Builder("icon", 24.dp, 24.dp, 24f, 24f).addPath(
+private fun icon(path: String, width: Float = 1.5f) = ImageVector.Builder("icon", 24.dp, 24.dp, 24f, 24f).addPath(
     pathData = PathParser().parsePathString(path).toNodes(),
     stroke = SolidColor(Color.Black),
-    strokeLineWidth = 1.5f,
+    strokeLineWidth = width,
     strokeLineCap = StrokeCap.Round,
     strokeLineJoin = StrokeJoin.Round,
 ).build()
 
 object Icons {
+    // The selected tab draws its icon heavier.
+    val folderBold = icon("M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z", 2f)
+    val uploadBold = icon("M12 16V4.5M7 9l5-5 5 5M5 19.5h14", 2f)
+    val slidersBold = icon("M4 8h9M17 8h3M4 16h3M11 16h9M13 8a2 2 0 1 0 4 0a2 2 0 1 0-4 0M7 16a2 2 0 1 0 4 0a2 2 0 1 0-4 0", 2f)
     val folder = icon("M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z")
     val file = icon("M6.5 3.5h7l4.5 4.5v12.5h-11.5zM13.5 3.5v4.5h4.5")
     val upload = icon("M12 16V4.5M7 9l5-5 5 5M5 19.5h14")
@@ -113,18 +118,26 @@ fun LinkButton(text: String, onClick: () -> Unit) =
         onClick,
         Modifier.heightIn(min = 48.dp),
         shape = RoundedCornerShape(8.dp),
+        // As in the mockup: the text's color and underlined, so a link does not rest on color.
+        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
         // No side inset, so the text lines up with the fields and headings.
         contentPadding = PaddingValues(vertical = 8.dp),
-    ) { Text(text) }
+    ) { Text(text, textDecoration = TextDecoration.Underline) }
 
 /** A centred state that fills its space: icon, sentence, detail and one action. */
 @Composable
-fun Problem(icon: ImageVector, title: String, detail: String? = null, action: (@Composable () -> Unit)? = null) = Column(
+fun Problem(
+    icon: ImageVector,
+    title: String,
+    detail: String? = null,
+    logo: Boolean = false,
+    action: (@Composable () -> Unit)? = null,
+) = Column(
     Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(24.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
     verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
 ) {
-    Icon(icon, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (logo) Logo() else Icon(icon, null, Modifier.size(40.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     Text(
         title,
         Modifier.semantics { liveRegion = LiveRegionMode.Polite },

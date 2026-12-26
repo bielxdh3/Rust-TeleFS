@@ -110,7 +110,7 @@ private fun Fine(text: String) =
 @Composable
 private fun ColumnScope.Qr(model: AppModel, state: AppState) {
     if (state.qrExpired) {
-        Heading(R.string.qr_title, R.string.qr_expired_text)
+        Heading(R.string.use_qr, R.string.qr_expired_text)
         Box(
             Modifier.align(Alignment.CenterHorizontally).size(200.dp)
                 .background(MaterialTheme.colorScheme.surfaceVariant, RoundedCornerShape(8.dp)),
@@ -122,12 +122,12 @@ private fun ColumnScope.Qr(model: AppModel, state: AppState) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        LinkButton(stringResource(R.string.use_phone), model::usePhone)
         Spacer(Modifier.weight(1f))
         MainButton(stringResource(R.string.qr_new), model::newQr)
+        OutlineButton(stringResource(R.string.use_phone), model::usePhone)
         return
     }
-    Heading(R.string.qr_title, R.string.qr_text)
+    Heading(R.string.use_qr, R.string.qr_text)
     val label = stringResource(R.string.qr_sample)
     // A sample pattern, not a scannable code; always dark on white, as a real one has to be.
     Canvas(Modifier.align(Alignment.CenterHorizontally).size(200.dp).background(Color.White).padding(12.dp).semantics { contentDescription = label }) {
@@ -144,9 +144,9 @@ private fun ColumnScope.Qr(model: AppModel, state: AppState) {
             if (dark) drawRect(Color.Black, Offset(x * cell, y * cell), Size(cell, cell))
         }
     }
-    LinkButton(stringResource(R.string.use_phone), model::usePhone)
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.qr_demo), model::qrScanned)
+    OutlineButton(stringResource(R.string.use_phone), model::usePhone)
     if (!state.demo) Fine(stringResource(R.string.session_stays))
 }
 
@@ -322,6 +322,7 @@ private fun ColumnScope.Code(model: AppModel, state: AppState) {
     LinkButton(stringResource(R.string.change_number), model::usePhone)
     Spacer(Modifier.weight(1f))
     MainButton(stringResource(R.string.sign_in), send)
+    Fine(stringResource(R.string.code_next))
 }
 
 @Composable
@@ -368,6 +369,6 @@ private fun ColumnScope.DrivePassword(model: AppModel, state: AppState) {
 }
 
 @Composable
-fun ConnectionError(model: AppModel) = Problem(Icons.close, stringResource(R.string.no_connection)) {
+fun ConnectionError(model: AppModel) = Problem(Icons.close, stringResource(R.string.no_connection), logo = true) {
     MainButton(stringResource(R.string.retry), model::retryConnection)
 }

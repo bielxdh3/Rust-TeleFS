@@ -5,7 +5,6 @@
     <string name="tab_settings">Ajustes</string>
     <string name="back">Voltar</string>
     <string name="offline">Sem conexão. Mostrando o que está no celular.</string>
-    <string name="qr_title">Entrar no TeleFS</string>
     <string name="qr_text">No Telegram de outro aparelho, abra Configurações, Dispositivos, Conectar dispositivo e leia este código.</string>
     <string name="qr_sample">QR code de exemplo</string>
     <string name="qr_demo">Demonstração: código lido</string>
@@ -27,9 +26,9 @@
     <string name="sign_in">Entrar</string>
     <string name="change_number">Trocar número</string>
     <string name="demo_code">Demonstração: o código é %1$s.</string>
-    <string name="password_title">Verificação em duas etapas</string>
-    <string name="password_text">Digite a sua senha do Telegram.</string>
-    <string name="password_label">Senha</string>
+    <string name="password_title">Digite a sua senha</string>
+    <string name="password_text">Esta conta usa verificação em duas etapas.</string>
+    <string name="password_label">Senha do Telegram</string>
     <string name="demo_password">Demonstração: qualquer texto serve. Não digite uma senha de verdade.</string>
     <string name="error_phone_empty">Digite o DDD e o número.</string>
     <string name="error_phone_invalid">Esse número não é válido. Confira o DDD e o número.</string>
@@ -38,7 +37,7 @@
     <string name="drives_title">Escolha o drive</string>
     <string name="drives_empty">Nenhum drive TeleFS nesta conta.</string>
     <string name="drive_create">Criar drive</string>
-    <string name="drive_private">Canal privado</string>
+    <string name="drive_private">Sem senha</string>
     <string name="my_drive">Meu drive</string>
     <string name="search">Buscar nesta pasta</string>
     <string name="sort_newest">Mais recentes</string>
@@ -50,7 +49,6 @@
     <string name="drive_empty">Seu drive está vazio. Toque em Enviar.</string>
     <string name="on_phone">No celular</string>
     <string name="cloud_only">Só na nuvem</string>
-    <string name="used">%1$s usados</string>
     <string name="upload">Enviar</string>
     <string name="uploads_empty">Nenhum envio. Use o botão Enviar em Arquivos.</string>
     <string name="up_next">Em seguida</string>
@@ -64,7 +62,7 @@
     <string name="percent">%1$d%%</string>
     <string name="progress">Progresso do envio</string>
     <string name="bytes_of">%1$s de %2$s</string>
-    <string name="speed_left">%1$s/s · faltam %2$d s</string>
+    <string name="speed_left">%1$s/s · faltam %2$d min</string>
     <string name="pause">Pausar</string>
     <string name="resume">Retomar</string>
     <string name="cancel">Cancelar</string>
@@ -133,7 +131,7 @@
         <item quantity="other">%1$d de %2$d partes</item>
     </plurals>
     <string name="security">Segurança</string>
-    <string name="app_lock">Bloqueio do app</string>
+    <string name="app_lock">Travar o app</string>
     <string name="app_lock_text">Pedir a digital ou o bloqueio de tela deste celular para abrir o TeleFS. Os envios continuam.</string>
     <string name="app_lock_needs_screen_lock">Defina um bloqueio de tela no celular para usar isto.</string>
     <string name="app_lock_screenshots">Com o bloqueio do app ligado, não dá para capturar a tela.</string>
@@ -147,4 +145,20 @@
     <string name="upload_cancelled">Envio cancelado.</string>
     <string name="send_again">Enviar de novo</string>
     <string name="password_hint">Dica: %1$s</string>
+    <string name="code_next">Com verificação em duas etapas, a senha vem em seguida.</string>
+    <string name="today">Hoje</string>
+    <string name="yesterday">Ontem</string>
+    <string name="drive_found">Encontrados na sua conta</string>
+    <string name="drive_found_add">Ainda não está neste celular. Toque para adicionar.</string>
+    <string name="drive_adding">Adicionando…</string>
+    <string name="drive_unsupported">Feito por um TeleFS mais novo. Atualize o app.</string>
+    <string name="drive_searching">Procurando seus drives…</string>
+    <string name="drive_search_failed">Não foi possível procurar seus drives.</string>
+    <string name="drive_not_ready">Esse drive ainda não tem lista de arquivos. Ligue a sincronia no computador e tente de novo.</string>
+    <string name="drive_add_failed">Não foi possível adicionar o drive. Tente de novo.</string>
+    <plurals name="used_files">
+        <item quantity="one">%1$s em %2$s arquivo</item>
+        <item quantity="many">%1$s em %2$s arquivos</item>
+        <item quantity="other">%1$s em %2$s arquivos</item>
+    </plurals>
 </resources>

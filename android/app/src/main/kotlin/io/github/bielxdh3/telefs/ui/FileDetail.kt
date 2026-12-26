@@ -51,8 +51,6 @@ import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.extensionLabel
 import io.github.bielxdh3.telefs.fileKind
 import io.github.bielxdh3.telefs.formatSize
-import java.time.format.DateTimeFormatter
-import java.time.format.FormatStyle
 
 /** An invented, flat landscape standing in for a photo's own thumbnail. */
 @Composable
@@ -111,7 +109,7 @@ fun Thumbnail(id: Int, name: String) {
 fun FileScreen(model: AppModel, state: AppState) {
     val file = state.file ?: return
     val locale = LocalConfiguration.current.locales[0]
-    val date = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale)
+    val date = day(file.modified)
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val available = file.onPhone || !state.offline
     val config = LocalConfiguration.current
@@ -122,7 +120,7 @@ fun FileScreen(model: AppModel, state: AppState) {
         Column(modifier) {
             Text(file.name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
             Text(
-                "${formatSize(file.size, locale)} · ${date.format(file.modified)}",
+                "${formatSize(file.size, locale)} · $date",
                 color = muted,
                 style = MaterialTheme.typography.bodySmall,
             )

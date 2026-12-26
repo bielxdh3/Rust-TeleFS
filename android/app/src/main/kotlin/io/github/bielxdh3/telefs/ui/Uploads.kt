@@ -19,6 +19,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -40,6 +41,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
@@ -128,7 +132,16 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(upload.name, style = MaterialTheme.typography.titleMedium)
         Text(stringResource(R.string.to_folder, folder), color = muted, style = MaterialTheme.typography.bodySmall)
-        Text(stringResource(R.string.percent, upload.percent), style = MaterialTheme.typography.displaySmall)
+        // The sign small and muted beside the large number; still one text to read.
+        val percent = stringResource(R.string.percent, upload.percent)
+        val sign = SpanStyle(fontSize = 18.sp, color = muted)
+        Text(
+            buildAnnotatedString {
+                append(percent)
+                addStyle(sign, percent.indexOf('%'), percent.indexOf('%') + 1)
+            },
+            style = MaterialTheme.typography.displaySmall,
+        )
         Marks(upload)
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(pluralStringResource(R.plurals.parts, upload.parts, upload.partsSent, upload.parts), color = muted)
@@ -143,24 +156,25 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
             val left = upload.secondsLeft()
             if (left != null && upload.status == UploadStatus.Uploading && !state.offline) {
                 Text(
-                    stringResource(R.string.speed_left, formatSize(upload.sent / upload.seconds, locale), left.toInt()),
+                    stringResource(R.string.speed_left, formatSize(upload.sent / upload.seconds, locale), ((left + 59) / 60).toInt()),
                     color = muted,
                 )
             }
         }
-        // As wide as their labels and wrapping, so no word breaks at large text sizes.
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // They share the width, and wrap so no word breaks at large text sizes.
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val paused = upload.status == UploadStatus.Paused
             Action(
                 if (paused) Icons.play else Icons.pause,
                 stringResource(if (paused) R.string.resume else R.string.pause),
-                Modifier,
+                Modifier.weight(1f),
             ) {
                 model.togglePause(upload.id)
             }
-            Action(Icons.close, stringResource(R.string.cancel), Modifier) { model.askCancel(upload.id) }
+            Action(Icons.close, stringResource(R.string.cancel), Modifier.weight(1f)) { model.askCancel(upload.id) }
         }
     }
+    HorizontalDivider()
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -226,11 +240,13 @@ private fun Action(icon: ImageVector, text: String, modifier: Modifier, onClick:
 /** The file's parts, grouped into at most 40 marks on one canvas. */
 @Composable
 private fun Marks(upload: Upload) {
-    val done = MaterialTheme.colorScheme.primary
+    // Finished parts in the text's color; only the one in progress takes the accent.
+    val done = MaterialTheme.colorScheme.onSurface
+    val going = MaterialTheme.colorScheme.primary
     val todo = MaterialTheme.colorScheme.outlineVariant
     val label = stringResource(R.string.progress)
     Canvas(
-        Modifier.fillMaxWidth().height(24.dp).semantics {
+        Modifier.fillMaxWidth().height(16.dp).semantics {
             contentDescription = label
             progressBarRangeInfo = ProgressBarRangeInfo(upload.percent / 100f, 0f..1f)
         },
@@ -243,7 +259,7 @@ private fun Marks(upload: Upload) {
             val at = Offset(i * (width + gap), 0f)
             drawRect(todo, at, Size(width, size.height))
             val part = (filled - i).coerceIn(0f, 1f)
-            if (part > 0) drawRect(done, at.copy(y = size.height * (1 - part)), Size(width, size.height * part))
+            if (part > 0) drawRect(if (part < 1f) going else done, at.copy(y = size.height * (1 - part)), Size(width, size.height * part))
         }
     }
 }
