@@ -79,6 +79,8 @@ data class Upload(
     val sent: Long,
     val status: UploadStatus = UploadStatus.Queued,
     val seconds: Int = 0,
+    /** The drive it was queued on; null when the queue is the open drive's own. */
+    val drive: Int? = null,
 ) {
     val parts get() = ((size + PART - 1) / PART).toInt()
     val partsSent get() = if (sent >= size) parts else (sent / PART).toInt()
@@ -130,10 +132,10 @@ data class AppState(
 
     val qrExpired get() = qrAge >= QR_SECONDS
 
-    /** The upload the queue is on. A paused one is passed over, and shows only if nothing else can go. */
     /** What signing out would cancel. */
     val unfinished get() = uploads.count { it.status != UploadStatus.Done }
 
+    /** The upload the queue is on. A paused one is passed over, and shows only if nothing else can go. */
     val current
         get() = uploads.find { it.status == UploadStatus.Queued || it.status == UploadStatus.Uploading }
             ?: uploads.find { it.status == UploadStatus.Paused }
@@ -191,7 +193,6 @@ class AppModel(
     // What the executor does not keep: where a file goes, how long it has been sending and
     // whether it already shows in its folder.
     private val folders = mutableMapOf<Int, Int?>()
-    private val homes = mutableMapOf<Int, Int?>()
     private val seconds = mutableMapOf<Int, Int>()
     private val listed = mutableSetOf<Int>()
 
@@ -377,8 +378,10 @@ class AppModel(
         discover()
     }
 
-    /** Uploads whose drive is not known, as in a recreated process, count as the open one's. */
-    private fun onOpenDrive(upload: Int) = homes[upload].let { it == null || it == state.drive?.id }
+    /** An upload with no drive named is in a queue of the open one. */
+    private fun onOpenDrive(drive: Int?) = drive == null || drive == state.drive?.id
+
+    private fun driveOf(upload: Int) = (executor as? FakeUploadExecutor)?.driveOf(upload)
 
     fun openFile(id: Int) = set(state.copy(fileId = id, fileNote = null))
 
@@ -488,11 +491,11 @@ class AppModel(
                 query = "",
                 deletingFolder = false,
                 cancelId = null,
-                cancelled = state.cancelled?.takeUnless { it.folder in gone },
+                cancelled = state.cancelled?.takeUnless { it.folder in gone && onOpenDrive(it.drive) },
             ),
         )
         // Every drive numbers its own folders.
-        val heading = folders.filterValues { it in gone }.keys.filter(::onOpenDrive).toSet()
+        val heading = folders.filterValues { it in gone }.keys.filter { onOpenDrive(driveOf(it)) }.toSet()
         cancelJobs { it.id.toInt() in heading }
     }
 
@@ -567,15 +570,21 @@ class AppModel(
         }
     }
 
-    private fun add(fake: FakeUploadExecutor, folder: Int?, files: List<Pair<String, Long>>) {
-        val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
-        fake.uploads().filter { folders[it.id.toInt()] == folder && onOpenDrive(it.id.toInt()) }.forEach { taken += it.name.lowercase() }
+    private fun add(
+        fake: FakeUploadExecutor,
+        folder: Int?,
+        files: List<Pair<String, Long>>,
+        drive: Int? = state.drive?.id,
+    ) {
+        // Only the open drive's files are known here.
+        val shown = if (onOpenDrive(drive)) state.entries.filter { it.parent == folder } else emptyList()
+        val taken = shown.map { it.name.lowercase() }.toMutableSet()
+        fake.uploads().filter { folders[it.id.toInt()] == folder && driveOf(it.id.toInt()) == drive }
+            .forEach { taken += it.name.lowercase() }
         for ((wanted, size) in files) {
             val name = freeName(wanted, taken)
             taken += name.lowercase()
-            val id = fake.add(name, size)
-            folders[id] = folder
-            homes[id] = state.drive?.id
+            folders[fake.add(name, size, drive)] = folder
         }
         queue({ true }) { onUploadAction(true) }
     }
@@ -585,15 +594,14 @@ class AppModel(
         val fake = executor as? FakeUploadExecutor ?: return
         val upload = state.cancelled ?: return
         set(state.copy(cancelled = null))
-        add(fake, upload.folder, listOf(upload.name to upload.size))
+        add(fake, upload.folder, listOf(upload.name to upload.size), upload.drive)
     }
 
     /** The fake keeps its files in memory, so this stays on the caller's thread. */
     private fun invent(fake: FakeUploadExecutor): Int {
         val number = nextId++
-        val id = fake.add("VID_$number.mp4", 310L * 1024 * 1024)
+        val id = fake.add("VID_$number.mp4", 310L * 1024 * 1024, state.drive?.id)
         folders[id] = state.folderId
-        homes[id] = state.drive?.id
         return id
     }
 
@@ -630,11 +638,11 @@ class AppModel(
                 // The fake never leaves one unverified; the real bridge will need its own question.
                 UploadState.FAILED, UploadState.UNVERIFIED -> UploadStatus.Failed
             }
-            Upload(id, it.name, folders[id], it.size.toLong(), sent, status, seconds[id] ?: 0)
+            Upload(id, it.name, folders[id], it.size.toLong(), sent, status, seconds[id] ?: 0, driveOf(id))
         }
         var entries = state.entries
         if (state.screen == Screen.Main) {
-            for (done in uploads.filter { it.status == UploadStatus.Done && onOpenDrive(it.id) && listed.add(it.id) }) {
+            for (done in uploads.filter { it.status == UploadStatus.Done && onOpenDrive(it.drive) && listed.add(it.id) }) {
                 // Apart from the repository's ids.
                 entries = entries + Entry(10_000 + done.id, done.name, done.folder, false, done.size, LocalDate.now(), true, state.demo)
             }

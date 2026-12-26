@@ -127,7 +127,10 @@ fun UploadsScreen(model: AppModel, state: AppState) {
 @Composable
 private fun Current(model: AppModel, state: AppState, upload: Upload) {
     val locale = LocalConfiguration.current.locales[0]
-    val folder = state.entries.find { it.id == upload.folder }?.name ?: stringResource(R.string.my_drive)
+    // Another drive's folders are not known here, so its name stands for the place.
+    val other = state.drives.find { it.id == upload.drive && it.id != state.drive?.id }
+    val folder = other?.name
+        ?: state.entries.find { it.id == upload.folder }?.name ?: stringResource(R.string.my_drive)
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(upload.name, style = MaterialTheme.typography.titleMedium)
