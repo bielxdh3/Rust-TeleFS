@@ -4,8 +4,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-/** How long the app may stay in the background before it locks again. */
+/** How long the app may stay in the background before it locks again, unless the person says longer. */
 const val LOCK_AFTER_MS = 30_000L
+
+private const val LOCK_AFTER_MOST_MS = 30 * 60_000L
 
 /**
  * The optional app lock: when the screen must be hidden. [secure] says whether the phone has a screen
@@ -15,6 +17,8 @@ class AppLock(
     enabled: Boolean,
     private val secure: () -> Boolean,
     private val now: () -> Long,
+    savedDelay: Long = LOCK_AFTER_MS,
+    private val saveDelay: (Long) -> Unit = {},
     private val save: (Boolean) -> Unit,
 ) {
     var enabled by mutableStateOf(enabled)
@@ -23,6 +27,14 @@ class AppLock(
         private set
     var locked by mutableStateOf(enabled && canLock)
         private set
+
+    var delay by mutableStateOf(savedDelay.coerceIn(LOCK_AFTER_MS, LOCK_AFTER_MOST_MS))
+        private set
+
+    fun chooseDelay(ms: Long) {
+        delay = ms.coerceIn(LOCK_AFTER_MS, LOCK_AFTER_MOST_MS)
+        saveDelay(delay)
+    }
 
     /** When the unlocked app left the screen. */
     private var leftAt: Long? = null
@@ -37,7 +49,7 @@ class AppLock(
         canLock = secure()
         // Removing the screen lock takes the owner's PIN, and with none left there is nothing to ask.
         if (!canLock || !enabled) locked = false
-        else if (enabled && leftAt?.let { now() - it >= LOCK_AFTER_MS } == true) locked = true
+        else if (enabled && leftAt?.let { now() - it >= delay } == true) locked = true
         leftAt = null
     }
 

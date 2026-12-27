@@ -196,4 +196,10 @@
     <string name="send_stopped">Sending stopped. Try again: what was sent is kept.</string>
     <string name="resume_on_add">Resume paused uploads when I add new files</string>
     <string name="other_country">Another country? Type + and its code before the number.</string>
+    <string name="lock_after">Lock after</string>
+    <string name="delay_30_seconds">30 seconds</string>
+    <string name="delay_1_minute">1 minute</string>
+    <string name="delay_5_minutes">5 minutes</string>
+    <string name="delay_15_minutes">15 minutes</string>
+    <string name="delay_30_minutes">30 minutes</string>
 </resources>
