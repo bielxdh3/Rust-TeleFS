@@ -110,6 +110,7 @@ impl<S: RemoteStorage> Volume<S> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn identical_part(
         &self,
         idx: u32,

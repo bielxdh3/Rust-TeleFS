@@ -401,7 +401,13 @@ class RealAccountTest {
         start()
         createDrive()
         addFiles {
-            listOf(PickedFile("big", 100).also { it.descriptor = { 7 }; it.source = "content://big" })
+            listOf(
+                PickedFile("big", 100).also {
+                    it.content = { ByteArrayInputStream(ByteArray(1)) }
+                    it.descriptor = { 7 }
+                    it.source = "content://big"
+                },
+            )
         }
     }
 

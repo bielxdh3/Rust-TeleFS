@@ -561,7 +561,8 @@ impl<S: RemoteStorage> Volume<S> {
                 None,
             );
             let content = reader.drain()?.content;
-            let found = self.identical_part(idx, offset, len, block_size, overhead, content, true)?;
+            let found =
+                self.identical_part(idx, offset, len, block_size, overhead, content, true)?;
             let node = self.inner.catalog.get(id)?;
             let new_id = publication_id.for_part(idx, offset, len, block_size, overhead, target);
             if let (Some(source), _) = self.placed_part(&node, new_id, found).await? {

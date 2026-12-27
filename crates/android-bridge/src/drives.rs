@@ -515,7 +515,9 @@ impl<T: Transport> Registry<T> {
             ..load_routing(&folder)?
         };
         // An encrypted head carries the wrapped key, as the PC's does, for a new device to open.
-        let held = latest.as_ref().and_then(|(_, head)| head.key_envelope.clone());
+        let held = latest
+            .as_ref()
+            .and_then(|(_, head)| head.key_envelope.clone());
         let store = store
             .with_key_envelope(held.or(envelope))
             .with_sync_position(Some(position));

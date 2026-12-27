@@ -858,7 +858,9 @@ impl<S: RemoteStorage> Volume<S> {
             )?)
         })?;
         // A copy of a file already on the drive: point at its part instead of sending it.
-        let reused = if !earlier_try && self.has_reuse_candidate(idx, offset, len, bs, overhead, false)? {
+        let reused = if !earlier_try
+            && self.has_reuse_candidate(idx, offset, len, bs, overhead, false)?
+        {
             let (source, _) = self.part_reader(
                 id,
                 &node,

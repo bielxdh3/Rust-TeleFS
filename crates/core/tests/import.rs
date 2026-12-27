@@ -7,8 +7,8 @@ use common::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
 use telefs_core::catalog::ROOT_ID;
+use telefs_core::crypto::{KdfParams, MemoryKeyStore, create_key};
 use telefs_core::error::{ErrorKind, StorageError};
 use telefs_core::storage::{Fault, MemoryStorage, Op, RemoteRef, RemoteStorage, UploadId};
 use telefs_core::volume::{ImportOptions, Volume};
@@ -575,7 +575,11 @@ async fn an_interrupted_import_sends_only_what_is_missing_when_tried_again() {
         .unwrap();
     assert_eq!(fx.storage.part_count(), 6, "no part is sent twice");
     fx.vol.discard_import(ROOT_ID, "movie.bin").await.unwrap();
-    assert_eq!(fx.storage.part_count(), 6, "a published file keeps its parts");
+    assert_eq!(
+        fx.storage.part_count(),
+        6,
+        "a published file keeps its parts"
+    );
     fx.reopen_with_cold_cache();
     assert_eq!(read_back(&fx, "/movie.bin", 5500).await, data);
 }
