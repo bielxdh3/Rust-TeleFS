@@ -29,7 +29,9 @@ use telefs_core::volume::{
     ImportOptions, RemoteViewFile, UploadFileProgress as CoreUploadFileProgress,
     UploadFileState as CoreUploadFileState, UploadWorkTimings, Volume, VolumeStats,
 };
-use telefs_core::volume::{catalog_identity, has_unconfirmed_local_data, try_holds_a_catalog};
+use telefs_core::volume::{
+    catalog_identity, has_unconfirmed_local_data, sync_owner, try_holds_a_catalog,
+};
 use telefs_ipc::conn::Handler;
 use telefs_ipc::protocol::SyncStatus;
 use telefs_ipc::protocol::*;
@@ -2795,11 +2797,17 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let file = sync_file(&dir);
         let sync_change = d.sync_config.lock().await;
         let deadline = Instant::now() + self.timings.shutdown_timeout;
-        // Turning sync off is the way out of a file that holds no setting: it is removed. A
-        // failed read is still an error.
-        let (saved, damaged) = match saved_sync_setting(&file) {
+        // Turning sync off is the way out of a file that holds no setting. It is written anew
+        // with the name the catalog syncs as, which a new one would replace, and removed only
+        // when there is none. A failed read is still an error.
+        let (saved, remove) = match saved_sync_setting(&file) {
             Ok(saved) => (saved, false),
-            Err(e) if !enabled && e.kind() == std::io::ErrorKind::InvalidData => (None, true),
+            Err(e) if !enabled && e.kind() == std::io::ErrorKind::InvalidData => {
+                let owner = sync_owner(&dir.join("vol"))
+                    .map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+                let remove = owner.is_none();
+                (owner.map(|name| (false, name)), remove)
+            }
             Err(e) => return Err(err(ErrorCode::Internal, unreadable(&file, &e))),
         };
         let was_on = saved.as_ref().is_some_and(|(on, _)| *on);
@@ -2847,7 +2855,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         );
         let text = format!("{}\n{device}", if enabled { "on" } else { "off" });
         let tmp = file.with_extension("tmp");
-        let saving = if damaged {
+        let saving = if remove {
             std::fs::remove_file(&file)
         } else {
             std::fs::create_dir_all(&dir)
