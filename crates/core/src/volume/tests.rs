@@ -2210,3 +2210,28 @@ async fn a_failed_requeue_of_a_member_without_room_is_tried_again() {
     assert!(v.process_batch(&CancellationToken::new()).await.is_err());
     assert_eq!(job_state(&v, b), crate::queue::JobState::Queued);
 }
+
+// ---------- a first file deleted while its round waits ----------
+
+/// Nothing is left to send of a file deleted while its job waited for the grouper: the job is
+/// dropped, and the round is not an error that would abort the other uploads with it.
+#[tokio::test]
+async fn a_first_file_deleted_while_its_round_waits_is_a_dropped_job() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    v.set_bundle_limit(1000);
+    let h = put(&v, "/a", b"data").await;
+    v.close(h).unwrap();
+
+    let grouping = v.inner.bundling.lock().await;
+    let token = CancellationToken::new();
+    let (round, ()) = tokio::join!(v.process_batch(&token), async {
+        v.delete("/a").unwrap();
+        drop(grouping);
+    });
+
+    let reports = round.unwrap().unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].outcome, UploadOutcome::Dropped);
+    assert_eq!(fx.storage.calls(Op::Put), 0);
+}
