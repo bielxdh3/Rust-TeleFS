@@ -1986,3 +1986,50 @@ async fn a_failed_catalog_read_is_not_a_changed_file() {
     .unwrap();
     assert!(v.is_version_read(node.id, target, len).is_err());
 }
+
+/// A queued small file whose node cannot be read back until `set_atime(1)` repairs it.
+async fn unreadable_job(fx: &Fx) -> (Vol, NodeId, rusqlite::Connection) {
+    let v = fx.open("boot");
+    v.set_bundle_limit(1000);
+    let h = put(&v, "/f", b"data").await;
+    v.close(h).unwrap();
+    let node = v.stat("/f").unwrap().id;
+    let db = rusqlite::Connection::open(fx.dir.path().join("vol").join("catalog.db")).unwrap();
+    set_atime(&db, node, "x");
+    (v, node, db)
+}
+
+fn set_atime(db: &rusqlite::Connection, node: NodeId, atime: impl rusqlite::ToSql) {
+    db.execute(
+        "UPDATE nodes SET atime = ?1 WHERE id = ?2",
+        (atime, node as i64),
+    )
+    .unwrap();
+}
+
+/// Regression: the job was claimed, the read after it failed, and it stayed claimed with no
+/// worker.
+#[tokio::test]
+async fn a_failed_read_after_a_claim_gives_the_job_back() {
+    let fx = Fx::new(1 << 20);
+    let (v, node, db) = unreadable_job(&fx).await;
+    assert!(v.run_uploads(1).await.is_err());
+
+    set_atime(&db, node, 1);
+    let reports = v.run_uploads(1).await.unwrap();
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].outcome, UploadOutcome::Confirmed);
+}
+
+/// Regression: the same in the pass a writer runs when it needs room.
+#[tokio::test]
+async fn a_failed_read_under_ram_pressure_gives_the_job_back() {
+    let fx = Fx::new(1 << 20);
+    let (v, node, db) = unreadable_job(&fx).await;
+    let token = CancellationToken::new();
+    assert!(v.process_batch(&token).await.is_err());
+
+    set_atime(&db, node, 1);
+    let reports = v.process_batch(&token).await.unwrap().expect("a due job");
+    assert_eq!(reports[0].outcome, UploadOutcome::Confirmed);
+}

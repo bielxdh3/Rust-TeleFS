@@ -2013,13 +2013,14 @@ impl<S: RemoteStorage> Volume<S> {
                 };
                 let is_large = size > window_filling;
                 large += usize::from(is_large);
-                let is_bundle = self.bundles(node)?;
-                bundling |= is_bundle;
+                // before any read that can fail, or the job stays claimed with no worker
                 let claim = Claim {
                     vol: self.clone(),
                     node,
                     settled: false,
                 };
+                let is_bundle = self.bundles(node)?;
+                bundling |= is_bundle;
                 let token = token.clone();
                 set.spawn(async move {
                     // the whole guard: capturing only its fields would copy `settled`
