@@ -3625,6 +3625,8 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         {
             bundle_limit = bundle_limit.max(BUNDLE_MAX_FILE);
         }
+        // deleted files wait 30 days in /.Trash unless the person chose otherwise
+        volume.default_trash_days(30).map_err(core_err)?;
         volume.set_bundle_limit(bundle_limit);
         if bundle_limit > 0 {
             volume.set_bundle_wait(BUNDLE_WAIT);
