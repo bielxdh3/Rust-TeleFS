@@ -183,7 +183,8 @@ fun FileScreen(model: AppModel, state: AppState) {
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
             if (scrolls) name(below)
-            Preview(file)
+            // Both are samples: the app reads no picture or page from a real file yet.
+            if (state.demo) Preview(file)
             listOfNotNull(state.saveNote, FileNote.ShareFailed.takeIf { state.shareFailed }).forEach {
                 Text(
                     stringResource(
@@ -214,7 +215,7 @@ fun FileScreen(model: AppModel, state: AppState) {
                         FileKind.Other -> stringResource(R.string.type_other)
                     },
                 )
-                if (kind == FileKind.Image) Fact(R.string.fact_size_px, "4000 × 3000")
+                if (state.demo && kind == FileKind.Image) Fact(R.string.fact_size_px, "4000 × 3000")
                 Fact(
                     R.string.on_phone,
                     stringResource(
