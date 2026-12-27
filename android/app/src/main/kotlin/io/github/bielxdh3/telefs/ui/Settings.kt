@@ -1,6 +1,7 @@
 package io.github.bielxdh3.telefs.ui
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import androidx.activity.compose.LocalActivity
@@ -26,7 +27,10 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.pluralStringResource
@@ -85,6 +89,9 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
                 activity.recreate()
             }
         }
+        Section(stringResource(R.string.tab_uploads))
+        PrefRow(prefs, MainActivity.MOBILE_DATA, false, R.string.mobile_data)
+        PrefRow(prefs, MainActivity.HIDE_NAME, true, R.string.hide_name)
         Section(stringResource(R.string.security))
         AppLockRow(lock, ask)
         // Testers' switches: not in a release, nor in the minified build made like one.
@@ -148,6 +155,24 @@ private fun SignOutDialog(model: AppModel, lost: Int) {
             }
         },
     )
+}
+
+@Composable
+private fun PrefRow(prefs: SharedPreferences, key: String, default: Boolean, label: Int) {
+    var on by remember { mutableStateOf(prefs.getBoolean(key, default)) }
+    Row(
+        Modifier.fillMaxWidth()
+            .toggleable(on, role = Role.Switch) {
+                on = it
+                prefs.edit().putBoolean(key, it).apply()
+            }
+            .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(stringResource(label), Modifier.weight(1f))
+        Switch(on, null)
+    }
 }
 
 /** The switch moves only once the owner is confirmed, which also shows that the prompt works here. */

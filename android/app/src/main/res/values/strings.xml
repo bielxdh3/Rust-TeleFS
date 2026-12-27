@@ -169,4 +169,16 @@
         <item quantity="one">%1$d upload that has not finished will be lost.</item>
         <item quantity="other">%1$d uploads that have not finished will be lost.</item>
     </plurals>
+    <string name="mobile_data">Upload over mobile data</string>
+    <string name="hide_name">Hide file names on the lock screen</string>
+    <string name="new_folder">New folder</string>
+    <string name="rename_folder">Rename folder</string>
+    <string name="rename">Rename</string>
+    <string name="create">Create</string>
+    <string name="save">Save</string>
+    <string name="name_label">Name</string>
+    <string name="delete_file">Delete file</string>
+    <string name="delete_file_title">Delete the file?</string>
+    <string name="delete_file_text">“%1$s” will be removed from the drive.</string>
+    <string name="delete_file_keep">Keep file</string>
 </resources>

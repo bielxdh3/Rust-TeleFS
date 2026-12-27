@@ -34,6 +34,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
@@ -220,6 +224,21 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
     // On a short screen the header, search and footer scroll with the list, or they leave it no room.
     val short = shortScreen(LocalConfiguration.current.screenHeightDp, LocalDensity.current.fontScale)
     val typing = keyboardOpen()
+    var creating by rememberSaveable { mutableStateOf(false) }
+    var renaming by rememberSaveable { mutableStateOf(false) }
+    if (creating) {
+        NameDialog(stringResource(R.string.new_folder), "", stringResource(R.string.create), model::createFolder) {
+            creating = false
+        }
+    }
+    if (renaming && folder != null) {
+        NameDialog(
+            stringResource(R.string.rename_folder),
+            folder.name,
+            stringResource(R.string.save),
+            { model.rename(folder.id, it) },
+        ) { renaming = false }
+    }
     val header: @Composable () -> Unit = {
         Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             if (state.folder != null) {
@@ -228,7 +247,11 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
                 Spacer(Modifier.width(12.dp))
             }
             Title(state.folder?.name ?: stringResource(R.string.my_drive), Modifier.weight(1f))
+            if (!state.catalogError) {
+                IconButton({ creating = true }) { Icon(Icons.newFolder, stringResource(R.string.new_folder)) }
+            }
             if (state.folder != null && !state.catalogError) {
+                IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename_folder)) }
                 IconButton(model::askDeleteFolder) { Icon(Icons.trash, stringResource(R.string.delete_folder)) }
             }
         }

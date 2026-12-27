@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs.upload
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -25,6 +26,7 @@ import kotlinx.coroutines.delay
 private const val CHANNEL = "uploads"
 private const val PROGRESS_ID = 1
 private const val STOPPED_ID = 2
+private const val BATTERY_ID = 3
 
 /** What the service works with. The bridge replaces the fake here. */
 object UploadHost {
@@ -66,12 +68,15 @@ class UploadService : Service() {
         createChannel()
         runner = UploadRunner(
             UploadHost.executor,
-            UploadHost.policy,
+            rules,
             System::currentTimeMillis,
             { delay(it) },
             scope,
             object : UploadRunner.Screen {
-                override fun update(notice: Notice) = manager.notify(PROGRESS_ID, progress(notice, true))
+                override fun update(notice: Notice) {
+                    manager.notify(PROGRESS_ID, progress(notice, true))
+                    warnOfBattery()
+                }
 
                 override fun end(notice: Notice?, startId: Int) = finish(notice, startId)
 
@@ -83,6 +88,17 @@ class UploadService : Service() {
             },
             UploadHost.io,
         )
+    }
+
+    private val rules by lazy { PhoneRules(this, UploadHost.policy) }
+
+    /** At 5% and not charging, said once; taken back when charging starts. */
+    private fun warnOfBattery() {
+        val level = rules.battery()
+        if (level == null || level > 5) return manager.cancel(BATTERY_ID)
+        val warning = builder().setContentTitle(text(R.string.upload_battery))
+            .setContentText(text(R.string.upload_battery_text))
+        manager.notify(BATTERY_ID, warning.build())
     }
 
     /** In the app's language, not the phone's; read each time, as Settings can change it. */
@@ -149,8 +165,7 @@ class UploadService : Service() {
         // A file name shows on the lock screen: never with the app lock on, and only while sending,
         // as a notification left behind is not rewritten when the lock is turned on.
         val name = current?.name?.takeIf {
-            running && notice.phase == Phase.Sending &&
-                !getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getBoolean(MainActivity.APP_LOCK, false)
+            running && notice.phase == Phase.Sending && !hidesName()
         }
         val detail = if (current == null) {
             text(R.string.upload_left, notice.left, notice.percent)
@@ -166,6 +181,14 @@ class UploadService : Service() {
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setPublicVersion(progress(notice, running, text(title), detail, percent).build())
             .build()
+    }
+
+    /** Never with the app lock on; on a locked phone unless the owner allowed it. */
+    private fun hidesName(): Boolean {
+        val prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
+        return prefs.getBoolean(MainActivity.APP_LOCK, false) ||
+            prefs.getBoolean(MainActivity.HIDE_NAME, true) &&
+            getSystemService(KeyguardManager::class.java).isKeyguardLocked
     }
 
     private fun progress(
