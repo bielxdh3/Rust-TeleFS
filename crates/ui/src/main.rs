@@ -61,7 +61,9 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                         "the per-user settings directory is unavailable",
                     )
                 })?;
-                std::fs::write(&args[1], prefs.try_load()?.write_buffer_mb.to_string())?;
+                // fails the installer's read instead of handing it another size to save
+                prefs.try_load()?;
+                std::fs::write(&args[1], prefs.load().write_buffer_mb.to_string())?;
                 return Ok(());
             }
             "--get-effective-write-buffer-mb" => {
