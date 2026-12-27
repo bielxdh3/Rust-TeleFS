@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs.ui
 
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -21,6 +22,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
@@ -42,7 +44,11 @@ class FileOperationsTest {
         rule.setContent { TeleFsTheme(false) { content(state) } }
     }
 
-    private fun step() = rule.mainClock.advanceTimeBy(1_000)
+    /** A dialog is a window of its own: the looper has to run as well as the clock. */
+    private fun step() = repeat(3) {
+        shadowOf(Looper.getMainLooper()).idle()
+        rule.mainClock.advanceTimeBy(1_000)
+    }
 
     /** A focused text field keeps the screen busy for good: the clock is stepped by hand. */
     private fun type(value: String) {

@@ -73,12 +73,16 @@ class PhoneRulesTest {
     }
 
     @Suppress("DEPRECATION")
-    private fun battery(level: Int, charging: Boolean) = app.sendStickyBroadcast(
+    private fun battery(level: Int, charging: Boolean) {
+        // Robolectric keeps the first sticky broadcast of an action until it is removed.
+        app.removeStickyBroadcast(Intent(Intent.ACTION_BATTERY_CHANGED))
+        app.sendStickyBroadcast(
         Intent(Intent.ACTION_BATTERY_CHANGED)
             .putExtra(BatteryManager.EXTRA_LEVEL, level)
             .putExtra(BatteryManager.EXTRA_SCALE, 100)
             .putExtra(BatteryManager.EXTRA_PLUGGED, if (charging) BatteryManager.BATTERY_PLUGGED_AC else 0),
-    )
+        )
+    }
 
     private val sent get() = executor.uploads().single().bytesSent
 
