@@ -112,7 +112,7 @@ All final. Where one differs from the text above, it wins. "Missing" items are n
 | # | Decision | State |
 | --- | --- | --- |
 | 4 | The upload buffer is in storage, never only in RAM | Done in the bridge's phone profile |
-| 5 | Copy the whole source file first when free space allows with a comfortable margin, otherwise send in parts | Done: copied whole up to half the free space, otherwise sent in parts from the original. A send in parts has no progress, cancel or resume and stops if Android kills the app |
+| 5 | Copy the whole source file first when free space allows with a comfortable margin, otherwise send in parts | Done: copied whole up to half the free space, otherwise sent in parts from the original. A send in parts shows progress and can be cancelled; if it stops (also when Android kills the app) it is listed to be tried again, and what was sent is kept |
 | 6 | Cancel removes the file and what was uploaded, after one confirmation; the original is untouched | Done (demo screens; bridge `cancelUpload`) |
 | 7 | Wi-Fi only by default, mobile data can be allowed | Done (a metered network counts as mobile data) |
 | 8 | No pause at 15%; warn at 5%, pause at 1% when not charging, resume when charging | Done while the service or the app is running; not after Android kills the process |
