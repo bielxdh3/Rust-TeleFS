@@ -264,6 +264,12 @@ pub static PT_A: &[(&str, &str)] = &[
         "Se o Explorer ainda estiver copiando no modo RAM, ele espera quando o buffer fica cheio.",
     ),
     ("Paused", "Pausado"),
+    ("Needs your decision", "Precisa da sua decisão"),
+    ("Waiting for your decision", "Aguardando sua decisão"),
+    (
+        "Open Drives and choose Check recovered files to queue or discard them.",
+        "Abra Drives e escolha Conferir arquivos recuperados para enviar ou descartar.",
+    ),
     ("Overall progress", "Progresso geral"),
     ("Upload speed", "Velocidade de envio"),
     ("Speed", "Velocidade"),

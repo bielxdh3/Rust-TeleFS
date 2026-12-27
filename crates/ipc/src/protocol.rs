@@ -1000,6 +1000,8 @@ pub enum UploadFileState {
     Confirmed,
     Failed,
     Cancelled,
+    /// Recovered data that is not sent until the user decides.
+    Unverified,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

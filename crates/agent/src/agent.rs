@@ -1932,6 +1932,7 @@ fn upload_file_info(file: CoreUploadFileProgress) -> UploadFileProgress {
             CoreUploadFileState::Pausing => UploadFileState::Pausing,
             CoreUploadFileState::Confirmed => UploadFileState::Confirmed,
             CoreUploadFileState::Failed => UploadFileState::Failed,
+            CoreUploadFileState::Unverified => UploadFileState::Unverified,
         },
         retries: file.retries,
     }
