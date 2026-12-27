@@ -109,4 +109,31 @@ class PhoneRulesTest {
 
         assertTrue(sent > 0uL)
     }
+
+    @Test
+    fun atOnePerCentItPausesUntilTheChargerIsIn() {
+        battery(1, charging = false)
+        val service = start()
+
+        assertEquals(0uL, sent)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+
+        battery(1, charging = true)
+        idle(130)
+
+        assertTrue(sent > 0uL)
+    }
+
+    @Test
+    fun atFivePerCentItWarnsAndGoesOn() {
+        battery(15, charging = false)
+        start()
+        assertNull(title(3))
+
+        battery(5, charging = false)
+        idle(3)
+
+        assertNotNull(title(3))
+        assertTrue(sent > 0uL)
+    }
 }

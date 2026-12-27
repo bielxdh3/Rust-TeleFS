@@ -25,6 +25,7 @@ import kotlinx.coroutines.delay
 private const val CHANNEL = "uploads"
 private const val PROGRESS_ID = 1
 private const val STOPPED_ID = 2
+private const val BATTERY_ID = 3
 
 /** What the service works with. The bridge replaces the fake here. */
 object UploadHost {
@@ -66,12 +67,15 @@ class UploadService : Service() {
         createChannel()
         runner = UploadRunner(
             UploadHost.executor,
-            PhoneRules(this, UploadHost.policy),
+            rules,
             System::currentTimeMillis,
             { delay(it) },
             scope,
             object : UploadRunner.Screen {
-                override fun update(notice: Notice) = manager.notify(PROGRESS_ID, progress(notice, true))
+                override fun update(notice: Notice) {
+                    manager.notify(PROGRESS_ID, progress(notice, true))
+                    warnOfBattery()
+                }
 
                 override fun end(notice: Notice?, startId: Int) = finish(notice, startId)
 
@@ -83,6 +87,17 @@ class UploadService : Service() {
             },
             UploadHost.io,
         )
+    }
+
+    private val rules by lazy { PhoneRules(this, UploadHost.policy) }
+
+    /** At 5% and not charging, said once; taken back when charging starts. */
+    private fun warnOfBattery() {
+        val level = rules.battery()
+        if (level == null || level > 5) return manager.cancel(BATTERY_ID)
+        val warning = builder().setContentTitle(text(R.string.upload_battery))
+            .setContentText(text(R.string.upload_battery_text))
+        manager.notify(BATTERY_ID, warning.build())
     }
 
     /** In the app's language, not the phone's; read each time, as Settings can change it. */
