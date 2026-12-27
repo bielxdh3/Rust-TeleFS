@@ -41,6 +41,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextField
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.res.stringResource
 import io.github.bielxdh3.telefs.R
 
 // The mockup's stroke icons, 24 units.
@@ -71,6 +78,8 @@ object Icons {
     val sort = icon("M12 5v14M7 14l5 5 5-5")
     val download = icon("M12 4v11.5M7 11l5 5 5-5M5 19.5h14")
     val share = icon("M15 5.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M4 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M15 18.5a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M8.7 10.7l6.6-3.9M8.7 13.3l6.6 3.9")
+    val newFolder = icon("M3.5 7.5a2 2 0 0 1 2-2h3.8l2 2.2h7.2a2 2 0 0 1 2 2v7.3a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2zM12 11v5M9.5 13.5h5")
+    val edit = icon("M4.5 19.5l1-4L16 5l3 3L8.5 18.5zM14 7l3 3")
     val trash = icon("M5 7h14M10 7V4.5h4V7M7 7l1 13h8l1-13")
 }
 
@@ -158,3 +167,36 @@ fun OutlineButton(text: String, onClick: () -> Unit, color: Color = MaterialThem
         border = BorderStroke(1.dp, if (color == MaterialTheme.colorScheme.error) color else MaterialTheme.colorScheme.outline),
         colors = ButtonDefaults.outlinedButtonColors(contentColor = color),
     ) { Text(text) }
+
+/** Asks for a file or folder name; the action waits for a usable one. */
+@Composable
+fun NameDialog(title: String, initial: String, action: String, onDone: (String) -> Unit, onClose: () -> Unit) {
+    var name by rememberSaveable { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onClose,
+        shape = RoundedCornerShape(16.dp),
+        title = { Text(title) },
+        text = {
+            TextField(
+                name,
+                { name = it },
+                Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.name_label)) },
+                singleLine = true,
+            )
+        },
+        confirmButton = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MainButton(
+                    action,
+                    {
+                        onDone(name)
+                        onClose()
+                    },
+                    name.isNotBlank() && '/' !in name,
+                )
+                OutlineButton(stringResource(R.string.cancel), onClose)
+            }
+        },
+    )
+}

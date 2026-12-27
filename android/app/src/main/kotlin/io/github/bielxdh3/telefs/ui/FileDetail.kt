@@ -24,6 +24,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.material3.AlertDialog
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -127,6 +132,34 @@ fun FileScreen(model: AppModel, state: AppState) {
         }
     }
     val below = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+    var renaming by rememberSaveable { mutableStateOf(false) }
+    var deleting by rememberSaveable { mutableStateOf(false) }
+    if (renaming) {
+        NameDialog(
+            stringResource(R.string.rename),
+            file.name,
+            stringResource(R.string.save),
+            { model.rename(file.id, it) },
+        ) { renaming = false }
+    }
+    if (deleting) {
+        AlertDialog(
+            onDismissRequest = { deleting = false },
+            shape = RoundedCornerShape(16.dp),
+            title = { Text(stringResource(R.string.delete_file_title)) },
+            text = { Text(stringResource(R.string.delete_file_text, file.name)) },
+            confirmButton = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    MainButton(stringResource(R.string.delete_file_keep), { deleting = false })
+                    OutlineButton(
+                        stringResource(R.string.delete_confirm),
+                        { model.deleteFile(file.id) },
+                        MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+        )
+    }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.heightIn(min = 64.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton({ model.back() }) { Icon(Icons.back, stringResource(R.string.back)) }
@@ -137,6 +170,10 @@ fun FileScreen(model: AppModel, state: AppState) {
                     Icon(Icons.download, stringResource(R.string.download))
                 }
             }
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), horizontalArrangement = Arrangement.End) {
+            IconButton({ renaming = true }) { Icon(Icons.edit, stringResource(R.string.rename)) }
+            IconButton({ deleting = true }) { Icon(Icons.trash, stringResource(R.string.delete_file)) }
         }
         OfflineBanner(state.offline)
         if (!available) {

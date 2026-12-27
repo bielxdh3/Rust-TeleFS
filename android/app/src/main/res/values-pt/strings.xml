@@ -171,4 +171,14 @@
     </plurals>
     <string name="mobile_data">Enviar usando dados móveis</string>
     <string name="hide_name">Ocultar nomes de arquivos na tela de bloqueio</string>
+    <string name="new_folder">Nova pasta</string>
+    <string name="rename_folder">Renomear pasta</string>
+    <string name="rename">Renomear</string>
+    <string name="create">Criar</string>
+    <string name="save">Salvar</string>
+    <string name="name_label">Nome</string>
+    <string name="delete_file">Excluir arquivo</string>
+    <string name="delete_file_title">Excluir o arquivo?</string>
+    <string name="delete_file_text">“%1$s” será removido do drive.</string>
+    <string name="delete_file_keep">Manter arquivo</string>
 </resources>
