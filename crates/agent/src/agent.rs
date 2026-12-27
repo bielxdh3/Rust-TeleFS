@@ -4730,6 +4730,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             };
             let opts = ImportOptions {
                 resume: false,
+                pause: Default::default(),
                 cancel: job.cancel.clone(),
                 replace,
                 progress: Some(progress),

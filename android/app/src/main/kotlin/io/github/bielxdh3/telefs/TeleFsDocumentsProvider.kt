@@ -23,11 +23,14 @@ import uniffi.telefs_android_bridge.OpenFile
 
 private const val MOST_AT_ONCE = 1 shl 20
 
+/**
+ * The thread one open file is read on. Reads wait for Telegram, so each file has its own: a slow
+ * one holds no other up, and none is on the main thread.
+ */
+internal fun documentReader() = HandlerThread("documents").apply { start() }
+
 /** Shows the drives in the system's file picker. [DriveDocuments] decides what there is to show. */
 class TeleFsDocumentsProvider : DocumentsProvider() {
-    /** Reads wait for Telegram: not on the main thread. */
-    private val reader by lazy { Handler(HandlerThread("documents").apply { start() }.looper) }
-
     override fun onCreate() = true
 
     private fun documents(): DriveDocuments? {
@@ -69,10 +72,26 @@ class TeleFsDocumentsProvider : DocumentsProvider() {
         if (mode != "r") throw FileNotFoundException("read only")
         val file = there().open(documentId)
         val storage = context!!.getSystemService(StorageManager::class.java)
-        return storage.openProxyFileDescriptor(ParcelFileDescriptor.MODE_READ_ONLY, Reading(file), reader)
+        val thread = documentReader()
+        var opened = false
+        try {
+            val reading = Reading(file, thread::quitSafely)
+            val descriptor = storage.openProxyFileDescriptor(
+                ParcelFileDescriptor.MODE_READ_ONLY,
+                reading,
+                Handler(thread.looper),
+            )
+            opened = true
+            return descriptor
+        } finally {
+            if (!opened) thread.quitSafely()
+        }
     }
 
-    private class Reading(private val file: OpenFile) : ProxyFileDescriptorCallback() {
+    private class Reading(
+        private val file: OpenFile,
+        private val released: () -> Unit,
+    ) : ProxyFileDescriptorCallback() {
         override fun onGetSize() = file.stat().size.toLong()
 
         override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
@@ -96,6 +115,7 @@ class TeleFsDocumentsProvider : DocumentsProvider() {
         override fun onRelease() {
             file.closeFile()
             file.close()
+            released()
         }
     }
 

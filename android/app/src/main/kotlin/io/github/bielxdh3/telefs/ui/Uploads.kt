@@ -88,11 +88,12 @@ fun UploadsScreen(model: AppModel, state: AppState) {
         for (upload in queued) {
             val detail = "${formatSize(upload.size, locale)} · ${status(upload, state.offline, state.demo)}"
             ListRow(upload.name, detail, null, { Thumbnail(upload.id, upload.name, state.demo) }, below = narrow) {
-                // "Pause all" holds rows that are not the large one: resume them from here.
-                if (upload.status == UploadStatus.Paused) {
-                    IconButton({ model.togglePause(upload.id) }) {
-                        Icon(Icons.play, "${stringResource(R.string.resume)}: ${upload.name}")
-                    }
+                val paused = upload.status == UploadStatus.Paused
+                IconButton({ model.togglePause(upload.id) }) {
+                    Icon(
+                        if (paused) Icons.play else Icons.pause,
+                        "${stringResource(if (paused) R.string.resume else R.string.pause)}: ${upload.name}",
+                    )
                 }
                 IconButton({ model.askCancel(upload.id) }) {
                     Icon(Icons.close, stringResource(R.string.cancel_named, upload.name))
@@ -171,15 +172,12 @@ private fun Current(model: AppModel, state: AppState, upload: Upload) {
         // They share the width, and wrap so no word breaks at large text sizes.
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             val paused = upload.status == UploadStatus.Paused
-            // A send in parts has no pause: cancel it, or let it stop and try again.
-            if (!upload.inParts) {
-                Action(
-                    if (paused) Icons.play else Icons.pause,
-                    stringResource(if (paused) R.string.resume else R.string.pause),
-                    Modifier.weight(1f),
-                ) {
-                    model.togglePause(upload.id)
-                }
+            Action(
+                if (paused) Icons.play else Icons.pause,
+                stringResource(if (paused) R.string.resume else R.string.pause),
+                Modifier.weight(1f),
+            ) {
+                model.togglePause(upload.id)
             }
             Action(Icons.close, stringResource(R.string.cancel), Modifier.weight(1f)) { model.askCancel(upload.id) }
         }

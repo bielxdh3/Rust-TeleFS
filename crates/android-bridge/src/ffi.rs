@@ -98,6 +98,11 @@ impl Cancellation {
     pub fn cancel(&self) {
         self.0.cancel();
     }
+
+    /// Stop a send so that it can go on later: what it sent is kept.
+    pub fn pause(&self) {
+        self.0.pause();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]

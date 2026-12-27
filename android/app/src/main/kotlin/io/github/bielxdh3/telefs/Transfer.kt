@@ -27,6 +27,9 @@ fun interface FileExporter {
 }
 
 object ExportHost {
+    /** Names the drive whose files [exporter] writes now; null in the demonstration. */
+    var openDrive: () -> String? = { null }
+
     /** The fake drive has no contents, so it writes a placeholder. */
     var exporter = FileExporter { id, dest ->
         FileOutputStream(dest.fileDescriptor).write("TeleFS demo file $id\n".toByteArray())
@@ -57,8 +60,11 @@ fun createDocument(name: String) = Intent(Intent.ACTION_CREATE_DOCUMENT)
 /** The picked document already has something in it. */
 class DocumentOccupied : IOException("The document is not empty")
 
-/** Fills the document the system created. A failed copy does not leave a partial one. */
-suspend fun saveDocument(context: Context, id: Int, document: Uri) {
+/**
+ * Fills the document the system created with the file [id] of the drive [from]. A failed copy does
+ * not leave a partial one.
+ */
+suspend fun saveDocument(context: Context, id: Int, document: Uri, from: String? = null) {
     val resolver = context.contentResolver
     // "Save as" lets the user pick a file that exists: what is in it is never written over.
     val first = try {
@@ -70,7 +76,11 @@ suspend fun saveDocument(context: Context, id: Int, document: Uri) {
     // Outside the try: a document that does not open was not written to.
     val dest = resolver.openFileDescriptor(document, "wt") ?: throw IOException("The document did not open")
     try {
-        dest.use { ExportHost.exporter.export(id, it) }
+        dest.use {
+            // Ids are the drive's own: on another drive this one is some other file.
+            if (from != null && from != ExportHost.openDrive()) throw IOException("Another drive is open")
+            ExportHost.exporter.export(id, it)
+        }
     } catch (failure: Throwable) {
         val deleted = runCatching { DocumentsContract.deleteDocument(resolver, document) }.getOrDefault(false)
         // Not every provider deletes: then at least leave it empty.

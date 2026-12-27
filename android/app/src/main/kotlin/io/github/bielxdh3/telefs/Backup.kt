@@ -1,0 +1,75 @@
+package io.github.bielxdh3.telefs
+
+import kotlinx.coroutines.CancellationException
+
+/** A folder of the phone chosen for backup, onto one drive. */
+data class BackupFolder(val drive: String, val tree: String, val name: String)
+
+/** A file in a chosen folder: [path] is relative to it, with "/" between folders. */
+data class PhoneFile(val path: String, val size: Long, val modified: Long, val source: String)
+
+fun interface PhoneFolders {
+    fun files(tree: String): List<PhoneFile>
+}
+
+/** What backup needs to remember across restarts. */
+interface BackupStore {
+    var folders: List<BackupFolder>
+
+    /** The stamp [path] had when it was last queued, or null. */
+    fun sent(folder: BackupFolder, path: String): String?
+
+    fun mark(folder: BackupFolder, path: String, stamp: String)
+}
+
+/** The drive as backup sees it: it can add, and has no way to delete or replace. */
+interface BackupDrive {
+    val entries: List<Entry>
+
+    fun createFolder(parent: Int?, name: String)
+
+    /** Queues [file] as the new file [name]. */
+    suspend fun add(parent: Int?, name: String, file: PhoneFile)
+}
+
+private const val ROOT = "Backup"
+
+/** Sends what is new or changed in a chosen folder to "Backup/<folder>" on the drive. */
+class Backup(private val phone: PhoneFolders, private val store: BackupStore) {
+    /** How many files were queued. One that fails is left for the next run. */
+    suspend fun run(folder: BackupFolder, drive: BackupDrive): Int {
+        var queued = 0
+        for (file in phone.files(folder.tree)) {
+            val stamp = "${file.size}:${file.modified}"
+            val before = store.sent(folder, file.path)
+            if (before == stamp) continue
+            try {
+                val parts = listOf(ROOT, folder.name) + file.path.split('/')
+                val parent = parts.dropLast(1).fold(null as Int?) { at, name -> drive.folder(at, name) }
+                val there = drive.entries.filter { it.parent == parent }
+                // With no record of it, the same name and size is taken to be this file.
+                if (before == null && there.any { !it.isFolder && it.name == parts.last() && it.size == file.size }) {
+                    store.mark(folder, file.path, stamp)
+                    continue
+                }
+                drive.add(parent, freeName(parts.last(), there.map { it.name.lowercase() }.toSet()), file)
+                store.mark(folder, file.path, stamp)
+                queued++
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Not marked: the next run tries it again.
+            }
+        }
+        return queued
+    }
+
+    /** The folder [name] in [parent], made if it is not there. A file of that name is left alone. */
+    private fun BackupDrive.folder(parent: Int?, name: String): Int {
+        val there = entries.filter { it.parent == parent }
+        there.find { it.isFolder && it.name.equals(name, ignoreCase = true) }?.let { return it.id }
+        val free = freeName(name, there.map { it.name.lowercase() }.toSet())
+        createFolder(parent, free)
+        return entries.first { it.parent == parent && it.isFolder && it.name == free }.id
+    }
+}
