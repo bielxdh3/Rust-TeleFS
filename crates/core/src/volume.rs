@@ -367,6 +367,9 @@ struct OpenHandle {
     node: NodeId,
     /// Changed content it has not flushed.
     wrote: bool,
+    /// Flushed what it wrote while the file is only in RAM: `wrote` stays set, as that data is
+    /// not durable yet, but it may be sent.
+    flushed: bool,
     /// Created the file (or is saving over lost content): until it is done, an empty file is
     /// not known to be meant as empty.
     creating: bool,
@@ -1134,7 +1137,9 @@ impl<S: RemoteStorage> Volume<S> {
     /// A queued job whose file a handle is now rewriting is not to be sent: it goes back to
     /// `staged`, and that writer's close or flush queues it again. Call with the node guard held.
     fn held_for_writer(&self, id: NodeId) -> Result<bool> {
-        let busy = self.being_written(id, None);
+        let busy = lock(&self.inner.handles)
+            .values()
+            .any(|open| open.node == id && open.wrote && !open.flushed);
         if busy {
             self.inner.queue.unclaim(id)?;
         }
@@ -1230,6 +1235,7 @@ impl<S: RemoteStorage> Volume<S> {
     fn mark_handle_wrote(&self, h: Handle) {
         if let Some(entry) = lock(&self.inner.handles).get_mut(&h.0) {
             entry.wrote = true;
+            entry.flushed = false;
         }
     }
 
@@ -1250,6 +1256,9 @@ impl<S: RemoteStorage> Volume<S> {
                 let _lock = lock(&guard);
                 if !self.being_written(id, Some(h)) {
                     self.inner.queue.promote(id)?;
+                }
+                if let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
+                    open.flushed = true;
                 }
                 return Err(std::io::Error::other(
                     "the data is only in RAM: it is not durable until it is uploaded",
@@ -1636,6 +1645,7 @@ impl<S: RemoteStorage> Volume<S> {
         let open = OpenHandle {
             node: id,
             wrote: false,
+            flushed: false,
             creating: false,
         };
         lock(&self.inner.handles).insert(h, open);
