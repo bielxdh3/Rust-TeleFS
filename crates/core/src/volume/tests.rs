@@ -2083,3 +2083,53 @@ async fn a_failed_bundle_upload_releases_its_job_once() {
     assert!(v.run_uploads(1).await.is_err());
     assert_eq!(job_state(&v, a), crate::queue::JobState::Uploading);
 }
+
+/// Regression: `flush` looked for other writers before its fsync and promoted on that answer, so
+/// a file another handle began to change meanwhile was queued half written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_begun_during_a_flush_keeps_the_file_out_of_the_queue() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let a = v.create("/f").unwrap();
+    v.write(a, 0, b"first").await.unwrap();
+    let b = v.open_file("/f").unwrap();
+    let id = v.stat("/f").unwrap().id;
+
+    let writing = v.clone();
+    once_at(&v, "flush.fsynced", move || {
+        let (thread, _done) = spawn_op(async move {
+            writing.write(b, 0, b"half").await.unwrap();
+        });
+        thread.join().unwrap();
+    });
+    v.flush(a).unwrap();
+
+    assert_eq!(job_state(&v, id), crate::queue::JobState::Staged);
+}
+
+/// Regression: the same in `close`, which checked for writers without the node guard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_write_slips_between_a_close_check_and_its_promotion() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let a = v.create("/f").unwrap();
+    v.write(a, 0, b"first").await.unwrap();
+    let b = v.open_file("/f").unwrap();
+
+    let writing = v.clone();
+    let slipped: Arc<Mutex<Option<bool>>> = Arc::default();
+    let racer: SpillRacer = Arc::default();
+    let (seen, slot) = (slipped.clone(), racer.clone());
+    once_at(&v, "close.checked", move || {
+        let (thread, done) = spawn_op(async move {
+            writing.write(b, 0, b"half").await.unwrap();
+        });
+        *lock(&seen) = Some(done.recv_timeout(BLOCKED).is_ok());
+        *lock(&slot) = Some((thread, done));
+    });
+    v.close(a).unwrap();
+
+    let (thread, _done) = lock(&racer).take().expect("close passed the point");
+    thread.join().unwrap();
+    assert_eq!(*lock(&slipped), Some(false));
+}
