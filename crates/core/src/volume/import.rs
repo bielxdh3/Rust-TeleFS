@@ -222,8 +222,7 @@ impl<S: RemoteStorage> Volume<S> {
             result = result.and_then(|report| self.content_complete(id).map(|()| report));
         }
         if result.is_err() {
-            let cancelled =
-                opts.resume && opts.cancel.is_cancelled() && !opts.pause.is_cancelled();
+            let cancelled = opts.resume && opts.cancel.is_cancelled() && !opts.pause.is_cancelled();
             let placed = cancelled.then(|| self.inner.catalog.get(id)).transpose();
             self.abandon_import(id);
             if created {
