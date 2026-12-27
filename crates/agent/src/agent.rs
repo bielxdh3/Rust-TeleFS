@@ -225,19 +225,30 @@ fn safe_remote_file_name(name: &str, id: i64) -> String {
 /// The folder of imported chats: in Portuguese and in English.
 const IMPORT_FOLDERS: [&str; 2] = ["Canais", "Channels"];
 
-/// The folder of imported chats on this drive: the one it already has, whatever the language is
-/// now; a drive without one gets the name in the app's language.
+/// The folder of imported chats on this drive: the one holding its imports, else the one it
+/// already has, whatever the language is now; a drive without one gets the name in the app's
+/// language.
 fn imported_folder<S: telefs_core::storage::RemoteStorage>(
     volume: &Volume<S>,
     ui_settings: &Path,
 ) -> &'static str {
+    let is_dir = |folder: &&str| {
+        volume
+            .stat(&format!("/{folder}"))
+            .is_ok_and(|node| node.kind == telefs_core::catalog::NodeKind::Dir)
+    };
+    let is_view = |node: &telefs_core::catalog::Node| volume.is_remote_view(node).unwrap_or(false);
+    let holds_imports = |folder: &&str| {
+        let path = format!("/{folder}");
+        volume.stat(&path).is_ok_and(|node| is_view(&node))
+            || volume
+                .list(&path)
+                .is_ok_and(|children| children.iter().any(is_view))
+    };
     IMPORT_FOLDERS
         .into_iter()
-        .find(|folder| {
-            volume
-                .stat(&format!("/{folder}"))
-                .is_ok_and(|node| node.kind == telefs_core::catalog::NodeKind::Dir)
-        })
+        .find(holds_imports)
+        .or_else(|| IMPORT_FOLDERS.into_iter().find(is_dir))
         .unwrap_or_else(|| IMPORT_FOLDERS[usize::from(!is_portuguese(ui_settings))])
 }
 
@@ -5951,14 +5962,15 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 {
                     // held so that no unlock saves a password while it is being forgotten
                     let _run = d.run.lock().await;
+                    // deleted first: a failure leaves the preference on, to be turned off again
+                    if !remember {
+                        self.forget_password(&drive)?;
+                    }
                     let old =
                         std::mem::replace(&mut lock(&d.rec).options.remember_password, remember);
                     if let Err(error) = self.save() {
                         lock(&d.rec).options.remember_password = old;
                         return Err(error);
-                    }
-                    if !remember {
-                        self.forget_password(&drive)?;
                     }
                 }
                 self.emit_drive(&d).await;

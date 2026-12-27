@@ -870,6 +870,11 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Remove a read-only remote tree from the catalog without deleting any remote documents.
+    /// Is this node part of a read-only remote view (an imported chat)?
+    pub fn is_remote_view(&self, node: &Node) -> Result<bool> {
+        self.inner.catalog.in_remote_view(node)
+    }
+
     pub fn remove_readonly_remote_tree(&self, root: &str) -> Result<()> {
         self.inner.catalog.remove_readonly_remote_tree(root)
     }
@@ -1558,9 +1563,7 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
-        if self.file(id)?.size != len {
-            self.mark_handle_wrote(h);
-        }
+        // the step that changes the length marks the handle: a refused truncate must not
         self.truncate_node(id, len, false, Some(h)).await
     }
 
