@@ -10,7 +10,10 @@ use crate::model::{
 };
 use crate::tf;
 use crate::{
-    format, forms, platform::PlatformRuntime, settings::ThemeChoice, theme, widgets,
+    format, forms,
+    platform::PlatformRuntime,
+    settings::{AccentChoice, ThemeChoice},
+    theme, widgets,
     worker::WorkerBackend,
 };
 use egui::{Align, Align2, Color32, FontId, Id, Layout, RichText, Sense, Stroke, vec2};
@@ -27,6 +30,7 @@ pub struct ViewCache {
     qr_hash: Option<u64>,
     qr_texture: Option<egui::TextureHandle>,
     theme: Option<ThemeChoice>,
+    accent: Option<AccentChoice>,
     zoom: Option<f32>,
 }
 
@@ -68,9 +72,14 @@ impl ViewCache {
 pub fn render(ui: &mut egui::Ui, model: &mut Model, cache: &mut ViewCache) -> Vec<Action> {
     let ctx = ui.ctx().clone();
     crate::i18n::set_lang(model.lang());
-    if cache.theme != Some(model.prefs.theme) || cache.zoom != Some(model.prefs.zoom) {
+    if cache.theme != Some(model.prefs.theme)
+        || cache.accent != Some(model.prefs.accent)
+        || cache.zoom != Some(model.prefs.zoom)
+    {
+        theme::set_accent(&ctx, model.prefs.accent);
         theme::apply(&ctx, model.prefs.theme, model.prefs.zoom);
         cache.theme = Some(model.prefs.theme);
+        cache.accent = Some(model.prefs.accent);
         cache.zoom = Some(model.prefs.zoom);
     }
     cache.update_qr(&ctx, model.qr().map(|(url, _)| url));
@@ -2463,6 +2472,24 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 actions.push(Action::SetTheme(selected));
             }
         });
+        ui.horizontal(|ui| {
+            let mut selected = model.prefs.accent;
+            egui::ComboBox::from_label(tr("Accent colour"))
+                .selected_text(tr(accent_label(selected)))
+                .show_ui(ui, |ui| {
+                    for accent in [
+                        AccentChoice::Blue,
+                        AccentChoice::Green,
+                        AccentChoice::Purple,
+                        AccentChoice::Orange,
+                    ] {
+                        ui.selectable_value(&mut selected, accent, tr(accent_label(accent)));
+                    }
+                });
+            if selected != model.prefs.accent {
+                actions.push(Action::SetAccent(selected));
+            }
+        });
         ui.add_space(theme::space::S);
         widgets::small_muted(ui, "Language");
         language_buttons(ui, model.lang(), actions);
@@ -2805,6 +2832,15 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
 /// Window height the log leaves to the top bar and its own card heading.
 const LOG_CHROME: f32 = 260.0;
 const LOG_MIN_HEIGHT: f32 = 360.0;
+
+fn accent_label(accent: AccentChoice) -> &'static str {
+    match accent {
+        AccentChoice::Blue => "Blue",
+        AccentChoice::Green => "Green",
+        AccentChoice::Purple => "Purple",
+        AccentChoice::Orange => "Orange",
+    }
+}
 
 fn theme_label(theme: ThemeChoice) -> &'static str {
     match theme {
