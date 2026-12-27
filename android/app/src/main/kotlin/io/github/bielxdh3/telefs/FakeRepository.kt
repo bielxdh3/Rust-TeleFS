@@ -4,6 +4,10 @@ import java.io.InputStream
 import java.time.LocalDate
 import uniffi.telefs_android_bridge.FoundDrive
 
+fun interface Destination {
+    suspend fun add(parent: Int?, name: String, source: InputStream)
+}
+
 /** What the screens read their drives from. */
 interface Repository {
     val drives: List<Drive>
@@ -38,7 +42,10 @@ interface Repository {
 
     fun deleteFolder(id: Int) = Unit
 
-    suspend fun add(parent: Int?, name: String, source: InputStream) = Unit
+    /** The open drive as a place to copy into, which stays it however long the copying takes. */
+    fun destination(): Destination = Destination { _, _, _ -> }
+
+    suspend fun add(parent: Int?, name: String, source: InputStream) = destination().add(parent, name, source)
 
     /**
      * Brings the open drive and its channel in step. True when the phone may only read it, as the

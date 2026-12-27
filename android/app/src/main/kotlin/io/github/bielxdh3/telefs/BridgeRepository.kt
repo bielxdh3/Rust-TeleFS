@@ -109,9 +109,14 @@ class BridgeRepository(
 
     override fun deleteFolder(id: Int) = Cancellation().use { drive().deleteTree(id.toULong(), it) }
 
-    /** Copies [source] onto the drive, which keeps it on the phone and queues it for upload. */
-    override suspend fun add(parent: Int?, name: String, source: InputStream) {
-        val file = drive().createFile(node(parent), name)
+    override fun destination(): Destination {
+        val drive = drive()
+        return Destination { parent, name, source -> copy(drive, parent, name, source) }
+    }
+
+    /** Copies [source] onto [drive], which keeps it on the phone and queues it for upload. */
+    private suspend fun copy(drive: RemoteDrive, parent: Int?, name: String, source: InputStream) {
+        val file = drive.createFile(node(parent), name)
         var complete = false
         try {
             Cancellation().use { cancel ->
@@ -130,7 +135,7 @@ class BridgeRepository(
             // Half a copy is not the file the user picked.
             if (!complete) {
                 runCatching { file.closeFile() }
-                runCatching { drive().delete(file.stat().id) }
+                runCatching { drive.delete(file.stat().id) }
             }
             file.close()
         }

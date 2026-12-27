@@ -109,7 +109,10 @@ private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
     override fun create(name: String, cancel: Cancellation) =
         DriveRecord("new", name, 1L, 2L, false).also { records += it }
 
-    override fun open(id: String, cancel: Cancellation): RemoteDrive = drive
+    /** The drive the next open gives. */
+    var current: RemoteDrive = drive
+
+    override fun open(id: String, cancel: Cancellation): RemoteDrive = current
 }
 
 private object NoKeys : DriveKeyStore {
@@ -240,6 +243,27 @@ class RealAccountTest {
         val queued = listOf(Upload(1, "a", null, 10, 0))
         assertEquals(1, AppState(demo = true, uploads = queued).lostBySigningOut)
         assertEquals(0, AppState(uploads = queued).lostBySigningOut)
+    }
+
+    @Test
+    fun aCopyThatFailsAfterAnotherDriveIsOpenedCleansUpItsOwn() {
+        onTheDrive()
+        val other = FakeDrive()
+        val theirs = other.mkdir(1uL, "keep")
+        val source = object : java.io.InputStream() {
+            override fun read() = -1
+
+            override fun read(buffer: ByteArray): Int {
+                registry.current = other
+                repository.open(state.drives.first(), null)
+                throw java.io.IOException("gone")
+            }
+        }
+
+        runBlocking { runCatching { repository.add(null, "a.mp4", source) } }
+
+        assertEquals(mapOf(theirs.id to theirs), other.nodes)
+        assertEquals(emptyList<String>(), drive.nodes.values.map { it.name })
     }
 
     @Test

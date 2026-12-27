@@ -794,11 +794,13 @@ class AppModel(
             if (fake != null) return@launch add(fake, folder, files.map { it.name to it.size })
             val taken = state.entries.filter { it.parent == folder }.map { it.name.lowercase() }.toMutableSet()
             val copied = attempt {
+                // Asked once: the whole batch goes where it was picked for.
+                val into = repository.destination()
                 for (file in files) {
                     val content = file.content ?: continue
                     val name = freeName(file.name, taken)
                     taken += name.lowercase()
-                    content().use { repository.add(folder, name, it) }
+                    content().use { into.add(folder, name, it) }
                 }
             }
             if (session0 !== mine) return@launch
