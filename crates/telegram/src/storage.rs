@@ -864,17 +864,14 @@ impl<T: Transport> TelegramStorage<T> {
         routes.allowed = allowed;
     }
 
-    /// Keep the channels learned from sync in `file`, starting with those already there.
-    pub fn remember_synced_channels(&self, file: PathBuf) {
-        let saved = match std::fs::read(&file) {
-            Ok(bytes) => serde_json::from_slice::<Vec<ChannelRef>>(&bytes).map_err(Into::into),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e),
+    /// Keep the channels learned from sync in `file`, starting with those already there. Only a
+    /// missing file is an empty list: after a failed read the file is left alone.
+    pub fn remember_synced_channels(&self, file: PathBuf) -> std::io::Result<()> {
+        let saved: Vec<ChannelRef> = match std::fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
         };
-        let saved = saved.unwrap_or_else(|error: std::io::Error| {
-            tracing::warn!("synced channels: {error}");
-            Vec::new()
-        });
         let mut routes = self
             .inner
             .routes
@@ -882,6 +879,7 @@ impl<T: Transport> TelegramStorage<T> {
             .unwrap_or_else(PoisonError::into_inner);
         routes.synced.extend(saved);
         routes.synced_file = Some(file);
+        Ok(())
     }
 
     /// Permit reading channels that another PC's synced files live in. Saved before it returns,

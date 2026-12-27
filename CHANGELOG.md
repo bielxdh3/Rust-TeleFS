@@ -2,13 +2,16 @@
 
 ## 1.2.0
 
+- Each drive now has its own RAM write buffer (1 GB by default, scaled down so the defaults together stay within 20% of the PC's memory). You can set it per drive, above 4 GB if you want, up to the physical memory; above 20% TeleFS and the installer warn but do not block.
+- The folder of imported chats is named /Canais in Portuguese and /Channels in English. A drive keeps the name it already has when the language changes.
+- An encrypted drive can remember its password on this PC, so it opens after a restart without asking. It is off by default and anyone using that Windows account can then open the drive; turning it off, removing the drive or signing out deletes it.
 - A file still being created, copied or discarded is no longer synced to other PCs as empty, and another program closing it mid-copy no longer starts its upload.
 - Cancelling an upload now asks first, because it removes the file from the drive.
 - More screens and error messages are translated into Portuguese, with decimal commas, and the window holds up better at its smallest size.
 - A file still being copied when TeleFS closed or the drive was force-unmounted is not uploaded as complete: what is saved on disk is held for your decision, and what was only in the memory buffer is lost and must be copied again.
 - Sync-log batches are serialized per volume, and read cursors never move backwards.
 - A refused unmount no longer stops a mounted drive from syncing.
-- A drive left partly unmounted says that syncing, backups and folder mirroring are stopped, and offers to unmount it again.
+- A drive left partly unmounted says that syncing and backups are stopped, and offers to unmount it again.
 - While a drive is partly unmounted, the window keeps its upload counts current and says when everything has been uploaded.
 - Sync keeps running while small files are sent in groups, without saving false conflict copies.
 - Disabling sync stops queued passes before they read and active passes before they publish.
@@ -29,7 +32,6 @@
 - Cancelling a copy returns sooner: large files start uploading before the write buffer fills.
 - The upload speed chart has a text description for screen readers.
 - Signing out and shutting down cancel stalled authentication requests.
-- Folder mirroring creates a separate folder when a channel name matches an existing folder.
 - Concurrent upload writers recheck stale plans before sending parts, so completed parts are not resent.
 - A damaged preview cache is read again from Telegram instead of being served.
 - Sync conflict copies of very long names stay openable.
@@ -52,7 +54,6 @@
 - Clearer backup screen: friendly frequency choices, the time of the last backup and the folder destinations.
 - Listings and lookups no longer wait behind a large upload queue.
 - Uploads wait as long as Telegram asks after a FloodWait, and downloads copy less data in memory.
-- Optionally mirror new top-level folders and new private channels.
 - Copying a file into a folder with its own channel forwards it there instead of uploading it again.
 
 ## 1.0.2

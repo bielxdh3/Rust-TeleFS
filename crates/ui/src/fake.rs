@@ -34,7 +34,6 @@ struct State {
     available_chats: Vec<ChatInfo>,
     imported_chats: BTreeMap<i64, ImportedChatInfo>,
     folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
-    mirroring: std::collections::BTreeSet<DriveId>,
     passwords: BTreeMap<DriveId, String>,
     transfers: BTreeMap<DriveId, TransferInfo>,
     unverified: BTreeMap<DriveId, Vec<String>>,
@@ -70,6 +69,8 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
             auto_mount: true,
             size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
             preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+            write_buffer_mb: None,
+            remember_password: false,
         },
         encrypted,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -78,6 +79,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
         mounted_at: (state == DriveState::Mounted).then(|| mount_point.into()),
         last_error: None,
         partly_unmounted: false,
+        sync_setting_damaged: false,
     }
 }
 
@@ -113,7 +115,6 @@ impl FakeAgent {
             ],
             imported_chats: BTreeMap::new(),
             folder_channels: BTreeMap::new(),
-            mirroring: Default::default(),
             passwords: BTreeMap::new(),
             transfers: BTreeMap::new(),
             unverified: BTreeMap::new(),
@@ -292,6 +293,7 @@ impl FakeAgent {
                     mounted_at: None,
                     last_error: None,
                     partly_unmounted: false,
+                    sync_setting_damaged: false,
                 };
                 s.drives.push(d.clone());
                 Ok(self.changed(&d))
@@ -480,6 +482,19 @@ impl FakeAgent {
                 if let Some(limit) = preview_limit {
                     s.drives[i].options.preview_limit = limit;
                 }
+                Ok(ResponseBody::Ack)
+            }
+            SetDriveWriteBuffer {
+                drive,
+                write_buffer_mb,
+            } => {
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].options.write_buffer_mb = write_buffer_mb;
+                Ok(ResponseBody::Ack)
+            }
+            SetRememberPassword { drive, remember } => {
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].options.remember_password = remember;
                 Ok(ResponseBody::Ack)
             }
             SetWriteMode { .. } => Ok(ResponseBody::Ack),
@@ -675,22 +690,6 @@ impl FakeAgent {
                 }
                 let mappings = s.folder_channels.get(&drive).cloned().unwrap_or_default();
                 Ok(ResponseBody::FolderChannels { drive, mappings })
-            }
-            GetFolderMirroring { drive } => {
-                let _ = Self::find(&mut s, &drive)?;
-                Ok(ResponseBody::FolderMirroring {
-                    enabled: s.mirroring.contains(&drive),
-                    drive,
-                })
-            }
-            SetFolderMirroring { drive, enabled } => {
-                let _ = Self::find(&mut s, &drive)?;
-                if enabled {
-                    s.mirroring.insert(drive.clone());
-                } else {
-                    s.mirroring.remove(&drive);
-                }
-                Ok(ResponseBody::FolderMirroring { drive, enabled })
             }
             ListFolderChannels { drive } => {
                 let _ = Self::find(&mut s, &drive)?;

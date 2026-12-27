@@ -1,7 +1,8 @@
-//! Size of the RAM write buffer ("save my SSD" mode): 1 GiB by default, up to 4 GiB, and never
-//! more than 20% of the PC's physical memory.
+//! Size of the RAM write buffer ("save my SSD" mode). Each drive has its own: 1 GiB by default,
+//! scaled down so that the defaults together stay within 20% of the PC's physical memory. The
+//! user may choose more, up to the physical memory.
 
-use crate::protocol::{DEFAULT_WRITE_BUFFER_MB, MAX_WRITE_BUFFER_MB, MIN_WRITE_BUFFER_MB};
+use crate::protocol::{DEFAULT_WRITE_BUFFER_MB, MIN_WRITE_BUFFER_MB};
 use std::sync::OnceLock;
 
 /// The default of earlier versions. A value of exactly this size that was never confirmed by the
@@ -11,32 +12,54 @@ pub const OLD_DEFAULT_MB: u16 = 256;
 /// Empty file next to `ui-settings.json` that says the old default has been replaced.
 pub const MIGRATION_MARKER: &str = "write-buffer-v2";
 
-/// The most the buffer may be on a PC with `total_ram_bytes` of memory: 20% of it, at most 4 GiB.
-/// With an unknown amount of memory only the default is allowed.
+/// The most one drive's buffer may be set to: the PC's physical memory. With an unknown amount
+/// of memory only the default is allowed.
+// shortcut: sizes are u16 MiB, so a PC with more than 64 GiB is held to that; widen if asked.
 pub fn ram_cap_mb(total_ram_bytes: Option<u64>) -> u16 {
     let Some(total) = total_ram_bytes else {
         return DEFAULT_WRITE_BUFFER_MB;
     };
-    let fifth_mb = total / 5 / (1 << 20);
-    fifth_mb
-        .clamp(
-            u64::from(MIN_WRITE_BUFFER_MB),
-            u64::from(MAX_WRITE_BUFFER_MB),
-        )
-        .try_into()
-        .unwrap_or(MAX_WRITE_BUFFER_MB)
+    u16::try_from(total >> 20)
+        .unwrap_or(u16::MAX)
+        .max(MIN_WRITE_BUFFER_MB)
 }
 
-/// The buffer a new drive gets: 1 GiB, or the cap on a PC that cannot give that much.
-pub fn default_mb(cap_mb: u16) -> u16 {
-    DEFAULT_WRITE_BUFFER_MB.min(cap_mb)
+/// 20% of the memory of a PC whose cap is `cap_mb`: what the defaults never pass together, and
+/// above which the user is warned. A cap of exactly the default means the memory is unknown.
+pub fn warning_mb(cap_mb: u16) -> u16 {
+    if cap_mb == DEFAULT_WRITE_BUFFER_MB {
+        cap_mb
+    } else {
+        (cap_mb / 5).max(MIN_WRITE_BUFFER_MB)
+    }
+}
+
+/// The buffer of each of `drives` drives left on automatic: 1 GiB, or an equal part of the 20%.
+pub fn default_mb(cap_mb: u16, drives: usize) -> u16 {
+    let drives = u16::try_from(drives.max(1)).unwrap_or(u16::MAX);
+    DEFAULT_WRITE_BUFFER_MB
+        .min(warning_mb(cap_mb) / drives)
+        .max(MIN_WRITE_BUFFER_MB)
+}
+
+/// The buffer of one drive: its `own` value if the user set one, else the value for all drives.
+/// That one left at a default (1 GiB, or what a single drive would get here) is automatic.
+pub fn drive_buffer_mb(own: Option<u16>, all: u16, cap_mb: u16, drives: usize) -> u16 {
+    let cap = cap_mb.max(MIN_WRITE_BUFFER_MB);
+    match own {
+        Some(mb) => mb.clamp(MIN_WRITE_BUFFER_MB, cap),
+        None if all == DEFAULT_WRITE_BUFFER_MB || all == default_mb(cap_mb, 1) => {
+            default_mb(cap_mb, drives)
+        }
+        None => all.clamp(MIN_WRITE_BUFFER_MB, cap),
+    }
 }
 
 /// The buffer to use for a stored value: the old default moves to the new one (once, until
-/// `migrated`), and the result is kept within the minimum and the PC's cap.
+/// `migrated`), and the result is kept within the minimum and the PC's memory.
 pub fn effective_mb(stored_mb: u16, migrated: bool, cap_mb: u16) -> u16 {
     let wanted = if !migrated && stored_mb == OLD_DEFAULT_MB {
-        default_mb(cap_mb)
+        default_mb(cap_mb, 1)
     } else {
         stored_mb
     };

@@ -148,10 +148,22 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(node) = self.inner.queue.claim_next()? else {
             return Ok(None);
         };
-        if self.bundles(node)? {
-            return self.upload_bundle(node, token).await.map(Some);
-        }
-        Ok(Some(vec![self.upload_claimed(node, token).await?]))
+        let mut claim = Claim {
+            vol: self.clone(),
+            node,
+            settled: false,
+        };
+        let reports = if self.bundles(node)? {
+            // the grouper guards the job from here: a second release would take it from whoever
+            // claimed it after the first
+            claim.settled = true;
+            self.upload_bundle(node, token).await?
+        } else {
+            let report = self.upload_claimed(node, token).await?;
+            claim.settled = true;
+            vec![report]
+        };
+        Ok(Some(reports))
     }
 
     pub(super) fn bundles(&self, id: NodeId) -> Result<bool> {
@@ -194,9 +206,10 @@ impl<S: RemoteStorage> Volume<S> {
                 return Ok(reports);
             }
             Some(Err(_)) => {
-                for id in std::mem::take(&mut claims.open) {
+                for id in claims.open.clone() {
                     let late = StorageError::transient("bundle upload exceeded its time budget");
                     reports.push(self.finish_attempt(id, Err(late.into()))?);
+                    claims.end(id);
                 }
                 return Ok(reports);
             }
@@ -205,8 +218,8 @@ impl<S: RemoteStorage> Volume<S> {
         match gathered {
             Gathered::Nothing => {}
             Gathered::Alone(id) => {
-                claims.end(id);
                 reports.push(self.upload_claimed(id, token).await?);
+                claims.end(id);
             }
             Gathered::Send {
                 namespace,
@@ -215,9 +228,8 @@ impl<S: RemoteStorage> Volume<S> {
                 _charged,
                 _lock,
             } => {
-                self.send_bundle(namespace, members, data, token, &mut reports)
+                self.send_bundle(namespace, members, data, token, &mut claims, &mut reports)
                     .await?;
-                claims.open.clear();
             }
         }
         let _ = self.inner.cache.flush_counters();
@@ -233,8 +245,8 @@ impl<S: RemoteStorage> Volume<S> {
     ) -> Result<Gathered<'_>> {
         let lock = self.inner.bundling.lock().await;
         if let Err(e) = self.settle_bundles().await {
-            claims.end(first);
             reports.push(self.finish_attempt(first, Err(e))?);
+            claims.end(first);
             return Ok(Gathered::Nothing);
         }
         // settling may have adopted this very file
@@ -263,7 +275,20 @@ impl<S: RemoteStorage> Volume<S> {
             .min(budget.map_or(u64::MAX, |b| b.bundle_share()));
         let mut charged = Vec::new();
         let limit = self.inner.bundle_limit.load(Ordering::SeqCst).min(room);
-        let namespace = upload_namespace(&self.inner.catalog, &self.inner.catalog.get(first)?)?;
+        let first_node = match self.inner.catalog.get(first) {
+            Ok(node) => node,
+            // deleted while this worker waited: nothing is left to send
+            Err(CoreError::NotFound) => {
+                claims.end(first);
+                reports.push(UploadReport {
+                    node: first,
+                    outcome: self.drop_job(first)?,
+                });
+                return Ok(Gathered::Nothing);
+            }
+            Err(e) => return Err(e),
+        };
+        let namespace = upload_namespace(&self.inner.catalog, &first_node)?;
         self.await_more_files(limit).await?;
         let mut members: Vec<Member> = Vec::new();
         let (mut data, mut plain) = (Vec::new(), 0);
@@ -297,8 +322,8 @@ impl<S: RemoteStorage> Volume<S> {
                     // no room to copy it: the ordinary path streams it
                     _ if id == first => return Ok(Gathered::Alone(id)),
                     _ => {
-                        claims.end(id);
                         self.inner.queue.requeue(id)?;
+                        claims.end(id);
                         break;
                     }
                 }
@@ -314,12 +339,12 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 Ok(Prepared::Alone) if id == first => return Ok(Gathered::Alone(id)),
                 Ok(Prepared::Alone) => {
-                    claims.end(id);
                     self.inner.queue.requeue(id)?;
+                    claims.end(id);
                 }
                 Err(e) => {
-                    claims.end(id);
                     reports.push(self.finish_attempt(id, Err(e))?);
+                    claims.end(id);
                 }
             }
         }
@@ -354,6 +379,9 @@ impl<S: RemoteStorage> Volume<S> {
             }
             if self.inner.cache.write_pending(id)? {
                 self.inner.queue.mark_unverified(id)?;
+                return Ok(Prepared::Done(UploadOutcome::Cancelled));
+            }
+            if self.held_for_writer(id)? {
                 return Ok(Prepared::Done(UploadOutcome::Cancelled));
             }
             match self.inner.catalog.get(id) {
@@ -465,6 +493,7 @@ impl<S: RemoteStorage> Volume<S> {
         members: Vec<Member>,
         data: Vec<u8>,
         token: &CancellationToken,
+        claims: &mut Claims<'_>,
         reports: &mut Vec<UploadReport>,
     ) -> Result<()> {
         let permit = upload_permits(
@@ -477,6 +506,7 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(_permit) = permit else {
             for m in &members {
                 self.inner.queue.requeue(m.node)?;
+                claims.end(m.node);
                 reports.push(UploadReport {
                     node: m.node,
                     outcome: UploadOutcome::Cancelled,
@@ -536,6 +566,7 @@ impl<S: RemoteStorage> Volume<S> {
             // give them all back: the others go again without the paused one
             for m in &members {
                 self.inner.queue.requeue(m.node)?;
+                claims.end(m.node);
                 reports.push(UploadReport {
                     node: m.node,
                     outcome: UploadOutcome::Cancelled,
@@ -554,6 +585,8 @@ impl<S: RemoteStorage> Volume<S> {
                         // changed or deleted while the bundle was on its way
                         None => self.superseded(m.node)?,
                     };
+                    // settled: from here the job may be claimed by someone else
+                    claims.end(m.node);
                     if outcome == UploadOutcome::Confirmed {
                         committed.push((m.node, m.epoch));
                     }
@@ -568,6 +601,7 @@ impl<S: RemoteStorage> Volume<S> {
             Err(e) => {
                 for m in &members {
                     reports.push(self.finish_attempt(m.node, Err(e.clone().into()))?);
+                    claims.end(m.node);
                 }
             }
         }
@@ -589,6 +623,16 @@ impl<S: RemoteStorage> Volume<S> {
         }
     }
 
+    /// Is the file still the version and size that a member sent as version `target` was read
+    /// from? A deleted file is not; a failed read is neither answer.
+    pub(super) fn is_version_read(&self, node: NodeId, target: u64, len: u64) -> Result<bool> {
+        match self.inner.catalog.get(node) {
+            Ok(n) => Ok(n.version + 1 == target && n.size == len),
+            Err(CoreError::NotFound) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Record the part of a member of a document that is on the remote, and drop its journal row.
     /// It becomes the file's published version only if the file is still as it was read
     /// (`unchanged_since`); otherwise the part is garbage and `None` is returned.
@@ -604,11 +648,7 @@ impl<S: RemoteStorage> Volume<S> {
         let current = unchanged_since == Some(st.epoch)
             && !self.inner.queue.is_paused(m.node)?
             && self.inner.cache.entry(m.node)?.is_some_and(|e| e.dirty)
-            && self
-                .inner
-                .catalog
-                .get(m.node)
-                .is_ok_and(|n| n.version + 1 == m.target && n.size == m.len);
+            && self.is_version_read(m.node, m.target, m.len)?;
         self.inner.db.tx(|c| {
             let (state, at) = if current {
                 ("staged", 0)

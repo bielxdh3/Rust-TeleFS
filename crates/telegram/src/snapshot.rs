@@ -640,7 +640,7 @@ pub fn install_catalog(root: &std::path::Path, staged: &std::path::Path) -> std:
     }
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     // Nothing to set aside: an empty file must not replace an earlier backup.
-    if !telefs_core::volume::holds_a_catalog(root) {
+    if !telefs_core::volume::try_holds_a_catalog(root)? {
         for ext in ["", "-wal", "-shm"] {
             match std::fs::remove_file(root.join(format!("catalog.db{ext}"))) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),

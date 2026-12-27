@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use telefs_core::crypto::{KeyStore, MasterKey, MemoryKeyStore, unlock_key};
 use telefs_core::error::CoreError;
-use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig, holds_a_catalog};
+use telefs_core::volume::{DeviceResourceProfile, Volume, VolumeConfig, try_holds_a_catalog};
 use telefs_telegram::channel::{ChannelManager, DiscoveredVolume, VolumeMarker};
 use telefs_telegram::snapshot::{
     Head, RemoteRouting, SnapshotError, SnapshotStore, install_catalog,
@@ -396,7 +396,7 @@ impl<T: Transport> Registry<T> {
         // Out of reach, the drive opens as it was left.
         let latest = match self.head(channel, &token) {
             Ok(latest) => Some(latest),
-            Err(_) if holds_a_catalog(&root) => None,
+            Err(_) if try_holds_a_catalog(&root).map_err(io)? => None,
             Err(error) => return Err(error),
         };
         let read_only = match &latest {
@@ -405,7 +405,7 @@ impl<T: Transport> Registry<T> {
         };
         // An untouched copy is restored anew, which is how the PC's changes reach it.
         let refresh = latest.is_some() && mirror.exists();
-        let fresh = !holds_a_catalog(&root);
+        let fresh = !try_holds_a_catalog(&root).map_err(io)?;
         recover_catalog(
             &folder,
             &root,
@@ -606,7 +606,10 @@ fn recover_catalog<T: Transport>(
     // A power loss can keep the name of a catalog and lose its contents.
     let catalog = root.join("catalog.db");
     let catalog_exists = catalog.try_exists().map_err(io)?;
-    if !refresh && catalog_exists && (!catalog.is_file() || holds_a_catalog(root)) {
+    if !refresh
+        && catalog_exists
+        && (!catalog.is_file() || try_holds_a_catalog(root).map_err(io)?)
+    {
         return Ok(());
     }
     std::fs::create_dir_all(root).map_err(io)?;

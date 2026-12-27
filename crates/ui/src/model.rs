@@ -180,7 +180,6 @@ pub enum Busy {
     ChatRemoval(i64),
     ChatDocuments(i64),
     FolderRoute(DriveId),
-    Mirroring(DriveId),
     Restore(DriveId),
     Unverified(DriveId),
     Logs,
@@ -204,7 +203,6 @@ impl Busy {
                 | Self::ChatImport(_)
                 | Self::ChatRemoval(_)
                 | Self::FolderRoute(_)
-                | Self::Mirroring(_)
                 | Self::Restore(_)
                 | Self::UpdateCheck
                 | Self::PrepareUpdate
@@ -259,6 +257,9 @@ pub enum Dialog {
         cache_dir: String,
         unlimited: bool,
         retention: telefs_ipc::protocol::CacheRetention,
+        /// The drive's own RAM buffer; `None` is automatic.
+        write_buffer_mb: Option<u16>,
+        remember_password: bool,
         error: Option<String>,
     },
     Unlock {
@@ -432,10 +433,6 @@ pub enum Action {
         folder: String,
         chat_id: Option<i64>,
     },
-    SetFolderMirroring {
-        drive: DriveId,
-        enabled: bool,
-    },
     OpenFolderMapping {
         drive: DriveId,
         folder: Option<String>,
@@ -525,6 +522,8 @@ enum Pending {
     ClearCache(DriveId),
     SetStorage(DriveId, Box<telefs_ipc::protocol::DriveOptions>),
     WriteMode(WriteMode, u16, u16),
+    DriveWriteBuffer(DriveId, Option<u16>),
+    RememberPassword(DriveId, bool),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
@@ -541,7 +540,6 @@ enum Pending {
     ForgetSyncDevice(DriveId),
     SetSnapshotInterval(DriveId, u64),
     SetFolderChannel(DriveId),
-    FolderMirroring(DriveId),
     Restore(DriveId),
     Logs,
     Logout,
@@ -563,6 +561,8 @@ impl Pending {
                 | Self::ClearCache(_)
                 | Self::SetStorage(..)
                 | Self::WriteMode(..)
+                | Self::DriveWriteBuffer(..)
+                | Self::RememberPassword(..)
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
                 | Self::ChangePassword(_)
@@ -572,7 +572,6 @@ impl Pending {
                 | Self::RemoveImportedChat(_)
                 | Self::SetSnapshotInterval(_, _)
                 | Self::SetFolderChannel(_)
-                | Self::FolderMirroring(_)
                 | Self::Restore(_)
                 | Self::UpdateCheck
                 | Self::PrepareUpdate(_)
@@ -621,8 +620,6 @@ pub struct Model {
     /// Chats whose listing shows only the newest files.
     pub chat_documents_truncated: BTreeSet<i64>,
     pub folder_channels: BTreeMap<DriveId, Vec<FolderChannelInfo>>,
-    /// Whether each drive mirrors folders and private channels, once the agent has said.
-    pub folder_mirroring: BTreeMap<DriveId, bool>,
     pub conversation_filter: String,
     pub selected_import_chats: BTreeSet<i64>,
     pub logs: Vec<String>,
@@ -744,7 +741,6 @@ impl Model {
             chat_documents_error: BTreeMap::new(),
             chat_documents_truncated: BTreeSet::new(),
             folder_channels: BTreeMap::new(),
-            folder_mirroring: BTreeMap::new(),
             conversation_filter: String::new(),
             selected_import_chats: BTreeSet::new(),
             logs: Vec::new(),
@@ -993,10 +989,7 @@ impl Model {
         let mapped: Vec<_> = self
             .folder_channels
             .iter()
-            // mirroring creates the first destination by itself
-            .filter(|(drive, routes)| {
-                !routes.is_empty() || self.folder_mirroring.get(*drive) == Some(&true)
-            })
+            .filter(|(_, routes)| !routes.is_empty())
             .map(|(drive, _)| drive.clone())
             .collect();
         for id in mapped {
@@ -1452,6 +1445,8 @@ impl Model {
                         cache_dir: d.options.cache_dir.clone().unwrap_or_default(),
                         unlimited: d.options.cache_unlimited,
                         retention: d.options.cache_retention,
+                        write_buffer_mb: d.options.write_buffer_mb,
+                        remember_password: d.options.remember_password,
                         error: None,
                     });
                 }
@@ -1466,6 +1461,8 @@ impl Model {
                     cache_dir,
                     unlimited,
                     retention,
+                    write_buffer_mb,
+                    remember_password,
                     error,
                 }) = &mut self.dialog
                 {
@@ -1496,6 +1493,8 @@ impl Model {
                         u64::from((*preview_gb).min(forms::MAX_PREVIEW_GB)) * forms::GB;
                     let (id, unlimited, retention) = (drive.clone(), *unlimited, *retention);
                     let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
+                    let write_buffer_mb = *write_buffer_mb;
+                    let remember = *remember_password;
                     let Some(mut options) = self.drive(&id).map(|d| d.options.clone()) else {
                         return;
                     };
@@ -1506,6 +1505,28 @@ impl Model {
                     options.cache_retention = retention;
                     options.size_bytes = size_bytes;
                     options.preview_limit = preview_limit;
+                    if write_buffer_mb != options.write_buffer_mb
+                        && !self.is_busy(&Busy::Drive(id.clone()))
+                    {
+                        self.request(
+                            RequestBody::SetDriveWriteBuffer {
+                                drive: id.clone(),
+                                write_buffer_mb,
+                            },
+                            Pending::DriveWriteBuffer(id.clone(), write_buffer_mb),
+                        );
+                    }
+                    if remember != options.remember_password
+                        && !self.is_busy(&Busy::Drive(id.clone()))
+                    {
+                        self.request(
+                            RequestBody::SetRememberPassword {
+                                drive: id.clone(),
+                                remember,
+                            },
+                            Pending::RememberPassword(id.clone(), remember),
+                        );
+                    }
                     self.drive_request(
                         &id,
                         RequestBody::SetStorageOptions {
@@ -1854,21 +1875,6 @@ impl Model {
                     self.request(request, Pending::SetFolderChannel(drive));
                 }
             }
-            Action::SetFolderMirroring { drive, enabled } => {
-                if self.logged_in()
-                    && self.drive(&drive).is_some()
-                    && self.busy.insert(Busy::Mirroring(drive.clone()))
-                {
-                    self.card_errors.remove(&drive);
-                    self.request(
-                        RequestBody::SetFolderMirroring {
-                            drive: drive.clone(),
-                            enabled,
-                        },
-                        Pending::FolderMirroring(drive),
-                    );
-                }
-            }
             Action::OpenFolderMapping { drive, folder } => {
                 if self.drive(&drive).is_some() {
                     let folder = folder.unwrap_or_else(|| {
@@ -2208,9 +2214,31 @@ impl Model {
         self.effects.push(Effect::SaveSettings(self.prefs.clone()));
     }
 
-    /// The most the RAM write buffer may be on this PC: 20% of its memory, at most 4 GiB.
-    fn write_buffer_cap_mb(&self) -> u16 {
+    /// The most a RAM write buffer may be on this PC: its physical memory.
+    pub(crate) fn write_buffer_cap_mb(&self) -> u16 {
         telefs_ipc::write_buffer::ram_cap_mb(self.env.pc_memory_bytes)
+    }
+
+    /// The RAM buffer of a drive with `own` as its value, or of one drive when there are none.
+    pub(crate) fn drive_buffer_mb(&self, own: Option<u16>) -> u16 {
+        telefs_ipc::write_buffer::drive_buffer_mb(
+            own,
+            self.prefs.write_buffer_mb,
+            self.write_buffer_cap_mb(),
+            self.drives.len(),
+        )
+    }
+
+    /// What all drives' buffers add up to, leaving out the drive `except`.
+    pub(crate) fn write_buffers_mb(&self, except: Option<&str>) -> u32 {
+        if self.drives.is_empty() {
+            return u32::from(self.drive_buffer_mb(None));
+        }
+        self.drives
+            .iter()
+            .filter(|d| except != Some(d.id.as_str()))
+            .map(|d| u32::from(self.drive_buffer_mb(d.options.write_buffer_mb)))
+            .sum()
     }
 
     fn set_write_settings(
@@ -2270,7 +2298,7 @@ impl Model {
             {
                 self.request(
                     RequestBody::ListFolderChannels { drive: id.clone() },
-                    Pending::FolderChannels(id),
+                    Pending::FolderChannels(id.clone()),
                 );
             }
         }
@@ -2404,7 +2432,6 @@ impl Model {
                 self.busy
                     .retain(|busy| !matches!(busy, Busy::ChatDocuments(_)));
                 self.folder_channels.clear();
-                self.folder_mirroring.clear();
                 self.sync.clear();
                 self.sync_unchecked.clear();
                 self.conversation_filter.clear();
@@ -2674,6 +2701,22 @@ impl Model {
                 | Pending::ChangePassword(_)),
                 r,
             ) => self.on_drive_reply(p, r),
+            (Pending::DriveWriteBuffer(id, mb), r) => match r {
+                Ok(_) => {
+                    if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
+                        d.options.write_buffer_mb = mb;
+                    }
+                }
+                Err(e) => self.fail(&id, &e),
+            },
+            (Pending::RememberPassword(id, on), r) => match r {
+                Ok(_) => {
+                    if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
+                        d.options.remember_password = on;
+                    }
+                }
+                Err(e) => self.fail(&id, &e),
+            },
             (Pending::ListUnverified(id), r) => {
                 self.busy.remove(&Busy::Unverified(id.clone()));
                 match r {
@@ -2729,17 +2772,7 @@ impl Model {
                 self.busy.remove(&Busy::FolderChannels(id.clone()));
                 match r {
                     Ok(ResponseBody::FolderChannels { mappings, .. }) => {
-                        let first = self.folder_channels.insert(id.clone(), mappings).is_none();
-                        // asked once the card first has its routes, not on every poll
-                        if first
-                            && !self.folder_mirroring.contains_key(&id)
-                            && self.busy.insert(Busy::Mirroring(id.clone()))
-                        {
-                            self.request(
-                                RequestBody::GetFolderMirroring { drive: id.clone() },
-                                Pending::FolderMirroring(id),
-                            );
-                        }
+                        self.folder_channels.insert(id, mappings);
                     }
                     Err(e) => self.fail(&id, &e),
                     Ok(_) => {}
@@ -2817,7 +2850,11 @@ impl Model {
                 }
             }
             (Pending::SetDriveSync(id, enabled), r) => match r {
-                Ok(_) => {
+                Ok(body) => {
+                    // the reply is the drive as it is now: a damaged setting is gone
+                    if let ResponseBody::Drive(drive) = body {
+                        self.upsert(drive);
+                    }
                     if let Some(status) = self.sync.get_mut(&id) {
                         // what was checked while it was off says nothing about the other PCs
                         if enabled && !status.on {
@@ -2849,16 +2886,6 @@ impl Model {
                                 tf!("Automatic backup frequency set to {}.", schedule)
                             },
                         );
-                    }
-                    Err(e) => self.fail(&id, &e),
-                    Ok(_) => {}
-                }
-            }
-            (Pending::FolderMirroring(id), r) => {
-                self.busy.remove(&Busy::Mirroring(id.clone()));
-                match r {
-                    Ok(ResponseBody::FolderMirroring { enabled, .. }) => {
-                        self.folder_mirroring.insert(id, enabled);
                     }
                     Err(e) => self.fail(&id, &e),
                     Ok(_) => {}
@@ -3035,7 +3062,12 @@ impl Model {
                     }
                     Pending::SetStorage(_, options) => {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
+                            // saved by its own request, which may have been refused
+                            let write_buffer_mb = d.options.write_buffer_mb;
+                            let remember = d.options.remember_password;
                             d.options = *options;
+                            d.options.write_buffer_mb = write_buffer_mb;
+                            d.options.remember_password = remember;
                         }
                         tr("The drive settings apply the next time the drive is mounted.")
                             .into_owned()

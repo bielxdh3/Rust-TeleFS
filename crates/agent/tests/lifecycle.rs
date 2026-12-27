@@ -11,11 +11,11 @@ use telefs_agent::mounter::{MountHandle, Mounter};
 use telefs_agent::{Agent, AgentDeps, Timings};
 use telefs_core::crypto::{KdfParams, create_key};
 use telefs_core::storage::MemoryStorage;
-use telefs_core::volume::{Volume, VolumeConfig};
+use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
 use telefs_telegram::error::TgError;
-use telefs_telegram::secrets::{ApiCreds, MemorySecretStore};
+use telefs_telegram::secrets::{ApiCreds, MemorySecretStore, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotRef, SnapshotStore, encode};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
@@ -198,6 +198,8 @@ fn opts(mp: &str) -> DriveOptions {
         auto_mount: false,
         size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
         preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+        write_buffer_mb: None,
+        remember_password: false,
     }
 }
 
@@ -373,11 +375,11 @@ async fn changing_ram_buffer_limit_updates_a_mounted_drive() {
     assert_eq!(used, 9 * MIB as u64);
 }
 
-/// Two drives mounted by one agent share its RAM write buffer. While one drive holds 6 MiB of the
-/// 8 MiB buffer with its uploads held back, the other takes only what is left and waits for those
-/// uploads: the drives never hold more than the buffer together, and both come out whole.
+/// Each drive has its own RAM write buffer. While one drive holds 6 MiB of its 8 MiB with its
+/// uploads held back, the other still takes all of its own and finishes: a stalled drive never
+/// takes another drive's share. A drive's own value then replaces the value for all drives.
 #[tokio::test]
-async fn mounted_drives_share_one_ram_write_buffer() {
+async fn a_stalled_drive_takes_nothing_from_another_drives_ram_buffer() {
     const MIB: usize = 1 << 20;
     let fx = fixture(fast(), true).await;
     ok(
@@ -409,29 +411,33 @@ async fn mounted_drives_share_one_ram_write_buffer() {
     write_file(&one, "/one.bin", &vec![1u8; 6 * MIB]).await;
     assert_eq!(one.memory_staging_stats().0, 6 * MIB as u64);
 
-    let writing = {
-        let h = two.create("/two.bin").unwrap();
-        let two = two.clone();
-        tokio::spawn(async move {
-            two.write(h, 0, &vec![2u8; 6 * MIB]).await?;
-            two.close(h)
-        })
-    };
-    for _ in 0..25 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let held = one.memory_staging_stats().0 + two.memory_staging_stats().0;
-        assert!(
-            held <= 8 * MIB as u64,
-            "the drives hold {held} bytes of RAM together, above the 8 MiB buffer"
-        );
-    }
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        write_file(&two, "/two.bin", &vec![2u8; 6 * MIB]),
+    )
+    .await
+    .expect("the second drive's write does not wait for the first drive's uploads");
+    assert_eq!(one.memory_staging_stats().0, 6 * MIB as u64);
+    assert_eq!(two.memory_staging_stats().0, 6 * MIB as u64);
+
+    // the second drive's own 16 MiB: a 6 MiB file more now fits beside the first
+    ok(
+        &fx.agent,
+        RequestBody::SetDriveWriteBuffer {
+            drive: second.id.clone(),
+            write_buffer_mb: Some(16),
+        },
+    )
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        write_file(&two, "/more.bin", &vec![3u8; 6 * MIB]),
+    )
+    .await
+    .expect("the drive's own buffer applies to the mounted volume");
+    assert_eq!(two.memory_staging_stats().0, 12 * MIB as u64);
 
     release_uploads(&fx.transport);
-    tokio::time::timeout(Duration::from_secs(60), writing)
-        .await
-        .expect("the second drive's write ends once the first drive's uploads free RAM")
-        .unwrap()
-        .expect("the second drive's write succeeds");
     settled(&fx.agent, &first.id).await;
     settled(&fx.agent, &second.id).await;
     assert_eq!(
@@ -2226,7 +2232,7 @@ async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
 
 #[tokio::test]
 async fn imported_dialog_files_stream_from_telegram_in_category_folders() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -2295,7 +2301,7 @@ async fn imported_dialog_files_stream_from_telegram_in_category_folders() {
 
 #[tokio::test]
 async fn removing_an_import_cleans_a_stopped_drive_view_and_keeps_telegram_files() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -2744,7 +2750,7 @@ async fn a_folder_renamed_before_the_cleanup_still_loses_its_telegram_folder() {
 /// An error must mean the chat is still imported, so the same removal can be asked again.
 #[tokio::test]
 async fn a_failed_folder_cleanup_leaves_the_import_to_be_removed_again() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -7289,7 +7295,7 @@ async fn a_crash_between_saving_a_daily_time_and_its_marker_runs_nothing_retroac
 
 #[tokio::test]
 async fn removing_an_import_leaves_a_colliding_user_folder_and_the_drive_mountable() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -7327,7 +7333,7 @@ async fn removing_an_import_leaves_a_colliding_user_folder_and_the_drive_mountab
 
 #[tokio::test]
 async fn removing_an_import_survives_a_failure_between_its_two_writes() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -7368,148 +7374,6 @@ async fn removing_an_import_survives_a_failure_between_its_two_writes() {
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[2].1.clone();
     assert!(volume.stat(&root).is_err());
-    fx.agent.shutdown().await;
-}
-
-async fn mirroring(fx: &Fx, drive: &str, enabled: bool) {
-    ok(
-        &fx.agent,
-        RequestBody::SetFolderMirroring {
-            drive: drive.into(),
-            enabled,
-        },
-    )
-    .await;
-}
-
-async fn mirrored_folders(fx: &Fx, drive: &str) -> Vec<String> {
-    let request = RequestBody::ListFolderChannels {
-        drive: drive.into(),
-    };
-    match ok(&fx.agent, request).await {
-        ResponseBody::FolderChannels { mappings, .. } => {
-            mappings.into_iter().map(|mapping| mapping.folder).collect()
-        }
-        other => panic!("{other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn folders_are_not_mirrored_until_the_person_turns_it_on() {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_millis(100);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "plain", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    let channels = fx.transport.calls("create_channel");
-    volume.mkdir("/Fotos").unwrap();
-    fx.transport.seed_channel("Created on the phone", "");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(fx.transport.calls("create_channel"), channels);
-    assert!(volume.stat("/Created on the phone").is_err());
-    assert!(mirrored_folders(&fx, &drive.id).await.is_empty());
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_new_top_level_folder_gets_a_private_channel() {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_millis(100);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    volume.mkdir("/Before").unwrap();
-    mirroring(&fx, &drive.id, true).await;
-    let channels = fx.transport.calls("create_channel");
-
-    volume.mkdir("/Fotos").unwrap();
-    volume.mkdir("/Fotos/Inside").unwrap();
-    eventually("a channel for the new folder", || async {
-        mirrored_folders(&fx, &drive.id).await == ["/Fotos"]
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(
-        fx.transport.calls("create_channel"),
-        channels + 1,
-        "one channel, for the new top-level folder only"
-    );
-    assert_eq!(mirrored_folders(&fx, &drive.id).await, ["/Fotos"]);
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_channel_uses_a_new_folder_when_its_name_already_exists() {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_millis(100);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    volume.mkdir("/Phone").unwrap();
-    let existing = volume.stat("/Phone").unwrap().id;
-    mirroring(&fx, &drive.id, true).await;
-
-    let phone = fx.transport.seed_channel("Phone", "");
-    let adopted = format!("/Phone ({})", phone.channel.id);
-    eventually("the new channel route", || async {
-        !mirrored_folders(&fx, &drive.id).await.is_empty()
-    })
-    .await;
-
-    assert_eq!(mirrored_folders(&fx, &drive.id).await, [adopted.as_str()]);
-    assert_eq!(volume.stat("/Phone").unwrap().id, existing);
-    assert!(volume.stat(&adopted).is_ok());
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_private_channel_created_later_shows_up_as_a_folder() {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_millis(100);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    fx.transport.seed_channel("Older", "");
-    mirroring(&fx, &drive.id, true).await;
-
-    fx.transport
-        .seed_channel("Another PC's drive", "telefs-volume:1:abc123");
-    let phone = fx.transport.seed_channel("Viagem: 2026", "");
-    fx.transport.seed_document_with_mime(
-        phone.channel.id,
-        "beach.jpg",
-        "image/jpeg",
-        b"picture".to_vec(),
-    );
-    eventually("the channel's folder and file", || async {
-        volume
-            .stat("/Viagem_ 2026/Telegram/Photos/beach.jpg")
-            .is_ok()
-    })
-    .await;
-    assert_eq!(mirrored_folders(&fx, &drive.id).await, ["/Viagem_ 2026"]);
-    // the folder name had to differ; the person's channel is not renamed to match
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(
-        fx.transport
-            .list_dialogs()
-            .await
-            .unwrap()
-            .iter()
-            .any(|dialog| dialog.title == "Viagem: 2026")
-    );
-    assert!(volume.stat("/Older").is_err());
-    assert!(volume.stat("/Another PC's drive").is_err());
-
-    // removing the folder keeps the channel, and it does not come straight back
-    volume.delete("/Viagem_ 2026").unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(volume.stat("/Viagem_ 2026").is_err());
-    assert!(fx.transport.about_of(phone.channel.id).is_some());
     fx.agent.shutdown().await;
 }
 
@@ -8440,259 +8304,6 @@ async fn an_unmount_does_not_wait_for_a_group_to_fill() {
     fx.agent.shutdown().await;
 }
 
-/// A mounted drive with folder mirroring on, checking channels often.
-async fn mirrored_drive() -> (Fx, String, Vol) {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_millis(100);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    mirroring(&fx, &drive.id, true).await;
-    (fx, drive.id, volume)
-}
-
-/// A directory where the temporary file goes makes every rewrite of `file` fail.
-fn block_writes(file: PathBuf) -> PathBuf {
-    let blocker = file.with_extension("json.tmp");
-    std::fs::create_dir(&blocker).unwrap();
-    blocker
-}
-
-async fn mirrored_once(fx: &Fx, drive: &str, folder: &str, channels: u64) {
-    eventually("the folder's channel route", || async {
-        mirrored_folders(fx, drive)
-            .await
-            .iter()
-            .any(|f| f == folder)
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(fx.transport.calls("create_channel"), channels);
-    assert_eq!(mirrored_folders(fx, drive).await, [folder]);
-}
-
-fn mirror_state(fx: &Fx, drive: &str) -> PathBuf {
-    fx.paths.drive_dir(drive).join("folder-mirroring.json")
-}
-
-/// Wait for folder mirroring's next private-channel listing to run and return. It waits for the
-/// call itself: a wall-clock bound also counts every stall of the single-threaded test runtime.
-async fn wait_for_channel_listing(fx: &Fx) {
-    let (reached, release) = fx.transport.pause_next_call("private_channels");
-    reached.notified().await;
-    release.notify_one();
-    channel_listing_returned(fx).await;
-}
-
-async fn channel_listing_returned(fx: &Fx) {
-    while fx.transport.in_flight("private_channels") != 0 {
-        tokio::task::yield_now().await;
-    }
-}
-
-async fn a_reserved_channel_folder_resumes_after_a_stop(folder_was_saved: bool) {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_millis(300);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    volume.mkdir("/Phone").unwrap();
-    let existing = volume.stat("/Phone").unwrap().id;
-    mirroring(&fx, &drive.id, true).await;
-
-    wait_for_channel_listing(&fx).await;
-    let phone = fx.transport.seed_channel("Phone", "");
-    let reserved = format!("/Phone ({})", phone.channel.id);
-    volume.mkdir(&reserved).unwrap();
-    let reserved_id = volume.stat(&reserved).unwrap().id;
-
-    let file = mirror_state(&fx, &drive.id);
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    state["adopting"] = serde_json::json!({ phone.channel.id.to_string(): "Phone" });
-    if folder_was_saved {
-        state["folders"]
-            .as_array_mut()
-            .unwrap()
-            .push(reserved_id.into());
-        state["titles"][reserved_id.to_string()] =
-            serde_json::json!(reserved.trim_start_matches('/'));
-        state["adopting_folders"] =
-            serde_json::json!({ phone.channel.id.to_string(): reserved_id });
-    }
-    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
-
-    // this pass recovers the channel; the listing after it starts once that pass is over
-    wait_for_channel_listing(&fx).await;
-    wait_for_channel_listing(&fx).await;
-    let routed = mirrored_folders(&fx, &drive.id).await;
-    assert_eq!(routed, [reserved.as_str()]);
-    assert_eq!(volume.stat("/Phone").unwrap().id, existing);
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_folder_created_after_the_adoption_marker_is_reused_after_recovery() {
-    a_reserved_channel_folder_resumes_after_a_stop(false).await;
-}
-
-#[tokio::test]
-async fn a_saved_adoption_folder_is_reused_before_its_route_is_saved() {
-    a_reserved_channel_folder_resumes_after_a_stop(true).await;
-}
-
-#[tokio::test]
-async fn a_deleted_channel_clears_its_adoption_marker_before_a_folder_is_mirrored() {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_millis(100);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    mirroring(&fx, &drive.id, true).await;
-
-    let file = mirror_state(&fx, &drive.id);
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    state["adopting"] = serde_json::json!({ "9999999": "Phone" });
-    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
-    let channels = fx.transport.calls("create_channel");
-    let (creating, create) = fx.transport.pause_next_create_channel();
-    volume.mkdir("/Phone").unwrap();
-
-    // the folder is mirrored once the deleted channel's marker is cleared
-    creating.notified().await;
-    create.notify_one();
-    // the next listing starts only after the new route is saved
-    wait_for_channel_listing(&fx).await;
-    let routed = mirrored_folders(&fx, &drive.id).await;
-    assert_eq!(routed, ["/Phone"]);
-    assert_eq!(fx.transport.calls("create_channel"), channels + 1);
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_failed_channel_listing_keeps_an_adoption_marker() {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_secs(1);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    mirroring(&fx, &drive.id, true).await;
-
-    wait_for_channel_listing(&fx).await;
-    let file = mirror_state(&fx, &drive.id);
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    state["adopting"] = serde_json::json!({ "9999999": "Phone" });
-    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
-
-    let (reached, release) = fx.transport.pause_next_call("private_channels");
-    fx.transport
-        .fail_next("private_channels", 1, TgError::Io("offline".into()));
-    reached.notified().await;
-    assert_eq!(fx.transport.in_flight("private_channels"), 1);
-    release.notify_one();
-    channel_listing_returned(&fx).await;
-
-    let state: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    assert!(state["adopting"].get("9999999").is_some());
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_channel_whose_record_failed_is_not_created_again() {
-    let (fx, drive, volume) = mirrored_drive().await;
-    let channels = fx.transport.calls("create_channel");
-    let (created, release) = fx.transport.pause_next_create_channel();
-    volume.mkdir("/Fotos").unwrap();
-    created.notified().await;
-    let blocker = block_writes(mirror_state(&fx, &drive));
-    release.notify_one();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    std::fs::remove_dir(blocker).unwrap();
-    mirrored_once(&fx, &drive, "/Fotos", channels + 1).await;
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_new_folders_route_that_could_not_be_saved_is_tried_again() {
-    let (fx, drive, volume) = mirrored_drive().await;
-    let channels = fx.transport.calls("create_channel");
-    let blocker = block_writes(fx.paths.drives_file());
-    volume.mkdir("/Fotos").unwrap();
-    eventually("the folder's channel", || async {
-        fx.transport.calls("create_channel") > channels
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    std::fs::remove_dir(blocker).unwrap();
-    mirrored_once(&fx, &drive, "/Fotos", channels + 1).await;
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_new_channels_route_that_could_not_be_saved_is_tried_again() {
-    let (fx, drive, volume) = mirrored_drive().await;
-    let channels = fx.transport.calls("create_channel");
-    let blocker = block_writes(fx.paths.drives_file());
-    fx.transport.seed_channel("Phone", "");
-    eventually("the channel's folder", || async {
-        volume.stat("/Phone").is_ok()
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    std::fs::remove_dir(blocker).unwrap();
-    mirrored_once(&fx, &drive, "/Phone", channels).await;
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_folder_made_for_a_channel_gets_no_second_channel_when_its_record_failed() {
-    let (fx, drive, _volume) = mirrored_drive().await;
-    let channels = fx.transport.calls("create_channel");
-    fx.transport.close_gate("channel_about");
-    fx.transport.seed_channel("Phone", "");
-    eventually("the channel being looked at", || async {
-        fx.transport.in_flight("channel_about") == 1
-    })
-    .await;
-    // nothing about the folder made for it can be recorded
-    let blocker = block_writes(mirror_state(&fx, &drive));
-    fx.transport.open_gate("channel_about");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    std::fs::remove_dir(blocker).unwrap();
-    mirrored_once(&fx, &drive, "/Phone", channels).await;
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_folder_left_half_made_for_a_channel_gets_no_channel_of_its_own() {
-    // channels are looked for once, at the start, so only the folder side runs afterwards
-    let fx = fixture(fast(), true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    mirroring(&fx, &drive.id, true).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let channels = fx.transport.calls("create_channel");
-    let phone = fx.transport.seed_channel("Phone", "").channel.id;
-
-    // as a crash leaves it: the folder exists, only the intent to make it was recorded
-    let file = mirror_state(&fx, &drive.id);
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    state["adopting"] = serde_json::json!({ phone.to_string(): "Phone" });
-    std::fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
-    volume.mkdir("/Phone").unwrap();
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(fx.transport.calls("create_channel"), channels);
-    fx.agent.shutdown().await;
-}
-
 /// Regression: an unmount refused because a snapshot was still being saved left the sync send gate
 /// closed, so a drive that stayed mounted with sync on never sent another change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8841,94 +8452,6 @@ async fn a_busy_sync_pass_is_not_a_conflict() {
     first.agent.shutdown().await;
 }
 
-/// Two PCs sharing a drive with sync and folders-as-channels both on: the folder one of them makes
-/// reaches the other by sync, with its channel. Neither makes a second channel or folder.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_shared_drive_gives_a_new_folder_one_channel_on_both_pcs() {
-    async fn both_on(agent: &Ag, drive: &str) {
-        ok(
-            agent,
-            RequestBody::SetDriveSync {
-                drive: drive.into(),
-                enabled: true,
-            },
-        )
-        .await;
-        ok(
-            agent,
-            RequestBody::SetFolderMirroring {
-                drive: drive.into(),
-                enabled: true,
-            },
-        )
-        .await;
-    }
-    fn root(volume: &Vol) -> Vec<String> {
-        let nodes = volume.list("/").unwrap();
-        nodes.into_iter().map(|node| node.name).collect()
-    }
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_millis(100);
-    let first = fixture(timings.clone(), true).await;
-    let original = add(&first.agent, "shared", "X:").await;
-    mount(&first.agent, &original.id).await;
-    let a = first.mounter.mounted.lock().unwrap()[0].1.clone();
-    ok(
-        &first.agent,
-        RequestBody::SnapshotNow {
-            drive: original.id.clone(),
-        },
-    )
-    .await;
-    let channel =
-        telefs_agent::drive::load_drives(&first.paths.drives_file()).unwrap()[0].channel_id;
-
-    let other_pc = tempfile::tempdir().unwrap();
-    let paths = Paths::new(other_pc.path().join("agent"));
-    let (second, mounter) = build(&paths, &first.transport, timings);
-    second.start().await;
-    let adopted = match ok(
-        &second,
-        RequestBody::AddDrive(AddDrive {
-            name: "shared".into(),
-            channel: Some(channel),
-            options: opts("Y:"),
-        }),
-    )
-    .await
-    {
-        ResponseBody::Drive(d) => d,
-        other => panic!("{other:?}"),
-    };
-    mount(&second, &adopted.id).await;
-    let b = mounter.mounted.lock().unwrap()[0].1.clone();
-    both_on(&first.agent, &original.id).await;
-    both_on(&second, &adopted.id).await;
-    let channels = first.transport.calls("create_channel");
-
-    a.mkdir("/X").unwrap();
-    eventually("the folder on B, with a channel", || async {
-        let request = RequestBody::ListFolderChannels {
-            drive: adopted.id.clone(),
-        };
-        matches!(ok(&second, request).await,
-            ResponseBody::FolderChannels { mappings, .. } if !mappings.is_empty())
-    })
-    .await;
-    // several checks by both PCs
-    let listed = first.transport.calls("private_channels");
-    eventually("more channel checks", || async {
-        first.transport.calls("private_channels") >= listed + 12
-    })
-    .await;
-
-    assert_eq!(first.transport.calls("create_channel"), channels + 1);
-    assert_eq!(root(&a), ["X"]);
-    assert_eq!(root(&b), ["X"]);
-    second.shutdown().await;
-    first.agent.shutdown().await;
-}
-
 /// Two PCs sharing one drive, each with it mounted.
 struct SharedDrive {
     first: Fx,
@@ -8938,9 +8461,7 @@ struct SharedDrive {
     on_a: String,
     on_b: String,
     channel: i64,
-    mounter: FakeMounter,
     _other_pc: tempfile::TempDir,
-    second_paths: Paths,
 }
 
 async fn volume_file_bytes(volume: &Vol, path: &str) -> Option<Vec<u8>> {
@@ -8999,33 +8520,12 @@ impl SharedDrive {
             on_a: original.id,
             on_b: adopted.id,
             channel,
-            mounter,
             _other_pc: other_pc,
-            second_paths: paths,
         }
-    }
-
-    fn second_volume(&self) -> Vol {
-        self.mounter
-            .mounted
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .1
-            .clone()
     }
 
     async fn sync_on(&self, agent: &Ag, drive: &str) {
         let request = RequestBody::SetDriveSync {
-            drive: drive.into(),
-            enabled: true,
-        };
-        ok(agent, request).await;
-    }
-
-    async fn mirroring_on(&self, agent: &Ag, drive: &str) {
-        let request = RequestBody::SetFolderMirroring {
             drive: drive.into(),
             enabled: true,
         };
@@ -9045,104 +8545,10 @@ impl SharedDrive {
         }
     }
 
-    async fn several_channel_checks(&self) {
-        let listed = self.first.transport.calls("private_channels");
-        eventually("more channel checks", || async {
-            self.first.transport.calls("private_channels") >= listed + 12
-        })
-        .await;
-    }
-
-    /// One folder `name` on each PC, routed to `chat`, and no channel made for it.
-    async fn assert_one(&self, name: &str, chat: i64, channels: u64) {
-        let root = |volume: &Vol| -> Vec<String> {
-            let nodes = volume.list("/").unwrap();
-            nodes.into_iter().map(|node| node.name).collect()
-        };
-        let route = vec![(format!("/{name}"), chat)];
-        assert_eq!(self.first.transport.calls("create_channel"), channels);
-        assert_eq!(root(&self.a), [name]);
-        assert_eq!(root(&self.b), [name]);
-        assert_eq!(Self::routes(&self.first.agent, &self.on_a).await, route);
-        assert_eq!(Self::routes(&self.second, &self.on_b).await, route);
-    }
-
-    /// Sync carries both folders: each PC has the same one, under one name, on one channel.
-    async fn assert_converge(&self, chat: i64, channels: u64) {
-        self.sync_on(&self.first.agent, &self.on_a).await;
-        self.sync_on(&self.second, &self.on_b).await;
-        let names = |volume: &Vol| -> Vec<String> {
-            let nodes = volume.list("/").unwrap();
-            nodes.into_iter().map(|node| node.name).collect()
-        };
-        eventually("one name on both PCs", || async {
-            names(&self.a) == names(&self.b)
-                && self.a.sync_pending().unwrap().is_empty()
-                && self.b.sync_pending().unwrap().is_empty()
-        })
-        .await;
-        self.several_channel_checks().await;
-        let root = names(&self.a);
-        assert_eq!(root.len(), 1, "{root:?}");
-        self.assert_one(&root[0], chat, channels).await;
-    }
-
     async fn shutdown(self) {
         self.second.shutdown().await;
         self.first.agent.shutdown().await;
     }
-}
-
-/// The person's channel is adopted on one PC and its folder reaches the other by sync before
-/// that one has looked at the channels.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_channel_folder_arriving_by_sync_keeps_the_persons_channel() {
-    // B looks at the channels once, when it starts
-    let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_secs(3600)).await;
-    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.sync_on(&pcs.second, &pcs.on_b).await;
-    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
-    let channels = pcs.first.transport.calls("create_channel");
-
-    let phone = pcs.first.transport.seed_channel("Phone", "").channel.id;
-    eventually("the folder on B, with a channel", || async {
-        !SharedDrive::routes(&pcs.second, &pcs.on_b).await.is_empty()
-    })
-    .await;
-    pcs.several_channel_checks().await;
-
-    pcs.assert_one("Phone", phone, channels).await;
-    pcs.shutdown().await;
-}
-
-/// Both PCs adopt the person's channel before sync has carried either folder to the other.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_pcs_adopting_one_channel_end_with_one_folder() {
-    let check = Duration::from_millis(100);
-    let pcs = SharedDrive::new(check, check).await;
-    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
-    let channels = pcs.first.transport.calls("create_channel");
-
-    let phone = pcs.first.transport.seed_channel("Phone", "").channel.id;
-    eventually("the folder on both PCs", || async {
-        !SharedDrive::routes(&pcs.first.agent, &pcs.on_a)
-            .await
-            .is_empty()
-            && !SharedDrive::routes(&pcs.second, &pcs.on_b).await.is_empty()
-    })
-    .await;
-    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.sync_on(&pcs.second, &pcs.on_b).await;
-    eventually("both folders published", || async {
-        pcs.a.sync_pending().unwrap().is_empty() && pcs.b.sync_pending().unwrap().is_empty()
-    })
-    .await;
-    pcs.several_channel_checks().await;
-
-    pcs.assert_one("Phone", phone, channels).await;
-    pcs.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9150,18 +8556,20 @@ async fn a_folder_channel_routes_file_changes_between_two_pcs() {
     let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_millis(100)).await;
     pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
     pcs.sync_on(&pcs.second, &pcs.on_b).await;
-    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
     pcs.a.mkdir("/Fotos12").unwrap();
-
-    eventually("both PCs to adopt A's folder channel", || async {
-        let a = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
-        let b = SharedDrive::routes(&pcs.second, &pcs.on_b).await;
-        !a.is_empty() && a == b && pcs.b.stat("/Fotos12").is_ok()
+    eventually("the folder on B", || async {
+        pcs.b.stat("/Fotos12").is_ok()
     })
     .await;
-    let routes = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
-    let channel = routes[0].1;
+    let channel = pcs.first.transport.seed_channel("Fotos12", "").channel.id;
+    for (agent, drive) in [(&pcs.first.agent, &pcs.on_a), (&pcs.second, &pcs.on_b)] {
+        let request = RequestBody::SetFolderChannel {
+            drive: drive.clone(),
+            folder: "/Fotos12".into(),
+            chat_id: Some(channel),
+        };
+        ok(agent, request).await;
+    }
 
     write_file(&pcs.a, "/Fotos12/from-a.txt", b"file from A").await;
     eventually("A's routed file to reach B", || async {
@@ -9196,7 +8604,7 @@ async fn a_folder_channel_routes_file_changes_between_two_pcs() {
     pcs.shutdown().await;
 }
 
-/// PC B syncs but has folder mirroring off, so it never adopts the channel A chose for a folder.
+/// PC B syncs but never links the channel A chose for a folder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_synced_pc_reads_a_file_stored_in_another_pcs_folder_channel() {
     let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_millis(100)).await;
@@ -9426,293 +8834,45 @@ async fn a_backup_taken_between_the_other_pcs_edits_catches_up_after_restore() {
     pcs.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_manually_created_channel_routes_a_second_pc_file_to_both_pcs() {
-    let pcs = SharedDrive::new(Duration::from_millis(100), Duration::from_millis(100)).await;
-    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.sync_on(&pcs.second, &pcs.on_b).await;
-    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
-    let creates_before = pcs.first.transport.calls("create_channel");
-    let manual = pcs.first.transport.seed_channel("AMao12", "").channel;
+/// A test build with folder mirroring left `folder-mirroring.json` behind: the agent starts, the
+/// route it made still takes that folder's files, and the file changes nothing.
+#[tokio::test]
+async fn a_leftover_folder_mirroring_file_is_ignored_and_routes_keep_working() {
+    let mut timings = fast();
+    timings.remote_check_every = Duration::from_millis(100);
+    let fx = fixture(timings.clone(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    mount(&fx.agent, &drive.id).await;
+    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+    volume.mkdir("/Phone").unwrap();
+    let phone = fx.transport.seed_channel("Phone", "").channel.id;
+    route_folder(&fx, &drive.id, "/Phone", Some(phone)).await;
+    fx.agent.shutdown().await;
+    drop(volume);
 
-    eventually("both PCs to adopt AMao12 as one folder", || async {
-        let route = vec![("/AMao12".to_owned(), manual.id)];
-        SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await == route
-            && SharedDrive::routes(&pcs.second, &pcs.on_b).await == route
-    })
-    .await;
-    pcs.assert_one("AMao12", manual.id, creates_before).await;
+    let file = fx.paths.drive_dir(&drive.id).join("folder-mirroring.json");
+    let leftover = br#"{"folders":[],"channels":[],"titles":{},"adopting":{}}"#;
+    std::fs::write(&file, leftover).unwrap();
+    let channels = fx.transport.calls("create_channel");
 
-    write_file(&pcs.b, "/AMao12/from-b.txt", b"channel route from B").await;
-    eventually("B's channel file to reach A", || async {
-        volume_file_bytes(&pcs.a, "/AMao12/from-b.txt")
-            .await
-            .as_deref()
-            == Some(&b"channel route from B"[..])
-    })
-    .await;
-    assert!(!pcs.first.transport.message_ids(manual.id).is_empty());
-    pcs.shutdown().await;
-}
+    let (agent, mounter) = build(&fx.paths, &fx.transport, timings);
+    agent.start().await;
+    mount(&agent, &drive.id).await;
+    let volume = mounter.mounted.lock().unwrap()[0].1.clone();
+    let sent = fx.transport.message_ids(phone).len();
+    write_file(&volume, "/Phone/after.txt", b"still routed").await;
+    settled(&agent, &drive.id).await;
+    volume.mkdir("/New").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
-/// The person renames their channel after one PC adopted it and before the other did.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_channel_renamed_between_two_adoptions_ends_with_one_name() {
-    let check = Duration::from_millis(100);
-    let pcs = SharedDrive::new(check, check).await;
-    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
-    let channels = pcs.first.transport.calls("create_channel");
-    let request = RequestBody::Unmount {
-        drive: pcs.on_b.clone(),
-    };
-    ok(&pcs.second, request).await;
-    let phone = pcs.first.transport.seed_channel("Phone", "").channel;
-    eventually("the folder on A", || async {
-        !SharedDrive::routes(&pcs.first.agent, &pcs.on_a)
-            .await
-            .is_empty()
-    })
-    .await;
-    pcs.first
-        .transport
-        .set_title(phone, "Mobile")
-        .await
-        .unwrap();
-    mount(&pcs.second, &pcs.on_b).await;
-    eventually("the folder on B", || async {
-        !SharedDrive::routes(&pcs.second, &pcs.on_b).await.is_empty()
-    })
-    .await;
-    // the mounter lists B's new volume last
-    let mut pcs = pcs;
-    pcs.b = pcs.second_volume();
-
-    pcs.assert_converge(phone.id, channels).await;
-    pcs.shutdown().await;
-}
-
-/// One PC renames the adopted folder before sync carried either copy to the other.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_adopted_folder_renamed_before_sync_ends_with_one_name() {
-    let check = Duration::from_millis(100);
-    let pcs = SharedDrive::new(check, check).await;
-    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
-    let channels = pcs.first.transport.calls("create_channel");
-    let phone = pcs.first.transport.seed_channel("Phone", "").channel.id;
-    eventually("the folder on both PCs", || async {
-        !SharedDrive::routes(&pcs.first.agent, &pcs.on_a)
-            .await
-            .is_empty()
-            && !SharedDrive::routes(&pcs.second, &pcs.on_b).await.is_empty()
-    })
-    .await;
-    pcs.a.rename("/Phone", "/Mobile", false).unwrap();
-
-    pcs.assert_converge(phone, channels).await;
-    pcs.shutdown().await;
-}
-
-/// A PC sees a folder's channel before the folder, which then arrives under another name than
-/// the channel's (renamed there, or a conflict name): it is still that folder's channel.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_folder_arriving_renamed_uses_the_channel_already_seen() {
-    let check = Duration::from_millis(100);
-    let pcs = SharedDrive::new(check, check).await;
-    pcs.sync_on(&pcs.second, &pcs.on_b).await;
-    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
-    let channels = pcs.first.transport.calls("create_channel");
-
-    // A does not sync yet, so its folder has not reached B
-    let folder = pcs.a.mkdir("/Docs").unwrap();
-    let about = format!(
-        "telefs-folder:v2:{}:{}",
-        pcs.channel,
-        pcs.a.uid(folder.id).unwrap()
-    );
-    let seeded = pcs.first.transport.seed_channel("Old title", &about);
-    // only B looks at the channels
-    pcs.several_channel_checks().await;
-    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
-    eventually("the folder on B, with a channel", || async {
-        !SharedDrive::routes(&pcs.second, &pcs.on_b).await.is_empty()
-    })
-    .await;
-    pcs.several_channel_checks().await;
-
-    assert_eq!(pcs.first.transport.calls("create_channel"), channels);
+    assert_eq!(fx.transport.message_ids(phone).len(), sent + 1);
+    assert_eq!(fx.transport.calls("create_channel"), channels);
     assert_eq!(
-        SharedDrive::routes(&pcs.second, &pcs.on_b).await,
-        [("/Docs".to_owned(), seeded.channel.id)]
+        SharedDrive::routes(&agent, &drive.id).await,
+        [("/Phone".to_owned(), phone)]
     );
-    pcs.shutdown().await;
-}
-
-/// Channels made for folders that reach this PC by sync (or were duplicated before) never become
-/// folders of their own here.
-#[tokio::test]
-async fn a_synced_drive_makes_no_folder_from_another_pcs_folder_channel() {
-    let (fx, drive, volume) = mirrored_drive().await;
-    ok(
-        &fx.agent,
-        RequestBody::SetDriveSync {
-            drive: drive.clone(),
-            enabled: true,
-        },
-    )
-    .await;
-    let channel = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
-    fx.transport
-        .seed_channel("Duplicated", "telefs-folder:0a1b2c:7");
-    fx.transport.seed_channel(
-        "Not here yet",
-        &format!("telefs-folder:v2:{channel}:0123456789abcdef"),
-    );
-    fx.transport.seed_channel("Phone", "");
-    eventually("the person's own channel", || async {
-        volume.stat("/Phone").is_ok()
-    })
-    .await;
-    assert!(volume.stat("/Duplicated").is_err());
-    assert!(volume.stat("/Not here yet").is_err());
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_channel_that_fails_does_not_stop_the_next_one() {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_secs(2);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    mirroring(&fx, &drive.id, true).await;
-
-    fx.transport
-        .fail_next("channel_about", 1, TgError::Io("offline".into()));
-    fx.transport.seed_channel("First", "");
-    fx.transport.seed_channel("Second", "");
-    eventually("the second channel's folder", || async {
-        volume.stat("/Second").is_ok()
-    })
-    .await;
-    assert!(
-        volume.stat("/First").is_err(),
-        "adopted only on a later check"
-    );
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_folder_that_fails_does_not_stop_the_next_one() {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_secs(2);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await;
-    mount(&fx.agent, &drive.id).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    mirroring(&fx, &drive.id, true).await;
-
-    fx.transport
-        .fail_next("create_channel", 1, TgError::Io("offline".into()));
-    volume.mkdir("/First").unwrap();
-    volume.mkdir("/Second").unwrap();
-    eventually("the second folder's channel", || async {
-        mirrored_folders(&fx, &drive.id)
-            .await
-            .contains(&"/Second".to_owned())
-    })
-    .await;
-    assert_eq!(mirrored_folders(&fx, &drive.id).await, ["/Second"]);
-    fx.agent.shutdown().await;
-}
-
-/// B renames the adopted folder before reading A's copy of it: the rename is published on top.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_adopted_folder_renamed_on_the_second_pc_keeps_the_new_name_on_both() {
-    let check = Duration::from_millis(100);
-    let pcs = SharedDrive::new(check, check).await;
-    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
-    let channels = pcs.first.transport.calls("create_channel");
-    let phone = pcs.first.transport.seed_channel("Phone", "").channel.id;
-    eventually("the folder on both PCs", || async {
-        !SharedDrive::routes(&pcs.first.agent, &pcs.on_a)
-            .await
-            .is_empty()
-            && !SharedDrive::routes(&pcs.second, &pcs.on_b).await.is_empty()
-    })
-    .await;
-    pcs.b.rename("/Phone", "/Mobile", false).unwrap();
-    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
-    eventually("A's folder published", || async {
-        pcs.a.sync_pending().unwrap().is_empty()
-    })
-    .await;
-
-    pcs.assert_converge(phone, channels).await;
-    pcs.assert_one("Mobile", phone, channels).await;
-    pcs.shutdown().await;
-}
-
-/// Both PCs list the channels before either has made one for the folder sync gave them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_pcs_making_a_channel_for_one_folder_end_on_the_same_one() {
-    let check = Duration::from_millis(100);
-    let pcs = SharedDrive::new(check, check).await;
-    pcs.sync_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.sync_on(&pcs.second, &pcs.on_b).await;
-    pcs.mirroring_on(&pcs.first.agent, &pcs.on_a).await;
-    pcs.mirroring_on(&pcs.second, &pcs.on_b).await;
-    let transport = &pcs.first.transport;
-    let channels = transport.calls("create_channel");
-
-    transport.close_gate("create_channel");
-    pcs.a.mkdir("/Fotos").unwrap();
-    eventually("both PCs making a channel", || async {
-        transport.in_flight("create_channel") == 2
-    })
-    .await;
-    transport.open_gate("create_channel");
-
-    let mut made: Vec<i64> = Vec::new();
-    eventually("both PCs on the first channel", || async {
-        let a = SharedDrive::routes(&pcs.first.agent, &pcs.on_a).await;
-        let b = SharedDrive::routes(&pcs.second, &pcs.on_b).await;
-        let mut ids: Vec<i64> = transport
-            .owned_channels()
-            .await
-            .unwrap()
-            .iter()
-            .filter(|info| info.title == "Fotos")
-            .map(|info| info.channel.id)
-            .collect();
-        ids.sort_unstable();
-        ids.first()
-            .is_some_and(|&first| a == [("/Fotos".to_owned(), first)] && a == b)
-    })
-    .await;
-    pcs.several_channel_checks().await;
-    for info in transport.owned_channels().await.unwrap() {
-        if info.title == "Fotos" {
-            made.push(info.channel.id);
-        }
-    }
-    // neither is deleted, and each PC can still read what was sent to either
-    assert_eq!(made.len(), 2);
-    assert_eq!(transport.calls("create_channel"), channels + 2);
-    for paths in [&pcs.first.paths, &pcs.second_paths] {
-        let record = &telefs_agent::drive::load_drives(&paths.drives_file()).unwrap()[0];
-        for id in &made {
-            assert!(
-                record.known_channels.iter().any(|known| known.id == *id),
-                "channel {id} is not readable"
-            );
-        }
-    }
-    pcs.shutdown().await;
+    assert_eq!(std::fs::read(&file).unwrap(), leftover);
+    agent.shutdown().await;
 }
 
 async fn route_folder(fx: &Fx, drive: &str, folder: &str, chat_id: Option<i64>) {
@@ -9722,70 +8882,6 @@ async fn route_folder(fx: &Fx, drive: &str, folder: &str, chat_id: Option<i64>) 
         chat_id,
     };
     ok(&fx.agent, request).await;
-}
-
-/// Regression (review 5050867870): the route was read before asking Telegram about it, so a route
-/// the person removed meanwhile was put back.
-#[tokio::test]
-async fn a_route_removed_while_a_duplicate_channel_is_examined_stays_removed() {
-    let mut timings = fast();
-    timings.remote_check_every = Duration::from_millis(100);
-    let fx = fixture(timings, true).await;
-    let drive = add(&fx.agent, "mirrored", "X:").await.id;
-    mount(&fx.agent, &drive).await;
-    let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
-    volume.mkdir("/Fotos").unwrap(); // there before mirroring: no channel is made for it
-    mirroring(&fx, &drive, true).await;
-
-    let (listing, list) = fx.transport.pause_next_call("private_channels");
-    listing.notified().await;
-    let channel = telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0].channel_id;
-    let uid = volume.uid(volume.stat("/Fotos").unwrap().id).unwrap();
-    let about = format!("telefs-folder:v2:{channel}:{uid}");
-    let lower = fx.transport.seed_channel("Fotos", &about).channel.id;
-    let higher = fx.transport.seed_channel("Fotos", &about).channel.id;
-    route_folder(&fx, &drive, "/Fotos", Some(higher)).await;
-
-    let (first, answer_first) = fx.transport.pause_next_call("channel_about");
-    list.notify_one();
-    first.notified().await; // about the lower one
-    let (second, answer_second) = fx.transport.pause_next_call("channel_about");
-    answer_first.notify_one();
-    second.notified().await; // about the routed one
-    route_folder(&fx, &drive, "/Fotos", None).await;
-    let (next, resume) = fx.transport.pause_next_call("private_channels");
-    answer_second.notify_one();
-    next.notified().await; // that pass is over
-
-    assert!(mirrored_folders(&fx, &drive).await.is_empty());
-    let record = &telefs_agent::drive::load_drives(&fx.paths.drives_file()).unwrap()[0];
-    assert!(record.known_channels.iter().any(|known| known.id == lower));
-    resume.notify_one();
-    fx.agent.shutdown().await;
-}
-
-#[tokio::test]
-async fn a_channel_chosen_while_a_folders_channel_is_made_is_kept() {
-    let (fx, drive, volume) = mirrored_drive().await;
-    let (created, release) = fx.transport.pause_next_create_channel();
-    volume.mkdir("/Fotos").unwrap();
-    created.notified().await;
-    let chosen = fx.transport.seed_channel("Chosen", "").channel.id;
-    route_folder(&fx, &drive, "/Fotos", Some(chosen)).await;
-    let (next, resume) = fx.transport.pause_next_call("private_channels");
-    release.notify_one();
-    next.notified().await; // that pass is over
-
-    let request = RequestBody::ListFolderChannels {
-        drive: drive.clone(),
-    };
-    let ResponseBody::FolderChannels { mappings, .. } = ok(&fx.agent, request).await else {
-        panic!("no folder channels");
-    };
-    let routes: Vec<_> = mappings.iter().map(|m| m.chat_id).collect();
-    assert_eq!(routes, [chosen]);
-    resume.notify_one();
-    fx.agent.shutdown().await;
 }
 
 async fn remote_head(transport: &Arc<FakeTransport>, channel: i64) -> Option<i32> {
@@ -9985,4 +9081,499 @@ async fn a_synced_drive_says_a_file_waits_for_its_upload() {
     })
     .await;
     fx.agent.shutdown().await;
+}
+
+/// Regression: a setting that could not be read was taken for sync off: the mount closed the send
+/// gate and every publication failed until sync was switched again. A folder in the file's place
+/// stands for a file another program holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_sync_setting_refuses_the_mount() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    let file = fx.paths.drive_dir(&drive.id).join("sync");
+    std::fs::create_dir_all(&file).unwrap();
+
+    let answer = fx
+        .agent
+        .handle(RequestBody::Mount {
+            drive: drive.id.clone(),
+        })
+        .await;
+    assert!(answer.is_err(), "{answer:?}");
+
+    std::fs::remove_dir(&file).unwrap();
+    mount(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+}
+
+/// Regression: a key file that could not be read was taken for none, and backups then left without
+/// the key another PC needs to open them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_key_file_refuses_the_mount_and_the_backup() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    let file = fx.paths.drive_dir(&drive.id).join("key.bin");
+    std::fs::create_dir_all(&file).unwrap();
+    let request = RequestBody::Mount {
+        drive: drive.id.clone(),
+    };
+    let answer = fx.agent.handle(request).await;
+    assert!(answer.is_err(), "{answer:?}");
+
+    std::fs::remove_dir(&file).unwrap();
+    mount(&fx.agent, &drive.id).await;
+    std::fs::create_dir(&file).unwrap();
+    let request = RequestBody::SnapshotNow {
+        drive: drive.id.clone(),
+    };
+    let answer = fx.agent.handle(request).await;
+    assert!(answer.is_err(), "{answer:?}");
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_channel_list_refuses_the_mount_and_is_kept() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    let dir = fx.paths.drive_dir(&drive.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("synced-channels.json");
+    std::fs::write(&file, b"[{").unwrap();
+
+    let answer = fx
+        .agent
+        .handle(RequestBody::Mount {
+            drive: drive.id.clone(),
+        })
+        .await;
+    assert!(answer.is_err(), "{answer:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"[{");
+
+    std::fs::write(&file, b"[]").unwrap();
+    mount(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_sync_setting_is_not_replaced_by_a_new_pc_name() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    let dir = fx.paths.drive_dir(&drive.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sync");
+    std::fs::write(&file, b"on").unwrap();
+
+    let answer = fx
+        .agent
+        .handle(RequestBody::SetDriveSync {
+            drive: drive.id.clone(),
+            enabled: true,
+        })
+        .await;
+    assert!(answer.is_err(), "{answer:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"on");
+    fx.agent.shutdown().await;
+}
+
+/// Regression: a damaged sync setting refused the mount and also refused to be turned off, so
+/// nothing in the window could repair the drive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_sync_off_removes_a_damaged_setting() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    let dir = fx.paths.drive_dir(&drive.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sync");
+    std::fs::write(&file, b"on").unwrap();
+
+    let request = RequestBody::Mount {
+        drive: drive.id.clone(),
+    };
+    let answer = fx.agent.handle(request).await;
+    assert!(answer.is_err(), "{answer:?}");
+    let listed = fx.agent.handle(RequestBody::ListDrives).await.unwrap();
+    let ResponseBody::Drives { drives } = listed else {
+        panic!("{listed:?}");
+    };
+    assert!(drives[0].sync_setting_damaged);
+
+    let request = RequestBody::SetDriveSync {
+        drive: drive.id.clone(),
+        enabled: false,
+    };
+    let answer = fx.agent.handle(request).await.unwrap();
+    let ResponseBody::Drive(info) = answer else {
+        panic!("{answer:?}");
+    };
+    assert!(!info.sync_setting_damaged);
+    assert!(!file.exists());
+    mount(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+}
+
+/// Regression: repairing a damaged sync setting removed this PC's name with it. Turning sync on
+/// again made a new one, so the PC's own catalog was joined like another PC's: what was not yet
+/// published was dropped, and its deletions were never sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_sync_on_after_the_repair_keeps_this_pcs_own_changes() {
+    async fn set(agent: &Ag, drive: &str, enabled: bool) {
+        ok(
+            agent,
+            RequestBody::SetDriveSync {
+                drive: drive.into(),
+                enabled,
+            },
+        )
+        .await;
+    }
+
+    let first = fixture(fast(), true).await;
+    let original = add(&first.agent, "shared", "X:").await;
+    mount(&first.agent, &original.id).await;
+    set(&first.agent, &original.id, true).await;
+    let a = first.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&a, "/published.txt", b"from a").await;
+    eventually("A to publish its file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/published.txt").unwrap().version > 0
+    })
+    .await;
+    let answer = ok(
+        &first.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(answer, ResponseBody::Snapshot(_)), "{answer:?}");
+    let channel =
+        telefs_agent::drive::load_drives(&first.paths.drives_file()).unwrap()[0].channel_id;
+
+    let other_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(other_pc.path().join("agent"));
+    let (second, mounter) = build(&paths, &first.transport, fast());
+    second.start().await;
+    let adopted = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &adopted.id).await;
+    set(&second, &adopted.id, true).await;
+    let b = mounter.mounted.lock().unwrap()[0].1.clone();
+    assert!(b.stat("/published.txt").is_ok());
+
+    std::fs::write(first.paths.drive_dir(&original.id).join("sync"), b"on").unwrap();
+    set(&first.agent, &original.id, false).await;
+    let source = other_pc.path().join("imported.bin");
+    std::fs::write(&source, b"imported").unwrap();
+    a.import_file(&source, "/imported.bin", &ImportOptions::default())
+        .await
+        .unwrap();
+    a.delete("/published.txt").unwrap();
+
+    let mut events = first.agent.subscribe();
+    set(&first.agent, &original.id, true).await;
+    next_sync(&mut events, |s| s.on && s.remote_check_succeeded).await;
+    assert!(a.stat("/imported.bin").is_ok(), "the import was dropped");
+    eventually("the deletion on the other PC", || async {
+        b.stat("/published.txt").is_err()
+    })
+    .await;
+    second.shutdown().await;
+    first.agent.shutdown().await;
+}
+
+/// The folder of imported chats is named in the app's language when a drive first gets it, and
+/// keeps that name: another language neither moves it nor makes a second one. A drive that
+/// already has a folder of either name, from before or from another PC, keeps using it.
+#[tokio::test]
+async fn the_imported_chats_folder_follows_the_language_it_was_created_in() {
+    for (language, other, folder, unused) in [
+        ("en-US", "pt-BR", "Channels", "Canais"),
+        ("pt-BR", "en-US", "Canais", "Channels"),
+        // the folder is already there: the language does not matter
+        ("en-US", "en-US", "Canais", "Channels"),
+        ("pt-BR", "pt-BR", "Channels", "Canais"),
+    ] {
+        let settings = |lang: &str| format!(r#"{{"language":"{lang}"}}"#);
+        let fx = fixture_with_write_settings(fast(), &settings(language)).await;
+        let drive = add(&fx.agent, "imports", "X:").await;
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        if language == other {
+            volume.mkdir(&format!("/{folder}")).unwrap();
+        }
+        let first = fx.transport.seed_group("Reference group");
+        ok(&fx.agent, RequestBody::ImportChat { chat_id: first.id }).await;
+        let root = format!("/{folder}/Reference group ({})", first.id);
+        eventually("the imported folder", || async {
+            volume.stat(&root).is_ok()
+        })
+        .await;
+
+        std::fs::write(fx.paths.ui_settings_file(), settings(other)).unwrap();
+        let second = fx.transport.seed_group("Second group");
+        ok(&fx.agent, RequestBody::ImportChat { chat_id: second.id }).await;
+        let next = format!("/{folder}/Second group ({})", second.id);
+        eventually("the second imported folder", || async {
+            volume.stat(&next).is_ok()
+        })
+        .await;
+        assert!(volume.stat(&root).is_ok(), "{language}: the folder moved");
+        assert!(
+            volume.stat(&format!("/{unused}")).is_err(),
+            "{language}: a second folder for imported chats"
+        );
+        ok(
+            &fx.agent,
+            RequestBody::RemoveImportedChat { chat_id: first.id },
+        )
+        .await;
+        assert!(volume.stat(&root).is_err(), "{language}: not removed");
+        fx.agent.shutdown().await;
+    }
+}
+
+/// An encrypted drive can keep its password in this PC's secret store (off by default): it then
+/// opens after a restart without asking. Turning that off, removing the drive or signing out
+/// deletes the saved password, and a saved value that does not open the drive asks again.
+#[tokio::test]
+async fn a_remembered_drive_password_opens_the_drive_after_a_restart_until_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let secrets = Arc::new(MemorySecretStore::new());
+    let start = || async {
+        let mounter = FakeMounter::default();
+        let agent = Agent::new(AgentDeps {
+            transport: transport.clone(),
+            creds: ApiCreds {
+                api_id: 12345,
+                api_hash: "0123456789abcdef0123456789abcdef".into(),
+            },
+            secrets: secrets.clone(),
+            mounter,
+            paths: paths.clone(),
+            timings: fast(),
+        })
+        .unwrap();
+        agent.start().await;
+        agent
+    };
+    let remember = |drive: &str, on: bool| -> RequestBody {
+        serde_json::from_value(serde_json::json!({
+            "type": "set_remember_password", "drive": drive, "remember": on,
+        }))
+        .expect("the agent can be told to remember a drive's password")
+    };
+    let mount_of = |drive: &str| RequestBody::Mount {
+        drive: drive.to_owned(),
+    };
+
+    let agent = start().await;
+    let drive = add(&agent, "secret", "X:").await;
+    let id = drive.id.as_str();
+    let saved = || secrets.get(&format!("drive-password-{id}")).unwrap();
+    ok(
+        &agent,
+        RequestBody::SetEncryption {
+            drive: id.into(),
+            enabled: true,
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    assert_eq!(saved(), None, "off by default");
+    agent.shutdown().await;
+
+    let agent = start().await;
+    assert_eq!(
+        agent.handle(mount_of(id)).await.unwrap_err().code,
+        ErrorCode::Locked
+    );
+    ok(&agent, remember(id, true)).await;
+    ok(
+        &agent,
+        RequestBody::UnlockDrive {
+            drive: id.into(),
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    assert_eq!(saved(), Some(b"password1".to_vec()));
+    agent.shutdown().await;
+
+    let agent = start().await;
+    ok(&agent, mount_of(id)).await;
+    ok(&agent, remember(id, false)).await;
+    assert_eq!(saved(), None, "turning it off deletes it");
+    agent.shutdown().await;
+
+    let agent = start().await;
+    ok(&agent, remember(id, true)).await;
+    agent.shutdown().await;
+    secrets
+        .put(&format!("drive-password-{id}"), b"not the password")
+        .unwrap();
+    let agent = start().await;
+    assert_eq!(
+        agent.handle(mount_of(id)).await.unwrap_err().code,
+        ErrorCode::Locked,
+        "a wrong saved password asks again"
+    );
+    ok(
+        &agent,
+        RequestBody::UnlockDrive {
+            drive: id.into(),
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    ok(&agent, RequestBody::AuthLogout).await;
+    assert_eq!(saved(), None, "signing out deletes it");
+    secrets
+        .put(&format!("drive-password-{id}"), b"password1")
+        .unwrap();
+    ok(&agent, RequestBody::RemoveDrive { drive: id.into() }).await;
+    assert_eq!(saved(), None, "removing the drive deletes it");
+    agent.shutdown().await;
+}
+
+/// A secret store whose removals can be made to fail.
+#[derive(Default)]
+struct UnremovableSecrets {
+    kept: MemorySecretStore,
+    failing: std::sync::atomic::AtomicBool,
+}
+
+impl SecretStore for UnremovableSecrets {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, telefs_telegram::secrets::SecretError> {
+        self.kept.get(key)
+    }
+
+    fn put(&self, key: &str, value: &[u8]) -> Result<(), telefs_telegram::secrets::SecretError> {
+        self.kept.put(key, value)
+    }
+
+    fn remove(&self, key: &str) -> Result<(), telefs_telegram::secrets::SecretError> {
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(telefs_telegram::secrets::SecretError::Io("injected".into()));
+        }
+        self.kept.remove(key)
+    }
+}
+
+/// A saved password that could not be deleted leaves the preference on, so that turning it off
+/// can be tried again: the window only asks when the value changes.
+#[tokio::test]
+async fn a_password_that_cannot_be_deleted_keeps_being_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let secrets = Arc::new(UnremovableSecrets::default());
+    let agent = Agent::new(AgentDeps {
+        transport: transport.clone(),
+        creds: ApiCreds {
+            api_id: 12345,
+            api_hash: "0123456789abcdef0123456789abcdef".into(),
+        },
+        secrets: secrets.clone(),
+        mounter: FakeMounter::default(),
+        paths: paths.clone(),
+        timings: fast(),
+    })
+    .unwrap();
+    agent.start().await;
+    let drive = add(&agent, "secret", "X:").await;
+    let id = drive.id.as_str();
+    let remember = |on: bool| -> RequestBody {
+        serde_json::from_value(serde_json::json!({
+            "type": "set_remember_password", "drive": id, "remember": on,
+        }))
+        .unwrap()
+    };
+    let remembered = || {
+        let drives = std::fs::read_to_string(paths.drives_file()).unwrap();
+        drives
+            .replace(char::is_whitespace, "")
+            .contains(r#""remember_password":true"#)
+    };
+    ok(&agent, remember(true)).await;
+    ok(
+        &agent,
+        RequestBody::SetEncryption {
+            drive: id.into(),
+            enabled: true,
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+
+    secrets
+        .failing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    agent.handle(remember(false)).await.unwrap_err();
+    assert!(remembered(), "the removal could not be asked for again");
+
+    secrets
+        .failing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    ok(&agent, remember(false)).await;
+    assert!(!remembered());
+    assert_eq!(secrets.get(&format!("drive-password-{id}")).unwrap(), None);
+    agent.shutdown().await;
+}
+
+/// Regression: an ordinary folder of the other language's name, made after the chats were
+/// imported, took their refreshes away from the folder that holds them.
+#[tokio::test]
+async fn a_folder_of_the_other_name_does_not_take_over_the_imported_chats() {
+    for (language, folder, other) in [
+        ("en-US", "Channels", "Canais"),
+        ("pt-BR", "Canais", "Channels"),
+    ] {
+        // the folder is the drive's own, or one the user had made before the first import
+        for made_before in [false, true] {
+            let settings = format!(r#"{{"language":"{language}"}}"#);
+            let fx = fixture_with_write_settings(fast(), &settings).await;
+            let drive = add(&fx.agent, "imports", "X:").await;
+            mount(&fx.agent, &drive.id).await;
+            let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+            if made_before {
+                volume.mkdir(&format!("/{folder}")).unwrap();
+            }
+            let first = fx.transport.seed_group("Reference group");
+            ok(&fx.agent, RequestBody::ImportChat { chat_id: first.id }).await;
+            let root = format!("/{folder}/Reference group ({})", first.id);
+            eventually("the imported folder", || async {
+                volume.stat(&root).is_ok()
+            })
+            .await;
+
+            volume.mkdir(&format!("/{other}")).unwrap();
+            let second = fx.transport.seed_group("Second group");
+            ok(&fx.agent, RequestBody::ImportChat { chat_id: second.id }).await;
+            let name = format!("Second group ({})", second.id);
+            eventually("the second imported folder", || async {
+                volume.stat(&format!("/{folder}/{name}")).is_ok()
+                    || volume.stat(&format!("/{other}/{name}")).is_ok()
+            })
+            .await;
+            assert!(
+                volume.stat(&format!("/{folder}/{name}")).is_ok(),
+                "{language}, {made_before}: the other folder took over"
+            );
+            fx.agent.shutdown().await;
+        }
+    }
 }

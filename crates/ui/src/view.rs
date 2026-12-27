@@ -1213,7 +1213,7 @@ fn partly_unmounted_notice(ui: &mut egui::Ui) {
         widgets::Tone::Warning,
         widgets::icon::WARNING,
         "Partly unmounted",
-        "Syncing, backups and folder mirroring are stopped. Unmount this drive again to finish, then mount it.",
+        "Syncing and backups are stopped. Unmount this drive again to finish, then mount it.",
         |_| {},
     );
 }
@@ -1997,7 +1997,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 },
             );
             ui.add_space(theme::space::M);
-            if let Some(status) = model.sync.get(&id) {
+            if drive.sync_setting_damaged {
+                damaged_sync_section(ui, &id, actions);
+                ui.add_space(theme::space::M);
+            } else if let Some(status) = model.sync.get(&id) {
                 let checking = model.sync_unchecked.contains(&status.drive);
                 sync_section(ui, status, checking, actions);
                 ui.add_space(theme::space::M);
@@ -2028,26 +2031,6 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 ui,
                 "Files in /Photos can go to another Telegram channel; other folders stay on the main channel.",
             );
-            if let Some(&enabled) = model.folder_mirroring.get(&id) {
-                let mut mirror = enabled;
-                let idle = !model.is_busy(&Busy::Mirroring(id.clone()));
-                ui.add_enabled_ui(idle, |ui| {
-                    if widgets::toggle(
-                        ui,
-                        &mut mirror,
-                        "Mirror folders and private channels",
-                        Some("A new top-level folder creates a private channel in your Telegram, and a private channel you create later appears as a folder. What already exists is not changed."),
-                    )
-                    .changed()
-                    {
-                        actions.push(Action::SetFolderMirroring {
-                            drive: id.clone(),
-                            enabled: mirror,
-                        });
-                    }
-                });
-                ui.add_space(theme::space::S);
-            }
             match model.folder_channels.get(&id) {
                 Some(routes) if routes.is_empty() => {
                     widgets::small_muted(ui, "New files use the drive's primary Telegram channel.");
@@ -2061,12 +2044,16 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                                 .find(|chat| chat.id == route.chat_id)
                                 .map(|chat| chat.title.clone())
                                 .unwrap_or_else(|| route.channel_id.to_string());
+                            // Syncing is the agent's default for a drive it is not running.
+                            let stopped = drive.partly_unmounted
+                                || (drive.state != DriveState::Mounted
+                                    && route.sync_state == FolderSyncState::Syncing);
                             let text = tf!(
                                 "Folder {} · Channel {} · {} files · {}",
                                 route.folder,
                                 channel_name,
                                 route.remote_file_count,
-                                tr(if drive.partly_unmounted {
+                                tr(if stopped {
                                     "Stopped"
                                 } else {
                                     folder_sync_state_label(route.sync_state)
@@ -2199,6 +2186,27 @@ fn forget_device(ui: &mut egui::Ui, drive: &str, device: &str, actions: &mut Vec
 }
 
 /// Keeping a mounted drive in step with other PCs: the switch, then where it stands in words.
+/// The saved setting holds neither on nor off; the switch stays, because turning it off is what
+/// removes the file.
+fn damaged_sync_section(ui: &mut egui::Ui, drive: &str, actions: &mut Vec<Action>) {
+    let mut on = true;
+    if ui
+        .checkbox(&mut on, tr("Keep this drive in step with my other PCs"))
+        .changed()
+    {
+        actions.push(Action::SetDriveSync {
+            drive: drive.to_owned(),
+            enabled: false,
+        });
+    }
+    widgets::muted(
+        ui,
+        tr(
+            "The sync setting of this drive is damaged. Turn sync off here, then you can turn it on again.",
+        ),
+    );
+}
+
 fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, checking: bool, actions: &mut Vec<Action>) {
     let mut on = status.on;
     if ui
@@ -2586,8 +2594,8 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                     .strong(),
                 );
                 ui.label(tf!(
-                    "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.",
-                    model.prefs.write_buffer_mb
+                    "Uses up to {} MB of memory per drive for the copy buffer, plus 1 MB per active upload.",
+                    model.drive_buffer_mb(None)
                 ));
             });
             ui.add_space(theme::space::S);
@@ -2619,9 +2627,9 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 egui::ComboBox::from_label(tr("RAM buffer limit"))
                     .selected_text(format!("{buffer_limit_mb} MB"))
                     .show_ui(ui, |ui| {
-                        for mb in crate::settings::write_buffer_choices(
-                            telefs_ipc::write_buffer::machine_cap_mb(),
-                        ) {
+                        for mb in
+                            crate::settings::write_buffer_choices(model.write_buffer_cap_mb())
+                        {
                             ui.selectable_value(
                                 &mut buffer_limit_mb,
                                 mb,
@@ -2637,6 +2645,15 @@ fn settings_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                         ))
                         .color(palette.danger)
                         .strong(),
+                    );
+                }
+                let limit =
+                    telefs_ipc::write_buffer::warning_mb(model.write_buffer_cap_mb());
+                if model.write_buffers_mb(None) > u32::from(limit) {
+                    ui.label(
+                        egui::RichText::new(tr(ABOVE_MEMORY_SHARE))
+                            .color(palette.danger)
+                            .strong(),
                     );
                 }
             }
@@ -2918,6 +2935,9 @@ fn about_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
     });
 }
 
+const ABOVE_MEMORY_SHARE: &str =
+    "Above 20% of this PC's memory: the computer may get slow or freeze.";
+
 fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Action>) {
     let free_letters = model.env.free_letters.clone();
     let drive_settings_mounted = model.dialog.as_ref().is_some_and(|dialog| {
@@ -2935,6 +2955,18 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         .filter(|chat| chat.kind == ChatKind::Channel)
         .cloned()
         .collect();
+    let buffer_cap = model.write_buffer_cap_mb();
+    let buffer_automatic = model.drive_buffer_mb(None);
+    let other_buffers = match &model.dialog {
+        Some(Dialog::DriveSettings { drive, .. }) => model.write_buffers_mb(Some(drive)),
+        _ => 0,
+    };
+    let encrypted = match &model.dialog {
+        Some(Dialog::DriveSettings { drive, .. }) => {
+            model.drives.iter().any(|d| d.id == *drive && d.encrypted)
+        }
+        _ => false,
+    };
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -2994,6 +3026,8 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         cache_dir,
                         unlimited,
                         retention,
+                        write_buffer_mb,
+                        remember_password,
                         error,
                     } => {
                         drive_size_field(ui, size);
@@ -3042,6 +3076,32 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                                 actions.push(Action::AskClearCache(drive.clone()));
                             }
                             widgets::small_muted(ui, "Frees the files kept for reading. Files still waiting to upload are kept.");
+                        }
+                        ui.add_space(theme::space::S);
+                        let automatic = tf!("Automatic ({} MB)", buffer_automatic);
+                        egui::ComboBox::from_label(tr("RAM buffer for this drive"))
+                            .selected_text(match write_buffer_mb {
+                                Some(mb) => format!("{mb} MB"),
+                                None => automatic.clone(),
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(write_buffer_mb, None, automatic.clone());
+                                for mb in crate::settings::write_buffer_choices(buffer_cap) {
+                                    ui.selectable_value(write_buffer_mb, Some(mb), format!("{mb} MB"));
+                                }
+                            });
+                        let total = other_buffers
+                            + u32::from(write_buffer_mb.unwrap_or(buffer_automatic));
+                        if total > u32::from(telefs_ipc::write_buffer::warning_mb(buffer_cap)) {
+                            error_message(ui, tr(ABOVE_MEMORY_SHARE).as_ref());
+                        }
+                        if encrypted {
+                            ui.add_space(theme::space::S);
+                            ui.checkbox(remember_password, tr("Remember the password on this PC"));
+                            widgets::small_muted(
+                                ui,
+                                "Anyone using this Windows account can then open the drive. It is saved the next time you unlock it.",
+                            );
                         }
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save settings", busy, false);
@@ -4300,6 +4360,8 @@ mod tests {
                 auto_mount: false,
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+                write_buffer_mb: None,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -4308,6 +4370,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         });
         state.model.available_chats = vec![
             ChatInfo {
@@ -4509,6 +4572,32 @@ mod tests {
                     channel_id: 42,
                     remote_file_count: 3,
                     sync_state: FolderSyncState::Synced,
+                }],
+            );
+            let harness = harness_for(state, vec2(1_080.0, 1_600.0));
+            harness.get_by_label_contains(state_word);
+        }
+    }
+
+    #[test]
+    fn a_folder_route_of_an_unmounted_drive_does_not_say_syncing() {
+        for (lang, state_word) in [
+            (crate::i18n::Lang::EnUs, "3 files · Stopped"),
+            (crate::i18n::Lang::PtBr, "3 arquivos · Parado"),
+        ] {
+            let mut state = logged_in_ui();
+            state.model.page = Page::Backup;
+            state.model.prefs.lang = Some(lang);
+            state.model.drives = vec![sample_drive("a", DriveState::Stopped)];
+            state.model.folder_channels.insert(
+                "a".into(),
+                vec![FolderChannelInfo {
+                    folder: "/Archive".into(),
+                    chat_id: -1001,
+                    channel_id: 42,
+                    remote_file_count: 3,
+                    // what the agent answers for a drive it is not running
+                    sync_state: FolderSyncState::Syncing,
                 }],
             );
             let harness = harness_for(state, vec2(1_080.0, 1_600.0));
@@ -4906,6 +4995,63 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_sync_setting_keeps_a_switch_that_turns_sync_off() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.drives.push(DriveInfo {
+            id: "d1".into(),
+            name: "Archive".into(),
+            state: DriveState::Stopped,
+            options: DriveOptions {
+                mount_point: "X:".into(),
+                label: "TeleFS".into(),
+                cache_limit: 1_000_000_000,
+                read_cache: true,
+                cache_unlimited: false,
+                cache_retention: Default::default(),
+                cache_dir: None,
+                auto_mount: false,
+                size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+                preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+                write_buffer_mb: None,
+                remember_password: false,
+            },
+            encrypted: false,
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            snapshot_daily_at: None,
+            last_snapshot_at_ms: None,
+            mounted_at: None,
+            last_error: None,
+            partly_unmounted: false,
+            sync_setting_damaged: true,
+        });
+        let mut harness = Harness::builder()
+            .with_size(vec2(1_080.0, 1_600.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    state.actions.extend(actions);
+                },
+                state,
+            );
+        harness.run_steps(4);
+        harness
+            .get_by_label("Keep this drive in step with my other PCs")
+            .click();
+        harness.run_steps(4);
+        assert!(
+            harness
+                .state()
+                .actions
+                .iter()
+                .any(|action| { matches!(action, Action::SetDriveSync { enabled: false, .. }) })
+        );
+    }
+
+    #[test]
     fn the_snapshot_interval_choice_sends_one_friendly_value() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
@@ -4924,6 +5070,8 @@ mod tests {
                 auto_mount: false,
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+                write_buffer_mb: None,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -4932,6 +5080,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         });
         let mut harness = Harness::builder()
             .with_size(vec2(1_080.0, 1_600.0))
@@ -5294,6 +5443,8 @@ mod tests {
                 auto_mount: true,
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+                write_buffer_mb: None,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -5302,6 +5453,7 @@ mod tests {
             mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         }
     }
 
@@ -6206,7 +6358,7 @@ mod tests {
         harness.get_by_label("Save my SSD: your drive lasts longer.");
         harness.get_by_label("If power goes out during a copy, you must copy it again.");
         harness.get_by_label(
-            "Uses up to 96 MB of memory for the copy buffer, plus 1 MB per active upload.",
+            "Uses up to 96 MB of memory per drive for the copy buffer, plus 1 MB per active upload.",
         );
         harness.get_by_label("Safer if power fails");
         harness.get_by_label(
@@ -6216,7 +6368,9 @@ mod tests {
 
         harness.state_mut().model.prefs.lang = Some(crate::i18n::Lang::PtBr);
         harness.run_steps(4);
-        harness.get_by_label("Usa até 96 MB de memória para a cópia, mais 1 MB por envio ativo.");
+        harness.get_by_label(
+            "Usa até 96 MB de memória por drive para a cópia, mais 1 MB por envio ativo.",
+        );
     }
 
     #[test]
@@ -6426,6 +6580,31 @@ mod tests {
                     .count(),
                 1
             );
+        }
+    }
+
+    #[test]
+    fn a_ram_buffer_above_20_percent_of_the_memory_warns_in_both_languages() {
+        for (lang, warning) in [
+            (
+                crate::i18n::Lang::EnUs,
+                "Above 20% of this PC's memory: the computer may get slow or freeze.",
+            ),
+            (
+                crate::i18n::Lang::PtBr,
+                "Acima de 20% da memória deste PC: o computador pode ficar lento ou travar.",
+            ),
+        ] {
+            for (mb, shown) in [(1024, 0), (4096, 1)] {
+                let mut state = logged_in_ui();
+                state.model.env.pc_memory_bytes = Some(16 << 30);
+                state.model.page = Page::Settings;
+                state.model.prefs.lang = Some(lang);
+                state.model.prefs.write_mode = telefs_ipc::protocol::WriteMode::SaveSsd;
+                state.model.prefs.write_buffer_mb = mb;
+                let harness = harness_for(state, vec2(1_080.0, 1_100.0));
+                assert_eq!(harness.query_all_by_label(warning).count(), shown, "{mb}");
+            }
         }
     }
 

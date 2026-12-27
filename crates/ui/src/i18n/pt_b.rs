@@ -549,6 +549,14 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Unmount {}", "Desmontar {}"),
     ("Mount {}", "Montar {}"),
     ("Unlock {}\u{2026}", "Desbloquear {}\u{2026}"),
+    (
+        "Remember the password on this PC",
+        "Lembrar a senha neste PC",
+    ),
+    (
+        "Anyone using this Windows account can then open the drive. It is saved the next time you unlock it.",
+        "Quem usar esta conta do Windows poderá abrir o drive. A senha é salva na próxima vez que você desbloquear.",
+    ),
     ("Quit TeleFS", "Sair do TeleFS"),
     (
         "Enter the code Telegram sent you.",
@@ -921,8 +929,8 @@ pub static PT_B: &[(&str, &str)] = &[
         "Tudo foi enviado. Desmonte este drive novamente para concluir.",
     ),
     (
-        "Syncing, backups and folder mirroring are stopped. Unmount this drive again to finish, then mount it.",
-        "Sincronização, backups e espelhamento de pastas estão parados. Desmonte este drive novamente para concluir e depois monte-o.",
+        "Syncing and backups are stopped. Unmount this drive again to finish, then mount it.",
+        "Sincronização e backups estão parados. Desmonte este drive novamente para concluir e depois monte-o.",
     ),
     (
         "a drive is still unmounting; retry shutdown after it finishes",
@@ -1015,9 +1023,15 @@ pub static PT_B: &[(&str, &str)] = &[
         "Se faltar luz durante uma cópia, você precisa copiá-la de novo.",
     ),
     (
-        "Uses up to {} MB of memory for the copy buffer, plus 1 MB per active upload.",
-        "Usa até {} MB de memória para a cópia, mais 1 MB por envio ativo.",
+        "Uses up to {} MB of memory per drive for the copy buffer, plus 1 MB per active upload.",
+        "Usa até {} MB de memória por drive para a cópia, mais 1 MB por envio ativo.",
     ),
+    (
+        "Above 20% of this PC's memory: the computer may get slow or freeze.",
+        "Acima de 20% da memória deste PC: o computador pode ficar lento ou travar.",
+    ),
+    ("RAM buffer for this drive", "Memória de cópia deste drive"),
+    ("Automatic ({} MB)", "Automático ({} MB)"),
     ("Safer if power fails", "Mais seguro contra queda de luz"),
     (
         "Updates go to disk first and use more SSD. After a sudden shutdown, you may need to keep or repeat the copy.",
@@ -1115,6 +1129,10 @@ pub static PT_B: &[(&str, &str)] = &[
         "O cache contém dados sem confirmação remota. Aguarde o envio terminar antes de mudar o local.",
     ),
     ("cache folder is empty", "a pasta do cache está vazia"),
+    (
+        "The sync setting of this drive is damaged. Turn sync off here, then you can turn it on again.",
+        "A configuração de sincronização deste drive está danificada. Desligue a sincronização aqui; depois você pode ligá-la de novo.",
+    ),
     (
         "Keep this drive in step with my other PCs",
         "Manter este drive em sincronia com meus outros PCs",
