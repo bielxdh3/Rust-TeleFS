@@ -12,8 +12,10 @@
   - A `dataSync` foreground service sends the queue, with a notification that offers pause, resume and retry. Opening the app resumes a queue that still has work, and clears a notification left over from a lost queue.
   - An optional **app lock** (off by default) asks for the phone's fingerprint or screen lock at start and after 30 seconds away. Uploads keep running. It hides the screens; it does not encrypt anything. Before Android 13 it also blocks screenshots.
   - After the system kills the process, the app returns to the same screen, drive, folder, file, tab and search (an encrypted drive asks for its password again and does not keep the search). The fake upload queue itself is lost.
-- The permissions are those of the upload service (foreground service, data sync, notifications) and of the biometric prompt. App data is excluded from backup and device transfer.
-- Not done: using the bridge's Telegram client in the app, connecting the screens to a real drive (`BridgeUploadExecutor` exists, but the app still runs the fake one), a `DocumentsProvider`, a Keystore session store, real file contents for upload, download and share, cancelling from the notification, and network and battery rules for uploads.
+- Uploads wait on a metered network unless mobile data is allowed in Settings, warn at 5% battery and pause at 1% while not charging, and go on by themselves while the service is running. The first upload asks once for the battery optimisation exemption. A locked phone shows the progress without the file name unless Settings allows it.
+- Folders can be created and renamed, and files renamed and deleted, on the invented drive.
+- The permissions are those of the upload service (foreground service, data sync, notifications), of the network check, of the battery exemption request and of the biometric prompt. App data is excluded from backup and device transfer.
+- Not done: using the bridge's Telegram client in the app, connecting the screens to a real drive (`BridgeUploadExecutor` exists, but the app still runs the fake one), a `DocumentsProvider`, a Keystore session store, real file contents for upload, download and share, and cancelling from the notification.
 - The screens, app lock, picker, download and share, upload service and state restore have JVM tests (Robolectric and Compose). They do not replace a run on a device.
 - `.github/workflows/android.yml` builds the bridge and its Kotlin bindings, runs the unit tests and release lint, checks the unsigned release APKs (one per ABI) and uploads them, then builds debug-signed smoke test APKs. It does not run anything on a device.
 
@@ -101,6 +103,28 @@ Recorded on 2026-12-24. Where a decision differs from the study above, the decis
 ### Notification limits
 
 Whether a user can swipe away the notification of a running transfer depends on the Android version and the job or service type used. This needs a check on each supported version.
+
+## Decisions of 2026-12-27
+
+All final. Where one differs from the text above, it wins. "Missing" items need the app to open a real drive through the bridge, which it does not do yet.
+
+| # | Decision | State |
+| --- | --- | --- |
+| 4 | The upload buffer is in storage, never only in RAM | Done in the bridge's phone profile |
+| 5 | Copy the whole source file first when free space allows with a comfortable margin, otherwise send in parts | Missing: `importFile` sends with no local copy, and the app reads only names and sizes |
+| 6 | Cancel removes the file and what was uploaded, after one confirmation; the original is untouched | Done (demo screens; bridge `cancelUpload`) |
+| 7 | Wi-Fi only by default, mobile data can be allowed | Done (a metered network counts as mobile data) |
+| 8 | No pause at 15%; warn at 5%, pause at 1% when not charging, resume when charging | Done while the service or the app is running; not after Android kills the process |
+| 9 | On the first upload ask for the battery optimisation exemption, never again | Done; needs a phone check |
+| 11 | Asking an encrypted drive's password after a restart is configurable, on by default | Missing: the app always asks; turning it off needs a Keystore store for the key |
+| 12 | A file open in another app stays readable until closed when the app locks | Missing: no `DocumentsProvider` |
+| 13 | No read-only preview release: the owner's test build is complete | Missing: the app still runs on invented data |
+| 14 | With the app lock on the drive stays visible to other apps; an option to hide it, off by default | Missing: no `DocumentsProvider`. The lock itself is optional and off |
+| 15 | App id `io.github.bielxdh3.telefs` | Done |
+| 18 | Sync is on only when the same drive is also used on a PC | Missing: the bridge does no sync, so there is nothing to turn on |
+| 19 | Upload, create folder, rename, delete on the phone | Done on the invented drive; the bridge has all four |
+| 20 | The phone works and uploads with no PC | Missing in the app. The bridge uploads without a PC, but cannot create a drive's channel |
+| 23 | Hide the file name on the lock screen, keeping the progress bar, configurable | Done; needs a phone check |
 
 ## References
 
