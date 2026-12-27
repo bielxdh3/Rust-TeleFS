@@ -71,6 +71,7 @@ fn drive(id: &str, name: &str, mount_point: &str, state: DriveState, encrypted: 
             size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
             preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
             write_buffer_mb: None,
+            remember_password: false,
         },
         encrypted,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -491,6 +492,11 @@ impl FakeAgent {
             } => {
                 let i = Self::find(&mut s, &drive)?;
                 s.drives[i].options.write_buffer_mb = write_buffer_mb;
+                Ok(ResponseBody::Ack)
+            }
+            SetRememberPassword { drive, remember } => {
+                let i = Self::find(&mut s, &drive)?;
+                s.drives[i].options.remember_password = remember;
                 Ok(ResponseBody::Ack)
             }
             SetWriteMode { .. } => Ok(ResponseBody::Ack),

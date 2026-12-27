@@ -255,7 +255,7 @@ fn imported_names_are_valid_catalog_components_with_their_suffixes() {
             title: title.clone(),
             kind: ChatKind::Group,
         };
-        let root = imported_chat_root(&chat);
+        let root = imported_chat_root("Canais", &chat);
         let folder = root.strip_prefix("/Canais/").unwrap();
         validate_component(folder).unwrap_or_else(|error| panic!("{title:?}: {error}"));
 

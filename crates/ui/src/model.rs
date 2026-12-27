@@ -261,6 +261,7 @@ pub enum Dialog {
         retention: telefs_ipc::protocol::CacheRetention,
         /// The drive's own RAM buffer; `None` is automatic.
         write_buffer_mb: Option<u16>,
+        remember_password: bool,
         error: Option<String>,
     },
     Unlock {
@@ -528,6 +529,7 @@ enum Pending {
     SetStorage(DriveId, Box<telefs_ipc::protocol::DriveOptions>),
     WriteMode(WriteMode, u16, u16),
     DriveWriteBuffer(DriveId, Option<u16>),
+    RememberPassword(DriveId, bool),
     Unlock(DriveId),
     SetEncryption(DriveId, bool),
     ChangePassword(DriveId),
@@ -567,6 +569,7 @@ impl Pending {
                 | Self::SetStorage(..)
                 | Self::WriteMode(..)
                 | Self::DriveWriteBuffer(..)
+                | Self::RememberPassword(..)
                 | Self::Unlock(_)
                 | Self::SetEncryption(_, _)
                 | Self::ChangePassword(_)
@@ -1457,6 +1460,7 @@ impl Model {
                         unlimited: d.options.cache_unlimited,
                         retention: d.options.cache_retention,
                         write_buffer_mb: d.options.write_buffer_mb,
+                        remember_password: d.options.remember_password,
                         error: None,
                     });
                 }
@@ -1472,6 +1476,7 @@ impl Model {
                     unlimited,
                     retention,
                     write_buffer_mb,
+                    remember_password,
                     error,
                 }) = &mut self.dialog
                 {
@@ -1503,6 +1508,7 @@ impl Model {
                     let (id, unlimited, retention) = (drive.clone(), *unlimited, *retention);
                     let (limit, enabled) = (u64::from(*cache_gb) * forms::GB, *read_cache);
                     let write_buffer_mb = *write_buffer_mb;
+                    let remember = *remember_password;
                     let Some(mut options) = self.drive(&id).map(|d| d.options.clone()) else {
                         return;
                     };
@@ -1522,6 +1528,17 @@ impl Model {
                                 write_buffer_mb,
                             },
                             Pending::DriveWriteBuffer(id.clone(), write_buffer_mb),
+                        );
+                    }
+                    if remember != options.remember_password
+                        && !self.is_busy(&Busy::Drive(id.clone()))
+                    {
+                        self.request(
+                            RequestBody::SetRememberPassword {
+                                drive: id.clone(),
+                                remember,
+                            },
+                            Pending::RememberPassword(id.clone(), remember),
                         );
                     }
                     self.drive_request(
@@ -2733,6 +2750,14 @@ impl Model {
                 }
                 Err(e) => self.fail(&id, &e),
             },
+            (Pending::RememberPassword(id, on), r) => match r {
+                Ok(_) => {
+                    if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
+                        d.options.remember_password = on;
+                    }
+                }
+                Err(e) => self.fail(&id, &e),
+            },
             (Pending::ListUnverified(id), r) => {
                 self.busy.remove(&Busy::Unverified(id.clone()));
                 match r {
@@ -3107,8 +3132,10 @@ impl Model {
                         if let Some(d) = self.drives.iter_mut().find(|d| d.id == id) {
                             // saved by its own request, which may have been refused
                             let write_buffer_mb = d.options.write_buffer_mb;
+                            let remember = d.options.remember_password;
                             d.options = *options;
                             d.options.write_buffer_mb = write_buffer_mb;
+                            d.options.remember_password = remember;
                         }
                         tr("The drive settings apply the next time the drive is mounted.")
                             .into_owned()

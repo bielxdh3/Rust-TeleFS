@@ -211,6 +211,7 @@ impl AddDriveForm {
                 size_bytes,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
                 write_buffer_mb: None,
+                remember_password: false,
             },
         })
     }

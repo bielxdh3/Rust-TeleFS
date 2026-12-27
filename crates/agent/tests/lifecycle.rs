@@ -15,7 +15,7 @@ use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
 use telefs_telegram::error::TgError;
-use telefs_telegram::secrets::{ApiCreds, MemorySecretStore};
+use telefs_telegram::secrets::{ApiCreds, MemorySecretStore, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotRef, SnapshotStore, encode};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
@@ -199,6 +199,7 @@ fn opts(mp: &str) -> DriveOptions {
         size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
         preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
         write_buffer_mb: None,
+        remember_password: false,
     }
 }
 
@@ -2231,7 +2232,7 @@ async fn importing_a_selected_chat_is_read_only_explicit_and_persistent() {
 
 #[tokio::test]
 async fn imported_dialog_files_stream_from_telegram_in_category_folders() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -2300,7 +2301,7 @@ async fn imported_dialog_files_stream_from_telegram_in_category_folders() {
 
 #[tokio::test]
 async fn removing_an_import_cleans_a_stopped_drive_view_and_keeps_telegram_files() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -2749,7 +2750,7 @@ async fn a_folder_renamed_before_the_cleanup_still_loses_its_telegram_folder() {
 /// An error must mean the chat is still imported, so the same removal can be asked again.
 #[tokio::test]
 async fn a_failed_folder_cleanup_leaves_the_import_to_be_removed_again() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -7294,7 +7295,7 @@ async fn a_crash_between_saving_a_daily_time_and_its_marker_runs_nothing_retroac
 
 #[tokio::test]
 async fn removing_an_import_leaves_a_colliding_user_folder_and_the_drive_mountable() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -7332,7 +7333,7 @@ async fn removing_an_import_leaves_a_colliding_user_folder_and_the_drive_mountab
 
 #[tokio::test]
 async fn removing_an_import_survives_a_failure_between_its_two_writes() {
-    let fx = fixture(fast(), true).await;
+    let fx = fixture_with_write_settings(fast(), r#"{"language":"pt-BR"}"#).await;
     let drive = add(&fx.agent, "imports", "X:").await;
     mount(&fx.agent, &drive.id).await;
     let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
@@ -10266,4 +10267,161 @@ async fn turning_sync_on_after_the_repair_keeps_this_pcs_own_changes() {
     .await;
     second.shutdown().await;
     first.agent.shutdown().await;
+}
+
+/// The folder of imported chats is named in the app's language when a drive first gets it, and
+/// keeps that name: another language neither moves it nor makes a second one. A drive that
+/// already has a folder of either name, from before or from another PC, keeps using it.
+#[tokio::test]
+async fn the_imported_chats_folder_follows_the_language_it_was_created_in() {
+    for (language, other, folder, unused) in [
+        ("en-US", "pt-BR", "Channels", "Canais"),
+        ("pt-BR", "en-US", "Canais", "Channels"),
+        // the folder is already there: the language does not matter
+        ("en-US", "en-US", "Canais", "Channels"),
+        ("pt-BR", "pt-BR", "Channels", "Canais"),
+    ] {
+        let settings = |lang: &str| format!(r#"{{"language":"{lang}"}}"#);
+        let fx = fixture_with_write_settings(fast(), &settings(language)).await;
+        let drive = add(&fx.agent, "imports", "X:").await;
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        if language == other {
+            volume.mkdir(&format!("/{folder}")).unwrap();
+        }
+        let first = fx.transport.seed_group("Reference group");
+        ok(&fx.agent, RequestBody::ImportChat { chat_id: first.id }).await;
+        let root = format!("/{folder}/Reference group ({})", first.id);
+        eventually("the imported folder", || async {
+            volume.stat(&root).is_ok()
+        })
+        .await;
+
+        std::fs::write(fx.paths.ui_settings_file(), settings(other)).unwrap();
+        let second = fx.transport.seed_group("Second group");
+        ok(&fx.agent, RequestBody::ImportChat { chat_id: second.id }).await;
+        let next = format!("/{folder}/Second group ({})", second.id);
+        eventually("the second imported folder", || async {
+            volume.stat(&next).is_ok()
+        })
+        .await;
+        assert!(volume.stat(&root).is_ok(), "{language}: the folder moved");
+        assert!(
+            volume.stat(&format!("/{unused}")).is_err(),
+            "{language}: a second folder for imported chats"
+        );
+        ok(
+            &fx.agent,
+            RequestBody::RemoveImportedChat { chat_id: first.id },
+        )
+        .await;
+        assert!(volume.stat(&root).is_err(), "{language}: not removed");
+        fx.agent.shutdown().await;
+    }
+}
+
+/// An encrypted drive can keep its password in this PC's secret store (off by default): it then
+/// opens after a restart without asking. Turning that off, removing the drive or signing out
+/// deletes the saved password, and a saved value that does not open the drive asks again.
+#[tokio::test]
+async fn a_remembered_drive_password_opens_the_drive_after_a_restart_until_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let secrets = Arc::new(MemorySecretStore::new());
+    let start = || async {
+        let mounter = FakeMounter::default();
+        let agent = Agent::new(AgentDeps {
+            transport: transport.clone(),
+            creds: ApiCreds {
+                api_id: 12345,
+                api_hash: "0123456789abcdef0123456789abcdef".into(),
+            },
+            secrets: secrets.clone(),
+            mounter,
+            paths: paths.clone(),
+            timings: fast(),
+        })
+        .unwrap();
+        agent.start().await;
+        agent
+    };
+    let remember = |drive: &str, on: bool| -> RequestBody {
+        serde_json::from_value(serde_json::json!({
+            "type": "set_remember_password", "drive": drive, "remember": on,
+        }))
+        .expect("the agent can be told to remember a drive's password")
+    };
+    let mount_of = |drive: &str| RequestBody::Mount {
+        drive: drive.to_owned(),
+    };
+
+    let agent = start().await;
+    let drive = add(&agent, "secret", "X:").await;
+    let id = drive.id.as_str();
+    let saved = || secrets.get(&format!("drive-password-{id}")).unwrap();
+    ok(
+        &agent,
+        RequestBody::SetEncryption {
+            drive: id.into(),
+            enabled: true,
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    assert_eq!(saved(), None, "off by default");
+    agent.shutdown().await;
+
+    let agent = start().await;
+    assert_eq!(
+        agent.handle(mount_of(id)).await.unwrap_err().code,
+        ErrorCode::Locked
+    );
+    ok(&agent, remember(id, true)).await;
+    ok(
+        &agent,
+        RequestBody::UnlockDrive {
+            drive: id.into(),
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    assert_eq!(saved(), Some(b"password1".to_vec()));
+    agent.shutdown().await;
+
+    let agent = start().await;
+    ok(&agent, mount_of(id)).await;
+    ok(&agent, remember(id, false)).await;
+    assert_eq!(saved(), None, "turning it off deletes it");
+    agent.shutdown().await;
+
+    let agent = start().await;
+    ok(&agent, remember(id, true)).await;
+    agent.shutdown().await;
+    secrets
+        .put(&format!("drive-password-{id}"), b"not the password")
+        .unwrap();
+    let agent = start().await;
+    assert_eq!(
+        agent.handle(mount_of(id)).await.unwrap_err().code,
+        ErrorCode::Locked,
+        "a wrong saved password asks again"
+    );
+    ok(
+        &agent,
+        RequestBody::UnlockDrive {
+            drive: id.into(),
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    ok(&agent, RequestBody::AuthLogout).await;
+    assert_eq!(saved(), None, "signing out deletes it");
+    secrets
+        .put(&format!("drive-password-{id}"), b"password1")
+        .unwrap();
+    ok(&agent, RequestBody::RemoveDrive { drive: id.into() }).await;
+    assert_eq!(saved(), None, "removing the drive deletes it");
+    agent.shutdown().await;
 }

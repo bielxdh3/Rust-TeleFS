@@ -234,6 +234,10 @@ pub struct DriveOptions {
     /// This drive's RAM write buffer in MiB; `None` follows the setting for all drives.
     #[serde(default)]
     pub write_buffer_mb: Option<u16>,
+    /// Keep this encrypted drive's password in the PC's secret store, so it opens after a
+    /// restart without asking. Off by default.
+    #[serde(default)]
+    pub remember_password: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -403,6 +407,10 @@ pub enum RequestBody {
         drive: DriveId,
         write_buffer_mb: Option<u16>,
     },
+    SetRememberPassword {
+        drive: DriveId,
+        remember: bool,
+    },
     SetWriteMode {
         mode: WriteMode,
         buffer_limit_mb: u16,
@@ -557,6 +565,7 @@ impl RequestBody {
                 Ok(())
             }
             RemoveDrive { drive }
+            | SetRememberPassword { drive, .. }
             | Mount { drive }
             | Unmount { drive }
             | ListUnverified { drive }
@@ -1322,6 +1331,7 @@ mod tests {
                     size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
                     preview_limit: DEFAULT_PREVIEW_BYTES,
                     write_buffer_mb: None,
+                    remember_password: false,
                 },
             })
         };
@@ -1560,6 +1570,7 @@ mod wire_tests {
                 size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: DEFAULT_PREVIEW_BYTES,
                 write_buffer_mb: None,
+                remember_password: false,
             },
             encrypted: true,
             snapshot_interval_secs: 900,

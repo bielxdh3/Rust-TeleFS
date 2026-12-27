@@ -2981,6 +2981,12 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
         Some(Dialog::DriveSettings { drive, .. }) => model.write_buffers_mb(Some(drive)),
         _ => 0,
     };
+    let encrypted = match &model.dialog {
+        Some(Dialog::DriveSettings { drive, .. }) => {
+            model.drives.iter().any(|d| d.id == *drive && d.encrypted)
+        }
+        _ => false,
+    };
     let Some(dialog) = model.dialog.as_mut() else {
         return;
     };
@@ -3041,6 +3047,7 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                         unlimited,
                         retention,
                         write_buffer_mb,
+                        remember_password,
                         error,
                     } => {
                         drive_size_field(ui, size);
@@ -3107,6 +3114,14 @@ fn render_dialog(ctx: &egui::Context, model: &mut Model, actions: &mut Vec<Actio
                             + u32::from(write_buffer_mb.unwrap_or(buffer_automatic));
                         if total > u32::from(telefs_ipc::write_buffer::warning_mb(buffer_cap)) {
                             error_message(ui, tr(ABOVE_MEMORY_SHARE).as_ref());
+                        }
+                        if encrypted {
+                            ui.add_space(theme::space::S);
+                            ui.checkbox(remember_password, tr("Remember the password on this PC"));
+                            widgets::small_muted(
+                                ui,
+                                "Anyone using this Windows account can then open the drive. It is saved the next time you unlock it.",
+                            );
                         }
                         if let Some(error) = error { error_message(ui, error); }
                         dialog_buttons(ui, actions, Action::SubmitDriveSettings, "Save settings", busy, false);
@@ -4366,6 +4381,7 @@ mod tests {
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
                 write_buffer_mb: None,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -5018,6 +5034,7 @@ mod tests {
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
                 write_buffer_mb: None,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -5074,6 +5091,7 @@ mod tests {
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
                 write_buffer_mb: None,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -5446,6 +5464,7 @@ mod tests {
                 size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
                 write_buffer_mb: None,
+                remember_password: false,
             },
             encrypted: false,
             snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
