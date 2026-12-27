@@ -13,4 +13,6 @@
     <string name="upload_stopped">Open TeleFS to continue uploading</string>
     <string name="upload_stopped_unsent">Some changes are only in memory and have not been sent. They are lost if Android closes TeleFS.</string>
     <string name="demo_nothing_sent">Demo: nothing was sent</string>
+    <string name="upload_battery">Battery low</string>
+    <string name="upload_battery_text">Uploads pause at 1% until you plug in the charger.</string>
 </resources>
