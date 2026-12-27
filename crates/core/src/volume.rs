@@ -1558,9 +1558,7 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
-        if self.file(id)?.size != len {
-            self.mark_handle_wrote(h);
-        }
+        // the step that changes the length marks the handle: a refused truncate must not
         self.truncate_node(id, len, false, Some(h)).await
     }
 
