@@ -350,8 +350,6 @@ impl<S: RemoteStorage> Volume<S> {
 
         let new_blocks: Vec<u64> = (b0..=b1).filter(|b| !resident.contains(b)).collect();
         let new_size = node.size.max(end);
-        self.mark_handle_wrote(h); // again: a flush may have taken it since the call began
-        cache.mark_open_write(id)?;
         cache.mark_write_pending(id)?;
         match cache.mark_resident(id, &new_blocks, new_size) {
             Ok(()) => {}
@@ -370,6 +368,10 @@ impl<S: RemoteStorage> Volume<S> {
             }
         }
         let mut apply = || -> Result<()> {
+            // Only once nothing can refuse the change: a refused write must not make its
+            // handle a writer, or the job already queued is held back.
+            self.mark_handle_wrote(h);
+            cache.mark_open_write(id)?;
             st.bump(offset, end);
             self.note_unsynced(id, &mut st)?;
             self.hook("dirty.bytes");
