@@ -87,6 +87,8 @@ class BridgeUploadExecutor(
         drive.resumeUpload(upload.id, upload.publicationId)
     }
 
+    override fun resolve(upload: Upload, keep: Boolean) = drive.resolveUnverified(upload.id, keep)
+
     override fun cancel(upload: Upload) {
         drive.cancelUpload(upload.id, upload.publicationId)
     }

@@ -37,6 +37,10 @@ class OpenDriveExecutor : UploadExecutor {
         drive?.resume(upload)
     }
 
+    override fun resolve(upload: Upload, keep: Boolean) {
+        drive?.resolve(upload, keep)
+    }
+
     override fun cancel(upload: Upload) {
         drive?.cancel(upload)
     }

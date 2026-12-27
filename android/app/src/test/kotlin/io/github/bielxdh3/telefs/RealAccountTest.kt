@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs
 
+import io.github.bielxdh3.telefs.upload.BridgeUploadExecutor
 import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
 import java.io.ByteArrayInputStream
 import kotlinx.coroutines.runBlocking
@@ -20,6 +21,7 @@ import uniffi.telefs_android_bridge.Node
 import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.OpenFile
 import uniffi.telefs_android_bridge.SyncState
+import uniffi.telefs_android_bridge.UploadState
 import uniffi.telefs_android_bridge.Upload as Queued
 
 /** Telegram's side of a sign-in: no network, no account. */
@@ -89,7 +91,14 @@ private class FakeDrive : RemoteDrive(NoHandle) {
     override fun createFile(parent: ULong, name: String): OpenFile =
         FakeFile(node(parent, name, NodeKind.FILE)).also { files += it }
 
-    override fun uploads(dayStartMs: Long) = emptyList<Queued>()
+    var queued = emptyList<Queued>()
+    val resolved = mutableListOf<Pair<ULong, Boolean>>()
+
+    override fun uploads(dayStartMs: Long) = queued
+
+    override fun resolveUnverified(id: ULong, keep: Boolean) {
+        resolved += id to keep
+    }
 }
 
 private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
@@ -264,6 +273,26 @@ class RealAccountTest {
 
         assertEquals(mapOf(theirs.id to theirs), other.nodes)
         assertEquals(emptyList<String>(), drive.nodes.values.map { it.name })
+    }
+
+    @Test
+    fun anUploadThatWasInterruptedIsKeptOrDiscardedOnlyWhenAsked() {
+        val executor = OpenDriveExecutor().also { it.drive = BridgeUploadExecutor(drive) }
+        val model = AppModel(repository = repository, executor = executor, login = login)
+        login.stored = LoginState.LoggedIn
+        drive.queued = listOf(Queued(7uL, ByteArray(16), "a.mp4", 10uL, 0uL, UploadState.UNVERIFIED))
+        model.start()
+        model.createDrive()
+        val upload = model.state.uploads.single()
+        assertEquals(true, upload.unverified)
+
+        model.retryUpload(upload.id)
+        model.removeUpload(upload.id)
+        assertEquals(emptyList<Pair<ULong, Boolean>>(), drive.resolved)
+
+        model.resolveUpload(upload.id, keep = true)
+        model.resolveUpload(upload.id, keep = false)
+        assertEquals(listOf(7uL to true, 7uL to false), drive.resolved)
     }
 
     @Test

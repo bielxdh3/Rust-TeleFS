@@ -186,4 +186,9 @@
     <string name="error_too_many">Muitas tentativas. Aguarde um pouco e tente de novo.</string>
     <string name="error_sign_in">O Telegram não aceitou. Tente de novo.</string>
     <string name="drive_read_only">Somente leitura. Ative a sincronização deste drive no PC para alterá-lo pelo celular.</string>
+    <string name="upload_unverified">A gravação deste arquivo foi interrompida; ele pode estar incompleto.</string>
+    <string name="upload_keep">Enviar mesmo assim</string>
+    <string name="upload_discard">Descartar</string>
+    <string name="upload_discard_title">Descartar este arquivo?</string>
+    <string name="upload_discard_text">O que foi gravado de %1$s será perdido.</string>
 </resources>
