@@ -262,6 +262,32 @@ mod tests {
     }
 
     #[test]
+    fn every_accent_is_readable_and_is_the_one_shown() {
+        use crate::settings::AccentChoice::{Blue, Green, Orange, Purple};
+        let ctx = egui::Context::default();
+        let mut seen = Vec::new();
+        for accent in [Green, Purple, Orange, Blue] {
+            set_accent(&ctx, accent);
+            for choice in [ThemeChoice::Light, ThemeChoice::Dark] {
+                apply(&ctx, choice, 1.0);
+                ctx.run_ui(egui::RawInput::default(), |_| {})
+                    .drop_without_applying_deltas();
+                let p = Palette::current(&ctx);
+                for bg in [p.bg, p.surface, p.surface_alt, p.accent_soft] {
+                    assert!(contrast(p.accent, bg) >= 4.5, "{accent:?} on {bg:?}");
+                }
+                for bg in [p.bg, p.surface, p.surface_alt] {
+                    assert!(contrast(p.focus, bg) >= 3.0, "{accent:?} focus on {bg:?}");
+                }
+                assert!(contrast(p.on_accent, p.accent) >= 4.5, "{accent:?} label");
+                assert_eq!(ctx.style_of(ctx.theme()).visuals.hyperlink_color, p.accent);
+                assert!(!seen.contains(&p.accent), "{accent:?} looks like another");
+                seen.push(p.accent);
+            }
+        }
+    }
+
+    #[test]
     fn applying_a_choice_sets_the_theme_and_zoom() {
         let ctx = egui::Context::default();
         apply(&ctx, ThemeChoice::Dark, 1.25);

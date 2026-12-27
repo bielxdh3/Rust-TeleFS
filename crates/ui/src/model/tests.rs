@@ -2896,3 +2896,15 @@ fn the_recycle_bin_lists_restores_and_empties_only_after_asking() {
     );
     assert!(r.m().trash["d1"].is_empty());
 }
+
+#[test]
+fn the_accent_colour_is_chosen_and_saved() {
+    use crate::settings::AccentChoice;
+    let mut r = Rig::logged_in(Vec::new());
+    assert_eq!(r.m().prefs.accent, AccentChoice::Blue);
+    r.act(Action::SetAccent(AccentChoice::Purple));
+    assert_eq!(r.m().prefs.accent, AccentChoice::Purple);
+    assert!(
+        matches!(&r.effects()[..], [Effect::SaveSettings(p)] if p.accent == AccentChoice::Purple)
+    );
+}
