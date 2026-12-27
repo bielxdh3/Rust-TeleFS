@@ -237,7 +237,7 @@ fn imported_folder<S: telefs_core::storage::RemoteStorage>(
             .stat(&format!("/{folder}"))
             .is_ok_and(|node| node.kind == telefs_core::catalog::NodeKind::Dir)
     };
-    let is_view = |node| volume.is_remote_view(node).unwrap_or(false);
+    let is_view = |node: &telefs_core::catalog::Node| volume.is_remote_view(node).unwrap_or(false);
     let holds_imports = |folder: &&str| {
         let path = format!("/{folder}");
         volume.stat(&path).is_ok_and(|node| is_view(&node))
