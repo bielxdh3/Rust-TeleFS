@@ -1143,7 +1143,6 @@ impl Model {
                         UploadFileState::Queued
                             | UploadFileState::Sending
                             | UploadFileState::Paused
-                            | UploadFileState::Unverified
                     )
                 });
                 if active && self.uploads.canceling.insert(key) {
@@ -1200,7 +1199,6 @@ impl Model {
                             | UploadFileState::Sending
                             | UploadFileState::Pausing
                             | UploadFileState::Paused
-                            | UploadFileState::Unverified
                     )
                 });
                 if active && self.uploads.canceling.insert(key) {
