@@ -1037,6 +1037,81 @@ async fn a_synced_drive_keeps_its_shared_documents_where_other_pcs_expect_them()
     assert_reads(&mut fx, &[("/h", 8, 1000)]).await;
 }
 
+/// The document of THREE was accepted, the answer lost and every attempt used up.
+async fn with_an_unsettled_journal(dir: &std::path::Path, storage: &Arc<LosesOneAnswer>) {
+    let vol = Volume::open(dir, storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    for (path, byte, len) in THREE {
+        let h = vol.create(path).unwrap();
+        vol.write(h, 0, &vec![byte; len]).await.unwrap();
+        vol.flush(h).unwrap();
+        vol.close(h).unwrap();
+    }
+    storage.offline.store(true, Ordering::SeqCst);
+    vol.run_uploads(1).await.unwrap();
+    assert!(vol.stats().unwrap().queue.failed > 0);
+    storage.offline.store(false, Ordering::SeqCst);
+}
+
+/// The upload job state of the root file `name` and how many published parts it has.
+fn job_and_live_parts(dir: &std::path::Path, name: &str) -> (String, i64) {
+    let db = rusqlite::Connection::open(dir.join("catalog.db")).unwrap();
+    db.query_row(
+        "SELECT j.state, (SELECT COUNT(*) FROM parts p WHERE p.node = n.id AND p.state = 'live')
+         FROM upload_jobs j JOIN nodes n ON n.id = j.node WHERE n.name = ?1",
+        [name],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_bundle_is_not_adopted_for_a_file_that_is_being_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(LosesOneAnswer::default());
+    with_an_unsettled_journal(dir.path(), &storage).await;
+    let vol = Volume::open(dir.path(), storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    // identical bytes, but a new generation whose writer is not done
+    let h = vol.open_file("/a").unwrap();
+    vol.write(h, 0, &[1; 300]).await.unwrap();
+    vol.retry_failed().unwrap();
+    vol.run_uploads(1).await.unwrap();
+    assert_eq!(job_and_live_parts(dir.path(), "a"), ("staged".into(), 0));
+    assert_eq!(job_and_live_parts(dir.path(), "b").1, 1);
+
+    vol.close(h).unwrap();
+    vol.run_uploads(1).await.unwrap();
+    assert_eq!(vol.stats().unwrap().queue.pending_bytes, 0);
+    vol.clear_read_cache().unwrap();
+    let h = vol.open_file("/a").unwrap();
+    assert_eq!(vol.read(h, 0, 300).await.unwrap(), vec![1; 300]);
+}
+
+#[tokio::test]
+async fn a_bundle_is_not_adopted_for_a_file_waiting_for_the_users_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(LosesOneAnswer::default());
+    with_an_unsettled_journal(dir.path(), &storage).await;
+    rusqlite::Connection::open(dir.path().join("catalog.db"))
+        .unwrap()
+        .execute(
+            "UPDATE upload_jobs SET state = 'unverified'
+             WHERE node = (SELECT id FROM nodes WHERE name = 'a')",
+            [],
+        )
+        .unwrap();
+    let vol = Volume::open(dir.path(), storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    vol.retry_failed().unwrap();
+    vol.run_uploads(1).await.unwrap();
+    assert_eq!(
+        job_and_live_parts(dir.path(), "a"),
+        ("unverified".into(), 0)
+    );
+    assert_eq!(job_and_live_parts(dir.path(), "b").1, 1);
+}
+
 /// Cancelling after remote acceptance leaves the bundle journal for reconciliation.
 #[tokio::test]
 async fn cancelling_an_accepted_bundle_keeps_its_journal_for_reconciliation() {
@@ -1117,4 +1192,73 @@ async fn an_enrolled_pc_can_sync_while_a_grouped_send_is_in_flight() {
 
     enrolled.unwrap();
     assert!(other.is_err());
+}
+
+/// The catalog row of every file stops being readable while its bundle is sent.
+struct DamagesTheCatalog(MemoryStorage, std::path::PathBuf);
+
+impl RemoteStorage for DamagesTheCatalog {
+    // or the three go one by one, and never reach the bundle's own check
+    fn same_destination(&self, _a: Option<&str>, _b: Option<&str>) -> bool {
+        true
+    }
+
+    async fn put_part<R: AsyncRead + Send + Unpin>(
+        &self,
+        len: u64,
+        data: R,
+    ) -> Result<RemoteRef, telefs_core::error::StorageError> {
+        let sent = self.0.put_part(len, data).await;
+        let db = rusqlite::Connection::open(self.1.join("catalog.db")).unwrap();
+        // the trigger keeps what was recorded even if the same pass collects it again
+        db.execute_batch(
+            "UPDATE nodes SET atime = 'x' WHERE kind != 0;
+             CREATE TABLE recorded(state TEXT);
+             CREATE TRIGGER record_parts AFTER INSERT ON parts
+             BEGIN INSERT INTO recorded VALUES (new.state); END;",
+        )
+        .unwrap();
+        sent
+    }
+
+    async fn get_range(
+        &self,
+        r: &RemoteRef,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, telefs_core::error::StorageError> {
+        self.0.get_range(r, offset, len).await
+    }
+
+    async fn delete(&self, r: &RemoteRef) -> Result<(), telefs_core::error::StorageError> {
+        self.0.delete(r).await
+    }
+}
+
+/// Regression: a failed catalog read was taken for a changed file, so the part just sent was
+/// recorded as garbage and the file sent once more.
+#[tokio::test]
+async fn a_failed_catalog_read_records_no_bundled_part_as_obsolete() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Arc::new(DamagesTheCatalog(
+        MemoryStorage::new(),
+        dir.path().to_path_buf(),
+    ));
+    let vol = Volume::open(dir.path(), storage.clone(), config(32 * MIB, 1 << 30)).unwrap();
+    vol.set_bundle_limit(MIB);
+    put_three(&vol).await;
+
+    // whether the pass reports the failure or returns it
+    let _ = vol.run_uploads(1).await;
+    assert_eq!(storage.0.calls(Op::Put), 1, "one document for the three");
+
+    let db = rusqlite::Connection::open(dir.path().join("catalog.db")).unwrap();
+    let obsolete: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM recorded WHERE state = 'obsolete'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(obsolete, 0);
 }

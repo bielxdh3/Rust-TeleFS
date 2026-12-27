@@ -4418,6 +4418,7 @@ dependencies = [
 name = "telefs-fs"
 version = "1.2.0"
 dependencies = [
+ "rusqlite",
  "telefs-core",
  "telefs-sparse",
  "tempfile",

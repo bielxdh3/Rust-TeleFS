@@ -28,7 +28,7 @@ fn the_old_default_moves_up_once_and_a_choice_made_afterwards_stays() {
         br#"{"write_mode":"save_ssd","write_buffer_mb":256}"#,
     )
     .unwrap();
-    let loaded = f.load_for(3276);
+    let loaded = f.load_for(16384);
     assert_eq!(loaded.write_buffer_mb, 1024, "256 was the old default");
     // the user now picks 256 on purpose and saves
     f.save(&UiPrefs {
@@ -36,17 +36,17 @@ fn the_old_default_moves_up_once_and_a_choice_made_afterwards_stays() {
         ..loaded
     })
     .unwrap();
-    assert_eq!(f.load_for(3276).write_buffer_mb, 256);
+    assert_eq!(f.load_for(16384).write_buffer_mb, 256);
 }
 
 #[test]
 fn a_value_chosen_before_stays_and_a_small_pc_gets_its_cap() {
     let f = file("kept");
     std::fs::write(f.path(), br#"{"write_buffer_mb":512}"#).unwrap();
-    assert_eq!(f.load_for(3276).write_buffer_mb, 512);
+    assert_eq!(f.load_for(16384).write_buffer_mb, 512);
     let small = file("small");
     assert_eq!(
-        small.load_for(819).write_buffer_mb,
+        small.load_for(4096).write_buffer_mb,
         819,
         "first run on a 4 GB PC"
     );
@@ -67,7 +67,29 @@ fn the_choices_end_at_the_cap_of_the_pc() {
     assert_eq!(
         mid.last(),
         Some(&3276),
-        "20% of 16 GB is offered as the top choice"
+        "the cap is offered as the top choice"
     );
     assert!(mid.windows(2).all(|w| w[0] < w[1]), "sorted, no duplicates");
+}
+
+/// Regression: a settings file that could not be read just then was taken for missing, and the
+/// next save put the backup's or the first-run settings over it. A folder in a file's place
+/// stands for a file that cannot be read.
+#[test]
+fn a_failed_read_of_the_settings_is_an_error_not_other_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("ui-settings.json");
+    let backup = dir.path().join("ui-settings.json.bak");
+    let f = PrefsFile::new(&main);
+    std::fs::create_dir(&main).unwrap();
+    assert!(f.try_load_for(16384).is_err());
+    std::fs::write(&backup, br#"{"write_mode":"save_ssd"}"#).unwrap();
+    assert!(f.try_load_for(16384).is_err());
+
+    // a damaged file with a backup that cannot be read is no better
+    std::fs::remove_dir(&main).unwrap();
+    std::fs::write(&main, b"{").unwrap();
+    std::fs::remove_file(&backup).unwrap();
+    std::fs::create_dir(&backup).unwrap();
+    assert!(f.try_load_for(16384).is_err());
 }

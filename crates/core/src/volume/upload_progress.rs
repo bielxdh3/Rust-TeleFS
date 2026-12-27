@@ -14,6 +14,8 @@ pub enum UploadFileState {
     Pausing,
     Confirmed,
     Failed,
+    /// Recovered data that is not sent until the user decides.
+    Unverified,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,7 +142,8 @@ impl<S: RemoteStorage> Volume<S> {
                 let publication_id = UploadId::from_bytes(&publication_id)
                     .ok_or_else(|| crate::error::CoreError::Integrity("invalid upload publication identity".into()))?;
                 let state = match raw_state.as_str() {
-                    "staged" | "queued" | "unverified" => UploadFileState::Queued,
+                    "staged" | "queued" => UploadFileState::Queued,
+                    "unverified" => UploadFileState::Unverified,
                     "uploading" => UploadFileState::Sending,
                     "paused" if super::lock(&self.inner.finishing_parts).contains_key(&node) => {
                         UploadFileState::Pausing

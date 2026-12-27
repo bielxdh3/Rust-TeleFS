@@ -48,6 +48,8 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
             auto_mount: true,
             size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
             preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+            write_buffer_mb: None,
+            remember_password: false,
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -56,6 +58,7 @@ fn drive(id: &str, state: DriveState) -> DriveInfo {
         mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
         last_error: None,
         partly_unmounted: false,
+        sync_setting_damaged: false,
     }
 }
 
@@ -379,48 +382,6 @@ fn folder_sync_status_is_polled_while_its_page_is_open() {
         vec![list],
         "counts keep changing after a sync"
     );
-}
-
-#[test]
-fn folder_mirroring_is_read_with_the_page_and_changed_on_request() {
-    let get = RequestBody::GetFolderMirroring { drive: "d1".into() };
-    let set = RequestBody::SetFolderMirroring {
-        drive: "d1".into(),
-        enabled: true,
-    };
-    let answer = |enabled| {
-        Ok(ResponseBody::FolderMirroring {
-            drive: "d1".into(),
-            enabled,
-        })
-    };
-    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
-    r.act(Action::Navigate(Page::Backup));
-    r.reply(
-        |body| matches!(body, RequestBody::ListFolderChannels { .. }),
-        Ok(ResponseBody::FolderChannels {
-            drive: "d1".into(),
-            mappings: vec![],
-        }),
-    );
-    r.reply(|body| *body == get, answer(false));
-    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&false));
-
-    r.take_sent();
-    r.act(Action::SetFolderMirroring {
-        drive: "d1".into(),
-        enabled: true,
-    });
-    assert_eq!(r.take_sent(), vec![set.clone()]);
-    // not turned on until the agent says so, and not asked twice
-    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&false));
-    r.act(Action::SetFolderMirroring {
-        drive: "d1".into(),
-        enabled: true,
-    });
-    assert!(r.sent().is_empty());
-    r.reply(|body| *body == set, answer(true));
-    assert_eq!(r.m().folder_mirroring.get("d1"), Some(&true));
 }
 
 // --- login ------------------------------------------------------------------------------------
@@ -2122,7 +2083,7 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         r.sent(),
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaferPowerLoss,
-            buffer_limit_mb: telefs_ipc::protocol::MAX_WRITE_BUFFER_MB,
+            buffer_limit_mb: 9999,
             upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         }]
     );
@@ -2130,13 +2091,10 @@ fn write_mode_and_ram_limit_are_persisted_and_sent_to_the_agent() {
         |body| matches!(body, RequestBody::SetWriteMode { .. }),
         Ok(ResponseBody::Ack),
     );
-    assert_eq!(
-        r.m().prefs.write_buffer_mb,
-        telefs_ipc::protocol::MAX_WRITE_BUFFER_MB
-    );
+    assert_eq!(r.m().prefs.write_buffer_mb, 9999);
     assert!(matches!(
         r.effects().as_slice(),
-        [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == telefs_ipc::protocol::MAX_WRITE_BUFFER_MB
+        [Effect::SaveSettings(prefs)] if prefs.write_buffer_mb == 9999
     ));
 }
 
@@ -2442,7 +2400,7 @@ fn tray_menu_follows_the_drive_states() {
 
 #[test]
 fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
-    // 20% of 16 GiB is 3276 MB. The expected value comes from the environment the model is given,
+    // All of 16 GiB is 16384 MB. The expected value comes from the environment the model is given,
     // so it holds on any machine that runs the test.
     let mut r = Rig::logged_in(vec![]);
     r.c.model.set_environment(Environment {
@@ -2456,7 +2414,7 @@ fn the_ram_buffer_is_capped_by_the_memory_of_the_pc_the_model_runs_on() {
         r.sent(),
         vec![RequestBody::SetWriteMode {
             mode: WriteMode::SaveSsd,
-            buffer_limit_mb: 3276,
+            buffer_limit_mb: 16384,
             upload_part_size_mb: telefs_ipc::protocol::DEFAULT_UPLOAD_PART_SIZE_MB,
         }]
     );
@@ -2756,19 +2714,6 @@ fn a_drive_that_stops_being_mounted_forgets_where_its_sync_stood() {
 }
 
 #[test]
-fn a_mirrored_drive_without_routes_is_polled_for_its_first_destination() {
-    let list = RequestBody::ListFolderChannels { drive: "d1".into() };
-    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
-    r.act(Action::Navigate(Page::Backup));
-    r.c.model.folder_channels.insert("d1".into(), Vec::new());
-    r.c.model.folder_mirroring.insert("d1".into(), true);
-    r.c.model.busy.clear();
-    r.take_sent();
-    r.advance(6.0);
-    assert_eq!(r.take_sent(), vec![list]);
-}
-
-#[test]
 fn the_unmounted_for_restore_toast_is_translated() {
     crate::i18n::set_lang(crate::i18n::Lang::PtBr);
     let mut r = Rig::logged_in(vec![drive("d1", DriveState::Mounted)]);
@@ -2849,4 +2794,52 @@ fn a_partly_unmounted_drive_is_not_shown_as_mounted_or_up_to_date() {
     assert_eq!(r.m().drive("d1").unwrap().state, DriveState::Error);
     assert_eq!(r.m().drive_counts(), (0, 1));
     assert!(!r.m().sync.contains_key("d1"));
+}
+
+#[test]
+fn turning_off_a_damaged_sync_setting_updates_the_drive() {
+    let off = RequestBody::SetDriveSync {
+        drive: "d1".into(),
+        enabled: false,
+    };
+    let mut damaged = drive("d1", DriveState::Stopped);
+    damaged.sync_setting_damaged = true;
+    let mut r = Rig::logged_in(vec![damaged]);
+    r.act(Action::SetDriveSync {
+        drive: "d1".into(),
+        enabled: false,
+    });
+    r.reply(
+        |body| *body == off,
+        Ok(ResponseBody::Drive(drive("d1", DriveState::Stopped))),
+    );
+    assert!(!r.m().drives[0].sync_setting_damaged);
+}
+
+#[test]
+fn drive_settings_set_the_drives_own_ram_buffer_above_4_gib() {
+    let mut r = Rig::logged_in(vec![drive("d1", DriveState::Stopped)]);
+    r.act(Action::OpenDriveSettings("d1".into()));
+    let Some(Dialog::DriveSettings {
+        write_buffer_mb, ..
+    }) = &mut r.c.model.dialog
+    else {
+        panic!()
+    };
+    assert_eq!(*write_buffer_mb, None);
+    *write_buffer_mb = Some(8192);
+    r.act(Action::SubmitDriveSettings);
+    assert!(r.sent().contains(&RequestBody::SetDriveWriteBuffer {
+        drive: "d1".into(),
+        write_buffer_mb: Some(8192),
+    }));
+    r.reply(
+        |b| matches!(b, RequestBody::SetDriveWriteBuffer { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    r.reply(
+        |b| matches!(b, RequestBody::SetStorageOptions { .. }),
+        Ok(ResponseBody::Ack),
+    );
+    assert_eq!(r.m().drives[0].options.write_buffer_mb, Some(8192));
 }

@@ -509,17 +509,19 @@ impl PlatformRuntime {
         })
     }
 
-    pub fn load_prefs(&self) -> UiPrefs {
-        let prefs = self
-            .prefs_file
-            .as_ref()
-            .map_or_else(UiPrefs::default, PrefsFile::load);
+    /// An error stops the window: started with other settings, its next save would replace the
+    /// person's own.
+    pub fn load_prefs(&self) -> std::io::Result<UiPrefs> {
+        let prefs = match &self.prefs_file {
+            Some(file) => file.try_load()?,
+            None => UiPrefs::default(),
+        };
         #[cfg(windows)]
         let prefs = {
             let startup = startup();
             prefs.seeded_from_installer(startup.stored_language().as_deref(), startup.opted_out())
         };
-        prefs
+        Ok(prefs)
     }
 
     pub fn group_small_files(&self) -> bool {

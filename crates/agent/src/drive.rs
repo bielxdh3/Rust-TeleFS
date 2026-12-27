@@ -7,7 +7,7 @@ use telefs_core::cache::Cache;
 use telefs_core::crypto::KeyStore;
 use telefs_core::db::Db;
 use telefs_core::error::{CoreError, Result as CoreResult};
-use telefs_core::volume::holds_a_catalog;
+use telefs_core::volume::try_holds_a_catalog;
 use telefs_ipc::protocol::{
     DEFAULT_SNAPSHOT_INTERVAL_SECS, DEFAULT_UPLOAD_PART_SIZE_MB, DriveOptions,
     UPLOAD_PART_SIZE_MB_OPTIONS, WriteMode,
@@ -127,7 +127,7 @@ pub fn local_data_dirs(
 
 pub fn cache_dirty_bytes(options: &DriveOptions, root: &Path, drive_id: &str) -> CoreResult<u64> {
     let db_path = root.join("catalog.db");
-    if !holds_a_catalog(root) {
+    if !try_holds_a_catalog(root)? {
         return Ok(0);
     }
     let db = Db::open(&db_path)?;
@@ -178,7 +178,7 @@ impl Default for WriteSettings {
     fn default() -> Self {
         Self {
             mode: WriteMode::SaveSsd,
-            buffer_limit_mb: default_mb(machine_cap_mb()),
+            buffer_limit_mb: default_mb(machine_cap_mb(), 1),
             upload_part_size_mb: DEFAULT_UPLOAD_PART_SIZE_MB,
         }
     }
@@ -203,29 +203,89 @@ impl Default for UiWriteSettings {
     }
 }
 
+/// Whether the app speaks Portuguese: the language saved by the window or, when it follows
+/// Windows, the Windows display language.
+pub fn is_portuguese(ui_settings: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Language {
+        language: Option<String>,
+    }
+    let saved = [
+        ui_settings.to_path_buf(),
+        ui_settings.with_extension("json.bak"),
+    ]
+    .iter()
+    .find_map(|file| serde_json::from_slice::<Language>(&std::fs::read(file).ok()?).ok())
+    .and_then(|settings| settings.language);
+    match saved {
+        Some(code) => code.eq_ignore_ascii_case("pt-BR"),
+        None => windows_is_portuguese(),
+    }
+}
+
+fn windows_is_portuguese() -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: takes no arguments and only returns a language id
+        let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+        id & 0x3ff == 0x16
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// The UI settings file is the persistent source for the global write mode.
-pub fn load_write_settings(path: &Path) -> WriteSettings {
+pub fn load_write_settings(path: &Path) -> Result<WriteSettings, String> {
     load_write_settings_for(path, machine_cap_mb())
 }
 
 /// [`load_write_settings`] for a PC whose RAM buffer may be at most `cap_mb`. The old 256 MiB
 /// default moves up to the new default until the migration marker next to the file exists; a
-/// value above the cap is brought down to it.
-pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> WriteSettings {
+/// value above the cap is brought down to it. Like the window, it reads the `.bak` of a file that
+/// is missing or damaged. A failed read is an error instead: the backup holds the settings from
+/// before the last save. Only two missing files mean the defaults.
+pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> Result<WriteSettings, String> {
     let fresh = WriteSettings {
-        buffer_limit_mb: default_mb(cap_mb),
+        buffer_limit_mb: default_mb(cap_mb, 1),
         ..WriteSettings::default()
     };
-    let Ok(bytes) = std::fs::read(path) else {
-        return fresh;
+    let unreadable = |e: &dyn std::fmt::Display| format!("cannot read {}: {e}", path.display());
+    let read = |file: &Path| match std::fs::read(file) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unreadable(&e)),
     };
-    let Ok(settings) = serde_json::from_slice::<UiWriteSettings>(&bytes) else {
-        return fresh;
+    let parse = |bytes: Vec<u8>| {
+        serde_json::from_slice::<UiWriteSettings>(&bytes).map_err(|e| unreadable(&e))
     };
-    let migrated = path
-        .parent()
-        .is_some_and(|dir| dir.join(MIGRATION_MARKER).exists());
-    WriteSettings {
+    let backup = || {
+        read(&path.with_extension("json.bak"))?
+            .map(parse)
+            .transpose()
+    };
+    let found = match read(path)? {
+        None => backup()?,
+        Some(bytes) => Some(match parse(bytes) {
+            Ok(settings) => settings,
+            // the first failure is the one to report
+            Err(e) => {
+                let settings = backup().ok().flatten().ok_or_else(|| e.clone())?;
+                tracing::warn!("{e}; using its backup");
+                settings
+            }
+        }),
+    };
+    let Some(settings) = found else {
+        return Ok(fresh);
+    };
+    let migrated = match path.parent() {
+        Some(dir) => dir
+            .join(MIGRATION_MARKER)
+            .try_exists()
+            .map_err(|e| unreadable(&e))?,
+        None => false,
+    };
+    Ok(WriteSettings {
         mode: settings.write_mode,
         buffer_limit_mb: effective_mb(settings.write_buffer_mb, migrated, cap_mb),
         upload_part_size_mb: if UPLOAD_PART_SIZE_MB_OPTIONS.contains(&settings.upload_part_size_mb)
@@ -234,7 +294,7 @@ pub fn load_write_settings_for(path: &Path, cap_mb: u16) -> WriteSettings {
         } else {
             DEFAULT_UPLOAD_PART_SIZE_MB
         },
-    }
+    })
 }
 
 pub fn apply_write_settings(cfg: &mut telefs_core::volume::VolumeConfig, settings: WriteSettings) {

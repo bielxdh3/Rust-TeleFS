@@ -18,6 +18,8 @@ fn rec(id: &str) -> DriveRecord {
             auto_mount: true,
             size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
             preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+            write_buffer_mb: None,
+            remember_password: false,
         },
         encrypted: false,
         snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
@@ -93,7 +95,7 @@ fn the_ui_write_mode_and_buffer_configure_new_volumes() {
         br#"{"write_mode":"save_ssd","write_buffer_mb":96}"#,
     )
     .unwrap();
-    let settings = load_write_settings(&settings_path);
+    let settings = load_write_settings(&settings_path).unwrap();
     assert_eq!(settings.mode, WriteMode::SaveSsd);
     assert_eq!(settings.buffer_limit_mb, 96);
 
@@ -110,19 +112,19 @@ fn upload_part_size_defaults_to_32_mib_and_configures_new_volumes() {
     let settings_path = temp.path().join("ui-settings.json");
     let drive = rec("upload-part-size");
 
-    let defaults = load_write_settings_for(&settings_path, 2048);
+    let defaults = load_write_settings_for(&settings_path, 2048).unwrap();
     let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
     apply_write_settings(&mut cfg, defaults);
     assert_eq!(cfg.part_size, 32 << 20);
 
     std::fs::write(&settings_path, br#"{"upload_part_size_mb":64}"#).unwrap();
-    let selected = load_write_settings_for(&settings_path, 2048);
+    let selected = load_write_settings_for(&settings_path, 2048).unwrap();
     let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
     apply_write_settings(&mut cfg, selected);
     assert_eq!(cfg.part_size, 64 << 20);
 
     std::fs::write(&settings_path, br#"{"upload_part_size_mb":48}"#).unwrap();
-    let invalid = load_write_settings_for(&settings_path, 2048);
+    let invalid = load_write_settings_for(&settings_path, 2048).unwrap();
     let mut cfg = volume_config(&drive.options, temp.path(), &drive.id);
     apply_write_settings(&mut cfg, invalid);
     assert_eq!(cfg.part_size, 32 << 20);
@@ -131,7 +133,7 @@ fn upload_part_size_defaults_to_32_mib_and_configures_new_volumes() {
 #[test]
 fn a_missing_settings_file_uses_the_ram_buffer() {
     let temp = tempfile::tempdir().unwrap();
-    let settings = load_write_settings(&temp.path().join("ui-settings.json"));
+    let settings = load_write_settings(&temp.path().join("ui-settings.json")).unwrap();
     assert_eq!(settings.mode, WriteMode::SaveSsd);
     assert_eq!(WriteSettings::default().mode, WriteMode::SaveSsd);
 }
@@ -142,10 +144,10 @@ fn settings_without_a_write_mode_use_the_ram_buffer_and_invalid_limits_are_clamp
     let settings_path = temp.path().join("ui-settings.json");
     std::fs::write(
         &settings_path,
-        br#"{"theme":"dark","write_buffer_mb":9999}"#,
+        br#"{"theme":"dark","write_buffer_mb":65535}"#,
     )
     .unwrap();
-    let settings = load_write_settings(&settings_path);
+    let settings = load_write_settings(&settings_path).unwrap();
     assert_eq!(settings.mode, WriteMode::SaveSsd);
     assert_eq!(settings.buffer_limit_mb, machine_cap_mb());
 
@@ -169,6 +171,8 @@ fn custom_read_cache_uses_a_drive_specific_folder_and_can_be_disabled() {
         auto_mount: true,
         size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
         preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+        write_buffer_mb: None,
+        remember_password: false,
     };
     let cfg = volume_config(&drive, Path::new("volume"), "drive-1");
     assert!(!cfg.read_cache);
@@ -265,4 +269,63 @@ fn an_empty_catalog_has_no_dirty_cache_data_and_is_left_alone() {
 
     assert_eq!(dirty, 0);
     assert_eq!(std::fs::metadata(&catalog).unwrap().len(), 0);
+}
+
+/// Regression: a migration marker that could not be looked up was taken for absent, which moved a
+/// chosen 256 MiB buffer back up to the default. A link to itself cannot be looked up.
+#[test]
+fn a_migration_marker_that_cannot_be_looked_up_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("ui-settings.json");
+    std::fs::write(&settings_path, br#"{"write_buffer_mb":256}"#).unwrap();
+    let marker = temp.path().join(telefs_ipc::write_buffer::MIGRATION_MARKER);
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&marker, &marker).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&marker, &marker).unwrap();
+
+    assert!(load_write_settings_for(&settings_path, 2048).is_err());
+}
+
+/// Regression: a damaged settings file stopped the agent although the window's backup of it was
+/// good. The window reads the backup then, and both must agree on the write mode.
+#[test]
+fn a_damaged_settings_file_falls_back_to_the_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("ui-settings.json");
+    let backup = temp.path().join("ui-settings.json.bak");
+    let saved = br#"{"write_mode":"safer_power_loss","write_buffer_mb":96}"#;
+    std::fs::write(&backup, saved).unwrap();
+    std::fs::write(&settings_path, b"{").unwrap();
+
+    let settings = load_write_settings_for(&settings_path, 2048).unwrap();
+    assert_eq!(settings.mode, WriteMode::SaferPowerLoss);
+    assert_eq!(settings.buffer_limit_mb, 96);
+    assert_eq!(std::fs::read(&settings_path).unwrap(), b"{");
+
+    // between the two renames of a save there may be only the backup
+    std::fs::remove_file(&settings_path).unwrap();
+    let settings = load_write_settings_for(&settings_path, 2048).unwrap();
+    assert_eq!(settings.mode, WriteMode::SaferPowerLoss);
+
+    std::fs::write(&settings_path, b"{").unwrap();
+    std::fs::write(&backup, b"{").unwrap();
+    assert!(load_write_settings_for(&settings_path, 2048).is_err());
+}
+
+/// Regression: a settings file that could not be read just then was replaced by the backup, which
+/// holds the settings from before the last save and so maybe the other write mode. A folder in
+/// the file's place stands for a file that cannot be read.
+#[test]
+fn a_settings_file_that_cannot_be_read_does_not_fall_back_to_the_backup() {
+    let temp = tempfile::tempdir().unwrap();
+    let settings_path = temp.path().join("ui-settings.json");
+    std::fs::create_dir(&settings_path).unwrap();
+    std::fs::write(
+        temp.path().join("ui-settings.json.bak"),
+        br#"{"write_mode":"save_ssd"}"#,
+    )
+    .unwrap();
+
+    assert!(load_write_settings_for(&settings_path, 2048).is_err());
 }

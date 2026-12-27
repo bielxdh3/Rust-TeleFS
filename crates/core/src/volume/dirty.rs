@@ -350,8 +350,6 @@ impl<S: RemoteStorage> Volume<S> {
 
         let new_blocks: Vec<u64> = (b0..=b1).filter(|b| !resident.contains(b)).collect();
         let new_size = node.size.max(end);
-        self.mark_handle_wrote(h); // again: a flush may have taken it since the call began
-        cache.mark_open_write(id)?;
         cache.mark_write_pending(id)?;
         match cache.mark_resident(id, &new_blocks, new_size) {
             Ok(()) => {}
@@ -370,6 +368,10 @@ impl<S: RemoteStorage> Volume<S> {
             }
         }
         let mut apply = || -> Result<()> {
+            // Only once nothing can refuse the change: a refused write must not make its
+            // handle a writer, or the job already queued is held back.
+            self.mark_handle_wrote(h);
+            cache.mark_open_write(id)?;
             st.bump(offset, end);
             self.note_unsynced(id, &mut st)?;
             self.hook("dirty.bytes");
@@ -775,19 +777,23 @@ impl<S: RemoteStorage> Volume<S> {
             .entry(id)?
             .filter(|e| e.dirty)
             .ok_or_else(|| CoreError::Integrity("dirty entry vanished".into()))?;
-        if !by_import {
-            if let Some(h) = h {
-                self.mark_handle_wrote(h); // the size may have changed since the call began
+        // Only once nothing can refuse the change: a refused truncate must not make its handle
+        // a writer, or the job already queued is held back.
+        let mark_writer = || -> Result<()> {
+            if !by_import {
+                if let Some(h) = h {
+                    self.mark_handle_wrote(h);
+                }
+                cache.mark_open_write(id)?;
             }
-            cache.mark_open_write(id)?;
-        }
+            Ok(())
+        };
         if len > node.size {
             if !ent.volatile {
                 self.cut_stale_tail(id, node.size)?;
             }
             st.bump(node.size, len);
             self.note_unsynced(id, &mut st)?;
-            self.hook("dirty.bytes");
             match cache.recount(id, len) {
                 Ok(()) => {}
                 Err(CoreError::NoSpace) if self.inner.cfg.staging_limit.is_some() => {
@@ -800,6 +806,8 @@ impl<S: RemoteStorage> Volume<S> {
                 }
                 Err(e) => return Err(e),
             }
+            mark_writer().inspect_err(|_| self.uncount(id, node.size))?;
+            self.hook("dirty.bytes");
             return self
                 .commit_truncate(id, Some(len), h, |_| Ok(()))
                 .inspect_err(|_| self.uncount(id, node.size))
@@ -841,6 +849,7 @@ impl<S: RemoteStorage> Volume<S> {
         if len > 0 && !ent.volatile {
             cache.shrink_file(id, node.size)?;
         }
+        mark_writer()?;
         st.bump_all();
         self.note_unsynced(id, &mut st)?;
         self.hook("dirty.bytes");

@@ -36,7 +36,8 @@ pub const MIN_SNAPSHOT_INTERVAL_SECS: u64 = 300;
 pub const MAX_SNAPSHOT_INTERVAL_SECS: u64 = 86_400;
 pub const DEFAULT_SNAPSHOT_INTERVAL_SECS: u64 = 900;
 pub const MIN_WRITE_BUFFER_MB: u16 = 8;
-pub const MAX_WRITE_BUFFER_MB: u16 = 4096;
+/// The wire's own bound; what a PC really allows is its physical memory (see `write_buffer`).
+pub const MAX_WRITE_BUFFER_MB: u16 = u16::MAX;
 pub const DEFAULT_WRITE_BUFFER_MB: u16 = 1024;
 pub const DEFAULT_UPLOAD_PART_SIZE_MB: u16 = 32;
 pub const UPLOAD_PART_SIZE_MB_OPTIONS: [u16; 3] = [DEFAULT_UPLOAD_PART_SIZE_MB, 64, 128];
@@ -230,6 +231,13 @@ pub struct DriveOptions {
     /// Thumbnail and icon cache limit in bytes; 0 is off.
     #[serde(default = "default_preview_limit")]
     pub preview_limit: u64,
+    /// This drive's RAM write buffer in MiB; `None` follows the setting for all drives.
+    #[serde(default)]
+    pub write_buffer_mb: Option<u16>,
+    /// Keep this encrypted drive's password in the PC's secret store, so it opens after a
+    /// restart without asking. Off by default.
+    #[serde(default)]
+    pub remember_password: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -394,6 +402,15 @@ pub enum RequestBody {
         #[serde(default)]
         preview_limit: Option<u64>,
     },
+    /// Set one drive's own RAM write buffer; `None` puts it back on the setting for all drives.
+    SetDriveWriteBuffer {
+        drive: DriveId,
+        write_buffer_mb: Option<u16>,
+    },
+    SetRememberPassword {
+        drive: DriveId,
+        remember: bool,
+    },
     SetWriteMode {
         mode: WriteMode,
         buffer_limit_mb: u16,
@@ -452,15 +469,6 @@ pub enum RequestBody {
     /// Current folder-to-channel bindings for one drive.
     ListFolderChannels {
         drive: DriveId,
-    },
-    /// Whether new top-level folders and new private channels mirror each other on a drive.
-    GetFolderMirroring {
-        drive: DriveId,
-    },
-    /// Turn that mirroring on or off; it is off until asked for.
-    SetFolderMirroring {
-        drive: DriveId,
-        enabled: bool,
     },
     /// Explicitly list dialogs the user may choose to import as read-only drives.
     ListAvailableChats,
@@ -548,6 +556,7 @@ impl RequestBody {
                 Ok(())
             }
             RemoveDrive { drive }
+            | SetRememberPassword { drive, .. }
             | Mount { drive }
             | Unmount { drive }
             | ListUnverified { drive }
@@ -588,9 +597,7 @@ impl RequestBody {
                     Ok(())
                 }
             }
-            ListFolderChannels { drive }
-            | GetFolderMirroring { drive }
-            | SetFolderMirroring { drive, .. } => d(drive),
+            ListFolderChannels { drive } => d(drive),
             SetFolderChannel { drive, folder, .. } => {
                 d(drive)?;
                 s("folder", folder, MAX_STRING)?;
@@ -640,6 +647,18 @@ impl RequestBody {
                     if path.trim().is_empty() {
                         return Err("cache folder is empty".into());
                     }
+                }
+                Ok(())
+            }
+            SetDriveWriteBuffer {
+                drive,
+                write_buffer_mb,
+            } => {
+                d(drive)?;
+                if write_buffer_mb.is_some_and(|mb| mb < MIN_WRITE_BUFFER_MB) {
+                    return Err(format!(
+                        "RAM write buffer must be at least {MIN_WRITE_BUFFER_MB} MB."
+                    ));
                 }
                 Ok(())
             }
@@ -862,10 +881,14 @@ pub struct DriveInfo {
     /// Mount point actually in use while mounted (`*:` resolves to a letter).
     pub mounted_at: Option<String>,
     pub last_error: Option<String>,
-    /// An unmount was refused or is unfinished: the drive's background work (sync, backups,
-    /// folder mirroring) has stopped, and unmounting again is what finishes it.
+    /// An unmount was refused or is unfinished: the drive's background work (sync and
+    /// backups) has stopped, and unmounting again is what finishes it.
     #[serde(default)]
     pub partly_unmounted: bool,
+    /// The saved sync setting holds no setting: the drive does not mount and sync does not run.
+    /// Turning sync off removes the file.
+    #[serde(default)]
+    pub sync_setting_damaged: bool,
 }
 
 /// Login state. The QR url carries a login token: it is a `Secret`.
@@ -977,6 +1000,8 @@ pub enum UploadFileState {
     Confirmed,
     Failed,
     Cancelled,
+    /// Recovered data that is not sent until the user decides.
+    Unverified,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1098,10 +1123,6 @@ pub enum ResponseBody {
     FolderChannels {
         drive: DriveId,
         mappings: Vec<FolderChannelInfo>,
-    },
-    FolderMirroring {
-        drive: DriveId,
-        enabled: bool,
     },
     Logs {
         lines: Vec<String>,
@@ -1296,6 +1317,8 @@ mod tests {
                     auto_mount: false,
                     size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
                     preview_limit: DEFAULT_PREVIEW_BYTES,
+                    write_buffer_mb: None,
+                    remember_password: false,
                 },
             })
         };
@@ -1385,9 +1408,9 @@ mod tests {
     }
 
     #[test]
-    fn ram_buffer_defaults_to_1024_mb_and_allows_up_to_4096_mb() {
+    fn ram_buffer_defaults_to_1024_mb_and_allows_more_than_4096_mb() {
         assert_eq!(DEFAULT_WRITE_BUFFER_MB, 1024);
-        assert_eq!(MAX_WRITE_BUFFER_MB, 4096);
+        assert_eq!(MAX_WRITE_BUFFER_MB, u16::MAX);
     }
 
     #[test]
@@ -1402,6 +1425,7 @@ mod tests {
             ("save_ssd", 256),
             ("save_ssd", 1024),
             ("save_ssd", 4096),
+            ("save_ssd", 4097),
             ("safer_power_loss", 256),
         ] {
             let request: RequestBody = serde_json::from_str(&format!(
@@ -1410,7 +1434,7 @@ mod tests {
             .unwrap();
             assert!(request.validate().is_ok());
         }
-        for buffer_limit_mb in [7, 4097] {
+        for buffer_limit_mb in [0, 7] {
             let request: RequestBody = serde_json::from_str(&format!(
                 r#"{{"type":"set_write_mode","mode":"save_ssd","buffer_limit_mb":{buffer_limit_mb},"upload_part_size_mb":32}}"#
             ))
@@ -1532,6 +1556,8 @@ mod wire_tests {
                 auto_mount: true,
                 size_bytes: DEFAULT_DRIVE_SIZE_BYTES,
                 preview_limit: DEFAULT_PREVIEW_BYTES,
+                write_buffer_mb: None,
+                remember_password: false,
             },
             encrypted: true,
             snapshot_interval_secs: 900,
@@ -1540,6 +1566,7 @@ mod wire_tests {
             mounted_at: Some("X:".into()),
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         }
     }
 

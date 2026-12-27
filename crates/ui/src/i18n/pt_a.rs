@@ -264,6 +264,12 @@ pub static PT_A: &[(&str, &str)] = &[
         "Se o Explorer ainda estiver copiando no modo RAM, ele espera quando o buffer fica cheio.",
     ),
     ("Paused", "Pausado"),
+    ("Needs your decision", "Precisa da sua decisão"),
+    ("Waiting for your decision", "Aguardando sua decisão"),
+    (
+        "Open Drives and choose Check recovered files to queue or discard them.",
+        "Abra Drives e escolha Conferir arquivos recuperados para enviar ou descartar.",
+    ),
     ("Overall progress", "Progresso geral"),
     ("Upload speed", "Velocidade de envio"),
     ("Speed", "Velocidade"),
@@ -537,10 +543,6 @@ pub static PT_A: &[(&str, &str)] = &[
         "Os arquivos de /Fotos podem ir para outro canal do Telegram; as outras pastas ficam no canal principal.",
     ),
     ("Add folder destination", "Adicionar destino de pasta"),
-    (
-        "Mirror folders and private channels",
-        "Espelhar pastas e canais privados",
-    ),
     (
         "A new top-level folder creates a private channel in your Telegram, and a private channel you create later appears as a folder. What already exists is not changed.",
         "Uma nova pasta na raiz cria um canal privado no seu Telegram, e um canal privado criado depois aparece como pasta. O que já existe não é alterado.",
