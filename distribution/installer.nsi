@@ -350,7 +350,11 @@ FunctionEnd
 Function BufferPageCreate
   StrCmp $WriteMode "save_ssd" +2
   Abort
-  System::Call 'kernel32::GetPhysicallyInstalledSystemMemory(*l .r0)'
+  System::Call 'kernel32::GetPhysicallyInstalledSystemMemory(*l .r0) i .r1'
+  ; it fails on bad SMBIOS data (some VMs): skip the page and keep the effective buffer
+  ${If} $1 = 0
+    Abort
+  ${EndIf}
   IntOp $PcMemoryMb $0 / 1024
   ${If} $PcMemoryMb > 65535
     StrCpy $PcMemoryMb 65535
