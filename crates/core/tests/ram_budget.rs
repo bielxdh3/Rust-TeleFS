@@ -3,8 +3,8 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use telefs_core::cache::RamBudget;
 use telefs_core::error::{CoreError, Result};
 use telefs_core::queue::QueueConfig;
@@ -22,6 +22,11 @@ const SMALL_FILE_COUNT: usize = 224;
 const LIMIT: u64 = 3 * MIB;
 /// Longest a test waits for a writer that the held uploads keep back.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// Longest the writers of a RAM pressure test may go without a new step (a remote put or a
+/// closed file). A step is a few disk syncs, so a busy machine slows it but does not stop it.
+const IDLE_LIMIT: Duration = Duration::from_secs(10);
+/// Ceiling for writers that keep stepping and never end.
+const RUN_LIMIT: Duration = Duration::from_secs(180);
 
 type Vol = Volume<MemoryStorage>;
 
@@ -62,6 +67,22 @@ fn held_volume(root: &Path, budget: &Arc<RamBudget>) -> (Vol, Arc<MemoryStorage>
 
 fn small_volume(root: &Path, budget: &Arc<RamBudget>, storage: Arc<MemoryStorage>) -> Vol {
     Volume::open(root, storage, small_config(budget)).unwrap()
+}
+
+/// Run `work`, giving up (`None`) once `steps` stays unchanged for [`IDLE_LIMIT`].
+async fn while_progressing<T>(steps: impl Fn() -> u64, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    let started = Instant::now();
+    let (mut seen, mut since) = (steps(), started);
+    while since.elapsed() < IDLE_LIMIT && started.elapsed() < RUN_LIMIT {
+        if let Ok(out) = tokio::time::timeout(Duration::from_millis(100), &mut work).await {
+            return Some(out);
+        }
+        if steps() != seen {
+            (seen, since) = (steps(), Instant::now());
+        }
+    }
+    None
 }
 
 fn ram(vol: &Vol) -> u64 {
@@ -698,9 +719,10 @@ async fn several_writers_can_close_many_small_files_under_ram_pressure() {
     let vol = small_volume(&dir.path().join("volume"), &budget, storage.clone());
     let ready = Arc::new(tokio::sync::Barrier::new(5));
     let mut writers = tokio::task::JoinSet::new();
+    let closed = Arc::new(AtomicU64::new(0));
 
     for worker in 0..4usize {
-        let (vol, ready) = (vol.clone(), ready.clone());
+        let (vol, ready, closed) = (vol.clone(), ready.clone(), closed.clone());
         writers.spawn(async move {
             ready.wait().await;
             let mut files = Vec::new();
@@ -711,6 +733,7 @@ async fn several_writers_can_close_many_small_files_under_ram_pressure() {
                 let data = vec![byte; SMALL_FILE as usize];
                 vol.write(handle, 0, &data).await?;
                 vol.close(handle)?;
+                closed.fetch_add(1, Ordering::Relaxed);
                 files.push((path, data));
             }
             Ok::<_, CoreError>(files)
@@ -718,16 +741,16 @@ async fn several_writers_can_close_many_small_files_under_ram_pressure() {
     }
     ready.wait().await;
 
-    let mut files = Vec::new();
-    for _ in 0..4 {
-        let outcome = tokio::time::timeout(Duration::from_secs(10), writers.join_next())
-            .await
-            .expect("concurrent small-file writers must make progress")
-            .expect("a writer remains in the set")
-            .unwrap()
-            .unwrap();
-        files.extend(outcome);
-    }
+    let steps = || closed.load(Ordering::Relaxed) + storage.calls(Op::Put);
+    let files = while_progressing(steps, async {
+        let mut files = Vec::new();
+        while let Some(outcome) = writers.join_next().await {
+            files.extend(outcome.unwrap().unwrap());
+        }
+        files
+    })
+    .await
+    .expect("concurrent small-file writers must make progress");
     assert_eq!(files.len(), SMALL_FILE_COUNT);
     assert!(storage.calls(Op::Put) > 0);
     assert!(ram(&vol) <= SMALL_LIMIT);
@@ -778,13 +801,14 @@ async fn two_volumes_do_not_deadlock_when_both_have_uploadable_parts() {
         });
     }
     barrier.wait().await;
-    let joined = tokio::time::timeout(Duration::from_secs(3), async {
+    let steps = || storage_a.calls(Op::Put) + storage_b.calls(Op::Put);
+    let joined = while_progressing(steps, async {
         while let Some(result) = writers.join_next().await {
             result.unwrap().unwrap();
         }
     })
     .await;
-    if joined.is_err() {
+    if joined.is_none() {
         a.quiesce();
         b.quiesce();
         writers.abort_all();
