@@ -606,7 +606,10 @@ fn recover_catalog<T: Transport>(
     // A power loss can keep the name of a catalog and lose its contents.
     let catalog = root.join("catalog.db");
     let catalog_exists = catalog.try_exists().map_err(io)?;
-    if !refresh && catalog_exists && (!catalog.is_file() || try_holds_a_catalog(root).map_err(io)?) {
+    if !refresh
+        && catalog_exists
+        && (!catalog.is_file() || try_holds_a_catalog(root).map_err(io)?)
+    {
         return Ok(());
     }
     std::fs::create_dir_all(root).map_err(io)?;
