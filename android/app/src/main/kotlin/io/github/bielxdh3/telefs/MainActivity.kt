@@ -58,6 +58,7 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         scope = viewModelScope,
         io = UploadHost.io.limitedParallelism(1),
         copies = UploadHost.io,
+        room = Backend.room,
     )
     var state by mutableStateOf(model.state)
         private set
@@ -232,6 +233,8 @@ class MainActivity : ComponentActivity() {
         const val PREFS = "ui"
         const val LANGUAGE = "language"
         const val THEME = "theme"
+        const val ASK_PASSWORD = "ask_drive_password"
+        const val HIDE_DRIVE = "hide_drive"
         const val APP_LOCK = "app_lock"
         const val HIDE_NAME = "hide_name"
         private const val BATTERY_ASKED = "battery_asked"

@@ -18,17 +18,24 @@ object Backend {
         private set
     var repository: BridgeRepository? = null
         private set
+    var documents: DriveDocuments? = null
+        private set
+    /** The free bytes where the drives keep their copies. */
+    var room: () -> Long = { Long.MAX_VALUE }
+        private set
     private var tried = false
 
     /**
      * Sets the app up over Telegram. A build without the project's API keys stays the
      * demonstration, and says so on screen.
      */
+    @Synchronized
     fun connect(context: Context) {
         if (tried) return
         tried = true
         val app = context.applicationContext
         val private = app.noBackupFilesDir
+        room = { private.usableSpace }
         val memory = ActivityManager.MemoryInfo()
         app.getSystemService(ActivityManager::class.java).getMemoryInfo(memory)
         val boots = Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1)
@@ -46,8 +53,20 @@ object Backend {
         val executor = OpenDriveExecutor()
         UploadHost.executor = executor
         lateinit var drives: BridgeRepository
-        drives = BridgeRepository(backend.drives(), DriveKeys(File(private, "keys"))) { drive ->
+        val prefs = app.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE)
+        val passwords = RememberedPasswords(
+            SessionStore(File(private, "passwords")),
+            { prefs.getBoolean(MainActivity.ASK_PASSWORD, true) },
+            { prefs.edit().putBoolean(MainActivity.ASK_PASSWORD, it).apply() },
+        )
+        val registry = backend.drives()
+        val keys = DriveKeys(File(private, "keys"))
+        documents = DriveDocuments(registry, keys, passwords) {
+            prefs.getBoolean(MainActivity.APP_LOCK, false) && prefs.getBoolean(MainActivity.HIDE_DRIVE, false)
+        }
+        drives = BridgeRepository(registry, keys, passwords) { drive ->
             executor.drive = drive?.let(::BridgeUploadExecutor)
+            TeleFsDocumentsProvider.changed(app)
         }
         ExportHost.exporter = FileExporter { id, dest -> drives.export(id, dest) }
         login = backend.login()

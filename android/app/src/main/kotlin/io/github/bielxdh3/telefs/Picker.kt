@@ -10,6 +10,9 @@ import java.io.InputStream
 data class PickedFile(val name: String, val size: Long) {
     /** The file's content, for a real drive. */
     var content: (() -> InputStream)? = null
+
+    /** Its descriptor, detached: whoever takes it closes it. */
+    var descriptor: (() -> Int)? = null
 }
 
 /** Asks each file's provider for its name and size. The provider may be slow: not for the main thread. */
@@ -30,6 +33,9 @@ fun pickedFiles(resolver: ContentResolver, uris: List<Uri>): List<PickedFile> = 
     val given = (name?.takeIf(String::isNotBlank) ?: uri.lastPathSegment).orEmpty()
     PickedFile(given.replace('/', '_').ifBlank { "file" }, size).also {
         it.content = { resolver.openInputStream(uri) ?: throw IOException("The file did not open") }
+        it.descriptor = {
+            resolver.openFileDescriptor(uri, "r")?.detachFd() ?: throw IOException("The file did not open")
+        }
     }
 }
 

@@ -14,8 +14,11 @@ import uniffi.telefs_android_bridge.DriveKeyStore
 import uniffi.telefs_android_bridge.DriveRecord
 import uniffi.telefs_android_bridge.DriveRegistry
 import uniffi.telefs_android_bridge.Node
+import uniffi.telefs_android_bridge.AndroidSecretStore
+import uniffi.telefs_android_bridge.LocalFile
 import uniffi.telefs_android_bridge.NodeKind
 import uniffi.telefs_android_bridge.SyncState
+import uniffi.telefs_android_bridge.TransferProgress
 
 /** The id of a drive's top folder. */
 private const val ROOT = 1uL
@@ -33,6 +36,7 @@ const val NEW_DRIVE_NAME = "TeleFS"
 class BridgeRepository(
     private val registry: DriveRegistry,
     private val keys: DriveKeyStore,
+    private val passwords: RememberedPasswords? = null,
     private val onOpen: (RemoteDrive?) -> Unit = {},
 ) : Repository {
     private var open: RemoteDrive? = null
@@ -58,9 +62,16 @@ class BridgeRepository(
 
     override fun open(drive: Drive, password: String?) {
         val id = registry.drives()[drive.id - 1].id
-        val opened = Cancellation().use {
-            if (password == null) registry.open(id, it) else registry.openEncrypted(id, password, keys, it)
+        val secret = password ?: passwords?.get(id)
+        val opened = try {
+            Cancellation().use {
+                if (secret == null) registry.open(id, it) else registry.openEncrypted(id, secret, keys, it)
+            }
+        } catch (failure: BridgeException.Failed) {
+            if (failure.code == "bad_password") passwords?.remove(id)
+            throw failure
         }
+        if (secret != null) passwords?.put(id, secret)
         open = opened
         openId = id
         onOpen(opened)
@@ -111,7 +122,16 @@ class BridgeRepository(
 
     override fun destination(): Destination {
         val drive = drive()
-        return Destination { parent, name, source -> copy(drive, parent, name, source) }
+        return object : Destination {
+            override suspend fun add(parent: Int?, name: String, source: InputStream) =
+                copy(drive, parent, name, source)
+
+            override suspend fun send(parent: Int?, name: String, descriptor: Int) {
+                Cancellation().use {
+                    drive.importFile(LocalFile.Descriptor(descriptor), node(parent), name, NoProgress, it)
+                }
+            }
+        }
     }
 
     /** Copies [source] onto [drive], which keeps it on the phone and queues it for upload. */
@@ -166,13 +186,61 @@ class BridgeRepository(
         return Cancellation().use { registry.sync(id, it) } == SyncState.READ_ONLY
     }
 
-    override fun forget() = registry.forget()
+    override var asksDrivePassword: Boolean
+        get() = passwords?.ask ?: true
+        set(value) {
+            passwords?.ask = value
+            if (value) forgetPasswords()
+        }
+
+    override fun opensAlone(drive: Drive) = passwords?.get(registry.drives()[drive.id - 1].id) != null
+
+    private fun forgetPasswords() {
+        for (record in registry.drives()) passwords?.remove(record.id)
+    }
+
+    override fun forget() {
+        forgetPasswords()
+        registry.forget()
+    }
 
     override fun close() {
         openId = null
         open = null
         onOpen(null)
     }
+}
+
+private object NoProgress : TransferProgress {
+    override fun onProgress(done: ULong, total: ULong) = Unit
+}
+
+/**
+ * The drive passwords kept while the person chose not to be asked after a restart, in [store],
+ * which encrypts them with a key that stays in the phone's Keystore.
+ */
+class RememberedPasswords(
+    private val store: AndroidSecretStore,
+    private val asks: () -> Boolean,
+    private val choose: (Boolean) -> Unit,
+) {
+    var ask: Boolean
+        get() = asks()
+        set(value) = choose(value)
+
+    // Unreadable or unwritable, the person is simply asked.
+    fun get(drive: String): String? =
+        if (ask) null else runCatching { store.get(name(drive))?.decodeToString() }.getOrNull()
+
+    fun put(drive: String, password: String) {
+        if (!ask) runCatching { store.put(name(drive), password.toByteArray()) }
+    }
+
+    fun remove(drive: String) {
+        runCatching { store.remove(name(drive)) }
+    }
+
+    private fun name(drive: String) = "password:$drive"
 }
 
 /** The wrapped keys of encrypted drives: already locked with the drive's password. */

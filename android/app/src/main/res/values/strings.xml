@@ -191,4 +191,6 @@
     <string name="upload_discard">Discard</string>
     <string name="upload_discard_title">Discard this file?</string>
     <string name="upload_discard_text">What was written of %1$s is lost.</string>
+    <string name="ask_drive_password">Ask for the drive password after a restart</string>
+    <string name="hide_drive">Hide the drive from other apps while the app lock is on</string>
 </resources>
