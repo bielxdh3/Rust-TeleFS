@@ -3716,6 +3716,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         );
         let (events, id_s) = (self.events.clone(), id.to_owned());
         let (vol, c) = (volume.clone(), cancel.clone());
+        let clock = self.timings.clock.clone();
         let work = tokio::spawn(async move {
             let mut last: Option<TransferInfo> = None;
             let mut last_purge = Instant::now();
@@ -3732,6 +3733,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
                 if last_purge.elapsed() >= purge_every {
                     last_purge = Instant::now();
+                    // before the tombstone purge, which releases what expired
+                    if let Err(e) = vol.expire_trash(clock.now().0 * 1000) {
+                        tracing::warn!("trash retention on {id_s}: {e}");
+                    }
                     if let Err(e) = vol.purge_tombstones() {
                         tracing::warn!("purge on {id_s}: {e}");
                     }
