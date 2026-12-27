@@ -10262,3 +10262,54 @@ async fn turning_sync_on_after_the_repair_keeps_this_pcs_own_changes() {
     second.shutdown().await;
     first.agent.shutdown().await;
 }
+
+/// The folder of imported chats is named in the app's language when a drive first gets it, and
+/// keeps that name: another language neither moves it nor makes a second one. A drive that
+/// already has a folder of either name, from before or from another PC, keeps using it.
+#[tokio::test]
+async fn the_imported_chats_folder_follows_the_language_it_was_created_in() {
+    for (language, other, folder, unused) in [
+        ("en-US", "pt-BR", "Channels", "Canais"),
+        ("pt-BR", "en-US", "Canais", "Channels"),
+        // the folder is already there: the language does not matter
+        ("en-US", "en-US", "Canais", "Channels"),
+        ("pt-BR", "pt-BR", "Channels", "Canais"),
+    ] {
+        let settings = |lang: &str| format!(r#"{{"language":"{lang}"}}"#);
+        let fx = fixture_with_write_settings(fast(), &settings(language)).await;
+        let drive = add(&fx.agent, "imports", "X:").await;
+        mount(&fx.agent, &drive.id).await;
+        let volume = fx.mounter.mounted.lock().unwrap()[0].1.clone();
+        if language == other {
+            volume.mkdir(&format!("/{folder}")).unwrap();
+        }
+        let first = fx.transport.seed_group("Reference group");
+        ok(&fx.agent, RequestBody::ImportChat { chat_id: first.id }).await;
+        let root = format!("/{folder}/Reference group ({})", first.id);
+        eventually("the imported folder", || async {
+            volume.stat(&root).is_ok()
+        })
+        .await;
+
+        std::fs::write(fx.paths.ui_settings_file(), settings(other)).unwrap();
+        let second = fx.transport.seed_group("Second group");
+        ok(&fx.agent, RequestBody::ImportChat { chat_id: second.id }).await;
+        let next = format!("/{folder}/Second group ({})", second.id);
+        eventually("the second imported folder", || async {
+            volume.stat(&next).is_ok()
+        })
+        .await;
+        assert!(volume.stat(&root).is_ok(), "{language}: the folder moved");
+        assert!(
+            volume.stat(&format!("/{unused}")).is_err(),
+            "{language}: a second folder for imported chats"
+        );
+        ok(
+            &fx.agent,
+            RequestBody::RemoveImportedChat { chat_id: first.id },
+        )
+        .await;
+        assert!(volume.stat(&root).is_err(), "{language}: not removed");
+        fx.agent.shutdown().await;
+    }
+}
