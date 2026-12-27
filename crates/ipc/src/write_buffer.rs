@@ -2,7 +2,7 @@
 //! scaled down so that the defaults together stay within 20% of the PC's physical memory. The
 //! user may choose more, up to the physical memory.
 
-use crate::protocol::{DEFAULT_WRITE_BUFFER_MB, MAX_WRITE_BUFFER_MB, MIN_WRITE_BUFFER_MB};
+use crate::protocol::{DEFAULT_WRITE_BUFFER_MB, MIN_WRITE_BUFFER_MB};
 use std::sync::OnceLock;
 
 /// The default of earlier versions. A value of exactly this size that was never confirmed by the
