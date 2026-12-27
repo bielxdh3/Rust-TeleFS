@@ -9,11 +9,13 @@ pub const TRASH_DIR: &str = ".Trash";
 const DAY_MS: i64 = 24 * 3600 * 1000;
 
 fn days(c: &Connection) -> Result<i64> {
-    Ok(c.query_row("SELECT value FROM meta WHERE key = 'trash_days'", [], |r| {
-        r.get(0)
-    })
-    .optional()?
-    .unwrap_or(0))
+    Ok(
+        c.query_row("SELECT value FROM meta WHERE key = 'trash_days'", [], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .unwrap_or(0),
+    )
 }
 
 /// Names from below the root down to `id`.
@@ -157,7 +159,8 @@ impl Catalog {
     pub(crate) fn trash(&self, id: NodeId, within: Option<(NodeId, NodeId)>) -> Result<bool> {
         self.db.tx(|c| {
             let node = get(c, id)?;
-            if days(c)? == 0 || node.kind == NodeKind::Dir || (node.version == 0 && node.size == 0) {
+            if days(c)? == 0 || node.kind == NodeKind::Dir || (node.version == 0 && node.size == 0)
+            {
                 return Ok(false);
             }
             if let Some((parent, top)) = within {

@@ -1203,12 +1203,7 @@ impl<S: RemoteStorage> Volume<S> {
         self.delete_node(id, node, Some((parent, top)))
     }
 
-    fn delete_node(
-        &self,
-        id: NodeId,
-        node: Node,
-        within: Option<(NodeId, NodeId)>,
-    ) -> Result<()> {
+    fn delete_node(&self, id: NodeId, node: Node, within: Option<(NodeId, NodeId)>) -> Result<()> {
         self.ensure_not_remote_view(&node)?;
         let guard = self.guard(node.id);
         let mut st = lock(&guard);
