@@ -1135,6 +1135,7 @@ impl<S: RemoteStorage> Volume<S> {
         if self.being_written(id, None) {
             return Ok(()); // its writer queues it when done
         }
+        self.hook("close.checked");
         match self.inner.catalog.get(id) {
             Ok(n) if n.kind == NodeKind::File => match self.inner.cache.entry(id) {
                 Ok(Some(entry)) if entry.dirty => self.inner.queue.promote(id),
@@ -1244,6 +1245,7 @@ impl<S: RemoteStorage> Volume<S> {
             }
             let epoch = lock(&guard).epoch;
             self.inner.cache.fsync(id)?;
+            self.hook("flush.fsynced");
             // data written while we were fsyncing is not covered: leave its flag alone
             let mut st = lock(&guard);
             if st.epoch == epoch {
