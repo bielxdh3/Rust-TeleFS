@@ -1979,7 +1979,10 @@ async fn a_failed_catalog_read_is_not_a_changed_file() {
     assert!(!v.is_version_read(node.id + 1000, target, len).unwrap());
 
     let db = rusqlite::Connection::open(fx.dir.path().join("vol").join("catalog.db")).unwrap();
-    db.execute("UPDATE nodes SET atime = 'x' WHERE id = ?1", [node.id as i64])
-        .unwrap();
+    db.execute(
+        "UPDATE nodes SET atime = 'x' WHERE id = ?1",
+        [node.id as i64],
+    )
+    .unwrap();
     assert!(v.is_version_read(node.id, target, len).is_err());
 }
