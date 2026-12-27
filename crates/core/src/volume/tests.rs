@@ -1955,3 +1955,12 @@ async fn a_write_racing_the_shutdown_ram_spill_is_not_lost() {
 
     assert_eq!(v.read(h, 0, 6).await.unwrap(), b"racing");
 }
+
+/// Regression: a catalog that could not be looked up was taken for none, and restoring removes
+/// what is not a catalog. A NUL byte makes the lookup itself fail on every system.
+#[test]
+fn a_catalog_that_cannot_be_looked_up_is_not_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!try_holds_a_catalog(dir.path()).unwrap());
+    assert!(try_holds_a_catalog(Path::new("a\0b")).is_err());
+}
