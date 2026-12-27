@@ -6,7 +6,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-private class Drive : BackupDrive {
+private class SavedDrive : BackupDrive {
     override val entries = mutableListOf<Entry>()
     var failing = false
 
@@ -29,7 +29,7 @@ private class Drive : BackupDrive {
         entries.find { it.id == entry.parent }?.let { path(it) + "/" + entry.name } ?: entry.name
 }
 
-private class Phone : PhoneFolders {
+private class ChosenPhone : PhoneFolders {
     val files = mutableListOf<PhoneFile>()
 
     fun put(path: String, size: Long, modified: Long = 1) {
@@ -40,7 +40,7 @@ private class Phone : PhoneFolders {
     override fun files(tree: String) = files.toList()
 }
 
-private class Record : BackupStore {
+private class Ledger : BackupStore {
     override var folders = emptyList<BackupFolder>()
     private val sent = mutableMapOf<String, String>()
 
@@ -52,9 +52,9 @@ private class Record : BackupStore {
 }
 
 class BackupTest {
-    private val phone = Phone()
-    private val drive = Drive()
-    private val record = Record()
+    private val phone = ChosenPhone()
+    private val drive = SavedDrive()
+    private val record = Ledger()
     private val camera = BackupFolder("home", "content://camera", "Camera")
 
     private fun run() = runBlocking { Backup(phone, record).run(camera, drive) }
@@ -114,7 +114,7 @@ class BackupTest {
         phone.put("a.jpg", 10)
         run()
 
-        assertEquals(0, runBlocking { Backup(phone, Record()).run(camera, drive) })
+        assertEquals(0, runBlocking { Backup(phone, Ledger()).run(camera, drive) })
         assertEquals(listOf("Backup/Camera/a.jpg"), drive.paths())
     }
 }
