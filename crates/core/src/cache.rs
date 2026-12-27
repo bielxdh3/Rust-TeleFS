@@ -1691,15 +1691,13 @@ impl Cache {
             && let Ok(Some(entry)) = self.entry(node)
             && entry.dirty
             && entry.volatile
+            // after a failed query nothing is known to be released: keep every block
+            && let Ok(resident) = self.resident_all(node)
         {
             let block_size = entry.res_block.max(1);
             // The volume holds this node's guard through punch, so this residency snapshot
             // stays valid while RAM reclamation runs. Query the DB before taking staging.
-            let resident: HashSet<_> = self
-                .resident_all(node)
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
+            let resident: HashSet<_> = resident.into_iter().collect();
             let mut staging = staging.lock().unwrap_or_else(PoisonError::into_inner);
             self.test_hook("punch.staging_locked");
             let first = off / block_size;

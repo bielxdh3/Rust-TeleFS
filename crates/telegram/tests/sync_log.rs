@@ -7,7 +7,7 @@ use telefs_core::volume::{SyncChange, SyncRecord, Volume, VolumeConfig};
 use telefs_telegram::storage::{StorageConfig, SyncSendGate, TelegramStorage};
 use telefs_telegram::sync_log::SyncLog;
 use telefs_telegram::testing::FakeTransport;
-use telefs_telegram::transport::ChannelRef;
+use telefs_telegram::transport::{ChannelRef, Transport};
 use tokio_util::sync::CancellationToken;
 
 fn key() -> MasterKey {
@@ -130,6 +130,39 @@ async fn an_encrypted_drive_refuses_a_record_it_cannot_trust() {
     let reader = pc(&t, channel, Some(&key()));
 
     assert!(reader.log.read_after(0).await.is_err());
+}
+
+#[tokio::test]
+async fn a_sync_message_without_a_document_does_not_let_the_cursor_pass_it() {
+    let t = Arc::new(FakeTransport::new());
+    let channel = t.seed_channel("vol", "telefs-volume:1:abc").channel;
+    let pc = pc(&t, channel, None);
+    t.send_text(channel, "telefs:1 kind=sync missing-document")
+        .await
+        .unwrap();
+    let record = SyncRecord {
+        uid: "PC-B".into(),
+        base: 0,
+        change: SyncChange::Ack,
+    };
+    assert_eq!(
+        pc.log.publish("PC-B", &record, || true).await.unwrap(),
+        Some(2)
+    );
+
+    let result = pc
+        .log
+        .sync_once(
+            &pc.vol,
+            || Some("PC-A".to_owned()),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "the unreadable record must block this pass"
+    );
+    assert_eq!(pc.vol.sync_position().unwrap(), 0);
 }
 
 async fn write(pc: &Pc, path: &str, data: &[u8]) {

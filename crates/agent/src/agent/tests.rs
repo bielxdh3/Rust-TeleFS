@@ -191,6 +191,13 @@ fn a_real_qr_failure_is_still_reported() {
     );
 }
 
+/// One drive's budget standing for the drives: it takes the saved size as it is.
+impl SizeBuffers for Arc<RamBudget> {
+    fn size(&self, settings: WriteSettings) {
+        self.set_limit(u64::from(settings.buffer_limit_mb) << 20);
+    }
+}
+
 #[test]
 fn write_mode_requests_that_race_leave_the_saved_preference_and_the_budget_agreeing() {
     let settings = Mutex::new(WriteSettings {
@@ -248,7 +255,7 @@ fn imported_names_are_valid_catalog_components_with_their_suffixes() {
             title: title.clone(),
             kind: ChatKind::Group,
         };
-        let root = imported_chat_root(&chat);
+        let root = imported_chat_root("Canais", &chat);
         let folder = root.strip_prefix("/Canais/").unwrap();
         validate_component(folder).unwrap_or_else(|error| panic!("{title:?}: {error}"));
 
@@ -625,6 +632,21 @@ impl Routed {
     }
 }
 
+/// A route change that only lets the drive read from one more channel, saved and installed
+/// like any other.
+async fn keep_channel(
+    agent: &FakeAgent,
+    drive: &Arc<FakeDrive>,
+    channel: ChannelRef,
+) -> Result<(), ErrorBody> {
+    agent.change_routes(drive, |rec| {
+        rec.known_channels.push(channel);
+        Some(())
+    })?;
+    apply_routes(drive).await;
+    Ok(())
+}
+
 /// Run a future up to its next wait.
 async fn step<F: Future>(future: &mut std::pin::Pin<Box<F>>) {
     let waiting =
@@ -644,7 +666,7 @@ async fn keeping_a_channel_does_not_reinstall_routes_older_than_a_manual_choice(
     );
     let mut run = fx.drive.run.lock().await;
     run.storage = Some(storage.clone());
-    let mut keep = Box::pin(fx.agent.keep_channel(&fx.drive, fx.spare));
+    let mut keep = Box::pin(keep_channel(&fx.agent, &fx.drive, fx.spare));
     step(&mut keep).await;
     let mut choice = Box::pin(fx.choose());
     step(&mut choice).await;
@@ -746,7 +768,7 @@ async fn a_failed_route_change_keeps_the_channels_kept_while_it_saved() {
             // nothing holds the drive, so keeping completes without waiting
             assert!(lock(&drive.rec).folder_channels.is_empty());
             for channel in [spare, chosen] {
-                let keep = std::pin::pin!(agent.keep_channel(&drive, channel));
+                let keep = std::pin::pin!(keep_channel(&agent, &drive, channel));
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 assert!(matches!(keep.poll(&mut cx), std::task::Poll::Ready(Ok(()))));
             }
@@ -789,7 +811,7 @@ async fn a_failed_catalog_restore_does_not_let_anyone_else_save_its_routes() {
         *step.borrow_mut() = Some(Box::new(move || {
             assert!(lock(&drive.rec).folder_channels.is_empty());
             // saves at once; installing waits for the restore
-            let keep = std::pin::pin!(agent.keep_channel(&drive, spare));
+            let keep = std::pin::pin!(keep_channel(&agent, &drive, spare));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             assert!(keep.poll(&mut cx).is_pending());
             err(ErrorCode::Internal, "save failed")
@@ -1043,7 +1065,7 @@ async fn a_catalog_restore_keeps_a_channel_kept_while_the_snapshot_was_downloadi
         _ = &mut restore => panic!("the download was expected to wait"),
         () = reached.notified() => {}
     }
-    fx.agent.keep_channel(&fx.drive, fx.spare).await.unwrap();
+    keep_channel(&fx.agent, &fx.drive, fx.spare).await.unwrap();
     release.notify_one();
     restore.await.unwrap();
 
@@ -1239,4 +1261,91 @@ async fn a_backup_overtaken_by_another_head_puts_the_ledger_back() {
     assert!(backup.await.is_err());
 
     assert_eq!(Ledger::load(&fx.agent.ledger_path("d1")), before);
+}
+
+#[test]
+fn an_unreadable_daily_marker_is_not_taken_for_no_history() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(read_if_there(&dir.path().join("none")).unwrap().is_none());
+    // reading a folder fails with something other than "not found"
+    assert!(read_if_there(dir.path()).is_err());
+}
+
+/// A mounted drive's context whose sync setting cannot be read: a folder is in the file's place.
+async fn unreadable_sync_setting() -> (Routed, SnapCtx<telefs_telegram::testing::FakeTransport>) {
+    let (fx, _) = backed_up().await;
+    let ctx = fx.agent.snap_ctx(&fx.drive, &*fx.drive.run.lock().await);
+    std::fs::create_dir_all(sync_file(&fx.agent.paths.drive_dir("d1"))).unwrap();
+    (fx, ctx.unwrap())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_sync_setting_fails_the_pass_instead_of_reading_as_off() {
+    let (_fx, ctx) = unreadable_sync_setting().await;
+    // "disabled" would run the deletions that sync holds back
+    assert!(ctx.sync().await.is_err());
+    assert!(ctx.sync_status("d1", false).is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_sync_setting_gives_a_backup_no_position() {
+    let (_fx, ctx) = unreadable_sync_setting().await;
+    assert!(ctx.sync_position_for_snapshot().is_err());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreadable_sync_setting_takes_no_conflict_copy() {
+    let (_fx, ctx) = unreadable_sync_setting().await;
+    let other = telefs_telegram::snapshot::SnapshotStore::new(ctx.storage.clone(), None)
+        .with_sync_position(Some(0));
+    other.publish(b"another PC", 1).await.unwrap();
+    let latest = other.latest().await.unwrap();
+
+    assert!(ctx.preserve_if_stale(latest).await.is_err());
+}
+
+/// Regression: settings that could not be read were taken for none, so the person's write mode and
+/// buffer were replaced by the defaults. A folder in the file's place stands for a file that
+/// cannot be read; a damaged one is no better.
+#[tokio::test(flavor = "current_thread")]
+async fn unreadable_or_damaged_write_settings_stop_the_start() {
+    use telefs_telegram::testing::FakeTransport;
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let start = || {
+        Agent::new(AgentDeps {
+            transport: Arc::new(FakeTransport::new()),
+            creds: ApiCreds {
+                api_id: 12345,
+                api_hash: "0123456789abcdef0123456789abcdef".into(),
+            },
+            secrets: Arc::new(telefs_telegram::secrets::MemorySecretStore::new()),
+            mounter: NoMount,
+            paths: paths.clone(),
+            timings: Timings::default(),
+        })
+    };
+    let file = paths.ui_settings_file();
+    std::fs::create_dir_all(&file).unwrap();
+    assert!(start().is_err());
+
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, b"{").unwrap();
+    assert!(start().is_err());
+
+    std::fs::remove_file(&file).unwrap();
+    assert!(start().is_ok());
+}
+
+/// Regression: a ledger that could not be read was taken for unknown, and publishing saved that
+/// over the real one. A folder in the file's place stands for a file that cannot be read.
+#[test]
+fn an_unreadable_ledger_is_not_saved_back_as_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        Ledger::try_load(&dir.path().join("none")),
+        Ok(Ledger::unknown())
+    );
+    assert!(Ledger::try_load(dir.path()).is_err());
 }

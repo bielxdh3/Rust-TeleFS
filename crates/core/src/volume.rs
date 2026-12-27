@@ -34,8 +34,9 @@ pub const MAX_FILE_SIZE: u64 = 1 << 50;
 const PAUSE_CANCEL_LIMIT: u64 = 32 << 20;
 /// How soon an upload that found a write half applied is tried again, if the write goes on.
 const PARTIAL_WRITE_RETRY: Duration = Duration::from_millis(200);
-/// RAM staging is capped at 1024 MiB even when an internal caller supplies a larger limit.
-pub const MAX_MEMORY_STAGING_BYTES: u64 = 4096 << 20;
+/// Ceiling of RAM staging when an internal caller supplies a larger limit: the largest buffer a
+/// person can choose.
+pub const MAX_MEMORY_STAGING_BYTES: u64 = 65_535 << 20;
 pub const DEFAULT_MEMORY_STAGING_BYTES: u64 = 1024 << 20;
 const DEVICE_CACHE_LIMIT_BYTES: u64 = 2 << 30;
 const DEVICE_MEMORY_STAGING_LIMIT_BYTES: u64 = 128 << 20;
@@ -428,6 +429,9 @@ struct OpenHandle {
     node: NodeId,
     /// Changed content it has not flushed.
     wrote: bool,
+    /// Flushed what it wrote while the file is only in RAM: `wrote` stays set, as that data is
+    /// not durable yet, but it may be sent.
+    flushed: bool,
     /// Created the file (or is saving over lost content): until it is done, an empty file is
     /// not known to be meant as empty.
     creating: bool,
@@ -1001,6 +1005,11 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     /// Remove a read-only remote tree from the catalog without deleting any remote documents.
+    /// Is this node part of a read-only remote view (an imported chat)?
+    pub fn is_remote_view(&self, node: &Node) -> Result<bool> {
+        self.inner.catalog.in_remote_view(node)
+    }
+
     pub fn remove_readonly_remote_tree(&self, root: &str) -> Result<()> {
         self.inner.catalog.remove_readonly_remote_tree(root)
     }
@@ -1327,10 +1336,31 @@ impl<S: RemoteStorage> Volume<S> {
             .any(|(&h, open)| open.node == id && open.wrote && but.is_none_or(|b| b.0 != h))
     }
 
+    /// A queued job whose file a handle is now rewriting is not to be sent: it goes back to
+    /// `staged`, and that writer's close or flush queues it again. Call with the node guard held.
+    fn held_for_writer(&self, id: NodeId) -> Result<bool> {
+        let mut busy = lock(&self.inner.handles)
+            .values()
+            .any(|open| open.node == id && open.wrote && !open.flushed);
+        // a lost cache file is not held back: the upload has to report the damage
+        if busy && self.inner.cache.entry(id)?.is_some_and(|e| !e.volatile) {
+            let read = self.inner.cache.open_read(id);
+            busy = !matches!(read, Err(CoreError::Integrity(_)));
+        }
+        if busy {
+            self.inner.queue.unclaim(id)?;
+        }
+        Ok(busy)
+    }
+
     fn queue_closed(&self, id: NodeId) -> Result<()> {
+        // no write can begin between this check and the promotion
+        let guard = self.guard(id);
+        let _lock = lock(&guard);
         if self.being_written(id, None) {
             return Ok(()); // its writer queues it when done
         }
+        self.hook("close.checked");
         match self.inner.catalog.get(id) {
             Ok(n) if n.kind == NodeKind::File => match self.inner.cache.entry(id) {
                 Ok(Some(entry)) if entry.dirty => self.inner.queue.promote(id),
@@ -1412,6 +1442,7 @@ impl<S: RemoteStorage> Volume<S> {
     fn mark_handle_wrote(&self, h: Handle) {
         if let Some(entry) = lock(&self.inner.handles).get_mut(&h.0) {
             entry.wrote = true;
+            entry.flushed = false;
         }
     }
 
@@ -1426,12 +1457,15 @@ impl<S: RemoteStorage> Volume<S> {
         }
         if let Some(entry) = self.inner.cache.entry(id)?.filter(|e| e.dirty) {
             let guard = self.guard(id);
-            // another handle's unfinished changes must not go out with this flush
-            let held = self.being_written(id, Some(h));
+            // another handle's unfinished changes must not go out with this flush: asked under
+            // the guard at each promotion, as one may begin at any time before
             if entry.volatile {
                 let _lock = lock(&guard);
-                if !held {
+                if !self.being_written(id, Some(h)) {
                     self.inner.queue.promote(id)?;
+                }
+                if let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
+                    open.flushed = true;
                 }
                 return Err(std::io::Error::other(
                     "the data is only in RAM: it is not durable until it is uploaded",
@@ -1440,8 +1474,10 @@ impl<S: RemoteStorage> Volume<S> {
             }
             let epoch = lock(&guard).epoch;
             self.inner.cache.fsync(id)?;
+            self.hook("flush.fsynced");
             // data written while we were fsyncing is not covered: leave its flag alone
             let mut st = lock(&guard);
+            let held = self.being_written(id, Some(h));
             if st.epoch == epoch {
                 if held {
                     self.inner.cache.mark_synced(id)?;
@@ -1708,7 +1744,6 @@ impl<S: RemoteStorage> Volume<S> {
         } else {
             None
         };
-        self.mark_handle_wrote(h);
         let mut wait = Backoff::new(self.inner.cfg.stall_timeout, stop.clone());
         let mut waiting_logged = false;
         let part_size = self.part_geometry().2.max(1);
@@ -1803,9 +1838,7 @@ impl<S: RemoteStorage> Volume<S> {
     pub async fn truncate(&self, h: Handle, len: u64) -> Result<()> {
         self.require_writable()?;
         let id = self.node_of(h)?;
-        if self.file(id)?.size != len {
-            self.mark_handle_wrote(h);
-        }
+        // the step that changes the length marks the handle: a refused truncate must not
         self.truncate_node(id, len, false, &self.inner.quiesce, Some(h))
             .await
     }
@@ -1822,9 +1855,6 @@ impl<S: RemoteStorage> Volume<S> {
         let id = self.node_of(h)?;
         if token.is_cancelled() {
             return Err(CoreError::Cancelled);
-        }
-        if self.file(id)?.size != len {
-            self.mark_handle_wrote(h);
         }
         let stop = self.inner.quiesce.child_token();
         let truncate = self.truncate_node(id, len, false, &stop, Some(h));
@@ -1922,6 +1952,7 @@ impl<S: RemoteStorage> Volume<S> {
         let open = OpenHandle {
             node: id,
             wrote: false,
+            flushed: false,
             creating: false,
         };
         lock(&self.inner.handles).insert(h, open);
@@ -2319,27 +2350,27 @@ impl<S: RemoteStorage> Volume<S> {
                 };
                 let is_large = size > window_filling;
                 large += usize::from(is_large);
-                let is_bundle = self.bundles(node)?;
-                bundling |= is_bundle;
+                // before any read that can fail, or the job stays claimed with no worker
                 let claim = Claim {
                     vol: self.clone(),
                     node,
                     settled: false,
                 };
+                let is_bundle = self.bundles(node)?;
+                bundling |= is_bundle;
                 let token = token.clone();
                 set.spawn(async move {
                     // the whole guard: capturing only its fields would copy `settled`
                     let mut claim = claim;
                     let reports = if is_bundle {
+                        // the grouper guards the job from here, on every exit
+                        claim.settled = true;
                         claim.vol.upload_bundle(node, &token).await
                     } else {
-                        claim
-                            .vol
-                            .upload_claimed(node, &token)
-                            .await
-                            .map(|r| vec![r])
+                        let report = claim.vol.upload_claimed(node, &token).await;
+                        claim.settled = report.is_ok();
+                        report.map(|r| vec![r])
                     };
-                    claim.settled = reports.is_ok();
                     (is_large, is_bundle, reports)
                 });
             }
@@ -2421,6 +2452,9 @@ impl<S: RemoteStorage> Volume<S> {
             let st = lock(&guard);
             if self.inner.cache.write_pending(id)? {
                 self.inner.queue.mark_unverified(id)?;
+                return Ok(UploadOutcome::Cancelled);
+            }
+            if self.held_for_writer(id)? {
                 return Ok(UploadOutcome::Cancelled);
             }
             match self.inner.catalog.get(id) {
@@ -3546,8 +3580,31 @@ impl<S: RemoteStorage> Volume<S> {
 
 /// Is there a catalog in `root`? An empty file is what a power loss can leave behind: it holds no
 /// drive, so it counts as absent. Ask this before [`Db::open`], which would make it a valid one.
-pub fn holds_a_catalog(root: &Path) -> bool {
-    std::fs::metadata(root.join("catalog.db")).is_ok_and(|file| file.is_file() && file.len() > 0)
+/// A failed lookup is an error, not "no": callers replace or remove what they do not find.
+pub fn try_holds_a_catalog(root: &Path) -> std::io::Result<bool> {
+    match std::fs::metadata(root.join("catalog.db")) {
+        Ok(file) => Ok(file.is_file() && file.len() > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The name this PC syncs as, from the catalog stored in `root`, while the volume is not open.
+/// `None` without one, and for a catalog from a backup that has not joined sync yet: the name
+/// in it is the PC's that saved it.
+pub fn sync_owner(root: &Path) -> Result<Option<String>> {
+    if !try_holds_a_catalog(root)? {
+        return Ok(None);
+    }
+    Db::open(&root.join("catalog.db"))?.with(|c| {
+        Ok(c.query_row(
+            "SELECT value FROM meta_text WHERE key = 'sync_device'
+             AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'sync_join_node_floor')",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })
 }
 
 /// Does the volume stored in `root` still hold data that is not confirmed remotely: an upload
@@ -3555,7 +3612,7 @@ pub fn holds_a_catalog(root: &Path) -> bool {
 /// catalog only, so it works while the volume is not open. No catalog means nothing pending.
 pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
     let db_path = root.join("catalog.db");
-    if !holds_a_catalog(root) {
+    if !try_holds_a_catalog(root)? {
         return Ok(false);
     }
     let db = Db::open(&db_path)?;
@@ -3576,7 +3633,7 @@ pub fn has_unconfirmed_local_data(root: &Path) -> Result<bool> {
 /// `None` when there is nothing to save: no catalog, or no file or folder was ever created.
 pub fn catalog_identity(root: &Path) -> Result<Option<[u8; 32]>> {
     let db_path = root.join("catalog.db");
-    if !holds_a_catalog(root) {
+    if !try_holds_a_catalog(root)? {
         return Ok(None);
     }
     let db = Db::open(&db_path)?;
