@@ -244,6 +244,9 @@ impl<T: Transport> Registry<T> {
             ..VolumeConfig::default()
         };
         self.profile.apply_to(&mut config);
+        // The upload buffer is on the disk, within the same limit: Android can kill the process
+        // at any time, and what was only in RAM would be lost.
+        config.memory_staging = false;
         config
     }
 
