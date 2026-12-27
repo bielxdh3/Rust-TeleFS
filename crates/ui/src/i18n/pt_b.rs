@@ -1298,7 +1298,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ("{} · deleted {} days ago", "{} · excluído há {} dias"),
     ("Empty recycle bin", "Esvaziar a lixeira"),
     ("Delete for good", "Apagar de vez"),
-    ("Everything in the recycle bin is deleted for good. This cannot be undone.", "Tudo o que está na lixeira será apagado de vez. Não dá para desfazer."),
+    (
+        "Everything in the recycle bin is deleted for good. This cannot be undone.",
+        "Tudo o que está na lixeira será apagado de vez. Não dá para desfazer.",
+    ),
     ("The file was restored.", "O arquivo foi restaurado."),
     ("The recycle bin was emptied.", "A lixeira foi esvaziada."),
 ];
