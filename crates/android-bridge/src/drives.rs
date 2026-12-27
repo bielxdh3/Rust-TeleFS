@@ -406,7 +406,15 @@ impl<T: Transport> Registry<T> {
         // An untouched copy is restored anew, which is how the PC's changes reach it.
         let refresh = latest.is_some() && mirror.exists();
         let fresh = !holds_a_catalog(&root);
-        recover_catalog(&folder, &root, &storage, key.as_ref(), latest, refresh, &token)?;
+        recover_catalog(
+            &folder,
+            &root,
+            &storage,
+            key.as_ref(),
+            latest,
+            refresh,
+            &token,
+        )?;
         if refresh && !read_only {
             std::fs::remove_file(&mirror).map_err(io)?;
         }
