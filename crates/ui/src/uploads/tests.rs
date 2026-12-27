@@ -175,7 +175,12 @@ fn an_unverified_upload_asks_for_a_decision_instead_of_offering_controls() {
     let mut state = sample_state();
     state.files.get_mut(&("d1".into(), 7)).unwrap().state = UploadFileState::Unverified;
     let harness = harness_with(1_280.0, state);
-    for label in ["Pause upload", "Resume upload", "Pause all", "Cancel upload"] {
+    for label in [
+        "Pause upload",
+        "Resume upload",
+        "Pause all",
+        "Cancel upload",
+    ] {
         assert!(
             harness.query_by_label(label).is_none(),
             "{label} must not be offered"
