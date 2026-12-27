@@ -181,4 +181,8 @@
     <string name="delete_file_title">Excluir o arquivo?</string>
     <string name="delete_file_text">“%1$s” será removido do drive.</string>
     <string name="delete_file_keep">Manter arquivo</string>
+    <string name="error_password_wrong">Senha incorreta. Tente de novo.</string>
+    <string name="error_code_expired">O código expirou. Volte e peça um novo.</string>
+    <string name="error_too_many">Muitas tentativas. Aguarde um pouco e tente de novo.</string>
+    <string name="error_sign_in">O Telegram não aceitou. Tente de novo.</string>
 </resources>

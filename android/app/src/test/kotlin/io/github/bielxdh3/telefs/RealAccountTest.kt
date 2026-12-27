@@ -1,0 +1,227 @@
+package io.github.bielxdh3.telefs
+
+import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
+import java.io.ByteArrayInputStream
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import uniffi.telefs_android_bridge.BridgeException
+import uniffi.telefs_android_bridge.Cancellation
+import uniffi.telefs_android_bridge.Drive as RemoteDrive
+import uniffi.telefs_android_bridge.DriveKeyStore
+import uniffi.telefs_android_bridge.DriveRecord
+import uniffi.telefs_android_bridge.DriveRegistry
+import uniffi.telefs_android_bridge.FoundDrive
+import uniffi.telefs_android_bridge.Login
+import uniffi.telefs_android_bridge.LoginState
+import uniffi.telefs_android_bridge.NoHandle
+import uniffi.telefs_android_bridge.Node
+import uniffi.telefs_android_bridge.NodeKind
+import uniffi.telefs_android_bridge.OpenFile
+import uniffi.telefs_android_bridge.Upload as Queued
+
+/** Telegram's side of a sign-in: no network, no account. */
+private class FakeLogin(var stored: LoginState = LoginState.LoggedOut) : Login(NoHandle) {
+    val calls = mutableListOf<String>()
+
+    override suspend fun check(cancel: Cancellation) = stored
+
+    override suspend fun requestCode(phone: String, cancel: Cancellation) {
+        calls += "code to $phone"
+    }
+
+    override suspend fun submitCode(code: String, cancel: Cancellation): LoginState {
+        if (code != "24680") throw BridgeException.Failed("code_invalid", null)
+        return LoginState.PasswordRequired("a hint")
+    }
+
+    override suspend fun submitPassword(password: String, cancel: Cancellation) {
+        calls += "password"
+    }
+
+    override suspend fun logOut(cancel: Cancellation) {
+        calls += "log out"
+    }
+}
+
+private class FakeFile(private val node: Node) : OpenFile(NoHandle) {
+    var written = ByteArray(0)
+    var complete = false
+
+    override fun stat() = node
+
+    override suspend fun writeAt(offset: ULong, data: ByteArray, cancel: Cancellation) {
+        assertEquals(written.size.toULong(), offset)
+        written += data
+    }
+
+    override fun closeFile() {
+        complete = true
+    }
+
+    override fun close() = Unit
+}
+
+private class FakeDrive : RemoteDrive(NoHandle) {
+    val nodes = mutableMapOf<ULong, Node>()
+    val files = mutableListOf<FakeFile>()
+    private var next = 2uL
+
+    private fun node(parent: ULong, name: String, kind: NodeKind) =
+        Node(next++, parent, name, kind, 0uL, 0L).also { nodes[it.id] = it }
+
+    override fun listChildren(id: ULong, offset: UInt, limit: UInt) =
+        nodes.values.filter { it.parent == id }.drop(offset.toInt()).take(limit.toInt())
+
+    override fun stat(id: ULong) = nodes.getValue(id)
+
+    override fun mkdir(parent: ULong, name: String) = node(parent, name, NodeKind.FOLDER)
+
+    override fun rename(id: ULong, newParent: ULong, newName: String) =
+        nodes.getValue(id).copy(parent = newParent, name = newName).also { nodes[id] = it }
+
+    override fun delete(id: ULong) {
+        nodes.remove(id)
+    }
+
+    override fun createFile(parent: ULong, name: String): OpenFile =
+        FakeFile(node(parent, name, NodeKind.FILE)).also { files += it }
+
+    override fun uploads(dayStartMs: Long) = emptyList<Queued>()
+}
+
+private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
+    val records = mutableListOf<DriveRecord>()
+
+    override fun drives() = records.toList()
+
+    override fun discover(cancel: Cancellation) = emptyList<FoundDrive>()
+
+    override fun create(name: String, cancel: Cancellation) =
+        DriveRecord("new", name, 1L, 2L, false).also { records += it }
+
+    override fun open(id: String, cancel: Cancellation): RemoteDrive = drive
+}
+
+private object NoKeys : DriveKeyStore {
+    override fun load(driveId: String): ByteArray? = null
+
+    override fun save(driveId: String, blob: ByteArray) = Unit
+}
+
+class RealAccountTest {
+    private val login = FakeLogin()
+    private val drive = FakeDrive()
+    private val registry = FakeRegistry(drive)
+    private val repository = BridgeRepository(registry, NoKeys)
+
+    private val model by lazy {
+        AppModel(repository = repository, executor = OpenDriveExecutor(), login = login)
+    }
+
+    private val state get() = model.state
+
+    private fun names() = state.visible().map { it.name }
+
+    private fun onTheDrive() {
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+    }
+
+    @Test
+    fun aPhoneCodeAndPasswordSignInWithTelegram() {
+        model.start()
+        assertEquals(Screen.Phone, state.screen)
+        assertEquals(false, state.demo)
+
+        model.sendCode("11 91234-5678", "+55")
+        assertEquals(Screen.Code, state.screen)
+        assertEquals(listOf("code to +5511912345678"), login.calls)
+
+        model.submitCode("11111")
+        assertEquals(SignInError.CodeWrong, state.error)
+        model.submitCode("24680")
+        assertEquals(Screen.Password, state.screen)
+        assertEquals("a hint", state.passwordHint)
+
+        model.submitPassword("secret")
+        assertEquals(Screen.Drives, state.screen)
+        assertEquals(emptyList<Drive>(), state.drives)
+    }
+
+    @Test
+    fun aStoredSessionGoesStraightToTheDrivesAndANewDriveOpensEmpty() {
+        onTheDrive()
+
+        assertEquals(Screen.Main, state.screen)
+        assertEquals("TeleFS", state.drive?.name)
+        assertEquals(emptyList<String>(), names())
+    }
+
+    @Test
+    fun foldersAreMadeRenamedAndDeletedOnTheDrive() {
+        onTheDrive()
+
+        model.createFolder("Fotos")
+        model.createFolder("Fotos")
+        assertEquals(setOf("Fotos", "Fotos (2)"), names().toSet())
+
+        val first = state.entries.first { it.name == "Fotos" }.id
+        model.rename(first, "Viagem")
+        assertEquals("Viagem", drive.nodes.getValue(first.toULong()).name)
+        assertEquals(setOf("Viagem", "Fotos (2)"), names().toSet())
+
+        model.open(first)
+        model.deleteFolder()
+    }
+
+    @Test
+    fun aPickedFileIsCopiedOntoTheDrive() {
+        onTheDrive()
+        val bytes = ByteArray((2 shl 20) + 3) { it.toByte() }
+        val picked = PickedFile("a.mp4", bytes.size.toLong())
+        picked.content = { ByteArrayInputStream(bytes) }
+
+        model.addFiles { listOf(picked) }
+
+        val file = drive.files.single()
+        assertArrayEquals(bytes, file.written)
+        assertEquals(true, file.complete)
+        assertEquals(listOf("a.mp4"), names())
+    }
+
+    @Test
+    fun aFileThatStopsHalfwayIsNotLeftOnTheDrive() {
+        onTheDrive()
+        val broken = PickedFile("b.mp4", 10)
+        broken.content = { throw java.io.IOException("gone") }
+        model.addFiles { listOf(broken) }
+        runBlocking {
+            val source = object : java.io.InputStream() {
+                override fun read() = throw java.io.IOException("gone")
+            }
+            runCatching { repository.add(null, "c.mp4", source) }
+        }
+
+        assertEquals(emptyList<String>(), drive.nodes.values.map { it.name })
+    }
+
+    @Test
+    fun onlyTheDemonstrationSaysSigningOutLosesUploads() {
+        val queued = listOf(Upload(1, "a", null, 10, 0))
+        assertEquals(1, AppState(demo = true, uploads = queued).lostBySigningOut)
+        assertEquals(0, AppState(uploads = queued).lostBySigningOut)
+    }
+
+    @Test
+    fun signingOutEndsTheSessionAndCancelsNoUpload() {
+        onTheDrive()
+
+        model.signOut()
+
+        assertEquals(Screen.Phone, state.screen)
+        assertEquals(listOf("log out"), login.calls)
+    }
+}

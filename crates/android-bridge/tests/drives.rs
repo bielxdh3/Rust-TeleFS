@@ -785,3 +785,35 @@ fn a_channel_that_is_not_a_readable_drive_is_not_adopted() {
     assert_eq!(code(refused), ErrorCode::UnsupportedSchema);
     assert!(registry.drives().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_new_drive_is_made_in_the_account_listed_and_opens_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    let record = registry
+        .create("  Meu drive ", &Cancellation::new())
+        .unwrap();
+
+    assert_eq!(record.name, "Meu drive");
+    assert!(!record.encrypted);
+    assert_eq!(registry.drives().unwrap(), std::slice::from_ref(&record));
+    let found = registry.discover(&Cancellation::new()).unwrap();
+    assert_eq!(found.len(), 1);
+    assert!(found[0].added && found[0].channel_id == record.channel_id);
+    let drive = registry
+        .open(&record.id, None, &Cancellation::new())
+        .unwrap();
+    let root = drive.list_children(ROOT_ID, 0, 10).unwrap();
+    assert!(root.is_empty());
+}
+
+#[test]
+fn a_drive_without_a_name_is_not_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let registry = registry(dir.path(), &fake);
+    let refused = registry.create("   ", &Cancellation::new());
+    assert_eq!(code(refused), ErrorCode::InvalidName);
+    assert!(registry.discover(&Cancellation::new()).unwrap().is_empty());
+}

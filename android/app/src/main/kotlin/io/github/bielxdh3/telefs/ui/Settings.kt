@@ -49,7 +49,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
     val prefs = remember { activity.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE) }
     val language = prefs.getString(MainActivity.LANGUAGE, "").orEmpty()
 
-    if (state.askingSignOut) SignOutDialog(model, state.unfinished)
+    if (state.askingSignOut) SignOutDialog(model, state.lostBySigningOut)
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         Title(stringResource(R.string.tab_settings), Modifier.padding(16.dp))

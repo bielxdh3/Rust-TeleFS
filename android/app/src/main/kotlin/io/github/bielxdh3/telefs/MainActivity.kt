@@ -51,6 +51,8 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
 
     // One thread, so that what the screen asks of the queue happens in the order it was asked.
     val model = AppModel(
+        repository = Backend.repository ?: FakeRepository(),
+        login = Backend.login,
         executor = UploadHost.executor,
         onOffline = { UploadHost.offline = it },
         scope = viewModelScope,
@@ -81,7 +83,8 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
             state = it
             saved[SESSION] = model.session
         }
-        model.restore(saved[SESSION])
+        // A real session is what Telegram and the disk say it is, not what was on screen.
+        if (Backend.login == null) model.restore(saved[SESSION]) else model.start()
     }
 }
 
@@ -115,6 +118,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Before the view model is first read: it is built over this.
+        Backend.connect(this)
         viewModel.model.onUploadAction = { added ->
             // Only a new upload asks for notifications; the answer starts the service below.
             if (!added || !askForUploadNotifications(0)) {

@@ -1,5 +1,6 @@
 package io.github.bielxdh3.telefs
 
+import java.io.InputStream
 import java.time.LocalDate
 import uniffi.telefs_android_bridge.FoundDrive
 
@@ -22,6 +23,25 @@ interface Repository {
 
     /** Adds a found drive to this phone. [DriveNotReady] when it has published no file list. */
     fun adopt(channelId: Long): Drive = throw UnsupportedOperationException()
+
+    // The rest is for a real drive only: the demonstration keeps its files in the screen's state.
+
+    fun create(): Drive = throw UnsupportedOperationException()
+
+    fun open(drive: Drive, password: String?) = Unit
+
+    fun createFolder(parent: Int?, name: String) = Unit
+
+    fun rename(id: Int, name: String) = Unit
+
+    fun delete(id: Int) = Unit
+
+    fun deleteFolder(id: Int) = Unit
+
+    suspend fun add(parent: Int?, name: String, source: InputStream) = Unit
+
+    /** Signing out: forget the open drive. */
+    fun close() = Unit
 }
 
 /** Invented data held in memory, standing in for the Telegram bridge. */

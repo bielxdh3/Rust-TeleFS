@@ -207,6 +207,10 @@ private fun message(error: SignInError) = when (error) {
     SignInError.CodeWrong -> R.string.error_code
     SignInError.PasswordEmpty -> R.string.error_password_empty
     SignInError.DrivePasswordWrong -> R.string.error_drive_password
+    SignInError.PasswordWrong -> R.string.error_password_wrong
+    SignInError.CodeExpired -> R.string.error_code_expired
+    SignInError.TooMany -> R.string.error_too_many
+    SignInError.Failed -> R.string.error_sign_in
 }
 
 @Composable
@@ -270,7 +274,7 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
     var number by rememberSaveable { mutableStateOf("") }
     var country by rememberSaveable { mutableStateOf(0) }
     var open by remember { mutableStateOf(false) }
-    val send = { model.sendCode(number) }
+    val send = { model.sendCode(number, COUNTRIES[country].second) }
     Heading(R.string.phone_title, R.string.phone_text)
     if (state.demo) Fine(stringResource(R.string.demo_phone))
     LinkButton(stringResource(R.string.country, stringResource(COUNTRIES[country].first), COUNTRIES[country].second)) {
@@ -294,7 +298,8 @@ private fun ColumnScope.Phone(model: AppModel, state: AppState) {
         model.editing()
     }
     Field(number, type, R.string.phone_label, state.error, KeyboardType.Phone, send, prefix = COUNTRIES[country].second)
-    LinkButton(stringResource(R.string.use_qr), model::useQr)
+    // shortcut: QR sign-in draws no real code yet, so only the demonstration offers it.
+    if (state.demo) LinkButton(stringResource(R.string.use_qr), model::useQr)
     Spacer(Modifier.weight(1f))
     if (state.offline) {
         Text(

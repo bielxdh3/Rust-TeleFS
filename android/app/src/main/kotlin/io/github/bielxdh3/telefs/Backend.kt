@@ -1,0 +1,56 @@
+package io.github.bielxdh3.telefs
+
+import android.app.ActivityManager
+import android.content.Context
+import android.provider.Settings
+import io.github.bielxdh3.telefs.upload.BridgeUploadExecutor
+import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
+import io.github.bielxdh3.telefs.upload.UploadHost
+import java.io.File
+import uniffi.telefs_android_bridge.AndroidBackend
+import uniffi.telefs_android_bridge.BridgeException
+import uniffi.telefs_android_bridge.Device
+import uniffi.telefs_android_bridge.Login
+
+/** The real account and drives: one for the process. */
+object Backend {
+    var login: Login? = null
+        private set
+    var repository: BridgeRepository? = null
+        private set
+    private var tried = false
+
+    /**
+     * Sets the app up over Telegram. A build without the project's API keys stays the
+     * demonstration, and says so on screen.
+     */
+    fun connect(context: Context) {
+        if (tried) return
+        tried = true
+        val app = context.applicationContext
+        val private = app.noBackupFilesDir
+        val memory = ActivityManager.MemoryInfo()
+        app.getSystemService(ActivityManager::class.java).getMemoryInfo(memory)
+        val boots = Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        val device = Device(
+            memory.totalMem.toULong(),
+            private.usableSpace.toULong(),
+            boots.takeIf { it >= 0 }?.toUInt(),
+        )
+        val backend = try {
+            AndroidBackend(File(private, "data").path, device, SessionStore(File(private, "session")))
+        } catch (failure: BridgeException.Failed) {
+            if (failure.code != "key_unavailable") throw failure
+            return
+        }
+        val executor = OpenDriveExecutor()
+        UploadHost.executor = executor
+        lateinit var drives: BridgeRepository
+        drives = BridgeRepository(backend.drives(), DriveKeys(File(private, "keys"))) { drive ->
+            executor.drive = drive?.let(::BridgeUploadExecutor)
+        }
+        ExportHost.exporter = FileExporter { id, dest -> drives.export(id, dest) }
+        login = backend.login()
+        repository = drives
+    }
+}
