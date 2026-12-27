@@ -549,6 +549,14 @@ pub static PT_B: &[(&str, &str)] = &[
     ("Unmount {}", "Desmontar {}"),
     ("Mount {}", "Montar {}"),
     ("Unlock {}\u{2026}", "Desbloquear {}\u{2026}"),
+    (
+        "Remember the password on this PC",
+        "Lembrar a senha neste PC",
+    ),
+    (
+        "Anyone using this Windows account can then open the drive. It is saved the next time you unlock it.",
+        "Quem usar esta conta do Windows poderá abrir o drive. A senha é salva na próxima vez que você desbloquear.",
+    ),
     ("Quit TeleFS", "Sair do TeleFS"),
     (
         "Enter the code Telegram sent you.",

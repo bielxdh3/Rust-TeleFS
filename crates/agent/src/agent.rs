@@ -1534,6 +1534,8 @@ pub struct Agent<T: Transport, M: Mounter<TelegramStorage<T>>> {
     paths: Paths,
     timings: Timings,
     write_settings: Mutex<WriteSettings>,
+    /// Where the passwords of drives that remember theirs are kept.
+    secrets: Arc<dyn SecretStore>,
     /// The RAM write buffer that all mounted volumes share: together they hold no more than the
     /// buffer size, not that much each.
     ram_budget: Arc<RamBudget>,
@@ -1616,6 +1618,11 @@ impl Drop for AuthCancellationReset<'_> {
 struct QrRun {
     cancel: CancellationToken,
     task: JoinHandle<()>,
+}
+
+/// Name of a drive's saved password in the secret store.
+fn password_key(drive: &str) -> String {
+    format!("drive-password-{drive}")
 }
 
 fn lock<X>(m: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
@@ -1989,7 +1996,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let auth = Arc::new(Auth::new(
             transport.clone(),
             creds,
-            secrets,
+            secrets.clone(),
             telefs_telegram::auth::system_clock(),
         ));
         let write_settings = load_write_settings(&paths.ui_settings_file())?;
@@ -2018,6 +2025,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             paths,
             timings,
             write_settings: Mutex::new(write_settings),
+            secrets,
             ram_budget,
             events,
             drives: Mutex::new(map),
@@ -2197,6 +2205,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
     /// A timed-out check lets existing local volumes mount while the check retries in the
     /// background. Reaching Telegram is still required before mounting from a remote snapshot.
     pub async fn start(self: &Arc<Self>) {
+        self.unlock_remembered().await;
         self.session_pending
             .store(true, std::sync::atomic::Ordering::SeqCst);
         // held until the mounts the answer allows are done, so a sign-out cannot run in between
@@ -2222,6 +2231,62 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         // a mount may restore from the remote: auth requests must not wait for that
         drop(_auth_transition);
         self.mount_auto_drives(false).await;
+    }
+
+    /// Open the encrypted drives whose password this PC remembers. A saved value that is
+    /// missing, unreadable or wrong leaves the drive locked, to be asked for.
+    async fn unlock_remembered(&self) {
+        let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
+        for d in drives {
+            let (id, wanted) = {
+                let rec = lock(&d.rec);
+                (
+                    rec.id.clone(),
+                    rec.encrypted && rec.options.remember_password,
+                )
+            };
+            if !wanted {
+                continue;
+            }
+            let password = match self.secrets.get(&password_key(&id)) {
+                Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!("drive {id}: the saved password cannot be read: {error}");
+                    None
+                }
+            };
+            let Some(password) = password.map(Secret::new) else {
+                continue;
+            };
+            let ks = FileKeyStore(self.paths.drive_dir(&id).join("key.bin"));
+            match unlock_key(&ks, password.expose()) {
+                Ok(key) => d.run.lock().await.key = Some(key),
+                Err(_) => tracing::warn!("drive {id}: the saved password does not open it"),
+            }
+        }
+    }
+
+    /// Save a password that just opened `d`, if the drive remembers it. A failure only means
+    /// being asked again.
+    fn remember_password(&self, d: &Drive<T>, password: &Secret) {
+        let (id, wanted) = {
+            let rec = lock(&d.rec);
+            (rec.id.clone(), rec.options.remember_password)
+        };
+        if wanted
+            && let Err(error) = self
+                .secrets
+                .put(&password_key(&id), password.expose().as_bytes())
+        {
+            tracing::warn!("drive {id}: the password could not be saved: {error}");
+        }
+    }
+
+    fn forget_password(&self, id: &str) -> Result<(), ErrorBody> {
+        self.secrets
+            .remove(&password_key(id))
+            .map_err(|e| err(ErrorCode::Internal, e.to_string()))
     }
 
     fn spawn_session_retry(self: &Arc<Self>) {
@@ -4625,6 +4690,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             }
             return Err(e);
         }
+        if let Err(error) = self.forget_password(id) {
+            tracing::warn!("drive {id} removed, its saved password was not: {error:?}");
+        }
         // Telegram is never touched: only this PC's own copy of the drive goes away.
         let failures = tokio::task::spawn_blocking(move || {
             let mut failures = Vec::new();
@@ -4995,6 +5063,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 }
             };
             run.key = Some(key);
+            self.remember_password(&d, password);
         } else {
             if lock(&d.rec).encrypted_data {
                 // Volumes read encrypted parts (and snapshots) only with the key: dropping it would
@@ -5005,6 +5074,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 ));
             }
             run.key = None;
+            self.forget_password(id)?;
         }
         lock(&d.rec).encrypted = enabled;
         drop(run);
@@ -5602,6 +5672,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 // Fence: a mounted drive would keep uploading with the session being revoked. A
                 // drive that cannot stop keeps the session, so nothing is wiped from under it.
                 self.stop_all_drives("sign-out").await?;
+                let ids: Vec<_> = lock(&self.drives).keys().cloned().collect();
+                for id in ids {
+                    self.forget_password(&id)?;
+                }
                 let outcome = self.auth.logout().await;
                 self.signed_out
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -5866,6 +5940,25 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let ks = FileKeyStore(self.paths.drive_dir(&drive).join("key.bin"));
                 change_password(&ks, old.expose(), new.expose(), self.timings.kdf)
                     .map_err(core_err)?;
+                self.remember_password(&d, &new);
+                Ok(ResponseBody::Ack)
+            }
+            SetRememberPassword { drive, remember } => {
+                let d = self.need_drive(&drive)?;
+                {
+                    // held so that no unlock saves a password while it is being forgotten
+                    let _run = d.run.lock().await;
+                    let old =
+                        std::mem::replace(&mut lock(&d.rec).options.remember_password, remember);
+                    if let Err(error) = self.save() {
+                        lock(&d.rec).options.remember_password = old;
+                        return Err(error);
+                    }
+                    if !remember {
+                        self.forget_password(&drive)?;
+                    }
+                }
+                self.emit_drive(&d).await;
                 Ok(ResponseBody::Ack)
             }
             UnlockDrive { drive, password } => {
@@ -5877,6 +5970,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Handler for Agent<T, M> {
                 let ks = FileKeyStore(self.paths.drive_dir(&drive).join("key.bin"));
                 let key = unlock_key(&ks, password.expose()).map_err(core_err)?;
                 run.key = Some(key);
+                self.remember_password(&d, &password);
                 drop(run);
                 self.emit_drive(&d).await;
                 Ok(ResponseBody::Drive(self.info(&d).await))

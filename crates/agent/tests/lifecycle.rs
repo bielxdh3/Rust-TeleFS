@@ -15,7 +15,7 @@ use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
 use telefs_telegram::error::TgError;
-use telefs_telegram::secrets::{ApiCreds, MemorySecretStore};
+use telefs_telegram::secrets::{ApiCreds, MemorySecretStore, SecretStore};
 use telefs_telegram::snapshot::{Head, RemoteRouting, SnapshotRef, SnapshotStore, encode};
 use telefs_telegram::storage::{StorageConfig, TelegramStorage};
 use telefs_telegram::testing::FakeTransport;
@@ -198,6 +198,7 @@ fn opts(mp: &str) -> DriveOptions {
         auto_mount: false,
         size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
         preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+        remember_password: false,
     }
 }
 
@@ -10312,4 +10313,110 @@ async fn the_imported_chats_folder_follows_the_language_it_was_created_in() {
         assert!(volume.stat(&root).is_err(), "{language}: not removed");
         fx.agent.shutdown().await;
     }
+}
+
+/// An encrypted drive can keep its password in this PC's secret store (off by default): it then
+/// opens after a restart without asking. Turning that off, removing the drive or signing out
+/// deletes the saved password, and a saved value that does not open the drive asks again.
+#[tokio::test]
+async fn a_remembered_drive_password_opens_the_drive_after_a_restart_until_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().join("agent"));
+    let transport = Arc::new(FakeTransport::new());
+    transport.set_authorized(true);
+    let secrets = Arc::new(MemorySecretStore::new());
+    let start = || async {
+        let mounter = FakeMounter::default();
+        let agent = Agent::new(AgentDeps {
+            transport: transport.clone(),
+            creds: ApiCreds {
+                api_id: 12345,
+                api_hash: "0123456789abcdef0123456789abcdef".into(),
+            },
+            secrets: secrets.clone(),
+            mounter,
+            paths: paths.clone(),
+            timings: fast(),
+        })
+        .unwrap();
+        agent.start().await;
+        agent
+    };
+    let remember = |drive: &str, on: bool| -> RequestBody {
+        serde_json::from_value(serde_json::json!({
+            "type": "set_remember_password", "drive": drive, "remember": on,
+        }))
+        .expect("the agent can be told to remember a drive's password")
+    };
+    let mount_of = |drive: &str| RequestBody::Mount {
+        drive: drive.to_owned(),
+    };
+
+    let agent = start().await;
+    let drive = add(&agent, "secret", "X:").await;
+    let id = drive.id.as_str();
+    let saved = || secrets.get(&format!("drive-password-{id}")).unwrap();
+    ok(
+        &agent,
+        RequestBody::SetEncryption {
+            drive: id.into(),
+            enabled: true,
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    assert_eq!(saved(), None, "off by default");
+    agent.shutdown().await;
+
+    let agent = start().await;
+    assert_eq!(
+        agent.handle(mount_of(id)).await.unwrap_err().code,
+        ErrorCode::Locked
+    );
+    ok(&agent, remember(id, true)).await;
+    ok(
+        &agent,
+        RequestBody::UnlockDrive {
+            drive: id.into(),
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    assert_eq!(saved(), Some(b"password1".to_vec()));
+    agent.shutdown().await;
+
+    let agent = start().await;
+    ok(&agent, mount_of(id)).await;
+    ok(&agent, remember(id, false)).await;
+    assert_eq!(saved(), None, "turning it off deletes it");
+    agent.shutdown().await;
+
+    let agent = start().await;
+    ok(&agent, remember(id, true)).await;
+    agent.shutdown().await;
+    secrets
+        .put(&format!("drive-password-{id}"), b"not the password")
+        .unwrap();
+    let agent = start().await;
+    assert_eq!(
+        agent.handle(mount_of(id)).await.unwrap_err().code,
+        ErrorCode::Locked,
+        "a wrong saved password asks again"
+    );
+    ok(
+        &agent,
+        RequestBody::UnlockDrive {
+            drive: id.into(),
+            password: Secret::new("password1"),
+        },
+    )
+    .await;
+    ok(&agent, RequestBody::AuthLogout).await;
+    assert_eq!(saved(), None, "signing out deletes it");
+    secrets
+        .put(&format!("drive-password-{id}"), b"password1")
+        .unwrap();
+    ok(&agent, RequestBody::RemoveDrive { drive: id.into() }).await;
+    assert_eq!(saved(), None, "removing the drive deletes it");
+    agent.shutdown().await;
 }
