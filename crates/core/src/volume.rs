@@ -368,6 +368,9 @@ struct OpenHandle {
     node: NodeId,
     /// Changed content it has not flushed.
     wrote: bool,
+    /// Flushed what it wrote while the file is only in RAM: `wrote` stays set, as that data is
+    /// not durable yet, but it may be sent.
+    flushed: bool,
     /// Created the file (or is saving over lost content): until it is done, an empty file is
     /// not known to be meant as empty.
     creating: bool,
@@ -1132,6 +1135,23 @@ impl<S: RemoteStorage> Volume<S> {
             .any(|(&h, open)| open.node == id && open.wrote && but.is_none_or(|b| b.0 != h))
     }
 
+    /// A queued job whose file a handle is now rewriting is not to be sent: it goes back to
+    /// `staged`, and that writer's close or flush queues it again. Call with the node guard held.
+    fn held_for_writer(&self, id: NodeId) -> Result<bool> {
+        let mut busy = lock(&self.inner.handles)
+            .values()
+            .any(|open| open.node == id && open.wrote && !open.flushed);
+        // a lost cache file is not held back: the upload has to report the damage
+        if busy && self.inner.cache.entry(id)?.is_some_and(|e| !e.volatile) {
+            let read = self.inner.cache.open_read(id);
+            busy = !matches!(read, Err(CoreError::Integrity(_)));
+        }
+        if busy {
+            self.inner.queue.unclaim(id)?;
+        }
+        Ok(busy)
+    }
+
     fn queue_closed(&self, id: NodeId) -> Result<()> {
         // no write can begin between this check and the promotion
         let guard = self.guard(id);
@@ -1221,6 +1241,7 @@ impl<S: RemoteStorage> Volume<S> {
     fn mark_handle_wrote(&self, h: Handle) {
         if let Some(entry) = lock(&self.inner.handles).get_mut(&h.0) {
             entry.wrote = true;
+            entry.flushed = false;
         }
     }
 
@@ -1241,6 +1262,9 @@ impl<S: RemoteStorage> Volume<S> {
                 let _lock = lock(&guard);
                 if !self.being_written(id, Some(h)) {
                     self.inner.queue.promote(id)?;
+                }
+                if let Some(open) = lock(&self.inner.handles).get_mut(&h.0) {
+                    open.flushed = true;
                 }
                 return Err(std::io::Error::other(
                     "the data is only in RAM: it is not durable until it is uploaded",
@@ -1627,6 +1651,7 @@ impl<S: RemoteStorage> Volume<S> {
         let open = OpenHandle {
             node: id,
             wrote: false,
+            flushed: false,
             creating: false,
         };
         lock(&self.inner.handles).insert(h, open);
@@ -2122,6 +2147,9 @@ impl<S: RemoteStorage> Volume<S> {
             let st = lock(&guard);
             if self.inner.cache.write_pending(id)? {
                 self.inner.queue.mark_unverified(id)?;
+                return Ok(UploadOutcome::Cancelled);
+            }
+            if self.held_for_writer(id)? {
                 return Ok(UploadOutcome::Cancelled);
             }
             match self.inner.catalog.get(id) {

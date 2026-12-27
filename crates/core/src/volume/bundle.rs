@@ -377,6 +377,9 @@ impl<S: RemoteStorage> Volume<S> {
                 self.inner.queue.mark_unverified(id)?;
                 return Ok(Prepared::Done(UploadOutcome::Cancelled));
             }
+            if self.held_for_writer(id)? {
+                return Ok(Prepared::Done(UploadOutcome::Cancelled));
+            }
             match self.inner.catalog.get(id) {
                 Ok(n) if self.inner.cache.entry(id)?.is_some_and(|e| e.dirty) => {
                     Some((n, st.epoch))

@@ -484,6 +484,18 @@ impl Queue {
         })
     }
 
+    /// Give a claimed job back to `staged`, so that no worker takes it until it is promoted.
+    pub(crate) fn unclaim(&self, node: NodeId) -> Result<()> {
+        self.db.tx(|c| {
+            c.execute(
+                "UPDATE upload_jobs SET state = 'staged', updated_at = ?1
+                 WHERE node = ?2 AND state = 'uploading'",
+                (now_ms(), node as i64),
+            )?;
+            Ok(())
+        })
+    }
+
     /// Record a failed attempt; returns the job's new state.
     pub fn fail_attempt(&self, node: NodeId, err: &StorageError) -> Result<JobState> {
         self.db.tx(|c| {
