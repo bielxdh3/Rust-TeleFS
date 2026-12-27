@@ -210,6 +210,16 @@ impl<T: Transport> Registry<T> {
         Ok(record)
     }
 
+    /// Forget which drives this phone has, for whoever signs in next. Their folders stay: the
+    /// same account finds each again, with what had not been uploaded yet.
+    pub fn forget(&self) -> Result<()> {
+        let _turn = lock(&self.list);
+        match std::fs::remove_file(self.list_file()) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(CoreError::Io(e).into()),
+            _ => Ok(()),
+        }
+    }
+
     /// The drive channels of the signed-in account. Read-only.
     pub fn discover(&self, cancel: &Cancellation) -> Result<Vec<FoundDrive>> {
         let listed = self.drives()?;

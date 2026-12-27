@@ -97,6 +97,8 @@ private class FakeRegistry(val drive: FakeDrive) : DriveRegistry(NoHandle) {
 
     override fun drives() = records.toList()
 
+    override fun forget() = records.clear()
+
     override fun discover(cancel: Cancellation) = emptyList<FoundDrive>()
 
     var synced = SyncState.UP_TO_DATE
@@ -238,6 +240,20 @@ class RealAccountTest {
         val queued = listOf(Upload(1, "a", null, 10, 0))
         assertEquals(1, AppState(demo = true, uploads = queued).lostBySigningOut)
         assertEquals(0, AppState(uploads = queued).lostBySigningOut)
+    }
+
+    @Test
+    fun theNextAccountDoesNotSeeThePreviousDrives() {
+        onTheDrive()
+        model.signOut()
+        assertEquals(emptyList<DriveRecord>(), registry.records)
+
+        // Nor after Telegram ended the session by itself.
+        registry.records += DriveRecord("old", "Theirs", 9L, 9L, false)
+        login.stored = LoginState.LoggedOut
+        model.sendCode("11 91234-5678", "+55")
+
+        assertEquals(emptyList<DriveRecord>(), registry.records)
     }
 
     @Test

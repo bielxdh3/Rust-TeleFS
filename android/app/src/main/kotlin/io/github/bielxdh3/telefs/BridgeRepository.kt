@@ -161,6 +161,8 @@ class BridgeRepository(
         return Cancellation().use { registry.sync(id, it) } == SyncState.READ_ONLY
     }
 
+    override fun forget() = registry.forget()
+
     override fun close() {
         openId = null
         open = null

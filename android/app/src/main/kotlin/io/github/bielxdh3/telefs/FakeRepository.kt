@@ -46,6 +46,9 @@ interface Repository {
      */
     fun sync(): Boolean = false
 
+    /** Another account may be signing in: the drives listed on the phone are not its own. */
+    fun forget() = Unit
+
     /** Signing out: forget the open drive. */
     fun close() = Unit
 }

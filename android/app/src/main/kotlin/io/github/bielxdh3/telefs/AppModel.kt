@@ -329,9 +329,11 @@ class AppModel(
             phone.isBlank() -> fail(SignInError.PhoneEmpty)
             digits !in 8..15 -> fail(SignInError.PhoneInvalid)
             login == null -> show(Screen.Code)
-            else -> telegram({ login, cancel -> login.requestCode(prefix + phone.filter(Char::isDigit), cancel) }) {
-                show(Screen.Code)
-            }
+            else -> telegram({ login, cancel ->
+                // A sign-in from nothing, also after Telegram ended the old session by itself.
+                repository.forget()
+                login.requestCode(prefix + phone.filter(Char::isDigit), cancel)
+            }) { show(Screen.Code) }
         }
     }
 
@@ -726,6 +728,8 @@ class AppModel(
         if (login == null) return cancelJobs { true }
         // What is queued stays on the phone for the next sign-in: cancelling would delete the files.
         repository.close()
+        // A list that cannot be removed now is removed before the next sign-in.
+        runCatching { repository.forget() }
         onUploadAction(false)
         scope.launch { attempt { Cancellation().use { login.logOut(it) } } }
     }
