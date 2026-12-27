@@ -8,6 +8,8 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.content.pm.ServiceInfo
 import android.os.Looper
 import io.github.bielxdh3.telefs.MainActivity
@@ -27,6 +29,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowNetworkCapabilities
 import uniffi.telefs_android_bridge.UploadState
 
 private const val PROGRESS = 1
@@ -42,12 +45,21 @@ class UploadServiceTest {
     private val executor = FakeUploadExecutor(step = 10) { delay(it) }
     private lateinit var previous: UploadExecutor
 
+    /** Robolectric's own network counts as mobile data, which uploads wait out by default. */
+    private fun onWifi() {
+        val connectivity = app.getSystemService(ConnectivityManager::class.java)
+        val capabilities = ShadowNetworkCapabilities.newInstance()
+        shadowOf(capabilities).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+        shadowOf(connectivity).setNetworkCapabilities(connectivity.activeNetwork, capabilities)
+    }
+
     @Before
     fun replaceTheHost() {
         previous = UploadHost.executor
         UploadHost.executor = executor
         UploadHost.offline = false
         UploadHost.io = Dispatchers.Main
+        onWifi()
     }
 
     @After

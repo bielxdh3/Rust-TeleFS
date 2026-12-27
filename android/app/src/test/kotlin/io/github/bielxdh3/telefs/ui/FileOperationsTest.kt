@@ -42,8 +42,15 @@ class FileOperationsTest {
         rule.setContent { TeleFsTheme(false) { content(state) } }
     }
 
-    private fun type(value: String) =
+    private fun step() = rule.mainClock.advanceTimeBy(1_000)
+
+    /** A focused text field keeps the screen busy for good: the clock is stepped by hand. */
+    private fun type(value: String) {
+        rule.mainClock.autoAdvance = false
+        step()
         rule.onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextReplacement(value)
+        step()
+    }
 
     private fun names() = model.state.entries.map { it.name }
 
@@ -54,7 +61,7 @@ class FileOperationsTest {
         rule.onNodeWithContentDescription("New folder").performClick()
         type("Fotos")
         rule.onNodeWithText("Create").performClick()
-        rule.waitForIdle()
+        step()
 
         assertTrue(names().toString(), "Fotos (2)" in names())
     }
@@ -67,7 +74,7 @@ class FileOperationsTest {
         rule.onNodeWithContentDescription("Rename").performClick()
         type("praia.jpg")
         rule.onNodeWithText("Save").performClick()
-        rule.waitForIdle()
+        step()
 
         assertTrue("praia.jpg" in names())
         assertFalse("IMG_2041.jpg" in names())

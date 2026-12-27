@@ -46,6 +46,7 @@ class PhoneRulesTest {
         UploadHost.io = Dispatchers.Main
         // Left on by whichever test simulated no connection last.
         UploadHost.offline = false
+        network(metered = false)
         executor.add("a.mp4", 10_000)
     }
 

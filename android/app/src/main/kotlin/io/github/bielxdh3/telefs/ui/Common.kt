@@ -177,7 +177,13 @@ fun NameDialog(title: String, initial: String, action: String, onDone: (String) 
         shape = RoundedCornerShape(16.dp),
         title = { Text(title) },
         text = {
-            TextField(name, { name = it }, label = { Text(stringResource(R.string.name_label)) }, singleLine = true)
+            TextField(
+                name,
+                { name = it },
+                Modifier.fillMaxWidth(),
+                label = { Text(stringResource(R.string.name_label)) },
+                singleLine = true,
+            )
         },
         confirmButton = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
