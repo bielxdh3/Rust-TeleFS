@@ -1,5 +1,11 @@
 package io.github.bielxdh3.telefs.ui
 
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedButton
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.compose.rememberLauncherForActivityResult
+import android.provider.DocumentsContract
+import android.content.Intent
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
@@ -41,6 +47,7 @@ import androidx.compose.ui.platform.LocalContext
 import io.github.bielxdh3.telefs.AppLock
 import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
+import io.github.bielxdh3.telefs.BackupFolder
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
 import io.github.bielxdh3.telefs.TeleFsDocumentsProvider
@@ -95,6 +102,16 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
         Section(stringResource(R.string.tab_uploads))
         PrefRow(prefs, MainActivity.MOBILE_DATA, false, R.string.mobile_data)
         PrefRow(prefs, MainActivity.HIDE_NAME, true, R.string.hide_name)
+        if (!state.demo) {
+            val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+                if (tree == null) return@rememberLauncherForActivityResult
+                // Kept past a restart, or the folder could not be read then.
+                activity.contentResolver.takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                val name = DocumentsContract.getTreeDocumentId(tree).substringAfterLast(':').substringAfterLast('/')
+                model.addBackupFolder(tree.toString(), name.ifBlank { "Phone" })
+            }
+            BackupSection(state.backupFolders, { picker.launch(null) }, model::removeBackupFolder)
+        }
         Section(stringResource(R.string.security))
         AppLockRow(lock, ask)
         LockDelayChoice(lock)
@@ -232,6 +249,50 @@ fun AccentChoice() {
     Choices(ACCENTS, accent.value) {
         accent.value = it
         context.getSharedPreferences(MainActivity.PREFS, Context.MODE_PRIVATE).edit().putString("accent", it).apply()
+    }
+}
+
+/** Off until a folder is chosen. */
+@Composable
+fun BackupSection(folders: List<BackupFolder>, onChoose: () -> Unit, onStop: (String) -> Unit) {
+    var leaving by remember { mutableStateOf<BackupFolder?>(null) }
+    Section(stringResource(R.string.backup_title))
+    Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            stringResource(if (folders.isEmpty()) R.string.backup_off else R.string.backup_text),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        for (folder in folders) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(folder.name)
+                    Text(
+                        stringResource(R.string.backup_to, folder.name),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                TextButton(onClick = { leaving = folder }) { Text(stringResource(R.string.backup_remove)) }
+            }
+        }
+        OutlinedButton(onClick = onChoose) { Text(stringResource(R.string.backup_choose)) }
+    }
+    leaving?.let { folder ->
+        AlertDialog(
+            onDismissRequest = { leaving = null },
+            title = { Text(stringResource(R.string.backup_stop_title, folder.name)) },
+            text = { Text(stringResource(R.string.backup_stop_text)) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        leaving = null
+                        onStop(folder.tree)
+                    },
+                ) { Text(stringResource(R.string.backup_stop)) }
+            },
+            dismissButton = { TextButton(onClick = { leaving = null }) { Text(stringResource(R.string.backup_keep)) } },
+        )
     }
 }
 

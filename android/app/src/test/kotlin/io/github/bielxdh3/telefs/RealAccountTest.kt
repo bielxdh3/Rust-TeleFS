@@ -1,5 +1,8 @@
 package io.github.bielxdh3.telefs
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlin.coroutines.CoroutineContext
 import io.github.bielxdh3.telefs.upload.BridgeUploadExecutor
 import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
 import java.io.ByteArrayInputStream
@@ -441,6 +444,95 @@ class RealAccountTest {
         model.start()
         model.createDrive()
         return model
+    }
+
+    /** Says whether the running code is on the copying dispatcher or on the main one. */
+    private class Mark(private val io: Boolean) : CoroutineDispatcher() {
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            val before = onIo
+            onIo = io
+            try {
+                block.run()
+            } finally {
+                onIo = before
+            }
+        }
+
+        companion object {
+            var onIo = false
+        }
+    }
+
+    /** Where each change to the list of sends in parts was made. */
+    private fun sendsTheThreadOfAPartSend(backup: Boolean): List<Boolean> {
+        val saved = mutableListOf<Boolean>()
+        val watched = object : SendStore by sends {
+            override fun save(all: List<SavedSend>) {
+                saved += Mark.onIo
+                sends.save(all)
+            }
+        }
+        val model = AppModel(
+            repository = repository,
+            executor = OpenDriveExecutor(),
+            login = login,
+            room = { 0 },
+            sends = watched,
+            backups = backups,
+            phone = phone,
+            scope = CoroutineScope(Mark(false)),
+            copies = Mark(true),
+        )
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        if (backup) {
+            backups.folders = listOf(BackupFolder(repository.openDrive!!, "content://camera", "Camera"))
+            model.backUp()
+        } else {
+            model.addFiles {
+                listOf(
+                    PickedFile("big", 100).also {
+                        it.content = { ByteArrayInputStream(ByteArray(1)) }
+                        it.descriptor = { 7 }
+                        it.source = "content://big"
+                    },
+                )
+            }
+        }
+        return saved
+    }
+
+    @Test
+    fun aPickedFileSentInPartsIsListedOnTheMainDispatcher() {
+        val saved = sendsTheThreadOfAPartSend(backup = false)
+
+        assertEquals(true, saved.isNotEmpty())
+        assertEquals(false, true in saved)
+    }
+
+    @Test
+    fun aBackedUpFileSentInPartsIsListedOnTheMainDispatcher() {
+        val saved = sendsTheThreadOfAPartSend(backup = true)
+
+        assertEquals(true, saved.isNotEmpty())
+        assertEquals(false, true in saved)
+    }
+
+    @Test
+    fun choosingAFolderBacksItUpAtOnceAndRemovingItStops() {
+        val model = backingUp()
+
+        model.addBackupFolder("content://camera", "Camera")
+        model.addBackupFolder("content://camera", "Camera")
+
+        assertEquals(listOf("Camera"), model.state.backupFolders.map { it.name })
+        assertEquals(listOf("a.jpg"), drive.files.map { it.stat().name })
+
+        model.removeBackupFolder("content://camera")
+
+        assertEquals(emptyList<BackupFolder>(), model.state.backupFolders)
+        assertEquals(emptyList<BackupFolder>(), backups.folders)
     }
 
     @Test
