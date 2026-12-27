@@ -1116,6 +1116,10 @@ pub static PT_B: &[(&str, &str)] = &[
     ),
     ("cache folder is empty", "a pasta do cache está vazia"),
     (
+        "The sync setting of this drive is damaged. Turn sync off here, then you can turn it on again.",
+        "A configuração de sincronização deste drive está danificada. Desligue a sincronização aqui; depois você pode ligá-la de novo.",
+    ),
+    (
         "Keep this drive in step with my other PCs",
         "Manter este drive em sincronia com meus outros PCs",
     ),

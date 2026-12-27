@@ -1997,7 +1997,10 @@ fn backup_page(ui: &mut egui::Ui, model: &Model, actions: &mut Vec<Action>) {
                 },
             );
             ui.add_space(theme::space::M);
-            if let Some(status) = model.sync.get(&id) {
+            if drive.sync_setting_damaged {
+                damaged_sync_section(ui, &id, actions);
+                ui.add_space(theme::space::M);
+            } else if let Some(status) = model.sync.get(&id) {
                 let checking = model.sync_unchecked.contains(&status.drive);
                 sync_section(ui, status, checking, actions);
                 ui.add_space(theme::space::M);
@@ -2203,6 +2206,27 @@ fn forget_device(ui: &mut egui::Ui, drive: &str, device: &str, actions: &mut Vec
 }
 
 /// Keeping a mounted drive in step with other PCs: the switch, then where it stands in words.
+/// The saved setting holds neither on nor off; the switch stays, because turning it off is what
+/// removes the file.
+fn damaged_sync_section(ui: &mut egui::Ui, drive: &str, actions: &mut Vec<Action>) {
+    let mut on = true;
+    if ui
+        .checkbox(&mut on, tr("Keep this drive in step with my other PCs"))
+        .changed()
+    {
+        actions.push(Action::SetDriveSync {
+            drive: drive.to_owned(),
+            enabled: false,
+        });
+    }
+    widgets::muted(
+        ui,
+        tr(
+            "The sync setting of this drive is damaged. Turn sync off here, then you can turn it on again.",
+        ),
+    );
+}
+
 fn sync_section(ui: &mut egui::Ui, status: &SyncStatus, checking: bool, actions: &mut Vec<Action>) {
     let mut on = status.on;
     if ui
