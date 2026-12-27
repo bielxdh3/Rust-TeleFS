@@ -2454,7 +2454,9 @@ impl<S: RemoteStorage> Volume<S> {
                 self.inner.queue.mark_unverified(id)?;
                 return Ok(UploadOutcome::Cancelled);
             }
-            if self.held_for_writer(id)? {
+            // mid split write the upload still runs, as the writer may need its RAM; it publishes
+            // nothing while `partial_write` is set
+            if !st.partial_write && self.held_for_writer(id)? {
                 return Ok(UploadOutcome::Cancelled);
             }
             match self.inner.catalog.get(id) {
