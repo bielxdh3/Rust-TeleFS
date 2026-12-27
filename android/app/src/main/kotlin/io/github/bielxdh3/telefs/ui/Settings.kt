@@ -42,6 +42,7 @@ import io.github.bielxdh3.telefs.AppModel
 import io.github.bielxdh3.telefs.AppState
 import io.github.bielxdh3.telefs.MainActivity
 import io.github.bielxdh3.telefs.R
+import io.github.bielxdh3.telefs.TeleFsDocumentsProvider
 
 @Composable
 fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (String) -> Unit, lock: AppLock, ask: Ask) {
@@ -94,6 +95,12 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
         PrefRow(prefs, MainActivity.HIDE_NAME, true, R.string.hide_name)
         Section(stringResource(R.string.security))
         AppLockRow(lock, ask)
+        // With the lock on the drives stay in the system's picker unless hidden here.
+        if (!state.demo && lock.enabled) {
+            PrefRow(prefs, MainActivity.HIDE_DRIVE, false, R.string.hide_drive) {
+                TeleFsDocumentsProvider.changed(activity)
+            }
+        }
         if (!state.demo) {
             Row(
                 Modifier.fillMaxWidth()
@@ -170,13 +177,14 @@ private fun SignOutDialog(model: AppModel, lost: Int) {
 }
 
 @Composable
-private fun PrefRow(prefs: SharedPreferences, key: String, default: Boolean, label: Int) {
+private fun PrefRow(prefs: SharedPreferences, key: String, default: Boolean, label: Int, changed: () -> Unit = {}) {
     var on by remember { mutableStateOf(prefs.getBoolean(key, default)) }
     Row(
         Modifier.fillMaxWidth()
             .toggleable(on, role = Role.Switch) {
                 on = it
                 prefs.edit().putBoolean(key, it).apply()
+                changed()
             }
             .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,

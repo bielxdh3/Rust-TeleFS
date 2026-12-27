@@ -6,6 +6,7 @@ import java.io.ByteArrayInputStream
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
 import uniffi.telefs_android_bridge.AndroidSecretStore
 import uniffi.telefs_android_bridge.BridgeException
@@ -91,6 +92,8 @@ private class FakeDrive : RemoteDrive(NoHandle) {
 
     override fun createFile(parent: ULong, name: String): OpenFile =
         FakeFile(node(parent, name, NodeKind.FILE)).also { files += it }
+
+    override fun open(id: ULong): OpenFile = FakeFile(nodes.getValue(id))
 
     var queued = emptyList<Queued>()
     val resolved = mutableListOf<Pair<ULong, Boolean>>()
@@ -293,6 +296,42 @@ class RealAccountTest {
 
         assertEquals(Screen.DrivePassword, restarted().state.screen)
         assertEquals(emptyMap<String, ByteArray>(), secrets.entries)
+    }
+
+    private var hidden = false
+    private val documents = DriveDocuments(registry, NoKeys, passwords) { hidden }
+
+    @Test
+    fun otherAppsListAndOpenWhatIsOnTheDrive() {
+        onTheDrive()
+        val folder = drive.mkdir(1uL, "Fotos")
+        val file = drive.createFile(folder.id, "a.jpg").stat()
+
+        val root = documents.roots().single()
+        assertEquals("new/1", root.id)
+        assertEquals("TeleFS", documents.document(root.id).name)
+        val listed = documents.children(root.id).single()
+        assertEquals("Fotos" to true, listed.name to listed.folder)
+        assertEquals("a.jpg", documents.children(listed.id).single().name)
+        assertEquals(true, documents.isChild(listed.id, "new/${file.id}"))
+        assertEquals(false, documents.isChild("new/${file.id}", listed.id))
+        assertEquals("a.jpg", documents.open("new/${file.id}").stat().name)
+    }
+
+    @Test
+    fun aHiddenOrSignedOutDriveCannotBeListedOrOpened() {
+        onTheDrive()
+        val id = "new/${drive.createFile(1uL, "a.jpg").stat().id}"
+        assertEquals(1, documents.roots().size)
+
+        hidden = true
+        assertEquals(emptyList<Document>(), documents.roots())
+        assertThrows(java.io.FileNotFoundException::class.java) { documents.open(id) }
+        assertThrows(java.io.FileNotFoundException::class.java) { documents.children("new/1") }
+
+        hidden = false
+        model.signOut()
+        assertThrows(java.io.FileNotFoundException::class.java) { documents.open(id) }
     }
 
     @Test

@@ -18,12 +18,15 @@ object Backend {
         private set
     var repository: BridgeRepository? = null
         private set
+    var documents: DriveDocuments? = null
+        private set
     private var tried = false
 
     /**
      * Sets the app up over Telegram. A build without the project's API keys stays the
      * demonstration, and says so on screen.
      */
+    @Synchronized
     fun connect(context: Context) {
         if (tried) return
         tried = true
@@ -52,8 +55,14 @@ object Backend {
             { prefs.getBoolean(MainActivity.ASK_PASSWORD, true) },
             { prefs.edit().putBoolean(MainActivity.ASK_PASSWORD, it).apply() },
         )
-        drives = BridgeRepository(backend.drives(), DriveKeys(File(private, "keys")), passwords) { drive ->
+        val registry = backend.drives()
+        val keys = DriveKeys(File(private, "keys"))
+        documents = DriveDocuments(registry, keys, passwords) {
+            prefs.getBoolean(MainActivity.APP_LOCK, false) && prefs.getBoolean(MainActivity.HIDE_DRIVE, false)
+        }
+        drives = BridgeRepository(registry, keys, passwords) { drive ->
             executor.drive = drive?.let(::BridgeUploadExecutor)
+            TeleFsDocumentsProvider.changed(app)
         }
         ExportHost.exporter = FileExporter { id, dest -> drives.export(id, dest) }
         login = backend.login()
