@@ -363,6 +363,7 @@ mod tests {
         assert_eq!(f.load(), UiPrefs::first_run());
         assert!(!f.load().setup_done);
         let p = UiPrefs {
+            accent: AccentChoice::Green,
             theme: ThemeChoice::Dark,
             zoom: 1.25,
             close_to_tray: false,
