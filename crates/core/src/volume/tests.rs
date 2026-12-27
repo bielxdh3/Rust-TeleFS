@@ -1156,16 +1156,18 @@ async fn a_ram_release_retries_the_scan_if_a_new_dirty_file_takes_the_space() {
     assert_eq!(v.read(target, 0, 5).await.unwrap(), b"retry");
 }
 
-/// Settings offer up to 4096 MB of RAM buffer (default 1024 MB); the volume must honor that
-/// range instead of silently capping it lower.
+/// Settings offer any RAM buffer up to the PC's memory, at most 65535 MB (default 1024 MB); the
+/// volume must honor that range instead of silently capping it lower.
 #[tokio::test(flavor = "multi_thread")]
-async fn ram_staging_limit_honors_up_to_4096_mib_and_defaults_to_1024_mib() {
+async fn ram_staging_limit_honors_up_to_65535_mib_and_defaults_to_1024_mib() {
     for (requested, effective) in [
         (None, 1024u64 << 20),
         (Some(512u64 << 20), 512 << 20),
         (Some(1024u64 << 20), 1024 << 20),
         (Some(4096u64 << 20), 4096 << 20),
-        (Some(8192u64 << 20), 4096 << 20),
+        (Some(8192u64 << 20), 8192 << 20),
+        (Some(65_535u64 << 20), 65_535 << 20),
+        (Some(70_000u64 << 20), 65_535 << 20),
     ] {
         let mut fx = queue_fx(2048);
         fx.cfg.memory_staging = true;
