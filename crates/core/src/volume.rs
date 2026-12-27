@@ -3222,6 +3222,24 @@ pub fn try_holds_a_catalog(root: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// The name this PC syncs as, from the catalog stored in `root`, while the volume is not open.
+/// `None` without one, and for a catalog from a backup that has not joined sync yet: the name
+/// in it is the PC's that saved it.
+pub fn sync_owner(root: &Path) -> Result<Option<String>> {
+    if !try_holds_a_catalog(root)? {
+        return Ok(None);
+    }
+    Db::open(&root.join("catalog.db"))?.with(|c| {
+        Ok(c.query_row(
+            "SELECT value FROM meta_text WHERE key = 'sync_device'
+             AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'sync_join_node_floor')",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?)
+    })
+}
+
 /// Does the volume stored in `root` still hold data that is not confirmed remotely: an upload
 /// job that has not finished (queued, failed or unverified) or dirty cache data? Reads the
 /// catalog only, so it works while the volume is not open. No catalog means nothing pending.
