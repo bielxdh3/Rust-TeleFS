@@ -148,10 +148,18 @@ impl<S: RemoteStorage> Volume<S> {
         let Some(node) = self.inner.queue.claim_next()? else {
             return Ok(None);
         };
-        if self.bundles(node)? {
-            return self.upload_bundle(node, token).await.map(Some);
-        }
-        Ok(Some(vec![self.upload_claimed(node, token).await?]))
+        let mut claim = Claim {
+            vol: self.clone(),
+            node,
+            settled: false,
+        };
+        let reports = if self.bundles(node)? {
+            self.upload_bundle(node, token).await?
+        } else {
+            vec![self.upload_claimed(node, token).await?]
+        };
+        claim.settled = true;
+        Ok(Some(reports))
     }
 
     pub(super) fn bundles(&self, id: NodeId) -> Result<bool> {
