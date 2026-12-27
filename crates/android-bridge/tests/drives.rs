@@ -1032,7 +1032,7 @@ fn a_file_that_fits_in_half_the_free_space_fits_in_the_upload_buffer() {
     let dir = tempfile::tempdir().unwrap();
     let registry = registry(dir.path(), &Arc::new(FakeTransport::new()));
     // The test's device has 16 GiB free.
-    let limit = registry.volume_config().staging_limit.unwrap();
+    let limit = registry.drive_config().staging_limit.unwrap();
     assert!(limit >= (16 << 30) / 2, "{limit}");
 }
 

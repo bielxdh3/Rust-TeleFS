@@ -330,7 +330,13 @@ impl<T: Transport> Registry<T> {
         // The upload buffer is on the disk, within the same limit: Android can kill the process
         // at any time, and what was only in RAM would be lost.
         config.memory_staging = false;
-        // A file is copied whole when it takes at most half of what is free.
+        config
+    }
+
+    /// What a drive's volume opens with: the app copies a file whole when it takes at most half
+    /// of what is free, so its upload buffer holds that much.
+    pub fn drive_config(&self) -> VolumeConfig {
+        let mut config = self.volume_config();
         config.staging_limit = config.staging_limit.max(Some(self.free_bytes / 2));
         config
     }
@@ -375,7 +381,7 @@ impl<T: Transport> Registry<T> {
         } else {
             None
         };
-        let config = self.volume_config();
+        let config = self.drive_config();
         let storage = self.storage(channel, &config);
         let folder = self.dir.join("drives").join(&record.id);
         let root = folder.join("vol");

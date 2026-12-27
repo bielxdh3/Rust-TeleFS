@@ -55,7 +55,8 @@ class DriveDocuments(
         if (drive != other) return false
         return found(child) {
             val remote = remote(drive)
-            generateSequence(remote.stat(node).parent) { remote.stat(it).parent }.any { it == top }
+            generateSequence(remote.stat(node).parent) { if (it == ROOT) null else remote.stat(it).parent }
+                .any { it == top }
         }
     }
 
