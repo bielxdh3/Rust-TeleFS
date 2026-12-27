@@ -62,8 +62,8 @@ fn run(on_opengl: bool) -> Result<(), Box<dyn std::error::Error>> {
                     )
                 })?;
                 // fails the installer's read instead of handing it another size to save
-                prefs.try_load()?;
-                std::fs::write(&args[1], prefs.load().write_buffer_mb.to_string())?;
+                let prefs = prefs.try_load()?;
+                std::fs::write(&args[1], prefs.write_buffer_mb.to_string())?;
                 return Ok(());
             }
             "--get-effective-write-buffer-mb" => {
