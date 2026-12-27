@@ -185,4 +185,5 @@
     <string name="error_code_expired">O código expirou. Volte e peça um novo.</string>
     <string name="error_too_many">Muitas tentativas. Aguarde um pouco e tente de novo.</string>
     <string name="error_sign_in">O Telegram não aceitou. Tente de novo.</string>
+    <string name="drive_read_only">Somente leitura. Ative a sincronização deste drive no PC para alterá-lo pelo celular.</string>
 </resources>

@@ -258,6 +258,7 @@ fun FilesScreen(model: AppModel, state: AppState, lists: SaveableStateHolder = r
     }
     val search: @Composable () -> Unit = {
         OfflineBanner(state.offline)
+        if (state.readOnly) Text(stringResource(R.string.drive_read_only), Modifier.padding(horizontal = 16.dp))
         if (!emptyFolder) TextField(
             state.query,
             model::search,
