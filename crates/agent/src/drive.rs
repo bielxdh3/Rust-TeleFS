@@ -203,6 +203,37 @@ impl Default for UiWriteSettings {
     }
 }
 
+/// Whether the app speaks Portuguese: the language saved by the window or, when it follows
+/// Windows, the Windows display language.
+pub fn is_portuguese(ui_settings: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Language {
+        language: Option<String>,
+    }
+    let saved = [
+        ui_settings.to_path_buf(),
+        ui_settings.with_extension("json.bak"),
+    ]
+    .iter()
+    .find_map(|file| serde_json::from_slice::<Language>(&std::fs::read(file).ok()?).ok())
+    .and_then(|settings| settings.language);
+    match saved {
+        Some(code) => code.eq_ignore_ascii_case("pt-BR"),
+        None => windows_is_portuguese(),
+    }
+}
+
+fn windows_is_portuguese() -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: takes no arguments and only returns a language id
+        let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
+        id & 0x3ff == 0x16
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// The UI settings file is the persistent source for the global write mode.
 pub fn load_write_settings(path: &Path) -> Result<WriteSettings, String> {
     load_write_settings_for(path, machine_cap_mb())

@@ -6,8 +6,9 @@
 use crate::config::Paths;
 use crate::distribution;
 use crate::drive::{
-    DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes, load_drives,
-    load_write_settings, local_data_dirs, new_drive_id, save_drives, volume_config,
+    DriveRecord, FileKeyStore, WriteSettings, apply_write_settings, cache_dirty_bytes,
+    is_portuguese, load_drives, load_write_settings, local_data_dirs, new_drive_id, save_drives,
+    volume_config,
 };
 use crate::logging;
 use crate::mounter::{MountHandle, Mounter};
@@ -223,9 +224,33 @@ fn safe_remote_file_name(name: &str, id: i64) -> String {
     safe
 }
 
-fn imported_chat_root(chat: &ImportedChatInfo) -> String {
+/// The folder of imported chats: in Portuguese and in English.
+const IMPORT_FOLDERS: [&str; 2] = ["Canais", "Channels"];
+
+/// The folder of imported chats on this drive: the one it already has, whatever the language is
+/// now; a drive without one gets the name in the app's language.
+fn imported_folder<S: telefs_core::storage::RemoteStorage>(
+    volume: &Volume<S>,
+    ui_settings: &Path,
+) -> &'static str {
+    IMPORT_FOLDERS
+        .into_iter()
+        .find(|folder| {
+            volume
+                .stat(&format!("/{folder}"))
+                .is_ok_and(|node| node.kind == telefs_core::catalog::NodeKind::Dir)
+        })
+        .unwrap_or_else(|| IMPORT_FOLDERS[usize::from(!is_portuguese(ui_settings))])
+}
+
+/// Every place the folder of `chat` may be on a drive.
+fn imported_chat_roots(chat: &ImportedChatInfo) -> [String; 2] {
+    IMPORT_FOLDERS.map(|folder| imported_chat_root(folder, chat))
+}
+
+fn imported_chat_root(folder: &str, chat: &ImportedChatInfo) -> String {
     format!(
-        "/Canais/{} ({})",
+        "/{folder}/{} ({})",
         safe_remote_file_name(&chat.title, chat.id),
         chat.id
     )
@@ -2644,17 +2669,19 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
 
     async fn remove_imported_chat(&self, chat_id: i64) -> Result<ResponseBody, ErrorBody> {
         let not_imported = || err(ErrorCode::NotFound, "this chat is not imported");
-        let root = lock(&self.imported_chats)
+        let roots = lock(&self.imported_chats)
             .get(&chat_id)
-            .map(imported_chat_root)
+            .map(imported_chat_roots)
             .ok_or_else(not_imported)?;
         let drives: Vec<_> = lock(&self.drives).values().cloned().collect();
         // Intent first, then the folders, and the registry last: whatever fails, the chat is
         // still listed and can be removed again, and no folder is left without its cleanup.
         for drive in &drives {
             let mut record = lock(&drive.rec);
-            if !record.pending_remote_view_removals.contains(&root) {
-                record.pending_remote_view_removals.push(root.clone());
+            for root in &roots {
+                if !record.pending_remote_view_removals.contains(root) {
+                    record.pending_remote_view_removals.push(root.clone());
+                }
             }
         }
         self.save()?;
@@ -2668,9 +2695,9 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         let mut removed = Vec::new();
         for (drive, (run, _)) in drives.iter().zip(&held) {
             if let Some(volume) = &run.volume {
-                volume
-                    .remove_readonly_remote_tree(&root)
-                    .map_err(core_err)?;
+                for root in &roots {
+                    volume.remove_readonly_remote_tree(root).map_err(core_err)?;
+                }
                 removed.push(drive);
             }
         }
@@ -2687,7 +2714,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
         for drive in removed {
             lock(&drive.rec)
                 .pending_remote_view_removals
-                .retain(|pending| pending != &root);
+                .retain(|pending| !roots.contains(pending));
         }
         drop(held);
         // The removal is recorded now: an intent that stays behind is only redone at mount.
@@ -3495,7 +3522,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
             // a chat still listed had its removal stopped half way: its folder stays
             let listed: HashSet<_> = lock(&self.imported_chats)
                 .values()
-                .map(imported_chat_root)
+                .flat_map(imported_chat_roots)
                 .collect();
             let due: Vec<_> = rec
                 .pending_remote_view_removals
@@ -3834,6 +3861,7 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                 self.events.clone(),
                 id.to_owned(),
             );
+            let ui_settings = self.paths.ui_settings_file();
             tokio::spawn(async move {
                 let mut synced_titles = HashMap::<(u64, i64), String>::new();
                 loop {
@@ -3865,7 +3893,10 @@ impl<T: Transport, M: Mounter<TelegramStorage<T>>> Agent<T, M> {
                                 if lock(&chats).contains_key(&chat.id)
                                     && let Err(error) = apply_remote_tree(
                                         &vol,
-                                        &imported_chat_root(&chat),
+                                        &imported_chat_root(
+                                            imported_folder(&vol, &ui_settings),
+                                            &chat,
+                                        ),
                                         &tree.0,
                                         &tree.1,
                                     )
