@@ -195,4 +195,5 @@
     <string name="hide_drive">Hide the drive from other apps while the app lock is on</string>
     <string name="send_stopped">Sending stopped. Try again: what was sent is kept.</string>
     <string name="resume_on_add">Resume paused uploads when I add new files</string>
+    <string name="other_country">Another country? Type + and its code before the number.</string>
 </resources>

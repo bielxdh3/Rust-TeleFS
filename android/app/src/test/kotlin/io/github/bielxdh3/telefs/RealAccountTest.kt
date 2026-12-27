@@ -222,6 +222,16 @@ class RealAccountTest {
     }
 
     @Test
+    fun aNumberTypedWithItsCountryCodeIsSentAsTyped() {
+        model.start()
+        model.sendCode("+49 30 1234567", "+55")
+        model.back()
+        model.sendCode("00 81 90 1234 5678", "+55")
+
+        assertEquals(listOf("code to +49301234567", "code to +819012345678"), login.calls)
+    }
+
+    @Test
     fun aPhoneCodeAndPasswordSignInWithTelegram() {
         model.start()
         assertEquals(Screen.Phone, state.screen)

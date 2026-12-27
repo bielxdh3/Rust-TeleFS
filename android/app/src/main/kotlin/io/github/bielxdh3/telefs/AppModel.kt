@@ -452,7 +452,11 @@ class AppModel(
 
     /** [phone] is what was typed, after the country's [prefix]. */
     fun sendCode(phone: String, prefix: String = "") {
-        val digits = phone.count { it.isDigit() }
+        // As on the PC: "+" or "00" mark a number that brings its own country code.
+        val typed = phone.trim()
+        val own = typed.startsWith("+") || typed.startsWith("00")
+        val number = typed.filter(Char::isDigit).let { if (typed.startsWith("00")) it.drop(2) else it }
+        val digits = number.length
         when {
             phone.isBlank() -> fail(SignInError.PhoneEmpty)
             digits !in 8..15 -> fail(SignInError.PhoneInvalid)
@@ -460,7 +464,7 @@ class AppModel(
             else -> telegram({ login, cancel ->
                 // A sign-in from nothing, also after Telegram ended the old session by itself.
                 repository.forget()
-                login.requestCode(prefix + phone.filter(Char::isDigit), cancel)
+                login.requestCode((if (own) "+" else prefix) + number, cancel)
             }) { show(Screen.Code) }
         }
     }
