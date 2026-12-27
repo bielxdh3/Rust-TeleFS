@@ -1137,11 +1137,14 @@ impl<S: RemoteStorage> Volume<S> {
     /// A queued job whose file a handle is now rewriting is not to be sent: it goes back to
     /// `staged`, and that writer's close or flush queues it again. Call with the node guard held.
     fn held_for_writer(&self, id: NodeId) -> Result<bool> {
-        // a write that failed before changing anything marks its handle, but not the file
-        let busy = self.inner.cache.open_write(id)?
-            && lock(&self.inner.handles)
-                .values()
-                .any(|open| open.node == id && open.wrote && !open.flushed);
+        let mut busy = lock(&self.inner.handles)
+            .values()
+            .any(|open| open.node == id && open.wrote && !open.flushed);
+        // a lost cache file is not held back: the upload has to report the damage
+        if busy && self.inner.cache.entry(id)?.is_some_and(|e| !e.volatile) {
+            let read = self.inner.cache.open_read(id);
+            busy = !matches!(read, Err(CoreError::Integrity(_)));
+        }
         if busy {
             self.inner.queue.unclaim(id)?;
         }
