@@ -1132,9 +1132,13 @@ impl<S: RemoteStorage> Volume<S> {
     }
 
     fn queue_closed(&self, id: NodeId) -> Result<()> {
+        // no write can begin between this check and the promotion
+        let guard = self.guard(id);
+        let _lock = lock(&guard);
         if self.being_written(id, None) {
             return Ok(()); // its writer queues it when done
         }
+        self.hook("close.checked");
         match self.inner.catalog.get(id) {
             Ok(n) if n.kind == NodeKind::File => match self.inner.cache.entry(id) {
                 Ok(Some(entry)) if entry.dirty => self.inner.queue.promote(id),
@@ -1230,11 +1234,11 @@ impl<S: RemoteStorage> Volume<S> {
         }
         if let Some(entry) = self.inner.cache.entry(id)?.filter(|e| e.dirty) {
             let guard = self.guard(id);
-            // another handle's unfinished changes must not go out with this flush
-            let held = self.being_written(id, Some(h));
+            // another handle's unfinished changes must not go out with this flush: asked under
+            // the guard at each promotion, as one may begin at any time before
             if entry.volatile {
                 let _lock = lock(&guard);
-                if !held {
+                if !self.being_written(id, Some(h)) {
                     self.inner.queue.promote(id)?;
                 }
                 return Err(std::io::Error::other(
@@ -1244,8 +1248,10 @@ impl<S: RemoteStorage> Volume<S> {
             }
             let epoch = lock(&guard).epoch;
             self.inner.cache.fsync(id)?;
+            self.hook("flush.fsynced");
             // data written while we were fsyncing is not covered: leave its flag alone
             let mut st = lock(&guard);
+            let held = self.being_written(id, Some(h));
             if st.epoch == epoch {
                 if held {
                     self.inner.cache.mark_synced(id)?;
