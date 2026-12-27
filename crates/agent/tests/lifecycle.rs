@@ -11,7 +11,7 @@ use telefs_agent::mounter::{MountHandle, Mounter};
 use telefs_agent::{Agent, AgentDeps, Timings};
 use telefs_core::crypto::{KdfParams, create_key};
 use telefs_core::storage::MemoryStorage;
-use telefs_core::volume::{Volume, VolumeConfig};
+use telefs_core::volume::{ImportOptions, Volume, VolumeConfig};
 use telefs_ipc::conn::{Client, ClientError, Handler, serve_connection};
 use telefs_ipc::protocol::*;
 use telefs_telegram::error::TgError;
@@ -10181,4 +10181,84 @@ async fn turning_sync_off_removes_a_damaged_setting() {
     assert!(!file.exists());
     mount(&fx.agent, &drive.id).await;
     fx.agent.shutdown().await;
+}
+
+/// Regression: repairing a damaged sync setting removed this PC's name with it. Turning sync on
+/// again made a new one, so the PC's own catalog was joined like another PC's: what was not yet
+/// published was dropped, and its deletions were never sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_sync_on_after_the_repair_keeps_this_pcs_own_changes() {
+    async fn set(agent: &Ag, drive: &str, enabled: bool) {
+        ok(
+            agent,
+            RequestBody::SetDriveSync {
+                drive: drive.into(),
+                enabled,
+            },
+        )
+        .await;
+    }
+
+    let first = fixture(fast(), true).await;
+    let original = add(&first.agent, "shared", "X:").await;
+    mount(&first.agent, &original.id).await;
+    set(&first.agent, &original.id, true).await;
+    let a = first.mounter.mounted.lock().unwrap()[0].1.clone();
+    write_file(&a, "/published.txt", b"from a").await;
+    eventually("A to publish its file", || async {
+        a.sync_pending().unwrap().is_empty() && a.stat("/published.txt").unwrap().version > 0
+    })
+    .await;
+    let answer = ok(
+        &first.agent,
+        RequestBody::SnapshotNow {
+            drive: original.id.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(answer, ResponseBody::Snapshot(_)), "{answer:?}");
+    let channel =
+        telefs_agent::drive::load_drives(&first.paths.drives_file()).unwrap()[0].channel_id;
+
+    let other_pc = tempfile::tempdir().unwrap();
+    let paths = Paths::new(other_pc.path().join("agent"));
+    let (second, mounter) = build(&paths, &first.transport, fast());
+    second.start().await;
+    let adopted = match ok(
+        &second,
+        RequestBody::AddDrive(AddDrive {
+            name: "shared".into(),
+            channel: Some(channel),
+            options: opts("Y:"),
+        }),
+    )
+    .await
+    {
+        ResponseBody::Drive(d) => d,
+        other => panic!("{other:?}"),
+    };
+    mount(&second, &adopted.id).await;
+    set(&second, &adopted.id, true).await;
+    let b = mounter.mounted.lock().unwrap()[0].1.clone();
+    assert!(b.stat("/published.txt").is_ok());
+
+    std::fs::write(first.paths.drive_dir(&original.id).join("sync"), b"on").unwrap();
+    set(&first.agent, &original.id, false).await;
+    let source = other_pc.path().join("imported.bin");
+    std::fs::write(&source, b"imported").unwrap();
+    a.import_file(&source, "/imported.bin", &ImportOptions::default())
+        .await
+        .unwrap();
+    a.delete("/published.txt").unwrap();
+
+    let mut events = first.agent.subscribe();
+    set(&first.agent, &original.id, true).await;
+    next_sync(&mut events, |s| s.on && s.remote_check_succeeded).await;
+    assert!(a.stat("/imported.bin").is_ok(), "the import was dropped");
+    eventually("the deletion on the other PC", || async {
+        b.stat("/published.txt").is_err()
+    })
+    .await;
+    second.shutdown().await;
+    first.agent.shutdown().await;
 }
