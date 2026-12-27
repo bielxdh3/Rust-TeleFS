@@ -549,3 +549,22 @@ async fn a_cancel_ends_an_export_into_a_pipe_nobody_reads() {
     reader.read_to_end(&mut held).unwrap();
     assert!(held.len() < 1 << 19, "{}", held.len());
 }
+
+#[tokio::test]
+async fn an_export_removes_only_the_dead_copies_it_can_prove_are_its_own() {
+    let fx = fx();
+    let id = fx.put("a", b"content").await;
+    let out = fx.out();
+    // Someone else's file, and a copy another process is still writing.
+    std::fs::write(out.join(".telefs-notes.part"), b"keep").unwrap();
+    std::fs::write(out.join(".telefs-999-4.part"), b"half").unwrap();
+    let writer = std::fs::File::open(out.join(".telefs-999-4.part")).unwrap();
+    writer.lock().unwrap();
+    fx.drive
+        .export_path(id, &out.join("copy"), quiet(), &Cancellation::new())
+        .await
+        .unwrap();
+    let mut left = files_in(&out);
+    left.sort();
+    assert_eq!(left, [".telefs-999-4.part", ".telefs-notes.part", "copy"]);
+}
