@@ -174,6 +174,28 @@ private class FakeSecrets : AndroidSecretStore {
     }
 }
 
+private class FakeBackups : BackupStore {
+    override var folders = emptyList<BackupFolder>()
+    private val kept = mutableMapOf<String, String>()
+
+    override fun sent(folder: BackupFolder, path: String) = kept[path]
+
+    override fun mark(folder: BackupFolder, path: String, stamp: String) {
+        kept[path] = stamp
+    }
+}
+
+private class FakePhone : PhoneFolders {
+    var looked = 0
+
+    override fun files(tree: String): List<PhoneFile> {
+        looked++
+        return listOf(PhoneFile("a.jpg", 1, 1, "content://camera/a.jpg"))
+    }
+
+    override fun open(source: String) = ByteArrayInputStream(ByteArray(1))
+}
+
 private class FakeSends : SendStore {
     var kept = emptyList<SavedSend>()
     val opened = mutableListOf<String>()
@@ -404,6 +426,44 @@ class RealAccountTest {
     }
 
     private val sends = FakeSends()
+    private val backups = FakeBackups()
+    private val phone = FakePhone()
+
+    private fun backingUp(): AppModel {
+        val model = AppModel(
+            repository = repository,
+            executor = OpenDriveExecutor(),
+            login = login,
+            backups = backups,
+            phone = phone,
+        )
+        login.stored = LoginState.LoggedIn
+        model.start()
+        model.createDrive()
+        return model
+    }
+
+    @Test
+    fun backupIsOffUntilAFolderIsChosen() {
+        backingUp().backUp()
+
+        assertEquals(0, phone.looked)
+        assertEquals(emptyList<String>(), drive.files.map { it.stat().name })
+    }
+
+    @Test
+    fun aChosenFolderIsBackedUpToItsOwnDriveOnly() {
+        val model = backingUp()
+        backups.folders = listOf(BackupFolder("another drive", "content://camera", "Camera"))
+        model.backUp()
+        assertEquals(0, phone.looked)
+
+        backups.folders = listOf(BackupFolder(repository.openDrive!!, "content://camera", "Camera"))
+        model.backUp()
+
+        assertEquals(listOf("a.jpg"), drive.files.map { it.stat().name })
+        assertEquals(listOf("Backup", "Camera"), model.state.entries.filter { it.isFolder }.map { it.name })
+    }
 
     private fun withSends() =
         AppModel(repository = repository, executor = OpenDriveExecutor(), login = login, room = { 0 }, sends = sends)

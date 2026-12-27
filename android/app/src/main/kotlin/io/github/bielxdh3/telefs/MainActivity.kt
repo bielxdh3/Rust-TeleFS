@@ -68,6 +68,9 @@ class AppViewModel(private val saved: SavedStateHandle) : ViewModel() {
         copies = UploadHost.io,
         room = Backend.room,
         sends = Backend.sends,
+        backups = Backend.backups,
+        phone = Backend.phone,
+        maySend = Backend.maySend,
     )
     var state by mutableStateOf(model.state)
         private set
@@ -157,7 +160,10 @@ class MainActivity : ComponentActivity() {
             viewModel.ready = it
             handOut()
         }
-        lifecycle.addObserver(LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_START) handOut() })
+        lifecycle.addObserver(LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_START) {
+            handOut()
+            viewModel.model.backUp()
+        } })
         val app = applicationContext
         viewModel.model.onShare = { file ->
             val name = viewModel.model.offeredName(file.name)

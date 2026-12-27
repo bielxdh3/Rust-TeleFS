@@ -208,6 +208,10 @@ class AppModel(
     /** The free bytes where a picked file is copied to. */
     private val room: () -> Long = { Long.MAX_VALUE },
     private val sends: SendStore = NoSends,
+    private val backups: BackupStore = NoBackups,
+    private val phone: PhoneFolders = PhoneFolders { emptyList() },
+    /** Whether the Wi-Fi and battery rules let a send in parts start now. */
+    private val maySend: () -> Boolean = { true },
 ) {
     var state = signedOut()
         private set
@@ -332,6 +336,54 @@ class AppModel(
             scope.launch { attempt { repository.discard(send.saved.parent, send.saved.name) } }
         }
         showSends()
+    }
+
+    private var backingUp = false
+
+    /** Sends what is new in the folders chosen for the open drive. Nothing chosen, nothing read. */
+    fun backUp() {
+        if (state.screen != Screen.Main || state.readOnly || login == null || backingUp) return
+        val drive = repository.openDrive ?: return
+        val folders = backups.folders.filter { it.drive == drive }
+        if (folders.isEmpty()) return
+        backingUp = true
+        val mine = session0
+        scope.launch {
+            try {
+                var queued = 0
+                for (folder in folders) {
+                    // Signed out or on another drive: what is listed now is not this folder's.
+                    if (session0 !== mine || repository.openDrive != drive) break
+                    val done = attempt { Backup(phone, backups).run(folder, backupDrive(drive)) }
+                    queued += done.getOrDefault(0)
+                }
+                if (queued > 0 && session0 === mine) {
+                    change()
+                    queue()
+                    onUploadAction(true)
+                }
+            } finally {
+                backingUp = false
+            }
+        }
+    }
+
+    private fun backupDrive(drive: String) = object : BackupDrive {
+        private val into = repository.destination()
+
+        override val entries get() = repository.entries
+
+        override fun createFolder(parent: Int?, name: String) = repository.createFolder(parent, name)
+
+        override suspend fun add(parent: Int?, name: String, file: PhoneFile) {
+            // As for picked files: whole while that leaves as much room again, otherwise in parts.
+            if (file.size <= room() / 2) return phone.open(file.source).use { into.add(parent, name, it) }
+            if (!maySend()) throw java.io.IOException("Held until the phone may send")
+            val id = nextSend--
+            sending[id] = Sending(SavedSend(drive, parent, name, file.size, file.source))
+            keepSends()
+            send(id, into) { sends.open(file.source) }
+        }
     }
 
     var onChange: (AppState) -> Unit = {}
@@ -620,6 +672,7 @@ class AppModel(
                     show(drive, it)
                     showSends()
                     change()
+                    backUp()
                 },
                 {
                     if ((it as? BridgeException.Failed)?.code == "bad_password") {

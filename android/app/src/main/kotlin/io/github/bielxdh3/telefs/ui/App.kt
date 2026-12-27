@@ -79,7 +79,8 @@ fun App(
     BackHandler(!lock.locked && model.canGoBack) { model.back() }
 
     val screens = rememberSaveableStateHolder()
-    TeleFsTheme(dark) {
+    val accent = remember { mutableStateOf(prefs.getString("accent", "").orEmpty()) }
+    TeleFsTheme(dark, accent) {
         Surface(Modifier.fillMaxSize()) {
             Column {
             if (state.demo) DemoNotice()

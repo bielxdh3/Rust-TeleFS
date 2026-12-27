@@ -5,6 +5,7 @@ import android.content.Context
 import android.provider.Settings
 import io.github.bielxdh3.telefs.upload.BridgeUploadExecutor
 import io.github.bielxdh3.telefs.upload.OpenDriveExecutor
+import io.github.bielxdh3.telefs.upload.PhoneRules
 import io.github.bielxdh3.telefs.upload.UploadHost
 import java.io.File
 import uniffi.telefs_android_bridge.AndroidBackend
@@ -25,6 +26,12 @@ object Backend {
         private set
     var sends: SendStore = NoSends
         private set
+    var backups: BackupStore = NoBackups
+        private set
+    var phone = PhoneFolders { emptyList() }
+        private set
+    var maySend: () -> Boolean = { true }
+        private set
     private var tried = false
 
     /**
@@ -39,6 +46,9 @@ object Backend {
         val private = app.noBackupFilesDir
         room = { private.usableSpace }
         sends = PrefSends(app)
+        backups = PrefBackups(app)
+        phone = TreeFolders(app)
+        maySend = { PhoneRules(app, UploadHost.policy).maySend() }
         val memory = ActivityManager.MemoryInfo()
         app.getSystemService(ActivityManager::class.java).getMemoryInfo(memory)
         val boots = Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1)

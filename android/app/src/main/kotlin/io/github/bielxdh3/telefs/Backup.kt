@@ -10,6 +10,9 @@ data class PhoneFile(val path: String, val size: Long, val modified: Long, val s
 
 fun interface PhoneFolders {
     fun files(tree: String): List<PhoneFile>
+
+    /** The content of the file whose [PhoneFile.source] this is. */
+    fun open(source: String): java.io.InputStream = throw java.io.IOException("The file did not open")
 }
 
 /** What backup needs to remember across restarts. */
@@ -20,6 +23,17 @@ interface BackupStore {
     fun sent(folder: BackupFolder, path: String): String?
 
     fun mark(folder: BackupFolder, path: String, stamp: String)
+}
+
+/** Nothing chosen: backup is off. */
+object NoBackups : BackupStore {
+    override var folders: List<BackupFolder>
+        get() = emptyList()
+        set(_) = Unit
+
+    override fun sent(folder: BackupFolder, path: String): String? = null
+
+    override fun mark(folder: BackupFolder, path: String, stamp: String) = Unit
 }
 
 /** The drive as backup sees it: it can add, and has no way to delete or replace. */
