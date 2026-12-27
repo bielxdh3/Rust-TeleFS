@@ -4312,6 +4312,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         });
         state.model.available_chats = vec![
             ChatInfo {
@@ -4936,6 +4937,61 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_sync_setting_keeps_a_switch_that_turns_sync_off() {
+        let mut state = logged_in_ui();
+        state.model.page = Page::Backup;
+        state.model.drives.push(DriveInfo {
+            id: "d1".into(),
+            name: "Archive".into(),
+            state: DriveState::Stopped,
+            options: DriveOptions {
+                mount_point: "X:".into(),
+                label: "TeleFS".into(),
+                cache_limit: 1_000_000_000,
+                read_cache: true,
+                cache_unlimited: false,
+                cache_retention: Default::default(),
+                cache_dir: None,
+                auto_mount: false,
+                size_bytes: telefs_ipc::protocol::DEFAULT_DRIVE_SIZE_BYTES,
+                preview_limit: telefs_ipc::protocol::DEFAULT_PREVIEW_BYTES,
+            },
+            encrypted: false,
+            snapshot_interval_secs: DEFAULT_SNAPSHOT_INTERVAL_SECS,
+            snapshot_daily_at: None,
+            last_snapshot_at_ms: None,
+            mounted_at: None,
+            last_error: None,
+            partly_unmounted: false,
+            sync_setting_damaged: true,
+        });
+        let mut harness = Harness::builder()
+            .with_size(vec2(1_080.0, 1_600.0))
+            .with_context_setup(|ctx| {
+                crate::fonts::install(ctx);
+            })
+            .build_ui_state(
+                |ui, state: &mut TestUi| {
+                    let actions = render(ui, &mut state.model, &mut state.cache);
+                    state.actions.extend(actions);
+                },
+                state,
+            );
+        harness.run_steps(4);
+        harness
+            .get_by_label("Keep this drive in step with my other PCs")
+            .click();
+        harness.run_steps(4);
+        assert!(
+            harness
+                .state()
+                .actions
+                .iter()
+                .any(|action| { matches!(action, Action::SetDriveSync { enabled: false, .. }) })
+        );
+    }
+
+    #[test]
     fn the_snapshot_interval_choice_sends_one_friendly_value() {
         let mut state = logged_in_ui();
         state.model.page = Page::Backup;
@@ -4962,6 +5018,7 @@ mod tests {
             mounted_at: None,
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         });
         let mut harness = Harness::builder()
             .with_size(vec2(1_080.0, 1_600.0))
@@ -5332,6 +5389,7 @@ mod tests {
             mounted_at: (state == DriveState::Mounted).then(|| "X:".into()),
             last_error: None,
             partly_unmounted: false,
+            sync_setting_damaged: false,
         }
     }
 

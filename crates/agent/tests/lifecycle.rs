@@ -10146,3 +10146,39 @@ async fn a_damaged_sync_setting_is_not_replaced_by_a_new_pc_name() {
     assert_eq!(std::fs::read(&file).unwrap(), b"on");
     fx.agent.shutdown().await;
 }
+
+/// Regression: a damaged sync setting refused the mount and also refused to be turned off, so
+/// nothing in the window could repair the drive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turning_sync_off_removes_a_damaged_setting() {
+    let fx = fixture(fast(), true).await;
+    let drive = add(&fx.agent, "v", "X:").await;
+    let dir = fx.paths.drive_dir(&drive.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sync");
+    std::fs::write(&file, b"on").unwrap();
+
+    let request = RequestBody::Mount {
+        drive: drive.id.clone(),
+    };
+    let answer = fx.agent.handle(request).await;
+    assert!(answer.is_err(), "{answer:?}");
+    let listed = fx.agent.handle(RequestBody::ListDrives).await.unwrap();
+    let ResponseBody::Drives { drives } = listed else {
+        panic!("{listed:?}");
+    };
+    assert!(drives[0].sync_setting_damaged);
+
+    let request = RequestBody::SetDriveSync {
+        drive: drive.id.clone(),
+        enabled: false,
+    };
+    let answer = fx.agent.handle(request).await.unwrap();
+    let ResponseBody::Drive(info) = answer else {
+        panic!("{answer:?}");
+    };
+    assert!(!info.sync_setting_damaged);
+    assert!(!file.exists());
+    mount(&fx.agent, &drive.id).await;
+    fx.agent.shutdown().await;
+}
