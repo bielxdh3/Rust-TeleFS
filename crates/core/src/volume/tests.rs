@@ -2314,3 +2314,61 @@ async fn a_refused_truncate_does_not_hold_back_the_queued_file() {
     assert_eq!(fx.storage.calls(Op::Put), 1);
     v.close(b).unwrap();
 }
+
+/// The same for a truncate that has to fetch a block and finds the remote out of reach.
+#[tokio::test]
+async fn a_truncate_that_cannot_fetch_does_not_hold_back_the_queued_file() {
+    let fx = Fx::new(1 << 20);
+    let v = fx.open("boot");
+    let h = put(&v, "/f", &pattern(700)).await;
+    v.close(h).unwrap();
+    upload_all(&v).await;
+    v.clear_read_cache().unwrap();
+    let h = v.open_file("/f").unwrap();
+    v.write(h, 0, b"x").await.unwrap();
+    v.close(h).unwrap();
+    let b = v.open_file("/f").unwrap();
+
+    fx.storage.fail_always(Op::Get, Fault::Transient);
+    v.truncate(b, 600).await.unwrap_err();
+    fx.storage.clear_faults();
+
+    upload_all(&v).await;
+    let node = v.stat("/f").unwrap().id;
+    assert_eq!(job_state(&v, node), crate::queue::JobState::RemoteConfirmed);
+    v.close(b).unwrap();
+}
+
+/// The same for a growing truncate the RAM buffer has no room for.
+#[tokio::test]
+async fn a_truncate_without_room_does_not_hold_back_the_queued_file() {
+    let mut fx = Fx::new(1 << 20);
+    fx.cfg.memory_staging = true;
+    fx.cfg.staging_limit = Some(150);
+    fx.cfg.stall_timeout = Duration::from_millis(200);
+    let v = fx.open("boot");
+    let h = v.create("/f").unwrap();
+    v.write(h, 0, &pattern(100)).await.unwrap();
+    v.close(h).unwrap();
+    let node = v.stat("/f").unwrap().id;
+    let b = v.open_file("/f").unwrap();
+    // out of the queue for now, so the writer cannot make room by sending it
+    let set_state = |state: &str| {
+        v.inner
+            .db
+            .tx(|c| {
+                c.execute("UPDATE upload_jobs SET state = ?1", [state])?;
+                Ok(())
+            })
+            .unwrap();
+    };
+
+    set_state("staged");
+    let refused = v.truncate(b, 200).await.unwrap_err();
+    assert_eq!(refused.kind(), ErrorKind::NoSpace);
+    set_state("queued");
+
+    upload_all(&v).await;
+    assert_eq!(job_state(&v, node), crate::queue::JobState::RemoteConfirmed);
+    v.close(b).unwrap();
+}
