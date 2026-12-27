@@ -553,7 +553,7 @@ async fn a_cancel_ends_an_export_into_a_pipe_nobody_reads() {
 #[tokio::test]
 async fn an_export_removes_only_the_dead_copies_it_can_prove_are_its_own() {
     let fx = fx();
-    let id = fx.put("a", b"content").await;
+    let id = fx.remote_file(b"content").await;
     let out = fx.out();
     // Someone else's file, and a copy another process is still writing.
     std::fs::write(out.join(".telefs-notes.part"), b"keep").unwrap();
