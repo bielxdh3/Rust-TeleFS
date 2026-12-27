@@ -170,4 +170,5 @@
         <item quantity="other">%1$d envios não concluídos serão perdidos.</item>
     </plurals>
     <string name="mobile_data">Enviar usando dados móveis</string>
+    <string name="hide_name">Ocultar nomes de arquivos na tela de bloqueio</string>
 </resources>

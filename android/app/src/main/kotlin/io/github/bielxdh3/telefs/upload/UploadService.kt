@@ -2,6 +2,7 @@ package io.github.bielxdh3.telefs.upload
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -164,8 +165,7 @@ class UploadService : Service() {
         // A file name shows on the lock screen: never with the app lock on, and only while sending,
         // as a notification left behind is not rewritten when the lock is turned on.
         val name = current?.name?.takeIf {
-            running && notice.phase == Phase.Sending &&
-                !getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE).getBoolean(MainActivity.APP_LOCK, false)
+            running && notice.phase == Phase.Sending && !hidesName()
         }
         val detail = if (current == null) {
             text(R.string.upload_left, notice.left, notice.percent)
@@ -181,6 +181,14 @@ class UploadService : Service() {
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setPublicVersion(progress(notice, running, text(title), detail, percent).build())
             .build()
+    }
+
+    /** Never with the app lock on; on a locked phone unless the owner allowed it. */
+    private fun hidesName(): Boolean {
+        val prefs = getSharedPreferences(MainActivity.PREFS, MODE_PRIVATE)
+        return prefs.getBoolean(MainActivity.APP_LOCK, false) ||
+            prefs.getBoolean(MainActivity.HIDE_NAME, true) &&
+            getSystemService(KeyguardManager::class.java).isKeyguardLocked
     }
 
     private fun progress(

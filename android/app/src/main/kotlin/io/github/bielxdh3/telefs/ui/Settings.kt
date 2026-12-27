@@ -91,6 +91,7 @@ fun SettingsScreen(model: AppModel, state: AppState, theme: String, onTheme: (St
         }
         Section(stringResource(R.string.tab_uploads))
         PrefRow(prefs, MainActivity.MOBILE_DATA, false, R.string.mobile_data)
+        PrefRow(prefs, MainActivity.HIDE_NAME, true, R.string.hide_name)
         Section(stringResource(R.string.security))
         AppLockRow(lock, ask)
         // Testers' switches: not in a release, nor in the minified build made like one.

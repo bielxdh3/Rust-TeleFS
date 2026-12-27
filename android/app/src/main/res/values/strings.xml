@@ -170,4 +170,5 @@
         <item quantity="other">%1$d uploads that have not finished will be lost.</item>
     </plurals>
     <string name="mobile_data">Upload over mobile data</string>
+    <string name="hide_name">Hide file names on the lock screen</string>
 </resources>
