@@ -42,10 +42,10 @@ interface UploadExecutor {
     fun cancel(upload: Upload)
 }
 
-/**
- * The app's own conditions for sending. Wi-Fi only and the battery rule go here once the owner has
- * decided them.
- */
+/** The app's own conditions for sending. */
 fun interface UploadPolicy {
     fun maySend(): Boolean
+
+    /** Held back by a condition that clears by itself: the service then waits for it. */
+    fun holds(): Boolean = false
 }

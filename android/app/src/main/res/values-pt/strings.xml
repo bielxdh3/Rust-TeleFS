@@ -169,4 +169,5 @@
         <item quantity="one">%1$d envio não concluído será perdido.</item>
         <item quantity="other">%1$d envios não concluídos serão perdidos.</item>
     </plurals>
+    <string name="mobile_data">Enviar usando dados móveis</string>
 </resources>

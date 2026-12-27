@@ -203,6 +203,7 @@ class MainActivity : ComponentActivity() {
         const val LANGUAGE = "language"
         const val THEME = "theme"
         const val APP_LOCK = "app_lock"
+        const val MOBILE_DATA = "mobile_data"
 
         /** [base] in the language picked in Settings; empty follows the phone. */
         fun localized(base: Context): Context {

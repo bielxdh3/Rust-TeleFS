@@ -169,4 +169,5 @@
         <item quantity="one">%1$d upload that has not finished will be lost.</item>
         <item quantity="other">%1$d uploads that have not finished will be lost.</item>
     </plurals>
+    <string name="mobile_data">Upload over mobile data</string>
 </resources>

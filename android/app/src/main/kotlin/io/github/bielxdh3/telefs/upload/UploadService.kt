@@ -66,7 +66,7 @@ class UploadService : Service() {
         createChannel()
         runner = UploadRunner(
             UploadHost.executor,
-            UploadHost.policy,
+            PhoneRules(this, UploadHost.policy),
             System::currentTimeMillis,
             { delay(it) },
             scope,

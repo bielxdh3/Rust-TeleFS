@@ -68,6 +68,7 @@ class UploadRunner(
         } catch (failure: Exception) {
             // The last notice stays, with its button; the sending deals with the queue.
         }
+        if (last.phase == Phase.Sending && policy.holds()) last = last.copy(phase = Phase.Waiting)
         screen.update(last)
     }
 
@@ -77,7 +78,7 @@ class UploadRunner(
             while (true) {
                 tick(1_000)
                 // With nothing on its way there is no progress to show: read once a minute.
-                if (last.phase == Phase.Sending || ++idle % 60 == 0) show(null)
+                if (last.phase == Phase.Sending || ++idle % (if (policy.holds()) 5 else 60) == 0) show(null)
             }
         }
         var end: Notice?
