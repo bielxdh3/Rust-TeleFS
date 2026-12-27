@@ -1068,3 +1068,45 @@ fn a_drive_left_open_is_not_reachable_once_the_list_is_forgotten() {
     let restarted = next.open(&made.id, None, &Cancellation::new());
     assert_eq!(code(restarted), ErrorCode::NotFound);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_encrypted_drive_with_no_head_gets_one_encrypted_as_the_pc_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(FakeTransport::new());
+    let none = Cancellation::new();
+    let drive = record(&fake, "aa", true);
+    let envelope = published_by_an_encrypted_pc(dir.path(), &fake, &drive).await;
+    let phone = registry(&dir.path().join("phone"), &fake);
+    phone.add(drive.clone()).unwrap();
+    let keys = MemoryKeyStore::new();
+    let unlock = Some((&keys as &dyn KeyStore, "made-up-password"));
+    let opened = phone.open("aa", unlock, &none).unwrap();
+    for id in fake.message_ids(drive.channel_id) {
+        fake.unpin_for_test(drive.channel_id, id);
+    }
+
+    put(&opened, "phone.txt").await;
+    assert_eq!(phone.sync("aa", &none).unwrap(), SyncState::UpToDate);
+
+    let channel = ChannelRef {
+        id: drive.channel_id,
+        access_hash: drive.access_hash,
+    };
+    let storage = TelegramStorage::new(
+        fake.clone(),
+        channel,
+        StorageConfig::default(),
+        CancellationToken::new(),
+    );
+    let latest = SnapshotStore::new(storage, None).latest().await.unwrap();
+    let (_, head) = latest.expect("a head");
+    assert!(head.encrypted);
+    assert_eq!(head.key_envelope, Some(envelope));
+
+    let next = registry(&dir.path().join("next"), &fake);
+    next.add(drive).unwrap();
+    let keys = MemoryKeyStore::new();
+    let unlock = Some((&keys as &dyn KeyStore, "made-up-password"));
+    let again = next.open("aa", unlock, &none).unwrap();
+    assert_eq!(names(&again), ["phone.txt", "secret.bin"]);
+}
