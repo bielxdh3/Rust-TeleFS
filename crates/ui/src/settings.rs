@@ -190,7 +190,7 @@ impl PrefsFile {
         language: Lang,
         start_with_windows: bool,
     ) -> std::io::Result<()> {
-        let mut prefs = self.load();
+        let mut prefs = self.try_load()?;
         prefs.lang = Some(language);
         prefs.start_with_windows = start_with_windows;
         self.save(&prefs)
@@ -203,7 +203,7 @@ impl PrefsFile {
         write_mode: WriteMode,
         write_buffer_mb: u16,
     ) -> std::io::Result<()> {
-        let mut prefs = self.load();
+        let mut prefs = self.try_load()?;
         prefs.lang = Some(language);
         prefs.start_with_windows = start_with_windows;
         prefs.write_mode = write_mode;
@@ -219,6 +219,15 @@ impl PrefsFile {
     /// there is none.
     pub fn load(&self) -> UiPrefs {
         self.load_for(telefs_ipc::write_buffer::machine_cap_mb())
+    }
+
+    /// [`PrefsFile::load`] for a caller that saves what it read back, or acts on the write mode.
+    pub fn try_load(&self) -> std::io::Result<UiPrefs> {
+        self.try_load_for(telefs_ipc::write_buffer::machine_cap_mb())
+    }
+
+    pub fn try_load_for(&self, cap_mb: u16) -> std::io::Result<UiPrefs> {
+        Ok(self.load_for(cap_mb))
     }
 
     /// [`PrefsFile::load`] for a PC whose RAM buffer may be at most `cap_mb`. The old 256 MiB
